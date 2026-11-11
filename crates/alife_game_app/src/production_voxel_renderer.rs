@@ -5610,11 +5610,14 @@ fn handle_fvr04_camera_follow_input(
     if !previous && !next && !recover && !keyboard.just_pressed(KeyCode::KeyF) {
         return;
     }
-    let mut selected_creature = selection.selected.and_then(|selection| {
-        (selection.kind == StableVoxelRefKind::Creature)
-            .then_some(selection.stable_id)
-            .flatten()
-    });
+    let mut selected_creature = selection
+        .selected
+        .and_then(|selection| {
+            (selection.kind == StableVoxelRefKind::Creature)
+                .then_some(selection.stable_id)
+                .flatten()
+        })
+        .or(follow.target_stable_id);
     if previous || next || recover || selected_creature.is_none() {
         let mut creatures = roots
             .iter()

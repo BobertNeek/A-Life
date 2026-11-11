@@ -27,7 +27,8 @@ use alife_world::{
     HabitatMembership, HabitatMode, HabitatOperation, HabitatOperationRequest,
     HabitatPermissionReceipt, HabitatTagRecord, HabitatTransferProvenance, HabitatTransferRecord,
     HabitatTransferRequest, HeadlessWorld, PossessionProvenance, PresentationEvidence,
-    QuarantineProvenance, SelectionExposureProvenance, StableVoxelRefKind, WorldObjectKind,
+    QuarantineProvenance, SelectionExposureProvenance, StableVoxelObjectRef, StableVoxelRefKind,
+    VoxelChunkCoord, WorldObjectKind,
 };
 use bevy::{
     ecs::schedule::IntoScheduleConfigs,
@@ -50,8 +51,8 @@ use crate::{
         CuratedFounderGpuResidencyState, CuratedFounderResetDispatchResult, LiveAgentResetIntent,
     },
     Fvr03ProductionVoxelSceneResource, Fvr03ProductionVoxelSelectionResource,
-    Fvr04ProductionCreatureSceneResource, Fvr05ProductionUxStateResource, GameAppShellError,
-    ProductionVoxelLaunchSummary,
+    Fvr04ProductionCreatureFollowResource, Fvr04ProductionCreatureSceneResource,
+    Fvr05ProductionUxStateResource, GameAppShellError, ProductionVoxelLaunchSummary,
 };
 
 pub(crate) mod composer;
@@ -1958,6 +1959,7 @@ pub(crate) fn handle_production_conversation_lineage_input(
     keyboard: Res<ButtonInput<KeyCode>>,
     mut key_messages: MessageReader<KeyboardInput>,
     selection: Res<Fvr03ProductionVoxelSelectionResource>,
+    follow: Option<Res<Fvr04ProductionCreatureFollowResource>>,
     creatures: Res<Fvr04ProductionCreatureSceneResource>,
     ux: Res<Fvr05ProductionUxStateResource>,
     menu: Option<Res<crate::production_voxel_renderer::menu::MenuState>>,
@@ -1969,6 +1971,7 @@ pub(crate) fn handle_production_conversation_lineage_input(
     mut composer_input: ResMut<composer::InputState>,
     mut state: ResMut<ProductionConversationLineageUiState>,
 ) {
+    let follow_target = follow.as_ref().and_then(|f| f.target_stable_id);
     let pointer = composer_input.pending.take();
     if crate::production_voxel_renderer::menu::captures_input(menu) {
         key_messages.clear();
@@ -2010,6 +2013,7 @@ pub(crate) fn handle_production_conversation_lineage_input(
         handle_lineage_input(
             &keyboard,
             &selection,
+            follow_target,
             &creatures,
             &mut runtime.runtime,
             &mut state,
@@ -2038,6 +2042,7 @@ pub(crate) fn handle_production_conversation_lineage_input(
     if edit_player_speech_input(&mut state, &keyboard, key_messages.read(), pointer) {
         if let Err(error) = send_player_speech(
             &selection,
+            follow_target,
             &creatures,
             &mut runtime.runtime,
             &mut speech_worker,
@@ -2169,6 +2174,7 @@ fn handle_speech_setting_keys(
 
 fn send_player_speech(
     selection: &Fvr03ProductionVoxelSelectionResource,
+    follow_target: Option<WorldEntityId>,
     creatures: &Fvr04ProductionCreatureSceneResource,
     runtime: &mut crate::GpuLiveBrainRuntime,
     speech_worker: &mut ProductionSpeechTranslationWorker,
@@ -2186,10 +2192,11 @@ fn send_player_speech(
     };
     let selected_addressee = state
         .address_selected
-        .then(|| selected_organism(selection, creatures))
+        .then(|| resolve_live_selected_organism(selection, follow_target, creatures))
         .flatten();
     let addressee = explicit_addressee.or(selected_addressee);
-    let source_position = match player_speech_position(selection, runtime.world()) {
+    let effective_selection = resolve_live_speech_selection(selection, follow_target, runtime.world());
+    let source_position = match player_speech_position(&effective_selection, runtime.world()) {
         Ok(position) => position,
         Err(message) => {
             state.input_cue = SpeechInputCue::Failed;
@@ -2373,6 +2380,70 @@ fn selected_organism(
     creatures
         .sample_for_stable_id(selected.stable_id?)
         .map(|sample| sample.organism_id)
+}
+
+/// Resolves the active organism for live speech addressing and Habitat Lab operations,
+/// falling back to a hovered creature or the active followed creature when the player has
+/// clicked a ground tile or loose food.
+fn resolve_live_selected_organism(
+    selection: &Fvr03ProductionVoxelSelectionResource,
+    follow_target: Option<WorldEntityId>,
+    creatures: &Fvr04ProductionCreatureSceneResource,
+) -> Option<OrganismId> {
+    if let Some(organism) = selected_organism(selection, creatures) {
+        return Some(organism);
+    }
+    if let Some(hovered_id) = selection
+        .hovered
+        .filter(|h| h.kind == StableVoxelRefKind::Creature)
+        .and_then(|h| h.stable_id)
+    {
+        if let Some(sample) = creatures.sample_for_stable_id(hovered_id) {
+            return Some(sample.organism_id);
+        }
+    }
+    follow_target
+        .and_then(|id| creatures.sample_for_stable_id(id))
+        .map(|sample| sample.organism_id)
+}
+
+/// Resolves the effective Hand speech origin for live player utterances so speaking works:
+/// - when `selection.selected` is valid,
+/// - when hovering a creature, object, or terrain tile without a prior click,
+/// - or from the active followed creature when `selection.selected` is empty or points to a
+///   piece of food that was just eaten.
+fn resolve_live_speech_selection(
+    selection: &Fvr03ProductionVoxelSelectionResource,
+    follow_target: Option<WorldEntityId>,
+    world: &HeadlessWorld,
+) -> Fvr03ProductionVoxelSelectionResource {
+    if player_speech_position(selection, world).is_ok() {
+        return selection.clone();
+    }
+    if let Some(hovered) = selection.hovered {
+        let candidate = Fvr03ProductionVoxelSelectionResource {
+            hovered: selection.hovered,
+            selected: Some(hovered),
+        };
+        if player_speech_position(&candidate, world).is_ok() {
+            return candidate;
+        }
+    }
+    if let Some(follow_id) = follow_target.filter(|id| id.0 != 0) {
+        let candidate = Fvr03ProductionVoxelSelectionResource {
+            hovered: selection.hovered,
+            selected: Some(StableVoxelObjectRef {
+                kind: StableVoxelRefKind::Creature,
+                stable_id: Some(follow_id),
+                chunk: VoxelChunkCoord::new(0, 0),
+                tile: None,
+            }),
+        };
+        if player_speech_position(&candidate, world).is_ok() {
+            return candidate;
+        }
+    }
+    selection.clone()
 }
 
 fn refresh_creature_speech_receipt(
@@ -2574,6 +2645,7 @@ fn translate_speech_assisted_with_fallback(
 fn handle_lineage_input(
     keyboard: &ButtonInput<KeyCode>,
     selection: &Fvr03ProductionVoxelSelectionResource,
+    follow_target: Option<WorldEntityId>,
     creatures: &Fvr04ProductionCreatureSceneResource,
     runtime: &mut crate::GpuLiveBrainRuntime,
     state: &mut ProductionConversationLineageUiState,
@@ -2585,7 +2657,7 @@ fn handle_lineage_input(
         state.status = "Lineage Library closed".to_string();
         return;
     }
-    handle_habitat_lab_input(keyboard, selection, creatures, runtime, state);
+    handle_habitat_lab_input(keyboard, selection, follow_target, creatures, runtime, state);
     if keyboard.just_pressed(KeyCode::KeyS) {
         state.cycle_source_filter();
     }
@@ -2709,11 +2781,13 @@ fn handle_lineage_input(
 fn handle_habitat_lab_input(
     keyboard: &ButtonInput<KeyCode>,
     selection: &Fvr03ProductionVoxelSelectionResource,
+    follow_target: Option<WorldEntityId>,
     creatures: &Fvr04ProductionCreatureSceneResource,
     runtime: &mut crate::GpuLiveBrainRuntime,
     state: &mut ProductionConversationLineageUiState,
 ) {
-    let Some(organism_id) = selected_organism(selection, creatures) else {
+    let Some(organism_id) = resolve_live_selected_organism(selection, follow_target, creatures)
+    else {
         if keyboard.just_pressed(KeyCode::KeyH)
             || keyboard.just_pressed(KeyCode::KeyP)
             || habitat_number_pressed(keyboard)
@@ -3138,6 +3212,7 @@ fn sync_production_lineage_laboratory_ui(
     state: Res<ProductionConversationLineageUiState>,
     layout: Res<LineageLabLayout>,
     selection: Res<Fvr03ProductionVoxelSelectionResource>,
+    follow: Option<Res<Fvr04ProductionCreatureFollowResource>>,
     creatures: Res<Fvr04ProductionCreatureSceneResource>,
     reset_result: Res<ProductionCuratedFounderResetResultResource>,
     runtime: NonSend<ProductionGpuBrainRuntimeResource>,
@@ -3163,6 +3238,7 @@ fn sync_production_lineage_laboratory_ui(
     }
     if !state.is_changed()
         && !selection.is_changed()
+        && !follow.as_ref().is_some_and(|f| f.is_changed())
         && !creatures.is_changed()
         && !reset_result.is_changed()
     {
@@ -3183,7 +3259,8 @@ fn sync_production_lineage_laboratory_ui(
     let selected = state.current_row();
     let world = runtime.runtime.world();
     let reset_status = curated_founder_reset_status(&reset_result.outcome);
-    let live_selected = selected_organism(&selection, &creatures);
+    let follow_target = follow.as_ref().and_then(|f| f.target_stable_id);
+    let live_selected = resolve_live_selected_organism(&selection, follow_target, &creatures);
     let habitat_view = live_selected
         .map(|organism_id| habitat_lab_view(world, organism_id, state.habitat_focus_id));
 
@@ -4599,5 +4676,53 @@ mod tests {
         assert_eq!(retry_command_if_available(&non_retryable), None);
 
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn resolve_live_speech_selection_falls_back_to_hovered_or_followed_creature_when_selected_is_empty_or_consumed() {
+        use alife_world::VoxelTileCoord;
+
+        let organism = OrganismId::new(1).unwrap();
+        let mut world = HeadlessScenarioBuilder::new(77)
+            .agent("listener", organism, Vec3f::new(4.5, 6.5, 0.0))
+            .food("snack", Vec3f::new(2.5, 3.5, 0.0), 1.0)
+            .build()
+            .unwrap();
+        let agent_id = world.entity_id("listener").unwrap();
+        let food_id = world.entity_id("snack").unwrap();
+        world.consume_object(food_id).unwrap();
+
+        let hovered_tile = StableVoxelObjectRef {
+            kind: StableVoxelRefKind::Tile,
+            stable_id: None,
+            chunk: VoxelChunkCoord::new(0, 0),
+            tile: Some(VoxelTileCoord::new(7, 8)),
+        };
+        let hover_only = Fvr03ProductionVoxelSelectionResource {
+            hovered: Some(hovered_tile),
+            selected: None,
+        };
+        let resolved_hover = resolve_live_speech_selection(&hover_only, Some(agent_id), &world);
+        assert_eq!(
+            player_speech_position(&resolved_hover, &world),
+            Ok(Vec3f::new(7.5, 8.5, 0.0))
+        );
+
+        let consumed_food = Fvr03ProductionVoxelSelectionResource {
+            hovered: None,
+            selected: Some(StableVoxelObjectRef {
+                kind: StableVoxelRefKind::Resource,
+                stable_id: Some(food_id),
+                chunk: VoxelChunkCoord::new(0, 0),
+                tile: Some(VoxelTileCoord::new(2, 3)),
+            }),
+        };
+        assert!(player_speech_position(&consumed_food, &world).is_err());
+        let resolved_follow =
+            resolve_live_speech_selection(&consumed_food, Some(agent_id), &world);
+        assert_eq!(
+            player_speech_position(&resolved_follow, &world),
+            Ok(Vec3f::new(4.5, 6.5, 0.0))
+        );
     }
 }

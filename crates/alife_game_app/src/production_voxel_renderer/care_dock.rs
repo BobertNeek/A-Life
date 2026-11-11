@@ -472,6 +472,66 @@ pub(super) fn resolve_live_care_selection(
             tile: None,
         })
 }
+
+/// Resolves a creature's live canonical terrain tile when placing food without an explicit
+/// ground tile target (for example, clicking the Care Dock `Food` button while following a
+/// creature that has walked away from its initial click/spawn tile).
+#[cfg(any(feature = "gpu-runtime", test))]
+pub(super) fn resolve_live_care_selection_in_world(
+    action: Action,
+    selected: Option<StableVoxelObjectRef>,
+    hovered: Option<StableVoxelObjectRef>,
+    follow_target: Option<WorldEntityId>,
+    world: Option<&alife_world::HeadlessWorld>,
+) -> Option<StableVoxelObjectRef> {
+    let resolved = resolve_live_care_selection(action, selected, hovered, follow_target);
+    if action != Action::Food {
+        return resolved;
+    }
+    let Some(world) = world else {
+        return resolved;
+    };
+    if let Some(target) = resolved.filter(|r| {
+        matches!(
+            r.kind,
+            StableVoxelRefKind::Tile | StableVoxelRefKind::Resource | StableVoxelRefKind::Hazard
+        ) && food_tile(Some(*r)).is_some()
+    }) {
+        return Some(target);
+    }
+    let creature_id = resolved
+        .filter(|r| r.kind == StableVoxelRefKind::Creature)
+        .and_then(|r| r.stable_id)
+        .or_else(|| {
+            selected
+                .filter(|s| s.kind == StableVoxelRefKind::Creature)
+                .and_then(|s| s.stable_id)
+        })
+        .or_else(|| {
+            hovered
+                .filter(|h| h.kind == StableVoxelRefKind::Creature)
+                .and_then(|h| h.stable_id)
+        })
+        .or(follow_target)?;
+    let Some(object) = world
+        .entity(creature_id)
+        .filter(|o| o.kind == WorldObjectKind::Agent && !o.consumed)
+    else {
+        return resolved;
+    };
+    let tile_z = if world.terrain_binding().is_some() {
+        object.position.z.floor() as i32
+    } else {
+        object.position.y.floor() as i32
+    };
+    let live_tile = VoxelTileCoord::new(object.position.x.floor() as i32, tile_z);
+    Some(StableVoxelObjectRef {
+        kind: StableVoxelRefKind::Creature,
+        stable_id: Some(creature_id),
+        chunk: VoxelChunkCoord::for_tile(16, live_tile),
+        tile: Some(live_tile),
+    })
+}
 #[cfg(any(feature = "gpu-runtime", test))]
 fn care_target(
     world: &alife_world::HeadlessWorld,
@@ -698,7 +758,13 @@ pub(super) fn sync(world: &mut World) {
     let availability = world
         .get_non_send_resource::<ProductionGpuBrainRuntimeResource>()
         .map(|r| {
-            let food_sel = resolve_live_care_selection(Action::Food, selected, hovered, follow_target);
+            let food_sel = resolve_live_care_selection_in_world(
+                Action::Food,
+                selected,
+                hovered,
+                follow_target,
+                Some(r.runtime.world()),
+            );
             let care_sel = resolve_live_care_selection(Action::Touch, selected, hovered, follow_target);
             let has_care_target = care_target(r.runtime.world(), care_sel).is_some();
             [

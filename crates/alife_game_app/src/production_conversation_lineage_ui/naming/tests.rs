@@ -907,3 +907,21 @@ fn mixed_enter_locations_keep_name_confirmation_atomic_and_escape_wins() {
         );
     }
 }
+
+#[test]
+fn effective_naming_selection_recovers_followed_creature_after_ground_or_food_click() {
+    let ground_selection = Fvr03ProductionVoxelSelectionResource {
+        hovered: None,
+        selected: Some(StableVoxelObjectRef {
+            kind: StableVoxelRefKind::Tile,
+            stable_id: None,
+            chunk: VoxelChunkCoord::new(0, 0),
+            tile: Some(VoxelTileCoord::new(4, 5)),
+        }),
+    };
+    let resolved = effective_naming_selection(&ground_selection, Some(WorldEntityId(1)));
+    assert_eq!(
+        resolved.selected.map(|s| (s.kind, s.stable_id)),
+        Some((StableVoxelRefKind::Creature, Some(WorldEntityId(1))))
+    );
+}

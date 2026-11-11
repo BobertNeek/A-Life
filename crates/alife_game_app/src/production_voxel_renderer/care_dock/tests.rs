@@ -563,6 +563,37 @@ fn resolve_live_care_selection_preserves_active_creature_and_cursor_ground_food_
         assert_eq!(resolved.kind, StableVoxelRefKind::Creature);
         assert_eq!(resolved.stable_id, Some(WorldEntityId(11)));
     }
+    // Placing food via the Care Dock while following/selecting a creature that has walked away
+    // resolves the creature's live canonical world tile instead of its stale click tile.
+    let mut world = authoritative_world();
+    let stable = world.entity_id("agent").unwrap();
+    world
+        .editor_move_object(stable, Vec3f::new(14.2, 19.8, 0.0))
+        .unwrap();
+    let stale_creature = StableVoxelObjectRef {
+        kind: StableVoxelRefKind::Creature,
+        stable_id: Some(stable),
+        chunk: VoxelChunkCoord::for_tile(16, creature_tile),
+        tile: Some(creature_tile),
+    };
+    let live_food = resolve_live_care_selection_in_world(
+        Action::Food,
+        Some(stale_creature),
+        None,
+        Some(stable),
+        Some(&world),
+    )
+    .unwrap();
+    assert_eq!(live_food.tile, Some(VoxelTileCoord::new(14, 19)));
+    let follow_only_food = resolve_live_care_selection_in_world(
+        Action::Food,
+        None,
+        None,
+        Some(stable),
+        Some(&world),
+    )
+    .unwrap();
+    assert_eq!(follow_only_food.tile, Some(VoxelTileCoord::new(14, 19)));
 }
 #[test]
 fn care_target_uses_current_living_canonical_world_object_position() {

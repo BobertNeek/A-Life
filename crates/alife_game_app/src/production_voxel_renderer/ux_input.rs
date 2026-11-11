@@ -265,6 +265,15 @@ pub(super) fn handle_fvr05_production_ux_input(
         .filter(|a| *a != care_dock::Action::Speech)
     {
         if care_dock::requested(action, pointer_action, &keyboard, ux.debug_mode) {
+            #[cfg(feature = "gpu-runtime")]
+            let target_selection = care_dock::resolve_live_care_selection_in_world(
+                action,
+                selection.selected,
+                selection.hovered,
+                follow.target_stable_id,
+                gpu_runtime.as_deref().map(|r| r.runtime.world()),
+            );
+            #[cfg(not(feature = "gpu-runtime"))]
             let target_selection = care_dock::resolve_live_care_selection(
                 action,
                 selection.selected,

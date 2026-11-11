@@ -135,8 +135,47 @@ pub(super) fn collect_input(world: &mut World) {
     collect_ordered_input(world);
 }
 
+pub(super) fn effective_naming_selection(
+    selection: &Fvr03ProductionVoxelSelectionResource,
+    follow_target: Option<WorldEntityId>,
+) -> Fvr03ProductionVoxelSelectionResource {
+    if selection
+        .selected
+        .is_some_and(|s| s.kind == StableVoxelRefKind::Creature && s.stable_id.is_some())
+    {
+        return selection.clone();
+    }
+    if let Some(hovered) = selection
+        .hovered
+        .filter(|h| h.kind == StableVoxelRefKind::Creature && h.stable_id.is_some())
+    {
+        return Fvr03ProductionVoxelSelectionResource {
+            hovered: selection.hovered,
+            selected: Some(hovered),
+        };
+    }
+    if let Some(stable_id) = follow_target.filter(|id| id.0 != 0) {
+        return Fvr03ProductionVoxelSelectionResource {
+            hovered: selection.hovered,
+            selected: Some(alife_world::StableVoxelObjectRef {
+                kind: StableVoxelRefKind::Creature,
+                stable_id: Some(stable_id),
+                chunk: alife_world::VoxelChunkCoord::new(0, 0),
+                tile: None,
+            }),
+        };
+    }
+    selection.clone()
+}
+
 fn open_selected(world: &mut World, keyboard: bool) {
-    let selection = world.resource::<Fvr03ProductionVoxelSelectionResource>();
+    let follow_target = world
+        .get_resource::<crate::Fvr04ProductionCreatureFollowResource>()
+        .and_then(|f| f.target_stable_id);
+    let selection = effective_naming_selection(
+        world.resource::<Fvr03ProductionVoxelSelectionResource>(),
+        follow_target,
+    );
     let creatures = world.resource::<Fvr04ProductionCreatureSceneResource>();
     let Some(runtime) = world.get_non_send_resource::<ProductionGpuBrainRuntimeResource>() else {
         return;
@@ -148,7 +187,7 @@ fn open_selected(world: &mut World, keyboard: bool) {
     else {
         return;
     };
-    let Some(organism_id) = selected_organism(selection, creatures) else {
+    let Some(organism_id) = selected_organism(&selection, creatures) else {
         return;
     };
     let Some(object) = runtime.runtime.world().entity(stable_id).filter(|o| {
@@ -178,6 +217,9 @@ fn open_selected(world: &mut World, keyboard: bool) {
         pending_input: None,
         error: None,
     };
+    world
+        .resource_mut::<Fvr03ProductionVoxelSelectionResource>()
+        .selected = selection.selected;
     open(
         &mut world.resource_mut::<ProductionConversationLineageUiState>(),
         draft,

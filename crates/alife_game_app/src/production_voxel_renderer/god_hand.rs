@@ -423,6 +423,7 @@ pub(super) fn animate(
 pub(super) fn highlight(
     mut commands: Commands,
     selection: Res<Fvr03ProductionVoxelSelectionResource>,
+    follow: Option<Res<Fvr04ProductionCreatureFollowResource>>,
     children: Query<&Children>,
     roots: Query<(Entity, &ProductionCreatureAssemblyRoot)>,
     objects: Query<(Entity, &live_food_projection::LiveCareObject)>,
@@ -443,7 +444,15 @@ pub(super) fn highlight(
             *v = Visibility::Hidden;
         }
     }
-    let selected = selection.selected.and_then(|s| s.stable_id);
+    let selected = selection
+        .selected
+        .and_then(|s| s.stable_id)
+        .or_else(|| {
+            follow
+                .as_ref()
+                .filter(|f| f.enabled)
+                .and_then(|f| f.target_stable_id)
+        });
     let target = roots
         .iter()
         .find(|(_, r)| Some(r.stable_id) == selected)
