@@ -1,4 +1,7 @@
 //! Disposable exploratory direct-weight probe. CPU only; never reads a life.
+#[path = "support/bold_v2_surgery.rs"]
+mod bold_v2_surgery;
+
 use alife_core::*;
 use alife_runtime::canonical_preparation::foundation_construction_development;
 use alife_training::{cpu::*, AdamWConfig, StageTrainableMask, TrainingSequence};
@@ -10,6 +13,18 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 fn source(
     seed: u64,
     experimental: bool,
+) -> Result<(
+    CanonicalNewGameConfig,
+    BrainPhenotype,
+    FoundationWeightAsset,
+)> {
+    source_with_anchored(seed, experimental, false)
+}
+
+fn source_with_anchored(
+    seed: u64,
+    experimental: bool,
+    anchored_v2: bool,
 ) -> Result<(
     CanonicalNewGameConfig,
     BrainPhenotype,
@@ -28,11 +43,19 @@ fn source(
         &r.phenotype().development_state_at(Tick::ZERO)?,
     )?;
     if experimental {
-        let (p, _) = PhenotypeCompiler::compile_n2048_experimental_graph(
-            genome.clone(),
-            development.clone(),
-            config.sensor_profile,
-        )?;
+        let (p, _) = if anchored_v2 {
+            PhenotypeCompiler::compile_n2048_anchored_v2_graph(
+                genome.clone(),
+                development.clone(),
+                config.sensor_profile,
+            )?
+        } else {
+            PhenotypeCompiler::compile_n2048_experimental_graph(
+                genome.clone(),
+                development.clone(),
+                config.sensor_profile,
+            )?
+        };
         let asset = FoundationWeightAsset::from_trained_weights(
             &p,
             p.synapses().iter().map(|s| s.genetic_weight()).collect(),
@@ -273,7 +296,8 @@ fn trial(spec: TrialSpec<'_>) -> Result<serde_json::Value> {
         target_hazard_pain,
     } = spec;
     let experimental = arm == "zero-excitatory" || arm.starts_with("whole-care");
-    let (config, p, source) = source(seed, experimental)?;
+    let anchored_v2 = arm == "whole-care-bold-v2-anchored";
+    let (config, p, source) = source_with_anchored(seed, experimental, anchored_v2)?;
     let mut weights = p
         .synapses()
         .iter()
@@ -291,13 +315,25 @@ fn trial(spec: TrialSpec<'_>) -> Result<serde_json::Value> {
             }
         }
     } else if arm.starts_with("whole-care") {
-        let (whole, circuits) = if arm == "whole-care-v5" {
+        let (whole, mut circuits) = if arm == "whole-care-v5" {
             whole_care_with_contact(&p, -5.)?
         } else {
             whole_care(&p)?
         };
-        weights = whole;
-        edits = circuits;
+        if arm == "whole-care-bold-v1" {
+            let (bold, bold_edits) = bold_v2_surgery::build_bold_v1(&p, &whole)?;
+            circuits.extend(bold_edits);
+            weights = bold;
+            edits = circuits;
+        } else if arm == "whole-care-bold-v2" || arm == "whole-care-bold-v2-anchored" {
+            let (bold, bold_edits) = bold_v2_surgery::build_bold_v2(&p, &whole)?;
+            circuits.extend(bold_edits);
+            weights = bold;
+            edits = circuits;
+        } else {
+            weights = whole;
+            edits = circuits;
+        }
         if arm == "whole-care-no-need" || arm == "whole-care-no-tonic" {
             let role = if arm.ends_with("no-need") {
                 "need"
@@ -439,7 +475,10 @@ fn trial(spec: TrialSpec<'_>) -> Result<serde_json::Value> {
     let mut physical = world.entity(object).unwrap().grounded_physical;
     physical.chemical[0] = if scene.starts_with("bitter-food") {
         -0.85
-    } else if scene == "toy" {
+    } else if scene == "toy"
+        || scene.starts_with("neutral-food")
+        || scene.starts_with("far-neutral-food")
+    {
         0.
     } else {
         0.85
@@ -493,6 +532,10 @@ fn trial(spec: TrialSpec<'_>) -> Result<serde_json::Value> {
             if tick == 0 && scene != "toy" {
                 let expected = if scene.starts_with("bitter-food") {
                     -0.85
+                } else if scene.starts_with("neutral-food")
+                    || scene.starts_with("far-neutral-food")
+                {
+                    0.0
                 } else {
                     0.85
                 };
@@ -702,13 +745,15 @@ fn main() -> Result<()> {
     }
     if seed_start.checked_add(seeds as u64).is_none()
         || scenes.is_empty()
-        || scenes.len() > 10
+        || scenes.len() > 12
         || scenes.iter().any(|s| {
             ![
                 "food",
                 "bitter-food",
+                "neutral-food",
                 "toy",
                 "far-food",
+                "far-neutral-food",
                 "food-left",
                 "bitter-food-left",
                 "food-back",
@@ -738,6 +783,12 @@ fn main() -> Result<()> {
         ],
         "validate" => vec![("untouched", 0.), ("whole-care", 0.)],
         "contact" => vec![("whole-care-v5", 0.), ("whole-care", 0.)],
+        "bold" => vec![
+            ("whole-care", 0.),
+            ("whole-care-bold-v1", 0.),
+            ("whole-care-bold-v2", 0.),
+            ("whole-care-bold-v2-anchored", 0.),
+        ],
         "whole" => vec![
             ("untouched", 0.),
             ("zero-excitatory", 0.),
@@ -746,7 +797,7 @@ fn main() -> Result<()> {
             ("whole-care-no-tonic", 0.),
             ("whole-care-no-reference", 0.),
         ],
-        _ => return Err("mode must be surgery, whole, validate or contact".into()),
+        _ => return Err("mode must be surgery, whole, validate, contact or bold".into()),
     };
     // Reserve a new output directory before any simulation. Never overwrite a prior receipt.
     std::fs::create_dir(path)?;
@@ -856,5 +907,96 @@ mod tests {
             source.manifest().training_stage(),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn bold_v1_and_v2_builders_validate_and_upgrade_neutral_food_and_memory() {
+        let (_, p, source_asset) = source(2026110711, true).unwrap();
+        let (whole, _) = whole_care(&p).unwrap();
+        let (bold_v1_weights, _) = bold_v2_surgery::build_bold_v1(&p, &whole).unwrap();
+        let shipped_bold_v1 = FoundationWeightAsset::decode_canonical(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../assets/foundations/experimental-whole-care-bold-v1.alife-foundation"
+        )))
+        .unwrap();
+        assert_eq!(bold_v1_weights.len(), shipped_bold_v1.weights().len());
+        assert!(bold_v1_weights
+            .iter()
+            .zip(shipped_bold_v1.weights())
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
+
+        let (bold_v2_weights, _) = bold_v2_surgery::build_bold_v2(&p, &whole).unwrap();
+        for (s, w) in p.synapses().iter().zip(&bold_v2_weights) {
+            assert!(w.is_finite());
+            if s.kind() == CompiledSynapseKind::Recurrent {
+                match p.projections()[s.route_index() as usize].projection_type() {
+                    ProjectionType::LateralInhibition => assert!(*w < 0.),
+                    ProjectionType::Homeostatic | ProjectionType::MotorProposal => {
+                        assert!(*w >= 0.)
+                    }
+                    _ => {}
+                }
+            }
+        }
+        FoundationWeightAsset::from_trained_weights(
+            &p,
+            bold_v2_weights.clone(),
+            source_asset.manifest().training_stage(),
+        )
+        .unwrap();
+
+        let (_, p_anchored, anchored_source) = source_with_anchored(2026110711, true, true).unwrap();
+        let anchored_asset = FoundationWeightAsset::from_trained_weights(
+            &p_anchored,
+            bold_v2_weights,
+            anchored_source.manifest().training_stage(),
+        )
+        .unwrap();
+        assert!(anchored_asset.is_n2048_anchored_v2());
+    }
+
+    #[test]
+    fn bold_v2_rescues_low_energy_neutral_food_while_rejecting_bitter_food() {
+        let neutral_v2 = trial(TrialSpec {
+            seed: 2026111561,
+            arm: "whole-care-bold-v2",
+            gain: 0.0,
+            scene: "neutral-food",
+            ticks: 12,
+            receipt_root: "",
+            write_asset: false,
+            initial_energy: 0.18,
+            preparation_ticks: 60,
+            target_hazard_pain: 0.0,
+        })
+        .unwrap();
+        assert_eq!(
+            neutral_v2["target_active"],
+            false,
+            "bold_v2 should consume neutral-chemistry food at low energy on seed 2026111561"
+        );
+        assert!(
+            neutral_v2["final_body"]["energy"].as_f64().unwrap() > 0.25,
+            "bold_v2 should recover energy after consuming neutral food"
+        );
+
+        let bitter_v2 = trial(TrialSpec {
+            seed: 2026111561,
+            arm: "whole-care-bold-v2",
+            gain: 0.0,
+            scene: "bitter-food",
+            ticks: 12,
+            receipt_root: "",
+            write_asset: false,
+            initial_energy: 0.18,
+            preparation_ticks: 60,
+            target_hazard_pain: 0.0,
+        })
+        .unwrap();
+        assert_eq!(
+            bitter_v2["target_active"],
+            true,
+            "bold_v2 must still reject bitter food even at low energy"
+        );
     }
 }
