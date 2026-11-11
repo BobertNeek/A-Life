@@ -84,8 +84,34 @@ fn camera_pan_axis(keys: Vec2, cursor: Option<Vec2>, window_size: Vec2, focused:
     axis.clamp_length_max(1.0)
 }
 
+fn drag_pan_world_delta(
+    drag_pixels: Vec2,
+    window_height: f32,
+    extent: f32,
+    scale: f32,
+    right: Vec3,
+    forward: Vec3,
+) -> Vec3 {
+    if !drag_pixels.is_finite()
+        || !window_height.is_finite()
+        || window_height <= 1.0
+        || !extent.is_finite()
+        || !scale.is_finite()
+    {
+        return Vec3::ZERO;
+    }
+    let world_per_pixel = (extent * scale) / window_height;
+    (-right * drag_pixels.x + forward * drag_pixels.y) * world_per_pixel
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Bevy injects independent ECS system parameters."
+)]
 pub(super) fn pan_camera(
     keyboard: Res<ButtonInput<KeyCode>>,
+    mouse: Option<Res<ButtonInput<MouseButton>>>,
+    mut drag_anchor: Local<Option<Vec2>>,
     time: Res<Time>,
     windows: bevy::prelude::Query<&bevy::window::Window, With<bevy::window::PrimaryWindow>>,
     scene: Res<Fvr03ProductionVoxelSceneResource>,
@@ -103,6 +129,7 @@ pub(super) fn pan_camera(
         .as_ref()
         .is_some_and(|state| state.blocks_world_shortcuts())
     {
+        *drag_anchor = None;
         return;
     }
     // A snap wins over a cursor left resting at an edge for this frame.
@@ -116,11 +143,46 @@ pub(super) fn pan_camera(
     .into_iter()
     .any(|key| keyboard.just_pressed(key))
     {
+        *drag_anchor = None;
         return;
     }
     let Ok(window) = windows.single() else {
+        *drag_anchor = None;
         return;
     };
+    let middle_dragging =
+        window.focused && mouse.as_ref().is_some_and(|m| m.pressed(MouseButton::Middle));
+    let drag_delta = if middle_dragging {
+        if let Some(cursor) = window.cursor_position() {
+            let delta = drag_anchor.map_or(Vec2::ZERO, |prev| cursor - prev);
+            *drag_anchor = Some(cursor);
+            delta
+        } else {
+            *drag_anchor = None;
+            Vec2::ZERO
+        }
+    } else {
+        *drag_anchor = None;
+        Vec2::ZERO
+    };
+    if drag_delta != Vec2::ZERO {
+        follow.enabled = false;
+        let extent = production_camera_extent(scene.profile_id);
+        let window_height = window.height();
+        for (mut camera, projection) in &mut cameras {
+            let scale = match projection {
+                Projection::Orthographic(p) => p.scale,
+                _ => 1.0,
+            };
+            let right = camera.rotation * Vec3::X;
+            let forward = camera.rotation * Vec3::NEG_Z;
+            let right = Vec3::new(right.x, 0.0, right.z).normalize_or_zero();
+            let forward = Vec3::new(forward.x, 0.0, forward.z).normalize_or_zero();
+            camera.translation +=
+                drag_pan_world_delta(drag_delta, window_height, extent, scale, right, forward);
+        }
+        return;
+    }
     let keys = Vec2::new(
         f32::from(keyboard.pressed(KeyCode::ArrowRight))
             - f32::from(keyboard.pressed(KeyCode::ArrowLeft)),
@@ -388,6 +450,30 @@ mod tests {
         assert_eq!(
             camera_pan_axis(Vec2::ZERO, Some(Vec2::new(-100.0, 200.0)), size, true),
             Vec2::ZERO
+        );
+    }
+
+    #[test]
+    fn middle_mouse_drag_pan_scales_world_motion_to_viewport_and_ignores_non_finite_samples() {
+        let delta = drag_pan_world_delta(
+            Vec2::new(100.0, -50.0),
+            600.0,
+            30.0,
+            2.0,
+            Vec3::X,
+            Vec3::NEG_Z,
+        );
+        // 60 world units across 600px => 0.1 world units per pixel.
+        // Dragging right (+100x) pulls the world right by moving the camera left (-10x);
+        // dragging up (-50y) moves the camera backward along -forward (+5z).
+        assert!((delta - Vec3::new(-10.0, 0.0, 5.0)).length() < 1e-5);
+        assert_eq!(
+            drag_pan_world_delta(Vec2::NAN, 600.0, 30.0, 1.0, Vec3::X, Vec3::NEG_Z),
+            Vec3::ZERO
+        );
+        assert_eq!(
+            drag_pan_world_delta(Vec2::ONE, 0.0, 30.0, 1.0, Vec3::X, Vec3::NEG_Z),
+            Vec3::ZERO
         );
     }
 }

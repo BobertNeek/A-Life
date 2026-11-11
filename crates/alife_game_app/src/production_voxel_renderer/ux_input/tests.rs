@@ -280,3 +280,35 @@ fn same_frame_quick_taps_and_mixed_fresh_repeated_keys_toggle_once() {
         assert_eq!(app.world().resource::<Playback>().toggles, 1);
     }
 }
+
+#[test]
+fn food_move_helpers_accept_hovered_food_and_hovered_ground_destination() {
+    let food_tile = VoxelTileCoord::new(2, 3);
+    let dest_tile = VoxelTileCoord::new(9, 10);
+    let food_ref = StableVoxelObjectRef {
+        kind: StableVoxelRefKind::Resource,
+        stable_id: Some(WorldEntityId(55)),
+        chunk: VoxelChunkCoord::for_tile(16, food_tile),
+        tile: Some(food_tile),
+    };
+    let ground_ref = StableVoxelObjectRef {
+        kind: StableVoxelRefKind::Tile,
+        stable_id: None,
+        chunk: VoxelChunkCoord::for_tile(16, dest_tile),
+        tile: Some(dest_tile),
+    };
+    let selection = Fvr03ProductionVoxelSelectionResource {
+        selected: None,
+        hovered: Some(food_ref),
+    };
+    assert_eq!(
+        food_move_source_candidates(&selection),
+        [None, Some(WorldEntityId(55))]
+    );
+
+    let dest_selection = Fvr03ProductionVoxelSelectionResource {
+        selected: Some(food_ref),
+        hovered: Some(ground_ref),
+    };
+    assert_eq!(food_move_destination_tile(&dest_selection), Some(dest_tile));
+}

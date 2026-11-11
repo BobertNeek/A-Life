@@ -946,7 +946,12 @@ pub(super) fn sync(world: &mut World) {
         .resource::<Fvr03ProductionVoxelSelectionResource>()
         .selected
         .filter(|r| r.kind == StableVoxelRefKind::Creature)
-        .and_then(|r| r.stable_id);
+        .and_then(|r| r.stable_id)
+        .or_else(|| {
+            world
+                .get_resource::<Fvr04ProductionCreatureFollowResource>()
+                .and_then(|f| f.target_stable_id)
+        });
     let readout = selected
         .filter(|_| !debug)
         .map(|stable_id| selected_readout(world, stable_id));

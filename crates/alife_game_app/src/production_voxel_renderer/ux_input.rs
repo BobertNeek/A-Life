@@ -265,9 +265,15 @@ pub(super) fn handle_fvr05_production_ux_input(
         .filter(|a| *a != care_dock::Action::Speech)
     {
         if care_dock::requested(action, pointer_action, &keyboard, ux.debug_mode) {
-            let evidence = care_dock::dispatch(
+            let target_selection = care_dock::resolve_live_care_selection(
                 action,
                 selection.selected,
+                selection.hovered,
+                follow.target_stable_id,
+            );
+            let evidence = care_dock::dispatch(
+                action,
+                target_selection,
                 &mut ux,
                 #[cfg(feature = "gpu-runtime")]
                 gpu_runtime.as_deref_mut().map(|r| &mut r.runtime),
@@ -340,6 +346,33 @@ pub(super) fn handle_fvr05_production_ux_input(
     }
 }
 
+#[cfg(any(feature = "gpu-runtime", test))]
+fn food_move_source_candidates(
+    selection: &Fvr03ProductionVoxelSelectionResource,
+) -> [Option<WorldEntityId>; 2] {
+    [selection.selected, selection.hovered].map(|candidate| {
+        candidate
+            .filter(|r| r.kind == StableVoxelRefKind::Resource)
+            .and_then(|r| r.stable_id)
+    })
+}
+
+#[cfg(any(feature = "gpu-runtime", test))]
+fn food_move_destination_tile(
+    selection: &Fvr03ProductionVoxelSelectionResource,
+) -> Option<VoxelTileCoord> {
+    selection
+        .hovered
+        .filter(|hovered| hovered.kind == StableVoxelRefKind::Tile)
+        .and_then(|hovered| hovered.tile)
+        .or_else(|| {
+            selection
+                .selected
+                .filter(|selected| selected.kind == StableVoxelRefKind::Tile)
+                .and_then(|selected| selected.tile)
+        })
+}
+
 #[cfg(feature = "gpu-runtime")]
 fn choose_or_move_food(
     selection: &Fvr03ProductionVoxelSelectionResource,
@@ -348,11 +381,10 @@ fn choose_or_move_food(
     ux: &mut Fvr05ProductionUxStateResource,
 ) {
     let Some(source) = ux.pending_food_move else {
-        let source = selection
-            .selected
-            .filter(|selected| selected.kind == StableVoxelRefKind::Resource)
-            .and_then(|selected| selected.stable_id)
-            .filter(|id| {
+        let source = food_move_source_candidates(selection)
+            .into_iter()
+            .flatten()
+            .find(|id| {
                 runtime.world().entity(*id).is_some_and(|object| {
                     object.kind == WorldObjectKind::Food
                         && !object.consumed
@@ -369,11 +401,7 @@ fn choose_or_move_food(
         }
         return;
     };
-    let Some(tile) = selection
-        .selected
-        .filter(|selected| selected.kind == StableVoxelRefKind::Tile)
-        .and_then(|selected| selected.tile)
-    else {
+    let Some(tile) = food_move_destination_tile(selection) else {
         ux.last_error = Some("select ground for food move".to_string());
         ux.last_action = "Food move needs a destination".to_string();
         return;

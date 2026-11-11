@@ -43,11 +43,43 @@ pub(super) struct HandInteraction {
     pub held: Option<WorldEntityId>,
     release_until: f64,
     pub position: Option<Vec3>,
+    last_tile_click: Option<(VoxelTileCoord, f64)>,
+    last_pet_at: f64,
 }
 #[derive(Component)]
 pub(super) struct GodHand;
 #[derive(Component)]
 struct HandSource(Handle<Gltf>);
+
+fn hold_activation_delay_secs(kind: StableVoxelRefKind) -> f64 {
+    match kind {
+        StableVoxelRefKind::Resource => 0.08,
+        _ => 0.25,
+    }
+}
+
+fn should_recenter_camera_on_click(
+    hovered: Option<StableVoxelObjectRef>,
+    now: f64,
+    last_tile_click: &mut Option<(VoxelTileCoord, f64)>,
+) -> bool {
+    let Some(tile) = hovered
+        .filter(|s| s.kind == StableVoxelRefKind::Tile)
+        .and_then(|s| s.tile)
+    else {
+        *last_tile_click = None;
+        return false;
+    };
+    let is_double_click = last_tile_click
+        .is_some_and(|(prev_tile, prev_at)| prev_tile == tile && (now - prev_at).abs() <= 0.35);
+    if is_double_click {
+        *last_tile_click = None;
+        true
+    } else {
+        *last_tile_click = Some((tile, now));
+        false
+    }
+}
 
 fn grab_intent_target(
     hovered: Option<StableVoxelObjectRef>,
@@ -193,9 +225,14 @@ pub(super) fn input(
             .hovered
             .filter(|s| s.kind == StableVoxelRefKind::Creature)
         {
+            hand.last_tile_click = None;
             follow.target_stable_id = s.stable_id;
             follow.enabled = true;
-        } else if selection.hovered.is_some() {
+        } else if should_recenter_camera_on_click(
+            selection.hovered,
+            now,
+            &mut hand.last_tile_click,
+        ) {
             follow.enabled = false;
             if let (Some(target), Some(terrain)) = (hand.ground, terrain.as_ref()) {
                 for mut camera in &mut cameras {
@@ -225,7 +262,7 @@ pub(super) fn input(
             }
             hand.pressed = None;
         } else if let Some((target, started, _)) = hand.pressed {
-            if hand.held.is_none() && now - started >= 0.25 {
+            if hand.held.is_none() && now - started >= hold_activation_delay_secs(target.kind) {
                 if let Some(id) = target.stable_id.filter(|_| {
                     matches!(
                         target.kind,
@@ -234,10 +271,45 @@ pub(super) fn input(
                 }) {
                     if runtime.runtime.begin_player_hold(id).is_ok() {
                         hand.held = Some(id);
-                        follow.enabled = false;
+                        if target.kind == StableVoxelRefKind::Creature {
+                            follow.enabled = false;
+                        }
                     }
                 }
                 hand.pressed = None;
+            }
+        }
+        if window.focused
+            && hand.held.is_none()
+            && mouse.pressed(MouseButton::Right)
+            && now - hand.last_pet_at >= 0.45
+        {
+            if let Some(hovered_creature) = selection
+                .hovered
+                .filter(|s| s.kind == StableVoxelRefKind::Creature)
+            {
+                if let Some(id) = hovered_creature.stable_id {
+                    let target = runtime
+                        .runtime
+                        .world()
+                        .entity(id)
+                        .filter(|o| o.kind == WorldObjectKind::Agent)
+                        .and_then(|o| o.organism_id.map(|org| (org, o.position)));
+                    if let Some((organism, source)) = target {
+                        if runtime
+                            .runtime
+                            .provide_player_care(organism, source, true)
+                            .is_ok()
+                        {
+                            hand.last_pet_at = now;
+                            hand.release_until = now + 0.25;
+                            follow.target_stable_id = Some(id);
+                            if let Some(frame) = frame.as_deref_mut() {
+                                frame.refresh_world_objects(runtime.runtime.world());
+                            }
+                        }
+                    }
+                }
             }
         }
         if hand.held.is_some() {
@@ -862,5 +934,52 @@ mod tests {
             assert!((3.0 * pointer_scale(extent, false) / extent - 0.125).abs() < 0.0001);
             assert_eq!(pointer_scale(extent, true), 1.0);
         }
+    }
+
+    #[test]
+    fn single_clicks_on_ground_or_resources_do_not_teleport_camera_until_double_click() {
+        let tile_a = VoxelTileCoord::new(4, 7);
+        let tile_b = VoxelTileCoord::new(5, 7);
+        let ref_tile_a = StableVoxelObjectRef {
+            kind: StableVoxelRefKind::Tile,
+            stable_id: None,
+            chunk: VoxelChunkCoord::for_tile(16, tile_a),
+            tile: Some(tile_a),
+        };
+        let ref_tile_b = StableVoxelObjectRef {
+            kind: StableVoxelRefKind::Tile,
+            stable_id: None,
+            chunk: VoxelChunkCoord::for_tile(16, tile_b),
+            tile: Some(tile_b),
+        };
+        let ref_food = target(StableVoxelRefKind::Resource, Some(WorldEntityId(9)));
+        let mut last = None;
+
+        // Single click on ground records the tile without recentering.
+        assert!(!should_recenter_camera_on_click(Some(ref_tile_a), 1.0, &mut last));
+        assert_eq!(last, Some((tile_a, 1.0)));
+
+        // Clicking a resource clears the double-click chain without recentering.
+        assert!(!should_recenter_camera_on_click(Some(ref_food), 1.1, &mut last));
+        assert_eq!(last, None);
+
+        // Clicking two different tiles rapidly does not recenter.
+        assert!(!should_recenter_camera_on_click(Some(ref_tile_a), 2.0, &mut last));
+        assert!(!should_recenter_camera_on_click(Some(ref_tile_b), 2.15, &mut last));
+        assert_eq!(last, Some((tile_b, 2.15)));
+
+        // Double-clicking the same tile within 0.35s recenters and consumes the state.
+        assert!(should_recenter_camera_on_click(Some(ref_tile_b), 2.40, &mut last));
+        assert_eq!(last, None);
+    }
+
+    #[test]
+    fn resource_pickup_activates_snappier_than_creature_lift() {
+        assert!(
+            hold_activation_delay_secs(StableVoxelRefKind::Resource)
+                < hold_activation_delay_secs(StableVoxelRefKind::Creature)
+        );
+        assert_eq!(hold_activation_delay_secs(StableVoxelRefKind::Resource), 0.08);
+        assert_eq!(hold_activation_delay_secs(StableVoxelRefKind::Creature), 0.25);
     }
 }

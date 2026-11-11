@@ -526,6 +526,45 @@ fn food_tile_preserves_valid_object_reference_with_tile_and_rejects_invalid_refs
     assert_eq!(food_tile(Some(chunk)), None);
 }
 #[test]
+fn resolve_live_care_selection_preserves_active_creature_and_cursor_ground_food_placement() {
+    let creature_tile = VoxelTileCoord::new(2, 3);
+    let ground_tile = VoxelTileCoord::new(8, 9);
+    let creature = StableVoxelObjectRef {
+        kind: StableVoxelRefKind::Creature,
+        stable_id: Some(WorldEntityId(11)),
+        chunk: VoxelChunkCoord::for_tile(16, creature_tile),
+        tile: Some(creature_tile),
+    };
+    let ground = StableVoxelObjectRef {
+        kind: StableVoxelRefKind::Tile,
+        stable_id: None,
+        chunk: VoxelChunkCoord::for_tile(16, ground_tile),
+        tile: Some(ground_tile),
+    };
+    // Pointing at ground while a creature is selected places food at the hovered ground tile.
+    assert_eq!(
+        resolve_live_care_selection(
+            Action::Food,
+            Some(creature),
+            Some(ground),
+            Some(WorldEntityId(11))
+        ),
+        Some(ground)
+    );
+    // Clicking ground to place food does not lose active-creature targeting for Touch/Toy/Praise.
+    for action in [Action::Touch, Action::Toy, Action::Praise] {
+        let resolved = resolve_live_care_selection(
+            action,
+            Some(ground),
+            Some(ground),
+            Some(WorldEntityId(11)),
+        )
+        .unwrap();
+        assert_eq!(resolved.kind, StableVoxelRefKind::Creature);
+        assert_eq!(resolved.stable_id, Some(WorldEntityId(11)));
+    }
+}
+#[test]
 fn care_target_uses_current_living_canonical_world_object_position() {
     let mut world = authoritative_world();
     let stable = world.entity_id("agent").unwrap();

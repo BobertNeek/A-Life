@@ -429,6 +429,49 @@ pub(super) fn world_input_allowed(state: Option<Res<State>>) -> bool {
 pub(super) fn food_tile(selected: Option<StableVoxelObjectRef>) -> Option<VoxelTileCoord> {
     selected.and_then(|s| s.is_stable().then_some(s.tile).flatten())
 }
+
+/// Resolves the effective selection for a live player care action so that:
+/// - Pointing at a ground tile (`hovered`) and pressing `E` places food immediately without
+///   requiring a prior ground left-click, even while a creature is selected.
+/// - Touching (`C`), offering a toy (`J`), or praising (`K`) continues targeting the active
+///   followed creature (`follow_target`) or hovered creature even after the player clicks ground
+///   or loose food.
+pub(super) fn resolve_live_care_selection(
+    action: Action,
+    selected: Option<StableVoxelObjectRef>,
+    hovered: Option<StableVoxelObjectRef>,
+    follow_target: Option<WorldEntityId>,
+) -> Option<StableVoxelObjectRef> {
+    if action == Action::Food {
+        if selected.is_none_or(|s| s.kind == StableVoxelRefKind::Creature) {
+            if let Some(h) = hovered.filter(|h| {
+                matches!(
+                    h.kind,
+                    StableVoxelRefKind::Tile | StableVoxelRefKind::Resource
+                ) && food_tile(Some(*h)).is_some()
+            }) {
+                return Some(h);
+            }
+        }
+        return selected
+            .filter(|s| food_tile(Some(*s)).is_some())
+            .or_else(|| hovered.filter(|h| food_tile(Some(*h)).is_some()));
+    }
+    if selected.is_some_and(|s| s.kind == StableVoxelRefKind::Creature) {
+        return selected;
+    }
+    if hovered.is_some_and(|h| h.kind == StableVoxelRefKind::Creature) {
+        return hovered;
+    }
+    follow_target
+        .filter(|id| id.0 != 0)
+        .map(|id| StableVoxelObjectRef {
+            kind: StableVoxelRefKind::Creature,
+            stable_id: Some(id),
+            chunk: VoxelChunkCoord::new(0, 0),
+            tile: None,
+        })
+}
 #[cfg(any(feature = "gpu-runtime", test))]
 fn care_target(
     world: &alife_world::HeadlessWorld,
@@ -614,9 +657,16 @@ pub(super) fn occupied_top(world: &mut World, size: Vec2) -> f32 {
     top
 }
 pub(super) fn sync(world: &mut World) {
-    let selected = world
+    let selection = world
         .resource::<Fvr03ProductionVoxelSelectionResource>()
-        .selected;
+        .clone();
+    let selected = selection.selected;
+    #[cfg(feature = "gpu-runtime")]
+    let hovered = selection.hovered;
+    #[cfg(feature = "gpu-runtime")]
+    let follow_target = world
+        .get_resource::<Fvr04ProductionCreatureFollowResource>()
+        .and_then(|f| f.target_stable_id);
     world.resource_mut::<State>().observe_selection(selected);
     let ux = world.resource::<Fvr05ProductionUxStateResource>();
     let debug = ux.debug_mode;
@@ -648,17 +698,20 @@ pub(super) fn sync(world: &mut World) {
     let availability = world
         .get_non_send_resource::<ProductionGpuBrainRuntimeResource>()
         .map(|r| {
+            let food_sel = resolve_live_care_selection(Action::Food, selected, hovered, follow_target);
+            let care_sel = resolve_live_care_selection(Action::Touch, selected, hovered, follow_target);
+            let has_care_target = care_target(r.runtime.world(), care_sel).is_some();
             [
-                food_tile(selected).is_some(),
-                care_target(r.runtime.world(), selected).is_some(),
-                care_target(r.runtime.world(), selected).is_some()
+                food_tile(food_sel).is_some(),
+                has_care_target,
+                has_care_target
                     && !r
                         .runtime
                         .world()
                         .entity_id("player-plaything")
                         .and_then(|id| r.runtime.world().entity(id))
                         .is_some_and(|o| o.carried_by.is_some()),
-                care_target(r.runtime.world(), selected).is_some(),
+                has_care_target,
                 world.contains_resource::<ProductionConversationLineageUiState>(),
             ]
         })
