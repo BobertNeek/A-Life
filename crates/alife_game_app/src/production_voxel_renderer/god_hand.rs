@@ -286,6 +286,8 @@ pub(super) fn input(
         NonSendMut<ProductionGpuBrainRuntimeResource>,
     >,
     mut frame: Option<ResMut<LiveBrainPresentationFrameResource>>,
+    #[cfg(feature = "gpu-runtime")] mut ux: Option<ResMut<Fvr05ProductionUxStateResource>>,
+    #[cfg(feature = "gpu-runtime")] mut dock: Option<ResMut<care_dock::State>>,
     terrain: Option<Res<creature_grounding::SelectedTerrain>>,
     #[cfg(feature = "gpu-runtime")] surface: Res<creature_grounding::RenderedTerrainSurface>,
     creatures: Query<
@@ -414,6 +416,27 @@ pub(super) fn input(
                             follow.target_stable_id = Some(id);
                             if selection.selected.and_then(|s| s.stable_id) != Some(id) {
                                 selection.selected = Some(hovered_creature);
+                            }
+                            if let Some(ux) = ux.as_deref_mut() {
+                                ux.last_error = None;
+                                ux.last_action =
+                                    "Petted creature; gentle touch and praise queued".to_string();
+                            }
+                            if let Some(dock) = dock.as_deref_mut() {
+                                // Sync dock selection first so ux_input preserves these badges.
+                                dock.observe_selection(selection.selected);
+                                if touched {
+                                    dock.record(
+                                        care_dock::Action::Touch,
+                                        care_dock::Evidence::Queued,
+                                    );
+                                }
+                                if praised {
+                                    dock.record(
+                                        care_dock::Action::Praise,
+                                        care_dock::Evidence::Queued,
+                                    );
+                                }
                             }
                             if let Some(frame) = frame.as_deref_mut() {
                                 frame.refresh_world_objects(runtime.runtime.world());

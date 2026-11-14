@@ -120,6 +120,7 @@ pub(super) fn pan_camera(
         (&mut Transform, &Projection),
         With<Fvr03ProductionVoxelCamera>,
     >,
+    ux: Option<Res<Fvr05ProductionUxStateResource>>,
     #[cfg(feature = "gpu-runtime")] conversation: Option<
         Res<crate::ProductionConversationLineageUiState>,
     >,
@@ -132,6 +133,7 @@ pub(super) fn pan_camera(
         *drag_anchor = None;
         return;
     }
+    let player_mode = ux.as_ref().is_none_or(|state| !state.debug_mode);
     // A snap wins over a cursor left resting at an edge for this frame.
     if [
         KeyCode::Home,
@@ -142,6 +144,8 @@ pub(super) fn pan_camera(
     ]
     .into_iter()
     .any(|key| keyboard.just_pressed(key))
+        || (player_mode
+            && (keyboard.just_pressed(KeyCode::Tab) || keyboard.just_pressed(KeyCode::KeyN)))
     {
         *drag_anchor = None;
         return;

@@ -312,3 +312,24 @@ fn food_move_helpers_accept_hovered_food_and_hovered_ground_destination() {
     };
     assert_eq!(food_move_destination_tile(&dest_selection), Some(dest_tile));
 }
+
+#[test]
+fn food_move_destination_sidesteps_blocked_obstacle_tile() {
+    let dest_tile = VoxelTileCoord::new(9, 10);
+    let world = alife_world::HeadlessScenarioBuilder::new(71)
+        .obstacle("boulder", Vec3f::new(9.5, 10.5, 0.0), 0.9)
+        .build()
+        .unwrap();
+    let dest_selection = Fvr03ProductionVoxelSelectionResource {
+        selected: None,
+        hovered: Some(StableVoxelObjectRef {
+            kind: StableVoxelRefKind::Tile,
+            stable_id: None,
+            chunk: VoxelChunkCoord::for_tile(16, dest_tile),
+            tile: Some(dest_tile),
+        }),
+    };
+    assert_eq!(food_move_destination_tile(&dest_selection), Some(dest_tile));
+    let resolved = super::super::care_dock::nearest_walkable_food_tile(&world, dest_tile);
+    assert_ne!(resolved, dest_tile);
+}

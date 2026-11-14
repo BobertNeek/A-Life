@@ -505,7 +505,7 @@ fn is_walkable_unblocked_food_tile(
 }
 
 #[cfg(any(feature = "gpu-runtime", test))]
-fn nearest_walkable_food_tile(
+pub(super) fn nearest_walkable_food_tile(
     world: &alife_world::HeadlessWorld,
     tile: VoxelTileCoord,
 ) -> VoxelTileCoord {

@@ -415,6 +415,7 @@ fn choose_or_move_food(
         ux.last_action = "Food move needs a destination".to_string();
         return;
     };
+    let tile = care_dock::nearest_walkable_food_tile(runtime.world(), tile);
     let position = if runtime.world().terrain().is_some() {
         Vec3f::new(tile.x as f32 + 0.5, 0.0, tile.z as f32 + 0.5)
     } else {
