@@ -585,15 +585,25 @@ fn resolve_live_care_selection_preserves_active_creature_and_cursor_ground_food_
     )
     .unwrap();
     assert_eq!(live_food.tile, Some(VoxelTileCoord::new(14, 19)));
-    let follow_only_food = resolve_live_care_selection_in_world(
+    let follow_only_food =
+        resolve_live_care_selection_in_world(Action::Food, None, None, Some(stable), Some(&world))
+            .unwrap();
+    assert_eq!(follow_only_food.tile, Some(VoxelTileCoord::new(14, 19)));
+
+    // When the creature has walked past the center of its tile (e.g. x=14.85 facing +X),
+    // placing food targets the tile in front of its gaze (15, 19) rather than behind its back.
+    world
+        .editor_move_object(stable, Vec3f::new(14.85, 19.5, 0.0))
+        .unwrap();
+    let ahead_food = resolve_live_care_selection_in_world(
         Action::Food,
-        None,
+        Some(stale_creature),
         None,
         Some(stable),
         Some(&world),
     )
     .unwrap();
-    assert_eq!(follow_only_food.tile, Some(VoxelTileCoord::new(14, 19)));
+    assert_eq!(ahead_food.tile, Some(VoxelTileCoord::new(15, 19)));
 }
 #[test]
 fn care_target_uses_current_living_canonical_world_object_position() {

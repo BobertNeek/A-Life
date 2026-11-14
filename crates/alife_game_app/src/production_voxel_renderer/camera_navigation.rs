@@ -150,8 +150,10 @@ pub(super) fn pan_camera(
         *drag_anchor = None;
         return;
     };
-    let middle_dragging =
-        window.focused && mouse.as_ref().is_some_and(|m| m.pressed(MouseButton::Middle));
+    let middle_dragging = window.focused
+        && mouse
+            .as_ref()
+            .is_some_and(|m| m.pressed(MouseButton::Middle));
     let drag_delta = if middle_dragging {
         if let Some(cursor) = window.cursor_position() {
             let delta = drag_anchor.map_or(Vec2::ZERO, |prev| cursor - prev);

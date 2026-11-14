@@ -45,6 +45,8 @@ pub(super) struct HandInteraction {
     pub position: Option<Vec3>,
     last_tile_click: Option<(VoxelTileCoord, f64)>,
     last_pet_at: f64,
+    /// Camera follow was active when this creature was lifted; resume it on a natural drop.
+    resume_follow_after_drop: bool,
 }
 #[derive(Component)]
 pub(super) struct GodHand;
@@ -184,6 +186,90 @@ fn contact_id(hand: &HandInteraction) -> Option<WorldEntityId> {
         .or_else(|| hand.pressed.and_then(|(target, _, _)| target.stable_id))
 }
 
+#[cfg(any(feature = "gpu-runtime", test))]
+/// Ring radii (metres) searched around the cursor when the exact carry point is unsupported.
+const HOLD_SLIDE_RADII: [f32; 4] = [0.45, 0.9, 1.5, 2.2];
+
+#[cfg(any(feature = "gpu-runtime", test))]
+/// Ordered ground points for carrying an object toward `desired`.
+///
+/// The exact cursor point is tried first. When it lies on a boulder, shoreline, or steep bank
+/// the world rejects it, so nearby rings are searched starting from the side facing the
+/// object's current carry position (`current`). The held creature or food therefore slides
+/// along the obstacle boundary under the hand instead of freezing on the far side of it.
+/// The world remains the only authority that accepts or rejects each candidate.
+fn hold_slide_candidates(
+    desired: Vec3f,
+    current: Option<Vec3f>,
+    terrain_bound: bool,
+) -> Vec<Vec3f> {
+    use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
+    let lateral = |p: Vec3f| if terrain_bound { p.z } else { p.y };
+    let at = |dx: f32, dl: f32| {
+        if terrain_bound {
+            Vec3f::new(desired.x + dx, desired.y, desired.z + dl)
+        } else {
+            Vec3f::new(desired.x + dx, desired.y + dl, desired.z)
+        }
+    };
+    let toward_current = current
+        .map(|c| (lateral(c) - lateral(desired), c.x - desired.x))
+        .filter(|(dl, dx)| dl.hypot(*dx) > 1.0e-4)
+        .map_or(0.0, |(dl, dx)| dl.atan2(dx));
+    let mut candidates = Vec::with_capacity(1 + HOLD_SLIDE_RADII.len() * 8);
+    candidates.push(desired);
+    for radius in HOLD_SLIDE_RADII {
+        for offset in [
+            0.0,
+            FRAC_PI_4,
+            -FRAC_PI_4,
+            FRAC_PI_2,
+            -FRAC_PI_2,
+            3.0 * FRAC_PI_4,
+            -3.0 * FRAC_PI_4,
+            PI,
+        ] {
+            let angle = toward_current + offset;
+            candidates.push(at(radius * angle.cos(), radius * angle.sin()));
+        }
+    }
+    candidates
+}
+
+#[cfg(any(feature = "gpu-runtime", test))]
+/// Moves the current player hold to the first world-accepted slide candidate.
+/// Returns the accepted ground point, or `None` when the hold stays where it was.
+fn slide_player_hold(
+    desired: Vec3f,
+    current: Option<Vec3f>,
+    terrain_bound: bool,
+    mut try_move: impl FnMut(Vec3f) -> bool,
+) -> Option<Vec3f> {
+    hold_slide_candidates(desired, current, terrain_bound)
+        .into_iter()
+        .find(|candidate| try_move(*candidate))
+}
+
+#[cfg(any(feature = "gpu-runtime", test))]
+/// Live selection reference for a creature after it has been set down, so the HUD,
+/// care dock, and speech target the creature at its landing tile.
+fn dropped_creature_selection(
+    id: WorldEntityId,
+    ground: Vec3f,
+    terrain_bound: bool,
+) -> StableVoxelObjectRef {
+    let tile = VoxelTileCoord::new(
+        ground.x.floor() as i32,
+        if terrain_bound { ground.z } else { ground.y }.floor() as i32,
+    );
+    StableVoxelObjectRef {
+        kind: StableVoxelRefKind::Creature,
+        stable_id: Some(id),
+        chunk: VoxelChunkCoord::for_tile(16, tile),
+        tile: Some(tile),
+    }
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "Bevy injects independent ECS system parameters."
@@ -194,7 +280,7 @@ pub(super) fn input(
     keyboard: Res<ButtonInput<KeyCode>>,
     windows: Query<&Window, With<PrimaryWindow>>,
     mut hand: ResMut<HandInteraction>,
-    selection: Res<Fvr03ProductionVoxelSelectionResource>,
+    mut selection: ResMut<Fvr03ProductionVoxelSelectionResource>,
     mut follow: ResMut<Fvr04ProductionCreatureFollowResource>,
     #[cfg(feature = "gpu-runtime")] mut runtime: Option<
         NonSendMut<ProductionGpuBrainRuntimeResource>,
@@ -228,11 +314,8 @@ pub(super) fn input(
             hand.last_tile_click = None;
             follow.target_stable_id = s.stable_id;
             follow.enabled = true;
-        } else if should_recenter_camera_on_click(
-            selection.hovered,
-            now,
-            &mut hand.last_tile_click,
-        ) {
+        } else if should_recenter_camera_on_click(selection.hovered, now, &mut hand.last_tile_click)
+        {
             follow.enabled = false;
             if let (Some(target), Some(terrain)) = (hand.ground, terrain.as_ref()) {
                 for mut camera in &mut cameras {
@@ -254,7 +337,27 @@ pub(super) fn input(
         if cancel {
             if hand.held.take().is_some() || runtime.runtime.world().player_held_object().is_some()
             {
-                let _ = runtime.runtime.release_player_hold();
+                // A deliberate drop (button released in a focused window) keeps the creature in
+                // the player's attention, as in Black & White: the HUD, care dock, and speech stay
+                // on it at its landing tile, and the camera resumes following it.
+                let natural_drop = window.focused && !keyboard.just_pressed(KeyCode::Escape);
+                let resume_follow = std::mem::take(&mut hand.resume_follow_after_drop);
+                if let Ok(Some(released)) = runtime.runtime.release_player_hold() {
+                    let world = runtime.runtime.world();
+                    let terrain_bound = world.terrain().is_some();
+                    let landed = world
+                        .entity(released)
+                        .filter(|o| o.kind == WorldObjectKind::Agent && o.organism_id.is_some())
+                        .map(|o| o.position);
+                    if let (true, Some(ground)) = (natural_drop, landed) {
+                        selection.selected =
+                            Some(dropped_creature_selection(released, ground, terrain_bound));
+                        follow.target_stable_id = Some(released);
+                        if resume_follow {
+                            follow.enabled = true;
+                        }
+                    }
+                }
                 if let Some(frame) = frame.as_deref_mut() {
                     frame.refresh_world_objects(runtime.runtime.world());
                 }
@@ -272,6 +375,8 @@ pub(super) fn input(
                     if runtime.runtime.begin_player_hold(id).is_ok() {
                         hand.held = Some(id);
                         if target.kind == StableVoxelRefKind::Creature {
+                            hand.resume_follow_after_drop =
+                                follow.enabled && follow.target_stable_id == Some(id);
                             follow.enabled = false;
                         }
                     }
@@ -279,11 +384,8 @@ pub(super) fn input(
                 hand.pressed = None;
             }
         }
-        if window.focused
-            && hand.held.is_none()
-            && mouse.pressed(MouseButton::Right)
-            && now - hand.last_pet_at >= 0.45
-        {
+        let petting = window.focused && hand.held.is_none() && mouse.pressed(MouseButton::Right);
+        if petting && now - hand.last_pet_at >= 0.45 {
             if let Some(hovered_creature) = selection
                 .hovered
                 .filter(|s| s.kind == StableVoxelRefKind::Creature)
@@ -296,14 +398,23 @@ pub(super) fn input(
                         .filter(|o| o.kind == WorldObjectKind::Agent)
                         .and_then(|o| o.organism_id.map(|org| (org, o.position)));
                     if let Some((organism, source)) = target {
-                        if runtime
+                        // A stroke is gentle physical contact plus the player's approval
+                        // (Creatures' "tickle"); the world validates reach for each part.
+                        let touched = runtime
+                            .runtime
+                            .provide_player_care(organism, source, false)
+                            .is_ok();
+                        let praised = runtime
                             .runtime
                             .provide_player_care(organism, source, true)
-                            .is_ok()
-                        {
+                            .is_ok();
+                        if touched || praised {
                             hand.last_pet_at = now;
                             hand.release_until = now + 0.25;
                             follow.target_stable_id = Some(id);
+                            if selection.selected.and_then(|s| s.stable_id) != Some(id) {
+                                selection.selected = Some(hovered_creature);
+                            }
                             if let Some(frame) = frame.as_deref_mut() {
                                 frame.refresh_world_objects(runtime.runtime.world());
                             }
@@ -314,15 +425,31 @@ pub(super) fn input(
         }
         if hand.held.is_some() {
             if let Some(p) = hand.ground {
-                let ground = Vec3f::new(p.x, p.y, p.z);
-                let _ = runtime.runtime.move_player_hold(ground);
+                let desired = Vec3f::new(p.x, p.y, p.z);
+                let terrain_bound = runtime.runtime.world().terrain().is_some();
+                let current = hand
+                    .held
+                    .and_then(|id| runtime.runtime.world().entity(id))
+                    .map(|object| object.position);
+                let _ = slide_player_hold(desired, current, terrain_bound, |candidate| {
+                    runtime.runtime.move_player_hold(candidate).is_ok()
+                });
             }
             if let Some(frame) = frame.as_deref_mut() {
                 frame.refresh_world_objects(runtime.runtime.world());
             }
         }
-        // Pending Grab and Carry contact the same canonical creature/object.
-        if let Some(id) = contact_id(&hand) {
+        // Pending Grab and Carry contact the same canonical creature/object; an active stroke
+        // rests the hand on the creature being petted instead of the ground behind it.
+        let stroked = if petting {
+            selection
+                .hovered
+                .filter(|s| s.kind == StableVoxelRefKind::Creature)
+                .and_then(|s| s.stable_id)
+        } else {
+            None
+        };
+        if let Some(id) = contact_id(&hand).or(stroked) {
             hand.position = runtime.runtime.world().entity(id).map(|object| {
                 let scale = creatures
                     .iter()
@@ -343,6 +470,7 @@ pub(super) fn input(
     {
         hand.position = hand.ground.map(|p| p + Vec3::Y * 1.0);
         let _ = &mut frame;
+        let _ = &mut selection;
     }
 }
 
@@ -444,15 +572,12 @@ pub(super) fn highlight(
             *v = Visibility::Hidden;
         }
     }
-    let selected = selection
-        .selected
-        .and_then(|s| s.stable_id)
-        .or_else(|| {
-            follow
-                .as_ref()
-                .filter(|f| f.enabled)
-                .and_then(|f| f.target_stable_id)
-        });
+    let selected = selection.selected.and_then(|s| s.stable_id).or_else(|| {
+        follow
+            .as_ref()
+            .filter(|f| f.enabled)
+            .and_then(|f| f.target_stable_id)
+    });
     let target = roots
         .iter()
         .find(|(_, r)| Some(r.stable_id) == selected)
@@ -965,20 +1090,40 @@ mod tests {
         let mut last = None;
 
         // Single click on ground records the tile without recentering.
-        assert!(!should_recenter_camera_on_click(Some(ref_tile_a), 1.0, &mut last));
+        assert!(!should_recenter_camera_on_click(
+            Some(ref_tile_a),
+            1.0,
+            &mut last
+        ));
         assert_eq!(last, Some((tile_a, 1.0)));
 
         // Clicking a resource clears the double-click chain without recentering.
-        assert!(!should_recenter_camera_on_click(Some(ref_food), 1.1, &mut last));
+        assert!(!should_recenter_camera_on_click(
+            Some(ref_food),
+            1.1,
+            &mut last
+        ));
         assert_eq!(last, None);
 
         // Clicking two different tiles rapidly does not recenter.
-        assert!(!should_recenter_camera_on_click(Some(ref_tile_a), 2.0, &mut last));
-        assert!(!should_recenter_camera_on_click(Some(ref_tile_b), 2.15, &mut last));
+        assert!(!should_recenter_camera_on_click(
+            Some(ref_tile_a),
+            2.0,
+            &mut last
+        ));
+        assert!(!should_recenter_camera_on_click(
+            Some(ref_tile_b),
+            2.15,
+            &mut last
+        ));
         assert_eq!(last, Some((tile_b, 2.15)));
 
         // Double-clicking the same tile within 0.35s recenters and consumes the state.
-        assert!(should_recenter_camera_on_click(Some(ref_tile_b), 2.40, &mut last));
+        assert!(should_recenter_camera_on_click(
+            Some(ref_tile_b),
+            2.40,
+            &mut last
+        ));
         assert_eq!(last, None);
     }
 
@@ -988,7 +1133,59 @@ mod tests {
             hold_activation_delay_secs(StableVoxelRefKind::Resource)
                 < hold_activation_delay_secs(StableVoxelRefKind::Creature)
         );
-        assert_eq!(hold_activation_delay_secs(StableVoxelRefKind::Resource), 0.08);
-        assert_eq!(hold_activation_delay_secs(StableVoxelRefKind::Creature), 0.25);
+        assert_eq!(
+            hold_activation_delay_secs(StableVoxelRefKind::Resource),
+            0.08
+        );
+        assert_eq!(
+            hold_activation_delay_secs(StableVoxelRefKind::Creature),
+            0.25
+        );
+    }
+
+    #[test]
+    fn carried_objects_slide_around_rejected_points_toward_the_carry_side() {
+        let desired = Vec3f::new(10.0, 2.0, 10.0);
+        let candidates = hold_slide_candidates(desired, Some(Vec3f::new(7.0, 3.3, 10.0)), true);
+        assert_eq!(
+            candidates[0], desired,
+            "exact cursor point is always tried first"
+        );
+        assert_eq!(candidates.len(), 1 + HOLD_SLIDE_RADII.len() * 8);
+        // The first ring candidate faces the object's current (-X) side and stays on the ground plane.
+        assert!((candidates[1].x - (10.0 - HOLD_SLIDE_RADII[0])).abs() < 1.0e-4);
+        assert!((candidates[1].z - 10.0).abs() < 1.0e-4);
+        assert_eq!(candidates[1].y, 2.0);
+
+        // A boulder of radius 1.0 under the cursor: the hold slides to the nearest accepted point.
+        let accepted = slide_player_hold(desired, Some(Vec3f::new(7.0, 3.3, 10.0)), true, |p| {
+            (p.x - 10.0).hypot(p.z - 10.0) > 1.0
+        })
+        .unwrap();
+        assert!((accepted.x - (10.0 - HOLD_SLIDE_RADII[2])).abs() < 1.0e-4);
+        assert!((accepted.z - 10.0).abs() < 1.0e-4);
+
+        // Legacy flat worlds slide on the X/Y plane and keep Z untouched.
+        let flat = hold_slide_candidates(Vec3f::new(4.0, 6.0, 0.0), None, false);
+        assert!(flat.iter().all(|p| p.z == 0.0));
+        assert!(flat.iter().skip(1).any(|p| (p.y - 6.0).abs() > 0.1));
+
+        // Nothing accepted (e.g. open water everywhere): the hold stays where it was.
+        assert_eq!(slide_player_hold(desired, None, true, |_| false), None);
+    }
+
+    #[test]
+    fn dropped_creature_stays_selected_at_its_landing_tile() {
+        let id = WorldEntityId(42);
+        let terrain = dropped_creature_selection(id, Vec3f::new(12.7, 3.1, -4.2), true);
+        assert_eq!(terrain.kind, StableVoxelRefKind::Creature);
+        assert_eq!(terrain.stable_id, Some(id));
+        assert_eq!(terrain.tile, Some(VoxelTileCoord::new(12, -5)));
+        assert_eq!(
+            terrain.chunk,
+            VoxelChunkCoord::for_tile(16, VoxelTileCoord::new(12, -5))
+        );
+        let flat = dropped_creature_selection(id, Vec3f::new(3.2, 9.9, 0.0), false);
+        assert_eq!(flat.tile, Some(VoxelTileCoord::new(3, 9)));
     }
 }

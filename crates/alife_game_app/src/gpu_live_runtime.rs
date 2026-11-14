@@ -8147,9 +8147,13 @@ impl GpuLiveBrainRuntime {
             .filter(|record| record.lifecycle().is_alive())
             .and_then(|record| self.world.entity(record.world_entity_id()))
             .ok_or(ScaffoldContractError::InvalidId)?;
-        let mut position = object.position;
-        position.x += 1.5 * object.body_yaw.cos();
-        position.z += 1.5 * object.body_yaw.sin();
+        let position = resolve_accessible_play_position(
+            &self.world,
+            object.position,
+            1.5 * object.body_yaw.cos(),
+            1.5 * object.body_yaw.sin(),
+            0.3,
+        );
         let mut staged = self.world.clone();
         let toy = if let Some(id) = staged.entity_id("player-plaything") {
             let toy = staged.entity(id).ok_or(ScaffoldContractError::InvalidId)?;
@@ -8162,6 +8166,9 @@ impl GpuLiveBrainRuntime {
                 staged.editor_remove_object(id)?;
                 staged.spawn_toy("player-plaything", position, true)?
             } else if toy.kind == WorldObjectKind::Ball {
+                if staged.player_held_object() == Some(id) {
+                    let _ = staged.release_player_hold();
+                }
                 staged.editor_move_object(id, position)?;
                 id
             } else {
@@ -8172,7 +8179,8 @@ impl GpuLiveBrainRuntime {
         };
         // The activity toy has a persistent fixed location after placement.
         if staged.entity_id("player-activity-toy").is_none() {
-            let station_position = Vec3f::new(position.x + 1.5, position.y, position.z + 1.5);
+            let station_position =
+                resolve_accessible_play_position(&staged, position, 1.5, 1.5, 0.5);
             staged.spawn_toy("player-activity-toy", station_position, false)?;
         }
         self.world = staged;
@@ -10164,6 +10172,79 @@ fn validate_player_resource_position(
         return Err(ScaffoldContractError::ScalarOutOfRange);
     }
     Ok(())
+}
+
+/// Resolves an accessible, walkable, unblocked position for offering a plaything (`J` / Care Dock
+/// `Toy` button) so the ball or activity toy never spawns inside a boulder, underwater, or off the
+/// terrain edge where neither the creature nor the player's God Hand can reach it.
+fn resolve_accessible_play_position(
+    world: &HeadlessWorld,
+    origin: Vec3f,
+    default_dx: f32,
+    default_dz: f32,
+    clearance_radius: f32,
+) -> Vec3f {
+    // Terrain worlds are Y-up (ground plane X/Z); legacy flat worlds use the X/Y plane with Z = 0.
+    let terrain_bound = world.terrain().is_some();
+    let lateral = |position: Vec3f| {
+        if terrain_bound {
+            position.z
+        } else {
+            position.y
+        }
+    };
+    let offset = |dx: f32, dl: f32| {
+        if terrain_bound {
+            Vec3f::new(origin.x + dx, origin.y, origin.z + dl)
+        } else {
+            Vec3f::new(origin.x + dx, origin.y + dl, origin.z)
+        }
+    };
+    let snapshots = world.object_snapshots();
+    let is_valid = |candidate: Vec3f| -> bool {
+        if let Some(terrain) = world.terrain() {
+            if terrain.surface().height(candidate.x, candidate.z).is_none()
+                || !terrain.walkable(candidate.x, candidate.z)
+            {
+                return false;
+            }
+        }
+        !snapshots.iter().any(|obstacle| {
+            !obstacle.consumed
+                && matches!(
+                    obstacle.kind,
+                    WorldObjectKind::Obstacle | WorldObjectKind::Hazard
+                )
+                && (obstacle.position.x - candidate.x)
+                    .hypot(lateral(obstacle.position) - lateral(candidate))
+                    <= obstacle.radius + clearance_radius
+        })
+    };
+    let primary = offset(default_dx, default_dz);
+    if is_valid(primary) {
+        return primary;
+    }
+    let base_angle = default_dz.atan2(default_dx);
+    let angle_offsets = [
+        0.0_f32,
+        std::f32::consts::FRAC_PI_4,
+        -std::f32::consts::FRAC_PI_4,
+        std::f32::consts::FRAC_PI_2,
+        -std::f32::consts::FRAC_PI_2,
+        3.0 * std::f32::consts::FRAC_PI_4,
+        -3.0 * std::f32::consts::FRAC_PI_4,
+        std::f32::consts::PI,
+    ];
+    for radius in [1.5_f32, 1.0, 2.0, 2.5] {
+        for angle_offset in angle_offsets {
+            let angle = base_angle + angle_offset;
+            let candidate = offset(radius * angle.cos(), radius * angle.sin());
+            if is_valid(candidate) {
+                return candidate;
+            }
+        }
+    }
+    origin
 }
 
 fn move_food_in_world(
@@ -14461,6 +14542,28 @@ mod tests {
         assert!(runtime.take_presentation_retirements().is_empty());
         drop(runtime);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn resolve_accessible_play_position_preserves_open_ground_and_sidesteps_obstacles() {
+        // Legacy flat worlds use the X/Y ground plane with Z = 0.
+        let open_world = HeadlessScenarioBuilder::new(19).build().unwrap();
+        let origin = Vec3f::new(5.0, 8.0, 0.0);
+        assert_eq!(
+            resolve_accessible_play_position(&open_world, origin, 1.5, 0.0, 0.3),
+            Vec3f::new(6.5, 8.0, 0.0)
+        );
+
+        let blocked_world = HeadlessScenarioBuilder::new(19)
+            .obstacle("boulder", Vec3f::new(6.5, 8.0, 0.0), 0.8)
+            .build()
+            .unwrap();
+        let deflected = resolve_accessible_play_position(&blocked_world, origin, 1.5, 0.0, 0.3);
+        assert_eq!(deflected.z, 0.0);
+        assert!(
+            (deflected.x - 6.5).hypot(deflected.y - 8.0) > 1.1,
+            "plaything placement must sidestep blocking boulder at (6.5, 8.0), got {deflected:?}"
+        );
     }
 }
 

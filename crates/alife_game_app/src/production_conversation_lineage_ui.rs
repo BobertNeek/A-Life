@@ -2195,7 +2195,8 @@ fn send_player_speech(
         .then(|| resolve_live_selected_organism(selection, follow_target, creatures))
         .flatten();
     let addressee = explicit_addressee.or(selected_addressee);
-    let effective_selection = resolve_live_speech_selection(selection, follow_target, runtime.world());
+    let effective_selection =
+        resolve_live_speech_selection(selection, follow_target, runtime.world());
     let source_position = match player_speech_position(&effective_selection, runtime.world()) {
         Ok(position) => position,
         Err(message) => {
@@ -2657,7 +2658,14 @@ fn handle_lineage_input(
         state.status = "Lineage Library closed".to_string();
         return;
     }
-    handle_habitat_lab_input(keyboard, selection, follow_target, creatures, runtime, state);
+    handle_habitat_lab_input(
+        keyboard,
+        selection,
+        follow_target,
+        creatures,
+        runtime,
+        state,
+    );
     if keyboard.just_pressed(KeyCode::KeyS) {
         state.cycle_source_filter();
     }
@@ -4679,7 +4687,8 @@ mod tests {
     }
 
     #[test]
-    fn resolve_live_speech_selection_falls_back_to_hovered_or_followed_creature_when_selected_is_empty_or_consumed() {
+    fn resolve_live_speech_selection_falls_back_to_hovered_or_followed_creature_when_selected_is_empty_or_consumed(
+    ) {
         use alife_world::VoxelTileCoord;
 
         let organism = OrganismId::new(1).unwrap();
@@ -4718,8 +4727,7 @@ mod tests {
             }),
         };
         assert!(player_speech_position(&consumed_food, &world).is_err());
-        let resolved_follow =
-            resolve_live_speech_selection(&consumed_food, Some(agent_id), &world);
+        let resolved_follow = resolve_live_speech_selection(&consumed_food, Some(agent_id), &world);
         assert_eq!(
             player_speech_position(&resolved_follow, &world),
             Ok(Vec3f::new(4.5, 6.5, 0.0))

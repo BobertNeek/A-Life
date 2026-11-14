@@ -473,6 +473,90 @@ pub(super) fn resolve_live_care_selection(
         })
 }
 
+#[cfg(any(feature = "gpu-runtime", test))]
+fn is_walkable_unblocked_food_tile(
+    world: &alife_world::HeadlessWorld,
+    tile: VoxelTileCoord,
+) -> bool {
+    let x = tile.x as f32 + 0.5;
+    let z = tile.z as f32 + 0.5;
+    if let Some(terrain) = world.terrain() {
+        if terrain.surface().height(x, z).is_none() || !terrain.walkable(x, z) {
+            return false;
+        }
+    }
+    let terrain_bound = world.terrain_binding().is_some();
+    !world.object_snapshots().iter().any(|obstacle| {
+        if obstacle.consumed
+            || !matches!(
+                obstacle.kind,
+                WorldObjectKind::Obstacle | WorldObjectKind::Hazard
+            )
+        {
+            return false;
+        }
+        let obs_z = if terrain_bound {
+            obstacle.position.z
+        } else {
+            obstacle.position.y
+        };
+        (obstacle.position.x - x).hypot(obs_z - z) <= obstacle.radius + 0.35
+    })
+}
+
+#[cfg(any(feature = "gpu-runtime", test))]
+fn nearest_walkable_food_tile(
+    world: &alife_world::HeadlessWorld,
+    tile: VoxelTileCoord,
+) -> VoxelTileCoord {
+    if is_walkable_unblocked_food_tile(world, tile) {
+        return tile;
+    }
+    for (dx, dz) in [
+        (1, 0),
+        (-1, 0),
+        (0, 1),
+        (0, -1),
+        (1, 1),
+        (1, -1),
+        (-1, 1),
+        (-1, -1),
+    ] {
+        let candidate = VoxelTileCoord::new(tile.x + dx, tile.z + dz);
+        if is_walkable_unblocked_food_tile(world, candidate) {
+            return candidate;
+        }
+    }
+    tile
+}
+
+#[cfg(any(feature = "gpu-runtime", test))]
+fn creature_gaze_food_tile(
+    world: &alife_world::HeadlessWorld,
+    object: &alife_world::WorldObject,
+) -> VoxelTileCoord {
+    let px = object.position.x;
+    let pz = if world.terrain_binding().is_some() {
+        object.position.z
+    } else {
+        object.position.y
+    };
+    let own_tile = VoxelTileCoord::new(px.floor() as i32, pz.floor() as i32);
+    let gaze = object.body_yaw + object.head_yaw;
+    let forward_dot =
+        (own_tile.x as f32 + 0.5 - px) * gaze.cos() + (own_tile.z as f32 + 0.5 - pz) * gaze.sin();
+    if forward_dot < -0.05 {
+        let ahead = VoxelTileCoord::new(
+            (px + 0.85 * gaze.cos()).floor() as i32,
+            (pz + 0.85 * gaze.sin()).floor() as i32,
+        );
+        if is_walkable_unblocked_food_tile(world, ahead) {
+            return ahead;
+        }
+    }
+    nearest_walkable_food_tile(world, own_tile)
+}
+
 /// Resolves a creature's live canonical terrain tile when placing food without an explicit
 /// ground tile target (for example, clicking the Care Dock `Food` button while following a
 /// creature that has walked away from its initial click/spawn tile).
@@ -491,12 +575,17 @@ pub(super) fn resolve_live_care_selection_in_world(
     let Some(world) = world else {
         return resolved;
     };
-    if let Some(target) = resolved.filter(|r| {
+    if let Some(mut target) = resolved.filter(|r| {
         matches!(
             r.kind,
             StableVoxelRefKind::Tile | StableVoxelRefKind::Resource | StableVoxelRefKind::Hazard
         ) && food_tile(Some(*r)).is_some()
     }) {
+        if let Some(tile) = target.tile {
+            let walkable = nearest_walkable_food_tile(world, tile);
+            target.tile = Some(walkable);
+            target.chunk = VoxelChunkCoord::for_tile(16, walkable);
+        }
         return Some(target);
     }
     let creature_id = resolved
@@ -519,12 +608,7 @@ pub(super) fn resolve_live_care_selection_in_world(
     else {
         return resolved;
     };
-    let tile_z = if world.terrain_binding().is_some() {
-        object.position.z.floor() as i32
-    } else {
-        object.position.y.floor() as i32
-    };
-    let live_tile = VoxelTileCoord::new(object.position.x.floor() as i32, tile_z);
+    let live_tile = creature_gaze_food_tile(world, object);
     Some(StableVoxelObjectRef {
         kind: StableVoxelRefKind::Creature,
         stable_id: Some(creature_id),
@@ -765,7 +849,8 @@ pub(super) fn sync(world: &mut World) {
                 follow_target,
                 Some(r.runtime.world()),
             );
-            let care_sel = resolve_live_care_selection(Action::Touch, selected, hovered, follow_target);
+            let care_sel =
+                resolve_live_care_selection(Action::Touch, selected, hovered, follow_target);
             let has_care_target = care_target(r.runtime.world(), care_sel).is_some();
             [
                 food_tile(food_sel).is_some(),

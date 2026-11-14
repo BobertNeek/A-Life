@@ -5696,6 +5696,7 @@ fn sync_fvr04_camera_follow(
 
 fn sync_fvr04_creature_label(
     selection: Res<Fvr03ProductionVoxelSelectionResource>,
+    follow: Option<Res<Fvr04ProductionCreatureFollowResource>>,
     creatures: Res<Fvr04ProductionCreatureSceneResource>,
     frame: Option<Res<LiveBrainPresentationFrameResource>>,
     entity_map: Res<BevyEntityMap>,
@@ -5712,7 +5713,21 @@ fn sync_fvr04_creature_label(
         With<Fvr04ProductionCreatureWorldLabel>,
     >,
 ) {
-    let refresh_text = selection.is_changed() || creatures.is_changed();
+    let refresh_text = selection.is_changed()
+        || creatures.is_changed()
+        || follow.as_ref().is_some_and(|follow| follow.is_changed());
+    // The followed creature keeps its floating name/mood label after the player clicks
+    // ground or food, so the creature in the player's care never becomes anonymous.
+    let followed = follow
+        .as_ref()
+        .filter(|follow| follow.enabled)
+        .and_then(|follow| follow.target_stable_id)
+        .map(|stable_id| StableVoxelObjectRef {
+            kind: StableVoxelRefKind::Creature,
+            stable_id: Some(stable_id),
+            chunk: VoxelChunkCoord::new(0, 0),
+            tile: None,
+        });
     let target = selection
         .hovered
         .filter(|hovered| hovered.kind == StableVoxelRefKind::Creature)
@@ -5720,7 +5735,8 @@ fn sync_fvr04_creature_label(
             selection
                 .selected
                 .filter(|selected| selected.kind == StableVoxelRefKind::Creature)
-        });
+        })
+        .or(followed);
     let Some(target) = target else {
         for (_, _, mut visibility) in &mut labels {
             if *visibility != Visibility::Hidden {
