@@ -888,9 +888,12 @@ fn indexed_nonvisual_reused_index_reads_current_observer_sensor_gains() {
             Ok(())
         })
         .unwrap();
-    world
-        .queue_player_care(OBSERVER, Vec3f::ZERO, false)
-        .unwrap();
+    assert_eq!(
+        world
+            .queue_player_interaction_v1(OBSERVER, Vec3f::ZERO, crate::PlayerInteractionV1::Pet)
+            .unwrap(),
+        crate::PlayerInteractionQueueOutcomeV1::Queued
+    );
     world.ingestion_observations.insert(
         OBSERVER.raw(),
         IngestionObservation {
@@ -956,12 +959,18 @@ fn indexed_nonvisual_reused_index_reads_current_player_care() {
     assert_eq!(before.sensory().channels.tactile_contact[0], 0.0);
     assert_eq!(before.sensory().channels.auditory_acoustic[1], 0.0);
     let source_objects_before = world.object_snapshots();
-    world
-        .queue_player_care(OBSERVER, Vec3f::ZERO, false)
-        .unwrap();
-    world
-        .queue_player_care(OBSERVER, Vec3f::ZERO, true)
-        .unwrap();
+    assert_eq!(
+        world
+            .queue_player_interaction_v1(OBSERVER, Vec3f::ZERO, crate::PlayerInteractionV1::Pet)
+            .unwrap(),
+        crate::PlayerInteractionQueueOutcomeV1::Queued
+    );
+    assert_eq!(
+        world
+            .queue_player_interaction_v1(OBSERVER, Vec3f::ZERO, crate::PlayerInteractionV1::Praise)
+            .unwrap(),
+        crate::PlayerInteractionQueueOutcomeV1::Queued
+    );
     assert_eq!(world.object_snapshots(), source_objects_before);
     let after = live_read_assert_packet_matches(&world, &index);
     assert_eq!(after.sensory().channels.tactile_contact[0], 0.25);

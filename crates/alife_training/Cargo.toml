@@ -2,7 +2,7 @@
 name = "alife_training"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+publish.workspace = true
 repository.workspace = true
 
 [dependencies]
@@ -26,6 +26,7 @@ serde_json.workspace = true
 
 [features]
 default = []
+experimental-decision-context = ["cpu-backend"]
 receipt-lineage = ["dep:serde_json", "dep:sha2", "dep:base64", "serde_json/unbounded_depth"]
 cpu-backend = ["receipt-lineage", "dep:zstd"]
 gpu-tests = ["alife_gpu_backend/gpu-tests", "alife_runtime/gpu-tests"]
@@ -47,4 +48,8 @@ required-features = ["cpu-backend"]
 
 [[example]]
 name = "probe_weight_space_care"
+required-features = ["cpu-backend"]
+
+[[example]]
+name = "probe_neutral_contact_review"
 required-features = ["cpu-backend"]

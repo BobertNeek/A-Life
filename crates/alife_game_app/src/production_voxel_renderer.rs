@@ -72,6 +72,7 @@ mod hearthling;
 mod hearthling_asset_retirement_tests;
 mod island;
 mod landscape;
+mod live_care_feedback;
 mod live_creature_projection;
 mod live_food_projection;
 mod live_sleep_feedback;
@@ -536,9 +537,6 @@ pub struct Fvr04CreatureExpressionSample {
     pub hunger: f32,
     pub body_energy: Option<f32>,
     pub praise_signal: f32,
-    /// Last confirmed response, retained for legibility after a brief tick.
-    /// Presentation only; never selects an action or changes chemistry.
-    pub last_response: Option<&'static str>,
     pub last_attempt_blocked: bool,
     pub fatigue: f32,
     pub fear: f32,
@@ -2070,6 +2068,7 @@ pub fn spawn_fvr03_production_voxel_scene(
             god_hand::highlight,
             god_hand::animate.after(island::constrain_camera),
             live_sleep_feedback::sync.after(god_hand::animate),
+            live_care_feedback::sync.after(god_hand::animate),
             sync_fvr11_creature_contact_shadows,
             sync_fvr04_camera_follow,
             island::constrain_camera.after(sync_fvr04_camera_follow),
@@ -3986,7 +3985,6 @@ fn spawn_fvr04_prepared_creature_batch(
             hunger: visual.cues.hunger.value,
             body_energy: None,
             praise_signal: 0.0,
-            last_response: None,
             last_attempt_blocked: false,
             fatigue: visual.cues.fatigue.value,
             fear: visual.cues.fear.value,
@@ -4346,15 +4344,24 @@ fn fvr04_live_creature_inspector_text(
     let live_text = selection
         .filter(|selection| selection.kind == StableVoxelRefKind::Creature)
         .and_then(|selection| selection.stable_id)
-        .map(|stable_id| match live_state {
-            Some((tick, position)) => format!(
-                "LIVE AUTHORITATIVE WORLD\nworld tick: {tick}\nworld position: x={:.2} y={:.2} z={:.2}",
-                position.x, position.y, position.z
-            ),
-            None => format!(
-                "LIVE AUTHORITATIVE WORLD\nlive state: unavailable for selected stable {}",
-                stable_id.raw()
-            ),
+        .map(|stable_id| {
+            let mut text = match live_state {
+                Some((tick, position)) => format!(
+                    "LIVE AUTHORITATIVE WORLD\nworld tick: {tick}\nworld position: x={:.2} y={:.2} z={:.2}",
+                    position.x, position.y, position.z
+                ),
+                None => format!(
+                    "LIVE AUTHORITATIVE WORLD\nlive state: unavailable for selected stable {}",
+                    stable_id.raw()
+                ),
+            };
+            if let Some(row) = frame.and_then(|frame| frame.current.organism(stable_id)) {
+                text.push('\n');
+                text.push_str(&status_hud::debug_care_line(&row.last_player_care));
+                text.push('\n');
+                text.push_str(&status_hud::debug_familiarity_line(&row.familiarity));
+            }
+            text
         })
         .unwrap_or_else(|| "LIVE AUTHORITATIVE WORLD\nstate: unavailable".to_string());
     format!(
@@ -4640,7 +4647,7 @@ fn spawn_fvr05_production_ux_ui(app: &mut App) {
 }
 
 const V0_PLAYER_CONTROL_HINTS: &str =
-    "Click Select | Hold Carry | Wheel Zoom | Edges Pan | E Food | C Touch | J Play | K Praise | Enter Speak | Space Pause | F1 Help";
+    "Click Select | RMB Pet | Shift+RMB Slap | Drag Carry | Tab Next | N Urgent | E Food | C Pet | J Play | K Praise | V Scold | B Slap | Enter Speak | Space Pause | F1 Help";
 
 fn spawn_v0_player_experience_ui(app: &mut App) {
     status_hud::spawn(app.world_mut());
@@ -4691,7 +4698,7 @@ fn sync_v0_player_control_strip(
         return;
     }
     let mut text = if ux.show_help {
-        "F1 Close help | Space Pause | 1 1x | 2 Max | 3 Headless max (closes window) | S Save | L Load\nClick Select | E Food on ground | G Move food | C Gentle touch | J Offer play | K Praise reward\nEnter Speak | Y Lineage | Arrows/Edges Pan | Home Find creature | F Follow | PgUp/PgDn Next creature | R Reset view\nF6 Speech text | F7 Narration | F8 Translation | F3 Debug".to_string()
+        "F1 Close help | Space Pause | 1 1x | 2 Max | 3 Headless max (closes window) | S Save | L Load\nClick Select | RMB Pet+Praise | Shift+RMB Slap+Scold | Drag Carry | E Food on ground | G Move food | C Pet | J Offer play | K Praise | V Scold | B Slap\nEnter Speak | Y Lineage | Arrows/Edges Pan | Home Find creature | F Follow | Tab/Shift+Tab Cycle | N Urgent | R Reset view\nF6 Speech text | F7 Narration | F8 Translation | F3 Debug".to_string()
     } else {
         V0_PLAYER_CONTROL_HINTS.to_string()
     };
@@ -4715,7 +4722,7 @@ fn sync_v0_player_control_strip(
             }
             "select a living creature first"
             | "invalid production voxel frontend launch: select a living creature first" => {
-                "Click a creature, or press PgUp/PgDn, before giving care."
+                "Click a creature, or press Tab / N, before giving care."
             }
             "GPU runtime unavailable" => "Care tools are unavailable. F3 has details.",
             "select loose food to move" => {
@@ -4755,17 +4762,35 @@ fn sync_v0_player_control_strip(
             text.push_str("\nFood moved.");
         } else if ux.last_action == "Food move cancelled" {
             text.push_str("\nFood move cancelled.");
-        } else if ux.last_action == care_dock::Action::Touch.queued_status() {
-            text.push_str("\nGentle touch queued.");
+        } else if ux.last_action == care_dock::Action::Pet.queued_status() {
+            text.push_str("\nPet queued.");
         } else if ux.last_action == care_dock::Action::Praise.queued_status() {
             text.push_str("\nPraise queued.");
+        } else if ux.last_action == care_dock::Action::Scold.queued_status() {
+            text.push_str("\nScold queued.");
+        } else if ux.last_action == care_dock::Action::Slap.queued_status() {
+            text.push_str("\nSlap queued.");
+        } else if ux.last_action == "Petted creature; pet and praise queued" {
+            text.push_str("\nPetted creature; pet and praise queued.");
+        } else if ux.last_action == "Corrected creature; slap and scold queued" {
+            text.push_str("\nCorrected creature; slap and scold queued.");
         } else if ux.last_action.starts_with("Plaything offered") {
             text.push_str("\nPlaything offered. The creature can investigate or ignore it.");
         }
         if ux.settings.paused
-            && [care_dock::Action::Touch, care_dock::Action::Praise]
-                .into_iter()
-                .any(|action| ux.last_action == action.queued_status())
+            && ([
+                care_dock::Action::Pet,
+                care_dock::Action::Praise,
+                care_dock::Action::Scold,
+                care_dock::Action::Slap,
+            ]
+            .into_iter()
+            .any(|action| ux.last_action == action.queued_status())
+                || matches!(
+                    ux.last_action.as_str(),
+                    "Petted creature; pet and praise queued"
+                        | "Corrected creature; slap and scold queued"
+                ))
         {
             text.push_str(" Resume with Space to deliver the stimulus.");
         }
@@ -4806,57 +4831,7 @@ fn v0_selected_creature_text(sample: &Fvr04CreatureExpressionSample) -> String {
     if sample.last_attempt_blocked {
         text.push_str("\nCurrent attempt blocked");
     }
-    if let Some(response) = sample.last_response {
-        text.push_str("\n\nLast response: ");
-        text.push_str(response);
-    }
     text
-}
-
-/// Report consequences from the existing sealed world receipt, not intentions.
-#[cfg(feature = "gpu-runtime")]
-pub(crate) fn v0_confirmed_creature_response(
-    row: &alife_world::WorldOrganismPresentationRow,
-    previous: Option<&alife_world::WorldOrganismPresentationRow>,
-    target: Option<&alife_world::WorldObject>,
-) -> Option<&'static str> {
-    use alife_core::{ActionKind, PhysicalContactKind, ReferenceActionFailure};
-    let outcome = row.outcome.as_ref().filter(|outcome| outcome.patch_sealed);
-    if let Some(outcome) = outcome {
-        // A different motor channel can fail in the same sealed bundle.
-        // Consumption is still a physical fact in that aggregate receipt.
-        if outcome.physical_contact == Some(PhysicalContactKind::Consumed) {
-            return Some("Ate food");
-        }
-    }
-    if let Some(previous) = previous.filter(|previous| previous.organism_id == row.organism_id) {
-        let current = &row.biochemistry.homeostasis.hormones;
-        let prior = &previous.biochemistry.homeostasis.hormones;
-        if current.extension[0] > prior.extension[0] + 0.01 {
-            return Some("Praise signal rose");
-        }
-        if current.oxytocin > prior.oxytocin + 0.01 {
-            return Some("Comfort signal rose");
-        }
-    }
-    if let Some(outcome) = outcome {
-        if outcome.patch_success == Some(false)
-            && (outcome.physical_contact == Some(PhysicalContactKind::Blocked)
-                || outcome.action_failure == Some(ReferenceActionFailure::Blocked))
-        {
-            return Some("Attempt blocked");
-        }
-        if outcome.patch_success == Some(true)
-            && target.is_some_and(|target| target.label == "player-plaything")
-        {
-            // The aggregate contact can belong to another motor channel.
-            // Do not attribute it to this representative target.
-            if row.motor.as_ref().and_then(|motor| motor.action_kind) == Some(ActionKind::Inspect) {
-                return Some("Inspected plaything");
-            }
-        }
-    }
-    None
 }
 
 fn v0_player_creature_name(label: &str, stable_id: u64) -> String {
@@ -5610,7 +5585,18 @@ fn creature_care_urgency_score(row: &WorldOrganismPresentationRow) -> Option<f32
         }
         max_need = max_need.max(need);
     }
-    any_valid.then_some(warning_bonus + max_need * 0.25)
+    let mut score = warning_bonus + max_need * 0.25;
+    if let alife_world::PresentationEvidence::Observed { value, .. } = row.familiarity {
+        if value.value.is_finite() && value.value < 0.0 {
+            any_valid = true;
+            if value.value <= -0.5 {
+                score += 1.0 + (-0.5 - value.value);
+            } else {
+                score += (-value.value) * 0.25;
+            }
+        }
+    }
+    any_valid.then_some(score)
 }
 
 fn most_urgent_creature_index(
@@ -6587,89 +6573,6 @@ mod tests {
     use super::*;
     use alife_core::{OrganismId, Tick, WorldEntityId};
     use alife_world::{HeadlessScenarioBuilder, WorldObjectKind};
-
-    #[cfg(feature = "gpu-runtime")]
-    #[test]
-    fn care_feedback_requires_confirmed_consequences() {
-        use alife_core::{
-            BrainCapacityClass, CreatureGenome, FoundationGeneticIdentity, PhysicalContactKind,
-            ReferenceActionFailure,
-        };
-        use alife_world::{PresentationOutcomeSnapshot, WorldOrganismRecord};
-        let id = OrganismId(1);
-        let mut world = HeadlessScenarioBuilder::new(21)
-            .agent("agent", id, Vec3f::ZERO)
-            .build()
-            .unwrap();
-        let entity = world.entity_id("agent").unwrap();
-        let genome = CreatureGenome::early_mammal_founder(
-            21,
-            FoundationGeneticIdentity::new(10, 1, 7, BrainCapacityClass::N512_ID).unwrap(),
-        )
-        .unwrap();
-        let phenotype = genome.express().unwrap();
-        world
-            .register_organism_record(
-                WorldOrganismRecord::newborn(id, entity, genome, phenotype, Tick::ZERO).unwrap(),
-            )
-            .unwrap();
-        let mut row = world.presentation_snapshot().organisms.remove(0);
-        let prior = row.clone();
-        row.outcome = Some(PresentationOutcomeSnapshot {
-            patch_sealed: false,
-            patch_sequence_id: Some(1),
-            patch_success: Some(true),
-            physical_contact: Some(PhysicalContactKind::Consumed),
-            action_failure: None,
-        });
-        assert_eq!(
-            v0_confirmed_creature_response(&row, Some(&prior), None),
-            None
-        );
-        row.outcome.as_mut().unwrap().patch_sealed = true;
-        assert_eq!(
-            v0_confirmed_creature_response(&row, Some(&prior), None),
-            Some("Ate food")
-        );
-        row.outcome.as_mut().unwrap().patch_success = Some(false);
-        assert_eq!(
-            v0_confirmed_creature_response(&row, Some(&prior), None),
-            Some("Ate food")
-        );
-        let outcome = row.outcome.as_mut().unwrap();
-        outcome.patch_success = Some(false);
-        outcome.physical_contact = Some(PhysicalContactKind::Blocked);
-        outcome.action_failure = Some(ReferenceActionFailure::Blocked);
-        assert_eq!(
-            v0_confirmed_creature_response(&row, Some(&prior), None),
-            Some("Attempt blocked")
-        );
-        row.biochemistry.homeostasis.hormones.extension[0] += 0.2;
-        assert_eq!(
-            v0_confirmed_creature_response(&row, Some(&prior), None),
-            Some("Praise signal rose")
-        );
-        row.outcome = None;
-        let peak = row.clone();
-        row.biochemistry.homeostasis.hormones.extension[0] *= 0.25;
-        assert_eq!(
-            v0_confirmed_creature_response(&row, Some(&peak), None),
-            None
-        );
-        row.biochemistry.homeostasis.hormones.extension[0] =
-            prior.biochemistry.homeostasis.hormones.extension[0];
-        row.biochemistry.homeostasis.hormones.oxytocin += 0.2;
-        assert_eq!(
-            v0_confirmed_creature_response(&row, Some(&prior), None),
-            Some("Comfort signal rose")
-        );
-        let mut foreign = prior.clone();
-        foreign.organism_id = OrganismId(2);
-        assert_eq!(
-            v0_confirmed_creature_response(&row, Some(&foreign), None),
-            None
-        );
-    }
 
     #[cfg(feature = "gpu-runtime")]
     use crate::bevy_shell::{
@@ -7689,5 +7592,82 @@ mod tests {
                 .target_stable_id,
             Some(hungry_id)
         );
+    }
+
+    #[test]
+    fn urgency_score_prioritizes_wary_familiarity() {
+        use alife_core::{
+            BiochemistryState, BrainCapacityClass, CreatureGenome, FoundationGeneticIdentity,
+        };
+        use alife_world::{PlayerFamiliarity, PresentationEvidence, WorldOrganismRecord};
+
+        let mut world = HeadlessScenarioBuilder::new(34)
+            .agent("steady", OrganismId(1), Vec3f::ZERO)
+            .build()
+            .unwrap();
+        let entity = world.entity_id("steady").unwrap();
+        let genome = CreatureGenome::early_mammal_founder(
+            34,
+            FoundationGeneticIdentity::new(10, 1, 7, BrainCapacityClass::N512_ID).unwrap(),
+        )
+        .unwrap();
+        let phenotype = genome.express().unwrap();
+        let mut chemistry =
+            BiochemistryState::new_with_age(&phenotype, Tick::ZERO, Tick::ZERO).unwrap();
+        chemistry.homeostasis.drives.hunger = 0.1;
+        chemistry.homeostasis.drives.fatigue = 0.1;
+        chemistry.body.set_energy(0.9).unwrap();
+        world
+            .register_organism_record(
+                WorldOrganismRecord::new(
+                    OrganismId(1),
+                    entity,
+                    genome,
+                    phenotype,
+                    chemistry,
+                    Tick::ZERO,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+
+        let base = world.presentation_snapshot().organisms.remove(0);
+        let base_score = creature_care_urgency_score(&base).unwrap();
+        assert!(base_score < 1.0);
+
+        let mut trusting = base.clone();
+        trusting.familiarity = PresentationEvidence::Observed {
+            value: PlayerFamiliarity {
+                value: 0.6,
+                last_interaction_tick: Tick::new(4),
+                interactions: 5,
+            },
+            tick: Tick::new(4),
+        };
+        assert_eq!(creature_care_urgency_score(&trusting).unwrap(), base_score);
+
+        let mut cautious = base.clone();
+        cautious.familiarity = PresentationEvidence::Observed {
+            value: PlayerFamiliarity {
+                value: -0.25,
+                last_interaction_tick: Tick::new(4),
+                interactions: 2,
+            },
+            tick: Tick::new(4),
+        };
+        let cautious_score = creature_care_urgency_score(&cautious).unwrap();
+        assert!(cautious_score > base_score && cautious_score < 1.0);
+
+        let mut wary = base;
+        wary.familiarity = PresentationEvidence::Observed {
+            value: PlayerFamiliarity {
+                value: -0.75,
+                last_interaction_tick: Tick::new(4),
+                interactions: 3,
+            },
+            tick: Tick::new(4),
+        };
+        let wary_score = creature_care_urgency_score(&wary).unwrap();
+        assert!(wary_score >= 1.0 && wary_score > cautious_score);
     }
 }

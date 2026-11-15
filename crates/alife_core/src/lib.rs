@@ -70,6 +70,7 @@ pub mod traits;
 pub mod units;
 pub mod validation;
 pub mod version;
+pub mod visible_object_neural;
 
 pub use action::{
     heuristic_baseline_arbitrate, ActionArbitrationConfig, ActionArbitrationTrace,
@@ -299,16 +300,16 @@ pub use phenotype::{
     validate_weight_only_policy_successor, AuxiliaryDecoderPlan, BrainCapacityClass,
     BrainExecutionBudget, BrainPhenotype, CandidateDecoderFamilyPlan, CandidateDecoderPlan,
     CompiledBudgets, CompiledProjection, CompiledSynapse, CompiledSynapseKind, DecoderHeadKind,
-    DecoderSynapseCoordinate, FoundationWeightApplication, GlobalPhenotypeBudgetReceipt,
-    MemoryChannelPlan, N2048LivePolicyProvenanceV1, N2048LivePolicyTransition,
-    N4096ResearchLayoutV1, N512FounderFoundationProjection, N512FounderProjectionReceipt,
-    N512FrozenAbiRecipe, NeuronDynamics, PersistentAddressMap, PersistentDecoderAddress,
-    PersistentDecoderAddressEntry, PersistentNeuronAddress, PersistentNeuronAddressEntry,
-    PersistentProjectionAddress, PersistentProjectionAddressEntry, PersistentProjectionRole,
-    PersistentSynapseAddress, PersistentSynapseAddressEntry, PhenotypeCompiler,
-    PhenotypeCompilerInputs, PhenotypeGrowthMigration, PhenotypeGrowthReceipt, PhenotypeHash,
-    PlasticityReceptorPlan, ReplayCapturePlan, RouteBudgetReceipt, SensorEncoderAssignment,
-    SensorEncoderPlan, SensorEncoderSourceGroup, SleepConsolidationPlan,
+    DecoderSynapseCoordinate, FoundationWeightApplication, GeneticWeightSignPolicy,
+    GlobalPhenotypeBudgetReceipt, MemoryChannelPlan, N2048LivePolicyProvenanceV1,
+    N2048LivePolicyTransition, N4096ResearchLayoutV1, N512FounderFoundationProjection,
+    N512FounderProjectionReceipt, N512FrozenAbiRecipe, NeuronDynamics, PersistentAddressMap,
+    PersistentDecoderAddress, PersistentDecoderAddressEntry, PersistentNeuronAddress,
+    PersistentNeuronAddressEntry, PersistentProjectionAddress, PersistentProjectionAddressEntry,
+    PersistentProjectionRole, PersistentSynapseAddress, PersistentSynapseAddressEntry,
+    PhenotypeCompiler, PhenotypeCompilerInputs, PhenotypeGrowthMigration, PhenotypeGrowthReceipt,
+    PhenotypeHash, PlasticityReceptorPlan, ReplayCapturePlan, RouteBudgetReceipt,
+    SensorEncoderAssignment, SensorEncoderPlan, SensorEncoderSourceGroup, SleepConsolidationPlan,
     MAX_REPLAY_CAPTURE_SYNAPSES, REQUIRED_GPU_FEATURE_MASK,
 };
 pub use predictive::{

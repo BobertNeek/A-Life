@@ -69,14 +69,49 @@ per-frame path with batched GPU mutable-state capture (`capture_training_states`
 Candidate memory admits consequences, surprises, manipulation, blocked attempts,
 and first novel inspection rather than routine movement ticks.
 
-Action arbitration uses signed `ActionCandidate` and `SpeechPayload` decoder projections
-and signed `TemporalPredictive -> ActionPlanning` (`MotorProposal`) tracts, with dedicated
+Action arbitration uses signed `ActionCandidate` and `SpeechPayload` decoder projections.
+Legacy and anchored V2 recurrent `MotorProposal` genetic weights remain nonnegative.
+The explicit fresh `N2048ExperimentalGraphV3` foundation permits signed recurrent
+`MotorProposal` genetic weights, including `TemporalPredictive -> ActionPlanning`
+tracts. V3 keeps V2 initial weights, coordinates and sensor anchors, but has a new
+recipe, foundation ID and compatibility family; it cannot resume V2 lives,
+checkpoints or optimizer histories. Compilation, mutation, CPU/GPU Adam metadata
+and founder merge use this immutable identity-bound sign policy. Homeostatic
+nonnegative and lateral-inhibition strictly negative genetic policies are unchanged.
+Runtime effective weights still combine genetic, lifetime and fast-plastic values
+without a new sign clamp. This opt-in does not change New Game defaults.
+
+Action arbitration has dedicated
 motor neuron populations per `CandidateActionFamily` (`Ingest`, `Contact` for `Grab`,
 `Other` for `Play`, `Manipulate`, `Locomote`, and `Avoid`). Innate `Approach` priors
 are valence-aware via chemical/recalled valence (`feature 15`), and `Avoid` includes a
 non-contact spatial retreat fallback.
 
 GPU unavailability is typed unavailability. CPU reference helpers do not take over the production neural policy.
+
+## Opt-in independent orientation
+
+Independent orientation is an explicit fresh-genome opt-in, not a change to
+existing creatures. `CognitiveArchitectureGenomeParameters::with_independent_orientation_v2`
+sets persisted architecture schema 2. With two heads its channel prefix is
+Locomotion/Orientation; further heads add Manipulation, Vocal and Posture.
+Schema 1 keeps the original Locomotion/Manipulation/Vocal/Posture prefix, default
+one head, serialized fields and canonical hash stream. A global Look winner can
+still issue orientation under either version. New schema 2 permits Look to be
+sampled independently when another channel owns the global representative.
+
+The receiving parent's architecture version determines inherited layout; v2
+mutation bounds cover its five implemented channels, and the existing compiled
+motor-width budget still applies. Species-specific mapping is not introduced.
+The version changes phenotype identity; old learned checkpoints are not migrated
+or reinterpreted. GPU brain configuration uses a distinct v2 mask marker, while
+the existing six-slot joint-selection/eligibility receipt format is unchanged.
+CPU sampling/probability and GPU upload/admission use the same channel policy.
+
+This capability is not a navigation policy. Existing gaze logits can repeatedly
+swivel toward a head limit. HOLD_GAZE, absent-look, physical head-limit, blank-scene,
+and feeding controls must be distinguished from useful learned search. Do not
+turn it on globally or infer better navigation from a plumbing test.
 
 ## Rest and realized translation
 

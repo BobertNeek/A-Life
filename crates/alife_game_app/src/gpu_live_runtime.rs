@@ -8124,14 +8124,19 @@ impl GpuLiveBrainRuntime {
         Ok(self.world.release_player_hold()?)
     }
 
-    pub fn provide_player_care(
+    /// Queue one of the four player interactions (praise, scold, pet, slap)
+    /// through canonical world authority. Returns the queue outcome: a
+    /// zero-hearing scold is accepted but receives no dose, and the caller
+    /// must not present it as queued.
+    pub fn provide_player_interaction_v1(
         &mut self,
         organism: OrganismId,
         source: Vec3f,
-        praise: bool,
-    ) -> Result<(), GameAppShellError> {
-        self.world.queue_player_care(organism, source, praise)?;
-        Ok(())
+        kind: alife_world::PlayerInteractionV1,
+    ) -> Result<alife_world::PlayerInteractionQueueOutcomeV1, GameAppShellError> {
+        Ok(self
+            .world
+            .queue_player_interaction_v1(organism, source, kind)?)
     }
 
     /// A reusable physical plaything. This offers inspection and contact without

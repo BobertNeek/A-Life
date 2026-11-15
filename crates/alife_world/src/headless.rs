@@ -569,6 +569,78 @@ mod terrain_vision_tests {
     use super::*;
 
     #[test]
+    fn object_port_profile_never_exposes_a_hidden_target() {
+        use alife_core::visible_object_neural::{
+            visible_object_neural_lanes, NEURAL_VISIBLE_OBJECT_WIDTH,
+        };
+        let mut world = HeadlessScenarioBuilder::new(91_006)
+            .agent("observer", OrganismId(1), Vec3f::ZERO)
+            .food("hidden", Vec3f::new(2.5, 0.0, 0.0), 0.6)
+            .build()
+            .unwrap();
+        let food = world.entity_id("hidden").unwrap();
+        let wall = world
+            .editor_spawn_object(WorldEditorSpawnSpec {
+                label: "barrier".into(),
+                kind: WorldObjectKind::Obstacle,
+                organism_id: None,
+                position: Vec3f::new(1.0, 0.0, 0.0),
+                nutrition: 0.0,
+                hazard_pain: 0.0,
+                radius: 0.5,
+                token_id: None,
+            })
+            .unwrap();
+        let capture = |w: &mut HeadlessWorld| {
+            w.perception_frame(
+                OrganismId(1),
+                Tick::ZERO,
+                SensorProfile::GroundedTerrainObjectPortsV2,
+                HomeostaticSnapshot::baseline(Tick::ZERO),
+            )
+            .unwrap()
+        };
+        let blocked = capture(&mut world);
+        assert!(blocked
+            .candidates()
+            .iter()
+            .all(|c| c.target.entity != Some(food)));
+        let blocked_lanes =
+            visible_object_neural_lanes(blocked.sensor_profile(), blocked.grounded_object_slots())
+                .unwrap();
+        world
+            .editor_move_object(food, Vec3f::new(-4.0, 0.0, 0.0))
+            .unwrap();
+        let absent = capture(&mut world);
+        assert_eq!(
+            blocked_lanes,
+            visible_object_neural_lanes(absent.sensor_profile(), absent.grounded_object_slots())
+                .unwrap()
+        );
+        world
+            .editor_move_object(food, Vec3f::new(2.5, 0.0, 0.0))
+            .unwrap();
+        world.editor_set_optical_opacity(wall, 0.0).unwrap();
+        let clear = capture(&mut world);
+        assert!(clear
+            .candidates()
+            .iter()
+            .any(|c| c.target.entity == Some(food)));
+        let clear_lanes =
+            visible_object_neural_lanes(clear.sensor_profile(), clear.grounded_object_slots())
+                .unwrap();
+        assert!(clear_lanes[NEURAL_VISIBLE_OBJECT_WIDTH] > 0.0);
+        assert_eq!(
+            clear
+                .body()
+                .neural_projection(clear.sensor_profile())
+                .pose
+                .translation,
+            Vec3f::ZERO
+        );
+    }
+
+    #[test]
     fn solid_reach_blocks_grab_and_eat_even_when_transparent() {
         for terrain_wall in [false, true] {
             for opacity in [0.0, 1.0] {
@@ -1225,6 +1297,303 @@ pub struct HeadlessActionBiologyReceipt {
     pub biology_after: BiochemistryState,
 }
 
+/// Which player-care dose the world applied. The four decided actions
+/// (Cassidy + Bob prime, Nov 13, 2026): praise and pet are positive,
+/// scold and slap are negative. Praise/scold are social feedback (the
+/// player-reward / social-disapproval channels); pet/slap are distinct
+/// physical interactions (the social-contact / damage channels). All four
+/// are producible now: the dock queues them through
+/// `queue_player_interaction_v1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PlayerCareKind {
+    /// Positive physical interaction.
+    Pet,
+    Praise,
+    Scold,
+    Slap,
+}
+
+impl PlayerCareKind {
+    /// Whether the dose was a negative judgement (scold/slap). The
+    /// presentation flinches for these and nods for the positive kinds.
+    pub fn is_negative(self) -> bool {
+        matches!(self, Self::Scold | Self::Slap)
+    }
+}
+
+/// The set of player-care kinds actually applied in one consumed dose.
+/// A receipt records every kind the dose carried, not a single exclusive
+/// label: a pet and a praise queued before one tick arrive together, and
+/// so can a scold with a slap. The bits are an implementation detail and
+/// are never serialized raw: serde writes and reads the set as a sequence
+/// of kind names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PlayerCareKindSet {
+    bits: u8,
+}
+
+impl PlayerCareKindSet {
+    const PET: u8 = 1 << 0;
+    const PRAISE: u8 = 1 << 1;
+    const SCOLD: u8 = 1 << 2;
+    const SLAP: u8 = 1 << 3;
+
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    pub fn single(kind: PlayerCareKind) -> Self {
+        let mut set = Self::empty();
+        set.insert(kind);
+        set
+    }
+
+    pub fn insert(&mut self, kind: PlayerCareKind) {
+        self.bits |= match kind {
+            PlayerCareKind::Pet => Self::PET,
+            PlayerCareKind::Praise => Self::PRAISE,
+            PlayerCareKind::Scold => Self::SCOLD,
+            PlayerCareKind::Slap => Self::SLAP,
+        };
+    }
+
+    pub fn contains(self, kind: PlayerCareKind) -> bool {
+        self.bits
+            & match kind {
+                PlayerCareKind::Pet => Self::PET,
+                PlayerCareKind::Praise => Self::PRAISE,
+                PlayerCareKind::Scold => Self::SCOLD,
+                PlayerCareKind::Slap => Self::SLAP,
+            }
+            != 0
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.bits == 0
+    }
+
+    /// The kinds in a consumed player-only dose. Each of the four dose
+    /// fields maps to exactly one kind (see `PlayerInteractionV1::apply`),
+    /// so a mixed dose yields the set it carried. Never call this on a
+    /// merged body event: a collision's damage is not a slap, and a
+    /// peer's touch is not a pet. A zero dose yields the empty set, and
+    /// the dose is validated finite upstream, so NaN cannot reach the
+    /// comparisons below.
+    pub fn from_dose(applied: BodyEventDelta) -> Self {
+        let mut kinds = Self::empty();
+        if applied.player_reward > 0.0 {
+            kinds.insert(PlayerCareKind::Praise);
+        }
+        if applied.social_contact > 0.0 {
+            kinds.insert(PlayerCareKind::Pet);
+        }
+        if applied.social_disapproval_v1 > 0.0 {
+            kinds.insert(PlayerCareKind::Scold);
+        }
+        if applied.damage > 0.0 {
+            kinds.insert(PlayerCareKind::Slap);
+        }
+        kinds
+    }
+
+    /// The kinds in the set, in fixed order (pet, praise, scold, slap),
+    /// for deterministic rendering and tests.
+    pub fn iter(self) -> impl Iterator<Item = PlayerCareKind> {
+        [
+            PlayerCareKind::Pet,
+            PlayerCareKind::Praise,
+            PlayerCareKind::Scold,
+            PlayerCareKind::Slap,
+        ]
+        .into_iter()
+        .filter(move |kind| self.contains(*kind))
+    }
+
+    /// Whether any kind in the set is a negative judgement. Under the
+    /// display rule below, a set containing a negative kind always
+    /// displays as one, so this agrees with the display kind.
+    pub fn is_negative(self) -> bool {
+        self.contains(PlayerCareKind::Scold) || self.contains(PlayerCareKind::Slap)
+    }
+
+    /// The one kind the presentation answers with. Interpretive, not a
+    /// measurement: negative dominates (a slap outranks a scold, either
+    /// outranks a pet or praise), and among positives a pet outranks
+    /// praise — the pair the follow-up slice pinned as "play". The debug
+    /// readout, not the display, carries the full set.
+    pub fn display_kind(self) -> Option<PlayerCareKind> {
+        if self.contains(PlayerCareKind::Slap) {
+            Some(PlayerCareKind::Slap)
+        } else if self.contains(PlayerCareKind::Scold) {
+            Some(PlayerCareKind::Scold)
+        } else if self.contains(PlayerCareKind::Pet) {
+            Some(PlayerCareKind::Pet)
+        } else if self.contains(PlayerCareKind::Praise) {
+            Some(PlayerCareKind::Praise)
+        } else {
+            None
+        }
+    }
+}
+
+impl Serialize for PlayerCareKindSet {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = serializer.serialize_seq(Some(self.iter().count()))?;
+        for kind in self.iter() {
+            seq.serialize_element(&kind)?;
+        }
+        seq.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for PlayerCareKindSet {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct SetVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for SetVisitor {
+            type Value = PlayerCareKindSet;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a sequence of player-care kind names")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut set = PlayerCareKindSet::empty();
+                while let Some(kind) = seq.next_element::<PlayerCareKind>()? {
+                    set.insert(kind);
+                }
+                Ok(set)
+            }
+        }
+
+        deserializer.deserialize_seq(SetVisitor)
+    }
+}
+
+/// World-owned record that a queued player-care dose was actually applied to
+/// a creature's biology. This is the creature's response as a fact: the dose
+/// entered its biochemistry and its sensory frame on the same tick boundary.
+/// The before/after values are the two measured channels read around the
+/// biology advance that consumed the dose. Only the kind-relevant pair is
+/// ever shown, and only in the debug readout: praise/scold move the praise
+/// signal, pet/slap move loneliness. The user-facing game shows the
+/// creature's response, not these numbers.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PlayerCareReceipt {
+    /// The kinds actually applied.
+    pub kinds: PlayerCareKindSet,
+    pub applied_tick: Tick,
+    pub praise_signal_before: f32,
+    pub praise_signal_after: f32,
+    pub loneliness_before: f32,
+    pub loneliness_after: f32,
+}
+
+impl PlayerCareReceipt {
+    /// The one kind the presentation answers with (see
+    /// `PlayerCareKindSet::display_kind`). `None` only for an empty set,
+    /// which the recorder never stores.
+    pub fn display_kind(self) -> Option<PlayerCareKind> {
+        self.kinds.display_kind()
+    }
+}
+
+/// How much a creature trusts the player, from real interaction history.
+/// The value runs from -1.0 (wary) through 0.0 (stranger) to +1.0
+/// (trusting), and is the value at `last_interaction_tick`: it fades
+/// toward 0 while the game runs without interaction (see `at_tick`),
+/// never by a per-tick write. This is the player's standing with one
+/// creature — not the memory bank's `object_familiarity`, which is a
+/// creature's familiarity with a tracked object. The record is
+/// world-side history; it never writes learning weights and never tells
+/// the brain what to do. If a learning input is ever needed, that is a
+/// Codex question, not a field here.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PlayerFamiliarity {
+    /// Disposition at `last_interaction_tick`, in [-1, 1].
+    pub value: f32,
+    /// The tick the last applied player-care dose was felt.
+    pub last_interaction_tick: Tick,
+    /// Applied doses felt so far (one per consumption event, not per kind).
+    pub interactions: u32,
+}
+
+impl PlayerFamiliarity {
+    /// Ticks for familiarity to halve without interaction: one game-hour
+    /// at 20 world ticks per second. Ticks only advance while the game
+    /// runs, so a creature does not forget the player while the game is
+    /// off; it fades across a session spent ignoring it.
+    pub const HALF_LIFE_TICKS: u64 = 72_000;
+
+    /// The disposition as of `now`, decayed from the last interaction.
+    /// The returned record keeps the original last-interaction tick and
+    /// interaction count: only the value is current.
+    pub fn at_tick(self, now: Tick) -> Self {
+        let elapsed = now.raw().saturating_sub(self.last_interaction_tick.raw());
+        let retention = 0.5f32.powf(elapsed as f32 / Self::HALF_LIFE_TICKS as f32);
+        Self {
+            value: (self.value * retention).clamp(-1.0, 1.0),
+            ..self
+        }
+    }
+
+    /// The interpretive band for the current value. Thresholds are
+    /// presentation vocabulary, not measurements: the debug readout
+    /// carries the exact value. A record decayed to ~0 reads Stranger
+    /// (history netted neutral), which is distinct from no record at
+    /// all (Unknown).
+    pub fn band(self) -> PlayerFamiliarityBand {
+        if self.value >= 0.5 {
+            PlayerFamiliarityBand::Trusting
+        } else if self.value >= 0.15 {
+            PlayerFamiliarityBand::Familiar
+        } else if self.value > -0.15 {
+            PlayerFamiliarityBand::Stranger
+        } else if self.value > -0.5 {
+            PlayerFamiliarityBand::Uneasy
+        } else {
+            PlayerFamiliarityBand::Wary
+        }
+    }
+}
+
+/// The interpretive band of a familiarity value, for debug text only.
+/// Bands are presentation vocabulary, never a brain input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PlayerFamiliarityBand {
+    Trusting,
+    Familiar,
+    Stranger,
+    Uneasy,
+    Wary,
+}
+
+impl PlayerFamiliarityBand {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Trusting => "trusting",
+            Self::Familiar => "familiar",
+            Self::Stranger => "stranger",
+            Self::Uneasy => "uneasy",
+            Self::Wary => "wary",
+        }
+    }
+}
+
+/// Familiarity earned or lost per applied kind. Tuning, debug-visible
+/// only: the player never sees these numbers. Positive kinds build
+/// slowly; negative kinds cost roughly twice as much — one slap costs
+/// more trust than one tickle builds, and a creature that has only ever
+/// been scolded reads wary, not neutral.
+const FAMILIARITY_PET_DELTA: f32 = 0.06;
+const FAMILIARITY_PRAISE_DELTA: f32 = 0.04;
+const FAMILIARITY_SCOLD_DELTA: f32 = -0.10;
+const FAMILIARITY_SLAP_DELTA: f32 = -0.15;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct HeadlessMotorChannelReceipt {
     pub command: ChannelCommand,
@@ -1382,6 +1751,13 @@ pub struct HeadlessWorld {
     speech: SpatialSpeechBus,
     last_creature_utterance_ticks: BTreeMap<u64, Tick>,
     pending_player_care: BTreeMap<u64, BodyEventDelta>,
+    /// Last applied player-care receipt per organism. Last-only history, not
+    /// a pending obligation: a rejected queue never erases it.
+    last_player_care: BTreeMap<u64, PlayerCareReceipt>,
+    /// Last familiarity record per organism. History, not a pending
+    /// obligation: a rejected queue never erases it, and a creature
+    /// never yet cared for has no entry (unknown, not hostile).
+    last_familiarity: BTreeMap<u64, PlayerFamiliarity>,
     player_hold: Option<player_hand::PlayerHold>,
     tracked_objects: TrackedObjectRegistry,
     habitats: HabitatAuthority,
@@ -1607,6 +1983,8 @@ impl HeadlessWorld {
             speech: SpatialSpeechBus::default(),
             last_creature_utterance_ticks: BTreeMap::new(),
             pending_player_care: BTreeMap::new(),
+            last_player_care: BTreeMap::new(),
+            last_familiarity: BTreeMap::new(),
             player_hold: None,
             tracked_objects: TrackedObjectRegistry::new(
                 seed,
@@ -1653,14 +2031,15 @@ impl HeadlessWorld {
         self.tick
     }
 
-    /// The Hand supplies a local physical stimulus, not an action selection.
-    /// Repeated input before one biological boundary cannot stack its dose.
-    pub fn queue_player_care(
+    /// Queue a bounded local experience. Delivery is at the next biological
+    /// boundary, not an authenticated verdict on a previous action.
+    pub fn queue_player_interaction_v1(
         &mut self,
         organism: OrganismId,
         source: Vec3f,
-        praise: bool,
-    ) -> Result<(), ScaffoldContractError> {
+        kind: crate::PlayerInteractionV1,
+    ) -> Result<crate::PlayerInteractionQueueOutcomeV1, ScaffoldContractError> {
+        let praise = kind.is_social();
         source.validate()?;
         let record = self
             .organism_registry
@@ -1686,16 +2065,131 @@ impl HeadlessWorld {
         {
             return Err(ScaffoldContractError::InvalidActionDecision);
         }
+        // New vocal disapproval reaches biology only through actual hearing.
+        // Zero hearing is an accepted but unperceived input, not psychic stress.
+        let received_social = record
+            .embodiment()
+            .sensor_gain(SensorCapability::Hearing)
+            .clamp(0.0, 1.0);
+        if kind == crate::PlayerInteractionV1::Scold && received_social == 0.0 {
+            return Ok(crate::PlayerInteractionQueueOutcomeV1::NoReceivedDose);
+        }
         let event = self
             .pending_player_care
             .entry(organism.raw())
             .or_insert_with(BodyEventDelta::zero);
-        if praise {
-            event.player_reward = 1.0;
-        } else {
-            event.social_contact = 0.25;
+        kind.apply(event);
+        if kind == crate::PlayerInteractionV1::Scold {
+            event.social_disapproval_v1 = received_social;
         }
-        Ok(())
+        Ok(crate::PlayerInteractionQueueOutcomeV1::Queued)
+    }
+
+    /// The last player-care dose this organism actually felt, if any.
+    /// `None` means the world holds no recorded receipt for it — unknown,
+    /// not a confirmed absence. A save from before receipts existed and a
+    /// creature never yet cared for both read as `None`; neither may be
+    /// presented as "this creature felt nothing".
+    pub fn last_player_care(&self, organism: OrganismId) -> Option<PlayerCareReceipt> {
+        self.last_player_care.get(&organism.raw()).copied()
+    }
+
+    /// The last familiarity record for this organism, if any. `None`
+    /// means the world holds no record for it — unknown, not a confirmed
+    /// absence. The stored value is the value at the last interaction;
+    /// use `PlayerFamiliarity::at_tick` or the presentation snapshot
+    /// for the decayed current value.
+    pub fn last_player_familiarity(&self, organism: OrganismId) -> Option<PlayerFamiliarity> {
+        self.last_familiarity.get(&organism.raw()).copied()
+    }
+
+    /// Record that a queued player-care dose was applied to this organism's
+    /// biology on `tick`. Call immediately after the biology advance that
+    /// consumed the dose; `before`/`after` are the biochemistry states around
+    /// that advance. A zero applied delta records nothing: the dose never
+    /// arrived, so there is no response to report.
+    fn record_player_care_receipt(
+        &mut self,
+        organism: OrganismId,
+        applied: BodyEventDelta,
+        tick: Tick,
+        before: &BiochemistryState,
+        after: &BiochemistryState,
+    ) {
+        // The kinds come from the four fields of the player-only dose
+        // that was actually consumed, never from which button was pressed
+        // and never from the merged body event: a collision's damage is
+        // not a slap, and a peer's touch is not a pet. Each field maps to
+        // exactly one kind (see `PlayerCareKindSet::from_dose`), so a
+        // mixed dose records the set of kinds it carried — no dose is
+        // unattributable, and the old both-negative/mixed-sign ambiguity
+        // is gone. A zero dose records nothing: the dose never arrived,
+        // so there is no response to report.
+        let kinds = PlayerCareKindSet::from_dose(applied);
+        if kinds.is_empty() {
+            return;
+        }
+        self.last_player_care.insert(
+            organism.raw(),
+            PlayerCareReceipt {
+                kinds,
+                applied_tick: tick,
+                praise_signal_before: before.homeostasis.hormones.extension[0],
+                praise_signal_after: after.homeostasis.hormones.extension[0],
+                loneliness_before: before.homeostasis.drives.loneliness,
+                loneliness_after: after.homeostasis.drives.loneliness,
+            },
+        );
+    }
+
+    /// Fold an applied player-care dose into this organism's familiarity.
+    /// Call immediately after `record_player_care_receipt`, with the same
+    /// consumed player-only dose and tick. The disposition moves by a
+    /// fixed amount per kind actually applied — pet +0.06, praise +0.04,
+    /// scold -0.10, slap -0.15; a mixed dose sums — and the stored value
+    /// is decayed to this tick first, so a long-ignored creature starts
+    /// from where its memory has faded to, not from its last high. The
+    /// result clamps to [-1, 1]. A zero dose changes nothing. These
+    /// deltas are tuning, debug-visible only: the player never sees
+    /// them, only what the creature does. Kind presence, not magnitude,
+    /// moves familiarity — a barely-heard scold counts the same as a
+    /// clear one; the dose's hearing gain is the receipt's business, not
+    /// this record's.
+    fn update_player_familiarity(
+        &mut self,
+        organism: OrganismId,
+        applied: BodyEventDelta,
+        tick: Tick,
+    ) {
+        let kinds = PlayerCareKindSet::from_dose(applied);
+        if kinds.is_empty() {
+            return;
+        }
+        let mut delta = 0.0;
+        if kinds.contains(PlayerCareKind::Pet) {
+            delta += FAMILIARITY_PET_DELTA;
+        }
+        if kinds.contains(PlayerCareKind::Praise) {
+            delta += FAMILIARITY_PRAISE_DELTA;
+        }
+        if kinds.contains(PlayerCareKind::Scold) {
+            delta += FAMILIARITY_SCOLD_DELTA;
+        }
+        if kinds.contains(PlayerCareKind::Slap) {
+            delta += FAMILIARITY_SLAP_DELTA;
+        }
+        let record = self
+            .last_familiarity
+            .entry(organism.raw())
+            .or_insert(PlayerFamiliarity {
+                value: 0.0,
+                last_interaction_tick: tick,
+                interactions: 0,
+            });
+        let current = record.at_tick(tick).value;
+        record.value = (current + delta).clamp(-1.0, 1.0);
+        record.last_interaction_tick = tick;
+        record.interactions += 1;
     }
 
     pub fn habitat_authority(&self) -> &HabitatAuthority {
@@ -1970,13 +2464,11 @@ impl HeadlessWorld {
                             .copied()
                             .unwrap_or_else(BodyEventDelta::zero),
                     );
-                    let body_event = combine_body_event(
-                        body_event,
-                        candidate
-                            .pending_player_care
-                            .remove(&organism_id.raw())
-                            .unwrap_or_else(BodyEventDelta::zero),
-                    );
+                    let applied_care = candidate
+                        .pending_player_care
+                        .remove(&organism_id.raw())
+                        .unwrap_or_else(BodyEventDelta::zero);
+                    let body_event = combine_body_event(body_event, applied_care);
                     let unlocalized_damage = body_event.damage;
                     // Stationary/body-only intervals receive the same actual
                     // surface-contact dose as action intervals, exactly once.
@@ -2014,6 +2506,11 @@ impl HeadlessWorld {
                         response.applied_body_event = body_event;
                         responses.push(response);
                     }
+                    let care_biology_before = *candidate
+                        .organism_registry
+                        .get(organism_id)
+                        .ok_or(ScaffoldContractError::InvalidId)?
+                        .biochemistry();
                     candidate.advance_biology_with_thermal_candidate(
                         organism_id,
                         next_tick,
@@ -2021,6 +2518,19 @@ impl HeadlessWorld {
                         None,
                         relief,
                     )?;
+                    let care_biology_after = *candidate
+                        .organism_registry
+                        .get(organism_id)
+                        .ok_or(ScaffoldContractError::InvalidId)?
+                        .biochemistry();
+                    candidate.record_player_care_receipt(
+                        organism_id,
+                        applied_care,
+                        next_tick,
+                        &care_biology_before,
+                        &care_biology_after,
+                    );
+                    candidate.update_player_familiarity(organism_id, applied_care, next_tick);
                     #[cfg(test)]
                     {
                         advanced_organism = true;
@@ -2801,6 +3311,20 @@ impl HeadlessWorld {
             digest.write_bytes(b"player-care-v1");
             digest.write_bytes(
                 &serde_json::to_vec(&self.pending_player_care)
+                    .map_err(|_| ScaffoldContractError::InvalidId)?,
+            );
+        }
+        if !self.last_player_care.is_empty() {
+            digest.write_bytes(b"player-care-receipt-v1");
+            digest.write_bytes(
+                &serde_json::to_vec(&self.last_player_care)
+                    .map_err(|_| ScaffoldContractError::InvalidId)?,
+            );
+        }
+        if !self.last_familiarity.is_empty() {
+            digest.write_bytes(b"player-familiarity-v1");
+            digest.write_bytes(
+                &serde_json::to_vec(&self.last_familiarity)
                     .map_err(|_| ScaffoldContractError::InvalidId)?,
             );
         }
@@ -3608,6 +4132,8 @@ impl HeadlessWorld {
             ecology: self.ecology.clone(),
             audible_utterances: self.speech.snapshot(),
             pending_player_care: self.pending_player_care.clone(),
+            last_player_care: self.last_player_care.clone(),
+            last_familiarity: self.last_familiarity.clone(),
             ingestion_observations: self.ingestion_observations.clone(),
             player_hold: self.player_hold.clone(),
             last_creature_utterance_ticks: self
@@ -3744,7 +4270,7 @@ impl HeadlessWorld {
                 .get(OrganismId(*id))
                 .is_some_and(|record| record.lifecycle().is_alive())
                 || event.energy != 0.0
-                || event.damage != 0.0
+                || (event.damage != 0.0 && event.damage != 0.02)
                 || event.temperature_stress != 0.0
                 || event.nutrition != 0.0
                 || event.play_stimulation != 0.0
@@ -3774,6 +4300,8 @@ impl HeadlessWorld {
             ecology: state.ecology.clone(),
             speech: SpatialSpeechBus::restore(state.audible_utterances.clone(), state.tick)?,
             pending_player_care: state.pending_player_care.clone(),
+            last_player_care: state.last_player_care.clone(),
+            last_familiarity: state.last_familiarity.clone(),
             player_hold: state.player_hold.clone(),
             last_creature_utterance_ticks: state
                 .last_creature_utterance_ticks
@@ -3896,8 +4424,10 @@ impl HeadlessWorld {
                 )
                 .map(|draft| (draft, None))
             }
-            SensorProfile::GroundedObjectSlotsV1 | SensorProfile::GroundedTerrainVisionV1 => {
-                let terrain_vision = profile == SensorProfile::GroundedTerrainVisionV1;
+            SensorProfile::GroundedObjectSlotsV1
+            | SensorProfile::GroundedTerrainVisionV1
+            | SensorProfile::GroundedTerrainObjectPortsV2 => {
+                let terrain_vision = profile.has_terrain_vision();
                 let snapshot = match (index, terrain_vision) {
                     (Some(index), true) => {
                         let observer = self.indexed_agent_for(organism_id, index)?;
@@ -4040,6 +4570,19 @@ impl HeadlessWorld {
                             &obstacles,
                         )?;
                     }
+                }
+                // Player cues are present in every grounded profile. Environmental touch
+                // is already calibrated by the terrain helper; calibrate each
+                // player touch once, then max-mix without attenuating that contact.
+                // Praise retains its legacy received-dose contract (no extra hearing gain).
+                if let Some(event) = self.pending_player_care.get(&organism_id.raw()) {
+                    sensory.channels.auditory_acoustic[1] = event.player_reward;
+                    sensory.channels.auditory_acoustic[2] = event.social_disapproval_v1;
+                    let touch_gain =
+                        embodiment.map_or(1.0, |body| body.sensor_gain(SensorCapability::Touch));
+                    sensory.channels.tactile_contact[0] = sensory.channels.tactile_contact[0]
+                        .max((event.social_contact * touch_gain).clamp(0.0, 1.0))
+                        .max((event.damage * touch_gain).clamp(0.0, 1.0));
                 }
                 let heard = self
                     .speech
@@ -4223,13 +4766,6 @@ impl HeadlessWorld {
         let gain =
             |capability| record.map_or(1.0, |record| record.embodiment().sensor_gain(capability));
         let yaw = observer.body_yaw + observer.head_yaw;
-        if let Some(event) = observer
-            .organism_id
-            .and_then(|id| self.pending_player_care.get(&id.raw()))
-        {
-            sensory.channels.tactile_contact[0] = event.social_contact;
-            sensory.channels.auditory_acoustic[1] = event.player_reward;
-        }
         let lateral = Vec3f::new(-yaw.sin() * 0.25, 0.0, yaw.cos() * 0.25);
         let samples = [
             add(observer.position, lateral),
@@ -4973,12 +5509,11 @@ impl HeadlessWorld {
             ..BodyEventDelta::zero()
         };
         let body_event = combine_body_event(ambient_event, action_and_hazard_event);
-        let mut body_event = combine_body_event(
-            body_event,
-            self.pending_player_care
-                .remove(&bundle.organism_id.raw())
-                .unwrap_or_else(BodyEventDelta::zero),
-        );
+        let applied_care = self
+            .pending_player_care
+            .remove(&bundle.organism_id.raw())
+            .unwrap_or_else(BodyEventDelta::zero);
+        let mut body_event = combine_body_event(body_event, applied_care);
         if let Some((novelty, _)) = novelty {
             body_event.perceived_novelty = novelty;
         }
@@ -5022,6 +5557,11 @@ impl HeadlessWorld {
         let (body_event, relief) =
             self.thermal_interval_event(body_event, initial_thermal.max(final_thermal));
         body_event.validate_contract()?;
+        let care_biology_before = *self
+            .organism_registry
+            .get(bundle.organism_id)
+            .ok_or(ScaffoldContractError::InvalidId)?
+            .biochemistry();
         if let Some(recovery) = awake_rest {
             // The typed entry validated the inherited recipe and neutral posture.
             // Every realized segment counts, including cancelled net paths. Fresh
@@ -5068,6 +5608,14 @@ impl HeadlessWorld {
             .get(bundle.organism_id)
             .ok_or(ScaffoldContractError::InvalidId)?
             .biochemistry();
+        self.record_player_care_receipt(
+            bundle.organism_id,
+            applied_care,
+            outcome_tick,
+            &care_biology_before,
+            &biology_after,
+        );
+        self.update_player_familiarity(bundle.organism_id, applied_care, outcome_tick);
 
         let mut touched = BTreeSet::new();
         let mut channel_observations = Vec::new();
@@ -5278,17 +5826,21 @@ impl HeadlessWorld {
         };
         action_result.body_event.social_contact =
             peer_touch_dose(initial_peer_touch || final_peer_touch);
-        action_result.body_event = combine_body_event(
-            action_result.body_event,
-            self.pending_player_care
-                .remove(&command.organism_id.raw())
-                .unwrap_or_else(BodyEventDelta::zero),
-        );
+        let applied_care = self
+            .pending_player_care
+            .remove(&command.organism_id.raw())
+            .unwrap_or_else(BodyEventDelta::zero);
+        action_result.body_event = combine_body_event(action_result.body_event, applied_care);
         let final_thermal = self.thermal_contact_severity_at(world_entity_id, final_position);
         let (body_event, relief) = self
             .thermal_interval_event(action_result.body_event, initial_thermal.max(final_thermal));
         action_result.body_event = body_event;
         self.last_action_result = Some(action_result.clone());
+        let care_biology_before = *self
+            .organism_registry
+            .get(command.organism_id)
+            .ok_or(ScaffoldContractError::InvalidId)?
+            .biochemistry();
         self.advance_biology_with_thermal_candidate(
             command.organism_id,
             outcome_tick,
@@ -5305,6 +5857,14 @@ impl HeadlessWorld {
         if biology_after.tick != outcome_tick || action_result.command != *command {
             return Err(ScaffoldContractError::InvalidActionDecision);
         }
+        self.record_player_care_receipt(
+            command.organism_id,
+            applied_care,
+            outcome_tick,
+            &care_biology_before,
+            &biology_after,
+        );
+        self.update_player_familiarity(command.organism_id, applied_care, outcome_tick);
         #[cfg(test)]
         if self.injected_post_action_failure {
             return Err(ScaffoldContractError::InvalidDecisionEvidence);
@@ -8070,6 +8630,7 @@ fn combine_body_event(total: BodyEventDelta, event: BodyEventDelta) -> BodyEvent
         // Contact is exposure in this interval, not a count of reporting channels.
         social_contact: total.social_contact.max(event.social_contact),
         player_reward: (total.player_reward + event.player_reward).clamp(0.0, 1.0),
+        social_disapproval_v1: total.social_disapproval_v1.max(event.social_disapproval_v1),
         play_stimulation: (total.play_stimulation + event.play_stimulation).clamp(0.0, 1.0),
         perceived_novelty: (total.perceived_novelty + event.perceived_novelty).clamp(0.0, 1.0),
         investigation: (total.investigation + event.investigation).clamp(0.0, 1.0),
@@ -12140,6 +12701,7 @@ mod task_6_factorized_motor_tests {
             nutrition: 0.04,
             social_contact: 0.05,
             player_reward: 0.06,
+            social_disapproval_v1: 0.0,
             play_stimulation: 0.07,
             perceived_novelty: 0.08,
             investigation: 0.09,
@@ -15090,3 +15652,6 @@ fn motion_sphere_entry(start: Vec3f, end: Vec3f, center: Vec3f, radius: f32) -> 
 mod body_clearance_tests;
 
 mod translation_budget;
+
+#[cfg(test)]
+mod player_interaction_v1_tests;

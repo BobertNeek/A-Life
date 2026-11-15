@@ -3127,7 +3127,16 @@ pub(crate) fn close_foundation_navigation_gate(
                 {
                     // An ordinary spatial Hand praise stimulus: world reach and
                     // occlusion can reject it. No synthetic reward is written.
-                    if runtime.provide_player_care(subject, source, true).is_ok() {
+                    if runtime
+                        .provide_player_interaction_v1(
+                            subject,
+                            source,
+                            alife_world::PlayerInteractionV1::Praise,
+                        )
+                        .is_ok_and(|outcome| {
+                            outcome == alife_world::PlayerInteractionQueueOutcomeV1::Queued
+                        })
+                    {
                         scenario
                             .last_language_praise_tick
                             .set(Some(runtime.world().tick().raw()));

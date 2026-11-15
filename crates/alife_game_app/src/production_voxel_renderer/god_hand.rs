@@ -270,6 +270,35 @@ fn dropped_creature_selection(
     }
 }
 
+#[cfg(any(test, feature = "gpu-runtime"))]
+pub(super) fn hand_creature_gesture_kinds(
+    punish_modifier: bool,
+) -> (
+    alife_world::PlayerInteractionV1,
+    alife_world::PlayerInteractionV1,
+    care_dock::Action,
+    care_dock::Action,
+    &'static str,
+) {
+    if punish_modifier {
+        (
+            alife_world::PlayerInteractionV1::Slap,
+            alife_world::PlayerInteractionV1::Scold,
+            care_dock::Action::Slap,
+            care_dock::Action::Scold,
+            "Corrected creature; slap and scold queued",
+        )
+    } else {
+        (
+            alife_world::PlayerInteractionV1::Pet,
+            alife_world::PlayerInteractionV1::Praise,
+            care_dock::Action::Pet,
+            care_dock::Action::Praise,
+            "Petted creature; pet and praise queued",
+        )
+    }
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "Bevy injects independent ECS system parameters."
@@ -386,8 +415,9 @@ pub(super) fn input(
                 hand.pressed = None;
             }
         }
-        let petting = window.focused && hand.held.is_none() && mouse.pressed(MouseButton::Right);
-        if petting && now - hand.last_pet_at >= 0.45 {
+        let gesture_active =
+            window.focused && hand.held.is_none() && mouse.pressed(MouseButton::Right);
+        if gesture_active && now - hand.last_pet_at >= 0.45 {
             if let Some(hovered_creature) = selection
                 .hovered
                 .filter(|s| s.kind == StableVoxelRefKind::Creature)
@@ -400,17 +430,29 @@ pub(super) fn input(
                         .filter(|o| o.kind == WorldObjectKind::Agent)
                         .and_then(|o| o.organism_id.map(|org| (org, o.position)));
                     if let Some((organism, source)) = target {
-                        // A stroke is gentle physical contact plus the player's approval
-                        // (Creatures' "tickle"); the world validates reach for each part.
-                        let touched = runtime
+                        let punish_modifier = keyboard.any_pressed([
+                            KeyCode::ShiftLeft,
+                            KeyCode::ShiftRight,
+                            KeyCode::AltLeft,
+                            KeyCode::AltRight,
+                        ]);
+                        let (contact_kind, vocal_kind, contact_action, vocal_action, status) =
+                            hand_creature_gesture_kinds(punish_modifier);
+                        // Positive right-click strokes and praises ("tickle"); Shift/Alt+right-click
+                        // delivers physical correction and vocal scold through canonical world rules.
+                        let contact_queued = runtime
                             .runtime
-                            .provide_player_care(organism, source, false)
-                            .is_ok();
-                        let praised = runtime
+                            .provide_player_interaction_v1(organism, source, contact_kind)
+                            .is_ok_and(|outcome| {
+                                outcome == alife_world::PlayerInteractionQueueOutcomeV1::Queued
+                            });
+                        let vocal_queued = runtime
                             .runtime
-                            .provide_player_care(organism, source, true)
-                            .is_ok();
-                        if touched || praised {
+                            .provide_player_interaction_v1(organism, source, vocal_kind)
+                            .is_ok_and(|outcome| {
+                                outcome == alife_world::PlayerInteractionQueueOutcomeV1::Queued
+                            });
+                        if contact_queued || vocal_queued {
                             hand.last_pet_at = now;
                             hand.release_until = now + 0.25;
                             follow.target_stable_id = Some(id);
@@ -419,24 +461,27 @@ pub(super) fn input(
                             }
                             if let Some(ux) = ux.as_deref_mut() {
                                 ux.last_error = None;
-                                ux.last_action =
-                                    "Petted creature; gentle touch and praise queued".to_string();
+                                ux.last_action = status.to_string();
                             }
                             if let Some(dock) = dock.as_deref_mut() {
                                 // Sync dock selection first so ux_input preserves these badges.
                                 dock.observe_selection(selection.selected);
-                                if touched {
-                                    dock.record(
-                                        care_dock::Action::Touch,
-                                        care_dock::Evidence::Queued,
-                                    );
-                                }
-                                if praised {
-                                    dock.record(
-                                        care_dock::Action::Praise,
-                                        care_dock::Evidence::Queued,
-                                    );
-                                }
+                                dock.record(
+                                    contact_action,
+                                    if contact_queued {
+                                        care_dock::Evidence::Queued
+                                    } else {
+                                        care_dock::Evidence::None
+                                    },
+                                );
+                                dock.record(
+                                    vocal_action,
+                                    if vocal_queued {
+                                        care_dock::Evidence::Queued
+                                    } else {
+                                        care_dock::Evidence::None
+                                    },
+                                );
                             }
                             if let Some(frame) = frame.as_deref_mut() {
                                 frame.refresh_world_objects(runtime.runtime.world());
@@ -1210,5 +1255,29 @@ mod tests {
         );
         let flat = dropped_creature_selection(id, Vec3f::new(3.2, 9.9, 0.0), false);
         assert_eq!(flat.tile, Some(VoxelTileCoord::new(3, 9)));
+    }
+
+    #[test]
+    fn right_click_god_hand_supports_pet_praise_and_shift_slap_scold_gestures() {
+        assert_eq!(
+            hand_creature_gesture_kinds(false),
+            (
+                alife_world::PlayerInteractionV1::Pet,
+                alife_world::PlayerInteractionV1::Praise,
+                care_dock::Action::Pet,
+                care_dock::Action::Praise,
+                "Petted creature; pet and praise queued",
+            )
+        );
+        assert_eq!(
+            hand_creature_gesture_kinds(true),
+            (
+                alife_world::PlayerInteractionV1::Slap,
+                alife_world::PlayerInteractionV1::Scold,
+                care_dock::Action::Slap,
+                care_dock::Action::Scold,
+                "Corrected creature; slap and scold queued",
+            )
+        );
     }
 }

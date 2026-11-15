@@ -341,9 +341,16 @@ fn rename_round_trip_preserves_identity_and_acquired_world_state() {
     world.replace_habitat_authority(habitats).unwrap();
     let id = world.entity_id("agent-b").unwrap();
     let position = world.entity(id).unwrap().position;
-    world
-        .queue_player_care(OrganismId(8), position, true)
-        .unwrap();
+    assert_eq!(
+        world
+            .queue_player_interaction_v1(
+                OrganismId(8),
+                position,
+                alife_world::PlayerInteractionV1::Praise,
+            )
+            .unwrap(),
+        alife_world::PlayerInteractionQueueOutcomeV1::Queued
+    );
     world.try_advance_tick().unwrap();
     world
         .emit_player_tokens(

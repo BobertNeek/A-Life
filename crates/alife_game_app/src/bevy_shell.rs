@@ -1170,18 +1170,6 @@ fn reconcile_production_presentation(
                 && (outcome.physical_contact == Some(alife_core::PhysicalContactKind::Blocked)
                     || outcome.action_failure == Some(alife_core::ReferenceActionFailure::Blocked))
         });
-        if let Some(response) = crate::production_voxel_renderer::v0_confirmed_creature_response(
-            row,
-            frame.previous.organism(sample.stable_id),
-            row.motor
-                .as_ref()
-                .and_then(|motor| motor.target_entity)
-                .and_then(|target| frame.current.object(target)),
-        ) {
-            if response != "Attempt blocked" {
-                sample.last_response = Some(response);
-            }
-        }
         sample.fatigue = homeostasis.drives.fatigue;
         sample.fear = homeostasis.drives.fear;
         sample.cortisol = homeostasis.hormones.cortisol;
