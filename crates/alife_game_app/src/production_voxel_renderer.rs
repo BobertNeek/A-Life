@@ -4802,7 +4802,7 @@ fn sync_v0_player_control_strip(
         }
     }
     if ux.pending_food_move.is_some() && !ux.debug_mode {
-        text.push_str("\nFood chosen to move: click ground, then G. Esc cancels.");
+        text.push_str("\nFood chosen to move: click ground or press G. Esc cancels.");
     }
     for (mut strip, mut visibility, mut node) in &mut strips {
         node.bottom = Val::Px(if ux.last_error.is_some() { 108.0 } else { 92.0 });
@@ -5771,6 +5771,39 @@ fn sync_fvr04_camera_follow(
     }
 }
 
+fn fvr04_creature_world_label_text(
+    sample: &Fvr04CreatureExpressionSample,
+    row: Option<&WorldOrganismPresentationRow>,
+) -> String {
+    let raw_label = row
+        .map(|r| r.object.label.as_str())
+        .filter(|label| !label.trim().is_empty())
+        .unwrap_or(&sample.display_label);
+    let name = v0_player_creature_name(raw_label, sample.stable_id.raw());
+    let disposition = row.and_then(|r| match &r.familiarity {
+        alife_world::PresentationEvidence::Observed { value, .. } => Some(match value.band() {
+            alife_world::PlayerFamiliarityBand::Trusting => "Trusting",
+            alife_world::PlayerFamiliarityBand::Familiar => "Familiar",
+            alife_world::PlayerFamiliarityBand::Stranger => "Stranger",
+            alife_world::PlayerFamiliarityBand::Uneasy => "Uneasy",
+            alife_world::PlayerFamiliarityBand::Wary => "Wary",
+        }),
+        alife_world::PresentationEvidence::Unknown => None,
+    });
+    match disposition {
+        Some(band) => format!(
+            "{name}\n{}  |  {}  |  {band}",
+            sample.animation.label(),
+            sample.expression.label()
+        ),
+        None => format!(
+            "{name}\n{}  |  {}",
+            sample.animation.label(),
+            sample.expression.label()
+        ),
+    }
+}
+
 fn sync_fvr04_creature_label(
     selection: Res<Fvr03ProductionVoxelSelectionResource>,
     follow: Option<Res<Fvr04ProductionCreatureFollowResource>>,
@@ -5792,7 +5825,8 @@ fn sync_fvr04_creature_label(
 ) {
     let refresh_text = selection.is_changed()
         || creatures.is_changed()
-        || follow.as_ref().is_some_and(|follow| follow.is_changed());
+        || follow.as_ref().is_some_and(|follow| follow.is_changed())
+        || frame.as_ref().is_some_and(|frame| frame.is_changed());
     // The followed creature keeps its floating name/mood label after the player clicks
     // ground or food, so the creature in the player's care never becomes anonymous.
     let followed = follow
@@ -5863,11 +5897,9 @@ fn sync_fvr04_creature_label(
         return;
     };
     let label_text = refresh_text.then(|| {
-        format!(
-            "{}\n{}  |  {}",
-            v0_player_creature_name(&sample.display_label, sample.stable_id.raw()),
-            sample.animation.label(),
-            sample.expression.label()
+        fvr04_creature_world_label_text(
+            sample,
+            frame.as_deref().and_then(|f| f.current.organism(stable_id)),
         )
     });
     for (mut text, mut transform, mut visibility) in &mut labels {
@@ -7669,5 +7701,92 @@ mod tests {
         };
         let wary_score = creature_care_urgency_score(&wary).unwrap();
         assert!(wary_score >= 1.0 && wary_score > cautious_score);
+    }
+
+    #[test]
+    fn world_label_text_includes_observed_familiarity_band_and_live_renamed_label() {
+        use alife_core::{BrainCapacityClass, CreatureGenome, FoundationGeneticIdentity};
+        use alife_world::{PlayerFamiliarity, PresentationEvidence, WorldOrganismRecord};
+
+        let mut world = HeadlessScenarioBuilder::new(37)
+            .agent("Pip", OrganismId(1), Vec3f::ZERO)
+            .build()
+            .unwrap();
+        let entity = world.entity_id("Pip").unwrap();
+        let genome = CreatureGenome::early_mammal_founder(
+            37,
+            FoundationGeneticIdentity::new(10, 1, 7, BrainCapacityClass::N512_ID).unwrap(),
+        )
+        .unwrap();
+        let phenotype = genome.express().unwrap();
+        world
+            .register_organism_record(
+                WorldOrganismRecord::newborn(OrganismId(1), entity, genome, phenotype, Tick::ZERO)
+                    .unwrap(),
+            )
+            .unwrap();
+
+        let mut row = world.presentation_snapshot().organisms.remove(0);
+        let sample = Fvr04CreatureExpressionSample {
+            stable_id: entity,
+            organism_id: OrganismId(1),
+            display_label: "production-creature-1".into(),
+            brain_class_id: None,
+            brain_neuron_count: None,
+            hunger: 0.1,
+            body_energy: Some(0.9),
+            praise_signal: 0.0,
+            last_attempt_blocked: false,
+            fatigue: 0.1,
+            fear: 0.0,
+            cortisol: 0.1,
+            dopamine: 0.5,
+            reproductive_drive: 0.0,
+            sleep_pressure: 0.1,
+            social: 0.5,
+            fast_memory_count: None,
+            lifetime_memory_count: None,
+            memory_record_count: None,
+            concept_count: None,
+            unresolved_gap_count: None,
+            lifetime_learning_enabled: None,
+            sleep_phase_raw: None,
+            consolidation_state_raw: None,
+            last_consolidated_tick: None,
+            topology_update_count: None,
+            expression: CreatureExpressionState::Neutral,
+            animation: CreatureAnimationState::Idle,
+        };
+
+        assert_eq!(
+            fvr04_creature_world_label_text(&sample, Some(&row)),
+            "Pip\nIdle  |  Calm"
+        );
+
+        row.familiarity = PresentationEvidence::Observed {
+            value: PlayerFamiliarity {
+                value: 0.65,
+                last_interaction_tick: Tick::new(4),
+                interactions: 6,
+            },
+            tick: Tick::new(4),
+        };
+        assert_eq!(
+            fvr04_creature_world_label_text(&sample, Some(&row)),
+            "Pip\nIdle  |  Calm  |  Trusting"
+        );
+
+        row.familiarity = PresentationEvidence::Observed {
+            value: PlayerFamiliarity {
+                value: -0.75,
+                last_interaction_tick: Tick::new(5),
+                interactions: 7,
+            },
+            tick: Tick::new(5),
+        };
+        assert_eq!(
+            fvr04_creature_world_label_text(&sample, Some(&row)),
+            "Pip\nIdle  |  Calm  |  Wary"
+        );
     }
 }

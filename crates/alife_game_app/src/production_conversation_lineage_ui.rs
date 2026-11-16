@@ -3025,11 +3025,64 @@ pub(crate) fn adapt_speech_composer(world: &mut bevy::prelude::World) {
     composer::adapt(world);
 }
 
-#[allow(clippy::type_complexity)]
+const fn creature_speech_frequency_allows(
+    narration: NarrationDisplayFrequency,
+    utterance_id: UtteranceId,
+    speaker_is_focused: bool,
+) -> bool {
+    match narration {
+        NarrationDisplayFrequency::Off => false,
+        _ if speaker_is_focused => true,
+        NarrationDisplayFrequency::Sparse => utterance_id.raw() % 4 == 0,
+        NarrationDisplayFrequency::Normal => utterance_id.raw() % 2 == 0,
+        NarrationDisplayFrequency::Frequent => true,
+    }
+}
+
+fn resolve_live_speaker_position(
+    stable_id: WorldEntityId,
+    entity_map: Option<&crate::BevyEntityMap>,
+    roots: &bevy::prelude::Query<
+        (
+            &crate::production_voxel_renderer::ProductionCreatureAssemblyRoot,
+            &Transform,
+        ),
+        bevy::prelude::Without<ProductionCreatureSpeechBubble>,
+    >,
+    fallback_position: Option<bevy::prelude::Vec3>,
+) -> Option<bevy::prelude::Vec3> {
+    if let Some(position) = entity_map
+        .and_then(|map| map.bevy_entity(stable_id))
+        .and_then(|entity| roots.get(entity).ok())
+        .filter(|(root, _)| root.stable_id == stable_id)
+        .map(|(_, transform)| transform.translation)
+        .or_else(|| {
+            roots
+                .iter()
+                .find(|(root, _)| root.stable_id == stable_id)
+                .map(|(_, transform)| transform.translation)
+        })
+    {
+        return Some(position);
+    }
+    fallback_position
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn sync_production_conversation_lineage_ui(
     state: Res<ProductionConversationLineageUiState>,
     scene: Res<Fvr03ProductionVoxelSceneResource>,
     creatures: Res<Fvr04ProductionCreatureSceneResource>,
+    selection: Option<Res<Fvr03ProductionVoxelSelectionResource>>,
+    follow: Option<Res<Fvr04ProductionCreatureFollowResource>>,
+    entity_map: Option<Res<crate::BevyEntityMap>>,
+    roots: bevy::prelude::Query<
+        (
+            &crate::production_voxel_renderer::ProductionCreatureAssemblyRoot,
+            &Transform,
+        ),
+        bevy::prelude::Without<ProductionCreatureSpeechBubble>,
+    >,
     mut panels: ParamSet<(
         bevy::prelude::Query<(&mut Text, &mut Visibility), With<ProductionSpeechEntryPanel>>,
         bevy::prelude::Query<(&mut Text, &mut Visibility), With<ProductionSpeechControlsPanel>>,
@@ -3040,101 +3093,114 @@ fn sync_production_conversation_lineage_ui(
         >,
     )>,
 ) {
-    if !state.is_changed()
-        && !(state.creature_utterance_active && (scene.is_changed() || creatures.is_changed()))
-    {
+    if !state.is_changed() && !state.creature_utterance_active {
         return;
     }
-    for (mut text, mut visibility) in &mut panels.p0() {
-        let next_visibility = if state.input_open {
-            Visibility::Visible
-        } else {
-            Visibility::Hidden
-        };
-        if *visibility != next_visibility {
-            *visibility = next_visibility;
-        }
-        if !state.input_open {
-            continue;
-        }
-        let next_text = speech_entry_text(&state);
-        if text.0 != next_text {
-            text.0 = next_text;
-        }
-    }
-    for (mut text, mut visibility) in &mut panels.p1() {
-        if !state.developer_overlay {
-            if *visibility != Visibility::Hidden {
-                *visibility = Visibility::Hidden;
+    if state.is_changed() {
+        for (mut text, mut visibility) in &mut panels.p0() {
+            let next_visibility = if state.input_open {
+                Visibility::Visible
+            } else {
+                Visibility::Hidden
+            };
+            if *visibility != next_visibility {
+                *visibility = next_visibility;
             }
-            continue;
-        }
-        *visibility = Visibility::Visible;
-        let next_text = format!(
-            "Enter speak | Y Lineage Library | F6 creature text:{} | F7 narration:{} | F8 rendered text:{} | F10 raw:{} | F11 SLM:{}\n{}",
-            if state.muted { "off" } else { "on" },
-            state.narration.label(),
-            on_off(state.rendered_translation_visible),
-            on_off(state.raw_tokens_visible),
-            if state.slm_off { "off" } else { "assisted" },
-            state.status
-        );
-        if text.0 != next_text {
-            text.0 = next_text;
-        }
-    }
-    for (mut text, mut visibility) in &mut panels.p2() {
-        if !state.developer_overlay {
-            if *visibility != Visibility::Hidden {
-                *visibility = Visibility::Hidden;
+            if !state.input_open {
+                continue;
             }
-            continue;
+            let next_text = speech_entry_text(&state);
+            if text.0 != next_text {
+                text.0 = next_text;
+            }
         }
-        let receipt = state
-            .last_creature_receipt
-            .as_ref()
-            .or(state.last_player_receipt.as_ref());
-        let next_text = receipt.map_or_else(
-            || "Speech Inspector [DEV ONLY]\nNo utterance receipt".to_string(),
-            |receipt| {
-                let raw_tokens = if state.raw_tokens_visible {
-                    receipt
-                        .literal_tokens
-                        .iter()
-                        .map(|token| token.raw().to_string())
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                } else {
-                    "hidden".to_string()
-                };
-                format!(
-                    "Speech Inspector [DEV ONLY]\nutterance {} | addressee {}\nraw tokens: {}\nliteral: {}\nrendered: {}\nconfidence {:.2} | SLM-assisted {} | uncertain {}",
-                    receipt.utterance_id.raw(),
-                    receipt
-                        .addressee
-                        .map(|id| id.raw().to_string())
-                        .unwrap_or_else(|| "broadcast".to_string()),
-                    raw_tokens,
-                    receipt.literal_text,
-                    receipt.rendered_text,
-                    receipt.confidence.raw(),
-                    receipt.assisted,
-                    receipt.uncertain,
-                )
-            },
-        );
-        if text.0 != next_text {
-            text.0 = next_text;
+        for (mut text, mut visibility) in &mut panels.p1() {
+            if !state.developer_overlay {
+                if *visibility != Visibility::Hidden {
+                    *visibility = Visibility::Hidden;
+                }
+                continue;
+            }
+            *visibility = Visibility::Visible;
+            let next_text = format!(
+                "Enter speak | Y Lineage Library | F6 creature text:{} | F7 narration:{} | F8 rendered text:{} | F10 raw:{} | F11 SLM:{}\n{}",
+                if state.muted { "off" } else { "on" },
+                state.narration.label(),
+                on_off(state.rendered_translation_visible),
+                on_off(state.raw_tokens_visible),
+                if state.slm_off { "off" } else { "assisted" },
+                state.status
+            );
+            if text.0 != next_text {
+                text.0 = next_text;
+            }
         }
-        let next_visibility = if receipt.is_some() {
-            Visibility::Visible
-        } else {
-            Visibility::Hidden
-        };
-        if *visibility != next_visibility {
-            *visibility = next_visibility;
+        for (mut text, mut visibility) in &mut panels.p2() {
+            if !state.developer_overlay {
+                if *visibility != Visibility::Hidden {
+                    *visibility = Visibility::Hidden;
+                }
+                continue;
+            }
+            let receipt = state
+                .last_creature_receipt
+                .as_ref()
+                .or(state.last_player_receipt.as_ref());
+            let next_text = receipt.map_or_else(
+                || "Speech Inspector [DEV ONLY]\nNo utterance receipt".to_string(),
+                |receipt| {
+                    let raw_tokens = if state.raw_tokens_visible {
+                        receipt
+                            .literal_tokens
+                            .iter()
+                            .map(|token| token.raw().to_string())
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    } else {
+                        "hidden".to_string()
+                    };
+                    format!(
+                        "Speech Inspector [DEV ONLY]\nutterance {} | addressee {}\nraw tokens: {}\nliteral: {}\nrendered: {}\nconfidence {:.2} | SLM-assisted {} | uncertain {}",
+                        receipt.utterance_id.raw(),
+                        receipt
+                            .addressee
+                            .map(|id| id.raw().to_string())
+                            .unwrap_or_else(|| "broadcast".to_string()),
+                        raw_tokens,
+                        receipt.literal_text,
+                        receipt.rendered_text,
+                        receipt.confidence.raw(),
+                        receipt.assisted,
+                        receipt.uncertain,
+                    )
+                },
+            );
+            if text.0 != next_text {
+                text.0 = next_text;
+            }
+            let next_visibility = if receipt.is_some() {
+                Visibility::Visible
+            } else {
+                Visibility::Hidden
+            };
+            if *visibility != next_visibility {
+                *visibility = next_visibility;
+            }
         }
     }
+    let focused_creature_id = selection
+        .as_ref()
+        .and_then(|s| {
+            s.selected
+                .filter(|r| r.kind == StableVoxelRefKind::Creature)
+                .and_then(|r| r.stable_id)
+                .or_else(|| {
+                    s.hovered
+                        .filter(|r| r.kind == StableVoxelRefKind::Creature)
+                        .and_then(|r| r.stable_id)
+                })
+        })
+        .or_else(|| follow.as_ref().and_then(|f| f.target_stable_id));
     for (mut text, mut transform, mut visibility) in &mut panels.p3() {
         let receipt = state.last_creature_receipt.as_ref();
         let stable_id = state.last_creature_speaker.and_then(|speaker| {
@@ -3144,15 +3210,11 @@ fn sync_production_conversation_lineage_ui(
                 .find(|sample| sample.organism_id == speaker)
                 .map(|sample| sample.stable_id)
         });
-        let show_for_frequency =
-            state
-                .last_creature_utterance_id
-                .is_some_and(|id| match state.narration {
-                    NarrationDisplayFrequency::Off => false,
-                    NarrationDisplayFrequency::Sparse => id.raw() % 4 == 0,
-                    NarrationDisplayFrequency::Normal => id.raw() % 2 == 0,
-                    NarrationDisplayFrequency::Frequent => true,
-                });
+        let speaker_is_focused = stable_id.is_some()
+            && focused_creature_id.is_some_and(|focused| Some(focused) == stable_id);
+        let show_for_frequency = state.last_creature_utterance_id.is_some_and(|id| {
+            creature_speech_frequency_allows(state.narration, id, speaker_is_focused)
+        });
         if !creature_speech_visible(
             state.muted,
             state.creature_utterance_active,
@@ -3186,8 +3248,14 @@ fn sync_production_conversation_lineage_ui(
         if text.0 != next_text {
             text.0 = next_text;
         }
-        if let Some(position) = scene.selection_position(stable_id.expect("checked above")) {
-            let next_translation = position + bevy::prelude::Vec3::Y * 1.55;
+        let speaker_id = stable_id.expect("checked above");
+        if let Some(position) = resolve_live_speaker_position(
+            speaker_id,
+            entity_map.as_deref(),
+            &roots,
+            scene.selection_position(speaker_id),
+        ) {
+            let next_translation = position + bevy::prelude::Vec3::Y * 1.82;
             if transform.translation != next_translation {
                 transform.translation = next_translation;
             }
@@ -4473,6 +4541,118 @@ mod tests {
     fn muted_creature_text_never_becomes_visible() {
         assert!(!creature_speech_visible(true, true, true, true, true));
         assert!(creature_speech_visible(false, true, true, true, true));
+    }
+
+    #[test]
+    fn focused_creature_speech_bypasses_normal_and_sparse_throttling_but_respects_off() {
+        let odd_id = UtteranceId::new(3).unwrap();
+        let even_id = UtteranceId::new(2).unwrap();
+        let quad_id = UtteranceId::new(4).unwrap();
+
+        assert!(!creature_speech_frequency_allows(
+            NarrationDisplayFrequency::Normal,
+            odd_id,
+            false
+        ));
+        assert!(creature_speech_frequency_allows(
+            NarrationDisplayFrequency::Normal,
+            even_id,
+            false
+        ));
+        assert!(creature_speech_frequency_allows(
+            NarrationDisplayFrequency::Normal,
+            odd_id,
+            true
+        ));
+
+        assert!(!creature_speech_frequency_allows(
+            NarrationDisplayFrequency::Sparse,
+            even_id,
+            false
+        ));
+        assert!(creature_speech_frequency_allows(
+            NarrationDisplayFrequency::Sparse,
+            quad_id,
+            false
+        ));
+        assert!(creature_speech_frequency_allows(
+            NarrationDisplayFrequency::Sparse,
+            odd_id,
+            true
+        ));
+
+        assert!(!creature_speech_frequency_allows(
+            NarrationDisplayFrequency::Off,
+            quad_id,
+            true
+        ));
+        assert!(creature_speech_frequency_allows(
+            NarrationDisplayFrequency::Frequent,
+            odd_id,
+            false
+        ));
+    }
+
+    #[test]
+    fn live_speaker_position_prefers_moving_assembly_root_over_stale_launch_scene() {
+        #[derive(Resource, Default)]
+        struct Resolved(Option<bevy::prelude::Vec3>);
+
+        #[derive(Resource)]
+        struct ProbeInput(WorldEntityId, Option<bevy::prelude::Vec3>);
+
+        fn probe_system(
+            input: Res<ProbeInput>,
+            entity_map: Option<Res<crate::BevyEntityMap>>,
+            roots: bevy::prelude::Query<
+                (
+                    &crate::production_voxel_renderer::ProductionCreatureAssemblyRoot,
+                    &Transform,
+                ),
+                bevy::prelude::Without<ProductionCreatureSpeechBubble>,
+            >,
+            mut out: ResMut<Resolved>,
+        ) {
+            out.0 = resolve_live_speaker_position(input.0, entity_map.as_deref(), &roots, input.1);
+        }
+
+        let speaker = WorldEntityId(77);
+        let stale = Some(bevy::prelude::Vec3::new(1.0, 2.0, 3.0));
+        let mut app = App::new();
+        let mut entity_map = crate::BevyEntityMap::default();
+        let root = app
+            .world_mut()
+            .spawn((
+                crate::production_voxel_renderer::ProductionCreatureAssemblyRoot {
+                    stable_id: speaker,
+                    organism_id: OrganismId::new(1).unwrap(),
+                    display_only: true,
+                },
+                Transform::from_xyz(9.0, 4.0, -5.0),
+            ))
+            .id();
+        entity_map.bind(root, speaker).unwrap();
+        app.insert_resource(entity_map)
+            .insert_resource(Resolved::default())
+            .insert_resource(ProbeInput(speaker, stale))
+            .add_systems(Update, probe_system);
+        app.update();
+        assert_eq!(
+            app.world().resource::<Resolved>().0,
+            Some(bevy::prelude::Vec3::new(9.0, 4.0, -5.0))
+        );
+
+        app.world_mut().remove_resource::<crate::BevyEntityMap>();
+        *app.world_mut().get_mut::<Transform>(root).unwrap() = Transform::from_xyz(12.0, 5.0, -8.0);
+        app.update();
+        assert_eq!(
+            app.world().resource::<Resolved>().0,
+            Some(bevy::prelude::Vec3::new(12.0, 5.0, -8.0))
+        );
+
+        app.world_mut().despawn(root);
+        app.update();
+        assert_eq!(app.world().resource::<Resolved>().0, stale);
     }
 
     #[test]

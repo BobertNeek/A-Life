@@ -141,25 +141,35 @@ fn hold_activation_delay_secs(kind: StableVoxelRefKind) -> f64 {
     }
 }
 
+fn recenter_click_key(hovered: Option<StableVoxelObjectRef>) -> Option<VoxelTileCoord> {
+    let target = hovered?;
+    match target.kind {
+        StableVoxelRefKind::Tile => target.tile,
+        StableVoxelRefKind::Resource => target.tile.or_else(|| {
+            target
+                .stable_id
+                .map(|id| VoxelTileCoord::new(id.raw() as i32, i32::MIN))
+        }),
+        StableVoxelRefKind::Creature => None,
+    }
+}
+
 fn should_recenter_camera_on_click(
     hovered: Option<StableVoxelObjectRef>,
     now: f64,
     last_tile_click: &mut Option<(VoxelTileCoord, f64)>,
 ) -> bool {
-    let Some(tile) = hovered
-        .filter(|s| s.kind == StableVoxelRefKind::Tile)
-        .and_then(|s| s.tile)
-    else {
+    let Some(key) = recenter_click_key(hovered) else {
         *last_tile_click = None;
         return false;
     };
     let is_double_click = last_tile_click
-        .is_some_and(|(prev_tile, prev_at)| prev_tile == tile && (now - prev_at).abs() <= 0.35);
+        .is_some_and(|(prev_key, prev_at)| prev_key == key && (now - prev_at).abs() <= 0.35);
     if is_double_click {
         *last_tile_click = None;
         true
     } else {
-        *last_tile_click = Some((tile, now));
+        *last_tile_click = Some((key, now));
         false
     }
 }
@@ -428,8 +438,21 @@ pub(super) fn input(
             follow.enabled = true;
         } else if should_recenter_camera_on_click(selection.hovered, now, &mut hand.last_tile_click)
         {
+            hand.pressed = None;
             follow.enabled = false;
-            if let (Some(target), Some(terrain)) = (hand.ground, terrain.as_ref()) {
+            #[cfg(feature = "gpu-runtime")]
+            let recenter_target = hand.ground.or_else(|| {
+                let runtime = runtime.as_deref()?;
+                let id = selection.hovered.and_then(|s| s.stable_id)?;
+                let object = runtime.runtime.world().entity(id)?;
+                Some(world_position_for_render(
+                    object.position,
+                    runtime.runtime.world().terrain().is_some(),
+                ))
+            });
+            #[cfg(not(feature = "gpu-runtime"))]
+            let recenter_target = hand.ground;
+            if let (Some(target), Some(terrain)) = (recenter_target, terrain.as_ref()) {
                 for mut camera in &mut cameras {
                     let focus = island::focus_on_surface(&camera, terrain.0.surface());
                     camera.translation += Vec3::new(target.x - focus.x, 0.0, target.z - focus.z);
@@ -1516,5 +1539,49 @@ mod tests {
             ),
             Some(OrganismId(1))
         );
+    }
+
+    #[test]
+    fn double_click_recenters_camera_on_tiles_and_resources_and_rejects_slow_or_mismatched_clicks()
+    {
+        let tile = target(StableVoxelRefKind::Tile, None);
+        let other_tile = StableVoxelObjectRef {
+            kind: StableVoxelRefKind::Tile,
+            stable_id: None,
+            chunk: VoxelChunkCoord::for_tile(16, VoxelTileCoord::new(5, 6)),
+            tile: Some(VoxelTileCoord::new(5, 6)),
+        };
+        let food = target(StableVoxelRefKind::Resource, Some(WorldEntityId(42)));
+        let creature = target(StableVoxelRefKind::Creature, Some(WorldEntityId(9)));
+        let mut last = None;
+
+        // First click arms; quick second click on the same tile recenters and clears state.
+        assert!(!should_recenter_camera_on_click(Some(tile), 1.0, &mut last));
+        assert!(should_recenter_camera_on_click(Some(tile), 1.25, &mut last));
+        assert_eq!(last, None);
+
+        // Quick double-click on a loose food/toy resource recenters too.
+        assert!(!should_recenter_camera_on_click(Some(food), 2.0, &mut last));
+        assert!(should_recenter_camera_on_click(Some(food), 2.20, &mut last));
+        assert_eq!(last, None);
+
+        // Slow clicks or switching targets do not recenter; creature hover clears the arm.
+        assert!(!should_recenter_camera_on_click(Some(tile), 3.0, &mut last));
+        assert!(!should_recenter_camera_on_click(
+            Some(other_tile),
+            3.1,
+            &mut last
+        ));
+        assert!(!should_recenter_camera_on_click(
+            Some(other_tile),
+            3.8,
+            &mut last
+        ));
+        assert!(!should_recenter_camera_on_click(
+            Some(creature),
+            3.9,
+            &mut last
+        ));
+        assert_eq!(last, None);
     }
 }

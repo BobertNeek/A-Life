@@ -333,3 +333,63 @@ fn food_move_destination_sidesteps_blocked_obstacle_tile() {
     let resolved = super::super::care_dock::nearest_walkable_food_tile(&world, dest_tile);
     assert_ne!(resolved, dest_tile);
 }
+
+#[test]
+fn pending_food_move_completes_on_focused_ground_click() {
+    let tile = VoxelTileCoord::new(4, 7);
+    let ground = StableVoxelObjectRef {
+        kind: StableVoxelRefKind::Tile,
+        stable_id: None,
+        chunk: VoxelChunkCoord::for_tile(16, tile),
+        tile: Some(tile),
+    };
+    let creature = StableVoxelObjectRef {
+        kind: StableVoxelRefKind::Creature,
+        stable_id: Some(WorldEntityId(10)),
+        chunk: VoxelChunkCoord::for_tile(16, tile),
+        tile: Some(tile),
+    };
+    let pending = Some(WorldEntityId(55));
+    assert!(should_complete_pending_food_move_on_click(
+        pending,
+        false,
+        true,
+        true,
+        Some(ground)
+    ));
+    assert!(!should_complete_pending_food_move_on_click(
+        None,
+        false,
+        true,
+        true,
+        Some(ground)
+    ));
+    assert!(!should_complete_pending_food_move_on_click(
+        pending,
+        true,
+        true,
+        true,
+        Some(ground)
+    ));
+    assert!(!should_complete_pending_food_move_on_click(
+        pending,
+        false,
+        false,
+        true,
+        Some(ground)
+    ));
+    assert!(!should_complete_pending_food_move_on_click(
+        pending,
+        false,
+        true,
+        false,
+        Some(ground)
+    ));
+    assert!(!should_complete_pending_food_move_on_click(
+        pending,
+        false,
+        true,
+        true,
+        Some(creature)
+    ));
+}

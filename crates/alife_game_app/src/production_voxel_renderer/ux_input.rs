@@ -21,12 +21,27 @@ fn playback_toggle_requested<'a>(
     requested
 }
 
+pub(super) fn should_complete_pending_food_move_on_click(
+    pending_food_move: Option<WorldEntityId>,
+    debug_mode: bool,
+    mouse_left_just_pressed: bool,
+    window_focused: bool,
+    hovered: Option<StableVoxelObjectRef>,
+) -> bool {
+    pending_food_move.is_some()
+        && !debug_mode
+        && mouse_left_just_pressed
+        && window_focused
+        && hovered.is_some_and(|h| h.kind == StableVoxelRefKind::Tile && h.tile.is_some())
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "Bevy injects independent ECS system parameters."
 )]
 pub(super) fn handle_fvr05_production_ux_input(
     keyboard: Res<ButtonInput<KeyCode>>,
+    mouse: Option<Res<ButtonInput<MouseButton>>>,
     mut key_events: MessageReader<KeyboardInput>,
     mut windows: bevy::prelude::Query<(Entity, &mut Window), With<PrimaryWindow>>,
     frontend: Res<crate::bevy_shell::ProductionVoxelFrontendResource>,
@@ -47,15 +62,12 @@ pub(super) fn handle_fvr05_production_ux_input(
     >,
     #[cfg(feature = "gpu-runtime")] mut load_request: ResMut<ProductionRuntimeLoadRequest>,
 ) {
-    let toggle_playback = playback_toggle_requested(
-        &keyboard,
-        key_events.read(),
-        windows
-            .single()
-            .ok()
-            .filter(|(_, window)| window.focused)
-            .map(|(entity, _)| entity),
-    );
+    let focused_window = windows
+        .single()
+        .ok()
+        .filter(|(_, window)| window.focused)
+        .map(|(entity, _)| entity);
+    let toggle_playback = playback_toggle_requested(&keyboard, key_events.read(), focused_window);
     let selected_stable_id = selection
         .selected
         .and_then(|selected| selected.stable_id.map(|stable_id| stable_id.raw()));
@@ -221,7 +233,17 @@ pub(super) fn handle_fvr05_production_ux_input(
         ux.settings.show_settings = !ux.settings.show_settings;
         ux.last_action = format!("Settings visible: {}", ux.settings.show_settings);
     }
-    if !ux.debug_mode && keyboard.just_pressed(KeyCode::KeyG) {
+    let move_food_requested = (!ux.debug_mode && keyboard.just_pressed(KeyCode::KeyG))
+        || should_complete_pending_food_move_on_click(
+            ux.pending_food_move,
+            ux.debug_mode,
+            mouse
+                .as_ref()
+                .is_some_and(|m| m.just_pressed(MouseButton::Left)),
+            focused_window.is_some(),
+            selection.hovered,
+        );
+    if move_food_requested {
         #[cfg(feature = "gpu-runtime")]
         if let Some(runtime) = gpu_runtime.as_mut() {
             choose_or_move_food(&selection, &mut runtime.runtime, &mut frame, &mut ux);
