@@ -82,6 +82,16 @@ pub(super) fn care_color(kind: alife_world::PlayerCareKind) -> Color {
     }
 }
 
+/// Combined care moments (such as Pet + Praise or Slap + Scold from the hand)
+/// emphasize the word slightly over a single gentle stimulus.
+pub(super) fn care_font_size(kinds: alife_world::PlayerCareKindSet) -> f32 {
+    if kinds.iter().count() > 1 {
+        22.0
+    } else {
+        18.0
+    }
+}
+
 fn cared_row(
     root: &ProductionCreatureAssemblyRoot,
     visual: &Fvr04ProductionCreatureVisualMarker,
@@ -304,7 +314,7 @@ pub(super) fn sync(
                     CareWord,
                     Text2d::new(care_word(display)),
                     TextFont {
-                        font_size: 18.0,
+                        font_size: care_font_size(receipt.kinds),
                         ..Default::default()
                     },
                     TextColor(care_color(display)),

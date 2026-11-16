@@ -45,8 +45,89 @@ pub(super) struct HandInteraction {
     pub position: Option<Vec3>,
     last_tile_click: Option<(VoxelTileCoord, f64)>,
     last_pet_at: f64,
+    last_pet_was_punish: bool,
     /// Camera follow was active when this creature was lifted; resume it on a natural drop.
     resume_follow_after_drop: bool,
+}
+
+const GESTURE_MOTION_SECONDS: f64 = 0.40;
+
+pub(super) fn gesture_contact_offset(
+    camera_rotation: Quat,
+    extent: f32,
+    elapsed_since_gesture: f64,
+    punish: bool,
+) -> Vec3 {
+    if !elapsed_since_gesture.is_finite()
+        || !(0.0..GESTURE_MOTION_SECONDS).contains(&elapsed_since_gesture)
+    {
+        return Vec3::ZERO;
+    }
+    let t = (elapsed_since_gesture / GESTURE_MOTION_SECONDS) as f32;
+    let env = (std::f32::consts::PI * t).sin();
+    let unit = pointer_scale(extent, false) * 0.22;
+    if punish {
+        let strike = (std::f32::consts::TAU * t).sin() * unit * 1.45 * env;
+        let vertical = if t < 0.35 {
+            -0.45 * unit * env
+        } else {
+            0.35 * unit * env
+        };
+        (camera_rotation * Vec3::X) * strike + Vec3::Y * vertical
+    } else {
+        let lateral = (std::f32::consts::TAU * 1.5 * t).sin() * unit * env;
+        let vertical = -0.25 * unit * env;
+        (camera_rotation * Vec3::X) * lateral + Vec3::Y * vertical
+    }
+}
+
+#[cfg(any(test, feature = "gpu-runtime"))]
+pub(super) fn resolve_toy_play_recipient(
+    world: &alife_world::HeadlessWorld,
+    toy_id: WorldEntityId,
+    selected: Option<StableVoxelObjectRef>,
+    follow_target: Option<WorldEntityId>,
+) -> Option<OrganismId> {
+    let toy = world.entity(toy_id)?;
+    if !matches!(
+        toy.kind,
+        WorldObjectKind::Ball | WorldObjectKind::ActivityToy
+    ) {
+        return None;
+    }
+    let living_agent = |entity_id: WorldEntityId| -> Option<OrganismId> {
+        let obj = world.entity(entity_id)?;
+        if obj.kind != WorldObjectKind::Agent || obj.consumed {
+            return None;
+        }
+        let org_id = obj.organism_id?;
+        world
+            .organism_registry()
+            .get(org_id)
+            .filter(|r| r.lifecycle().is_alive())
+            .map(|_| org_id)
+    };
+    if let Some(org_id) = selected
+        .filter(|s| s.kind == StableVoxelRefKind::Creature)
+        .and_then(|s| s.stable_id)
+        .and_then(living_agent)
+        .or_else(|| follow_target.and_then(living_agent))
+    {
+        return Some(org_id);
+    }
+    world
+        .object_snapshots()
+        .iter()
+        .filter_map(|obj| {
+            let org_id = living_agent(obj.id)?;
+            let dx = obj.position.x - toy.position.x;
+            let dy = obj.position.y - toy.position.y;
+            let dz = obj.position.z - toy.position.z;
+            let dist2 = dx * dx + dy * dy + dz * dz;
+            dist2.is_finite().then_some((dist2, org_id))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, org_id)| org_id)
 }
 #[derive(Component)]
 pub(super) struct GodHand;
@@ -454,6 +535,7 @@ pub(super) fn input(
                             });
                         if contact_queued || vocal_queued {
                             hand.last_pet_at = now;
+                            hand.last_pet_was_punish = punish_modifier;
                             hand.release_until = now + 0.25;
                             follow.target_stable_id = Some(id);
                             if selection.selected.and_then(|s| s.stable_id) != Some(id) {
@@ -489,6 +571,36 @@ pub(super) fn input(
                         }
                     }
                 }
+            } else if let Some(hovered_resource) = selection
+                .hovered
+                .filter(|s| s.kind == StableVoxelRefKind::Resource)
+            {
+                if let Some(toy_id) = hovered_resource.stable_id {
+                    if let Some(organism) = resolve_toy_play_recipient(
+                        runtime.runtime.world(),
+                        toy_id,
+                        selection.selected,
+                        follow.target_stable_id,
+                    ) {
+                        if let Ok(offered_id) = runtime.runtime.offer_player_play(organism) {
+                            hand.last_pet_at = now;
+                            hand.last_pet_was_punish = false;
+                            hand.release_until = now + 0.25;
+                            if let Some(ux) = ux.as_deref_mut() {
+                                ux.last_error = None;
+                                ux.last_action =
+                                    format!("Plaything offered (#{})", offered_id.raw());
+                            }
+                            if let Some(dock) = dock.as_deref_mut() {
+                                dock.observe_selection(selection.selected);
+                                dock.record(care_dock::Action::Toy, care_dock::Evidence::Placed);
+                            }
+                            if let Some(frame) = frame.as_deref_mut() {
+                                frame.refresh_world_objects(runtime.runtime.world());
+                            }
+                        }
+                    }
+                }
             }
         }
         if hand.held.is_some() {
@@ -507,17 +619,32 @@ pub(super) fn input(
                 frame.refresh_world_objects(runtime.runtime.world());
             }
         }
-        // Pending Grab and Carry contact the same canonical creature/object; an active stroke
-        // rests the hand on the creature being petted instead of the ground behind it.
-        let stroked = if petting {
+        // Pending Grab and Carry contact the same canonical creature/object; an active
+        // right-click gesture rests the hand on the hovered creature or toy.
+        let hovered_contact = if gesture_active {
             selection
                 .hovered
-                .filter(|s| s.kind == StableVoxelRefKind::Creature)
+                .filter(|s| {
+                    matches!(
+                        s.kind,
+                        StableVoxelRefKind::Creature | StableVoxelRefKind::Resource
+                    )
+                })
                 .and_then(|s| s.stable_id)
+                .filter(|id| {
+                    runtime.runtime.world().entity(*id).is_some_and(|o| {
+                        matches!(
+                            o.kind,
+                            WorldObjectKind::Agent
+                                | WorldObjectKind::Ball
+                                | WorldObjectKind::ActivityToy
+                        )
+                    })
+                })
         } else {
             None
         };
-        if let Some(id) = contact_id(&hand).or(stroked) {
+        if let Some(id) = contact_id(&hand).or(hovered_contact) {
             hand.position = runtime.runtime.world().entity(id).map(|object| {
                 let scale = creatures
                     .iter()
@@ -596,6 +723,11 @@ pub(super) fn animate(
         },
         _ => 10.0,
     };
+    let elapsed_gesture = if hand.last_pet_at > 0.0 {
+        time.elapsed_secs_f64() - hand.last_pet_at
+    } else {
+        f64::INFINITY
+    };
     for (mut transform, mut visibility) in &mut hands {
         *visibility = if visible {
             Visibility::Visible
@@ -603,7 +735,17 @@ pub(super) fn animate(
             Visibility::Hidden
         };
         if let Some(contact) = hand.position {
-            *transform = pose_transform(camera.rotation, contact, extent, state);
+            let motion = if hand.held.is_none() && hand.pressed.is_none() {
+                gesture_contact_offset(
+                    camera.rotation,
+                    extent,
+                    elapsed_gesture,
+                    hand.last_pet_was_punish,
+                )
+            } else {
+                Vec3::ZERO
+            };
+            *transform = pose_transform(camera.rotation, contact + motion, extent, state);
         }
     }
     if let Ok((_, mut cursor)) = windows.single_mut() {
@@ -1278,6 +1420,101 @@ mod tests {
                 care_dock::Action::Scold,
                 "Corrected creature; slap and scold queued",
             )
+        );
+    }
+
+    #[test]
+    fn gesture_contact_offset_sweeps_on_pet_strikes_on_slap_and_settles_to_zero() {
+        assert_eq!(
+            gesture_contact_offset(Quat::IDENTITY, 24.0, -0.01, false),
+            Vec3::ZERO
+        );
+        assert_eq!(
+            gesture_contact_offset(Quat::IDENTITY, 24.0, GESTURE_MOTION_SECONDS, true),
+            Vec3::ZERO
+        );
+        assert_eq!(
+            gesture_contact_offset(Quat::IDENTITY, 24.0, f64::NAN, false),
+            Vec3::ZERO
+        );
+
+        let pet_early = gesture_contact_offset(Quat::IDENTITY, 24.0, 0.06, false);
+        assert!(pet_early.x > 0.0 && pet_early.y < 0.0);
+
+        let slap_strike = gesture_contact_offset(Quat::IDENTITY, 24.0, 0.08, true);
+        let slap_recoil = gesture_contact_offset(Quat::IDENTITY, 24.0, 0.25, true);
+        assert!(slap_strike.y < 0.0 && slap_recoil.y > 0.0);
+        assert!(slap_strike.x.abs() > 0.0);
+    }
+
+    #[test]
+    fn right_click_toy_resolves_selected_followed_or_nearest_living_creature() {
+        use alife_core::{BrainCapacityClass, CreatureGenome, FoundationGeneticIdentity};
+        use alife_world::WorldOrganismRecord;
+
+        let mut world = alife_world::HeadlessScenarioBuilder::new(19)
+            .agent("far", OrganismId(1), Vec3f::new(10.0, 0.0, 0.0))
+            .agent("near", OrganismId(2), Vec3f::new(1.0, 0.0, 0.0))
+            .food("fruit", Vec3f::new(0.0, 0.0, 1.0), 0.5)
+            .toy("ball", Vec3f::ZERO, true)
+            .build()
+            .unwrap();
+        for (label, org_id) in [("far", OrganismId(1)), ("near", OrganismId(2))] {
+            let entity = world.entity_id(label).unwrap();
+            let genome = CreatureGenome::early_mammal_founder(
+                19 + org_id.raw(),
+                FoundationGeneticIdentity::new(
+                    10 + org_id.raw(),
+                    1,
+                    7,
+                    BrainCapacityClass::N512_ID,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            let phenotype = genome.express().unwrap();
+            let chemistry = alife_core::BiochemistryState::new(&phenotype, Tick::ZERO).unwrap();
+            world
+                .register_organism_record(
+                    WorldOrganismRecord::new(
+                        org_id,
+                        entity,
+                        genome,
+                        phenotype,
+                        chemistry,
+                        Tick::ZERO,
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+        }
+        let far_id = world.entity_id("far").unwrap();
+        let fruit_id = world.entity_id("fruit").unwrap();
+        let ball_id = world.entity_id("ball").unwrap();
+
+        // Non-toy objects never trigger toy play.
+        assert_eq!(
+            resolve_toy_play_recipient(&world, fruit_id, None, None),
+            None
+        );
+        // Without explicit selection or follow target, picks nearest living creature (`near`).
+        assert_eq!(
+            resolve_toy_play_recipient(&world, ball_id, None, None),
+            Some(OrganismId(2))
+        );
+        // Followed creature takes priority over proximity; explicit selection takes highest priority.
+        assert_eq!(
+            resolve_toy_play_recipient(&world, ball_id, None, Some(far_id)),
+            Some(OrganismId(1))
+        );
+        assert_eq!(
+            resolve_toy_play_recipient(
+                &world,
+                ball_id,
+                Some(target(StableVoxelRefKind::Creature, Some(far_id))),
+                world.entity_id("near"),
+            ),
+            Some(OrganismId(1))
         );
     }
 }

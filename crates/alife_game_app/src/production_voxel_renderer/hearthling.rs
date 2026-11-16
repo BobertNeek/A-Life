@@ -24,6 +24,8 @@ const CARE_FEEDBACK_SECONDS: f32 = 0.60;
 const CARE_NOD_HEAD: f32 = 0.15;
 const CARE_FLINCH_HEAD: f32 = -0.10;
 const CARE_FLINCH_EAR: f32 = -0.15;
+const CARE_COMBINED_SCALE: f32 = 1.35;
+const CARE_COMBINED_POSITIVE_EAR: f32 = 0.12;
 // A creature that knows the player carries it in its resting pose: head
 // forward and ears up when trusting, head back and ears flat when wary.
 // About half the care pulse, so it reads as carriage rather than a
@@ -96,6 +98,7 @@ struct OutcomeFeedback {
     last_utterance_id: Option<u64>,
     last_care_tick: Option<u64>,
     last_care_kind: Option<alife_world::PlayerCareKind>,
+    last_care_combined: bool,
     ingestion_remaining: f32,
     speech_remaining: f32,
     care_remaining: f32,
@@ -137,7 +140,24 @@ impl OutcomeFeedback {
         {
             self.last_care_tick = Some(tick);
             self.last_care_kind = Some(kind);
+            self.last_care_combined = false;
             self.care_remaining = CARE_FEEDBACK_SECONDS;
+        }
+    }
+
+    fn observe_care_set(
+        &mut self,
+        ingestion_tick: Option<u64>,
+        utterance_id: Option<u64>,
+        care: Option<(u64, alife_world::PlayerCareKindSet)>,
+    ) {
+        let single = care.and_then(|(tick, kinds)| kinds.display_kind().map(|kind| (tick, kind)));
+        let previous = self.last_care_tick;
+        self.observe(ingestion_tick, utterance_id, single);
+        if let Some((tick, kinds)) = care {
+            if previous != self.last_care_tick && self.last_care_tick == Some(tick) {
+                self.last_care_combined = kinds.iter().count() > 1;
+            }
         }
     }
 }
@@ -410,9 +430,23 @@ fn outcome_rotation(
     // praise/pet, a flinch for scold/slap. The word above the creature
     // (live_care_feedback) names what it thinks just happened; the posture
     // carries whether it was good or bad.
+    let care_scale = if feedback.last_care_combined {
+        CARE_COMBINED_SCALE
+    } else {
+        1.0
+    };
     let (care_head, care_ear) = match feedback.last_care_kind {
-        Some(kind) if kind.is_negative() => (CARE_FLINCH_HEAD, CARE_FLINCH_EAR),
-        _ => (CARE_NOD_HEAD, 0.0),
+        Some(kind) if kind.is_negative() => {
+            (CARE_FLINCH_HEAD * care_scale, CARE_FLINCH_EAR * care_scale)
+        }
+        _ => (
+            CARE_NOD_HEAD * care_scale,
+            if feedback.last_care_combined {
+                CARE_COMBINED_POSITIVE_EAR
+            } else {
+                0.0
+            },
+        ),
     };
     match part {
         ExpressionBone::Head => {
@@ -687,17 +721,17 @@ pub(super) fn animate(
                 // The receipt is the authority: the nod/flinch fires only
                 // for a receipt this row actually carries. No receipt means
                 // no pulse — unknown stays unrendered, never a "nothing
-                // felt" pose. A multi-kind receipt pulses once, for its
-                // display kind; the debug readout keeps the full set.
+                // felt" pose. A multi-kind receipt pulses once with extra
+                // emphasis for its display kind; the debug readout keeps the full set.
                 let care = frame.current.organism(marker.stable_id).and_then(|row| {
                     match &row.last_player_care {
-                        alife_world::PresentationEvidence::Observed { value, .. } => value
-                            .display_kind()
-                            .map(|kind| (value.applied_tick.raw(), kind)),
+                        alife_world::PresentationEvidence::Observed { value, .. } => {
+                            Some((value.applied_tick.raw(), value.kinds))
+                        }
                         alife_world::PresentationEvidence::Unknown => None,
                     }
                 });
-                visual.feedback.observe(ingestion, utterance, care);
+                visual.feedback.observe_care_set(ingestion, utterance, care);
                 // Familiarity is a standing record, not an event: the pose
                 // reads the row's decayed value every changed frame, and
                 // falls back to no offset when the row carries no record.
@@ -1471,6 +1505,110 @@ mod tests {
             clip(CreatureAnimationState::Moving),
             clip(CreatureAnimationState::Idle)
         );
+    }
+
+    #[test]
+    fn combined_care_receipt_perks_ears_on_positive_and_deepens_flinch_on_negative() {
+        use alife_world::{PlayerCareKind, PlayerCareKindSet};
+        let sampled = Quat::from_rotation_y(0.3);
+        let pitch = |rotation: Quat| 2.0 * rotation.x.atan2(rotation.w);
+
+        let mut single_pos = OutcomeFeedback::default();
+        single_pos.observe_care_set(
+            None,
+            None,
+            Some((1, PlayerCareKindSet::single(PlayerCareKind::Pet))),
+        );
+        single_pos.advance(0.15, false);
+        assert!(!single_pos.last_care_combined);
+
+        let mut combined_pos_set = PlayerCareKindSet::empty();
+        combined_pos_set.insert(PlayerCareKind::Pet);
+        combined_pos_set.insert(PlayerCareKind::Praise);
+        let mut combined_pos = OutcomeFeedback::default();
+        combined_pos.observe_care_set(None, None, Some((2, combined_pos_set)));
+        combined_pos.advance(0.15, false);
+        assert!(combined_pos.last_care_combined);
+
+        assert!(
+            pitch(outcome_rotation(
+                sampled,
+                ExpressionBone::Head,
+                &combined_pos,
+                None,
+                CreatureAnimationState::Idle,
+            )) > pitch(outcome_rotation(
+                sampled,
+                ExpressionBone::Head,
+                &single_pos,
+                None,
+                CreatureAnimationState::Idle,
+            ))
+        );
+        assert!(
+            pitch(outcome_rotation(
+                sampled,
+                ExpressionBone::Ear(1.0),
+                &combined_pos,
+                None,
+                CreatureAnimationState::Idle,
+            )) > pitch(sampled)
+        );
+
+        let mut single_neg = OutcomeFeedback::default();
+        single_neg.observe_care_set(
+            None,
+            None,
+            Some((3, PlayerCareKindSet::single(PlayerCareKind::Slap))),
+        );
+        single_neg.advance(0.15, false);
+
+        let mut combined_neg_set = PlayerCareKindSet::empty();
+        combined_neg_set.insert(PlayerCareKind::Scold);
+        combined_neg_set.insert(PlayerCareKind::Slap);
+        let mut combined_neg = OutcomeFeedback::default();
+        combined_neg.observe_care_set(None, None, Some((4, combined_neg_set)));
+        combined_neg.advance(0.15, false);
+        assert!(combined_neg.last_care_combined);
+
+        assert!(
+            pitch(outcome_rotation(
+                sampled,
+                ExpressionBone::Head,
+                &combined_neg,
+                None,
+                CreatureAnimationState::Idle,
+            )) < pitch(outcome_rotation(
+                sampled,
+                ExpressionBone::Head,
+                &single_neg,
+                None,
+                CreatureAnimationState::Idle,
+            ))
+        );
+        assert!(
+            pitch(outcome_rotation(
+                sampled,
+                ExpressionBone::Ear(1.0),
+                &combined_neg,
+                None,
+                CreatureAnimationState::Idle,
+            )) < pitch(outcome_rotation(
+                sampled,
+                ExpressionBone::Ear(1.0),
+                &single_neg,
+                None,
+                CreatureAnimationState::Idle,
+            ))
+        );
+
+        // A later single-kind receipt resets the combined emphasis flag.
+        combined_neg.observe_care_set(
+            None,
+            None,
+            Some((5, PlayerCareKindSet::single(PlayerCareKind::Pet))),
+        );
+        assert!(!combined_neg.last_care_combined);
     }
 }
 

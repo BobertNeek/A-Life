@@ -380,6 +380,18 @@ fn word_appears_for_a_fresh_receipt_clears_after_its_moment_and_never_reappears(
     let (word, color) = cue_word(&app, cues[0]);
     assert_eq!(word, "play");
     assert_eq!(color, care_color(alife_world::PlayerCareKind::Pet));
+    let single_font = app
+        .world()
+        .get::<TextFont>(app.world().get::<Children>(cues[0]).unwrap()[0])
+        .unwrap()
+        .font_size;
+    assert_eq!(
+        single_font,
+        care_font_size(alife_world::PlayerCareKindSet::single(
+            alife_world::PlayerCareKind::Pet
+        ))
+    );
+    assert_eq!(single_font, 18.0);
     // The moment passes: the word clears and never comes back for the
     // same receipt, however long the creature sits there.
     advance(&mut app, 4_000);
@@ -442,6 +454,13 @@ fn pet_and_praise_together_show_the_social_word() {
     assert_eq!(cues.len(), 1);
     let (word, _) = cue_word(&app, cues[0]);
     assert_eq!(word, "play");
+    let combined_font = app
+        .world()
+        .get::<TextFont>(app.world().get::<Children>(cues[0]).unwrap()[0])
+        .unwrap()
+        .font_size;
+    assert_eq!(combined_font, care_font_size(receipt.kinds));
+    assert_eq!(combined_font, 22.0);
 }
 
 #[test]
@@ -471,6 +490,13 @@ fn scold_and_slap_together_show_the_strongest_negative_word() {
     assert_eq!(cues.len(), 1);
     let (word, _) = cue_word(&app, cues[0]);
     assert_eq!(word, "retreat");
+    let combined_font = app
+        .world()
+        .get::<TextFont>(app.world().get::<Children>(cues[0]).unwrap()[0])
+        .unwrap()
+        .font_size;
+    assert_eq!(combined_font, care_font_size(receipt.kinds));
+    assert_eq!(combined_font, 22.0);
 }
 
 #[test]
