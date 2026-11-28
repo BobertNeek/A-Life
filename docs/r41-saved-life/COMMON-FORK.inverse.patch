@@ -1,0 +1,1733 @@
+diff --git a/crates/alife_game_app/Cargo.toml b/crates/alife_game_app/Cargo.toml
+--- a/crates/alife_game_app/Cargo.toml
++++ b/crates/alife_game_app/Cargo.toml
+@@ -122,7 +122,6 @@
+ research-retained-matched-praise-fast-delta-v1 = ["research-retained-neutral-paid-route-v1", "research-retained-praise-ingress-v1"]
+ research-retained-matched-praise-quiet-witness-v1 = ["research-retained-matched-praise-fast-delta-v1", "alife_world/research-world-signature-preimage-v1"]
+ research-retained-matched-praise-paired-witness-v1 = ["research-retained-matched-praise-quiet-witness-v1"]
+-research-retained-matched-praise-common-fork-v1 = ["research-retained-matched-praise-paired-witness-v1"]
+ gpu-tests = [
+     "gpu-runtime",
+     "dep:alife_training",
+diff --git a/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention.rs b/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention.rs
+--- a/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention.rs
++++ b/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention.rs
+@@ -18,8 +18,6 @@
+ mod praise_probe;
+ #[cfg(feature = "research-retained-matched-praise-fast-delta-v1")]
+ mod matched_praise;
+-#[cfg(feature = "research-retained-matched-praise-common-fork-v1")]
+-use matched_praise::boundary_fork;
+ #[cfg(feature = "gpu-tests")]
+ #[path = "saved_life_retention/card_cases.rs"]
+ mod card_cases;
+@@ -540,13 +538,6 @@
+             world.audible_utterances().is_empty(),
+         )).transpose()?
+     } else { None };
+-    #[cfg(feature = "research-retained-matched-praise-common-fork-v1")]
+-    let mut common_fork = if let Some(identity) = &mut experiment {
+-        identity.take_common_fork()?.map(|(plan, binding)| boundary_fork::Probe::new(
+-            plan, binding, source_world_tick, loaded.save.world.pending_player_care.is_empty(),
+-            world.audible_utterances().is_empty(),
+-        )).transpose()?
+-    } else { None };
+     if world.seed() != baseline.seed {
+         return Err("retention source world seed mismatch".into());
+     }
+@@ -654,18 +645,6 @@
+             return Err("matched Praise requires sole N2048 GroundedTerrainVisionV1".into());
+         }
+     }
+-    #[cfg(feature = "research-retained-matched-praise-common-fork-v1")]
+-    if common_fork.is_some() {
+-        let [checkpoint] = checkpoints.as_slice() else {
+-            return Err("common fork requires one exact saved brain".into());
+-        };
+-        if checkpoint.organism_id != id
+-            || checkpoint.capacity_class_id != alife_core::BrainCapacityClass::N2048_ID
+-            || checkpoint.sensor_profile.profile()? != alife_core::SensorProfile::GroundedTerrainVisionV1
+-        {
+-            return Err("common fork requires the sole exact N2048 GroundedTerrainVisionV1 resident".into());
+-        }
+-    }
+     if scent_scope.is_some() {
+         let [checkpoint] = checkpoints.as_slice() else {
+             return Err("retained near-field requires one exact saved brain".into());
+@@ -791,10 +770,6 @@
+         actor_sha = digest(&serde_json::to_vec(&baseline.handoff.actor)?);
+         receipt["direct_weight_calibration"] = calibration;
+         receipt["calibrated_actor_sha256"] = serde_json::json!(actor_sha);
+-    }
+-    #[cfg(feature = "research-retained-matched-praise-common-fork-v1")]
+-    if let Some(probe) = &mut common_fork {
+-        probe.arm_reopened(&mut runtime, id, &baseline, &receipt["hardware"], &save_path, &assets)?;
+     }
+     if isolated_archive && request.max_decisions != 0 {
+         let archive_root = output.join("lineage");
+@@ -973,13 +948,6 @@
+                 break "matched_praise_world_queue_refused";
+             }
+         }
+-        #[cfg(feature = "research-retained-matched-praise-common-fork-v1")]
+-        if let Some(probe) = &mut common_fork {
+-            if let Err(e) = probe.before_tick(&mut runtime, id, before_tick, &save_path, &assets, &output, &baseline) {
+-                error = Some(e.to_string());
+-                break "common_fork_pre_sense_withheld";
+-            }
+-        }
+         calls += 1;
+         #[cfg(feature = "gpu-tests")]
+         let tick = match (
+@@ -1049,16 +1017,6 @@
+             ) {
+                 error = Some(e.to_string());
+                 break "matched_praise_control_or_world_care_mismatch";
+-            }
+-        }
+-        #[cfg(feature = "research-retained-matched-praise-common-fork-v1")]
+-        if let Some(probe) = &mut common_fork {
+-            let clean = tick_error.is_none() && runtime.last_memory_preparation_errors().is_empty()
+-                && runtime.last_post_seal_learning_failures().is_empty()
+-                && prior_off(runtime.semantic_prior_metrics());
+-            if let Err(e) = probe.observe(&mut runtime, id, before_tick, after_tick, &steps, clean, before_pose, after_pose) {
+-                error = Some(e.to_string());
+-                break "common_fork_control_cut_refused";
+             }
+         }
+         #[cfg(feature = "research-retained-praise-ingress-v1")]
+@@ -1259,10 +1217,6 @@
+             };
+             let mut bytes = serde_json::to_vec(&row)?;
+             bytes.push(b'\n');
+-            #[cfg(feature = "research-retained-matched-praise-common-fork-v1")]
+-            if let Some(probe) = &mut common_fork {
+-                probe.link_row(before_tick, &bytes)?;
+-            }
+             rows_bytes = rows_bytes
+                 .checked_add(bytes.len())
+                 .ok_or("retention trace size overflow")?;
+@@ -1348,20 +1302,6 @@
+     receipt["rows_sha256"] = serde_json::json!(format!("{:x}", rows_hash.finalize()));
+     // Release the pre-reserved capacity only for final durable publication.
+     drop(final_headroom);
+-    #[cfg(feature = "research-retained-matched-praise-common-fork-v1")]
+-    let common_fork_valid = if let Some(probe) = &mut common_fork {
+-        let clean = error.is_none() && cue_free && unchanged && prior_clear && alive
+-            && rows == request.max_decisions
+-            && matches!(stop, "decision_limit" | "world_tick_limit")
+-            && receipt["world_ticks"].as_u64() == Some(request.max_world_ticks);
+-        match probe.capture_before_endpoint(&mut runtime, id, clean, &save_path, &assets) {
+-            Ok(()) => true,
+-            Err(e) => {
+-                receipt["common_fork_refused_before_endpoint"] = serde_json::json!(e.to_string());
+-                false
+-            }
+-        }
+-    } else { false };
+     let endpoint = preserve_endpoint(
+         &mut runtime,
+         &baseline,
+@@ -1490,24 +1430,6 @@
+         if receipt["matched_praise_fast_delta"]["actual_singleton_world_care"].is_object() {
+             receipt["cue_free"] = serde_json::json!(false);
+         }
+-    }
+-    #[cfg(feature = "research-retained-matched-praise-common-fork-v1")]
+-    if let Some(probe) = common_fork {
+-        let actual_world_care = runtime.world().last_player_care(id)
+-            .filter(|care| care.applied_tick.raw() > source_world_tick);
+-        receipt["common_fork_actual_world_care_observed"] = serde_json::to_value(actual_world_care)?;
+-        if actual_world_care.is_some() { receipt["cue_free"] = serde_json::json!(false); }
+-        if common_fork_valid && endpoint_preserved {
+-            let row_sha = receipt["rows_sha256"].as_str().ok_or("common fork closed raw rows required")?;
+-            match probe.finish(&output, &baseline, &receipt["final_endpoint"], row_sha) {
+-                Ok(out) => receipt["matched_praise_common_fork_v1"] = out,
+-                Err(e) => receipt["common_fork_unsealed_terminal"] = serde_json::json!(e.to_string()),
+-            }
+-        }
+-        receipt["measurement_valid"] = serde_json::json!(false);
+-        receipt["software_simulation_integrity_valid"] = serde_json::json!(false);
+-        receipt["qualified"] = serde_json::json!(false);
+-        receipt["retention_demonstrated"] = serde_json::json!(false);
+     }
+     alife_storage::write(
+         output.join("retention.json"),
+diff --git a/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/experiments.rs b/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/experiments.rs
+--- a/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/experiments.rs
++++ b/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/experiments.rs
+@@ -3,8 +3,6 @@
+ use alife_core::OrganismId;
+ #[cfg(feature = "research-retained-neutral-paid-route-v1")]
+ use crate::gpu_live_runtime::retained_neutral_route as neutral_route;
+-#[cfg(feature = "research-retained-matched-praise-common-fork-v1")]
+-use super::matched_praise::boundary_fork;
+ use serde::{Deserialize, Serialize};
+ 
+ const MAX_CONFIG_BYTES: usize = 1024 * 1024;
+@@ -37,8 +35,6 @@
+     MatchedPraiseFastDeltaV1 { protocol: super::matched_praise::Spec },
+     #[cfg(feature = "research-retained-matched-praise-paired-witness-v1")]
+     MatchedPraisePairedWitnessV1 { protocol: super::matched_praise::Spec },
+-    #[cfg(feature = "research-retained-matched-praise-common-fork-v1")]
+-    MatchedPraiseCommonForkV1 { plan: boundary_fork::Plan },
+ }
+ 
+ #[derive(Debug, Clone, Deserialize)]
+@@ -101,12 +97,6 @@
+     #[cfg(feature = "research-retained-matched-praise-fast-delta-v1")]
+     #[serde(skip)]
+     matched_praise_binding: Option<super::matched_praise::Binding>,
+-    #[cfg(feature = "research-retained-matched-praise-common-fork-v1")]
+-    #[serde(skip_serializing_if = "Option::is_none")]
+-    matched_praise_common_fork_v1: Option<boundary_fork::Plan>,
+-    #[cfg(feature = "research-retained-matched-praise-common-fork-v1")]
+-    #[serde(skip)]
+-    matched_praise_common_fork_binding: Option<boundary_fork::Binding>,
+ }
+ 
+ impl ExperimentIdentity {
+@@ -134,17 +124,6 @@
+         }
+     }
+ 
+-    #[cfg(feature = "research-retained-matched-praise-common-fork-v1")]
+-    pub(super) fn take_common_fork(&mut self)
+-        -> Result<Option<(boundary_fork::Plan, boundary_fork::Binding)>>
+-    {
+-        match (&self.matched_praise_common_fork_v1, self.matched_praise_common_fork_binding.take()) {
+-            (None, None) => Ok(None),
+-            (Some(plan), Some(binding)) => Ok(Some((plan.clone(), binding))),
+-            _ => Err("common fork manifest did not bind its exact phase bytes".into()),
+-        }
+-    }
+-
+     pub(super) fn card_case(&self) -> Option<&str> {
+         self.card_case.as_deref()
+     }
+@@ -200,14 +179,7 @@
+         InterventionV1::MatchedPraisePairedWitnessV1 { protocol } => Some(protocol.clone()),
+         _ => None,
+     };
+-    #[cfg(feature = "research-retained-matched-praise-common-fork-v1")]
+-    let matched_praise_common_fork_v1 = match &config.intervention {
+-        InterventionV1::MatchedPraiseCommonForkV1 { plan } => Some(plan.clone()),
+-        _ => None,
+-    };
+     let expected_schema = match &config.intervention {
+-        #[cfg(feature = "research-retained-matched-praise-common-fork-v1")]
+-        InterventionV1::MatchedPraiseCommonForkV1 { .. } => boundary_fork::SCHEMA,
+         #[cfg(feature = "research-retained-matched-praise-paired-witness-v1")]
+         InterventionV1::MatchedPraisePairedWitnessV1 { .. } => super::matched_praise::PAIRED_SCHEMA,
+         #[cfg(feature = "research-retained-matched-praise-fast-delta-v1")]
+@@ -271,17 +243,6 @@
+             || bytes.len() > super::matched_praise::CONFIG_LIMIT
+         {
+             return Err("paired witness requires exact retained-opening paired bounds".into());
+-        }
+-    }
+-    #[cfg(feature = "research-retained-matched-praise-common-fork-v1")]
+-    if let Some(plan) = &matched_praise_common_fork_v1 {
+-        plan.validate()?;
+-        if config.scenario != ScenarioV1::RetainedOpening || config.card_case.is_some()
+-            || config.max_decisions != plan.cuts() as usize || config.max_world_ticks != plan.cuts()
+-            || !(neutral_route::MIN_OUTPUT_BYTES..=neutral_route::MAX_OUTPUT_BYTES).contains(&config.max_output_bytes)
+-            || bytes.len() > super::matched_praise::CONFIG_LIMIT
+-        {
+-            return Err("common fork requires fixed retained-opening phase bounds".into());
+         }
+     }
+     let card = config.card_case.as_deref().map(|name| {
+@@ -364,8 +325,6 @@
+         InterventionV1::MatchedPraiseFastDeltaV1 { .. } => ("matched_praise_fast_delta_v1", None, None, None),
+         #[cfg(feature = "research-retained-matched-praise-paired-witness-v1")]
+         InterventionV1::MatchedPraisePairedWitnessV1 { .. } => ("matched_praise_paired_witness_v1", None, None, None),
+-        #[cfg(feature = "research-retained-matched-praise-common-fork-v1")]
+-        InterventionV1::MatchedPraiseCommonForkV1 { .. } => ("matched_praise_common_fork_v1", None, None, None),
+     };
+     if bytes.len() > MAX_SMALL_CONFIG_BYTES
+         && !direct_weights.as_ref().is_some_and(|edit| edit.schema == 3)
+@@ -417,10 +376,6 @@
+             matched_praise_paired_witness_v1,
+             #[cfg(feature = "research-retained-matched-praise-fast-delta-v1")]
+             matched_praise_binding: None,
+-            #[cfg(feature = "research-retained-matched-praise-common-fork-v1")]
+-            matched_praise_common_fork_v1,
+-            #[cfg(feature = "research-retained-matched-praise-common-fork-v1")]
+-            matched_praise_common_fork_binding: None,
+         },
+         request,
+         scent,
+@@ -522,15 +477,6 @@
+             &resolved.identity.run_id, resolved.identity.owner, &resolved.identity.manifest_sha256,
+             &resolved.identity.source_current_sha256, resolved.request.deadline_unix_seconds)?;
+         resolved.identity.matched_praise_binding = Some(binding);
+-    }
+-    #[cfg(feature = "research-retained-matched-praise-common-fork-v1")]
+-    if let Some(plan) = &resolved.identity.matched_praise_common_fork_v1 {
+-        resolved.identity.matched_praise_common_fork_binding = Some(boundary_fork::bind(
+-            admission_root, source, plan, &resolved.identity.run_id,
+-            resolved.identity.owner, &resolved.identity.manifest_sha256,
+-            &resolved.identity.source_current_sha256, resolved.request.evaluation_nonce,
+-            resolved.request.deadline_unix_seconds,
+-        )?);
+     }
+     evaluate_saved_life_retention_inner(
+         source,
+diff --git a/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/matched_praise.rs b/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/matched_praise.rs
+--- a/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/matched_praise.rs
++++ b/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/matched_praise.rs
+@@ -13,8 +13,6 @@
+ mod paired_witness;
+ #[cfg(feature = "research-retained-matched-praise-paired-witness-v1")]
+ pub(super) const PAIRED_SCHEMA: u16 = paired_witness::SCHEMA;
+-#[cfg(feature = "research-retained-matched-praise-common-fork-v1")]
+-pub(super) mod boundary_fork;
+ 
+ pub(super) const SCHEMA: u16 = 20;
+ pub(super) const CUTS: u64 = 12;
+diff --git a/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/matched_praise/boundary_fork.rs b/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/matched_praise/boundary_fork.rs
+deleted file mode 100644
+--- a/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/matched_praise/boundary_fork.rs
++++ /dev/null
+@@ -1,831 +0,0 @@
+-//! Private common-checkpoint comparison. This protocol, a file digest and a
+-//! native observation never grant permission to launch or to apply care.
+-use super::*;
+-mod dose_ack;
+-
+-pub(in super::super) const SCHEMA: u16 = 22;
+-const FEATURE_AUTHORIZE: &str = "ALIFE_EXPLICIT_COMMON_FORK_DOSE_AUTHORITY_SHA256";
+-const OLD_AUTHORIZE: &str = "ALIFE_EXPLICIT_MATCHED_PRAISE_DOSE_AUTHORITY_SHA256";
+-const EVIDENCE: &str = "common-fork-evidence.v1.json";
+-const WORLD: &str = "common-fork-pre-sense-world.v8.bin";
+-const SMALL: usize = 64 * 1024;
+-const ROWS_CAP: usize = 4 * 1024 * 1024;
+-const RAW_CAP: usize = 4 * 1024 * 1024;
+-const SIX: u64 = 6;
+-const TWO: u64 = 2;
+-
+-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+-#[serde(rename_all = "snake_case")]
+-pub(in super::super) enum Phase { Capture, Quiet, Praise }
+-
+-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+-#[serde(deny_unknown_fields)]
+-struct Seals {
+-    independent_sha256: String,
+-    owner_readback_sha256: String,
+-}
+-impl Seals {
+-    fn valid(&self) -> bool {
+-        hash_shape(&self.independent_sha256) && hash_shape(&self.owner_readback_sha256)
+-            && self.independent_sha256 != self.owner_readback_sha256
+-    }
+-}
+-
+-#[derive(Clone, Debug, Deserialize, Serialize)]
+-#[serde(deny_unknown_fields)]
+-pub(in super::super) struct Plan {
+-    phase: Phase,
+-    opening_tick: u64,
+-    hand_world_position: [f32; 3],
+-    coordinates: [FixedRouteCoordinateV1; 8],
+-    #[serde(default, skip_serializing_if = "Option::is_none")]
+-    capture: Option<Seals>,
+-    #[serde(default, skip_serializing_if = "Option::is_none")]
+-    quiet: Option<Seals>,
+-}
+-impl Plan {
+-    fn anchor(&self) -> u64 { self.opening_tick + SIX }
+-    pub(in super::super) fn source_tick(&self) -> u64 {
+-        if self.phase == Phase::Capture { self.opening_tick } else { self.anchor() }
+-    }
+-    pub(in super::super) fn cuts(&self) -> u64 {
+-        if self.phase == Phase::Capture { SIX } else { TWO }
+-    }
+-    fn hand(&self) -> Vec3f {
+-        let [x, y, z] = self.hand_world_position;
+-        Vec3f::new(x, y, z)
+-    }
+-    fn observer(&self) -> NeutralRouteObserverSpecV1 {
+-        NeutralRouteObserverSpecV1 { source_world_tick: self.opening_tick,
+-            first_postcommit_world_offset: SIX as u8, postcommit_boundary_count: 3 }
+-    }
+-    fn common_sha(&self) -> Result<String> {
+-        Ok(digest(&serde_json::to_vec(&("retained-common-checkpoint-terms-v1", self.observer(),
+-            self.hand_world_position.map(f32::to_bits), &self.coordinates))?))
+-    }
+-    pub(in super::super) fn validate(&self) -> Result<()> {
+-        // Reuse the established nonduplicated physical coordinate admission.
+-        Spec {
+-            arm: Arm::Quiet, source_world_tick: self.opening_tick,
+-            hand_world_position: self.hand_world_position, coordinates: self.coordinates,
+-            quiet_proof: None,
+-        }.validate()?;
+-        match (self.phase, &self.capture, &self.quiet) {
+-            (Phase::Capture, None, None) => Ok(()),
+-            (Phase::Quiet, Some(c), None) if c.valid() => Ok(()),
+-            (Phase::Praise, Some(c), Some(q)) if c.valid() && q.valid()
+-                && c.independent_sha256 != q.independent_sha256
+-                && c.owner_readback_sha256 != q.owner_readback_sha256 => Ok(()),
+-            _ => Err("common fork requires exact prior receipts for its one phase".into()),
+-        }
+-    }
+-}
+-
+-/// The outer operator must independently authenticate the signer, held fence,
+-/// exact executable and private files. This only checks literal joins inside
+-/// the evaluator. No evidence or root-input file self-authorizes a next arm.
+-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+-#[serde(deny_unknown_fields)]
+-struct Root {
+-    schema: String,
+-    phase: Phase,
+-    run_id: String,
+-    source_current_sha256: String,
+-    source_opening_current_sha256: String,
+-    manifest_sha256: String,
+-    evaluator_sha256: String,
+-    independent_zero_sha256: String,
+-    owner: u64,
+-    evaluation_nonce: u64,
+-    absolute_anchor_tick: u64,
+-    terms_sha256: String,
+-}
+-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+-#[serde(deny_unknown_fields)]
+-struct Boundary {
+-    world_tick: u64,
+-    canonical_world_signature: serde_json::Value,
+-    canonical_world_preimage_sha256: String,
+-    full_portable_save_bytes_sha256: String,
+-    last_activity_checkpoint_sha256: String,
+-    // Actual next pressure input retained in the resident, not last sample's
+-    // already consumed prior duration and not a timer fabricated by the test.
+-    next_completed_gpu_time_ns: u64,
+-    next_activity_sequence_cursor: u64,
+-    logical_dispatch_generation: u64,
+-    following_dispatch_generation: u64,
+-    live_logical_heap_used_bytes: u64,
+-    live_logical_heap_budget_bytes: u64,
+-    actual_runtime_profile_digest: [u64; 4],
+-    actual_activity_policy_digest: [u64; 4],
+-    actual_prior_work_sha256: String,
+-    sampling_sha256: String,
+-    hardware_sha256: String,
+-}
+-#[derive(Clone, Debug, Deserialize, Serialize)]
+-#[serde(deny_unknown_fields)]
+-struct Cut {
+-    origin_tick: u64,
+-    resulting_world_tick: u64,
+-    raw_row_with_lf_sha256: String,
+-    work: alife_core::BrainWorkReceipt,
+-    named_route: Option<serde_json::Value>,
+-    physical: Option<CutCoordinatesV1>,
+-    actual_paid_named_active_nonzero: bool,
+-    base_credit: serde_json::Value,
+-    praise_acoustic_f32: u32,
+-}
+-impl Cut {
+-    fn eligible(&self, owner: u64, origin: u64) -> bool {
+-        self.origin_tick == origin && origin.checked_add(1) == Some(self.resulting_world_tick)
+-            && self.work.organism_id_raw == owner && self.work.tick == origin
+-            && hash_shape(&self.raw_row_with_lf_sha256)
+-            && self.named_route.is_some() && self.actual_paid_named_active_nonzero
+-            && self.physical.as_ref().is_some_and(|p| p.valid()
+-                && p.origin_tick == origin && p.world_tick == self.resulting_world_tick)
+-            && serde_json::to_vec(&self.work).is_ok_and(|b| self.physical.as_ref()
+-                .is_some_and(|p| p.work_sha256 == digest(&b)))
+-    }
+-}
+-
+-#[derive(Clone, Debug, Deserialize, Serialize)]
+-#[serde(deny_unknown_fields)]
+-struct PhaseEvidence {
+-    schema: String,
+-    root: Root,
+-    root_sha256: String,
+-    boundary: Boundary,
+-    checkpoint_sha256: String,
+-    checkpoint_sleep_journal_sha256: String,
+-    checkpoint_asset_closure_sha256: String,
+-    rows_sha256: String,
+-    cuts: Vec<Cut>,
+-    observed_dose: Option<serde_json::Value>,
+-    authorizes_next: bool,
+-}
+-#[derive(Debug, Deserialize)]
+-#[serde(deny_unknown_fields)]
+-struct Independent {
+-    schema: String,
+-    phase: Phase,
+-    evidence_sha256: String,
+-    native_retention_sha256: String,
+-    native_rows_sha256: String,
+-    process_sha256: String,
+-    fence_release_sha256: String,
+-    independent_full_private_and_physical_readback: bool,
+-    process_reaped: bool,
+-    authorizes_next: bool,
+-}
+-#[derive(Debug, Deserialize)]
+-#[serde(deny_unknown_fields)]
+-struct OwnerReadback {
+-    schema: String,
+-    phase: Phase,
+-    independent_sha256: String,
+-    process_sha256: String,
+-    fence_release_sha256: String,
+-    archive_sha256: String,
+-    archive_bytes: u64,
+-    exact_owner_only_before_after: bool,
+-    exact_original_byte_readback: bool,
+-    authorizes_next: bool,
+-}
+-
+-#[derive(Debug, Deserialize)]
+-#[serde(deny_unknown_fields)]
+-struct DoseAuthority {
+-    schema: String,
+-    run_id: String,
+-    owner: u64,
+-    evaluation_nonce: u64,
+-    absolute_anchor_tick: u64,
+-    source_current_sha256: String,
+-    root_inputs_sha256: String,
+-    manifest_sha256: String,
+-    evaluator_sha256: String,
+-    terms_sha256: String,
+-    capture: Seals,
+-    quiet: Seals,
+-    expires_unix_seconds: u64,
+-}
+-
+-#[derive(Clone)]
+-struct Prior {
+-    phase: Phase,
+-    evidence: PhaseEvidence,
+-    world: Vec<u8>,
+-    portable: Vec<u8>,
+-}
+-const CAPTURE: [&str; 10] = [
+-    "capture-independent.json", "capture-owner.json", "capture-evidence.json",
+-    "capture-world.v8.bin", "capture-rows.jsonl", "capture-process.json",
+-    "capture-fence-release.json", "capture-retention.json", "capture-root-inputs.json", "capture-live-portable.json",
+-];
+-const QUIET: [&str; 10] = [
+-    "quiet-independent.json", "quiet-owner.json", "quiet-evidence.json",
+-    "quiet-world.v8.bin", "quiet-rows.jsonl", "quiet-process.json",
+-    "quiet-fence-release.json", "quiet-retention.json", "quiet-root-inputs.json", "quiet-live-portable.json",
+-];
+-const ROOT: &str = "common-fork-root-inputs.v1.json";
+-const GRANT: &str = "common-fork-praise-authority.v1.json";
+-
+-fn read_prior(room: &paired_witness::EvidenceRoom, files: [&'static str; 10], seals: &Seals,
+-    root: &Root, phase: Phase) -> Result<Prior>
+-{
+-    let (a, a_sha) = room.read_typed::<Independent>(files[0], SMALL)?;
+-    let (o, o_sha) = room.read_typed::<OwnerReadback>(files[1], SMALL)?;
+-    let (e, e_sha) = room.read_typed::<PhaseEvidence>(files[2], SMALL)?;
+-    let world = room.read(files[3], quiet_witness::WORLD_LIMIT)?;
+-    let (raw_root, raw_root_sha) = room.read_typed::<Root>(files[8], SMALL)?;
+-    let portable = room.read(files[9], dose_ack::PORTABLE_MAX)?;
+-    if a.schema != "qualia.private.common-fork.independent.v1"
+-        || o.schema != "qualia.private.common-fork.owner-readback.v1"
+-        || e.schema != "qualia.private.common-fork.native-phase.v1"
+-        || a.phase != phase || o.phase != phase || e.root.phase != phase
+-        || !a.independent_full_private_and_physical_readback || !a.process_reaped
+-        || !o.exact_owner_only_before_after || !o.exact_original_byte_readback
+-        || a.authorizes_next || o.authorizes_next || e.authorizes_next
+-        || !hash_shape(&o.archive_sha256) || o.archive_bytes == 0
+-        || a_sha != seals.independent_sha256 || o_sha != seals.owner_readback_sha256
+-        || o.independent_sha256 != a_sha || a.evidence_sha256 != e_sha
+-        || a.native_rows_sha256 != e.rows_sha256
+-        || o.process_sha256 != a.process_sha256 || o.fence_release_sha256 != a.fence_release_sha256
+-        || e.root.schema != root.schema || e.root.evaluator_sha256 != root.evaluator_sha256
+-        || e.root.independent_zero_sha256 != root.independent_zero_sha256
+-        || e.root.owner != root.owner || e.root.run_id == root.run_id
+-        || e.root.evaluation_nonce != root.evaluation_nonce
+-        || e.root.terms_sha256 != root.terms_sha256
+-        || e.root.absolute_anchor_tick != root.absolute_anchor_tick
+-        || e.root.source_opening_current_sha256 != root.source_opening_current_sha256
+-        || e.boundary.world_tick != root.absolute_anchor_tick
+-        || e.root != raw_root || e.root_sha256 != raw_root_sha
+-        || !hash_shape(&e.root_sha256)
+-        || !hash_shape(&e.checkpoint_sleep_journal_sha256)
+-        || !hash_shape(&e.checkpoint_asset_closure_sha256)
+-        || digest(&world) != e.boundary.canonical_world_preimage_sha256
+-        || digest(&portable) != e.boundary.full_portable_save_bytes_sha256
+-        || e.observed_dose.is_some()
+-    { return Err("common fork prior signed role, exact private evidence or custody differed".into()); }
+-    let rows = room.read(files[4], ROWS_CAP)?;
+-    if digest(&rows) != e.rows_sha256 { return Err("common fork prior rows differed".into()); }
+-    for (name, cap, sha) in [(files[5], SMALL, &a.process_sha256),
+-        (files[6], SMALL, &a.fence_release_sha256), (files[7], RAW_CAP, &a.native_retention_sha256)]
+-    { room.check_raw(name, cap, sha)?; }
+-    let anchor = root.absolute_anchor_tick;
+-    let exact_rows = |c: &Cut| rows.split_inclusive(|b| *b == b'\n').any(
+-        |row| row.ends_with(b"\n") && digest(row) == c.raw_row_with_lf_sha256);
+-    let eligible_quiet = || {
+-        let [a, b] = e.cuts.as_slice() else { return false };
+-        a.eligible(root.owner, anchor) && b.eligible(root.owner, anchor + 1)
+-            && a.praise_acoustic_f32 == 0 && b.praise_acoustic_f32 == 0
+-            && a.physical.as_ref().zip(b.physical.as_ref()).is_some_and(|(p,q)|
+-                p.committed_fast_bits == q.before_fast_bits && p.fast_generations[1] == q.fast_generations[0])
+-    };
+-    let ok = match phase {
+-        Phase::Capture => e.root.source_current_sha256 == root.source_opening_current_sha256
+-            && e.checkpoint_sha256 == root.source_current_sha256
+-            && matches!(e.cuts.as_slice(), [a] if a.eligible(root.owner, anchor - 1) && a.praise_acoustic_f32 == 0
+-                && serde_json::to_vec(&a.work).is_ok_and(|b| digest(&b) == e.boundary.actual_prior_work_sha256)),
+-        Phase::Quiet => e.root.source_current_sha256 == root.source_current_sha256
+-            && e.checkpoint_sha256 == root.source_current_sha256 && eligible_quiet(),
+-        Phase::Praise => false,
+-    };
+-    if !ok || !e.cuts.iter().all(exact_rows) {
+-        return Err("common fork prior lacks raw joined fixed-window paid evidence".into());
+-    }
+-    Ok(Prior { phase, evidence:e, world, portable })
+-}
+-
+-pub(in super::super) struct Binding {
+-    room: paired_witness::EvidenceRoom,
+-    root: Root,
+-    root_sha: String,
+-    capture: Option<Prior>,
+-    quiet: Option<Prior>,
+-    authority_sha: Option<String>,
+-    deadline: u64,
+-}
+-
+-pub(in super::super) fn bind(room_path: &Path, source: &Path, plan: &Plan,
+-    run_id: &str, owner: u64, manifest_sha: &str, source_sha: &str, nonce: u64, deadline: u64,
+-) -> Result<Binding> {
+-    if source != room_path.join("Current.alife-checkpoint")
+-        || (plan.phase == Phase::Praise) != std::env::var_os(dose_ack::FD_ENV).is_some()
+-        || std::env::var_os(OLD_AUTHORIZE).is_some()
+-        || std::env::var_os("ALIFE_EXPLICIT_FIXED_HOST_PRESSURE_NS").is_some()
+-        || std::env::var_os("ALIFE_EXPLICIT_RETENTION_ARCHIVE_TEST").is_some()
+-        || !std::env::var("ALIFE_EXPLICIT_SOFTWARE_RETENTION_TEST").is_ok_and(|s| s == "1")
+-    { return Err("common fork requires its exact private source and natural software mode".into()); }
+-    let room = paired_witness::EvidenceRoom::open(room_path)?;
+-    let (root, root_sha) = room.read_typed::<Root>(ROOT, SMALL)?;
+-    if root.schema != "qualia.private.common-fork.root-inputs.v1"
+-        || root.phase != plan.phase || root.run_id != run_id || root.owner != owner
+-        || root.manifest_sha256 != manifest_sha || root.source_current_sha256 != source_sha
+-        || root.absolute_anchor_tick != plan.anchor() || root.terms_sha256 != plan.common_sha()?
+-        || root.evaluation_nonce != nonce || !hash_shape(&root.source_opening_current_sha256)
+-        || !hash_shape(&root.evaluator_sha256) || !hash_shape(&root.independent_zero_sha256)
+-        || ((root.phase == Phase::Capture) != (source_sha == root.source_opening_current_sha256))
+-    { return Err("common fork root input exact phase, anchor, nonce or source mismatch".into()); }
+-    // A single immutable, literal source leaf, not an untrusted symlink or CLI-selected alias.
+-    room.check_raw("Current.alife-checkpoint", alife_training::MAX_CURRENT_CHECKPOINT_BYTES as usize, source_sha)?;
+-    let capture = plan.capture.as_ref().map(|p| read_prior(&room, CAPTURE, p, &root, Phase::Capture)).transpose()?;
+-    let quiet = plan.quiet.as_ref().map(|p| read_prior(&room, QUIET, p, &root, Phase::Quiet)).transpose()?;
+-    if let (Some(c), Some(q)) = (&capture, &quiet) {
+-        if c.evidence.root.run_id == q.evidence.root.run_id || !same_pre_sense(&c.evidence, &q.evidence)
+-            || c.world != q.world || c.portable != q.portable || !has_carry(&c.evidence.cuts[0], &q.evidence.cuts[0])
+-        { return Err("common fork independently observed Quiet reopen differs from capture".into()); }
+-    }
+-    let authority_sha = std::env::var(FEATURE_AUTHORIZE).ok();
+-    if std::env::var_os(FEATURE_AUTHORIZE).is_some() && authority_sha.is_none()
+-        || (plan.phase == Phase::Praise) != authority_sha.is_some()
+-    { return Err("common fork B needs separate explicit dose authority; not accepted for Capture or Quiet".into()); }
+-    let b = Binding { room, root, root_sha, capture, quiet, authority_sha, deadline };
+-    if plan.phase == Phase::Praise { b.recheck_dose(plan, false)?; }
+-    Ok(b)
+-}
+-
+-fn same_pre_sense(a: &PhaseEvidence, b: &PhaseEvidence) -> bool {
+-    a.boundary == b.boundary && a.checkpoint_sha256 == b.checkpoint_sha256
+-        && a.checkpoint_sleep_journal_sha256 == b.checkpoint_sleep_journal_sha256
+-        && a.checkpoint_asset_closure_sha256 == b.checkpoint_asset_closure_sha256
+-}
+-
+-fn has_carry(a: &Cut, b: &Cut) -> bool {
+-    a.physical.as_ref().zip(b.physical.as_ref()).is_some_and(|(a,b)|
+-        a.world_tick == b.origin_tick && a.committed_fast_bits == b.before_fast_bits
+-            && a.fast_generations[1] == b.fast_generations[0])
+-}
+-
+-impl Binding {
+-    fn recheck_dose(&self, plan: &Plan, at_first_sense: bool) -> Result<u64> {
+-        let (auth, actual) = self.room.read_typed::<DoseAuthority>(GRANT, SMALL)?;
+-        let r = &self.root;
+-        let (Some(c), Some(q)) = (&plan.capture, &plan.quiet) else {
+-            return Err("common fork dose without the two distinct verified provenances".into());
+-        };
+-        if self.authority_sha.as_deref() != Some(actual.as_str())
+-            || std::env::var(FEATURE_AUTHORIZE).ok() != self.authority_sha
+-            || auth.schema != "qualia.private.common-fork.single-praise-authority.v1"
+-            || r.phase != Phase::Praise || auth.run_id != r.run_id || auth.owner != r.owner
+-            || auth.evaluation_nonce != r.evaluation_nonce || auth.absolute_anchor_tick != r.absolute_anchor_tick
+-            || auth.source_current_sha256 != r.source_current_sha256 || auth.root_inputs_sha256 != self.root_sha
+-            || auth.manifest_sha256 != r.manifest_sha256 || auth.evaluator_sha256 != r.evaluator_sha256
+-            || auth.terms_sha256 != r.terms_sha256 || &auth.capture != c || &auth.quiet != q
+-            || auth.expires_unix_seconds > self.deadline || super::super::now()? >= auth.expires_unix_seconds
+-        { return Err("common fork literal single-dose external authority expired or differs".into()); }
+-        self.room.check_raw(ROOT, SMALL, &self.root_sha)?;
+-        if at_first_sense {
+-            let capture = read_prior(&self.room, CAPTURE, c, r, Phase::Capture)?;
+-            let quiet = read_prior(&self.room, QUIET, q, r, Phase::Quiet)?;
+-            if !same_pre_sense(&capture.evidence, &quiet.evidence) || capture.world != quiet.world
+-                || capture.portable != quiet.portable
+-            {
+-                return Err("common fork independent cold-reopen evidence changed at first sense".into());
+-            }
+-            self.room.check_raw("Current.alife-checkpoint",
+-                alife_training::MAX_CURRENT_CHECKPOINT_BYTES as usize, &r.source_current_sha256)?;
+-            self.room.check_raw(GRANT, SMALL, &actual)?;
+-        }
+-        // Recheck expiry after all file reads; do not shift the biological cut.
+-        if super::super::now()? >= auth.expires_unix_seconds {
+-            return Err("common fork dose deadline crossed while rechecking raw inputs".into());
+-        }
+-        Ok(auth.expires_unix_seconds)
+-    }
+-}
+-
+-type Current = alife_training::CurrentTrainingCheckpointV1;
+-type Life = alife_training::CurrentLifeCheckpointV1;
+-
+-fn life_hashes(life: &Life) -> Result<(String, String)> {
+-    let journal = digest(life.sleep_journal_json.as_bytes());
+-    // Bind each canonical embedded member, including all actual active/inactive
+-    // GPU banks, compiler, semantic memory, tracked bodies and scheduler state.
+-    // Stock open_loaded/restore checks each content-addressed member.
+-    let assets = digest(&serde_json::to_vec(&life.assets_base64)?);
+-    Ok((journal, assets))
+-}
+-
+-fn empty_durable_journal(save_path: &Path, assets: &Path) -> Result<String> {
+-    let (manifest, loaded) = crate::GpuDurableSaveManifest::open_loaded(save_path, assets)?;
+-    let journal = manifest.load_sleep_transaction_journal(&loaded)?;
+-    if !journal.entries.is_empty() {
+-        return Err("common fork will not clear or reinterpret an existing sleep journal".into());
+-    }
+-    Ok(digest(&serde_json::to_vec(&journal)?))
+-}
+-
+-/// Relies on the stock typed portable producer and actual mapped GPU capture,
+-/// not on comparing two materialized files to each other. Readback can add
+-/// host capture telemetry; it must add no decision, RNG draw or World tick.
+-fn read_terminal_current(output: &Path) -> Result<(Current, String)> {
+-    // Output is in a fresh owner private lane, protected by the outside
+-    // authority. This helper resolves the original bytes via the held room.
+-    let room = paired_witness::EvidenceRoom::open(output)?;
+-    let raw = room.read_phase_output("final.alife-checkpoint",
+-        alife_training::MAX_CURRENT_CHECKPOINT_BYTES as usize)?;
+-    Ok((Current::decode(&raw)?, digest(&raw)))
+-}
+-
+-#[derive(PartialEq, Eq)]
+-struct LivePreSense {
+-    boundary: Boundary,
+-    world: Vec<u8>,
+-    portable: Vec<u8>,
+-}
+-
+-fn live_boundary(runtime: &mut GpuLiveBrainRuntime, id: OrganismId, expected: u64,
+-    hardware_sha256: String, save_path: &Path, assets: &Path) -> Result<LivePreSense>
+-{
+-    runtime.ensure_retained_common_fork_idle_v1(id)?;
+-    if runtime.world().tick().raw() != expected || !runtime.world().audible_utterances().is_empty()
+-        || runtime.evidence_sleep_state(id)?.phase != alife_core::SleepPhase::Awake
+-        || !matches!(runtime.evidence_sleep_state(id)?.consolidation, alife_core::ConsolidationState::None)
+-    { return Err("common fork requires quiescent exact Awake pre-sense boundary".into()); }
+-    let journal = empty_durable_journal(save_path, assets)?;
+-    let sdk_dispatches = runtime.evidence_completed_dispatch_count();
+-    let activity = runtime.evidence_activity_snapshot(id)?;
+-    let prior_work = activity.work.as_ref().ok_or("common fork actual resident Work absent")?;
+-    let clock_and_heap = runtime.retained_live_dispatch_clock_and_heap_v1();
+-    let [next_dispatch, heap_use, heap_cap] = clock_and_heap;
+-    let sampling = runtime.foundation_training_sampling_state().ok_or("common fork sampler absent")?;
+-    let (signature, world) = runtime.world()
+-        .canonical_signature_digest_with_bounded_preimage_v1(quiet_witness::WORLD_LIMIT)?;
+-    let save = runtime.capture_portable_checkpoint()?;
+-    let (after, world_again) = runtime.world()
+-        .canonical_signature_digest_with_bounded_preimage_v1(quiet_witness::WORLD_LIMIT)?;
+-    let [creature] = save.creatures.as_slice() else { return Err("common fork needs one creature".into()) };
+-    let brain = creature.gpu_brain.as_ref().ok_or("common fork private GPU closure absent")?;
+-    let timing = &brain.throttle_replay;
+-    let last = timing.last_checkpoint.as_ref().ok_or("common fork actual previous activity absent")?;
+-    if runtime.evidence_completed_dispatch_count() != sdk_dispatches
+-        || runtime.recorded_pressure_replay_remaining() != 0
+-        || runtime.evidence_activity_snapshot(id)? != activity
+-        || runtime.retained_live_dispatch_clock_and_heap_v1() != clock_and_heap
+-        || last.dispatch_generation.checked_add(1) != Some(next_dispatch)
+-        || heap_use == 0 || heap_use > heap_cap
+-        || activity.next_completed_gpu_time_ns != timing.next_completed_gpu_time_ns
+-        || activity.next_sequence_cursor != timing.next_sequence_cursor
+-        || prior_work.dispatch_generation != last.dispatch_generation || prior_work.tick != last.tick
+-        || prior_work.organism_id_raw != last.organism_id_raw
+-        || runtime.foundation_training_sampling_state() != Some(sampling)
+-        || runtime.world().tick().raw() != expected || save.world.tick.raw() != expected
+-        || creature.organism_id != id || brain.organism_id != id || brain.pending_eligibility.is_some()
+-        || signature != after || world != world_again || !save.world.pending_player_care.is_empty()
+-        || last.organism_id_raw != id.raw() || last.tick.checked_add(1) != Some(expected)
+-        || last.sequence_cursor.checked_add(1) != Some(timing.next_sequence_cursor)
+-        || timing.next_completed_gpu_time_ns == 0
+-        || empty_durable_journal(save_path, assets)? != journal
+-    { return Err("common fork snapshot moved or did not bind a sealed native prior activity".into()); }
+-    runtime.ensure_retained_common_fork_idle_v1(id)?;
+-    let portable = serde_json::to_vec(&save)?;
+-    if portable.len() > dose_ack::PORTABLE_MAX { return Err("common fork typed portable byte cap".into()); }
+-    Ok(LivePreSense { boundary: Boundary {
+-        world_tick: expected, canonical_world_signature: serde_json::to_value(signature)?,
+-        canonical_world_preimage_sha256: digest(&world),
+-        full_portable_save_bytes_sha256: digest(&portable),
+-        last_activity_checkpoint_sha256: digest(&serde_json::to_vec(last)?),
+-        next_completed_gpu_time_ns: timing.next_completed_gpu_time_ns,
+-        next_activity_sequence_cursor: timing.next_sequence_cursor,
+-        logical_dispatch_generation: last.dispatch_generation,
+-        following_dispatch_generation: next_dispatch,
+-        live_logical_heap_used_bytes: heap_use, live_logical_heap_budget_bytes: heap_cap,
+-        actual_runtime_profile_digest: runtime.runtime_profile_digest()?,
+-        actual_activity_policy_digest: runtime.activity_policy_digest(),
+-        actual_prior_work_sha256: digest(&serde_json::to_vec(prior_work)?),
+-        sampling_sha256: digest(&serde_json::to_vec(&sampling)?), hardware_sha256,
+-    }, world, portable })
+-}
+-
+-pub(in super::super) struct Probe {
+-    plan: Plan,
+-    binding: Binding,
+-    pre: Option<LivePreSense>,
+-    live_ack: Option<dose_ack::ClosedAck>,
+-    cuts: Vec<Cut>,
+-    armed: bool,
+-    queued: bool,
+-    observed: Option<PlayerCareReceipt>,
+-    hardware: String,
+-}
+-impl Probe {
+-    pub(in super::super) fn new(plan: Plan, binding: Binding,
+-        actual_start: u64, pending_care_empty: bool, utterances_empty: bool) -> Result<Self>
+-    {
+-        if actual_start != plan.source_tick() || !pending_care_empty || !utterances_empty {
+-            return Err("common fork cannot move its actual restored clock or admit pending cues".into());
+-        }
+-        Ok(Self { plan, binding, pre: None, cuts: Vec::new(), armed:false, queued:false,
+-            observed: None, hardware: String::new(), live_ack:None })
+-    }
+-
+-    pub(in super::super) fn arm_reopened(&mut self, runtime: &mut GpuLiveBrainRuntime, id: OrganismId,
+-        baseline: &Current, hardware: &serde_json::Value, save_path: &Path, assets_dir: &Path) -> Result<()>
+-    {
+-        self.hardware = digest(&serde_json::to_vec(hardware)?);
+-        if self.plan.phase == Phase::Capture { return Ok(()); }
+-        let c = self.binding.capture.as_ref().ok_or("common fork prior capture absent")?;
+-        let life = baseline.life.as_ref().ok_or("common fork exact input life absent")?;
+-        let attached = baseline.same_individual.as_ref().ok_or("common fork exact same-individual tag absent")?;
+-        if attached.progress.session_nonce != self.binding.root.evaluation_nonce
+-            || attached.baseline_current_sha256 != self.binding.root.source_opening_current_sha256
+-            || attached.progress.session_start_world_tick != self.plan.opening_tick
+-            || attached.progress.world_tick != self.plan.anchor()
+-            || attached.progress.organism_id != id.raw()
+-            || attached.progress.trained_rows != 0 || attached.progress.completed_updates != 0
+-        { return Err("common fork does not admit a different session, life or trained continuation".into()); }
+-        let pre = live_boundary(runtime, id, self.plan.anchor(), self.hardware.clone(), save_path, assets_dir)?;
+-        let (journal, assets) = life_hashes(life)?;
+-        if pre.boundary != c.evidence.boundary || pre.world != c.world || pre.portable != c.portable
+-            || life.world_json.as_bytes() != pre.portable.as_slice()
+-            || journal != c.evidence.checkpoint_sleep_journal_sha256
+-            || empty_durable_journal(save_path, assets_dir)? != journal
+-            || assets != c.evidence.checkpoint_asset_closure_sha256
+-            || self.binding.quiet.as_ref().is_some_and(|q|
+-                q.phase != Phase::Quiet || pre.boundary != q.evidence.boundary
+-                    || pre.world != q.world || pre.portable != q.portable)
+-        { return Err("common fork cold reopen is not the complete exact pre-sense state".into()); }
+-        self.pre = Some(pre);
+-        Ok(())
+-    }
+-
+-    pub(in super::super) fn before_tick(&mut self, runtime: &mut GpuLiveBrainRuntime, id: OrganismId,
+-        before: Tick, save_path: &Path, assets: &Path, output: &Path, baseline: &Current) -> Result<()>
+-    {
+-        if self.plan.phase == Phase::Capture {
+-            return if before.raw() < self.plan.anchor() {
+-                Ok(())
+-            } else { Err("common fork capture may not sense at its anchor".into()) };
+-        }
+-        if self.armed {
+-            // An already queued event may still be pending across a native
+-            // no-progress poll. Neither role validates a new cut or queues again.
+-            return Ok(());
+-        }
+-        if before.raw() != self.plan.anchor() || self.pre.is_none() {
+-            return Err("common fork cannot delay, re-time or enter a different first-sense boundary".into());
+-        }
+-        let again = live_boundary(runtime, id, before.raw(), self.hardware.clone(), save_path, assets)?;
+-        if self.pre.as_ref() != Some(&again)
+-            || empty_durable_journal(save_path, assets)? != self.binding.capture.as_ref()
+-                .ok_or("common fork exact capture absent at first sense")?.evidence.checkpoint_sleep_journal_sha256
+-        {
+-            return Err("common fork live state changed after initial exact reopen".into());
+-        }
+-        if self.plan.phase == Phase::Praise {
+-            let deadline = self.binding.recheck_dose(&self.plan, true)?;
+-            let life = baseline.life.as_ref().ok_or("common fork actual B life absent")?;
+-            let assets_before = dose_ack::checked_assets(assets, life)?;
+-            let activity = runtime.evidence_activity_snapshot(id)?;
+-            let work = activity.work.as_ref().ok_or("common fork actual pre-dose Work absent")?;
+-            let ack = dose_ack::await_external(&self.binding, output, &again.boundary,
+-                &again.world, &again.portable, &assets_before, work, deadline)?;
+-            // The root's independent ack is an extra condition, never a grant.
+-            // Prove the same live state did not move or rebind while awaiting it.
+-            let post_ack = live_boundary(runtime, id, before.raw(), self.hardware.clone(), save_path, assets)?;
+-            if post_ack != again || dose_ack::checked_assets(assets, life)? != assets_before
+-                || empty_durable_journal(save_path, assets)? != self.binding.capture.as_ref()
+-                    .ok_or("common fork capture witness lost during actual wait")?.evidence.checkpoint_sleep_journal_sha256
+-            { return Err("common fork held native state changed during independent acknowledgment".into()); }
+-            self.binding.recheck_dose(&self.plan, true)?;
+-            ack.recheck_final(&self.binding)?;
+-            self.live_ack = Some(ack);
+-            match runtime.provide_player_interaction_v1(id, self.plan.hand(), PlayerInteractionV1::Praise)? {
+-                PlayerInteractionQueueOutcomeV1::Queued => (),
+-                PlayerInteractionQueueOutcomeV1::NoReceivedDose =>
+-                    return Err("common fork lawful World Hand did not queue Praise".into()),
+-            }
+-            self.queued = true;
+-        }
+-        self.armed = true;
+-        Ok(())
+-    }
+-
+-    pub(in super::super) fn observe(&mut self, runtime: &mut GpuLiveBrainRuntime, id: OrganismId,
+-        before: Tick, after: Tick, steps: &[FoundationTrainingStep], clean: bool,
+-        pre_pose: Option<(Vec3f,f32)>, post_pose: Option<(Vec3f,f32)>) -> Result<()>
+-    {
+-        let care = runtime.world().last_player_care(id).filter(|c| c.applied_tick.raw() > before.raw());
+-        if !clean || external_speech(runtime, steps) {
+-            return Err("common fork causal closure or exterior speech refused".into());
+-        }
+-        if before == after {
+-            return if steps.is_empty() && care.is_none() { Ok(()) }
+-                else { Err("common fork cannot consume a dose or settle a decision on a poll".into()) };
+-        }
+-        let [step] = steps else { return Err("common fork requires one real sealed row per World advance".into()) };
+-        let expected_dose = self.queued && before.raw() == self.plan.anchor();
+-        let acoustic = step.frame.sensory().channels.auditory_acoustic[1].to_bits();
+-        match (expected_dose, care, acoustic) {
+-            (true, Some(c), bits) if c.applied_tick == after
+-                && c.kinds == PlayerCareKindSet::single(PlayerCareKind::Praise)
+-                && f32::from_bits(bits).is_finite() && f32::from_bits(bits) > 0.0 => {
+-                self.observed = Some(c);
+-            }
+-            (false, None, 0) => (),
+-            _ => return Err("common fork singleton World/acoustic dose did not join its planned boundary".into()),
+-        }
+-        let observed = self.plan.observer();
+-        if !observed.requested(after.raw()) { return Ok(()); }
+-        let row = runtime.observe_fixed_retained_route_v1(observed, step, after, &self.plan.coordinates).ok();
+-        let paid = actual_paid_step(step);
+-        let mut physical = None;
+-        let mut active = false;
+-        if let (Some(c), Some(p), Some(pre), Some(post)) = (&row, paid, pre_pose, post_pose) {
+-            if c.anchor_uses_paid_slot(p.actual_joint_candidate_index) {
+-                let (before_fast_bits, committed_fast_bits) = c.raw_fast_words();
+-                let candidate = CutCoordinatesV1 {
+-                    origin_tick:before.raw(), world_tick:after.raw(),
+-                    paid_candidate_index:p.actual_joint_candidate_index,
+-                    actual_joint_candidate_slots:c.motor_candidates(),
+-                    actual_representative_index:step.behavior.representative_index,
+-                    actual_admission_masks_sha256:digest(&serde_json::to_vec(&(
+-                        &step.behavior.representative_mask, &step.behavior.motor_masks, &step.behavior.forced_motor_slots))?),
+-                    paid_own_energy_cost_f32:p.own_positive_energy_cost_f32,
+-                    paid_own_displacement_f32:p.own_physical_displacement_f32,
+-                    actual_world_pre_pose_xyzyaw_f32:pose_words(pre),
+-                    actual_world_post_pose_xyzyaw_f32:pose_words(post),
+-                    work_sha256:digest(&serde_json::to_vec(&step.work)?),
+-                    fast_generations:c.raw_generation_pair(), before_fast_bits, committed_fast_bits,
+-                };
+-                if candidate.valid() { physical = Some(candidate); active = c.all_active_nonzero(); }
+-            }
+-        }
+-        self.cuts.push(Cut {
+-            origin_tick:before.raw(), resulting_world_tick:after.raw(), raw_row_with_lf_sha256:String::new(),
+-            work:step.work.clone(), named_route:row.as_ref().map(serde_json::to_value).transpose()?,
+-            physical, actual_paid_named_active_nonzero:active, praise_acoustic_f32:acoustic,
+-            base_credit:paired_witness::credit(step, id, before, after)?,
+-        });
+-        Ok(())
+-    }
+-
+-    pub(in super::super) fn link_row(&mut self, before: Tick, raw: &[u8]) -> Result<()> {
+-        if let Some(c) = self.cuts.last_mut().filter(|x| x.origin_tick == before.raw()) {
+-            if !c.raw_row_with_lf_sha256.is_empty() || !raw.ends_with(b"\n") {
+-                return Err("common fork joined immutable original row more than once".into());
+-            }
+-            c.raw_row_with_lf_sha256 = digest(raw);
+-        }
+-        Ok(())
+-    }
+-
+-    pub(in super::super) fn capture_before_endpoint(&mut self, runtime: &mut GpuLiveBrainRuntime,
+-        id: OrganismId, clean: bool, save_path: &Path, assets: &Path) -> Result<()> {
+-        if !clean { return Err("common fork actual bounded ordinary closure failed".into()); }
+-        if self.plan.phase != Phase::Capture { return Ok(()); }
+-        if !matches!(self.cuts.as_slice(), [a] if a.eligible(id.raw(), self.plan.anchor() - 1)) {
+-            return Err("common fork actual paid/nonzero precursor missing; no checkpoint authority".into());
+-        }
+-        // No pending work is drained to *manufacture* the exact instant.
+-        // The stock checkpoint is reached only once the live runtime is idle.
+-        let capture = live_boundary(runtime, id, self.plan.anchor(), self.hardware.clone(), save_path, assets)?;
+-        if capture.boundary.actual_prior_work_sha256 != digest(&serde_json::to_vec(&self.cuts[0].work)?) {
+-            return Err("common fork stock exact checkpoint did not join actual preceding settled Work".into());
+-        }
+-        self.pre = Some(capture);
+-        Ok(())
+-    }
+-
+-    pub(in super::super) fn finish(self, output: &Path, baseline: &Current,
+-        endpoint: &serde_json::Value, rows_sha: &str) -> Result<serde_json::Value>
+-    {
+-        let LivePreSense { boundary:pre, world, portable } =
+-            self.pre.ok_or("common fork pre-sense readback absent")?;
+-        let (checkpoint_sha, input_life) = if self.plan.phase == Phase::Capture {
+-            let (actual, actual_file) = read_terminal_current(output)?;
+-            let tag = actual.same_individual.as_ref().ok_or("common fork output missing same-life tag")?;
+-            let sha = endpoint.get("sha256").and_then(serde_json::Value::as_str)
+-                .filter(|s| hash_shape(s)).ok_or("common fork stock endpoint SHA missing")?;
+-            if endpoint["world_tick"].as_u64() != Some(pre.world_tick)
+-                || tag.baseline_current_sha256 != self.binding.root.source_current_sha256
+-                || tag.progress.session_nonce != self.binding.root.evaluation_nonce
+-                || actual.handoff.actor != baseline.handoff.actor || actual.handoff.value != baseline.handoff.value
+-                || actual.saved_training_sampling()?.is_none_or(|s|
+-                    serde_json::to_vec(&s).map_or(true, |b| digest(&b) != pre.sampling_sha256))
+-            { return Err("common fork output checkpoint lost exact same-life, unchanged heads or sampler".into()); }
+-            self.binding.room.check_raw(ROOT, SMALL, &self.binding.root_sha)?;
+-            if actual_file != sha {
+-                return Err("common fork actual endpoint byte identity differs".into());
+-            }
+-            (sha.to_owned(), actual.life.ok_or("common fork full private life missing")?)
+-        } else {
+-            (self.binding.root.source_current_sha256.clone(),
+-                baseline.life.clone().ok_or("common fork full source life absent")?)
+-        };
+-        if input_life.world_json.as_bytes() != portable.as_slice() {
+-            return Err("common fork publication versus live mapped full portable save differed".into());
+-        }
+-        let (journal, assets) = life_hashes(&input_life)?;
+-        if self.plan.phase == Phase::Capture
+-            && empty_durable_journal(&output.join("life/world.json"),
+-                &output.join("life/world-assets"))? != journal
+-        { return Err("common fork new durable checkpoint journal differs or is not empty".into()); }
+-        let n = if self.plan.phase == Phase::Capture { 1 } else { 2 };
+-        if self.cuts.len() != n || self.cuts.iter().any(|c| !hash_shape(&c.raw_row_with_lf_sha256)) {
+-            return Err("common fork live work/rows do not close the requested window".into());
+-        }
+-        let mut primary = None;
+-        let mut secondary = None;
+-        if let (Some(a), Some(c), [b0, b1]) = (&self.binding.quiet, &self.binding.capture, self.cuts.as_slice()) {
+-            if self.observed.is_some() && has_carry(&c.evidence.cuts[0], b0) {
+-                let [a0, a1] = a.evidence.cuts.as_slice() else { return Err("common fork Quiet shape".into()) };
+-                let delta = |a: &Cut, b: &Cut, first| {
+-                    a.physical.as_ref().zip(b.physical.as_ref()).and_then(|(a_phys,b_phys)|
+-                        compare_cuts_with_work_match(a_phys,b_phys,&self.plan.coordinates,first,
+-                            paired_witness::same_work_except_frame(&a.work,&b.work)))
+-                };
+-                primary = delta(a0,b0,true);
+-                if primary.is_some() && has_carry(b0,b1) { secondary = delta(a1,b1,false); }
+-            }
+-        }
+-        let evidence = PhaseEvidence {
+-            schema:"qualia.private.common-fork.native-phase.v1".into(), root:self.binding.root,
+-            root_sha256:self.binding.root_sha, boundary:pre, checkpoint_sha256:checkpoint_sha,
+-            checkpoint_sleep_journal_sha256:journal, checkpoint_asset_closure_sha256:assets,
+-            rows_sha256:rows_sha.into(), cuts:self.cuts,
+-            observed_dose:self.observed.map(serde_json::to_value).transpose()?, authorizes_next:false,
+-        };
+-        let bytes = serde_json::to_vec(&evidence)?;
+-        if bytes.len() > SMALL { return Err("common fork evidence exceeds fixed metadata cap".into()); }
+-        quiet_witness::write_private_budgeted(output, WORLD, &world)?;
+-        quiet_witness::write_private_budgeted(output, dose_ack::ACTUAL_PORTABLE, &portable)?;
+-        quiet_witness::write_private_budgeted(output, EVIDENCE, &bytes)?;
+-        Ok(serde_json::json!({"phase":self.plan.phase,
+-            "full_pre_sense_world_sha256":digest(&world),"evidence_sha256":digest(&bytes),
+-            "fixed_primary_origin_tick":self.plan.anchor(),"fixed_secondary_origin_tick":self.plan.anchor()+1,
+-            "matched_primary_named_delta_if_supported":primary,
+-            "matched_secondary_named_delta_if_supported":secondary,
+-            "actual_world_care":evidence.observed_dose,
+-            "actual_same_live_b_independent_ack":self.live_ack,
+-            "null_delta_is_unmatched_or_unobserved_not_zero":true,
+-            "scorecard_eligible":false,"authorizes_next":false,"memory_or_learning_claim":false}))
+-    }
+-}
+-
+-#[cfg(test)]
+-mod tests {
+-    use super::*;
+-
+-    fn sha(a: char) -> String { std::iter::repeat(a).take(64).collect() }
+-
+-    fn proof() -> PhaseEvidence {
+-        PhaseEvidence {
+-            schema: "synthetic-unit-only".into(),
+-            root: Root {
+-                schema:"synthetic".into(), phase:Phase::Capture, run_id:"cold".into(),
+-                source_current_sha256:sha('a'), source_opening_current_sha256:sha('a'),
+-                manifest_sha256:sha('b'), evaluator_sha256:sha('c'), independent_zero_sha256:sha('d'),
+-                owner:51, evaluation_nonce:41, absolute_anchor_tick:71, terms_sha256:sha('e'),
+-            },
+-            root_sha256:sha('f'), boundary:Boundary {
+-                world_tick:71, canonical_world_signature:serde_json::json!([2,3,4,5]),
+-                canonical_world_preimage_sha256:sha('b'), full_portable_save_bytes_sha256:sha('c'),
+-                last_activity_checkpoint_sha256:sha('d'), next_completed_gpu_time_ns:123,
+-                next_activity_sequence_cursor:44, logical_dispatch_generation:25,
+-                following_dispatch_generation:26, live_logical_heap_used_bytes:500, live_logical_heap_budget_bytes:700,
+-                actual_runtime_profile_digest:[1;4], actual_activity_policy_digest:[2;4], actual_prior_work_sha256:sha('b'),
+-                sampling_sha256:sha('e'), hardware_sha256:sha('f'),
+-            },
+-            checkpoint_sha256:sha('d'), checkpoint_sleep_journal_sha256:sha('e'),
+-            checkpoint_asset_closure_sha256:sha('f'), rows_sha256:sha('a'),
+-            cuts:Vec::new(), observed_dose:None, authorizes_next:false,
+-        }
+-    }
+-
+-    #[test]
+-    fn entire_reopen_does_not_mask_elapsed_full_gpu_world_rng_or_journal() {
+-        let a=proof();
+-        assert!(same_pre_sense(&a,&a));
+-        let mut b=a.clone(); b.boundary.next_completed_gpu_time_ns+=1;
+-        assert!(!same_pre_sense(&a,&b));
+-        let mut b=a.clone(); b.boundary.logical_dispatch_generation+=1;
+-        assert!(!same_pre_sense(&a,&b));
+-        let mut b=a.clone(); b.boundary.next_activity_sequence_cursor+=1;
+-        assert!(!same_pre_sense(&a,&b));
+-        let mut b=a.clone(); b.boundary.sampling_sha256=sha('a');
+-        assert!(!same_pre_sense(&a,&b));
+-        let mut b=a.clone(); b.boundary.world_tick+=1;
+-        assert!(!same_pre_sense(&a,&b));
+-        let mut b=a.clone(); b.boundary.canonical_world_preimage_sha256=sha('a');
+-        assert!(!same_pre_sense(&a,&b));
+-        let mut b=a.clone(); b.boundary.full_portable_save_bytes_sha256=sha('a');
+-        assert!(!same_pre_sense(&a,&b));
+-        let mut b=a.clone(); b.checkpoint_asset_closure_sha256=sha('a');
+-        assert!(!same_pre_sense(&a,&b));
+-        let mut b=a.clone(); b.checkpoint_sleep_journal_sha256=sha('a');
+-        assert!(!same_pre_sense(&a,&b));
+-    }
+-
+-    #[test]
+-    fn literal_scopes_are_unique_and_never_grant_future_phases() {
+-        let value=proof();
+-        assert_eq!(value.root.phase, Phase::Capture);
+-        assert!(!value.authorizes_next);
+-        assert!(CAPTURE.iter().all(|x| !QUIET.contains(x)));
+-        assert_ne!(OLD_AUTHORIZE,FEATURE_AUTHORIZE);
+-        assert_ne!(GRANT,ROOT);
+-        assert!(!Seals { independent_sha256:sha('a'),owner_readback_sha256:sha('a') }.valid());
+-    }
+-}
+diff --git a/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/matched_praise/boundary_fork/dose_ack.rs b/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/matched_praise/boundary_fork/dose_ack.rs
+deleted file mode 100644
+--- a/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/matched_praise/boundary_fork/dose_ack.rs
++++ /dev/null
+@@ -1,402 +0,0 @@
+-//! Same-private-process real readback + external acknowledgment. The operator
+-//! owns the other endpoint and existing separately verified one-dose scope.
+-use super::*;
+-
+-pub(super) const FD_ENV: &str = "ALIFE_COMMON_FORK_OWNER_ACK_SOCKET_FD";
+-pub(super) const ACTUAL_PORTABLE: &str = "common-fork-live-portable.v1.json";
+-pub(super) const PORTABLE_MAX: usize = 4 * 1024 * 1024;
+-const READY: &str = "common-fork-praise-live-ready.v1.json";
+-const READY_WORLD: &str = "common-fork-praise-live-world.v8.bin";
+-const READY_PORTABLE: &str = "common-fork-praise-live-portable.v1.json";
+-const A5: &str = "common-fork-live-b-independent-readback.v1.json";
+-
+-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+-#[serde(deny_unknown_fields)]
+-pub(super) struct ProcessIdentity {
+-    pid: u32,
+-    start_ticks: u64,
+-    parent_pid: u32,
+-    parent_start_ticks: u64,
+-}
+-
+-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+-pub(super) struct Asset {
+-    relative_path: String,
+-    bytes: usize,
+-    sha256: String,
+-    device: u64,
+-    inode: u64,
+-    uid: u32,
+-    mode: u32,
+-    nlink: u64,
+-    mtime_seconds: i64,
+-    mtime_ns: i64,
+-    ctime_seconds: i64,
+-    ctime_ns: i64,
+-}
+-
+-#[derive(Debug, Serialize)]
+-pub(super) struct Ready<'a> {
+-    schema: &'static str,
+-    process: &'a ProcessIdentity,
+-    root_sha256: &'a str,
+-    manifest_sha256: &'a str,
+-    actual_one_dose_grant_sha256: &'a str,
+-    source_current_sha256: &'a str,
+-    absolute_world_tick: u64,
+-    evaluation_nonce: u64,
+-    owner: u64,
+-    previous_work: &'a alife_core::BrainWorkReceipt,
+-    boundary: &'a Boundary,
+-    exact_checked_asset_roster: &'a [Asset],
+-    latest_ack_unix_seconds: u64,
+-    authorizes_dose: bool,
+-}
+-
+-#[derive(Debug, Deserialize)]
+-#[serde(deny_unknown_fields)]
+-struct Ack {
+-    schema: String,
+-    process: ProcessIdentity,
+-    ready_sha256: String,
+-    root_sha256: String,
+-    grant_sha256: String,
+-    independent_exact_b_pre_sense_sha256: String,
+-}
+-
+-#[derive(Debug, Deserialize)]
+-#[serde(deny_unknown_fields)]
+-struct Independent {
+-    schema: String,
+-    process: ProcessIdentity,
+-    ready_sha256: String,
+-    exact_current_sha256: String,
+-    live_portable_bytes_sha256: String,
+-    live_world_bytes_sha256: String,
+-    exact_checked_asset_roster_sha256: String,
+-    actual_existing_owner_grant_sha256: String,
+-    independent_live_full_pre_sense_readback: bool,
+-    actual_same_child_live_and_fenced: bool,
+-    authorizes_dose: bool,
+-}
+-
+-fn exact_ack_bytes(ack: &Ack, owner_receipt: &Independent, independent_sha256: &str,
+-    process: &ProcessIdentity, ready_sha: &str, r: &Root, root_sha: &str,
+-    grant_sha: &str, live: &Boundary, assets_sha: &str,
+-) -> bool {
+-    ack.schema == "qualia.private.common-fork.inherited-owner-ack.v1"
+-        && ack.process == *process && ack.ready_sha256 == ready_sha
+-        && ack.root_sha256 == root_sha && ack.grant_sha256 == grant_sha
+-        && hash_shape(independent_sha256) && ack.independent_exact_b_pre_sense_sha256 == independent_sha256
+-        && owner_receipt.schema == "qualia.private.common-fork.independent-live-b-pre-sense.v1"
+-        && owner_receipt.process == *process && owner_receipt.ready_sha256 == ready_sha
+-        && owner_receipt.exact_current_sha256 == r.source_current_sha256
+-        && owner_receipt.live_portable_bytes_sha256 == live.full_portable_save_bytes_sha256
+-        && owner_receipt.live_world_bytes_sha256 == live.canonical_world_preimage_sha256
+-        && owner_receipt.exact_checked_asset_roster_sha256 == assets_sha
+-        && owner_receipt.actual_existing_owner_grant_sha256 == grant_sha
+-        && owner_receipt.independent_live_full_pre_sense_readback
+-        && owner_receipt.actual_same_child_live_and_fenced && !owner_receipt.authorizes_dose
+-}
+-
+-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+-mod linux {
+-    use super::*;
+-    use std::{
+-        ffi::c_void, io::{ErrorKind, Read}, os::{
+-            fd::{AsRawFd, FromRawFd}, unix::{fs::{MetadataExt, OpenOptionsExt}, net::UnixStream}
+-        }, time::{Duration, Instant},
+-    };
+-
+-    const MAX_WAIT_SECONDS: u64 = 45;
+-    const ACK_LIMIT: usize = 8 * 1024;
+-    const SAFE_READ_DIR: i32 = 0x10000 | 0x20000 | 0x800;
+-    const SAFE_READ_LEAF: i32 = 0x20000 | 0x800;
+-    const SOCK_STREAM: i32 = 1;
+-    const AF_UNIX: i32 = 1;
+-    const SOL_SOCKET: i32 = 1;
+-    const SO_TYPE: i32 = 3;
+-    const SO_PEERCRED: i32 = 17;
+-    const SO_DOMAIN: i32 = 39;
+-
+-    #[repr(C)]
+-    struct Peer { pid: i32, uid: u32, gid: u32 }
+-    extern "C" {
+-        fn getsockopt(fd: i32, level: i32, opt: i32, result: *mut c_void, len: *mut u32) -> i32;
+-        fn getppid() -> i32;
+-        fn geteuid() -> u32;
+-    }
+-    fn sockopt<T: Copy>(fd: i32, opt: i32, mut value: T) -> Result<T> {
+-        let expected = std::mem::size_of::<T>() as u32;
+-        let mut len = expected;
+-        // The genuine kernel checks socket type/creator credentials. Caller
+-        // must have launched a private AF_UNIX pair and kept only the parent end.
+-        if unsafe { getsockopt(fd, SOL_SOCKET, opt, (&mut value as *mut T).cast::<c_void>(), &mut len) }
+-            != 0 || len != expected
+-        { return Err("common fork cannot authenticate the inherited owner channel".into()); }
+-        Ok(value)
+-    }
+-    #[derive(Clone, Copy)]
+-    #[repr(C)]
+-    struct PeerWords([u32; 3]);
+-    fn peer(fd: i32) -> Result<Peer> {
+-        if sockopt(fd, SO_TYPE, 0i32)? != SOCK_STREAM || sockopt(fd, SO_DOMAIN, 0i32)? != AF_UNIX {
+-            return Err("common fork acknowledgment needs the actual inherited UNIX stream".into());
+-        }
+-        let raw = sockopt(fd, SO_PEERCRED, PeerWords([0;3]))?.0;
+-        if raw[0] == 0 || raw[0] > i32::MAX as u32
+-            || raw[1] != unsafe { geteuid() } || raw[0] as i32 != unsafe { getppid() }
+-        { return Err("common fork acknowledgment peer is not the actual protected parent".into()); }
+-        Ok(Peer { pid:raw[0] as i32, uid:raw[1], gid:raw[2] })
+-    }
+-    fn process_start(raw: &str) -> Result<u64> {
+-        let (_, fields) = raw.rsplit_once(')').ok_or("common fork process stamp malformed")?;
+-        let value = fields.split_ascii_whitespace().nth(19)
+-            .ok_or("common fork process start tick missing")?.parse::<u64>()?;
+-        if value == 0 { return Err("common fork process start tick is zero".into()); }
+-        Ok(value)
+-    }
+-    fn proc_identity(fd: i32) -> Result<ProcessIdentity> {
+-        let p = peer(fd)?;
+-        // No descriptors or caller-provided pid are used to choose these two procfs leaves.
+-        let parent_pid = u32::try_from(p.pid)?;
+-        let _credentials = (p.uid,p.gid);
+-        Ok(ProcessIdentity {
+-            pid: std::process::id(),
+-            start_ticks: process_start(&fs::read_to_string("/proc/self/stat")?)?,
+-            parent_pid,
+-            parent_start_ticks: process_start(&fs::read_to_string(format!("/proc/{parent_pid}/stat"))?)?,
+-        })
+-    }
+-    fn lifetime_left(deadline: u64, started: Instant) -> Result<Duration> {
+-        let hard = Duration::from_secs(MAX_WAIT_SECONDS).checked_sub(started.elapsed());
+-        let now = super::super::super::super::now()?;
+-        match (deadline.checked_sub(now), hard) {
+-            (Some(remaining), Some(max)) if remaining != 0 && !max.is_zero() =>
+-                Ok(Duration::from_secs(remaining).min(max)),
+-            _ => Err("common fork actual same-process acknowledgment expired before dose".into()),
+-        }
+-    }
+-    fn open_inherited() -> Result<(UnixStream, ProcessIdentity)> {
+-        let fd = std::env::var(FD_ENV)?.parse::<i32>()?;
+-        if !(3..=4095).contains(&fd) { return Err("common fork bad inherited fd ordinal".into()); }
+-        let identity = proc_identity(fd)?;
+-        // Adopt only after the fd is proven an actual protected-parent UNIX peer.
+-        Ok((unsafe { UnixStream::from_raw_fd(fd) }, identity))
+-    }
+-
+-    fn frame(stream: &mut UnixStream, deadline: u64, started: Instant) -> Result<Ack> {
+-        let mut raw = Vec::new();
+-        let mut buffer = [0u8;1024];
+-        loop {
+-            stream.set_read_timeout(Some(lifetime_left(deadline, started)?.min(Duration::from_millis(250))))?;
+-            match stream.read(&mut buffer) {
+-                Ok(0) => break, // parent closes/shuts down its one write direction, no second record
+-                Ok(n) if raw.len().checked_add(n).is_some_and(|l| l <= ACK_LIMIT) => raw.extend_from_slice(&buffer[..n]),
+-                Ok(_) => return Err("common fork acknowledgment exceeds literal bound".into()),
+-                Err(e) if matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock | ErrorKind::TimedOut) => (),
+-                Err(e) => return Err(e.into()),
+-            }
+-        }
+-        lifetime_left(deadline, started)?;
+-        Ok(serde_json::from_slice(&raw)?)
+-    }
+-    fn key(m: &fs::Metadata) -> (u64,u64,u32,u32) { (m.dev(),m.ino(),m.uid(),m.mode()) }
+-    fn leaf_stamp(m: &fs::Metadata) -> ((u64,u64,u32,u32),u64,u64,i64,i64,i64,i64) {
+-        (key(m),m.nlink(),m.len(),m.mtime(),m.mtime_nsec(),m.ctime(),m.ctime_nsec())
+-    }
+-    fn held_dir(path: &Path) -> Result<fs::File> {
+-        let m = fs::symlink_metadata(path)?;
+-        let d = fs::OpenOptions::new().read(true).custom_flags(SAFE_READ_DIR).open(path)?;
+-        if !m.is_dir() || m.uid() != unsafe { geteuid() } || m.mode() & 0o7777 != 0o700
+-            || key(&m) != key(&d.metadata()?)
+-        { return Err("common fork private checked asset directory changed".into()); }
+-        Ok(d)
+-    }
+-    fn held_child(d: &fs::File, name: &std::ffi::OsStr) -> std::path::PathBuf {
+-        std::path::PathBuf::from(format!("/proc/self/fd/{}",d.as_raw_fd())).join(name)
+-    }
+-
+-    pub(in super::super) fn checked_assets(root: &Path, life: &Life) -> Result<Vec<Asset>> {
+-        use std::path::Component;
+-        let count = life.assets_base64.len();
+-        if count == 0 || count > 128 || root.canonicalize()? != root {
+-            return Err("common fork checked asset cardinality or origin differs".into());
+-        }
+-        let base = held_dir(root)?;
+-        let st = key(&base.metadata()?);
+-        let mut total = 0u64;
+-        let mut out = Vec::with_capacity(count);
+-        for rel in life.assets_base64.keys() {
+-            if rel.len() > 256 || rel.contains(['\\', ':'])
+-                || rel.split('/').any(|p| matches!(p, ""|"."|".."))
+-            { return Err("common fork checked asset has noncanonical path".into()); }
+-            let parts: Vec<_> = Path::new(rel).components().collect();
+-            if parts.is_empty() || parts.len() > 8 || !parts.iter().all(|c| matches!(c, Component::Normal(_))) {
+-                return Err("common fork checked asset path escapes".into());
+-            }
+-            let mut dirs = Vec::new();
+-            for part in &parts[..parts.len()-1] {
+-                let d = dirs.last().unwrap_or(&base);
+-                if let Component::Normal(name)=part {
+-                    let next=held_dir(&held_child(d,name))?;
+-                    if next.metadata()?.dev()!= st.0 { return Err("common fork unexpected asset directory device".into()); }
+-                    dirs.push(next);
+-                }
+-            }
+-            let Component::Normal(name) = parts[parts.len()-1] else { return Err("common fork asset leaf".into()); };
+-            let parent = dirs.last().unwrap_or(&base);
+-            let file = held_child(parent,name);
+-            let actual = root.join(rel);
+-            let before = fs::symlink_metadata(&file)?;
+-            let bound = leaf_stamp(&before);
+-            total = total.checked_add(before.len()).ok_or("common fork raw asset byte bound overflow")?;
+-            if !before.is_file() || before.nlink()!=1 || before.dev()!=st.0 || before.uid()!=st.2
+-                || !matches!(before.mode() & 0o7777,0o400|0o600)
+-                || before.len()==0 || total > alife_training::MAX_CURRENT_CHECKPOINT_BYTES
+-            { return Err("common fork private native asset unsupported".into()); }
+-            let d = fs::OpenOptions::new().read(true).custom_flags(SAFE_READ_LEAF).open(&file)?;
+-            if leaf_stamp(&d.metadata()?) != bound || leaf_stamp(&fs::symlink_metadata(&actual)?)!=bound
+-                || actual.canonicalize()?!=actual
+-            { return Err("common fork asset was replaced before literal native byte read".into()); }
+-            let mut raw=Vec::new();
+-            (&d).take(before.len()+1).read_to_end(&mut raw)?;
+-            if raw.len() as u64 != before.len() || leaf_stamp(&d.metadata()?)!=bound
+-                || leaf_stamp(&fs::symlink_metadata(&file)?)!=bound || leaf_stamp(&fs::symlink_metadata(&actual)?)!=bound
+-                || actual.canonicalize()?!=actual || key(&base.metadata()?)!=st
+-                || key(&fs::symlink_metadata(root)?)!=st || raw!=life.asset_bytes(rel)?
+-            { return Err("common fork full private native asset bytes or closure changed".into()); }
+-            out.push(Asset {relative_path:rel.clone(),bytes:raw.len(),sha256:digest(&raw),
+-                device:before.dev(),inode:before.ino(),uid:before.uid(),mode:before.mode() & 0o7777,
+-                nlink:before.nlink(),mtime_seconds:before.mtime(),mtime_ns:before.mtime_nsec(),
+-                ctime_seconds:before.ctime(),ctime_ns:before.ctime_nsec()});
+-        }
+-        Ok(out)
+-    }
+-    #[derive(Serialize)]
+-    pub(in super::super) struct ClosedAck {
+-        ready_sha256: String,
+-        independently_accepted_sha256: String,
+-        actual_process: ProcessIdentity,
+-        #[serde(skip)]
+-        deadline: u64,
+-        #[serde(skip)]
+-        started: Instant,
+-        #[serde(skip)]
+-        owner: UnixStream,
+-        #[serde(skip)]
+-        held_output: paired_witness::EvidenceRoom,
+-        #[serde(skip)]
+-        world_sha: String,
+-        #[serde(skip)]
+-        portable_sha: String,
+-    }
+-    impl ClosedAck {
+-        pub(in super::super) fn recheck_final(&self, binding: &Binding) -> Result<()> {
+-            lifetime_left(self.deadline,self.started)?;
+-            if proc_identity(self.owner.as_raw_fd())? != self.actual_process {
+-                return Err("common fork same parent/kernel identity changed before first sense".into());
+-            }
+-            self.held_output.check_raw(READY_WORLD,quiet_witness::WORLD_LIMIT,&self.world_sha)?;
+-            self.held_output.check_raw(READY_PORTABLE,PORTABLE_MAX,&self.portable_sha)?;
+-            self.held_output.check_raw(READY,SMALL,&self.ready_sha256)?;
+-            binding.room.check_raw(A5,SMALL,&self.independently_accepted_sha256)?;
+-            lifetime_left(self.deadline,self.started).map(|_| ())
+-        }
+-    }
+-    pub(in super::super) fn await_external(binding: &Binding, output: &Path,
+-        live: &Boundary, world: &[u8], portable: &[u8], assets: &[Asset],
+-        work: &alife_core::BrainWorkReceipt, authorize_until: u64,
+-    ) -> Result<ClosedAck> {
+-        let start = Instant::now();
+-        let deadline = super::super::super::super::now()?.checked_add(MAX_WAIT_SECONDS)
+-            .ok_or("common fork real deadline overflow")?.min(authorize_until).min(binding.deadline);
+-        lifetime_left(deadline,start)?;
+-        let (mut socket, p) = open_inherited()?;
+-        let grant = binding.authority_sha.as_deref().ok_or("common fork existing one-dose grant missing")?;
+-        let ready = Ready {
+-            schema:"qualia.private.common-fork.actual-live-b-ready.v1",
+-            process:&p, root_sha256:&binding.root_sha, manifest_sha256:&binding.root.manifest_sha256,
+-            actual_one_dose_grant_sha256:grant, source_current_sha256:&binding.root.source_current_sha256,
+-            absolute_world_tick:live.world_tick, evaluation_nonce:binding.root.evaluation_nonce,
+-            owner:binding.root.owner, previous_work:work, boundary:live, exact_checked_asset_roster:assets,
+-            latest_ack_unix_seconds:deadline, authorizes_dose:false,
+-        };
+-        let wire = serde_json::to_vec(&ready)?;
+-        if wire.len()>SMALL || portable.len()>PORTABLE_MAX || digest(portable)!=live.full_portable_save_bytes_sha256
+-            || digest(world)!=live.canonical_world_preimage_sha256
+-            || digest(&serde_json::to_vec(work)?) != live.actual_prior_work_sha256
+-        { return Err("common fork actual pre-sense output digest or byte bound differs".into()); }
+-        let h = digest(&wire);
+-        let output_reader = paired_witness::EvidenceRoom::open(output)?;
+-        let held_output = held_dir(output)?;
+-        let original_output = held_output.metadata()?;
+-        output_reader.check()?;
+-        for (name, raw) in [(READY_WORLD,world),(READY_PORTABLE,portable),(READY,wire.as_slice())] {
+-            quiet_witness::write_private_budgeted_on_held(output,name,raw,&held_output,&original_output)?;
+-        } // actual readiness last, not a grant
+-        let ack = frame(&mut socket,deadline,start)?;
+-        let (ind, ind_sha) = binding.room.read_typed::<Independent>(A5,SMALL)?;
+-        if proc_identity(socket.as_raw_fd())? != p
+-            || !exact_ack_bytes(&ack,&ind,&ind_sha,&p,&h,&binding.root,&binding.root_sha,
+-                 grant,live,&digest(&serde_json::to_vec(assets)?))
+-        { return Err("common fork foreign or mismatched pre-dose readback acknowledgment".into()); }
+-        lifetime_left(deadline,start)?;
+-        if key(&held_output.metadata()?) != key(&original_output)
+-            || key(&fs::symlink_metadata(output)?) != key(&original_output)
+-        { return Err("common fork same held live output was replaced during independent wait".into()); }
+-        let closed = ClosedAck {ready_sha256:h, independently_accepted_sha256:ind_sha,
+-            actual_process:p, deadline, started:start, owner:socket, held_output:output_reader,
+-            world_sha:live.canonical_world_preimage_sha256.clone(),portable_sha:live.full_portable_save_bytes_sha256.clone()};
+-        closed.recheck_final(binding)?;
+-        Ok(closed)
+-    }
+-
+-    #[cfg(test)]
+-    mod tests {
+-        use super::*;
+-        #[test]
+-        fn proc_identity_parser_uses_last_paren_and_exact_start_column() {
+-            let mut body=(3..=23).map(|x| x.to_string()).collect::<Vec<_>>();
+-            body[0]="S".into();
+-            let wire=format!("42 (name)with)parens) {}",body.join(" "));
+-            assert_eq!(process_start(&wire).unwrap(),22);
+-            assert!(process_start("short)").is_err());
+-        }
+-
+-        #[test]
+-        fn tiny_inert_unix_frame_refuses_missing_wrong_and_repeated_objects() {
+-            use std::{io::Write,net::Shutdown};
+-            let cases=[b"".as_slice(),b"{}".as_slice(),b"{}{}".as_slice()];
+-            for body in cases {
+-                let (mut r,mut w)=UnixStream::pair().unwrap();
+-                w.write_all(body).unwrap();
+-                w.shutdown(Shutdown::Write).unwrap();
+-                let d=super::super::super::super::super::now().unwrap()+2;
+-                assert!(frame(&mut r,d,Instant::now()).is_err());
+-            }
+-        }
+-    }
+-}
+-
+-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+-pub(super) use linux::{await_external, checked_assets, ClosedAck};
+-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+-pub(super) use unsupported::{await_external, checked_assets, ClosedAck};
+-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+-mod unsupported {
+-    use super::*;
+-    #[derive(Serialize)]
+-    pub(in super::super) struct ClosedAck;
+-    impl ClosedAck {
+-        pub(in super::super) fn recheck_final(&self, _: &Binding) -> Result<()> {
+-            Err("common fork same-process acknowledgment unsupported".into())
+-        }
+-    }
+-    pub(in super::super) fn checked_assets(_: &Path, _: &Life) -> Result<Vec<Asset>> {
+-        Err("common fork proof requires Linux x86_64 held filesystem".into())
+-    }
+-    pub(in super::super) fn await_external(_: &Binding, _: &Path, _: &Boundary, _: &[u8], _: &[u8],
+-        _: &[Asset], _: &alife_core::BrainWorkReceipt, _: u64) -> Result<ClosedAck>
+-    { Err("common fork genuine acknowledgment requires Linux x86_64".into()) }
+-}
+diff --git a/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/matched_praise/paired_witness.rs b/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/matched_praise/paired_witness.rs
+--- a/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/matched_praise/paired_witness.rs
++++ b/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/matched_praise/paired_witness.rs
+@@ -71,7 +71,7 @@
+         m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec())
+ }
+ 
+-pub(super) struct EvidenceRoom {
++struct EvidenceRoom {
+     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+     root: PathBuf,
+     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+@@ -82,7 +82,7 @@
+ 
+ impl EvidenceRoom {
+     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+-    pub(super) fn open(root: &Path) -> Result<Self> {
++    fn open(root: &Path) -> Result<Self> {
+         use std::os::unix::fs::OpenOptionsExt;
+         let original = fs::symlink_metadata(root)?;
+         if !original.is_dir() || stamp(&original).3 & 0o7777 != 0o700 || root.canonicalize()? != root {
+@@ -95,7 +95,7 @@
+     }
+ 
+     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+-    pub(super) fn check(&self) -> Result<()> {
++    fn check(&self) -> Result<()> {
+         // The admitted source directory may gain the native output before the queue seam;
+         // root identity and private mode must remain unchanged, not its entry count/mtime.
+         let key = |m: Stamp| (m.0, m.1, m.2, m.3);
+@@ -107,7 +107,7 @@
+     }
+ 
+     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+-    fn read_owner(&self, name: &'static str, max: usize, producer_output: bool) -> Result<Vec<u8>> {
++    fn read(&self, name: &'static str, max: usize) -> Result<Vec<u8>> {
+         use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+         if name.contains('/') || name == "." || name == ".." || name.is_empty() {
+             return Err("paired witness evidence filename is not a literal leaf".into());
+@@ -118,8 +118,7 @@
+         let meta = fs::symlink_metadata(&held_name)?;
+         let first = stamp(&meta);
+         if !meta.is_file() || first.0 != self.original.0 || first.2 != self.original.2
+-            || (first.3 & 0o7777 != 0o400 && !(producer_output && first.3 & 0o7777 == 0o600))
+-            || first.4 != 1
++            || first.3 & 0o7777 != 0o400 || first.4 != 1
+             || first.5 == 0 || first.5 > max as u64
+         { return Err("paired witness requires bounded owner-0400 evidence files".into()); }
+         let file = fs::OpenOptions::new().read(true).custom_flags(0x20800).open(&held_name)?;
+@@ -136,38 +135,23 @@
+         Ok(out)
+     }
+ 
+-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+-    pub(super) fn read(&self, name: &'static str, max: usize) -> Result<Vec<u8>> {
+-        self.read_owner(name, max, false)
+-    }
+-
+-    #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "research-retained-matched-praise-common-fork-v1"))]
+-    pub(super) fn read_phase_output(&self, name: &'static str, max: usize) -> Result<Vec<u8>> {
+-        self.read_owner(name, max, true)
+-    }
+-
+-    #[cfg(all(not(all(target_os = "linux", target_arch = "x86_64")), feature = "research-retained-matched-praise-common-fork-v1"))]
+-    pub(super) fn read_phase_output(&self, _: &'static str, _: usize) -> Result<Vec<u8>> {
+-        Err("common fork phase output requires Linux x86_64".into())
+-    }
+-
+     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+-    pub(super) fn open(_: &Path) -> Result<Self> {
++    fn open(_: &Path) -> Result<Self> {
+         Err("paired witness evidence requires Linux x86_64".into())
+     }
+ 
+     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+-    pub(super) fn read(&self, _: &'static str, _: usize) -> Result<Vec<u8>> {
++    fn read(&self, _: &'static str, _: usize) -> Result<Vec<u8>> {
+         Err("paired witness evidence requires Linux x86_64".into())
+     }
+ 
+-    pub(super) fn read_typed<T: serde::de::DeserializeOwned>(&self,
++    fn read_typed<T: serde::de::DeserializeOwned>(&self,
+         name: &'static str, cap: usize) -> Result<(T, String)> {
+         let bytes = self.read(name, cap)?;
+         Ok((serde_json::from_slice(&bytes)?, digest(&bytes)))
+     }
+ 
+-    pub(super) fn check_raw(&self, name: &'static str, cap: usize, expected: &str) -> Result<()> {
++    fn check_raw(&self, name: &'static str, cap: usize, expected: &str) -> Result<()> {
+         if !hash_shape(expected) || digest(&self.read(name, cap)?) != expected {
+             return Err(format!("paired witness original byte identity differs: {name}").into());
+         }
+diff --git a/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/matched_praise/quiet_witness.rs b/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/matched_praise/quiet_witness.rs
+--- a/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/matched_praise/quiet_witness.rs
++++ b/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/matched_praise/quiet_witness.rs
+@@ -230,31 +230,24 @@
+ }
+ 
+ #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+-pub(super) fn write_private_budgeted(output: &Path, name: &'static str, bytes: &[u8]) -> Result<()> {
++fn write_private_budgeted(output: &Path, name: &'static str, bytes: &[u8]) -> Result<()> {
++    use std::io::Write;
+     let directory = fs::symlink_metadata(output)?;
++    let logical = output.join(name);
+     // O_DIRECTORY | O_NOFOLLOW. The producer will never create via logical.
+     let held = OpenOptions::new().read(true).custom_flags(0x30000).open(output)?;
+-    write_private_budgeted_on_held(output, name, bytes, &held, &directory)
+-}
+-
+-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+-pub(super) fn write_private_budgeted_on_held(output: &Path, name: &'static str, bytes: &[u8],
+-    held: &File, directory: &fs::Metadata) -> Result<()>
+-{
+-    use std::io::Write;
+-    let logical = output.join(name);
+-    check_directory(output, held, directory)?;
++    check_directory(output, &held, &directory)?;
+     if !alife_storage::budget_for(&logical)?.is_some_and(|b| b.root() == output) {
+         return Err("quiet witness requires the actual private budgeted native output".into());
+     }
+ 
+-    let file = create_in_held_output(held, name)?;
++    let file = create_in_held_output(&held, name)?;
+     let first = file.metadata()?;
+-    check_witness_binding(output, &logical, name, held, directory, &file, &first, 0)?;
++    check_witness_binding(output, &logical, name, &held, &directory, &file, &first, 0)?;
+     // Register the same held empty file against the authenticated logical quota.
+     // A second path+FD check after registration is mandatory BEFORE any bytes.
+     let mut writer = alife_storage::writer(&logical, file)?;
+-    check_witness_binding(output, &logical, name, held, directory, writer.get_ref(), &first, 0)?;
++    check_witness_binding(output, &logical, name, &held, &directory, writer.get_ref(), &first, 0)?;
+     writer.write_all(bytes)?;
+     writer.sync_all()?;
+     let mut readback = vec![0; bytes.len()];
+@@ -264,7 +257,7 @@
+     }
+     held.sync_all()?;
+     check_witness_binding(
+-        output, &logical, name, held, directory, writer.get_ref(), &first, bytes.len() as u64,
++        output, &logical, name, &held, &directory, writer.get_ref(), &first, bytes.len() as u64,
+     )
+ }
+ 
+@@ -301,7 +294,7 @@
+ }
+ 
+ #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+-pub(super) fn write_private_budgeted(_: &Path, _: &'static str, _: &[u8]) -> Result<()> {
++fn write_private_budgeted(_: &Path, _: &'static str, _: &[u8]) -> Result<()> {
+     Err("quiet witness private output requires Linux x86_64".into())
+ }
+ 
+diff --git a/crates/alife_game_app/src/gpu_live_runtime/retained_neutral_route.rs b/crates/alife_game_app/src/gpu_live_runtime/retained_neutral_route.rs
+--- a/crates/alife_game_app/src/gpu_live_runtime/retained_neutral_route.rs
++++ b/crates/alife_game_app/src/gpu_live_runtime/retained_neutral_route.rs
+@@ -546,25 +546,3 @@
+         assert!(observed_state([0x7fc0_0000].into_iter()).is_err());
+     }
+ }
+-
+-#[cfg(feature = "research-retained-matched-praise-common-fork-v1")]
+-impl GpuLiveBrainRuntime {
+-    /// Ordinary quiescence plus the research phases' stricter process-local
+-    /// preconditions. It neither drains pending intent nor installs a policy.
+-    pub(crate) fn ensure_retained_common_fork_idle_v1(&self, owner: alife_core::OrganismId)
+-        -> Result<(), ScaffoldContractError>
+-    {
+-        self.ensure_live_foundation_policy_boundary(owner)?;
+-        if !self.pending_recovery_sleep_edges.is_empty()
+-            || self.exact_checkpoint_waiting_for_sleep_journal
+-            || self.manual_checkpoint_waiting_for_sleep_journal.is_some()
+-            || self.post_irreversible_gpu_commit_fail_stop_armed
+-            || self.recorded_pressure_replay_remaining() != 0
+-        { return Err(ScaffoldContractError::ConsolidationGenerationMismatch); }
+-        Ok(())
+-    }
+-
+-    pub(crate) fn retained_live_dispatch_clock_and_heap_v1(&self) -> [u64; 3] {
+-        self.backend.backend().retained_live_dispatch_clock_and_heap_v1()
+-    }
+-}
+diff --git a/crates/alife_gpu_backend/src/closed_loop_runtime/training_capture.rs b/crates/alife_gpu_backend/src/closed_loop_runtime/training_capture.rs
+--- a/crates/alife_gpu_backend/src/closed_loop_runtime/training_capture.rs
++++ b/crates/alife_gpu_backend/src/closed_loop_runtime/training_capture.rs
+@@ -654,17 +654,3 @@
+         assert!(retained_neutral_pack_motor_slots_v1(invalid).is_err());
+     }
+ }
+-
+-#[cfg(feature = "research-retained-neutral-paid-route-v1")]
+-impl GpuClosedLoopBackend {
+-    /// Read-only provenance for the authorized opt-in common-fork boundary.
+-    /// These are the actual global dispatch cursor and current logical heap
+-    /// operands used by native pressure, not the historical sample's values.
+-    pub fn retained_live_dispatch_clock_and_heap_v1(&self) -> [u64; 3] {
+-        [
+-            self.next_dispatch_generation,
+-            self.admission_receipt().logical_committed_bytes,
+-            self.runtime_budget().logical_neural_heap_budget_bytes,
+-        ]
+-    }
+-}

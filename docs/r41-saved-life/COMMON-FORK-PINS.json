@@ -1,0 +1,143 @@
+{
+  "added_manifest_schema": 22,
+  "authorizes_run_or_dose": false,
+  "cargo_lock_sha256": "155699e9274f8890bc8c335669a62de48203ba315a33388a8f0caca71f0f7f37",
+  "contains_actual_current_or_runtime_evidence": false,
+  "default_off_feature": "research-retained-matched-praise-common-fork-v1",
+  "exact_leaves": {
+    "crates/alife_game_app/Cargo.toml": {
+      "after": {
+        "bytes": 4619,
+        "git_blob": "5472aeb24fd1763caff2fbdcf83a237c0af2203e",
+        "sha256": "0897a30fd0c101a4ce12ef996359f4ca21937ad1affa54c7b25b080b9f87041c"
+      },
+      "before": {
+        "bytes": 4514,
+        "git_blob": "a77a2df786eb12fd66c030a29c4dece0f0ab754a",
+        "sha256": "eab36705812592b6a48c56a68993201788227f432b736fb9b00178dcb6f03827"
+      }
+    },
+    "crates/alife_game_app/src/foundation_training_cycle/saved_life_retention.rs": {
+      "after": {
+        "bytes": 86247,
+        "git_blob": "e29b2a0999ff28e267daec41ec32d7a413f39b13",
+        "sha256": "394cb5da9ecaced5bd9931b0e1e6ecd553039abed75bd1b496c00477a86a6e2b"
+      },
+      "before": {
+        "bytes": 81794,
+        "git_blob": "8d765b6f48b9847ef5cddb6bbb0f281d0ac29428",
+        "sha256": "867b3ad66de48633a2e89f8bb5323dab472625180556314c441ed1b2f20ec05a"
+      }
+    },
+    "crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/experiments.rs": {
+      "after": {
+        "bytes": 41205,
+        "git_blob": "4d7a2357ef07fbf2e45a8352e0ed200e26dc1d58",
+        "sha256": "9a622150d8682489f7153f138a132f2fffbb0d07f1e98d658e64abbdcfbbc6a6"
+      },
+      "before": {
+        "bytes": 38052,
+        "git_blob": "1f1bebf0e0173d38f194cceb2517f9c999ea0c1f",
+        "sha256": "e24b09ac5b6b006328127787ffa83dc6efeff819be33df3d89df090b14c61aaf"
+      }
+    },
+    "crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/matched_praise.rs": {
+      "after": {
+        "bytes": 47496,
+        "git_blob": "f20a7365aca3d92f26e069df1ea84921e7178964",
+        "sha256": "3f94f391bd0bb5562883c0410c746bb54cad89c76effc0c91a976940eec704fd"
+      },
+      "before": {
+        "bytes": 47398,
+        "git_blob": "91c4e8dcd2513d1c7012c13124a0876f983f82b4",
+        "sha256": "c8afad9ab910424962da0aeeb57aeb02b8c7a2736ab99fa8bb780e7172d80e0a"
+      }
+    },
+    "crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/matched_praise/boundary_fork.rs": {
+      "after": {
+        "bytes": 45052,
+        "git_blob": "cdfff623169f2a1e2daf5537267085ae915a76ba",
+        "sha256": "bb3b5df906ac9ccf671f370ef9f831d32971d8901aba1ddcaeea7dd0038b5b11"
+      },
+      "before": null
+    },
+    "crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/matched_praise/boundary_fork/dose_ack.rs": {
+      "after": {
+        "bytes": 19898,
+        "git_blob": "1093842e77fc6af3f34c30ac927111263fd78d26",
+        "sha256": "3947abd78cca4a0abede5763c8b6eef603a2f6cd73f8f3489498c16d7e569178"
+      },
+      "before": null
+    },
+    "crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/matched_praise/paired_witness.rs": {
+      "after": {
+        "bytes": 19711,
+        "git_blob": "3cdf225d97c8ea7c9c0e8b4bb842c063bc3d985b",
+        "sha256": "772ef8d491d36595c38ace110d2a31ab9a07711011c6d5cbf8e0776615efd948"
+      },
+      "before": {
+        "bytes": 18782,
+        "git_blob": "335e997908092eeb534404d0f4004364e5860c0f",
+        "sha256": "de6ffd79b26346d06b8177979452b98366731629e2d5e1263e589a69fcb1b48b"
+      }
+    },
+    "crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/matched_praise/quiet_witness.rs": {
+      "after": {
+        "bytes": 14947,
+        "git_blob": "2ce3998305d4f335b18464055a58316b62b0cf76",
+        "sha256": "14d5398041ade9e464b5dfbce86dc400fc7695425b3d2e933ad7a99c0ed82a71"
+      },
+      "before": {
+        "bytes": 14646,
+        "git_blob": "6c527c52dc40e4daf548eb68108da7f10aa1f313",
+        "sha256": "fe8159c6cac2e357ce8bfb07eeda2cc422493f49b8c0070dcfb7d94c76cef983"
+      }
+    },
+    "crates/alife_game_app/src/gpu_live_runtime/retained_neutral_route.rs": {
+      "after": {
+        "bytes": 26869,
+        "git_blob": "2a0e8eb25af96094fd5bf2cd95472a99d3a79076",
+        "sha256": "40d58bbb9a39827c5b09c5cffac3d9bd7e118f7f9f9fd3a12af1174f0f7a21ec"
+      },
+      "before": {
+        "bytes": 25828,
+        "git_blob": "f5a7622474bce5af862a18e31313b42c8c35fa31",
+        "sha256": "a75a0099074cef50e5688bff2f995b747f29ec83da117d16590c0031a2664f8c"
+      }
+    },
+    "crates/alife_gpu_backend/src/closed_loop_runtime/training_capture.rs": {
+      "after": {
+        "bytes": 30985,
+        "git_blob": "bcf68be3546ad1178c417c1a60fd85571657ab09",
+        "sha256": "fdee7018f5b44a2a0efe29f823f62dfd0b9c3451b41d675c5ac0e4eddd4cf0e8"
+      },
+      "before": {
+        "bytes": 30390,
+        "git_blob": "7282345cfcc1440ce15edcf9f81dbbe23ec71ffe",
+        "sha256": "ba779d9d838c8611b378a4785512a37a9157c6616cc2951c0120f25d24c2fbbc"
+      }
+    }
+  },
+  "exact_stock_source_commit": "f466b83791cccb97568e6f718b92b052999cfb2b",
+  "forward": {
+    "bytes": 92295,
+    "git_blob": "4e69096f548f0e6cfa16bc6a81c1bcec938839ea",
+    "sha256": "1db9cd7c137a42d08f86e32cb05a7ab69597e32fc95d142cdc3c5bc9cf7e9333"
+  },
+  "inverse": {
+    "bytes": 92303,
+    "git_blob": "3df900cb230f249bf3e4ff92dc38b9c77e1cde67",
+    "sha256": "9559da2ca74e00802a1f2096dcc9ee7e54a72e2f9b5c73f5ecbf4bb5da2aa18c"
+  },
+  "mechanical_round_trip_verified": true,
+  "parent_linked_commit": "ab2351cd6431ab0bc760ae980263b41179e46b54",
+  "parent_linked_job": 140968566320,
+  "parent_linked_run": 46141610606,
+  "parent_linked_tree": "be38d4d21cb02dfc89ef16cb2cf2ae7ce4ede75d",
+  "parent_matched_physical_overlay_sha256": "97360073f9eaea9053b824b31d9d2e5501cd4ae4fb8b284d3651a671b44e52cd",
+  "parent_neutral_overlay_sha256": "446b7d5f120c1d0df17ca33c5b09a0372c3db037234293015ea9c9a1aca0b10f",
+  "parent_paired_overlay_sha256": "a98d90ffb224005cc8abdad4dbf1e7ee016090365a5c9288fcd2de11e82086b0",
+  "parent_paired_pins_sha256": "e0d5acf69c15339b7902882dfc52434f5e5782cc2d5f2d73e091d9f600b35e3a",
+  "schema": "qualia.retained_matched_praise.common_fork_source_pins.v1",
+  "source_compiled_by_author": false
+}
