@@ -419,6 +419,9 @@ impl WorkbenchRoom {
         let mut memory = self.memory.export_active_bank()?;
         memory.active_bank_digest = [0; 4];
         memory.canonical_digest = [0; 4];
+        for record in &mut memory.records {
+            record.canonical_digest = [0; 4];
+        }
         let mut topology = self.topology.export_portable()?;
         topology.map_digest = [0; 4];
         topology.canonical_digest = [0; 4];
@@ -655,12 +658,15 @@ impl WorkbenchRoom {
             .any(Option::is_some))
     }
 
-    pub(crate) fn parity_matches(&self, other: &Self) -> Result<bool> {
+    pub(crate) fn parity_differences(&self, other: &Self) -> Result<Vec<&'static str>> {
         let actor = |room: &WorkbenchRoom| {
             room.world
                 .organism_registry()
                 .get(room.actor)
-                .map(|record| *record.biochemistry())
+                .map(|record| {
+                    let biology = record.biochemistry();
+                    (biology.body, biology.homeostasis)
+                })
         };
         let speech = |room: &WorkbenchRoom| {
             room.world
@@ -670,31 +676,85 @@ impl WorkbenchRoom {
                 .map(|u| u.tokens)
                 .collect::<Vec<_>>()
         };
-        Ok(self.alive() == other.alive()
-            && self.world.tick() == other.world.tick()
-            && self.world.object_snapshots() == other.world.object_snapshots()
-            && serde_json::to_vec(&actor(self))? == serde_json::to_vec(&actor(other))?
-            && speech(self) == speech(other)
-            && self.private_prior_resume == other.private_prior_resume
-            && self.parity_sidecars()? == other.parity_sidecars()?)
+        let poses = |room: &WorkbenchRoom| {
+            room.world
+                .object_snapshots()
+                .into_iter()
+                .map(|object| {
+                    let pose = [
+                        object.position.x,
+                        object.position.y,
+                        object.position.z,
+                        object.body_yaw,
+                        object.head_yaw,
+                    ]
+                    .map(f32::to_bits);
+                    (object.id, pose, object.carried_by, object.consumed)
+                })
+                .collect::<Vec<_>>()
+        };
+        let (memory, topology) = self.parity_sidecars()?;
+        let (other_memory, other_topology) = other.parity_sidecars()?;
+        Ok([
+            (self.alive() == other.alive(), "survival"),
+            (self.world.tick() == other.world.tick(), "world tick"),
+            (poses(self) == poses(other), "world poses and ownership"),
+            (
+                serde_json::to_vec(&actor(self))? == serde_json::to_vec(&actor(other))?,
+                "biochemistry",
+            ),
+            (speech(self) == speech(other), "creature speech"),
+            (
+                self.private_prior_resume == other.private_prior_resume,
+                "suspended semantic prior",
+            ),
+            (memory == other_memory, "memory"),
+            (topology == other_topology, "topology"),
+        ]
+        .into_iter()
+        .filter_map(|(matches, field)| (!matches).then_some(field))
+        .collect())
     }
 }
 
 impl DecisionEvidenceRow {
-    pub(crate) fn semantically_matches(&self, other: &Self) -> bool {
+    pub(crate) fn parity_differences(&self, other: &Self) -> Vec<&'static str> {
         let identities = |row: &Self| {
             row.candidates
                 .iter()
                 .map(|c| (c.action_id, c.kind, c.family, c.target.entity))
                 .collect::<Vec<_>>()
         };
-        self.tick == other.tick
-            && self.behavior.representative_index == other.behavior.representative_index
-            && self.behavior.motor_indices == other.behavior.motor_indices
-            && self.behavior.representative_mask == other.behavior.representative_mask
-            && self.behavior.motor_masks == other.behavior.motor_masks
-            && alife_core::weights_bits_equal(&self.behavior.logits, &other.behavior.logits)
-            && identities(self) == identities(other)
+        [
+            (self.tick == other.tick, "decision tick"),
+            (
+                self.behavior.representative_index == other.behavior.representative_index,
+                "representative",
+            ),
+            (
+                self.behavior.motor_indices == other.behavior.motor_indices,
+                "motor selections",
+            ),
+            (
+                self.behavior.representative_mask == other.behavior.representative_mask,
+                "representative mask",
+            ),
+            (
+                self.behavior.motor_masks == other.behavior.motor_masks,
+                "motor masks",
+            ),
+            (
+                alife_core::weights_bits_equal(&self.behavior.logits, &other.behavior.logits),
+                "logits",
+            ),
+            (
+                identities(self) == identities(other),
+                "candidate identities",
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(matches, field)| (!matches).then_some(field))
+        .collect()
     }
 }
 

@@ -489,15 +489,20 @@ impl Session {
         let (actual_room, actual_gpu) = verifier
             .workbench_import_cut(actor)
             .map_err(Error::source)?;
-        if !expected_row.semantically_matches(&actual)
-            || !banks_equal(expected_gpu, &actual_gpu)
-            || !expected_world
-                .parity_matches(&actual_room)
-                .map_err(Error::source)?
-        {
-            return Err(Error::source(
-                "cold verifier diverged from workbench evaluation",
-            ));
+        let mut differences = expected_row.parity_differences(&actual);
+        if !banks_equal(expected_gpu, &actual_gpu) {
+            differences.push("fast or lifetime banks");
+        }
+        differences.extend(
+            expected_world
+                .parity_differences(&actual_room)
+                .map_err(Error::source)?,
+        );
+        if !differences.is_empty() {
+            return Err(Error::source(format!(
+                "cold verifier diverged from workbench evaluation in {}",
+                differences.join(", ")
+            )));
         }
         drop(verifier);
         if format!("{:x}", Sha256::digest(fs::read(&self.source_path)?)) != self.source_sha256 {
