@@ -6,14 +6,14 @@ mod session;
 mod sleep_scheduler;
 
 pub use checkpoint_assets::{
-    current_backend_provenance, merge_gpu_checkpoint_manifest_entries,
-    retain_current_gpu_checkpoint_manifest_entries, GpuBrainCheckpointWrite,
-    GpuBrainSidecarCapture, GpuCheckpointAssetStore, GpuDurableFounderWrite,
-    GpuDurableSaveManifest, GpuExactCheckpointTransactionContextV1, GpuLoadedSaveManifest,
-    GpuSaveManifestCasOutcome, GpuSaveManifestDigest, GpuSleepJournalPublicationReceipt,
-    GpuSleepJournalPublicationTiming, GpuSleepTransactionJournalEntryV2,
-    GpuSleepTransactionJournalV2, RestoredGpuBrainCheckpoint, RestoredRetainedLearning,
-    RetainedLearningCapture, GPU_SLEEP_TRANSACTION_JOURNAL_MAX_ENTRIES,
+    backend_provenance_from_receipt_and_budget, current_backend_provenance,
+    merge_gpu_checkpoint_manifest_entries, retain_current_gpu_checkpoint_manifest_entries,
+    GpuBrainCheckpointWrite, GpuBrainSidecarCapture, GpuCheckpointAssetStore,
+    GpuDurableFounderWrite, GpuDurableSaveManifest, GpuExactCheckpointTransactionContextV1,
+    GpuLoadedSaveManifest, GpuSaveManifestCasOutcome, GpuSaveManifestDigest,
+    GpuSleepJournalPublicationReceipt, GpuSleepJournalPublicationTiming,
+    GpuSleepTransactionJournalEntryV2, GpuSleepTransactionJournalV2, RestoredGpuBrainCheckpoint,
+    RestoredRetainedLearning, RetainedLearningCapture, GPU_SLEEP_TRANSACTION_JOURNAL_MAX_ENTRIES,
 };
 pub use session::*;
 pub use sleep_scheduler::*;
@@ -45,3 +45,6 @@ pub enum GpuRuntimeError {
 }
 
 type GameAppShellError = GpuRuntimeError;
+
+#[cfg(feature = "hot-weight-workbench")]
+pub use checkpoint_assets::WorkbenchPortableRestoreClosure;

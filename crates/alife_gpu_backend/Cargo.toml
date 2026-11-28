@@ -6,6 +6,7 @@ publish.workspace = true
 repository.workspace = true
 
 [dependencies]
+thiserror = { workspace = true, optional = true }
 alife_core.workspace = true
 bytemuck.workspace = true
 naga = { version = "29.0.3", features = ["wgsl-in"] }
@@ -22,3 +23,4 @@ default = []
 test-support = []
 gpu-tests = ["test-support"]
 training-rollout = []
+hot-weight-workbench = ["training-rollout", "dep:thiserror"]

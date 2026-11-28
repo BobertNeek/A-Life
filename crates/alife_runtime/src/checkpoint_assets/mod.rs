@@ -18,7 +18,9 @@ pub use durable_manifest::{
     GpuSleepTransactionJournalEntryV2, GpuSleepTransactionJournalV2,
     GPU_SLEEP_TRANSACTION_JOURNAL_MAX_ENTRIES,
 };
-pub use state_codec::current_backend_provenance;
+#[cfg(feature = "hot-weight-workbench")]
+pub use state_codec::WorkbenchPortableRestoreClosure;
+pub use state_codec::{backend_provenance_from_receipt_and_budget, current_backend_provenance};
 pub use state_codec::{
     GpuBrainCheckpointWrite, GpuBrainSidecarCapture, GpuDurableFounderWrite,
     GpuExactCheckpointTransactionContextV1, RestoredGpuBrainCheckpoint, RestoredRetainedLearning,

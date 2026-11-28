@@ -302,6 +302,7 @@ impl GpuClosedLoopBackend {
         capture_transaction_generation: u64,
         handles: &[GpuBrainHandle],
     ) -> Result<GpuExactPopulationCaptureTicketV1, ScaffoldContractError> {
+        self.require_production()?;
         self.ensure_ready()?;
         if capture_transaction_generation == 0
             || capture_transaction_generation != self.next_exact_population_capture_generation

@@ -89,8 +89,18 @@ pub fn current_backend_provenance(
     backend: &GpuClosedLoopBackend,
     capacity: &BrainCapacityClass,
 ) -> Result<GpuBackendProvenanceSave, GameAppShellError> {
-    let hardware = backend.hardware_receipt();
-    let budget = backend.runtime_budget();
+    backend_provenance_from_receipt_and_budget(
+        backend.hardware_receipt(),
+        backend.runtime_budget(),
+        capacity,
+    )
+}
+
+pub fn backend_provenance_from_receipt_and_budget(
+    hardware: &alife_gpu_backend::GpuHardwareReceipt,
+    budget: &alife_gpu_backend::GpuRuntimeBudget,
+    capacity: &BrainCapacityClass,
+) -> Result<GpuBackendProvenanceSave, GameAppShellError> {
     let api = NeuralGpuBackendApi::try_from_slug(&hardware.backend_api)?;
     let mut version_parts = hardware.backend_version.split('.');
     let major = version_parts
@@ -175,6 +185,21 @@ fn portable_activity_checkpoint_from_snapshot(
         _ => return Err(ScaffoldContractError::BrainActivitySequenceMismatch.into()),
     };
     Ok(records)
+}
+
+fn portable_activity_restore_input(state: &GpuBrainSaveState) -> GpuActivityRestoreInput {
+    GpuActivityRestoreInput {
+        next_sequence_cursor: state.throttle_replay.next_sequence_cursor,
+        checkpoint_tick: state.checkpoint_tick.raw(),
+        next_completed_gpu_time_ns: state.throttle_replay.next_completed_gpu_time_ns,
+        brain_atp_q16: state.throttle_replay.brain_atp_q16,
+        last_world_atp_tick: state.throttle_replay.last_world_atp_tick,
+        record: state
+            .throttle_replay
+            .last_checkpoint
+            .as_ref()
+            .map(activity_restore_record),
+    }
 }
 
 fn activity_restore_record(
@@ -346,6 +371,29 @@ impl GpuBrainCheckpointWrite {
         self.manifest_entries.push(entry);
         Ok(asset)
     }
+}
+
+struct PortableRestoreClosure {
+    exact_cognitive_state: Option<ExactCognitiveCheckpointState>,
+    phenotype: BrainPhenotype,
+    compiler_inputs: PhenotypeCompilerInputs,
+    memory: MemorySidecarState,
+    topology: TopologySidecar,
+    retained_learning: Option<RestoredRetainedLearning>,
+    replay_patches: Vec<ExperiencePatch>,
+    live_topology: Option<GpuLiveTopologyCheckpointV1>,
+    live_total_synapse_count: u32,
+    live_recurrent_synapse_count: u32,
+    live_decoder_synapse_count: u32,
+    checkpoint: GpuBrainCheckpointSnapshot,
+}
+
+#[cfg(feature = "hot-weight-workbench")]
+pub struct WorkbenchPortableRestoreClosure {
+    pub exact: ExactCognitiveCheckpointState,
+    pub phenotype: BrainPhenotype,
+    pub compiler_inputs: PhenotypeCompilerInputs,
+    pub next_durable_sequence: u64,
 }
 
 impl GpuCheckpointAssetStore {
@@ -1065,6 +1113,121 @@ impl GpuCheckpointAssetStore {
         manifest: &AssetManifest,
         state: &GpuBrainSaveState,
     ) -> Result<RestoredGpuBrainCheckpoint, GameAppShellError> {
+        let capacity = BrainCapacityClass::production_for_id(state.capacity_class_id)?;
+        let provenance = current_backend_provenance(backend, &capacity)?;
+        let PortableRestoreClosure {
+            exact_cognitive_state,
+            phenotype,
+            compiler_inputs,
+            memory,
+            topology,
+            retained_learning,
+            replay_patches,
+            live_topology,
+            live_total_synapse_count,
+            live_recurrent_synapse_count,
+            live_decoder_synapse_count,
+            checkpoint,
+        } = self.prepare_portable_restore_closure(
+            manifest,
+            state,
+            &provenance,
+            backend.runtime_profile(),
+            backend.activity_policy(),
+        )?;
+        let request = GpuBrainRestoreRequest::try_new(checkpoint)?;
+        let receipt = match live_topology {
+            Some(topology) => backend.restore_brain_with_live_topology(
+                state.organism_id,
+                phenotype.clone(),
+                topology,
+                request,
+            )?,
+            None => backend.restore_brain(state.organism_id, phenotype.clone(), request)?,
+        };
+        let post_restore = (|| -> Result<Option<ExperiencePatchBuilder>, GameAppShellError> {
+            backend
+                .restore_activity_state(receipt.handle, portable_activity_restore_input(state))?;
+
+            let pending_transaction = match &state.pending_experience_transaction {
+                Some(asset_ref) => {
+                    let (pending, _): (PendingExperienceTransactionV1, Vec<u8>) =
+                        self.read_json(manifest, asset_ref)?;
+                    if pending.schema_version != PENDING_TRANSACTION_SCHEMA_VERSION {
+                        return Err(ScaffoldContractError::LearningEvidenceMismatch.into());
+                    }
+                    let saved_pending = state
+                        .pending_eligibility
+                        .ok_or(ScaffoldContractError::LearningEvidenceMismatch)?;
+                    validate_pending_transaction(&pending.builder, receipt.handle, saved_pending)?;
+                    Some(pending.builder)
+                }
+                None => None,
+            };
+            let pending_shape_valid = if retained_learning.is_some() {
+                pending_transaction.is_none() && receipt.pending_eligibility.is_some()
+            } else {
+                pending_transaction.is_some() == receipt.pending_eligibility.is_some()
+            };
+            if !pending_shape_valid {
+                return Err(ScaffoldContractError::LearningEvidenceMismatch.into());
+            }
+
+            self.restore_sleep_assets(
+                backend,
+                manifest,
+                state,
+                receipt.handle,
+                &phenotype,
+                live_total_synapse_count,
+                live_recurrent_synapse_count,
+                live_decoder_synapse_count,
+            )?;
+            Ok(pending_transaction)
+        })();
+        let pending_transaction = match post_restore {
+            Ok(pending_transaction) => pending_transaction,
+            Err(error) => {
+                if let Err(cleanup_error) = cleanup_failed_restore(backend, &receipt) {
+                    backend.record_contract_failure(&cleanup_error);
+                    backend.fail_stop(GpuSessionFailStopCause::CheckpointRestoreFailed);
+                    return Err(GameAppShellError::InvalidProductionFrontend {
+                        message: format!(
+                            "GPU checkpoint restore failed: {error}; cleanup failed: {cleanup_error}"
+                        ),
+                    });
+                }
+                return Err(error);
+            }
+        };
+        Ok(RestoredGpuBrainCheckpoint {
+            receipt,
+            phenotype,
+            compiler_inputs,
+            legacy_nano512_compatibility_receipt: state
+                .legacy_nano512_compatibility_receipt
+                .clone(),
+            sleep: state.sleep,
+            pending_transaction,
+            memory,
+            topology,
+            tracked_objects: state.tracked_objects.clone(),
+            language_grounding: state.language_grounding.clone(),
+            life_statistics: state.life_statistics.clone(),
+            retained_learning,
+            exact_cognitive_state,
+            replay_patches,
+        })
+    }
+
+    fn prepare_portable_restore_closure(
+        &self,
+        manifest: &AssetManifest,
+        state: &GpuBrainSaveState,
+        current_provenance: &GpuBackendProvenanceSave,
+        runtime_profile: &GpuRuntimeProfile,
+        activity_policy: &BrainActivityPolicyV1,
+    ) -> Result<PortableRestoreClosure, GameAppShellError> {
         state.validate()?;
         manifest.validate_with_root(self.root())?;
         state.validate_asset_manifest(manifest)?;
@@ -1079,12 +1242,9 @@ impl GpuCheckpointAssetStore {
             return Err(ScaffoldContractError::BrainOwnershipMismatch.into());
         }
         let capacity = BrainCapacityClass::production_for_id(state.capacity_class_id)?;
-        let current_provenance = current_backend_provenance(backend, &capacity)?;
         state
             .backend_provenance
-            .validate_portable_restore_against(&current_provenance)?;
-        let runtime_profile = backend.runtime_profile();
-        let activity_policy = backend.activity_policy();
+            .validate_portable_restore_against(current_provenance)?;
         if !runtime_profile.accepts_portable_checkpoint_profile(
             state.runtime_profile_id,
             state.runtime_profile_digest,
@@ -1331,101 +1491,78 @@ impl GpuCheckpointAssetStore {
             last_learning_replay_key: state.last_learning_replay_key,
             pending_eligibility: pending,
         })?;
-        let request = GpuBrainRestoreRequest::try_new(checkpoint)?;
-        let receipt = match live_topology {
-            Some(topology) => backend.restore_brain_with_live_topology(
-                state.organism_id,
-                phenotype.clone(),
-                topology,
-                request,
-            )?,
-            None => backend.restore_brain(state.organism_id, phenotype.clone(), request)?,
-        };
-        let post_restore = (|| -> Result<Option<ExperiencePatchBuilder>, GameAppShellError> {
-            backend.restore_activity_state(
-                receipt.handle,
-                GpuActivityRestoreInput {
-                    next_sequence_cursor: state.throttle_replay.next_sequence_cursor,
-                    checkpoint_tick: state.checkpoint_tick.raw(),
-                    next_completed_gpu_time_ns: state.throttle_replay.next_completed_gpu_time_ns,
-                    brain_atp_q16: state.throttle_replay.brain_atp_q16,
-                    last_world_atp_tick: state.throttle_replay.last_world_atp_tick,
-                    record: state
-                        .throttle_replay
-                        .last_checkpoint
-                        .as_ref()
-                        .map(activity_restore_record),
-                },
-            )?;
-
-            let pending_transaction = match &state.pending_experience_transaction {
-                Some(asset_ref) => {
-                    let (pending, _): (PendingExperienceTransactionV1, Vec<u8>) =
-                        self.read_json(manifest, asset_ref)?;
-                    if pending.schema_version != PENDING_TRANSACTION_SCHEMA_VERSION {
-                        return Err(ScaffoldContractError::LearningEvidenceMismatch.into());
-                    }
-                    let saved_pending = state
-                        .pending_eligibility
-                        .ok_or(ScaffoldContractError::LearningEvidenceMismatch)?;
-                    validate_pending_transaction(&pending.builder, receipt.handle, saved_pending)?;
-                    Some(pending.builder)
-                }
-                None => None,
-            };
-            let pending_shape_valid = if retained_learning.is_some() {
-                pending_transaction.is_none() && receipt.pending_eligibility.is_some()
-            } else {
-                pending_transaction.is_some() == receipt.pending_eligibility.is_some()
-            };
-            if !pending_shape_valid {
-                return Err(ScaffoldContractError::LearningEvidenceMismatch.into());
-            }
-
-            self.restore_sleep_assets(
-                backend,
-                manifest,
-                state,
-                receipt.handle,
-                &phenotype,
-                live_total_synapse_count,
-                live_recurrent_synapse_count,
-                live_decoder_synapse_count,
-            )?;
-            Ok(pending_transaction)
-        })();
-        let pending_transaction = match post_restore {
-            Ok(pending_transaction) => pending_transaction,
-            Err(error) => {
-                if let Err(cleanup_error) = cleanup_failed_restore(backend, &receipt) {
-                    backend.record_contract_failure(&cleanup_error);
-                    backend.fail_stop(GpuSessionFailStopCause::CheckpointRestoreFailed);
-                    return Err(GameAppShellError::InvalidProductionFrontend {
-                        message: format!(
-                            "GPU checkpoint restore failed: {error}; cleanup failed: {cleanup_error}"
-                        ),
-                    });
-                }
-                return Err(error);
-            }
-        };
-        Ok(RestoredGpuBrainCheckpoint {
-            receipt,
+        Ok(PortableRestoreClosure {
+            exact_cognitive_state,
             phenotype,
             compiler_inputs,
-            legacy_nano512_compatibility_receipt: state
-                .legacy_nano512_compatibility_receipt
-                .clone(),
-            sleep: state.sleep,
-            pending_transaction,
             memory,
             topology,
-            tracked_objects: state.tracked_objects.clone(),
-            language_grounding: state.language_grounding.clone(),
-            life_statistics: state.life_statistics.clone(),
             retained_learning,
-            exact_cognitive_state,
             replay_patches,
+            live_topology,
+            live_total_synapse_count,
+            live_recurrent_synapse_count,
+            live_decoder_synapse_count,
+            checkpoint,
+        })
+    }
+
+    #[cfg(feature = "hot-weight-workbench")]
+    pub fn validate_portable_restore_closure_device_free(
+        &self,
+        manifest: &AssetManifest,
+        state: &GpuBrainSaveState,
+        provenance: &GpuBackendProvenanceSave,
+        profile: &GpuRuntimeProfile,
+        activity_policy: &BrainActivityPolicyV1,
+    ) -> Result<WorkbenchPortableRestoreClosure, GameAppShellError> {
+        let checked = self.prepare_portable_restore_closure(
+            manifest,
+            state,
+            provenance,
+            profile,
+            activity_policy,
+        )?;
+        alife_gpu_backend::validate_activity_restore_device_free(
+            activity_policy,
+            state.organism_id,
+            state.capacity_class_id,
+            &checked.phenotype,
+            &portable_activity_restore_input(state),
+        )?;
+        GpuBrainRestoreRequest::try_new(checked.checkpoint.clone())?;
+        let parts = checked.checkpoint.into_parts();
+        let replay = parts
+            .last_learning_replay_key
+            .map_or(0, |key| key.sequence_id.raw());
+        let next_durable_sequence = checked
+            .memory
+            .latest_durable_sequence_raw()
+            .max(replay)
+            .checked_add(1)
+            .ok_or(ScaffoldContractError::LearningEvidenceMismatch)?;
+        let exact = checked
+            .exact_cognitive_state
+            .ok_or(ScaffoldContractError::MissingPhaseData)?;
+        if parts.logical_dispatch_generation == u64::MAX
+            || parts.active_eligibility_generation == u64::MAX
+            || parts.replay_journal_generation == u64::MAX
+            || next_durable_sequence == u64::MAX
+            || parts.pending_eligibility.is_some()
+            || exact.sleep_state != state.sleep
+            || checked.live_topology.as_ref().is_none_or(|topology| {
+                topology.v11_checkpoint.pending_lifetime_synapse.is_some()
+                    || topology.v11_checkpoint.dendritic_branches != exact.dendritic_branches
+                    || topology.v11_checkpoint.structural != exact.structural_plasticity
+            })
+        {
+            return Err(ScaffoldContractError::ConsolidationGenerationMismatch.into());
+        }
+        Ok(WorkbenchPortableRestoreClosure {
+            exact,
+            phenotype: checked.phenotype,
+            compiler_inputs: checked.compiler_inputs,
+            next_durable_sequence,
         })
     }
 

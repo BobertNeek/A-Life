@@ -1508,6 +1508,7 @@ impl GpuClosedLoopBackend {
         frame: &alife_core::PerceptionFrame,
         pending: &PendingEligibilityIdentity,
     ) -> Result<GpuCandidateLogitEvidenceSnapshot, ScaffoldContractError> {
+        self.require_production()?;
         self.ensure_ready()?;
         self.validate_handle_backend(handle)?;
         frame.validate()?;
@@ -1587,6 +1588,15 @@ impl GpuClosedLoopBackend {
     }
 
     pub fn snapshot_brain(
+        &mut self,
+        handle: GpuBrainHandle,
+        checkpoint_tick: Tick,
+    ) -> Result<GpuBrainCheckpointSnapshot, ScaffoldContractError> {
+        self.require_production()?;
+        self.snapshot_brain_internal(handle, checkpoint_tick)
+    }
+
+    pub(crate) fn snapshot_brain_internal(
         &mut self,
         handle: GpuBrainHandle,
         checkpoint_tick: Tick,
@@ -1810,6 +1820,7 @@ impl GpuClosedLoopBackend {
         phenotype: BrainPhenotype,
         request: GpuBrainRestoreRequest,
     ) -> Result<GpuBrainRestoreReceipt, ScaffoldContractError> {
+        self.require_production()?;
         self.ensure_ready()?;
         let snapshot = request.into_snapshot();
         let checkpoint_digest = snapshot.canonical_digest();
@@ -1837,6 +1848,7 @@ impl GpuClosedLoopBackend {
         topology: GpuLiveTopologyCheckpointV1,
         request: GpuBrainRestoreRequest,
     ) -> Result<GpuBrainRestoreReceipt, ScaffoldContractError> {
+        self.require_production()?;
         self.ensure_ready()?;
         let snapshot = request.into_snapshot();
         let checkpoint_digest = snapshot.canonical_digest();
@@ -1867,6 +1879,7 @@ impl GpuClosedLoopBackend {
         phenotype: BrainPhenotype,
         request: GpuBrainRestoreRequest,
     ) -> Result<GpuBrainRestoreReceipt, ScaffoldContractError> {
+        self.require_production()?;
         self.ensure_ready()?;
         let snapshot = request.into_snapshot();
         let checkpoint_digest = snapshot.canonical_digest();
@@ -1886,7 +1899,7 @@ impl GpuClosedLoopBackend {
         restore
     }
 
-    fn restore_brain_inner(
+    pub(crate) fn restore_brain_inner(
         &mut self,
         handle: GpuBrainHandle,
         parts: GpuBrainCheckpointParts,
@@ -2111,6 +2124,7 @@ impl GpuClosedLoopBackend {
         request: &GpuConsolidationRequest,
         staged: &ConsolidationStagedOutput,
     ) -> Result<GpuCompletedSleepStagingParts, ScaffoldContractError> {
+        self.require_production()?;
         self.ensure_ready()?;
         request.validate_contract()?;
         let job = self
@@ -2252,6 +2266,7 @@ impl GpuClosedLoopBackend {
         staged: &ConsolidationStagedOutput,
         parts: GpuCompletedSleepStagingParts,
     ) -> Result<GpuSleepStagingReceipt, ScaffoldContractError> {
+        self.require_production()?;
         self.ensure_ready()?;
         self.validate_handle_backend(handle)?;
         request.validate_contract()?;

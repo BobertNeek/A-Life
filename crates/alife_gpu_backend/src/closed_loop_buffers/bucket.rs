@@ -2903,7 +2903,7 @@ pub(crate) struct GpuFixedSlotUpload {
 
 impl GpuFixedSlotUpload {
     #[cfg(any(test, feature = "training-rollout"))]
-    fn validate_weight_only_successor(
+    pub(crate) fn validate_weight_only_successor(
         &self,
         next: &Self,
     ) -> Result<Range<usize>, GpuClosedLoopError> {
@@ -4111,6 +4111,70 @@ impl GpuFixedClassArenaBuffers {
             contents.len() as u64,
         );
         staging.push(source);
+        Ok(())
+    }
+
+    #[cfg(feature = "hot-weight-workbench")]
+    pub(crate) fn validate_dendritic_successor(
+        previous: &GpuFixedSlotUpload,
+        next: &GpuFixedSlotUpload,
+    ) -> Result<std::ops::Range<usize>, GpuClosedLoopError> {
+        if previous.ranges != next.ranges
+            || previous.record() != next.record()
+            || previous.identity() != next.identity()
+            || previous.immutable_weight_words != next.immutable_weight_words
+            || previous.immutable_plan_words.len() != next.immutable_plan_words.len()
+        {
+            return Err(GpuClosedLoopError::MalformedUpload);
+        }
+        let base = previous.ranges.immutable_plan_words.start;
+        let branch = &previous.ranges.layout.dendritic_branch_words;
+        let start = branch
+            .start
+            .checked_sub(base)
+            .ok_or(GpuClosedLoopError::MalformedUpload)? as usize;
+        let end = branch
+            .end
+            .checked_sub(base)
+            .ok_or(GpuClosedLoopError::MalformedUpload)? as usize;
+        if end > previous.immutable_plan_words.len()
+            || start > end
+            || previous.immutable_plan_words[..start] != next.immutable_plan_words[..start]
+            || previous.immutable_plan_words[end..] != next.immutable_plan_words[end..]
+        {
+            return Err(GpuClosedLoopError::MalformedUpload);
+        }
+        Ok(start..end)
+    }
+
+    #[cfg(feature = "hot-weight-workbench")]
+    pub(crate) fn record_dendritic_plan_upload(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        previous: &GpuFixedSlotUpload,
+        next: &GpuFixedSlotUpload,
+        staging: &mut Vec<wgpu::Buffer>,
+    ) -> Result<(), GpuClosedLoopError> {
+        use wgpu::util::DeviceExt;
+        self.validate_ranges(next.ranges())?;
+        let words = Self::validate_dendritic_successor(previous, next)?;
+        let contents = bytemuck::cast_slice(&next.immutable_plan_words[words]);
+        if !contents.is_empty() {
+            let source = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("workbench-dendritic-plan"),
+                contents,
+                usage: wgpu::BufferUsages::COPY_SRC,
+            });
+            encoder.copy_buffer_to_buffer(
+                &source,
+                0,
+                &self.immutable_plan_words,
+                u64::from(next.ranges.layout.dendritic_branch_words.start) * 4,
+                contents.len() as u64,
+            );
+            staging.push(source);
+        }
         Ok(())
     }
 
