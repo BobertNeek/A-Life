@@ -2197,6 +2197,54 @@ impl HeadlessWorld {
         self.terrain.as_ref()
     }
 
+    /// Attach a dry heightfield to a retained flat world, preserving every
+    /// object's signed clearance above the old ground and all live state.
+    pub fn attach_terrain_in_place(
+        &mut self,
+        terrain: crate::WorldTerrain,
+    ) -> Result<(), ScaffoldContractError> {
+        let surface = terrain.surface();
+        let compatible = |p: Vec3f, r: f32| {
+            !surface.obstacle_at(p.x, p.z, r)
+                && [(0.0, 0.0), (r, 0.0), (-r, 0.0), (0.0, r), (0.0, -r)]
+                    .iter()
+                    .all(|(dx, dz)| surface.height(p.x + dx, p.z + dz) == Some(0.0))
+        };
+        if self.terrain.is_some()
+            || terrain.water_level().is_some()
+            || self.objects.values().any(|o| {
+                !compatible(o.position, o.radius)
+                    || (o.kind == WorldObjectKind::Agent
+                        && !terrain.walkable(o.position.x, o.position.z))
+            })
+            || self
+                .ecology
+                .zones
+                .iter()
+                .any(|z| !compatible(z.center, z.radius))
+        {
+            return Err(ScaffoldContractError::InvalidId);
+        }
+        self.terrain = Some(terrain);
+        Ok(())
+    }
+
+    /// Check an unladen route against the same terrain and obstacle sweeps as
+    /// locomotion. This witness never moves an object or submits a command.
+    pub fn grounded_unladen_endpoint(&self, start: Vec3f, end: Vec3f) -> Option<Vec3f> {
+        let terrain = self.terrain.as_ref()?;
+        let resolved = terrain.resolve_move(start, end)?;
+        let segments = terrain.surface().grounded_sweep_segments(start, resolved)?;
+        let point = |p: [f64; 3]| Vec3f::new(p[0] as f32, p[1] as f32, p[2] as f32);
+        if segments.iter().any(|s| {
+            self.first_motion_blocker(point(s.start), point(s.end))
+                .is_some()
+        }) {
+            return None;
+        }
+        Some(resolved)
+    }
+
     /// Place a newly created world on the playable island.
     pub fn enable_island_for_new_game(&mut self) -> Result<(), ScaffoldContractError> {
         self.enable_terrain_for_new_game(crate::island_terrain(), Vec3f::new(80.0, 0.0, 250.0))
@@ -7044,6 +7092,14 @@ impl HeadlessWorld {
             && !owned_by_other
             && self.player_held_object() != Some(target)
             && within_reach
+    }
+
+    /// Read-only world admission for acquiring a currently unheld object.
+    pub fn can_acquire_with_grab(&self, organism: OrganismId, target: WorldEntityId) -> bool {
+        self.entity(target).is_some_and(|o| o.carried_by.is_none())
+            && self
+                .agent_entity_id(organism)
+                .is_ok_and(|body| self.grab_target_is_legal(organism, body, target))
     }
 
     fn grab_target_is_legal(

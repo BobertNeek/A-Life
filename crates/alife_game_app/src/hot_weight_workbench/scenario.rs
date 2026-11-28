@@ -21,13 +21,23 @@ pub struct RoomScenarioSpec {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ScenarioSetup {
     SavedLifeBaseline,
+    FlatPhysical {
+        fixture: super::FlatFixture,
+    },
+    PublishedOpening {
+        case: String,
+    },
     CueFreeFood,
     NavigationTask {
         task: NavigationTaskSpec,
     },
     CustomWorld {
         #[serde(default)]
+        terrain: Option<TerrainRoomSpec>,
+        #[serde(default)]
         remove_labels: Vec<String>,
+        #[serde(default)]
+        observe_labels: Vec<String>,
         #[serde(default)]
         move_props: Vec<MovePropSpec>,
         #[serde(default)]
@@ -39,6 +49,68 @@ pub enum ScenarioSetup {
         #[serde(default)]
         require_true_silence: bool,
     },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TerrainRoomSpec {
+    pub surface: alife_world::TerrainData,
+    pub route_witness: Vec<Vec3f>,
+}
+
+impl TerrainRoomSpec {
+    fn attach(&self, world: &mut alife_world::HeadlessWorld) -> Result<()> {
+        if self.surface.heights.len() > 262_144
+            || self.surface.obstacles.len() > 128
+            || !(1..=32).contains(&self.route_witness.len())
+        {
+            return Err(Error::request(
+                "terrain room exceeds the grid, obstacle or route limit",
+            ));
+        }
+        let terrain = alife_world::WorldTerrain::new(self.surface.clone(), Default::default())
+            .map_err(Error::request)?;
+        world
+            .attach_terrain_in_place(terrain)
+            .map_err(Error::request)
+    }
+
+    fn inspect(
+        &self,
+        room: &WorkbenchRoom,
+        props: &[(String, WorldEntityId)],
+    ) -> Result<serde_json::Value> {
+        let world = &room.world;
+        let actor = world
+            .organism_registry()
+            .get(room.actor)
+            .ok_or_else(|| Error::request("missing terrain actor"))?;
+        let mut at = world
+            .entity(actor.world_entity_id())
+            .ok_or_else(|| Error::request("missing terrain body"))?
+            .position;
+        if world
+            .object_snapshots()
+            .iter()
+            .any(|o| o.carried_by == Some(room.actor))
+        {
+            return Err(Error::request(
+                "unladen terrain witness requires an unladen actor",
+            ));
+        }
+        let mut grounded = vec![at];
+        for &point in &self.route_witness {
+            at = world
+                .grounded_unladen_endpoint(at, point)
+                .ok_or_else(|| Error::request("terrain witness crosses impassable geometry"))?;
+            grounded.push(at);
+        }
+        Ok(serde_json::json!({
+            "kind":"retained_terrain_room_v1", "binding":world.terrain_binding(),
+            "route_witness":grounded,
+            "opening_body_observation":super::flat_fixture::observe(world, room.actor, false, props).map_err(Error::request)?
+        }))
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -195,6 +267,9 @@ struct Utterance {
 
 pub(super) struct RoomCut {
     pub spec: RoomScenarioSpec,
+    pub opening: Option<serde_json::Value>,
+    flat: Option<super::flat_fixture::Opened>,
+    observed_props: Vec<(String, WorldEntityId)>,
     pub room: WorkbenchRoom,
     gpu: Arc<GpuTypedCutSnapshot>,
     resolver: RoomTargetResolver,
@@ -234,11 +309,44 @@ impl RoomCut {
                     resolver.insert(format!("entity_{}", object.id.raw()), object.id);
                 }
             }
+            let flat = if let ScenarioSetup::FlatPhysical { fixture } = &spec.setup {
+                Some(
+                    super::flat_fixture::configure(&mut room.world, room.actor, fixture)
+                        .map_err(Error::request)?,
+                )
+            } else {
+                None
+            };
+            let mut opening = if let ScenarioSetup::PublishedOpening { case } = &spec.setup {
+                Some(
+                    super::published_rooms::configure(&mut room.world, room.actor, case)
+                        .map_err(Error::request)?,
+                )
+            } else {
+                flat.as_ref().map(|f| f.setup.clone())
+            };
+            if opening.is_some() {
+                resolver = RoomTargetResolver::default();
+                for object in room.world.object_snapshots() {
+                    if object.kind != WorldObjectKind::Agent {
+                        resolver.insert(object.label, object.id);
+                        resolver.insert(format!("entity_{}", object.id.raw()), object.id);
+                    }
+                }
+            }
+            let mut observed_props = Vec::new();
             let mut navigation = None;
             let mut scheduled = Vec::new();
             let (mut teacher_free, mut silence) = (false, false);
             match &spec.setup {
                 ScenarioSetup::SavedLifeBaseline => {}
+                ScenarioSetup::FlatPhysical { .. } => {
+                    teacher_free = true;
+                    silence = true;
+                }
+                ScenarioSetup::PublishedOpening { .. } => {
+                    teacher_free = true;
+                }
                 ScenarioSetup::CueFreeFood => {
                     let food =
                         continuous_world::workbench_cue_free_food(&mut room.world, room.actor)
@@ -252,13 +360,18 @@ impl RoomCut {
                     navigation = Some(state);
                 }
                 ScenarioSetup::CustomWorld {
+                    terrain,
                     remove_labels,
+                    observe_labels,
                     move_props,
                     spawn_props,
                     utterances,
                     require_teacher_free,
                     require_true_silence,
                 } => {
+                    if let Some(terrain) = terrain {
+                        terrain.attach(&mut room.world)?;
+                    }
                     teacher_free = *require_teacher_free;
                     silence = *require_true_silence;
                     if silence && (!teacher_free || !utterances.is_empty()) {
@@ -305,6 +418,18 @@ impl RoomCut {
                         resolver.insert(prop.label.clone(), id);
                         resolver.insert(format!("entity_{}", id.raw()), id);
                     }
+                    if observe_labels.len() > 4 {
+                        return Err(Error::request(
+                            "observe_labels accepts at most four objects",
+                        ));
+                    }
+                    for label in observe_labels {
+                        let id = resolver.resolve(label)?;
+                        if observed_props.iter().any(|(_, other)| *other == id) {
+                            return Err(Error::request("repeated observed object"));
+                        }
+                        observed_props.push((label.clone(), id));
+                    }
                     for utterance in utterances {
                         if !(1..=6).contains(&utterance.words.len()) {
                             return Err(Error::request("scripted speech needs one to six tokens"));
@@ -328,6 +453,9 @@ impl RoomCut {
                             tokens,
                         });
                     }
+                    if let Some(terrain) = terrain {
+                        opening = Some(terrain.inspect(&room, &observed_props)?);
+                    }
                 }
             }
             if !room.alive() {
@@ -338,6 +466,9 @@ impl RoomCut {
             }
             let cut = Self {
                 spec: spec.clone(),
+                opening,
+                flat,
+                observed_props,
                 room,
                 gpu,
                 resolver,
@@ -358,6 +489,10 @@ impl RoomCut {
     pub fn run(&self) -> RoomRun {
         let mut run = RoomRun {
             id: self.spec.room_id.clone(),
+            flat: self.flat.clone(),
+            observed_props: self.observed_props.clone(),
+            observed_pre: None,
+            interval_observations: Vec::new(),
             room: self.room.clone(),
             gpu: self.gpu.clone(),
             resolver: self.resolver.clone(),
@@ -382,14 +517,22 @@ impl RoomCut {
             initial_distances: BTreeMap::new(),
             minimum_distances: BTreeMap::new(),
             food: BTreeMap::new(),
+            first_ownership: BTreeMap::new(),
+            meal_ticks: BTreeMap::new(),
             ownership: BTreeMap::new(),
+            pickups: Vec::new(),
+            pose_before: None,
         };
         for object in self.room.world.object_snapshots() {
-            if object.kind == WorldObjectKind::Food {
+            if matches!(
+                object.kind,
+                WorldObjectKind::Food | WorldObjectKind::Ball | WorldObjectKind::ActivityToy
+            ) {
                 run.food.insert(
                     object.id.raw(),
                     (
                         object.label,
+                        object.kind,
                         FoundationFoodOutcome::new(self.room.actor, object.id),
                     ),
                 );
@@ -419,7 +562,30 @@ impl RoomCut {
     }
 }
 
+#[derive(Debug, Serialize)]
+struct PaidPickup {
+    decision_index: usize,
+    target_entity: DecimalU64,
+    energy_cost: f32,
+}
+#[derive(Debug, Serialize, Clone)]
+struct CandidateInput {
+    action_id: u32,
+    entity: Option<DecimalU64>,
+    family: u8,
+    features: alife_core::CandidateFeatureVector,
+}
+#[derive(Clone, Debug, Serialize)]
+struct MovementEvidence {
+    primitive: u32,
+    entity: DecimalU64,
+    range_change: f64,
+    energy_cost: f32,
+}
 struct DecisionRecord {
+    movement: Option<MovementEvidence>,
+    inputs: Option<Vec<CandidateInput>>,
+    heard_player_tokens: Vec<u32>,
     tick: u64,
     candidates: Vec<(u32, Option<WorldEntityId>)>,
     logits: Vec<f32>,
@@ -431,6 +597,10 @@ struct DecisionRecord {
 
 #[derive(Debug, Serialize)]
 struct DecisionTrace {
+    movement: Option<MovementEvidence>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    candidate_inputs: Option<Vec<CandidateInput>>,
+    heard_player_tokens: Vec<u32>,
     decision_index: usize,
     world_tick: DecimalU64,
     representative_index: u16,
@@ -444,6 +614,8 @@ struct DecisionTrace {
 
 #[derive(Debug, Serialize)]
 struct CreatureUtterance {
+    paid: bool,
+    approaching_food: Option<DecimalU64>,
     utterance_id: DecimalU64,
     world_tick: DecimalU64,
     token_ids: Vec<u32>,
@@ -452,6 +624,8 @@ struct CreatureUtterance {
 
 #[derive(Debug, Serialize)]
 struct FoodOutcome {
+    first_ownership_tick: Option<DecimalU64>,
+    paid_meal_ticks: Vec<DecimalU64>,
     target_label: String,
     target_entity_id: DecimalU64,
     explicit_grab_acquisition_events: usize,
@@ -530,6 +704,8 @@ struct AssertionOutcome {
 
 #[derive(Debug, Serialize)]
 pub struct RoomEvaluationOutcome {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    interval_observations: Vec<serde_json::Value>,
     room_id: String,
     pub passed: bool,
     alive_at_end: bool,
@@ -539,6 +715,7 @@ pub struct RoomEvaluationOutcome {
     assertions: Vec<AssertionOutcome>,
     min_target_distances: BTreeMap<String, f32>,
     food_outcomes: Vec<FoodOutcome>,
+    paid_pickups: Vec<PaidPickup>,
     navigation_outcome: Option<NavigationOutcome>,
     creature_utterances: Vec<CreatureUtterance>,
     decision_traces: Option<Vec<DecisionTrace>>,
@@ -546,6 +723,10 @@ pub struct RoomEvaluationOutcome {
 }
 
 pub(super) struct RoomRun {
+    observed_pre: Option<serde_json::Value>,
+    flat: Option<super::flat_fixture::Opened>,
+    observed_props: Vec<(String, WorldEntityId)>,
+    interval_observations: Vec<serde_json::Value>,
     pub id: String,
     pub room: WorkbenchRoom,
     pub gpu: Arc<GpuTypedCutSnapshot>,
@@ -564,8 +745,22 @@ pub(super) struct RoomRun {
     utterances: Vec<(usize, CreatureUtterance)>,
     initial_distances: BTreeMap<String, f32>,
     minimum_distances: BTreeMap<String, f32>,
-    food: BTreeMap<u64, (String, FoundationFoodOutcome)>,
+    food: BTreeMap<u64, (String, WorldObjectKind, FoundationFoodOutcome)>,
+    first_ownership: BTreeMap<u64, DecimalU64>,
+    meal_ticks: BTreeMap<u64, Vec<DecimalU64>>,
     ownership: BTreeMap<u64, Option<FoodOwnershipSnapshot>>,
+    pickups: Vec<PaidPickup>,
+    pose_before: Option<Vec3f>,
+}
+
+fn distance_change(point: Vec3f, before: Vec3f, after: Vec3f) -> f64 {
+    let distance = |a: Vec3f| {
+        let dx = f64::from(point.x) - f64::from(a.x);
+        let dy = f64::from(point.y) - f64::from(a.y);
+        let dz = f64::from(point.z) - f64::from(a.z);
+        (dx * dx + dy * dy + dz * dz).sqrt()
+    };
+    distance(after) - distance(before)
 }
 
 impl RoomRun {
@@ -616,6 +811,19 @@ impl RoomRun {
             }
             self.validate_teaching(false)?;
         }
+        if !self.observed_props.is_empty() {
+            let world = &self.room.world;
+            let mut observation =
+                super::flat_fixture::observe(world, self.room.actor, false, &self.observed_props)
+                    .map_err(Error::request)?;
+            observation["player_utterances"] = serde_json::json!(world
+                .audible_utterances()
+                .iter()
+                .filter(|u| u.source_kind == UtteranceSourceKind::Player)
+                .collect::<Vec<_>>());
+            self.observed_pre = Some(observation);
+        }
+        self.pose_before = self.actor_position();
         self.ownership = self
             .food
             .keys()
@@ -624,21 +832,176 @@ impl RoomRun {
         Ok(())
     }
 
+    fn actor_position(&self) -> Option<Vec3f> {
+        let record = self.room.world.organism_registry().get(self.room.actor)?;
+        self.room
+            .world
+            .entity(record.world_entity_id())
+            .map(|e| e.position)
+    }
+
     pub fn after_tick(&mut self, evidence: DecisionEvidenceRow) -> Result<()> {
+        if let Some(flat) = &self.flat {
+            let mut row = flat
+                .observe(&self.room.world, self.room.actor, true)
+                .map_err(Error::request)?;
+            if self.records.is_empty() {
+                row["opening_candidate_order"] = serde_json::json!(evidence
+                    .candidates
+                    .iter()
+                    .map(|c| (c.action_id.raw(), c.target.entity))
+                    .collect::<Vec<_>>());
+            }
+            self.interval_observations.push(row);
+        }
+        let channels = evidence
+            .patch
+            .outcome()
+            .joint
+            .as_ref()
+            .map(|j| j.channel_outcomes.as_slice())
+            .unwrap_or(&[]);
+        if let Some(before) = self.observed_pre.take() {
+            let world = &self.room.world;
+            let after =
+                super::flat_fixture::observe(world, self.room.actor, true, &self.observed_props)
+                    .map_err(Error::request)?;
+            let selection = evidence
+                .candidates
+                .iter()
+                .map(|c| (c.action_id.raw(), c.target.entity))
+                .collect::<Vec<_>>();
+            let heard = &evidence
+                .patch
+                .pre_action()
+                .sensory()
+                .language_context
+                .heard_tokens;
+            self.interval_observations.push(serde_json::json!({
+                "before":before, "after":after, "heard":heard, "candidates":selection,
+                "channels":channels.iter().filter_map(|c| c.execution_evidence.map(|e| serde_json::json!({
+                    "channel":c.channel, "action":e.primitive, "target":e.command_target, "succeeded":e.succeeded,
+                    "energy":c.physical.energy_cost, "contact":c.physical.contact, "nutrition":e.body_inputs.nutrition
+                }))).collect::<Vec<_>>()
+            }));
+        }
+        let movement = channels
+            .iter()
+            .find(|r| r.channel == alife_core::MotorChannel::Locomotion)
+            .and_then(|r| {
+                let exec = r.execution_evidence?;
+                let entity = exec.command_target?;
+                if !exec.succeeded
+                    || r.physical.contact != alife_core::PhysicalContactKind::Moved
+                    || r.physical.target_entity != Some(entity)
+                    || r.physical.energy_cost.raw() <= 0.0
+                {
+                    return None;
+                }
+                let point = evidence
+                    .candidates
+                    .iter()
+                    .find(|c| c.target.entity == Some(entity) && c.action_id == exec.primitive)?
+                    .target
+                    .position?;
+                Some(MovementEvidence {
+                    primitive: exec.primitive.raw(),
+                    entity: DecimalU64(entity.raw()),
+                    range_change: distance_change(point, self.pose_before?, self.actor_position()?),
+                    energy_cost: r.physical.energy_cost.raw(),
+                })
+            });
+        let paid_speech = channels.iter().any(|r| {
+            r.physical.energy_cost.raw() > 0.0
+                && r.execution_evidence
+                    .is_some_and(|e| e.succeeded && e.primitive.raw() == 400)
+        });
+        let approaching_food = channels.iter().find_map(|channel| {
+            if channel.channel != alife_core::MotorChannel::Locomotion {
+                return None;
+            }
+            let exec = channel.execution_evidence?;
+            let entity = exec.command_target?;
+            if exec.primitive.raw() != 101
+                || self.food.get(&entity.raw())?.1 != WorldObjectKind::Food
+                || self.ownership.get(&entity.raw())?.as_ref()?.consumed
+            {
+                return None;
+            }
+            let point = evidence
+                .candidates
+                .iter()
+                .find(|c| c.action_id.raw() == 101 && c.target.entity == Some(entity))?
+                .target
+                .position?;
+            (distance_change(point, self.pose_before?, self.actor_position()?) < 0.0)
+                .then_some(DecimalU64(entity.raw()))
+        });
         let world = &mut self.room.world;
         let outcome_tick = world.tick();
-        for (&id, (_, food)) in &mut self.food {
-            food.observe(
+        for (&id, (_, _, food)) in &mut self.food {
+            let after = ownership(world, WorldEntityId(id));
+            let before = self.ownership[&id];
+            if before.is_some_and(|o| o.owner != Some(self.room.actor))
+                && after.is_some_and(|o| o.owner == Some(self.room.actor))
+            {
+                self.first_ownership
+                    .entry(id)
+                    .or_insert(DecimalU64(outcome_tick.raw()));
+            }
+            let events = food.observe(
                 FoodOutcomeObservation {
                     organism: self.room.actor,
                     target: WorldEntityId(id),
                     decision_tick: Tick(evidence.tick),
                     outcome_tick,
-                    before: self.ownership[&id],
-                    after: ownership(world, WorldEntityId(id)),
+                    before,
+                    after,
                 },
                 &evidence.patch,
             );
+            if events.nourished
+                && channels
+                    .iter()
+                    .filter_map(|ch| ch.execution_evidence)
+                    .any(|e| {
+                        e.succeeded
+                            && e.primitive.raw() == 210
+                            && e.command_target == Some(WorldEntityId(id))
+                            && e.body_inputs.nutrition > 0.0
+                    })
+            {
+                self.meal_ticks
+                    .entry(id)
+                    .or_default()
+                    .push(DecimalU64(outcome_tick.raw()));
+            }
+            if matches!(
+                events.acquisition,
+                Some(crate::foundation_training::food_outcome::FoodAcquisitionKind::Grab)
+            ) {
+                food.explicit_grab_acquisition_events += 1;
+                let outcome = evidence.patch.outcome();
+                let physical = outcome
+                    .joint
+                    .as_ref()
+                    .and_then(|joint| {
+                        joint
+                            .channel_outcomes
+                            .iter()
+                            .find(|ch| ch.channel == alife_core::MotorChannel::Manipulation)
+                            .map(|ch| &ch.physical)
+                    })
+                    .unwrap_or(&outcome.physical);
+                let cost = physical.energy_cost.raw();
+                if physical.target_entity == Some(WorldEntityId(id)) && cost > 0.0 {
+                    self.pickups.push(PaidPickup {
+                        decision_index: self.records.len(),
+                        target_entity: DecimalU64(id),
+                        energy_cost: cost,
+                    });
+                }
+            }
         }
         if let Some(state) = &mut self.navigation {
             if self.room.alive() {
@@ -675,6 +1038,8 @@ impl RoomRun {
                 self.utterances.push((
                     self.records.len(),
                     CreatureUtterance {
+                        paid: paid_speech && u.speaker_id == Some(self.room.actor),
+                        approaching_food,
                         utterance_id: DecimalU64(u.utterance_id.raw()),
                         world_tick: DecimalU64(u.emitted_tick.raw()),
                         token_ids,
@@ -684,6 +1049,29 @@ impl RoomRun {
             }
         }
         self.observe_distances();
+        let inputs = evidence.activation.is_some().then(|| {
+            evidence
+                .candidates
+                .iter()
+                .map(|c| CandidateInput {
+                    action_id: c.action_id.raw(),
+                    entity: c.target.entity.map(|e| DecimalU64(e.raw())),
+                    family: c.family.raw(),
+                    features: c.features.clone(),
+                })
+                .collect()
+        });
+        let heard = evidence
+            .patch
+            .pre_action()
+            .sensory()
+            .language_context
+            .heard_tokens
+            .iter()
+            .flatten()
+            .filter(|t| t.source_kind == UtteranceSourceKind::Player)
+            .map(|t| t.token_id)
+            .collect();
         if let Some(activation) = evidence.activation {
             self.activations.push(super::ActivationTrace {
                 decision_index: self.records.len(),
@@ -697,6 +1085,9 @@ impl RoomRun {
         }
         let b = evidence.behavior;
         self.records.push(DecisionRecord {
+            movement,
+            inputs,
+            heard_player_tokens: heard,
             tick: evidence.tick,
             candidates: evidence
                 .candidates
@@ -736,7 +1127,7 @@ impl RoomRun {
     }
 
     pub fn outcome(
-        self,
+        mut self,
         include_traces: bool,
         include_activations: bool,
     ) -> Result<RoomEvaluationOutcome> {
@@ -753,6 +1144,9 @@ impl RoomRun {
                 .map(|(index, record)| {
                     let (action, target) = record.candidates[usize::from(record.representative)];
                     DecisionTrace {
+                        movement: record.movement.clone(),
+                        candidate_inputs: record.inputs.clone(),
+                        heard_player_tokens: record.heard_player_tokens.clone(),
                         decision_index: index,
                         world_tick: DecimalU64(record.tick),
                         representative_index: record.representative,
@@ -777,6 +1171,7 @@ impl RoomRun {
         let alive = self.room.alive();
         let final_tick = self.room.world.tick().raw();
         Ok(RoomEvaluationOutcome {
+            interval_observations: self.interval_observations,
             room_id: self.id,
             passed: assertions.iter().all(|v| v.passed),
             alive_at_end: alive,
@@ -785,11 +1180,15 @@ impl RoomRun {
             final_world_tick: DecimalU64(final_tick),
             assertions,
             min_target_distances: self.minimum_distances,
+            paid_pickups: self.pickups,
             food_outcomes: self
                 .food
                 .into_iter()
-                .map(|(id, (label, food))| FoodOutcome {
+                .filter(|(_, (_, kind, _))| *kind == WorldObjectKind::Food)
+                .map(|(id, (label, _, food))| FoodOutcome {
                     target_entity_id: DecimalU64(id),
+                    first_ownership_tick: self.first_ownership.get(&id).copied(),
+                    paid_meal_ticks: self.meal_ticks.remove(&id).unwrap_or_default(),
                     target_label: label,
                     explicit_grab_acquisition_events: food.explicit_grab_acquisition_events,
                     ordinary_acquisition_events: food.ordinary_acquisition_events,
@@ -1028,7 +1427,7 @@ impl ScenarioAssertion {
                     run.food
                         .iter()
                         .filter(|(id, _)| target.is_none_or(|t| t.raw() == **id))
-                        .map(|(_, (_, m))| m.nourished_meal_events)
+                        .map(|(_, (_, _, m))| m.nourished_meal_events)
                         .sum::<usize>()
                         >= *min_meals as usize,
                 )

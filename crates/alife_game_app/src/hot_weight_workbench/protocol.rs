@@ -55,7 +55,7 @@ fn capabilities() -> serde_json::Value {
             "max_line_bytes": MAX_LINE_BYTES, "max_response_bytes": MAX_RESPONSE_BYTES,
             "max_request_id_bytes": MAX_ID, "max_suite_rooms": MAX_ROOMS,
             "max_parallel_slots": MAX_ROOMS, "max_edits": MAX_EDITS,
-            "max_decisions": 256, "max_world_ticks": 8192, "max_pre_step_ticks": 256,
+            "max_decisions": MAX_DECISIONS, "max_world_ticks": 8192, "max_pre_step_ticks": 256,
             "max_cuts_per_session": MAX_CUTS, "max_vram_snapshot_cache_bytes": DecimalU64(MAX_CACHE_BYTES),
         }
     })

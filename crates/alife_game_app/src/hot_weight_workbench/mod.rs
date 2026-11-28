@@ -1,6 +1,9 @@
 //! Opt-in, saved-life calibration and independent GPU evaluation rooms.
+mod flat_fixture;
 mod patch;
 mod protocol;
+mod published_rooms;
+pub use flat_fixture::FlatFixture;
 mod scenario;
 
 use crate::foundation_training_cycle::current::{life, read_current_training_checkpoint};
@@ -31,7 +34,7 @@ pub use protocol::{run_daemon, run_daemon_with_io};
 pub use scenario::{
     MarginMask, MovePropSpec, NavigationTaskSpec, RoomEvaluationOutcome, RoomScenarioSpec,
     ScenarioAssertion, ScenarioSetup, ScenarioSpawnPropSpec, ScheduledUtteranceSpec,
-    WorldObjectKindDto,
+    TerrainRoomSpec, WorldObjectKindDto,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -44,6 +47,7 @@ use std::sync::{
 };
 
 const MAX_ROOMS: usize = 64;
+const MAX_DECISIONS: usize = 1024;
 const MAX_CUTS: usize = 16;
 const MAX_EDITS: usize = 32_768;
 const MAX_CACHE_BYTES: u64 = 512 * 1024 * 1024;
@@ -172,6 +176,7 @@ struct Cut {
 
 struct PinnedCut {
     id: String,
+    exact_source_slots: bool,
     policy: Arc<Policy>,
     handles: Vec<GpuBrainHandle>,
     snapshots: Vec<GpuSameSlotHotSnapshot>,
@@ -311,6 +316,7 @@ pub struct CaptureCutResult {
     pub room_count: usize,
     pub room_ticks: BTreeMap<String, DecimalU64>,
     pub pin_eligible: bool,
+    pub published_openings: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -347,6 +353,7 @@ pub struct EvaluateResult {
     pub admitted_wave_slots: usize,
     pub wave_count: usize,
     pub pinned_same_slot: bool,
+    pub reused_source_slots_across_cuts: bool,
     pub all_passed: bool,
     pub passed_count: usize,
     pub total_rooms: usize,
@@ -804,13 +811,20 @@ impl HotWeightWorkbench {
                 })
                 .collect(),
             pin_eligible: cut.rooms.len() <= session.admitted_slots,
+            published_openings: cut
+                .rooms
+                .iter()
+                .filter_map(|r| r.opening.clone().map(|o| (r.spec.room_id.clone(), o)))
+                .collect(),
         };
         session.cuts.insert(args.cut_id, cut);
         Ok(result)
     }
 
     pub fn evaluate(&mut self, args: EvaluateArgs) -> Result<EvaluateResult> {
-        if !(1..=256).contains(&args.max_decisions) || !(1..=8192).contains(&args.max_world_ticks) {
+        if !(1..=MAX_DECISIONS).contains(&args.max_decisions)
+            || !(1..=8192).contains(&args.max_world_ticks)
+        {
             return Err(Error::request(
                 "decision or world tick limit is out of range",
             ));
@@ -844,6 +858,15 @@ impl HotWeightWorkbench {
             })
             .map(scenario::RoomCut::run)
             .collect();
+        // Independent zero-step worlds share precisely the same pre-decision GPU
+        // state. Only the host world differs. Lived cuts own distinct snapshots.
+        let exact_source_slots =
+            cut.revision == 0 && runs.iter().all(|r| Arc::ptr_eq(&r.gpu, &session.base_cut));
+        let reused_source_slots_across_cuts = pin_eligible
+            && exact_source_slots
+            && session.pinned.as_ref().is_some_and(|pin| {
+                pin.id != args.cut_id && pin.exact_source_slots && pin.handles.len() >= runs.len()
+            });
         let pressure = session.pressure(args.controlled_gpu_time_ns);
         let current = session.current.clone();
         let revision = session.revision;
@@ -869,6 +892,9 @@ impl HotWeightWorkbench {
         };
         if pin_eligible {
             let cache_limit = session.max_cache_bytes;
+            if reused_source_slots_across_cuts {
+                session.pinned.as_mut().expect("checked source slots").id = args.cut_id.clone();
+            }
             if session
                 .pinned
                 .as_ref()
@@ -881,6 +907,7 @@ impl HotWeightWorkbench {
                     match capture_hot_cache(backend, &handles, cache_limit) {
                         Ok((snapshots, backing)) => Ok(PinnedCut {
                             id: args.cut_id.clone(),
+                            exact_source_slots,
                             policy: current.clone(),
                             handles,
                             snapshots,
@@ -996,6 +1023,7 @@ impl HotWeightWorkbench {
             admitted_wave_slots: slots,
             wave_count: outcomes.len().div_ceil(slots),
             pinned_same_slot: pin_eligible,
+            reused_source_slots_across_cuts,
             all_passed: passed_count == outcomes.len(),
             passed_count,
             total_rooms: outcomes.len(),

@@ -285,6 +285,31 @@ mod tests {
         .unwrap()
     }
     #[test]
+    fn retained_terrain_attachment_preserves_life_and_rejects_displaced_ground() {
+        let mut world = HeadlessScenarioBuilder::new(41)
+            .agent("walker", OrganismId(1), Vec3f::new(1003.0, 0.0, 2003.0))
+            .build()
+            .unwrap();
+        let before = world.save_state();
+        let mut surface = data();
+        let elevated = WorldTerrain::new(surface.clone(), Default::default()).unwrap();
+        assert!(world.attach_terrain_in_place(elevated).is_err());
+        assert_eq!(world.save_state(), before);
+        surface.heights.fill(0.0);
+        let floor = WorldTerrain::new(surface, Default::default()).unwrap();
+        let binding = floor.binding();
+        world.attach_terrain_in_place(floor).unwrap();
+        let saved = world.save_state();
+        let mut expected = before;
+        expected.terrain = saved.terrain;
+        expected.terrain_state = saved.terrain_state.clone();
+        assert_eq!(saved, expected);
+        let reopened = crate::HeadlessWorld::from_save_state(&saved).unwrap();
+        assert_eq!(reopened.terrain_binding(), Some(binding));
+        assert_eq!(reopened.save_state(), saved);
+    }
+
+    #[test]
     fn selected_terrain_controls_placement_movement_and_obstacles() {
         let base = HeadlessScenarioBuilder::new(17)
             .agent("walker", OrganismId(1), Vec3f::ZERO)
