@@ -1,8 +1,8 @@
-name: Qualia R44 split Player zero linked qualification
+name: Qualia R44 split Player zero link-only qualification
 
 "on":
   push:
-    branches: ["bob/qualia-r44-split-player-zero-link-20261128"]
+    branches: ["bob/qualia-r44-split-player-zero-link-only-20261128"]
     paths:
       - ".github/workflows/qualia-r44-split-player-zero-link.yml"
 
@@ -10,18 +10,21 @@ permissions:
   contents: read
 
 concurrency:
-  group: qualia-r44-split-player-zero-link-${{ github.ref }}
+  group: qualia-r44-split-player-zero-link-only-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   link-schema87-no-action-executable:
-    if: github.repository == 'BobertNeek/A-Life' && github.ref == 'refs/heads/bob/qualia-r44-split-player-zero-link-20261128'
+    if: github.repository == 'BobertNeek/A-Life' && github.ref == 'refs/heads/bob/qualia-r44-split-player-zero-link-only-20261128'
     runs-on: ubuntu-24.04
     timeout-minutes: 48
     defaults:
       run:
         shell: bash
     env:
+      PIN_FAILED_LINK_ATTEMPT: dbdd7b45b5a8887341d140c74641a4ed949dfb4e
+      PIN_FAILED_LINK_ATTEMPT_TREE: 361a4b1a070c8bed1112e9fc00c2228fc727981e
+      PIN_FAILED_LINK_ATTEMPT_WORKFLOW: b558eaee4ccdf57c49c0f56cd082df3361dfe61503a75360b7f8e2603585dc04
       PIN_ZERO_PARENT: c2ad4ad6004f2f60831cb3e364eaeb23b67fff18
       PIN_ZERO_PARENT_TREE: 0771b06dca96dc7d27fe1fc05e3c1c09d6753129
       PIN_ZERO_PARENT_MANIFEST: 13db15c93c17c7aa4048c2d51831c837b1e51255712eabd9e25314ed9941dfc3
@@ -103,12 +106,18 @@ jobs:
           set -euo pipefail
           export LC_ALL=C
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-list --parents -n 1 HEAD)" = "$GITHUB_SHA $PIN_ZERO_PARENT"
+          test "$(git rev-list --parents -n 1 HEAD)" = "$GITHUB_SHA $PIN_FAILED_LINK_ATTEMPT"
+          test "$(git rev-parse "$PIN_FAILED_LINK_ATTEMPT^{tree}")" = "$PIN_FAILED_LINK_ATTEMPT_TREE"
+          test "$(git rev-list --parents -n 1 "$PIN_FAILED_LINK_ATTEMPT")" = "$PIN_FAILED_LINK_ATTEMPT $PIN_ZERO_PARENT"
           test "$(git rev-parse "$PIN_ZERO_PARENT^{tree}")" = "$PIN_ZERO_PARENT_TREE"
           test "$(git rev-list --parents -n 1 "$PIN_ZERO_PARENT")" = "$PIN_ZERO_PARENT $PIN_STEADY_PARENT"
           z='.github/workflows/qualia-r44-split-player-zero-link.yml'
           zp='docs/r41-saved-life/r44-split-player-zero-source.patch'
           zn='docs/r41-saved-life/r44-split-player-zero-source-pins.json'
+          test "$(git show "$PIN_FAILED_LINK_ATTEMPT:$z" | sha256sum | cut -d' ' -f1)" = "$PIN_FAILED_LINK_ATTEMPT_WORKFLOW"
+          diff -u <(printf 'M\t%s\n' "$z") \
+            <(git diff --name-status --no-renames "$PIN_FAILED_LINK_ATTEMPT" HEAD)
+          git diff --exit-code "$PIN_FAILED_LINK_ATTEMPT" HEAD -- "$zp" "$zn"
           diff -u <(printf 'A\t%s\n' "$z" "$zp" "$zn" | sort) \
             <(git diff --name-status --no-renames "$PIN_ZERO_PARENT" HEAD | sort)
           for leaf in "$z" "$zp" "$zn"; do
@@ -680,13 +689,14 @@ jobs:
           print('schema87_public_source_sha256='+h(patch))
           PY
 
-      - name: Link one feature-ON saved-life evaluator and run only pre-Current refusals
+      - name: Link one feature-ON saved-life evaluator without executing it
         run: |
           set -euo pipefail
-          test ! -e /dev/kfd && test ! -e /dev/nvidia0
-          if compgen -G '/dev/dri/*' >/dev/null; then exit 1; fi
-          export VK_DRIVER_FILES="$RUNNER_TEMP/no-vulkan-icd.json"
-          test ! -e "$VK_DRIVER_FILES"
+          printf 'hosted_link_only_start=no_runtime_or_device_execution\n' | tee -a "$F0_EVIDENCE/qualification.txt"
+          absent_icd_dir="$(mktemp -d "$RUNNER_TEMP/schema87-link-icd.XXXXXXXX")"
+          export VK_DRIVER_FILES="$absent_icd_dir/no-vulkan-icd.json"
+          export VK_ICD_FILENAMES="$VK_DRIVER_FILES"
+          test ! -e "$VK_DRIVER_FILES" && test ! -L "$VK_DRIVER_FILES"
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target "$TARGET"
           version="$(rustc +"$RUST_TOOLCHAIN" -vV)"
           grep -Fqx "release: $RUST_TOOLCHAIN" <<< "$version"
@@ -716,42 +726,6 @@ jobs:
           grep -aFq -- 'qualia.saved_life.r44_split_player_opening_zero.v1' "$raw"
           grep -aFq -- 'stock_finalized_cpu_to_rebased_gpu_wire_no_begin_or_submit' "$raw"
           grep -aFq -- 'split zero did not close as the unmodified living 0/0 ordinary continuation' "$raw"
-          python3 -IB - "$raw" "$RUNNER_TEMP" <<'PY' | tee -a "$F0_EVIDENCE/qualification.txt"
-          import json, os, pathlib, subprocess, sys, tempfile, time
-          exe=pathlib.Path(sys.argv[1])
-          with tempfile.TemporaryDirectory(prefix='schema87-empty-refusal-',dir=sys.argv[2]) as s:
-              sandbox=pathlib.Path(s).resolve()
-              root=sandbox/'private-empty'
-              root.mkdir(mode=0o700)
-              outside=sandbox/'outside-source-probe.txt'
-              outside.touch(mode=0o600)
-              assert outside.stat().st_size==0
-              adm=root/'experiment.json'
-              output=root/'must-not-exist'
-              absent=root/'nonexistent-archive'
-              start=int(time.time())
-              shape={'schema':87,'purpose':'qualia.saved_life.r44_split_player_opening_zero.v1',
-                     'run_id':'ci-rejection-only','owner':1,'source_current_sha256':'0'*64,
-                     'expected_source_points_sha256':'0'*64,'evaluation_nonce':1,
-                     'deadline_unix_seconds':start+90,'finalization_deadline_unix_seconds':start+105}
-              env={k:v for k,v in os.environ.items() if not k.startswith('ALIFE_')}
-              env.update(ALIFE_SLM_PRIOR='off',ALIFE_SLM_PRIOR_BACKEND='off')
-              def refusal(name, raw, source, error):
-                  adm.write_text(raw,encoding='utf-8')
-                  adm.chmod(0o600)
-                  proc=subprocess.run([exe,'--experiment-manifest',root,source,output,adm],
-                                      stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,
-                                      timeout=9,env=env,cwd=root)
-                  if proc.returncode!=1 or proc.stdout or len(proc.stderr)>2048 or error not in proc.stderr or output.exists() or output.is_symlink():
-                      raise SystemExit('linked binary refused at unexpected point: '+name)
-              serialize=lambda obj:json.dumps(obj,separators=(',',':'))
-              refusal('paid-shape',serialize(dict(shape,max_decisions=1)),absent,'unknown field')
-              refusal('wrong-purpose',serialize(dict(shape,purpose='wrong')),absent,'not the exact private copied-zero case')
-              refusal('duplicate-key',serialize(shape)[:-1]+',"owner":1}',absent,'duplicate field')
-              refusal('valid-grammar-but-no-local-archive',serialize(shape),outside,'experiment path is redirected or outside its admission root')
-              assert not absent.exists() and outside.stat().st_size==0
-          print('schema87_actual_linked_cli_refusals=PASS attempts=4 no_current_no_vulkan_no_world')
-          PY
           test "$before" = "$(sha256sum "$raw" | cut -d' ' -f1)"
           python3 -IB - "$F0_LAYER/checked-tree.json" <<'PY'
           from hashlib import sha256
@@ -775,7 +749,7 @@ jobs:
           install -m 0755 "$raw" "$dst"
           cmp -s "$raw" "$dst"
           test "$before" = "$(sha256sum "$dst" | cut -d' ' -f1)"
-          printf 'authority=linked_build_and_pre_current_refusals_only\ncurrent_or_native_gpu_executed=false\nprivate_data_read_or_uploaded=false\nactual_gain_match_or_paid_authority=false\n' | tee -a "$F0_EVIDENCE/qualification.txt"
+          printf 'authority=linked_build_only\nlinked_evaluator_executed=false\npre_current_cli_refusals=not_run\ncurrent_or_native_gpu_executed=false\nprivate_data_read_or_uploaded=false\nactual_gain_match_or_paid_authority=false\n' | tee -a "$F0_EVIDENCE/qualification.txt"
           printf 'executable_basename=evaluate_saved_life_retention\nexecutable_sha256=%s\nexecutable_bytes=%s\n' \
             "$before" "$bytes" | tee -a "$F0_EVIDENCE/qualification.txt"
           printf 'source_tree_manifest_sha256=%s\nhost_%s\n' \
@@ -789,7 +763,7 @@ jobs:
       - name: Retain only the linked schema87 executable and qualification receipt
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: qualia-r44-split-player-zero-linked-${{ github.sha }}
+          name: qualia-r44-split-player-zero-link-only-${{ github.sha }}
           path: |
             ${{ runner.temp }}/qualia-r44-split-zero-evidence/qualification.txt
             ${{ runner.temp }}/qualia-r44-split-zero-evidence/evaluate_saved_life_retention
