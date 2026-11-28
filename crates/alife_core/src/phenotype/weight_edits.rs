@@ -298,3 +298,88 @@ pub fn validate_n2048_weight_edits(
     }
     Ok(weights)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        BrainGenome, DevelopmentState, NormalizedScalar, PhenotypeCompiler, SensorProfile, Tick,
+    };
+
+    #[test]
+    fn calibration_preserves_exact_bits_and_refuses_wrong_scope_or_stale_base() {
+        let capacity = BrainCapacityClass::n2048();
+        let genome = BrainGenome::scaffold(0x74_04, capacity.id());
+        let development =
+            DevelopmentState::new(genome.id, Tick::ZERO, NormalizedScalar::new(1.0).unwrap());
+        let phenotype = PhenotypeCompiler::compile_testing_procedural_baseline(
+            &genome,
+            &capacity,
+            &development,
+            SensorProfile::GroundedObjectSlotsV1,
+        )
+        .unwrap();
+        let weights: Vec<_> = phenotype
+            .synapses()
+            .iter()
+            .map(|s| s.genetic_weight())
+            .collect();
+        let table = phenotype.synapse_address_table().unwrap();
+        let entry = table
+            .iter()
+            .find(|r| {
+                r.kind == SynapseKindDto::Recurrent
+                    && r.sign_policy == SignPolicyDto::Signed
+                    && r.genetic_weight_bits != (-0.0_f32).to_bits()
+            })
+            .unwrap();
+        let edit = SynapseWeightEdit {
+            index: entry.index,
+            old_bits: entry.genetic_weight_bits,
+            new_bits: (-0.0_f32).to_bits(),
+        };
+        let validated = validate_n2048_weight_edits(
+            &phenotype,
+            &weights,
+            &[edit],
+            WeightEditScope::RecurrentOnly,
+            Default::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            validated[entry.index as usize].to_bits(),
+            (-0.0_f32).to_bits()
+        );
+        assert!(!weights_bits_equal(&[-0.0], &[0.0]));
+        assert!(matches!(
+            validate_n2048_weight_edits(
+                &phenotype,
+                &weights,
+                &[edit],
+                WeightEditScope::DecoderAll,
+                Default::default(),
+            ),
+            Err(WeightEditValidationError::OutsideScope(_))
+        ));
+        assert!(matches!(
+            validate_n2048_weight_edits(
+                &phenotype,
+                &validated,
+                &[edit],
+                WeightEditScope::RecurrentOnly,
+                Default::default(),
+            ),
+            Err(WeightEditValidationError::InvalidBase)
+        ));
+        assert!(matches!(
+            validate_n2048_weight_edits(
+                &phenotype,
+                &weights,
+                &[edit, edit],
+                WeightEditScope::RecurrentOnly,
+                Default::default(),
+            ),
+            Err(WeightEditValidationError::InvalidEdit(_))
+        ));
+    }
+}

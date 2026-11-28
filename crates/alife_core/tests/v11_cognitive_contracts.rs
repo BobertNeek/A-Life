@@ -722,3 +722,29 @@ fn legacy_header_cannot_downgrade_nested_context_evidence() {
         }
     }
 }
+
+#[test]
+fn workbench_row_seals_cannot_enter_current_or_legacy_experience_wire() {
+    use alife_core::WorkbenchDecisionRowSeal;
+    use std::num::{NonZeroU32, NonZeroU64};
+
+    let old = legacy_v2_bytes();
+    let patch: ExperiencePatch = serde_json::from_slice(&old).unwrap();
+    let current = serde_json::to_vec(&patch).unwrap();
+    let decision = patch
+        .decision()
+        .clone()
+        .with_workbench_row_seal(WorkbenchDecisionRowSeal {
+            backend_instance_id: NonZeroU64::new(7).unwrap(),
+            handle_generation: NonZeroU32::new(9).unwrap(),
+        });
+    assert!(serde_json::to_vec(&decision).is_err());
+    for bytes in [legacy_v1_bytes(), old, current] {
+        let mut wire: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(wire["decision"].get("workbench_row_seal").is_none());
+        wire["decision"]["workbench_row_seal"] = serde_json::json!({
+            "backend_instance_id": 7, "handle_generation": 9,
+        });
+        assert!(serde_json::from_value::<ExperiencePatch>(wire).is_err());
+    }
+}
