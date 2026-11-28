@@ -373,7 +373,7 @@ new file mode 100644
 +        let expected_frame=frame.0.map(|f| [f as u32,(f>>32) as u32]).concat();
 +        if memory.final_frame_digest!=frame || pending.frame_digest.as_slice()!=expected_frame.as_slice()
 +            || source.get(pending_at..pending_at+8)!=Some(expected_frame.as_slice())
-+            || source.get(pending_base..pending_base+crate::GPU_PENDING_ELIGIBILITY_WORDS)!=Some(pending.words().as_slice())
++            || source.get(pending_base..pending_base+crate::GPU_PENDING_ELIGIBILITY_WORDS)!=Some(pending.words())
 +            || language.checked_add(256).is_none_or(|x|x>pending_base)
 +            || h.reserved&0x8000_0000==0 || training<=pending_at+8
 +            || source.get(training..).is_none_or(|x|x.len()!=11 || x[..4]!=[sampler.seed,sampler.counter,sampler.temperature.to_bits(),0] || x[4..]!=[u32::MAX;7])

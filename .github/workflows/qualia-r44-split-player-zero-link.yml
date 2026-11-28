@@ -1,8 +1,8 @@
-name: Qualia R44 split Player zero link-only qualification
+name: Qualia R44 split Player zero stable-slice link qualification
 
 "on":
   push:
-    branches: ["bob/qualia-r44-split-player-zero-link-only-20261128"]
+    branches: ["bob/qualia-r44-split-player-zero-link-stable-slice-20261128"]
     paths:
       - ".github/workflows/qualia-r44-split-player-zero-link.yml"
 
@@ -10,18 +10,21 @@ permissions:
   contents: read
 
 concurrency:
-  group: qualia-r44-split-player-zero-link-only-${{ github.ref }}
+  group: qualia-r44-split-player-zero-link-stable-slice-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   link-schema87-no-action-executable:
-    if: github.repository == 'BobertNeek/A-Life' && github.ref == 'refs/heads/bob/qualia-r44-split-player-zero-link-only-20261128'
+    if: github.repository == 'BobertNeek/A-Life' && github.ref == 'refs/heads/bob/qualia-r44-split-player-zero-link-stable-slice-20261128'
     runs-on: ubuntu-24.04
     timeout-minutes: 48
     defaults:
       run:
         shell: bash
     env:
+      PIN_LAST_LINK_ATTEMPT: 105e4b83635ca56515217ee49066e4e7eb3d25f0
+      PIN_LAST_LINK_ATTEMPT_TREE: e396e7f06409e6ba7aa5077382adc6882f90d49c
+      PIN_LAST_LINK_ATTEMPT_WORKFLOW: 544053d4901c45b5e93836f12c9433abc60c2903464d18f6560da82306b27974
       PIN_FAILED_LINK_ATTEMPT: dbdd7b45b5a8887341d140c74641a4ed949dfb4e
       PIN_FAILED_LINK_ATTEMPT_TREE: 361a4b1a070c8bed1112e9fc00c2228fc727981e
       PIN_FAILED_LINK_ATTEMPT_WORKFLOW: b558eaee4ccdf57c49c0f56cd082df3361dfe61503a75360b7f8e2603585dc04
@@ -29,8 +32,8 @@ jobs:
       PIN_ZERO_PARENT_TREE: 0771b06dca96dc7d27fe1fc05e3c1c09d6753129
       PIN_ZERO_PARENT_MANIFEST: 13db15c93c17c7aa4048c2d51831c837b1e51255712eabd9e25314ed9941dfc3
       PIN_ZERO_PARENT_WORKFLOW: 882795afab774866490d70d75aeea71d21b58a98545e637fcd661958c5516b8e
-      PIN_ZERO_SOURCE: 9cfafc48ef9266d3bbddaac639fbe5676ab3e7c816f5e480aa6b43f2808be30e
-      PIN_ZERO_PINS: cee93c4bb6c9526ba74e6afeddd8b8b129c1db6d734ef9e76f6c137977200047
+      PIN_ZERO_SOURCE: d929d8a110018fb2ac9b35bb69714bcfc69f4c5f4f1b73edbd5ea0c4022f8329
+      PIN_ZERO_PINS: 2a9674b2a0b9b7112bff43a043365ef0f4d2bb2124f937922622d0bff025c772
       PIN_STEADY_PARENT: a7460787147680a78c88a0531659e814a38085bf
       PIN_STEADY_PARENT_WORKFLOW: 463a1a79772a4a16d02e009452b906dbfd598ce2c320965492a9d46ec5da0021
       PIN_STEADY_PARENT_SOURCE: 015ecf86725db0296845c5ab28348ff731d156aa4f3d14473b3dd89b60082634
@@ -106,7 +109,9 @@ jobs:
           set -euo pipefail
           export LC_ALL=C
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-list --parents -n 1 HEAD)" = "$GITHUB_SHA $PIN_FAILED_LINK_ATTEMPT"
+          test "$(git rev-list --parents -n 1 HEAD)" = "$GITHUB_SHA $PIN_LAST_LINK_ATTEMPT"
+          test "$(git rev-parse "$PIN_LAST_LINK_ATTEMPT^{tree}")" = "$PIN_LAST_LINK_ATTEMPT_TREE"
+          test "$(git rev-list --parents -n 1 "$PIN_LAST_LINK_ATTEMPT")" = "$PIN_LAST_LINK_ATTEMPT $PIN_FAILED_LINK_ATTEMPT"
           test "$(git rev-parse "$PIN_FAILED_LINK_ATTEMPT^{tree}")" = "$PIN_FAILED_LINK_ATTEMPT_TREE"
           test "$(git rev-list --parents -n 1 "$PIN_FAILED_LINK_ATTEMPT")" = "$PIN_FAILED_LINK_ATTEMPT $PIN_ZERO_PARENT"
           test "$(git rev-parse "$PIN_ZERO_PARENT^{tree}")" = "$PIN_ZERO_PARENT_TREE"
@@ -115,9 +120,12 @@ jobs:
           zp='docs/r41-saved-life/r44-split-player-zero-source.patch'
           zn='docs/r41-saved-life/r44-split-player-zero-source-pins.json'
           test "$(git show "$PIN_FAILED_LINK_ATTEMPT:$z" | sha256sum | cut -d' ' -f1)" = "$PIN_FAILED_LINK_ATTEMPT_WORKFLOW"
+          test "$(git show "$PIN_LAST_LINK_ATTEMPT:$z" | sha256sum | cut -d' ' -f1)" = "$PIN_LAST_LINK_ATTEMPT_WORKFLOW"
           diff -u <(printf 'M\t%s\n' "$z") \
-            <(git diff --name-status --no-renames "$PIN_FAILED_LINK_ATTEMPT" HEAD)
-          git diff --exit-code "$PIN_FAILED_LINK_ATTEMPT" HEAD -- "$zp" "$zn"
+            <(git diff --name-status --no-renames "$PIN_FAILED_LINK_ATTEMPT" "$PIN_LAST_LINK_ATTEMPT")
+          git diff --exit-code "$PIN_FAILED_LINK_ATTEMPT" "$PIN_LAST_LINK_ATTEMPT" -- "$zp" "$zn"
+          diff -u <(printf 'M\t%s\n' "$z" "$zp" "$zn" | sort) \
+            <(git diff --name-status --no-renames "$PIN_LAST_LINK_ATTEMPT" HEAD | sort)
           diff -u <(printf 'A\t%s\n' "$z" "$zp" "$zn" | sort) \
             <(git diff --name-status --no-renames "$PIN_ZERO_PARENT" HEAD | sort)
           for leaf in "$z" "$zp" "$zn"; do
@@ -763,7 +771,7 @@ jobs:
       - name: Retain only the linked schema87 executable and qualification receipt
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: qualia-r44-split-player-zero-link-only-${{ github.sha }}
+          name: qualia-r44-split-player-zero-stable-slice-link-${{ github.sha }}
           path: |
             ${{ runner.temp }}/qualia-r44-split-zero-evidence/qualification.txt
             ${{ runner.temp }}/qualia-r44-split-zero-evidence/evaluate_saved_life_retention

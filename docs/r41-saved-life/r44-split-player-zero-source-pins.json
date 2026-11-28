@@ -3,7 +3,7 @@
   "parent": "c2ad4ad6004f2f60831cb3e364eaeb23b67fff18",
   "tree": "0771b06dca96dc7d27fe1fc05e3c1c09d6753129",
   "compiled_parent_manifest_sha256": "13db15c93c17c7aa4048c2d51831c837b1e51255712eabd9e25314ed9941dfc3",
-  "forward_sha256": "9cfafc48ef9266d3bbddaac639fbe5676ab3e7c816f5e480aa6b43f2808be30e",
+  "forward_sha256": "d929d8a110018fb2ac9b35bb69714bcfc69f4c5f4f1b73edbd5ea0c4022f8329",
   "touched": [
     {
       "path": "crates/alife_gpu_backend/Cargo.toml",
@@ -58,7 +58,7 @@
     {
       "path": "crates/alife_gpu_backend/src/closed_loop_pipeline/split_zero_ingress.rs",
       "before": null,
-      "after": "982e55d28184fe5d129c7de49c10f68800324f003eb4dd3208082091cd586e70"
+      "after": "083d2c594f0e783489e7691868fbbd2087bf93e7dc2aeba53487f093789d3b70"
     },
     {
       "path": "crates/alife_game_app/src/gpu_live_runtime/note87_zero_cpu_preparation.rs",
