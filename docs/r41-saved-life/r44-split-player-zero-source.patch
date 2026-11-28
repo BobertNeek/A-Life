@@ -1,0 +1,863 @@
+diff --git a/crates/alife_gpu_backend/Cargo.toml b/crates/alife_gpu_backend/Cargo.toml
+--- a/crates/alife_gpu_backend/Cargo.toml
++++ b/crates/alife_gpu_backend/Cargo.toml
+@@ -25,3 +25,4 @@
+ contact211-witness = ["training-rollout"]
+ contact211-rank32 = ["contact211-witness"]
+ wsp-cue-latch-armed = ["contact211-rank32"]
++r44-split-zero-preflight = ["gpu-tests", "training-rollout"]
+diff --git a/crates/alife_gpu_backend/src/closed_loop_pipeline.rs b/crates/alife_gpu_backend/src/closed_loop_pipeline.rs
+--- a/crates/alife_gpu_backend/src/closed_loop_pipeline.rs
++++ b/crates/alife_gpu_backend/src/closed_loop_pipeline.rs
+@@ -11,6 +11,12 @@
+     NeuralThrottleDecision, PerceptionFrame, SchemaVersions, SpeechActKind, SpeechMotorPayload,
+     CANDIDATE_FEATURE_COUNT, MAX_ACTION_CANDIDATES,
+ };
++#[cfg(feature = "r44-split-zero-preflight")]
++#[path = "closed_loop_pipeline/split_zero_ingress.rs"]
++mod split_zero_ingress;
++#[cfg(feature = "r44-split-zero-preflight")]
++pub use split_zero_ingress::GpuSplitZeroIngress;
++
+ use bytemuck::Zeroable;
+ use serde::{Deserialize, Serialize};
+ 
+diff --git a/crates/alife_gpu_backend/src/closed_loop_runtime.rs b/crates/alife_gpu_backend/src/closed_loop_runtime.rs
+--- a/crates/alife_gpu_backend/src/closed_loop_runtime.rs
++++ b/crates/alife_gpu_backend/src/closed_loop_runtime.rs
+@@ -10,6 +10,9 @@
+ #[cfg(feature = "gpu-tests")]
+ mod software_training_test;
+ mod tick;
++#[cfg(feature = "r44-split-zero-preflight")]
++#[path = "closed_loop_runtime/split_zero_ingress.rs"]
++mod split_zero_ingress;
+ #[cfg(feature = "training-rollout")]
+ pub use live_policy::GpuLivePolicyInstallReceipt;
+ #[cfg(feature = "training-rollout")]
+diff --git a/crates/alife_runtime/Cargo.toml b/crates/alife_runtime/Cargo.toml
+--- a/crates/alife_runtime/Cargo.toml
++++ b/crates/alife_runtime/Cargo.toml
+@@ -23,3 +23,4 @@
+ default = []
+ training-rollout = ["alife_gpu_backend/training-rollout"]
+ gpu-tests = ["alife_gpu_backend/gpu-tests"]
++r44-split-zero-preflight = ["gpu-tests", "training-rollout", "alife_gpu_backend/r44-split-zero-preflight"]
+diff --git a/crates/alife_runtime/src/session.rs b/crates/alife_runtime/src/session.rs
+--- a/crates/alife_runtime/src/session.rs
++++ b/crates/alife_runtime/src/session.rs
+@@ -196,6 +196,22 @@
+         result
+     }
+ 
++    // Normal Training-only gate for the no-action host packing aperture.
++    #[cfg(feature = "r44-split-zero-preflight")]
++    #[doc(hidden)]
++    pub fn read_only_split_zero_ingress(
++        &mut self, batch: &alife_gpu_backend::GpuClosedLoopMemoryBatchInput<'_>,
++        sampling: alife_gpu_backend::GpuTrainingSamplingConfig,
++    ) -> Result<alife_gpu_backend::GpuSplitZeroIngress, ScaffoldContractError> {
++        self.ensure_neural_actions_available()?;
++        if self.authority.consumer()!=GpuSessionConsumerKind::Training {
++            return Err(ScaffoldContractError::InvalidDecisionEvidence);
++        }
++        let result=self.backend.read_only_split_zero_ingress(batch,sampling);
++        if let Err(error)=&result { self.record_contract_failure(error); }
++        result
++    }
++
+     pub fn ensure_neural_actions_available(&self) -> Result<(), ScaffoldContractError> {
+         #[cfg(feature = "gpu-tests")]
+         if self.backend.is_software_training_test() {
+diff --git a/crates/alife_game_app/Cargo.toml b/crates/alife_game_app/Cargo.toml
+--- a/crates/alife_game_app/Cargo.toml
++++ b/crates/alife_game_app/Cargo.toml
+@@ -94,6 +94,7 @@
+ wsp-cue-latch-observer = ["contact211-rank32-crossed", "alife_world/wsp-cue-latch-observer"]
+ wsp-cue-latch-armed = ["wsp-cue-latch-observer", "alife_gpu_backend/wsp-cue-latch-armed"]
+ wsp-out-of-reach-fixture = ["retained-language-pilot"]
++r44-split-zero-preflight = ["gpu-tests", "foundation-training", "wsp-out-of-reach-fixture", "alife_runtime/r44-split-zero-preflight"]
+ bevy-app = [
+     "dep:accesskit",
+     "dep:bevy",
+diff --git a/crates/alife_game_app/src/gpu_live_runtime.rs b/crates/alife_game_app/src/gpu_live_runtime.rs
+--- a/crates/alife_game_app/src/gpu_live_runtime.rs
++++ b/crates/alife_game_app/src/gpu_live_runtime.rs
+@@ -51,6 +51,8 @@
+ #[cfg(test)]
+ mod sleeping_body_contact_tests;
+ mod staged_tick;
++#[cfg(feature = "r44-split-zero-preflight")]
++mod note87_zero_cpu_preparation;
+ #[cfg(feature = "contact211-witness")]
+ mod contact211_f0_witness;
+ #[cfg(feature = "contact211-witness")]
+diff --git a/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/experiments.rs b/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/experiments.rs
+--- a/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/experiments.rs
++++ b/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/experiments.rs
+@@ -92,9 +92,15 @@
+     #[cfg(feature = "wsp-out-of-reach-fixture")]
+     #[serde(skip_serializing_if = "Option::is_none")]
+     crossed_fixture: Option<super::wsp_out_of_reach_scope::Scope>,
++    #[cfg(feature = "r44-split-zero-preflight")]
++    #[serde(skip_serializing_if = "Option::is_none")]
++    split_zero: Option<super::note87_zero_scope::Scope>,
+ }
+ 
+ impl ExperimentIdentity {
++    #[cfg(feature = "r44-split-zero-preflight")]
++    pub(super) fn split_zero(&self)->Option<&super::note87_zero_scope::Scope> { self.split_zero.as_ref() }
++
+     #[cfg(feature = "wsp-out-of-reach-fixture")]
+     pub(super) fn crossed_fixture(&self)->Option<&super::wsp_out_of_reach_scope::Scope> { self.crossed_fixture.as_ref() }
+ 
+@@ -287,6 +293,8 @@
+         wsp_armed: None,
+         #[cfg(feature = "wsp-out-of-reach-fixture")]
+         crossed_fixture: None,
++        #[cfg(feature = "r44-split-zero-preflight")]
++        split_zero: None,
+         },
+         request,
+         scent,
+@@ -332,6 +340,8 @@
+         wsp_armed: None,
+         #[cfg(feature = "wsp-out-of-reach-fixture")]
+         crossed_fixture: None,
++        #[cfg(feature = "r44-split-zero-preflight")]
++        split_zero: None,
+     }, request, scent: None })
+ }
+ 
+@@ -377,6 +387,8 @@
+         wsp_armed: None,
+         #[cfg(feature = "wsp-out-of-reach-fixture")]
+         crossed_fixture: None,
++        #[cfg(feature = "r44-split-zero-preflight")]
++        split_zero: None,
+     }, request, scent: None })
+ }
+ 
+@@ -440,6 +452,39 @@
+     struct Version { schema: u16 }
+     let version: Version = serde_json::from_slice(&bytes)?;
+     // New grammar fails closed before opening Current or creating an output.
++    #[cfg(not(feature = "r44-split-zero-preflight"))]
++    if version.schema==87 { return Err("split Player zero aperture is disabled".into()); }
++    #[cfg(feature = "r44-split-zero-preflight")]
++    if version.schema==super::note87_zero_scope::SCHEMA {
++        use super::note87_zero_scope as z;
++        let scope=z::Scope::from_manifest(&bytes)?;
++        admitted_paths(admission_root,source,output,manifest_path)?;
++        z::Scope::private_paths(admission_root,source,manifest_path,output)?;
++        let request=SavedLifeRetentionRequest {
++            schema:3,evaluation_nonce:scope.evaluation_nonce,cue_free_food_placement:false,direct_weights:None,
++            navigation_task:None,max_decisions:0,max_world_ticks:0,max_output_bytes:256*1024*1024,
++            deadline_unix_seconds:scope.deadline_unix_seconds,finalization_deadline_unix_seconds:Some(scope.finalization_deadline_unix_seconds),
++        };
++        request.validate(now()?)?;
++        let identity=ExperimentIdentity {
++            schema:z::SCHEMA,run_id:scope.run_id.clone(),manifest_sha256:digest(&bytes),
++            semantic_settings_sha256:digest(&serde_json::to_vec(&scope)?),owner:scope.owner,
++            source_current_sha256:scope.source_current_sha256.clone(),scenario:ScenarioV1::RetainedOpening,
++            card_case:None,intervention:"split_player_zero_host_aperture_only",visible_self_grip_v1:None,research:None,
++            #[cfg(feature = "retained-language-pilot")]
++            language_pilot:None,
++            #[cfg(all(feature = "retained-language-pilot", feature = "contact211-witness"))]
++            contact211_parity:None,
++            #[cfg(feature = "wsp-cue-latch-observer")]
++            wsp_cue_latch:None,
++            #[cfg(feature = "wsp-cue-latch-armed")]
++            wsp_armed:None,
++            #[cfg(feature = "wsp-out-of-reach-fixture")]
++            crossed_fixture:None,
++            split_zero:Some(scope),
++        };
++        return evaluate_saved_life_retention_inner(source,output,request,None,Some(identity));
++    }
+     #[cfg(not(feature = "wsp-out-of-reach-fixture"))]
+     if version.schema==16 { return Err("WSP crossed out-of-reach fixture is disabled".into()); }
+     #[cfg(feature = "wsp-out-of-reach-fixture")]
+@@ -465,6 +510,8 @@
+             #[cfg(feature = "wsp-cue-latch-armed")]
+             wsp_armed:None,
+             crossed_fixture:Some(scope),
++            #[cfg(feature = "r44-split-zero-preflight")]
++            split_zero: None,
+         };
+         admitted_paths(admission_root,source,output,manifest_path)?;
+         return evaluate_saved_life_retention_inner(source,output,request,None,Some(identity));
+diff --git a/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention.rs b/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention.rs
+--- a/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention.rs
++++ b/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention.rs
+@@ -39,6 +39,10 @@
+ #[cfg(feature = "wsp-out-of-reach-fixture")]
+ #[path = "saved_life_retention/wsp_out_of_reach_scope.rs"]
+ mod wsp_out_of_reach_scope;
++#[cfg(feature = "r44-split-zero-preflight")]
++mod note87_zero_player_fixture;
++#[cfg(feature = "r44-split-zero-preflight")]
++mod note87_zero_scope;
+ #[cfg(feature = "gpu-tests")]
+ pub use experiments::evaluate_saved_life_retention_experiment;
+ 
+@@ -425,6 +429,8 @@
+     let wsp_armed = experiment.as_ref().and_then(experiments::ExperimentIdentity::wsp_armed);
+     #[cfg(feature = "wsp-out-of-reach-fixture")]
+     let crossed_fixture=experiment.as_ref().and_then(experiments::ExperimentIdentity::crossed_fixture);
++    #[cfg(feature = "r44-split-zero-preflight")]
++    let split_zero=experiment.as_ref().and_then(experiments::ExperimentIdentity::split_zero);
+     if let Some(scope) = scent_scope {
+         scope.validate(&request)?;
+     }
+@@ -676,6 +682,12 @@
+     } else { controlled_pressure };
+     let isolated_archive =
+         std::env::var("ALIFE_EXPLICIT_RETENTION_ARCHIVE_TEST").is_ok_and(|v| v == "1");
++    #[cfg(feature = "r44-split-zero-preflight")]
++    if split_zero.is_some() && (controlled_pressure!=Some(0)||isolated_archive||!software_simulation
++        || request.max_decisions!=0||request.max_world_ticks!=0||request.cue_free_food_placement
++        || request.direct_weights.is_some()||request.navigation_task.is_some()||scent_scope.is_some()) {
++        return Err("split zero refuses stepping, alternate policy, archives or nonfixed software work".into());
++    }
+     #[cfg(feature = "gpu-tests")]
+     if research.is_some() && isolated_archive { return Err("research catalog does not admit isolated archives".into()); }
+     #[cfg(feature = "retained-language-pilot")]
+@@ -758,6 +770,12 @@
+     if !prior_off(runtime.semantic_prior_metrics()) {
+         return Err("retention prior is not dormant and off".into());
+     }
++    #[cfg(feature = "r44-split-zero-preflight")]
++    if let Some(scope)=split_zero {
++        // Probe scratch Worlds through the native CPU preparation path only.
++        // Never publish their World or store their atom coordinates.
++        receipt["split_player_zero_aperture"]=note87_zero_scope::run_no_action(scope,&mut runtime,id)?;
++    }
+     if let Some(edit) = &request.direct_weights {
+         let (next, bytes, calibration) = retained_direct_weights::install_and_seal_direct_weights(
+             &mut runtime,
+@@ -1569,6 +1587,21 @@
+             receipt[k]=serde_json::json!(false);
+         }
+     }
++    #[cfg(feature = "r44-split-zero-preflight")]
++    if split_zero.is_some() {
++        if rows!=0||calls!=0||runtime.world().tick().raw()!=source_world_tick||!alive
++            ||!prior_clear||!unchanged||!base_unchanged||!endpoint_preserved||stop!="restore_only"
++            ||!receipt["final_endpoint"]["zero_step_equality"].is_object()||error.is_some() {
++            return Err("split zero did not close as the unmodified living 0/0 ordinary continuation".into());
++        }
++        receipt["split_player_zero_authority"]=serde_json::json!({
++            "retained_original_endpoint_verified":true,"shape_proof_only":true,
++            "control_calls":calls,"decisions":rows,"world_ticks":0,"authorizes_paid_arm":false,
++        });
++        for k in ["coverage_complete","measurement_valid","software_simulation_integrity_valid","qualified","retention_demonstrated"] {
++            receipt[k]=serde_json::json!(false);
++        }
++    }
+     alife_storage::write(
+         output.join("retention.json"),
+         serde_json::to_vec_pretty(&receipt)?,
+diff --git a/crates/alife_gpu_backend/src/closed_loop_runtime/split_zero_ingress.rs b/crates/alife_gpu_backend/src/closed_loop_runtime/split_zero_ingress.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/alife_gpu_backend/src/closed_loop_runtime/split_zero_ingress.rs
+@@ -0,0 +1,60 @@
++//! No-action readback of the exact stock packed host→GPU wire for one copied zero.
++//! A receipt is not a GPU observation, dispatch, scope token, or prepared batch.
++use super::*;
++use crate::{GpuSplitZeroIngress, GpuTrainingSamplingConfig};
++
++impl GpuClosedLoopBackend {
++    #[doc(hidden)]
++    pub fn read_only_split_zero_ingress(
++        &mut self, batch: &GpuClosedLoopMemoryBatchInput<'_>, sampling: GpuTrainingSamplingConfig,
++    ) -> Result<GpuSplitZeroIngress, ScaffoldContractError> {
++        let bad=||ScaffoldContractError::InvalidDecisionEvidence;
++        self.ensure_ready()?;
++        sampling.validate()?;
++        let [member]=batch.members.as_slice() else { return Err(bad()); };
++        if sampling.demonstrator.is_some() || !self.recorded_pressure_replay.is_empty()
++            || self.controlled_host_pressure_ns!=Some(0)
++        { return Err(bad()); }
++        let handle=member.handle;
++        let frame=member.frame;
++        self.validate_handle_backend(handle)?;
++        frame.validate()?;
++        let pool=self.class_buckets.get(&handle.class_id.raw()).ok_or_else(bad)?;
++        let bucket=pool.bucket_for_handle(handle)?;
++        let resident=pool.resident(handle)?;
++        let slot=resident.brain_slot.record();
++        if handle.organism_id!=frame.organism_id() || resident.ownership.organism_id!=frame.organism_id()
++            || frame.grounded_orientation_repertoire()!=resident.brain_slot.grounded_orientation_repertoire()
++            || frame.sensor_profile()!=resident.ownership.sensor_profile || slot.neuron_count!=2048
++            || resident.pending_eligibility.is_some() || resident.pending_eligibility_record.is_some()
++            || member.memory_upload.neural_receptor_effects.is_none()
++            || member.memory_upload.visible_self_grip_v1.is_some()
++            || resident.last_activity.as_ref().is_some_and(|x| x.throttle.tick>frame.tick().raw())
++            || !(2..=32).contains(&frame.candidates().len())
++        { return Err(bad()); }
++        let next=NonZeroU64::new(self.next_dispatch_generation).ok_or_else(bad)?;
++        let identity=BrainDispatchIdentity {
++            organism_id_raw:handle.organism_id.raw(),tick:frame.tick().raw(),
++            class_id_raw:handle.class_id.raw(),handle_slot:handle.slot,handle_generation:handle.generation,
++            sequence_cursor:resident.activity_sequence_cursor,dispatch_generation:next.get(),
++            frame_digest:frame.frame_digest().0,
++        };
++        if resident.activity_sequence_cursor.checked_add(1).is_none() { return Err(bad()); }
++        let pressure=live_pressure_sample(&self.activity_policy,identity,resident,
++            &self.admission,&self.runtime_budget,self.controlled_host_pressure_ns)?;
++        let capacity=capacity_for_gpu_class(handle.class_id)?;
++        let activity=NeuralThrottleDecision::derive(&self.activity_policy,&resident.phenotype,
++            capacity.execution(),identity,pressure)?;
++        let entry=GpuActiveBatchEntry::with_memory(frame,&resident.brain_slot,&resident.phenotype,
++            &activity,member.memory_upload).with_eligibility_generation(resident.active_eligibility_generation);
++        // Real stock packer, original rebasing, real active side plus host pressure
++        // and sampler fields, but do not reserve begin/bucket authority or upload.
++        let prepared=bucket.pipelines.preflight_fixed_active_batch(&[entry],0,next)
++            .map_err(map_gpu_contract_error)?;
++        prepared.into_split_zero_words(
++            sampling,bucket.buffers.frame_payload_capacity_words(),frame.frame_digest(),
++            resident.active_weight_generation,resident.active_weight_bank,self.hardware.generation,
++            [self.completed_dispatch_count,self.perception_upload_count,self.completed_selection_count],
++        ).map_err(map_gpu_contract_error)
++    }
++}
+diff --git a/crates/alife_gpu_backend/src/closed_loop_pipeline/split_zero_ingress.rs b/crates/alife_gpu_backend/src/closed_loop_pipeline/split_zero_ingress.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/alife_gpu_backend/src/closed_loop_pipeline/split_zero_ingress.rs
+@@ -0,0 +1,94 @@
++//! Complete stock host-side wire from the production active batch packer.
++//! Deliberately not a transport/pending-authorization type. It cannot submit.
++use super::*;
++
++#[doc(hidden)]
++pub struct GpuSplitZeroIngress {
++    dispatch_words: Vec<u32>,
++    payload_words: Vec<u32>,
++    language_from: usize,
++    pending_frame_from: usize,
++    frame: alife_core::PerceptionFrameDigest,
++    identity: [u64; 8],
++    counters: [u64; 3],
++}
++
++fn bad()->GpuClosedLoopError { GpuClosedLoopError::MalformedUpload }
++impl GpuPreparedActiveBatch {
++    pub(crate) fn into_split_zero_words(
++        self, sampler: crate::GpuTrainingSamplingConfig, payload_capacity: usize,
++        frame: alife_core::PerceptionFrameDigest, weight_generation: u64, weight_bank:u8,
++        hardware_generation:u64, counters:[u64;3],
++    ) -> Result<GpuSplitZeroIngress,GpuClosedLoopError> {
++        let mut batch=self.batch;
++        if batch.authority_nonce!=0 || batch.visible_self_grip_v1 || sampler.demonstrator.is_some()
++            || frame.0==[0;4] || weight_generation==0 || weight_bank>1 || hardware_generation==0
++        { return Err(bad()); }
++        batch.enable_training_sampling(&[sampler],payload_capacity)?;
++        let [h]=batch.headers() else { return Err(bad()); };
++        let [learn]=batch.learning_headers() else { return Err(bad()); };
++        let [Some(memory)]=batch.memory_context_bindings() else { return Err(bad()); };
++        let [pending]=batch.pending_templates.as_slice() else { return Err(bad()); };
++        let pcount=h.candidate_count as usize;
++        let stride=learn.decoder_input_stride as usize;
++        let language=(h.sensory_offset as usize).checked_add(77)
++            .and_then(|x| x.checked_add(pcount.checked_mul(stride.checked_add(4)?)?))
++            .ok_or_else(bad)?;
++        let pending_base=learn.outcome_offset as usize;
++        let digest_field=std::mem::offset_of!(crate::GpuPendingEligibilityRecord,frame_digest);
++        if digest_field%4!=0 {return Err(bad());}
++        let pending_at=pending_base.checked_add(digest_field/4).ok_or_else(bad)?;
++        let source=batch.frame_payload_words();
++        let training=(h.reserved&0x7fff_ffff) as usize;
++        let expected_frame=frame.0.map(|f| [f as u32,(f>>32) as u32]).concat();
++        if memory.final_frame_digest!=frame || pending.frame_digest.as_slice()!=expected_frame.as_slice()
++            || source.get(pending_at..pending_at+8)!=Some(expected_frame.as_slice())
++            || source.get(pending_base..pending_base+crate::GPU_PENDING_ELIGIBILITY_WORDS)!=Some(pending.words().as_slice())
++            || language.checked_add(256).is_none_or(|x|x>pending_base)
++            || h.reserved&0x8000_0000==0 || training<=pending_at+8
++            || source.get(training..).is_none_or(|x|x.len()!=11 || x[..4]!=[sampler.seed,sampler.counter,sampler.temperature.to_bits(),0] || x[4..]!=[u32::MAX;7])
++            || source.len()>16_384 || batch.dispatch_header_words().len()>4_096
++        {return Err(bad());}
++        let identity=[
++            u64::from(h.slot),u64::from(h.slot_generation),u64::from(h.brain_slot_index),
++            u64::from(h.dispatch_generation_lo)|(u64::from(h.dispatch_generation_hi)<<32),
++            weight_generation,u64::from(weight_bank),hardware_generation,u64::from(h.active_activation_side),
++        ];
++        Ok(GpuSplitZeroIngress{ dispatch_words:batch.dispatch_header_words, payload_words:batch.frame_payload_words,
++            language_from:language,pending_frame_from:pending_at,frame,identity,counters })
++    }
++}
++
++impl GpuSplitZeroIngress {
++    /// Full four-byte-word blocks actually prepared by the stock CPU packer;
++    /// intended only for private bounded hashing, never a device-readback claim.
++    pub fn wire_words(&self)->(&[u32],&[u32]) { (&self.dispatch_words,&self.payload_words) }
++    pub fn actual_first_sixteen_heard_words(&self)->&[u32] {
++        &self.payload_words[self.language_from..self.language_from+16]
++    }
++    pub fn dispatch_identity(&self)->[u64;8] { self.identity }
++    pub fn decision_side_effect_counters(&self)->[u64;3] { self.counters }
++    pub fn eligible_frame_digest_field_start(&self)->usize { self.pending_frame_from }
++    pub fn sensory_language_field_start(&self)->usize { self.language_from }
++
++    /// The *only* exception is the already authenticated typed pending
++    /// eligibility frame digest. Every other dispatch word (including routes,
++    /// checksum, masks, owner and offsets) and every other numeric payload
++    /// word must be equal except exactly four opposite noun signs.
++    pub fn first_numeric_wire_failure(&self,other:&Self)->Option<(&'static str,usize)> {
++        if self.frame==other.frame || self.identity!=other.identity || self.counters!=other.counters
++            || self.dispatch_words.len()!=other.dispatch_words.len() || self.payload_words.len()!=other.payload_words.len()
++            || self.language_from!=other.language_from || self.pending_frame_from!=other.pending_frame_from
++        {return Some(("wire_identity_or_shape",0));}
++        if let Some(i)=self.dispatch_words.iter().zip(&other.dispatch_words).position(|(a,b)|a!=b) {
++            return Some(("dispatch_header",i));
++        }
++        let first=self.language_from+8;
++        self.payload_words.iter().zip(&other.payload_words).enumerate().find_map(|(i,(&a,&b))| {
++            let valid=if (self.pending_frame_from..self.pending_frame_from+8).contains(&i) { true }
++                else if (first..first+4).contains(&i) { a^b==0x8000_0000 && a&0x7fff_ffff!=0 }
++                else {a==b};
++            (!valid).then_some(("frame_payload",i))
++        })
++    }
++}
+diff --git a/crates/alife_game_app/src/gpu_live_runtime/note87_zero_cpu_preparation.rs b/crates/alife_game_app/src/gpu_live_runtime/note87_zero_cpu_preparation.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/alife_game_app/src/gpu_live_runtime/note87_zero_cpu_preparation.rs
+@@ -0,0 +1,67 @@
++//! One-cut no-action parity: detached prospective child of gpu_live_runtime.
++//! The caller supplies a throwaway staged World branch per real Player case.
++//! Uses ordinary production grounded drafting/finalization and GPU upload
++//! packing. No device work, ordinary clock, process, sampler, or state commits.
++use super::*;
++use alife_core::ScaffoldContractError;
++use alife_gpu_backend::GpuSplitZeroIngress;
++
++fn bad()->ScaffoldContractError { ScaffoldContractError::InvalidDecisionEvidence }
++
++pub(crate) struct OpeningNumericInputs {
++    pub(crate) frame: PerceptionFrame,
++    pub(crate) ingress: GpuSplitZeroIngress,
++}
++impl GpuLiveBrainRuntime {
++    pub(crate) fn note87_no_action_counters(&self)->[u64;3] {
++        let b=self.backend.backend();
++        [b.completed_dispatch_count(),b.perception_upload_count(),b.completed_selection_count()]
++    }
++    pub(crate) fn note87_prepare_opening_no_action(
++        &mut self, staged_world: &HeadlessWorld, owner: OrganismId,
++    ) -> Result<OpeningNumericInputs, ScaffoldContractError> {
++        // No semantic hints, approximate alternate or score-path overrides.
++        // These are identical to the source branch the future live run must use.
++        if self.semantic_prior.is_some() || !self.uses_audited_cognition()
++            || staged_world.tick()!=self.world.tick()
++        { return Err(bad()); }
++        let tick=staged_world.tick();
++        let resident=self.residents.get(&owner.raw()).ok_or_else(bad)?;
++        let handle=*self.handles.get(&owner.raw()).ok_or_else(bad)?;
++        let world_organism=staged_world.organism_registry().get(owner).ok_or_else(bad)?;
++        let neural_receptors=world_organism.biochemistry().neural_receptor_frame(world_organism.phenotype())?;
++        if neural_receptors.source_tick!=tick { return Err(bad()); }
++        let receptor_effects=resident.neural_receptors.effects_for(&resident.phenotype,&neural_receptors)?;
++        let index=staged_world.build_perception_batch_index()?;
++        let (draft,binding)=staged_world.perception_frame_draft_indexed_for_retention(
++            owner,tick,self.sensor_profile,resident.homeostasis,&index,false,
++        )?;
++        let binding=binding.ok_or_else(bad)?;
++        let slot=self.backend.memory_context_slot(handle,draft.organism_id(),draft.sensor_profile())?;
++        let input=CapturedCpuPreparation {
++            approximate_cache:None,draft,candidate_binding:Some(binding),
++            sequence_id:ExperienceSequenceId(resident.next_sequence),homeostasis:resident.homeostasis,
++            hysteresis:resident.attention_hysteresis,policy:attention_selection_policy_for(&resident.phenotype),
++            neural_receptors,receptor_effects,
++        };
++        let rows=[CpuPreparationJob {
++            input:&input,slot:Some(&slot),memory:self.memories.get(&owner.raw()),
++            topology:self.topologies.get(&owner.raw()),predictor:Some(&resident.predictor),
++        }];
++        let mut out=prepare_cpu_rows(&rows,1,false)?;
++        if out.len()!=1 { return Err(bad()); }
++        let prepared=out.pop().ok_or_else(bad)?.result?;
++        if staged_world.tick()!=tick || prepared.frame.tick()!=tick || prepared.frame.organism_id()!=owner
++            || prepared.memory_upload.final_frame_digest()!=prepared.frame.frame_digest()
++            || self.backend.memory_context_slot(handle,owner,prepared.frame.sensor_profile())?.record()!=slot.record()
++        { return Err(bad()); }
++        // Same resident and already sealed sampling state, no counter mutation.
++        let sampling=self.training_sampling.ok_or_else(bad)?;
++        let prepared_input=GpuClosedLoopMemoryTickInput::try_new(handle,&prepared.frame,&prepared.memory_upload)?;
++        let batch=GpuClosedLoopMemoryBatchInput::try_new(vec![prepared_input])?;
++        let ingress=self.backend.read_only_split_zero_ingress(&batch,sampling)?;
++        let sealed=prepared.frame.sensory().language_prior_neural_lanes().map(f32::to_bits);
++        if ingress.actual_first_sixteen_heard_words()!=&sealed[..16] { return Err(bad()); }
++        Ok(OpeningNumericInputs{frame:prepared.frame,ingress})
++    }
++}
+diff --git a/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/note87_zero_scope.rs b/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/note87_zero_scope.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/note87_zero_scope.rs
+@@ -0,0 +1,177 @@
++//! Copied-zero aperture, not an observer/paid-cut permit; no data or coordinates compiled.
++use super::{digest,now,Result};
++use super::note87_zero_player_fixture::{ActualStimulus,IndependentStimulusPlan,create_opening};
++use super::wsp_out_of_reach_fixture::{FixtureLayoutV1,build_fixed_fixture_v1};
++use crate::GpuLiveBrainRuntime;
++use alife_core::{OrganismId,SensorCapability,Vec3f};
++use alife_world::HeadlessWorld;
++use serde::{Deserialize,Serialize};
++use serde_json::{Value,json};
++use std::{collections::BTreeMap,fs,path::Path};
++
++pub(super) const SCHEMA:u16=87;
++pub(super) const PURPOSE:&str="qualia.saved_life.r44_split_player_opening_zero.v1";
++#[derive(Deserialize,Serialize)]
++#[serde(deny_unknown_fields)]
++pub(super) struct Scope {
++    schema:u16,
++    purpose:String,
++    pub(super) run_id:String,
++    pub(super) owner:u64,
++    pub(super) source_current_sha256:String,
++    expected_source_points_sha256:String,
++    pub(super) evaluation_nonce:u64,
++    pub(super) deadline_unix_seconds:u64,
++    pub(super) finalization_deadline_unix_seconds:u64,
++}
++fn sha(s:&str)->bool { s.len()==64 && s.bytes().all(|b|matches!(b,b'0'..=b'9'|b'a'..=b'f')) }
++impl Scope {
++    pub(super) fn from_manifest(bytes:&[u8])->Result<Self> {
++        if bytes.len()>4096 {return Err("split zero scope too large".into());}
++        let x:Self=serde_json::from_slice(bytes)?;
++        let t=now()?;
++        if x.schema!=SCHEMA || x.purpose!=PURPOSE || x.owner==0 || x.evaluation_nonce==0
++            || x.run_id.is_empty() || x.run_id.len()>64
++            || !x.run_id.bytes().all(|b| b.is_ascii_alphanumeric() || b==b'-' || b==b'_')
++            || !sha(&x.source_current_sha256) || !sha(&x.expected_source_points_sha256)
++            || !(t<x.deadline_unix_seconds && x.deadline_unix_seconds<=t.saturating_add(600))
++            || !(x.deadline_unix_seconds<=x.finalization_deadline_unix_seconds
++               && x.finalization_deadline_unix_seconds<=x.deadline_unix_seconds.saturating_add(120))
++        {return Err("split zero scope is not the exact private copied-zero case".into());}
++        Ok(x)
++    }
++    pub(super) fn private_paths(root:&Path,source:&Path,manifest:&Path,output:&Path)->Result<()> {
++        #[cfg(not(unix))]
++        { let _=(root,source,manifest,output); Err("split zero needs the existing restricted Unix owner room".into()) }
++        #[cfg(unix)]
++        {
++            use std::os::unix::fs::MetadataExt;
++            let r=fs::symlink_metadata(root)?;
++            let out=fs::symlink_metadata(output.parent().ok_or("split zero output has no parent")?)?;
++            if !r.is_dir() || r.mode()&0o777!=0o700 || !out.is_dir()
++                || out.uid()!=r.uid() || out.mode()&0o777!=0o700
++            {return Err("split zero requires same-owner private room and output parent".into());}
++            for p in [source,manifest] {
++                let m=fs::symlink_metadata(p)?;
++                if p.canonicalize()?!=p || !m.is_file() || m.uid()!=r.uid() || m.mode()&0o077!=0
++                    || m.nlink()!=1 || m.ino()==0
++                {return Err("split zero requires an independent private local source and manifest".into());}
++            }
++            Ok(())
++        }
++    }
++}
++
++#[derive(Clone,Copy)]
++struct Point { p:Vec3f,delta2:f64, i:i32, j:i32 }
++fn position_tuple(p:Vec3f)->[f32;3]{[p.x,p.y,p.z]}
++fn dist(a:Vec3f,b:Vec3f)->f32{
++    let (x,y,z)=(a.x-b.x,a.y-b.y,a.z-b.z);
++    (x*x+y*y+z*z).sqrt()
++}
++fn receive(body:Vec3f,point:Vec3f,ear:f32,inherited:f32)->f32{
++    let raw=(1.0 - dist(body,point)/6.0).clamp(0.0,1.0);
++    ((raw*ear).clamp(0.0,1.0)*inherited).clamp(0.0,1.0)
++}
++fn lattice(body:Vec3f,origin:Vec3f,ear:f32,inherited:f32,upper:f32)->BTreeMap<u32,Point>{
++    let mut best=BTreeMap::<u32,Point>::new();
++    for i in -768_i32..=768 {
++        for j in -16_i32..=16 {
++            let Some(x)=origin.x.to_bits().checked_add_signed(i) else {continue;};
++            let Some(z)=origin.z.to_bits().checked_add_signed(j) else {continue;};
++            let p=Vec3f::new(f32::from_bits(x),origin.y,f32::from_bits(z));
++            let g=receive(body,p,ear,inherited);
++            if !(0.04<g && g<=upper) { continue; }
++            let dx=f64::from(p.x)-f64::from(origin.x);
++            let dz=f64::from(p.z)-f64::from(origin.z);
++            let v=Point{p,delta2:dx*dx+dz*dz,i,j};
++            let key=g.to_bits();
++            if best.get(&key).is_none_or(|o|
++                v.delta2.total_cmp(&o.delta2).then((i,j).cmp(&(o.i,o.j))).is_lt()) {best.insert(key,v);}
++        }
++    }
++    best
++}
++fn propose(world:&HeadlessWorld,owner:OrganismId)->Result<(IndependentStimulusPlan,String)>{
++    let s=build_fixed_fixture_v1(world,owner,FixtureLayoutV1::A)?;
++    let body=s.world.entity(s.witness.body()).ok_or("split zero lost native actor")?;
++    let resident=s.world.organism_registry().get(owner).ok_or("split zero lost registered resident")?;
++    let starter=&resident.phenotype().predisposition.starter_tokens;
++    let familiar=|n| starter.iter().any(|x|x.raw()==n);
++    if familiar(9)||!familiar(1)||familiar(14) {return Err("split zero native inherited vocabulary differs".into());}
++    let ear=resident.embodiment().sensor_gain(SensorCapability::Hearing);
++    if !ear.is_finite() || !(0.5..=1.5).contains(&ear) {return Err("split zero native ear differs".into());}
++    let (_,get)=s.witness.acoustic_points();
++    let p=body.position;
++    let d=dist(p,get);
++    let target=(6.0_f64 - (6.0_f64 - f64::from(d))*0.85_f64) as f32;
++    let ratio=target/d;
++    let nominal=Vec3f::new(p.x+(get.x-p.x)*ratio,p.y+(get.y-p.y)*ratio,p.z+(get.z-p.z)*ratio);
++    let original=receive(p,get,ear,0.85);
++    let b=lattice(p,get,ear,0.85,original);
++    let f=lattice(p,nominal,ear,1.0,original);
++    let result=b.iter().filter_map(|(&k,&bb)| f.get(&k).map(|&ff|(k,bb,ff)))
++        .min_by(|(a,ab,af),(b,bb,bf)|
++            (ab.delta2+af.delta2).total_cmp(&(bb.delta2+bf.delta2))
++            .then((f32::from_bits(*a)-original).abs().total_cmp(&(f32::from_bits(*b)-original).abs()))
++            .then(ab.delta2.total_cmp(&bb.delta2)).then((ab.i,ab.j).cmp(&(bb.i,bb.j)))
++            .then(af.delta2.total_cmp(&bf.delta2)).then((af.i,af.j).cmp(&(bf.i,bf.j))))
++        .ok_or("split zero acoustic lattice gives no exact modeled opening")?;
++    let (k,bb,ff)=result;
++    let digest_points=digest(&[get,ff.p,bb.p].into_iter().flat_map(position_tuple)
++        .flat_map(f32::to_le_bytes).collect::<Vec<_>>());
++    Ok((IndependentStimulusPlan{owner,opening_tick:s.world.tick(),expected_body_bits:position_tuple(p).map(f32::to_bits),
++        expected_body_yaw_bits:body.body_yaw.to_bits(),get_point:get,noun_points_in_food_ball_order:[ff.p,bb.p],
++        expected_get_bits:original.to_bits(),expected_noun_bits:k},digest_points))
++}
++
++fn block_digest(words:&[u32])->String {
++    digest(&words.iter().flat_map(|x|x.to_le_bytes()).collect::<Vec<_>>())
++}
++pub(super) fn run_no_action(scope:&Scope,runtime:&mut GpuLiveBrainRuntime,id:OrganismId)->Result<Value>{
++    if id.raw()!=scope.owner || now()?>=scope.deadline_unix_seconds {return Err("split zero stale or wrong owner".into());}
++    let (plan,points)=propose(runtime.world(),id)?;
++    if scope.expected_source_points_sha256!=points {return Err("split zero source tuple does not match the independently specified calculation".into());}
++    let s0=runtime.foundation_training_sampling_state();
++    let before=runtime.note87_no_action_counters();
++    let tick=runtime.world().tick();
++    let world=runtime.world().canonical_signature_digest()?;
++    let mut rows=Vec::with_capacity(4);
++    let mut ingress=Vec::with_capacity(4);
++    let mut all_native=true;
++    for condition in [ActualStimulus::GetFoodTwoAtoms,ActualStimulus::GetBallTwoAtoms,ActualStimulus::GetOnly,ActualStimulus::NoAtom] {
++        if now()?>=scope.deadline_unix_seconds {return Err("split zero aperture budget elapsed".into());}
++        let stage=create_opening(runtime.world(),plan,condition)?;
++        let row=runtime.note87_prepare_opening_no_action(&stage.world,id)?;
++        // Both gains are what the actual final frame/packer produced. If any
++        // role/strength guard fails, retain the actual bounded raw rail words
++        // with an explicit failed result, not an inferred match or a launch.
++        let actual=row.ingress.actual_first_sixteen_heard_words();
++        let witness_bound=stage.opening.confirm_native_opening(&stage.world,&row.frame)
++            .is_ok_and(|words| actual==&words[..16]);
++        all_native &= witness_bound && row.ingress.decision_side_effect_counters()==before;
++        let (headers,payload)=row.ingress.wire_words();
++        rows.push(json!({"condition":format!("{:?}",condition),"same_native_world_and_hearing_guard":witness_bound,
++            "actual_wire_heard_bits":actual,"header_word_count":headers.len(),"payload_word_count":payload.len(),
++            "raw_rebased_dispatch_sha256":block_digest(headers),"raw_rebased_payload_sha256":block_digest(payload),
++            "typed_eligibility_frame_digest_offset":row.ingress.eligible_frame_digest_field_start(),
++            "stock_language_aperture_offset":row.ingress.sensory_language_field_start(),
++            "identity":row.ingress.dispatch_identity()}));
++        ingress.push(row.ingress);
++    }
++    let first_mismatch=ingress[0].first_numeric_wire_failure(&ingress[1]);
++    let same=first_mismatch.is_none();
++    let control_words_ok=ingress[2].actual_first_sixteen_heard_words()[0..8]==ingress[0].actual_first_sixteen_heard_words()[0..8]
++        && ingress[2].actual_first_sixteen_heard_words()[8..16].iter().all(|w|*w==0)
++        && ingress[3].actual_first_sixteen_heard_words().iter().all(|w|*w==0);
++    let no_changes=before==runtime.note87_no_action_counters() && s0==runtime.foundation_training_sampling_state()
++        && tick==runtime.world().tick() && world==runtime.world().canonical_signature_digest()?;
++    if !no_changes {return Err("split zero changed source World or neural/sampler count".into());}
++    Ok(json!({"schema":PURPOSE,"stage":"stock_finalized_cpu_to_rebased_gpu_wire_no_begin_or_submit",
++        "counts_unchanged":true,"new_decisions":0,"new_world_ticks":0,"device_kernel_or_output_observed":false,
++        "source_points_sha256":points,"exact_four_noun_signs_only":same,
++        "first_nonpair_input_block_and_word":first_mismatch,
++        "all_actual_world_gates":all_native,"true_get_only_and_no_atom_controls":control_words_ok,
++        "eligible_for_independent_acute_case_review":same&&all_native&&control_words_ok,
++        "scorecard_eligible":false,"authorizes_paid_arm":false,"witnesses":rows}))
++}
+diff --git a/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/note87_zero_player_fixture.rs b/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/note87_zero_player_fixture.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/note87_zero_player_fixture.rs
+@@ -0,0 +1,180 @@
++//! Detached test-only case: ordinary spatial Player atoms, not a live scope.
++//! No ear, sensory, weight, candidate or state-bank writes.
++//! Designed as next-source sibling of wsp_out_of_reach_fixture; not registered.
++use alife_core::{
++    HeardToken, LanguageTokenId, OrganismId, PerceptionFrame, ScaffoldContractError, Tick,
++    UtteranceSourceKind, Vec3f,
++};
++use alife_world::{AudibleUtterance, HeadlessWorld};
++use super::Result;
++use super::wsp_out_of_reach_fixture::{
++    build_fixed_fixture_v1, FixtureLayoutV1, GeometryWitnessV1,
++};
++
++type Error = ScaffoldContractError;
++fn bad() -> Error { Error::InvalidDecisionEvidence }
++fn point_bits(p: Vec3f) -> [u32; 3] {
++    [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]
++}
++fn radius(a: Vec3f, b: Vec3f) -> f32 {
++    let (x, y, z) = (a.x-b.x, a.y-b.y, a.z-b.z);
++    (x*x+y*y+z*z).sqrt()
++}
++// No opaque authority is minted by this leaf. A future admitted case supplies
++// physically calibrated immutable coordinates and verifies source/ELF/pose.
++#[derive(Clone,Copy)]
++pub(super) struct IndependentStimulusPlan {
++    pub(super) owner: OrganismId,
++    pub(super) opening_tick: Tick,
++    pub(super) expected_body_bits: [u32; 3],
++    pub(super) expected_body_yaw_bits: u32,
++    pub(super) get_point: Vec3f,
++    pub(super) noun_points_in_food_ball_order: [Vec3f; 2],
++    pub(super) expected_get_bits: u32,
++    pub(super) expected_noun_bits: u32,
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(super) enum ActualStimulus {
++    GetFoodTwoAtoms,
++    GetBallTwoAtoms,
++    GetOnly,
++    NoAtom,
++}
++impl ActualStimulus {
++    fn noun(self) -> Option<(usize,u16)> {
++        match self {
++            Self::GetFoodTwoAtoms => Some((0, 1)),
++            Self::GetBallTwoAtoms => Some((1, 14)),
++            _ => None,
++        }
++    }
++}
++
++pub(super) struct StagedTwoAtomProbe {
++    pub(super) world: HeadlessWorld,
++    pub(super) opening: SplitOpeningEvidence,
++}
++pub(super) struct SplitOpeningEvidence {
++    pub(super) geometry: GeometryWitnessV1,
++    pub(super) stimulus: ActualStimulus,
++    recipe: IndependentStimulusPlan,
++    get: Option<AudibleUtterance>,
++    noun: Option<AudibleUtterance>,
++}
++fn atom_ok(a: &AudibleUtterance, owner: OrganismId, tick: Tick, p: Vec3f, token: LanguageTokenId) -> bool {
++    a.source_kind == UtteranceSourceKind::Player && a.addressee == Some(owner)
++        && a.speaker_id.is_none() && a.teacher_channel.is_none()
++        && a.tokens.as_slice() == [token] && point_bits(a.source_position) == point_bits(p)
++        && a.emitted_tick == tick && tick.raw().checked_add(1) == Some(a.expires_after_tick.raw())
++        && a.confidence.raw().to_bits() == 1.0_f32.to_bits()
++}
++fn audible_gate_bits(words: [u32;2]) -> bool {
++    let p=words.map(f32::from_bits);
++    p.into_iter().all(|x| x.is_finite() && (0.02..=0.10).contains(&x)) && p[1]<=p[0]
++}
++pub(super) fn create_opening(
++    source: &HeadlessWorld, recipe: IndependentStimulusPlan, stimulus: ActualStimulus,
++) -> Result<StagedTwoAtomProbe> {
++    let mut s=build_fixed_fixture_v1(source,recipe.owner,FixtureLayoutV1::A)?;
++    let tick=s.world.tick();
++    let (_, stock_get_point)=s.witness.acoustic_points();
++    if tick != recipe.opening_tick || !s.world.audible_utterances().is_empty()
++        || point_bits(stock_get_point)!=point_bits(recipe.get_point)
++        || !audible_gate_bits([recipe.expected_get_bits,recipe.expected_noun_bits])
++    {
++        return Err(bad().into());
++    }
++    let actor=s.witness.body();
++    let body=s.world.entity(actor).ok_or_else(bad)?;
++    let start=body.position;
++    if point_bits(start)!=recipe.expected_body_bits || body.body_yaw.to_bits()!=recipe.expected_body_yaw_bits
++        || recipe.noun_points_in_food_ball_order.iter().any(|p| {
++            let ds=radius(*p,start);
++            !ds.is_finite() || !(5.60..5.95).contains(&ds)
++        })
++    { return Err(bad().into()); }
++    let props=s.witness.prop_ids();
++    let pre=s.world.sensory_report(recipe.owner,tick)?;
++    if props.iter().any(|id|s.world.retained_language_pilot_grab_probe(recipe.owner,*id)!=(false,false)) {
++        return Err(bad().into());
++    }
++    let mut get=None;
++    let mut noun=None;
++    if stimulus!=ActualStimulus::NoAtom {
++        let t=LanguageTokenId::new(9)?;
++        let a=s.world.emit_player_tokens(Some(recipe.owner),recipe.get_point,vec![t])?;
++        if !atom_ok(&a,recipe.owner,tick,recipe.get_point,t) { return Err(bad().into()); }
++        get=Some(a);
++    }
++    if let Some((index, word))=stimulus.noun() {
++        let point=recipe.noun_points_in_food_ball_order[index];
++        let t=LanguageTokenId::new(word)?;
++        let a=s.world.emit_player_tokens(Some(recipe.owner),point,vec![t])?;
++        if !atom_ok(&a,recipe.owner,tick,point,t)
++            || get.as_ref().and_then(|v|v.utterance_id.raw().checked_add(1))!=Some(a.utterance_id.raw())
++        { return Err(bad().into()); }
++        noun=Some(a);
++    }
++    let actual=s.world.audible_utterances();
++    if actual.iter().ne(get.iter().chain(noun.iter())) { return Err(bad().into()); }
++    let post=s.world.sensory_report(recipe.owner,tick)?;
++    if s.world.tick()!=tick || s.world.entity(actor)!=source.entity(actor)
++        || s.world.organism_registry().get(recipe.owner)!=source.organism_registry().get(recipe.owner)
++        || pre.visible_entities.iter().map(|x|x.id).ne(post.visible_entities.iter().map(|x|x.id))
++        || pre.contact_entities!=post.contact_entities
++        || (stimulus==ActualStimulus::NoAtom && pre.core_snapshot!=post.core_snapshot)
++        || props.iter().any(|id|s.world.retained_language_pilot_grab_probe(recipe.owner,*id)!=(false,false))
++    { return Err(bad().into()); }
++    Ok(StagedTwoAtomProbe {world:s.world,opening:SplitOpeningEvidence {
++        geometry:s.witness,stimulus,recipe,get,noun,
++    }})
++}
++fn matches_heard(token: &HeardToken, atom: &AudibleUtterance, expected: u32) -> bool {
++    token.utterance_id==atom.utterance_id && token.sequence_position==0
++        && token.token_id==u32::from(atom.tokens[0].raw())
++        && token.source_kind==UtteranceSourceKind::Player
++        && token.addressee==atom.addressee && token.speaker_id.is_none()
++        && token.source_entity.is_none() && token.teacher_channel.is_none()
++        && point_bits(token.source_position)==point_bits(atom.source_position)
++        && token.confidence.raw().to_bits()==expected
++}
++
++impl SplitOpeningEvidence {
++    // Call on the actual finalized stock PerceptionFrame (not sensory_report's
++    // preview). Requires the exact reviewed before-World actor and no mutation.
++    // Only opening is qualified, never assume post-action gain equality.
++    pub(super) fn confirm_native_opening(
++        &self, current_world: &HeadlessWorld, frame: &PerceptionFrame,
++    ) -> std::result::Result<[u32; 256], Error> {
++        use alife_core::Validate;
++        frame.validate()?;
++        if current_world.tick()!=self.recipe.opening_tick || frame.tick()!=self.recipe.opening_tick
++            || frame.organism_id()!=self.recipe.owner
++            || point_bits(frame.body().pose.translation)!=self.recipe.expected_body_bits
++            || current_world.entity(self.geometry.body()).map(|a|(point_bits(a.position),a.body_yaw.to_bits()))
++                !=Some((self.recipe.expected_body_bits,self.recipe.expected_body_yaw_bits))
++            || current_world.audible_utterances().iter().ne(self.get.iter().chain(self.noun.iter()))
++            || self.geometry.prop_ids().iter().any(|id|current_world.retained_language_pilot_grab_probe(self.recipe.owner,*id)!=(false,false))
++        { return Err(bad()); }
++        let sensory=frame.sensory();
++        let heard=&sensory.language_context.heard_tokens;
++        let count=usize::from(self.get.is_some())+usize::from(self.noun.is_some());
++        if heard[..count].iter().any(Option::is_none) || heard[count..].iter().any(Option::is_some)
++            || sensory.language_context.teacher_channel_marker.is_some()
++        { return Err(bad()); }
++        if self.get.as_ref().is_some_and(|a| !heard[0].as_ref().is_some_and(|w|matches_heard(w,a,self.recipe.expected_get_bits)))
++            || self.noun.as_ref().is_some_and(|a| !heard[1].as_ref().is_some_and(|w|matches_heard(w,a,self.recipe.expected_noun_bits)))
++        { return Err(bad()); }
++        let actual=sensory.language_prior_neural_lanes().map(f32::to_bits);
++        if actual[count*8..128].iter().any(|w|*w!=0) { return Err(bad()); }
++        Ok(actual)
++    }
++}
++
++pub(super) fn opposed_audible_signs_only(food: &[u32; 256], ball: &[u32;256]) -> bool {
++    let d=|i:usize| food[i]^ball[i];
++    (0..256).all(|i| if (8..12).contains(&i) {
++        d(i)==0x8000_0000 && (food[i]&0x7fff_ffff)!=0
++    } else { d(i)==0 })
++}
