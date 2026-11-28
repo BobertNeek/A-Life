@@ -2,6 +2,7 @@
 
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
+use std::num::{NonZeroU32, NonZeroU64};
 
 use crate::{
     ensure_current_version, validate_finite, validate_optional_target, ActionArbitrationTrace,
@@ -635,6 +636,21 @@ pub enum DecisionEvidence {
     NeuralClosedLoopCpu(NeuralDecisionEvidence),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WorkbenchDecisionRowSeal {
+    pub backend_instance_id: NonZeroU64,
+    pub handle_generation: NonZeroU32,
+}
+
+fn reject_workbench_seal<S: serde::Serializer>(
+    _: &Option<WorkbenchDecisionRowSeal>,
+    _: S,
+) -> Result<S::Ok, S::Error> {
+    Err(serde::ser::Error::custom(
+        "workbench decision rows are process-local",
+    ))
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DecisionSnapshot {
     pub abi_version: u16,
@@ -653,6 +669,8 @@ pub struct DecisionSnapshot {
     pub prediction_target: Option<PredictionTargetReceipt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cognitive_work: Option<CognitiveWorkReceipt>,
+    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "reject_workbench_seal")]
+    workbench_row_seal: Option<WorkbenchDecisionRowSeal>,
 }
 
 impl<'de> Deserialize<'de> for DecisionSnapshot {
@@ -678,9 +696,16 @@ impl<'de> Deserialize<'de> for DecisionSnapshot {
             prediction_target: Option<PredictionTargetReceipt>,
             #[serde(default)]
             cognitive_work: Option<CognitiveWorkReceipt>,
+            #[serde(default)]
+            workbench_row_seal: Option<serde::de::IgnoredAny>,
         }
 
         let wire = Wire::deserialize(deserializer)?;
+        if wire.workbench_row_seal.is_some() {
+            return Err(D::Error::custom(
+                "workbench decision rows are process-local",
+            ));
+        }
         let snapshot = Self {
             abi_version: wire.abi_version,
             organism_id: wire.organism_id,
@@ -694,6 +719,7 @@ impl<'de> Deserialize<'de> for DecisionSnapshot {
             selected_bundle: wire.selected_bundle,
             prediction_target: wire.prediction_target,
             cognitive_work: wire.cognitive_work,
+            workbench_row_seal: None,
         };
         snapshot.validate_contract().map_err(D::Error::custom)?;
         Ok(snapshot)
@@ -701,6 +727,15 @@ impl<'de> Deserialize<'de> for DecisionSnapshot {
 }
 
 impl DecisionSnapshot {
+    pub fn with_workbench_row_seal(mut self, seal: WorkbenchDecisionRowSeal) -> Self {
+        self.workbench_row_seal = Some(seal);
+        self
+    }
+
+    pub const fn workbench_row_seal(&self) -> Option<WorkbenchDecisionRowSeal> {
+        self.workbench_row_seal
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn from_cpu_neural_selection(
         sequence_id: ExperienceSequenceId,
@@ -757,6 +792,7 @@ impl DecisionSnapshot {
             selected_bundle: None,
             prediction_target: None,
             cognitive_work: None,
+            workbench_row_seal: None,
         };
         snapshot.validate_contract()?;
         Ok(snapshot)
@@ -824,6 +860,7 @@ impl DecisionSnapshot {
             selected_bundle: None,
             prediction_target: None,
             cognitive_work: None,
+            workbench_row_seal: None,
         };
         snapshot.validate_contract()?;
         Ok(snapshot)
@@ -872,6 +909,7 @@ impl DecisionSnapshot {
             selected_bundle: Some(bundle),
             prediction_target: Some(prediction_target),
             cognitive_work: Some(cognitive_work),
+            workbench_row_seal: None,
         };
         snapshot.validate_contract()?;
         Ok(snapshot)
@@ -2105,6 +2143,10 @@ impl ExperiencePatch {
         &self.decision
     }
 
+    pub const fn has_workbench_row_seal(&self) -> bool {
+        self.decision.workbench_row_seal().is_some()
+    }
+
     pub const fn outcome(&self) -> &PostActionOutcome {
         &self.outcome
     }
@@ -2324,6 +2366,8 @@ struct LegacyDecisionSnapshotV2 {
     evidence: DecisionEvidence,
     #[serde(default)]
     episodic_key: Option<EpisodicDecisionKeyV2>,
+    #[serde(default)]
+    workbench_row_seal: Option<serde::de::IgnoredAny>,
 }
 
 #[derive(Deserialize)]
@@ -2375,6 +2419,8 @@ struct LegacyDecisionSnapshotV1 {
     arbitration_trace: ActionArbitrationTrace,
     confidence: Confidence,
     status: ActionDecisionStatus,
+    #[serde(default)]
+    workbench_row_seal: Option<serde::de::IgnoredAny>,
 }
 
 #[derive(Deserialize)]
@@ -2421,7 +2467,8 @@ impl ExperiencePatch {
     fn migrate_unprofiled_v2(
         legacy: LegacyExperiencePatchV2,
     ) -> Result<Self, ScaffoldContractError> {
-        if legacy.header.abi_version != 2
+        if legacy.decision.workbench_row_seal.is_some()
+            || legacy.header.abi_version != 2
             || legacy.pre_action.abi_version != 2
             || legacy.decision.abi_version != 2
             || legacy.outcome.abi_version != 2
@@ -2451,6 +2498,7 @@ impl ExperiencePatch {
             selected_bundle: None,
             prediction_target: None,
             cognitive_work: None,
+            workbench_row_seal: None,
         };
         let mut outcome = legacy.outcome;
         outcome.abi_version = ExperiencePatchHeader::ABI_VERSION;
@@ -2469,7 +2517,8 @@ impl ExperiencePatch {
     fn migrate_legacy_baseline_v1(
         legacy: LegacyExperiencePatchV1,
     ) -> Result<Self, ScaffoldContractError> {
-        if legacy.header.abi_version != 1
+        if legacy.decision.workbench_row_seal.is_some()
+            || legacy.header.abi_version != 1
             || legacy.pre_action.abi_version != 1
             || legacy.decision.abi_version != 1
             || legacy.outcome.abi_version != 1
@@ -2546,6 +2595,7 @@ impl ExperiencePatch {
             selected_bundle: None,
             prediction_target: None,
             cognitive_work: None,
+            workbench_row_seal: None,
         };
         let header = ExperiencePatchHeader::for_phase(
             legacy.header.organism_id,
