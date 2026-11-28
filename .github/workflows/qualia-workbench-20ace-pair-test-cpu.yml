@@ -1,0 +1,111 @@
+name: Qualia Workbench paired game guard CPU tests
+
+on:
+  push:
+    branches: [bob/qualia-workbench-20ace-pair-test-cpu-20261128]
+    paths: [.github/workflows/qualia-workbench-20ace-pair-test-cpu.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  exact-pair-guards:
+    if: github.repository == 'BobertNeek/A-Life'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: bash
+    env:
+      SOURCE: 20ace8af0ce566bfa2bd55d33ddd8b40401f817e
+      TREE: 86d6841a6ab9cbf7aed50e9a8317140ebb58f9ff
+      LOCK: a2879b5de049e83c92aea378be1461b9887c5487
+      BRANCH: bob/qualia-workbench-20ace-pair-test-cpu-20261128
+      WORKFLOW: .github/workflows/qualia-workbench-20ace-pair-test-cpu.yml
+      PROTOCOL: crates/alife_game_app/src/hot_weight_workbench/protocol.rs
+      GUARD: crates/alife_game_app/src/hot_weight_workbench/protocol/test_game_patch_pilot.rs
+      BEFORE: 1f0baa3c9bf4347090193f1eb2b70945a8d0c6bc
+      PROTOCOL_BLOB: 006ccaac09129cb297ffd5eb3ee61d2cf85acc0d
+      GUARD_BLOB: e9f96a28a05b85b5a0e47ff882458054f5f7e162
+      PROTOCOL_SHA: bbe4e2a9f63836c915cead6ebe6094b271a75e29df23fb33169378fbd04de5e6
+      GUARD_SHA: 08e9983805789451285e87f28139a3042b9c93b41f575a3362c4fabd2d76b8bf
+      RUST_TOOLCHAIN: '1.100.0'
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      RUST_TEST_THREADS: '1'
+      LC_ALL: C
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Clean base, exact two Rust leaves, no extras
+        run: |
+          set -euo pipefail
+          test "$GITHUB_EVENT_NAME" = push
+          test "$GITHUB_REF" = "refs/heads/$BRANCH"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = "$SOURCE"
+          test "$(git rev-parse "$SOURCE^{tree}")" = "$TREE"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          test "$(git diff-tree --name-status --no-renames --no-commit-id -r "$SOURCE" "$GITHUB_SHA" | sort)" = "$(printf 'A\t%s\nA\t%s\nM\t%s\n' "$WORKFLOW" "$GUARD" "$PROTOCOL" | sort)"
+          test "$(git ls-tree HEAD -- "$PROTOCOL")" = "$(printf '100644 blob %s\t%s' "$PROTOCOL_BLOB" "$PROTOCOL")"
+          test "$(git ls-tree HEAD -- "$GUARD")" = "$(printf '100644 blob %s\t%s' "$GUARD_BLOB" "$GUARD")"
+          printf '%s  %s\n' "$PROTOCOL_SHA" "$PROTOCOL" "$GUARD_SHA" "$GUARD" | sha256sum -c -
+
+          root="$RUNNER_TEMP/qualia-workbench-pair-test-cpu-20ace"
+          test ! -e "$root"
+          install -d -m 0700 -- "$root" "$root/target"
+          install -m 0400 -- "$PROTOCOL" "$root/protocol.rs"
+          install -m 0400 -- "$GUARD" "$root/test_game_patch_pilot.rs"
+          git checkout --detach "$SOURCE"
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          test "$(git hash-object -- Cargo.lock)" = "$LOCK"
+          test "$(git hash-object -- "$PROTOCOL")" = "$BEFORE"
+          test ! -e "$GUARD"
+          test ! -e "$WORKFLOW"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          install -m 0644 -- "$root/protocol.rs" "$PROTOCOL"
+          install -D -m 0644 -- "$root/test_game_patch_pilot.rs" "$GUARD"
+          test "$(git status --porcelain --untracked-files=all | sort)" = "$(printf ' M %s\n?? %s\n' "$PROTOCOL" "$GUARD" | sort)"
+          printf '%s  %s\n' "$PROTOCOL_SHA" "$PROTOCOL" "$GUARD_SHA" "$GUARD" | sha256sum -c -
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: '1.100.0'
+      - name: Compile and run only four inert library tests
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/qualia-workbench-pair-test-cpu-20ace"
+          export CARGO_TARGET_DIR="$root/target"
+          available() { df -PB1 "$CARGO_TARGET_DIR" | awk 'NR==2 {print $4}'; }
+          ram() { awk '/^MemAvailable:/ {print $2; exit}' /proc/meminfo; }
+          minimum() {
+            local disk mem
+            disk="$(available)"; mem="$(ram)"
+            [[ "$disk" =~ ^[0-9]+$ && "$mem" =~ ^[0-9]+$ ]]
+            (( disk >= $1 && mem >= $2 ))
+          }
+          minimum 8589934592 3145728
+          compiler="$(rustc +"$RUST_TOOLCHAIN" -vV)"
+          grep -Fxq 'commit-hash: 0ef1bc386059596dada8fb65b50425aab2ea637a' <<< "$compiler"
+          grep -Fxq 'host: x86_64-unknown-linux-gnu' <<< "$compiler"
+          tests=hot_weight_workbench::protocol::test_game_patch_pilot::
+          timeout --signal=TERM --kill-after=10s 28m cargo +"$RUST_TOOLCHAIN" test \
+            --locked --release -p alife_game_app --lib --features hot-weight-workbench,gpu-tests \
+            "$tests" -- --test-threads=1 2>&1 | tee "$root/inert-test.log"
+          grep -Ex 'test result: ok\. 4 passed; 0 failed; 0 ignored; .*' "$root/inert-test.log"
+          for test in \
+            ordered_game_pilot_cannot_skip_review_or_repeat_patch \
+            game_pilot_does_not_collapse_signed_zero_or_allow_three_phases_to_float \
+            game_pilot_branch_allows_one_signed_local_change_but_rejects_negative_zero \
+            game_pilot_requires_actual_bounded_candidate_projection; do
+            grep -Fx "test ${tests}${test} ... ok" "$root/inert-test.log"
+          done
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$TREE"
+          test "$(git hash-object -- Cargo.lock)" = "$LOCK"
+          test "$(git status --porcelain --untracked-files=all | sort)" = "$(printf ' M %s\n?? %s\n' "$PROTOCOL" "$GUARD" | sort)"
+          printf '%s  %s\n' "$PROTOCOL_SHA" "$PROTOCOL" "$GUARD_SHA" "$GUARD" | sha256sum -c -
+          minimum 4294967296 1048576
+          printf 'qualification=synthetic_library_tests_only\napplication_cli_invoked=false\nnative_device_scope=false\nartifact_exported=false\n'

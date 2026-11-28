@@ -3,6 +3,9 @@ use serde::de::DeserializeOwned;
 use serde_json::{json, value::RawValue};
 use std::io::{self, BufRead, Write};
 
+#[cfg(all(test, feature = "gpu-tests"))]
+pub(super) mod test_game_patch_pilot;
+
 const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ID: usize = 256;
