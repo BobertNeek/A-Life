@@ -1,8 +1,8 @@
-name: Qualia R44 split Player zero owned-draft link qualification
+name: Qualia R44 split Player zero dormant-prior link qualification
 
 "on":
   push:
-    branches: ["bob/qualia-r44-split-player-zero-link-owned-draft-20261128"]
+    branches: ["bob/qualia-r44-split-player-zero-link-dormant-prior-20261128"]
     paths:
       - ".github/workflows/qualia-r44-split-player-zero-link.yml"
 
@@ -10,18 +10,24 @@ permissions:
   contents: read
 
 concurrency:
-  group: qualia-r44-split-player-zero-link-owned-draft-${{ github.ref }}
+  group: qualia-r44-split-player-zero-link-dormant-prior-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   link-schema87-no-action-executable:
-    if: github.repository == 'BobertNeek/A-Life' && github.ref == 'refs/heads/bob/qualia-r44-split-player-zero-link-owned-draft-20261128'
+    if: github.repository == 'BobertNeek/A-Life' && github.ref == 'refs/heads/bob/qualia-r44-split-player-zero-link-dormant-prior-20261128'
     runs-on: ubuntu-24.04
     timeout-minutes: 48
     defaults:
       run:
         shell: bash
     env:
+      PIN_LINKED_B11_BASE: b11df2f2a71045bdfd7d5bf86e32f114b4b689fb
+      PIN_LINKED_B11_TREE: 239554b763b299df30c40b169221b26df2526ed4
+      PIN_LINKED_B11_WORKFLOW: afb05b1030d4f9e89eba84fa2c407c47a8a2b553ff98b8aee8638928e9565a06
+      PIN_LINKED_B11_MANIFEST: 050873446cfa9d125423b89eb68d8b9660c27fa0dcc4a98be2d6bbb16843679c
+      PIN_DORMANT_PATCH: 0f0dec5c3d35bd95e8e2c66463d71753f66a631e4462b780af7862886587f26a
+      PIN_DORMANT_PINS: 194ba4aa27ede125141e32562fd499f37723b6144b76e21f9a0b0c16e81dcb73
       PIN_APP_BORROW_ATTEMPT: 1c6de0781e856d6322eadad2d32c8482078ab146
       PIN_APP_BORROW_ATTEMPT_TREE: 89b5b423a8374f6449586d5cc67f9e27ae2c52ad
       PIN_APP_BORROW_ATTEMPT_WORKFLOW: 6f5d15c11da5987db6f8f94570039080f76b70f7cb5e79f6ea5df7f3c7dba269
@@ -114,7 +120,9 @@ jobs:
           set -euo pipefail
           export LC_ALL=C
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-list --parents -n 1 HEAD)" = "$GITHUB_SHA $PIN_APP_BORROW_ATTEMPT"
+          test "$(git rev-list --parents -n 1 HEAD)" = "$GITHUB_SHA $PIN_LINKED_B11_BASE"
+          test "$(git rev-parse "$PIN_LINKED_B11_BASE^{tree}")" = "$PIN_LINKED_B11_TREE"
+          test "$(git rev-list --parents -n 1 "$PIN_LINKED_B11_BASE")" = "$PIN_LINKED_B11_BASE $PIN_APP_BORROW_ATTEMPT"
           test "$(git rev-parse "$PIN_APP_BORROW_ATTEMPT^{tree}")" = "$PIN_APP_BORROW_ATTEMPT_TREE"
           test "$(git rev-list --parents -n 1 "$PIN_APP_BORROW_ATTEMPT")" = "$PIN_APP_BORROW_ATTEMPT $PIN_LAST_LINK_ATTEMPT"
           test "$(git rev-parse "$PIN_LAST_LINK_ATTEMPT^{tree}")" = "$PIN_LAST_LINK_ATTEMPT_TREE"
@@ -126,6 +134,10 @@ jobs:
           z='.github/workflows/qualia-r44-split-player-zero-link.yml'
           zp='docs/r41-saved-life/r44-split-player-zero-source.patch'
           zn='docs/r41-saved-life/r44-split-player-zero-source-pins.json'
+          dp='docs/r41-saved-life/r44-split-player-zero-dormant-prior-source.patch'
+          dn='docs/r41-saved-life/r44-split-player-zero-dormant-prior-source-pins.json'
+          test "$(git show "$PIN_LINKED_B11_BASE:$z" | sha256sum | cut -d' ' -f1)" = "$PIN_LINKED_B11_WORKFLOW"
+          git diff --exit-code "$PIN_LINKED_B11_BASE" HEAD -- "$zp" "$zn"
           test "$(git show "$PIN_FAILED_LINK_ATTEMPT:$z" | sha256sum | cut -d' ' -f1)" = "$PIN_FAILED_LINK_ATTEMPT_WORKFLOW"
           test "$(git show "$PIN_LAST_LINK_ATTEMPT:$z" | sha256sum | cut -d' ' -f1)" = "$PIN_LAST_LINK_ATTEMPT_WORKFLOW"
           diff -u <(printf 'M\t%s\n' "$z") \
@@ -137,14 +149,16 @@ jobs:
           diff -u <(printf 'M\t%s\n' "$z" "$zp" "$zn" | sort) \
             <(git diff --name-status --no-renames "$PIN_LAST_LINK_ATTEMPT" "$PIN_APP_BORROW_ATTEMPT" | sort)
           diff -u <(printf 'M\t%s\n' "$z" "$zp" "$zn" | sort) \
-            <(git diff --name-status --no-renames "$PIN_APP_BORROW_ATTEMPT" HEAD | sort)
-          diff -u <(printf 'A\t%s\n' "$z" "$zp" "$zn" | sort) \
+            <(git diff --name-status --no-renames "$PIN_APP_BORROW_ATTEMPT" "$PIN_LINKED_B11_BASE" | sort)
+          diff -u <(printf 'M\t%s\nA\t%s\nA\t%s\n' "$z" "$dp" "$dn" | sort) \
+            <(git diff --name-status --no-renames "$PIN_LINKED_B11_BASE" HEAD | sort)
+          diff -u <(printf 'A\t%s\n' "$z" "$zp" "$zn" "$dp" "$dn" | sort) \
             <(git diff --name-status --no-renames "$PIN_ZERO_PARENT" HEAD | sort)
-          for leaf in "$z" "$zp" "$zn"; do
+          for leaf in "$z" "$zp" "$zn" "$dp" "$dn"; do
             test -f "$leaf" && test ! -L "$leaf"
             test "$(git ls-tree HEAD -- "$leaf" | cut -d' ' -f1)" = 100644
           done
-          printf '%s  %s\n' "$PIN_ZERO_SOURCE" "$zp" "$PIN_ZERO_PINS" "$zn" | sha256sum -c -
+          printf '%s  %s\n' "$PIN_ZERO_SOURCE" "$zp" "$PIN_ZERO_PINS" "$zn" "$PIN_DORMANT_PATCH" "$dp" "$PIN_DORMANT_PINS" "$dn" | sha256sum -c -
           w='.github/workflows/qualia-wsp-schema16-steady-reciprocal-check.yml'
           p='docs/r41-saved-life/wsp-schema16-steady-food-source.patch'
           n='docs/r41-saved-life/wsp-schema16-steady-food-source-pins.json'
@@ -709,6 +723,59 @@ jobs:
           print('schema87_public_source_sha256='+h(patch))
           PY
 
+      - name: Authenticate exact compiled b11 closure and apply reversible three-leaf dormant-prior fix
+        run: |
+          set -euo pipefail
+          cd "$EXACT_SRC"
+          docs="$GITHUB_WORKSPACE/docs/r41-saved-life"
+          python3 -IB - "$F0_LAYER/checked-tree.json" "$docs/r44-split-player-zero-dormant-prior-source-pins.json" \
+            "$docs/r44-split-player-zero-dormant-prior-source.patch" <<'PY' | tee -a "$F0_EVIDENCE/qualification.txt"
+          from hashlib import sha256
+          import json, os, pathlib, subprocess, sys
+          manifest, pins, patch = map(pathlib.Path,sys.argv[1:])
+          def h(path): return sha256(path.read_bytes()).hexdigest()
+          def need(ok, message):
+              if not ok: raise SystemExit(message)
+          spec=json.loads(pins.read_bytes())
+          need(h(manifest)==spec["compiled_parent_manifest_sha256"]==os.environ["PIN_LINKED_B11_MANIFEST"],
+               "actual linked b11 source closure changed")
+          need(spec["schema"]=="qualia.r44.split_player_zero.dormant_prior_source_only.v1"
+               and spec["parent"]==os.environ["PIN_LINKED_B11_BASE"] and spec["tree"]==os.environ["PIN_LINKED_B11_TREE"]
+               and spec["includes_private_case_data"] is False and spec["authorizes_paid_arm"] is False
+               and h(pins)==os.environ["PIN_DORMANT_PINS"] and h(patch)==spec["forward_sha256"]==os.environ["PIN_DORMANT_PATCH"],
+               "dormant-prior source-only manifest or exact patch changed")
+          paths=[
+              "crates/alife_game_app/src/gpu_live_runtime/note87_zero_cpu_preparation.rs",
+              "crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/note87_zero_scope.rs",
+              "crates/alife_game_app/src/gpu_live_runtime/semantic_prior.rs",
+          ]
+          rows=spec["touched"]
+          actual=subprocess.check_output(["git","apply","--numstat","-z",patch])
+          need([r["path"] for r in rows]==[x.decode().split("\t",2)[2] for x in actual.rstrip(b"\0").split(b"\0")]==paths,
+               "dormant-prior patch escapes the three reviewed source leaves")
+          forbidden={"Current.alife-checkpoint","rows.jsonl","retention.json","root-authority.json","experiment.json"}
+          def files():
+              nodes=list(pathlib.Path(".").rglob("*"))
+              need(not any(x.is_symlink() or x.name in forbidden for x in nodes),"private or linked entry in exact source")
+              return {x.as_posix():h(x) for x in nodes if x.is_file()}
+          old=json.loads(manifest.read_bytes())
+          need(files()==old and old["Cargo.lock"]==os.environ["PIN_LOCK"]
+               and all(old.get(r["path"])==r["before"] and set(r)=={"path","before","after"} for r in rows),
+               "dormant-prior preimage or lock differs")
+          new=old|{r["path"]:r["after"] for r in rows}
+          def apply(*direction):
+              cmd=["git","apply","--whitespace=error-all",*direction]
+              subprocess.run([*cmd,"--check",patch],check=True)
+              subprocess.run([*cmd,patch],check=True)
+          apply(); need(files()==new,"dormant-prior source postimage differs")
+          apply("--reverse"); need(files()==old,"dormant-prior inverse does not reproduce exact b11")
+          apply(); need(files()==new,"dormant-prior source reapply differs")
+          manifest.write_text(json.dumps(new,sort_keys=True)+"\n")
+          print("schema87_dormant_prior_exact_patch_inverse_reapply=PASS three_existing_app_leaves")
+          print("schema87_dormant_prior_patch_sha256="+h(patch))
+          print("schema87_dormant_prior_authored_rust_test=not_run_full_app_test_graph_not_qualified")
+          PY
+
       - name: Link one feature-ON saved-life evaluator without executing it
         run: |
           set -euo pipefail
@@ -746,6 +813,8 @@ jobs:
           grep -aFq -- 'qualia.saved_life.r44_split_player_opening_zero.v1' "$raw"
           grep -aFq -- 'stock_finalized_cpu_to_rebased_gpu_wire_no_begin_or_submit' "$raw"
           grep -aFq -- 'split zero did not close as the unmodified living 0/0 ordinary continuation' "$raw"
+          grep -aFq -- 'nonempty_final_semantic_context' "$raw"
+          grep -aFq -- 'prior_not_dormant_after_pack' "$raw"
           test "$before" = "$(sha256sum "$raw" | cut -d' ' -f1)"
           python3 -IB - "$F0_LAYER/checked-tree.json" <<'PY'
           from hashlib import sha256
@@ -783,7 +852,7 @@ jobs:
       - name: Retain only the linked schema87 executable and qualification receipt
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: qualia-r44-split-player-zero-owned-draft-link-${{ github.sha }}
+          name: qualia-r44-split-player-zero-dormant-prior-link-${{ github.sha }}
           path: |
             ${{ runner.temp }}/qualia-r44-split-zero-evidence/qualification.txt
             ${{ runner.temp }}/qualia-r44-split-zero-evidence/evaluate_saved_life_retention

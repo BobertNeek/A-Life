@@ -1,0 +1,178 @@
+diff --git a/crates/alife_game_app/src/gpu_live_runtime/note87_zero_cpu_preparation.rs b/crates/alife_game_app/src/gpu_live_runtime/note87_zero_cpu_preparation.rs
+--- a/crates/alife_game_app/src/gpu_live_runtime/note87_zero_cpu_preparation.rs
++++ b/crates/alife_game_app/src/gpu_live_runtime/note87_zero_cpu_preparation.rs
+@@ -3,10 +3,7 @@
+ //! Uses ordinary production grounded drafting/finalization and GPU upload
+ //! packing. No device work, ordinary clock, process, sampler, or state commits.
+ use super::*;
+-use alife_core::ScaffoldContractError;
+ use alife_gpu_backend::GpuSplitZeroIngress;
+-
+-fn bad()->ScaffoldContractError { ScaffoldContractError::InvalidDecisionEvidence }
+ 
+ pub(crate) struct OpeningNumericInputs {
+     pub(crate) frame: PerceptionFrame,
+@@ -19,25 +16,31 @@
+     }
+     pub(crate) fn note87_prepare_opening_no_action(
+         &mut self, staged_world: &mut HeadlessWorld, owner: OrganismId,
+-    ) -> Result<OpeningNumericInputs, ScaffoldContractError> {
+-        // No semantic hints, approximate alternate or score-path overrides.
+-        // These are identical to the source branch the future live run must use.
+-        if self.semantic_prior.is_some() || !self.uses_audited_cognition()
+-            || staged_world.tick()!=self.world.tick()
+-        { return Err(bad()); }
++    ) -> Result<OpeningNumericInputs, &'static str> {
++        // Stock OFF retains a real dormant checkpoint carrier. Do not call
++        // prepare_inner: even its queue-less path may advance exposure/history.
++        if !self.uses_audited_cognition() || staged_world.tick()!=self.world.tick() {
++            return Err("audited_mode_or_world_tick");
++        }
++        let prior_before=self.semantic_prior.as_ref().ok_or("dormant_prior_carrier_missing")?
++            .split_zero_dormant_snapshot(owner.raw()).map_err(|_| "prior_not_dormant")?;
+         let tick=staged_world.tick();
+-        let resident=self.residents.get(&owner.raw()).ok_or_else(bad)?;
+-        let handle=*self.handles.get(&owner.raw()).ok_or_else(bad)?;
+-        let world_organism=staged_world.organism_registry().get(owner).ok_or_else(bad)?;
+-        let neural_receptors=world_organism.biochemistry().neural_receptor_frame(world_organism.phenotype())?;
+-        if neural_receptors.source_tick!=tick { return Err(bad()); }
+-        let receptor_effects=resident.neural_receptors.effects_for(&resident.phenotype,&neural_receptors)?;
+-        let index=staged_world.build_perception_batch_index()?;
++        let resident=self.residents.get(&owner.raw()).ok_or("resident")?;
++        let handle=*self.handles.get(&owner.raw()).ok_or("resident_handle")?;
++        let world_organism=staged_world.organism_registry().get(owner).ok_or("world_resident")?;
++        let neural_receptors=world_organism.biochemistry().neural_receptor_frame(world_organism.phenotype())
++            .map_err(|_| "neural_receptors")?;
++        if neural_receptors.source_tick!=tick { return Err("neural_receptor_tick"); }
++        let receptor_effects=resident.neural_receptors.effects_for(&resident.phenotype,&neural_receptors)
++            .map_err(|_| "neural_receptor_effects")?;
++        let index=staged_world.build_perception_batch_index().map_err(|_| "world_index")?;
+         let (draft,binding)=staged_world.perception_frame_draft_indexed_for_retention(
+             owner,tick,self.sensor_profile,resident.homeostasis,&index,false,
+-        )?;
+-        let binding=binding.ok_or_else(bad)?;
+-        let slot=self.backend.memory_context_slot(handle,draft.organism_id(),draft.sensor_profile())?;
++        ).map_err(|_| "stock_grounded_draft")?;
++        if draft.sensory().semantic_context.is_some() { return Err("nonempty_semantic_draft"); }
++        let binding=binding.ok_or("grounded_candidate_binding")?;
++        let slot=self.backend.memory_context_slot(handle,draft.organism_id(),draft.sensor_profile())
++            .map_err(|_| "initial_native_slot")?;
+         let input=CapturedCpuPreparation {
+             approximate_cache:None,draft,candidate_binding:Some(binding),
+             sequence_id:ExperienceSequenceId(resident.next_sequence),homeostasis:resident.homeostasis,
+@@ -48,20 +51,27 @@
+             input:&input,slot:Some(&slot),memory:self.memories.get(&owner.raw()),
+             topology:self.topologies.get(&owner.raw()),predictor:Some(&resident.predictor),
+         }];
+-        let mut out=prepare_cpu_rows(&rows,1,false)?;
+-        if out.len()!=1 { return Err(bad()); }
+-        let prepared=out.pop().ok_or_else(bad)?.result?;
++        let mut out=prepare_cpu_rows(&rows,1,false).map_err(|_| "stock_cpu_preparation")?;
++        if out.len()!=1 { return Err("stock_cpu_preparation_count"); }
++        let prepared=out.pop().ok_or("stock_cpu_preparation_count")?.result
++            .map_err(|_| "stock_cpu_preparation_row")?;
++        if prepared.frame.sensory().semantic_context.is_some() { return Err("nonempty_final_semantic_context"); }
+         if staged_world.tick()!=tick || prepared.frame.tick()!=tick || prepared.frame.organism_id()!=owner
+             || prepared.memory_upload.final_frame_digest()!=prepared.frame.frame_digest()
+-            || self.backend.memory_context_slot(handle,owner,prepared.frame.sensor_profile())?.record()!=slot.record()
+-        { return Err(bad()); }
++            || self.backend.memory_context_slot(handle,owner,prepared.frame.sensor_profile())
++                .map_err(|_| "reopened_native_slot")?.record()!=slot.record()
++        { return Err("finalized_frame_or_slot_binding"); }
+         // Same resident and already sealed sampling state, no counter mutation.
+-        let sampling=self.training_sampling.ok_or_else(bad)?;
+-        let prepared_input=GpuClosedLoopMemoryTickInput::try_new(handle,&prepared.frame,&prepared.memory_upload)?;
+-        let batch=GpuClosedLoopMemoryBatchInput::try_new(vec![prepared_input])?;
+-        let ingress=self.backend.read_only_split_zero_ingress(&batch,sampling)?;
++        let sampling=self.training_sampling.ok_or("native_sampler")?;
++        let prepared_input=GpuClosedLoopMemoryTickInput::try_new(handle,&prepared.frame,&prepared.memory_upload)
++            .map_err(|_| "typed_tick_input")?;
++        let batch=GpuClosedLoopMemoryBatchInput::try_new(vec![prepared_input]).map_err(|_| "typed_batch_input")?;
++        let ingress=self.backend.read_only_split_zero_ingress(&batch,sampling).map_err(|_| "native_rebased_packer")?;
+         let sealed=prepared.frame.sensory().language_prior_neural_lanes().map(f32::to_bits);
+-        if ingress.actual_first_sixteen_heard_words()!=&sealed[..16] { return Err(bad()); }
++        if ingress.actual_first_sixteen_heard_words()!=&sealed[..16] { return Err("stock_heard_word_binding"); }
++        let prior_after=self.semantic_prior.as_ref().ok_or("dormant_prior_carrier_missing")?
++            .split_zero_dormant_snapshot(owner.raw()).map_err(|_| "prior_not_dormant_after_pack")?;
++        if prior_before!=prior_after { return Err("dormant_prior_snapshot_changed"); }
+         Ok(OpeningNumericInputs{frame:prepared.frame,ingress})
+     }
+ }
+diff --git a/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/note87_zero_scope.rs b/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/note87_zero_scope.rs
+--- a/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/note87_zero_scope.rs
++++ b/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/note87_zero_scope.rs
+@@ -141,8 +141,10 @@
+     let mut all_native=true;
+     for condition in [ActualStimulus::GetFoodTwoAtoms,ActualStimulus::GetBallTwoAtoms,ActualStimulus::GetOnly,ActualStimulus::NoAtom] {
+         if now()?>=scope.deadline_unix_seconds {return Err("split zero aperture budget elapsed".into());}
+-        let mut stage=create_opening(runtime.world(),plan,condition)?;
+-        let row=runtime.note87_prepare_opening_no_action(&mut stage.world,id)?;
++        let mut stage=create_opening(runtime.world(),plan,condition)
++            .map_err(|_| format!("split zero refused at {condition:?}: stock_world_opening"))?;
++        let row=runtime.note87_prepare_opening_no_action(&mut stage.world,id)
++            .map_err(|phase| format!("split zero refused at {condition:?}: {phase}"))?;
+         // Both gains are what the actual final frame/packer produced. If any
+         // role/strength guard fails, retain the actual bounded raw rail words
+         // with an explicit failed result, not an inferred match or a launch.
+diff --git a/crates/alife_game_app/src/gpu_live_runtime/semantic_prior.rs b/crates/alife_game_app/src/gpu_live_runtime/semantic_prior.rs
+--- a/crates/alife_game_app/src/gpu_live_runtime/semantic_prior.rs
++++ b/crates/alife_game_app/src/gpu_live_runtime/semantic_prior.rs
+@@ -1013,6 +1013,31 @@
+         output.validate().unwrap();
+         life.active = Some(("play ball".into(), packet, output));
+     }
++    /// Read the persisted prior carrier without polling, preparing, or
++    /// thawing it. A preserved dormant resume may contain old opaque state;
++    /// it is never a live provider, a current hint, or a new exposure.
++    #[cfg(feature = "r44-split-zero-preflight")]
++    pub(super) fn split_zero_dormant_snapshot(
++        &self,
++        id: u64,
++    ) -> Result<Option<Vec<u8>>, alife_core::ScaffoldContractError> {
++        if self.metrics.backend != "off"
++            || self.queue.is_some()
++            || self.deterministic.is_some()
++            || self.frozen_recording
++            || self.dropout_seed.is_some()
++            || !self.cache.is_empty()
++            || self.metrics.requests != 0
++            || self.metrics.validated_provider_replies != 0
++            || self.metrics.delivered_frames != 0
++            || self.metrics.decision_frames_with_prior != 0
++            || self.lives.values().any(|life| life.pending.is_some() || life.active.is_some())
++        {
++            return Err(alife_core::ScaffoldContractError::InvalidDecisionEvidence);
++        }
++        self.snapshot(id)
++    }
++
+     pub fn snapshot(&self, id: u64) -> Result<Option<Vec<u8>>, alife_core::ScaffoldContractError> {
+         let Some(life) = self.lives.get(&id) else {
+             return Ok(None);
+@@ -1369,6 +1394,26 @@
+ #[cfg(all(test, feature = "foundation-training"))]
+ mod tests {
+     use super::*;
++
++    #[cfg(all(feature = "r44-split-zero-preflight", feature = "foundation-training"))]
++    #[test]
++    fn split_zero_requires_real_dormancy_and_preserves_resume_bytes() {
++        let mut carrier=RuntimeSemanticPrior::deterministic_for_training(1);
++        // A backend label cannot disguise a real deterministic provider.
++        carrier.metrics.backend=String::from("off");
++        assert!(carrier.split_zero_dormant_snapshot(3).is_err());
++        carrier.deterministic=None;
++        carrier.dropout_seed=None;
++        let mut old=RuntimeSemanticPrior::deterministic_for_training(1);
++        old.lives.insert(3, Life::default());
++        let resume=old.snapshot(3).unwrap().unwrap();
++        carrier.restore_life_preserving_disabled(3,3074,&resume).unwrap();
++        assert_eq!(carrier.split_zero_dormant_snapshot(3).unwrap().as_deref(),Some(resume.as_slice()));
++        assert_eq!(carrier.snapshot(3).unwrap().as_deref(),Some(resume.as_slice()));
++        carrier.metrics.requests=1;
++        assert!(carrier.split_zero_dormant_snapshot(3).is_err());
++        assert_eq!(carrier.snapshot(3).unwrap().as_deref(),Some(resume.as_slice()));
++    }
+     use alife_core::{
+         HomeostaticSnapshot, OrganismId, PerceptionContextBlock, SensorProfile, Tick, Vec3f,
+     };

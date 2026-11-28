@@ -1,0 +1,26 @@
+{
+  "schema": "qualia.r44.split_player_zero.dormant_prior_source_only.v1",
+  "parent": "b11df2f2a71045bdfd7d5bf86e32f114b4b689fb",
+  "tree": "239554b763b299df30c40b169221b26df2526ed4",
+  "compiled_parent_manifest_sha256": "050873446cfa9d125423b89eb68d8b9660c27fa0dcc4a98be2d6bbb16843679c",
+  "forward_sha256": "0f0dec5c3d35bd95e8e2c66463d71753f66a631e4462b780af7862886587f26a",
+  "touched": [
+    {
+      "path": "crates/alife_game_app/src/gpu_live_runtime/note87_zero_cpu_preparation.rs",
+      "before": "0dcf67fe474c624a76e259c53cf048b9ade20ef7157e58012e471aa3dfa84597",
+      "after": "1f6a9a671c59ed1fd966ce4f612bda2afbf9170d0c970c5322ffa5ea75575fc6"
+    },
+    {
+      "path": "crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/note87_zero_scope.rs",
+      "before": "9b03d4ed96a754b02d808990d9aee63fc1651e98bd84bf1fd4635be2b7339f41",
+      "after": "8804c52ae90f437df011fa6d9933b77da67180e2fa7419a4d01c38c7a71e41ad"
+    },
+    {
+      "path": "crates/alife_game_app/src/gpu_live_runtime/semantic_prior.rs",
+      "before": "ca8c8a28070ba8396e5d03a126f332fabfb80633107c9098ab2023153fa5cd11",
+      "after": "e471bb0be10770a9d60bc8258ed4f740f32f7e346e50f701062e708ff4445635"
+    }
+  ],
+  "includes_private_case_data": false,
+  "authorizes_paid_arm": false
+}
