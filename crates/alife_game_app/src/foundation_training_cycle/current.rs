@@ -9,7 +9,7 @@ pub use new_life::{
     begin_new_individual_training_life, begin_new_individual_training_life_with_retained_neural,
     check_new_individual_retained_neural, check_new_individual_training_life,
 };
-mod life;
+pub(crate) mod life;
 pub use actor_export::export_current_actor_asset;
 #[cfg(test)]
 mod throughput_tests;

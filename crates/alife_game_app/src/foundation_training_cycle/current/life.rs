@@ -64,7 +64,7 @@ fn read_asset(root: &Path, name: &str) -> Result<Vec<u8>> {
     Ok(fs::read(path)?)
 }
 
-pub(super) fn capture(source: &Path) -> Result<CurrentLifeCheckpointV1> {
+pub(crate) fn capture(source: &Path) -> Result<CurrentLifeCheckpointV1> {
     let root = source.join("world-assets").canonicalize()?;
     let save_path = source.join("world.json");
     let pointer = fs::read(&save_path)?;
@@ -93,7 +93,7 @@ pub(super) fn capture(source: &Path) -> Result<CurrentLifeCheckpointV1> {
     Ok(snapshot)
 }
 
-pub(super) fn materialize(snapshot: &CurrentLifeCheckpointV1, root: &Path) -> Result<()> {
+pub(crate) fn materialize(snapshot: &CurrentLifeCheckpointV1, root: &Path) -> Result<()> {
     let save = alife_world::PortableSaveFile::from_json_str(&snapshot.world_json)?;
     let expected: BTreeSet<_> = save
         .assets

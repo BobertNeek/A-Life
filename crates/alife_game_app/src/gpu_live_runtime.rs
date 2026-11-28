@@ -51,6 +51,8 @@ mod sleep_atomicity_tests;
 #[cfg(test)]
 mod sleeping_body_contact_tests;
 mod staged_tick;
+#[cfg(feature = "hot-weight-workbench")]
+pub(crate) mod workbench;
 use cpu_preparation::{
     preparation_worker_count, prepare_cpu_rows, CapturedCpuPreparation, CapturedLivePreparation,
     CpuPreparationJob, CpuPreparationOutcome,
@@ -2064,6 +2066,8 @@ fn run_exact_population_checkpoint_finalize_worker(
 
 #[derive(Debug, Clone, Copy)]
 struct GpuLiveRuntimeConstructionOptions {
+    #[cfg(feature = "hot-weight-workbench")]
+    force_dormant_prior: bool,
     preserve_disabled_prior_resume: bool,
     audited_cognition: bool,
     #[cfg(feature = "foundation-training")]
@@ -2078,6 +2082,8 @@ struct GpuLiveRuntimeConstructionOptions {
 impl GpuLiveRuntimeConstructionOptions {
     const fn production() -> Self {
         Self {
+            #[cfg(feature = "hot-weight-workbench")]
+            force_dormant_prior: false,
             preserve_disabled_prior_resume: false,
             audited_cognition: false,
             #[cfg(feature = "foundation-training")]
@@ -2097,6 +2103,8 @@ impl GpuLiveRuntimeConstructionOptions {
 
     const fn benchmark(homeostatic_parameters: HomeostaticParameters) -> Self {
         Self {
+            #[cfg(feature = "hot-weight-workbench")]
+            force_dormant_prior: false,
             preserve_disabled_prior_resume: false,
             audited_cognition: false,
             #[cfg(feature = "foundation-training")]
@@ -2111,6 +2119,8 @@ impl GpuLiveRuntimeConstructionOptions {
 
     const fn causal_acceptance() -> Self {
         Self {
+            #[cfg(feature = "hot-weight-workbench")]
+            force_dormant_prior: false,
             preserve_disabled_prior_resume: false,
             audited_cognition: true,
             #[cfg(feature = "foundation-training")]
@@ -2129,6 +2139,8 @@ impl GpuLiveRuntimeConstructionOptions {
     #[cfg(feature = "gpu-tests")]
     const fn soak() -> Self {
         Self {
+            #[cfg(feature = "hot-weight-workbench")]
+            force_dormant_prior: false,
             preserve_disabled_prior_resume: false,
             audited_cognition: true,
             #[cfg(feature = "foundation-training")]
@@ -6085,12 +6097,28 @@ impl GpuLiveBrainRuntime {
         } else {
             consumer
         };
-        let runtime = Self {
-            audited_cognition: options.audited_cognition,
-            semantic_prior: semantic_prior::RuntimeSemanticPrior::from_environment(
+        #[cfg(feature = "hot-weight-workbench")]
+        let dormant = options.force_dormant_prior;
+        #[cfg(not(feature = "hot-weight-workbench"))]
+        let dormant = false;
+        let semantic_prior = if dormant {
+            #[cfg(feature = "hot-weight-workbench")]
+            {
+                Some(semantic_prior::RuntimeSemanticPrior::disabled_dormant())
+            }
+            #[cfg(not(feature = "hot-weight-workbench"))]
+            {
+                unreachable!()
+            }
+        } else {
+            semantic_prior::RuntimeSemanticPrior::from_environment(
                 deterministic_seed,
                 consumer == GpuSessionConsumerKind::Training,
-            )?,
+            )?
+        };
+        let runtime = Self {
+            audited_cognition: options.audited_cognition,
+            semantic_prior,
             #[cfg(feature = "foundation-training")]
             training_sampling: options.training_sampling,
             training_sampling_resume: BTreeMap::new(),
@@ -9079,6 +9107,20 @@ impl GpuLiveBrainRuntime {
         prepared: PreparedGpuBrainFrame,
         gpu_tick: GpuClosedLoopTick,
     ) -> Result<PreparedLiveSelection, GameAppShellError> {
+        Self::prepare_selection_core(
+            &self.residents,
+            self.backend.hardware_receipt().generation,
+            prepared,
+            gpu_tick,
+        )
+    }
+
+    fn prepare_selection_core(
+        residents: &BTreeMap<u64, ResidentCognition>,
+        hardware_generation: u64,
+        prepared: PreparedGpuBrainFrame,
+        gpu_tick: GpuClosedLoopTick,
+    ) -> Result<PreparedLiveSelection, GameAppShellError> {
         let PreparedGpuBrainFrame {
             handle,
             world_entity_id,
@@ -9094,7 +9136,7 @@ impl GpuLiveBrainRuntime {
         if gpu_tick.handle != handle
             || gpu_tick.base_digest != frame.base_digest()
             || gpu_tick.frame_digest != frame.frame_digest()
-            || gpu_tick.hardware_receipt_generation != self.backend.hardware_receipt().generation
+            || gpu_tick.hardware_receipt_generation != hardware_generation
             || memory_binding.slot != handle.slot()
             || memory_binding.slot_generation != handle.generation()
             || memory_binding.base_frame_digest != memory_recall.base_frame_digest()
@@ -9112,8 +9154,7 @@ impl GpuLiveBrainRuntime {
             .ok_or(ScaffoldContractError::MissingPhaseData)?;
         let cognitive_context_digest = memory_recall.cognitive_context_digest()?;
         let organism_id = handle.organism_id();
-        let resident = self
-            .residents
+        let resident = residents
             .get(&organism_id.raw())
             .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
         let sequence_id = ExperienceSequenceId(resident.next_sequence);
@@ -9191,8 +9232,7 @@ impl GpuLiveBrainRuntime {
         )?;
         let source_state = grounded_semantic_state_from_frame(&frame)?;
         let motor_condition = JointMotorCondition::from_bundle(&motor_bundle)?;
-        let resident = self
-            .residents
+        let resident = residents
             .get(&organism_id.raw())
             .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
         let mut prediction = resident

@@ -50,6 +50,11 @@ name = "evaluate_saved_life_retention"
 path = "src/bin/evaluate_saved_life_retention.rs"
 required-features = ["foundation-training"]
 
+[[bin]]
+name = "hot_weight_workbench"
+path = "src/bin/hot_weight_workbench.rs"
+required-features = ["hot-weight-workbench"]
+
 [[example]]
 name = "inspect_saved_policy"
 required-features = ["foundation-training"]
@@ -88,6 +93,7 @@ windows-sys = { version = "0.61.2", features = [
 ] }
 
 [features]
+hot-weight-workbench = ["foundation-training", "alife_gpu_backend/hot-weight-workbench", "alife_runtime/hot-weight-workbench", "serde_json/raw_value"]
 default = []
 # Explicit engineering/review launch; not implied by production-voxel-frontend.
 qualia-village-review = ["alife_world/qualia-village-review"]

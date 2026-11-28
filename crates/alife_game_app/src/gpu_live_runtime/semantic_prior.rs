@@ -218,6 +218,27 @@ impl RuntimeSemanticPrior {
         }
     }
 
+    #[cfg(feature = "hot-weight-workbench")]
+    pub(crate) fn disabled_dormant() -> Self {
+        Self {
+            queue: None,
+            retry_not_before: None,
+            reported_empty_contexts: BTreeSet::new(),
+            frozen_recording: false,
+            deterministic: None,
+            lives: BTreeMap::new(),
+            cache: BTreeMap::new(),
+            unusable_retry_contexts: BTreeSet::new(),
+            next_request: 1,
+            cache_path: std::path::PathBuf::new(),
+            dropout_seed: None,
+            metrics: SemanticPriorMetrics {
+                backend: "off".into(),
+                ..Default::default()
+            },
+        }
+    }
+
     pub fn from_environment(
         seed: u64,
         training: bool,

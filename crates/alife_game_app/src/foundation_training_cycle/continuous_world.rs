@@ -441,6 +441,14 @@ fn cue_free_food_position_in_gaze(
     None
 }
 
+#[cfg(feature = "hot-weight-workbench")]
+pub(crate) fn workbench_cue_free_food(
+    world: &mut alife_world::HeadlessWorld,
+    actor: OrganismId,
+) -> Result<alife_core::WorldEntityId> {
+    Ok(prepare_cue_free_food_placement(world, actor)?.food)
+}
+
 pub(super) fn prepare_cue_free_food_placement(
     world: &mut alife_world::HeadlessWorld,
     id: OrganismId,

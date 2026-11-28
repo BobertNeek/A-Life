@@ -40,7 +40,7 @@ fn default_sampling_temperature() -> f32 {
 
 mod retained_direct_weights;
 pub use retained_direct_weights::DirectWeightEditRequest;
-mod retained_navigation_tasks;
+pub(crate) mod retained_navigation_tasks;
 pub use retained_navigation_tasks::{
     TaskKind as RetainedNavigationTaskKind, TaskSpec as RetainedNavigationTaskSpec,
 };
@@ -52,11 +52,11 @@ mod group;
 pub use group::*;
 mod portable_handoff;
 pub use portable_handoff::*;
-mod current;
+pub(crate) mod current;
 pub use current::*;
 mod resident;
 pub use resident::*;
-mod continuous_world;
+pub(crate) mod continuous_world;
 #[cfg(all(test, feature = "gpu-tests"))]
 pub(crate) use continuous_world::advance_legacy_policy_sleep;
 

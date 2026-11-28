@@ -14,7 +14,7 @@ fn sleep_allows_policy_install(state: ConsolidationState) -> bool {
 }
 
 #[cfg(feature = "foundation-training")]
-fn decode_sampling(
+pub(super) fn decode_sampling(
     bytes: &[u8],
 ) -> Result<alife_gpu_backend::GpuTrainingSamplingConfig, GameAppShellError> {
     #[derive(serde::Deserialize)]
@@ -302,7 +302,7 @@ impl GpuLiveBrainRuntime {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[test]
@@ -338,7 +338,8 @@ mod tests {
             output_digest: [3; 4]
         }));
     }
-    fn transition_fixture() -> (ResidentAuthorityPlan, alife_core::N2048LivePolicyTransition) {
+    pub(in crate::gpu_live_runtime) fn transition_fixture(
+    ) -> (ResidentAuthorityPlan, alife_core::N2048LivePolicyTransition) {
         let capacity = BrainCapacityClass::n2048();
         let genome = BrainGenome::scaffold(0x2048_0F03, capacity.id());
         let development =
