@@ -1,8 +1,8 @@
-name: Qualia R44 split Player zero stable-slice link qualification
+name: Qualia R44 split Player zero owned-draft link qualification
 
 "on":
   push:
-    branches: ["bob/qualia-r44-split-player-zero-link-stable-slice-20261128"]
+    branches: ["bob/qualia-r44-split-player-zero-link-owned-draft-20261128"]
     paths:
       - ".github/workflows/qualia-r44-split-player-zero-link.yml"
 
@@ -10,18 +10,23 @@ permissions:
   contents: read
 
 concurrency:
-  group: qualia-r44-split-player-zero-link-stable-slice-${{ github.ref }}
+  group: qualia-r44-split-player-zero-link-owned-draft-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   link-schema87-no-action-executable:
-    if: github.repository == 'BobertNeek/A-Life' && github.ref == 'refs/heads/bob/qualia-r44-split-player-zero-link-stable-slice-20261128'
+    if: github.repository == 'BobertNeek/A-Life' && github.ref == 'refs/heads/bob/qualia-r44-split-player-zero-link-owned-draft-20261128'
     runs-on: ubuntu-24.04
     timeout-minutes: 48
     defaults:
       run:
         shell: bash
     env:
+      PIN_APP_BORROW_ATTEMPT: 1c6de0781e856d6322eadad2d32c8482078ab146
+      PIN_APP_BORROW_ATTEMPT_TREE: 89b5b423a8374f6449586d5cc67f9e27ae2c52ad
+      PIN_APP_BORROW_ATTEMPT_WORKFLOW: 6f5d15c11da5987db6f8f94570039080f76b70f7cb5e79f6ea5df7f3c7dba269
+      PIN_APP_BORROW_ATTEMPT_SOURCE: d929d8a110018fb2ac9b35bb69714bcfc69f4c5f4f1b73edbd5ea0c4022f8329
+      PIN_APP_BORROW_ATTEMPT_PINS: 2a9674b2a0b9b7112bff43a043365ef0f4d2bb2124f937922622d0bff025c772
       PIN_LAST_LINK_ATTEMPT: 105e4b83635ca56515217ee49066e4e7eb3d25f0
       PIN_LAST_LINK_ATTEMPT_TREE: e396e7f06409e6ba7aa5077382adc6882f90d49c
       PIN_LAST_LINK_ATTEMPT_WORKFLOW: 544053d4901c45b5e93836f12c9433abc60c2903464d18f6560da82306b27974
@@ -32,8 +37,8 @@ jobs:
       PIN_ZERO_PARENT_TREE: 0771b06dca96dc7d27fe1fc05e3c1c09d6753129
       PIN_ZERO_PARENT_MANIFEST: 13db15c93c17c7aa4048c2d51831c837b1e51255712eabd9e25314ed9941dfc3
       PIN_ZERO_PARENT_WORKFLOW: 882795afab774866490d70d75aeea71d21b58a98545e637fcd661958c5516b8e
-      PIN_ZERO_SOURCE: d929d8a110018fb2ac9b35bb69714bcfc69f4c5f4f1b73edbd5ea0c4022f8329
-      PIN_ZERO_PINS: 2a9674b2a0b9b7112bff43a043365ef0f4d2bb2124f937922622d0bff025c772
+      PIN_ZERO_SOURCE: c73bc83e8cf79e75c383a99b679c97163435678e121f6ce3ab0468708a21aabe
+      PIN_ZERO_PINS: a299fa6b6af7884a2471a183992c18e41a80c44db90e46cca1cb47c674a0c38d
       PIN_STEADY_PARENT: a7460787147680a78c88a0531659e814a38085bf
       PIN_STEADY_PARENT_WORKFLOW: 463a1a79772a4a16d02e009452b906dbfd598ce2c320965492a9d46ec5da0021
       PIN_STEADY_PARENT_SOURCE: 015ecf86725db0296845c5ab28348ff731d156aa4f3d14473b3dd89b60082634
@@ -109,7 +114,9 @@ jobs:
           set -euo pipefail
           export LC_ALL=C
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-list --parents -n 1 HEAD)" = "$GITHUB_SHA $PIN_LAST_LINK_ATTEMPT"
+          test "$(git rev-list --parents -n 1 HEAD)" = "$GITHUB_SHA $PIN_APP_BORROW_ATTEMPT"
+          test "$(git rev-parse "$PIN_APP_BORROW_ATTEMPT^{tree}")" = "$PIN_APP_BORROW_ATTEMPT_TREE"
+          test "$(git rev-list --parents -n 1 "$PIN_APP_BORROW_ATTEMPT")" = "$PIN_APP_BORROW_ATTEMPT $PIN_LAST_LINK_ATTEMPT"
           test "$(git rev-parse "$PIN_LAST_LINK_ATTEMPT^{tree}")" = "$PIN_LAST_LINK_ATTEMPT_TREE"
           test "$(git rev-list --parents -n 1 "$PIN_LAST_LINK_ATTEMPT")" = "$PIN_LAST_LINK_ATTEMPT $PIN_FAILED_LINK_ATTEMPT"
           test "$(git rev-parse "$PIN_FAILED_LINK_ATTEMPT^{tree}")" = "$PIN_FAILED_LINK_ATTEMPT_TREE"
@@ -124,8 +131,13 @@ jobs:
           diff -u <(printf 'M\t%s\n' "$z") \
             <(git diff --name-status --no-renames "$PIN_FAILED_LINK_ATTEMPT" "$PIN_LAST_LINK_ATTEMPT")
           git diff --exit-code "$PIN_FAILED_LINK_ATTEMPT" "$PIN_LAST_LINK_ATTEMPT" -- "$zp" "$zn"
+          test "$(git show "$PIN_APP_BORROW_ATTEMPT:$z" | sha256sum | cut -d' ' -f1)" = "$PIN_APP_BORROW_ATTEMPT_WORKFLOW"
+          test "$(git show "$PIN_APP_BORROW_ATTEMPT:$zp" | sha256sum | cut -d' ' -f1)" = "$PIN_APP_BORROW_ATTEMPT_SOURCE"
+          test "$(git show "$PIN_APP_BORROW_ATTEMPT:$zn" | sha256sum | cut -d' ' -f1)" = "$PIN_APP_BORROW_ATTEMPT_PINS"
           diff -u <(printf 'M\t%s\n' "$z" "$zp" "$zn" | sort) \
-            <(git diff --name-status --no-renames "$PIN_LAST_LINK_ATTEMPT" HEAD | sort)
+            <(git diff --name-status --no-renames "$PIN_LAST_LINK_ATTEMPT" "$PIN_APP_BORROW_ATTEMPT" | sort)
+          diff -u <(printf 'M\t%s\n' "$z" "$zp" "$zn" | sort) \
+            <(git diff --name-status --no-renames "$PIN_APP_BORROW_ATTEMPT" HEAD | sort)
           diff -u <(printf 'A\t%s\n' "$z" "$zp" "$zn" | sort) \
             <(git diff --name-status --no-renames "$PIN_ZERO_PARENT" HEAD | sort)
           for leaf in "$z" "$zp" "$zn"; do
@@ -771,7 +783,7 @@ jobs:
       - name: Retain only the linked schema87 executable and qualification receipt
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: qualia-r44-split-player-zero-stable-slice-link-${{ github.sha }}
+          name: qualia-r44-split-player-zero-owned-draft-link-${{ github.sha }}
           path: |
             ${{ runner.temp }}/qualia-r44-split-zero-evidence/qualification.txt
             ${{ runner.temp }}/qualia-r44-split-zero-evidence/evaluate_saved_life_retention

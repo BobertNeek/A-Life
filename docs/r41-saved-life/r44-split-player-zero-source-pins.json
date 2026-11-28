@@ -3,7 +3,7 @@
   "parent": "c2ad4ad6004f2f60831cb3e364eaeb23b67fff18",
   "tree": "0771b06dca96dc7d27fe1fc05e3c1c09d6753129",
   "compiled_parent_manifest_sha256": "13db15c93c17c7aa4048c2d51831c837b1e51255712eabd9e25314ed9941dfc3",
-  "forward_sha256": "d929d8a110018fb2ac9b35bb69714bcfc69f4c5f4f1b73edbd5ea0c4022f8329",
+  "forward_sha256": "c73bc83e8cf79e75c383a99b679c97163435678e121f6ce3ab0468708a21aabe",
   "touched": [
     {
       "path": "crates/alife_gpu_backend/Cargo.toml",
@@ -63,12 +63,12 @@
     {
       "path": "crates/alife_game_app/src/gpu_live_runtime/note87_zero_cpu_preparation.rs",
       "before": null,
-      "after": "df94cab761192aff5d7d2aee0f693b290f72d1c0a584ab5e14298b65b94bf048"
+      "after": "0dcf67fe474c624a76e259c53cf048b9ade20ef7157e58012e471aa3dfa84597"
     },
     {
       "path": "crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/note87_zero_scope.rs",
       "before": null,
-      "after": "9b3b8350b46adf8e73edfa330d74cac9ee74c0421a3a3fc0d0a62b73b9a9ece3"
+      "after": "9b03d4ed96a754b02d808990d9aee63fc1651e98bd84bf1fd4635be2b7339f41"
     },
     {
       "path": "crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/note87_zero_player_fixture.rs",

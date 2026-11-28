@@ -447,7 +447,7 @@ new file mode 100644
 +        [b.completed_dispatch_count(),b.perception_upload_count(),b.completed_selection_count()]
 +    }
 +    pub(crate) fn note87_prepare_opening_no_action(
-+        &mut self, staged_world: &HeadlessWorld, owner: OrganismId,
++        &mut self, staged_world: &mut HeadlessWorld, owner: OrganismId,
 +    ) -> Result<OpeningNumericInputs, ScaffoldContractError> {
 +        // No semantic hints, approximate alternate or score-path overrides.
 +        // These are identical to the source branch the future live run must use.
@@ -642,8 +642,8 @@ new file mode 100644
 +    let mut all_native=true;
 +    for condition in [ActualStimulus::GetFoodTwoAtoms,ActualStimulus::GetBallTwoAtoms,ActualStimulus::GetOnly,ActualStimulus::NoAtom] {
 +        if now()?>=scope.deadline_unix_seconds {return Err("split zero aperture budget elapsed".into());}
-+        let stage=create_opening(runtime.world(),plan,condition)?;
-+        let row=runtime.note87_prepare_opening_no_action(&stage.world,id)?;
++        let mut stage=create_opening(runtime.world(),plan,condition)?;
++        let row=runtime.note87_prepare_opening_no_action(&mut stage.world,id)?;
 +        // Both gains are what the actual final frame/packer produced. If any
 +        // role/strength guard fails, retain the actual bounded raw rail words
 +        // with an explicit failed result, not an inferred match or a launch.
