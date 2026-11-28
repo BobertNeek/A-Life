@@ -1,0 +1,1276 @@
+diff --git a/crates/alife_game_app/src/gpu_live_runtime.rs b/crates/alife_game_app/src/gpu_live_runtime.rs
+--- a/crates/alife_game_app/src/gpu_live_runtime.rs
++++ b/crates/alife_game_app/src/gpu_live_runtime.rs
+@@ -53,6 +53,8 @@
+ mod staged_tick;
+ #[cfg(feature = "r44-split-zero-preflight")]
+ mod note87_zero_cpu_preparation;
++#[cfg(all(feature = "r44-split-zero-preflight", feature = "wsp-cue-latch-observer"))]
++pub(crate) mod note87_expiry_paid_observer;
+ #[cfg(feature = "contact211-witness")]
+ mod contact211_f0_witness;
+ #[cfg(feature = "contact211-witness")]
+@@ -3806,6 +3808,8 @@
+     contact211_completed: Option<contact211_f0_witness::Contact211Observation>,
+     #[cfg(feature = "wsp-cue-latch-observer")]
+     cue_latch_observer: Option<cue_latch_observer::CueLatchObserver>,
++    #[cfg(all(feature = "r44-split-zero-preflight", feature = "wsp-cue-latch-observer"))]
++    note87_expiry_flight: Option<note87_expiry_paid_observer::Flight>,
+     #[cfg(feature = "wsp-cue-latch-armed")]
+     wsp_armed: Option<wsp_armed_driver::Driver>,
+     // Retained in ordinary gameplay saves without enabling the training sampler.
+@@ -6134,6 +6138,8 @@
+             contact211_completed: None,
+             #[cfg(feature = "wsp-cue-latch-observer")]
+             cue_latch_observer: None,
++            #[cfg(all(feature = "r44-split-zero-preflight", feature = "wsp-cue-latch-observer"))]
++            note87_expiry_flight: None,
+             #[cfg(feature = "wsp-cue-latch-armed")]
+             wsp_armed: None,
+             training_sampling_resume: BTreeMap::new(),
+diff --git a/crates/alife_game_app/src/gpu_live_runtime/staged_tick.rs b/crates/alife_game_app/src/gpu_live_runtime/staged_tick.rs
+--- a/crates/alife_game_app/src/gpu_live_runtime/staged_tick.rs
++++ b/crates/alife_game_app/src/gpu_live_runtime/staged_tick.rs
+@@ -785,6 +785,11 @@
+             .preparation_checkpoint_publication_wall_ns
+             .saturating_add(checkpoint_publication_wall_ns);
+ 
++        #[cfg(all(feature = "r44-split-zero-preflight", feature = "wsp-cue-latch-observer"))]
++        if let Some(witness) = self.note87_expiry_flight.as_ref() {
++            witness.require_one_prepared(batch.len())?;
++        }
++
+         // Bind once to the actual post-attention final menu, before irreversible
+         // World or GPU work. No receipt on sleeping/no-awake-dispatch cuts.
+         if let (Some((owner, weights)), false) = (visible_self_grip_v1, batch.is_empty()) {
+@@ -945,6 +950,14 @@
+                         ..sampling
+                     });
+                 }
++                #[cfg(all(feature = "r44-split-zero-preflight", feature = "wsp-cue-latch-observer"))]
++                if self.note87_expiry_flight.is_some() && self.recorded_pressure_replay_remaining()!=0 {
++                    return Err(ScaffoldContractError::InvalidDecisionEvidence.into());
++                }
++                #[cfg(all(feature = "r44-split-zero-preflight", feature = "wsp-cue-latch-observer"))]
++                if let Some(witness) = self.note87_expiry_flight.as_mut() {
++                    witness.readmit(&self.world, &batch, &before_training, &configs)?;
++                }
+                 #[cfg(feature = "contact211-witness")]
+                 {
+                     self.submit_contact211_signed(
+@@ -1375,6 +1388,14 @@
+     }
+     match outcome.result {
+         Ok(prepared) => {
++            #[cfg(all(feature = "r44-split-zero-preflight", feature = "wsp-cue-latch-observer"))]
++            if let Some(witness) = runtime.note87_expiry_flight.as_mut() {
++                witness.capture(
++                    &runtime.world, &prepared.frame,
++                    captured.input.candidate_binding.as_ref().ok_or(ScaffoldContractError::InvalidDecisionEvidence)?,
++                    captured.handle, captured.world_entity_id,
++                )?;
++            }
+             #[cfg(feature = "contact211-witness")]
+             runtime.capture_contact211_world_if_admitted(
+                 &prepared.frame, captured.input.candidate_binding.as_ref(),
+diff --git a/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention.rs b/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention.rs
+--- a/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention.rs
++++ b/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention.rs
+@@ -431,6 +431,8 @@
+     let crossed_fixture=experiment.as_ref().and_then(experiments::ExperimentIdentity::crossed_fixture);
+     #[cfg(feature = "r44-split-zero-preflight")]
+     let split_zero=experiment.as_ref().and_then(experiments::ExperimentIdentity::split_zero);
++    #[cfg(all(feature = "r44-split-zero-preflight", feature = "wsp-cue-latch-observer"))]
++    let split_paid=experiment.as_ref().and_then(experiments::ExperimentIdentity::split_paid);
+     if let Some(scope) = scent_scope {
+         scope.validate(&request)?;
+     }
+@@ -776,6 +778,28 @@
+         // Never publish their World or store their atom coordinates.
+         receipt["split_player_zero_aperture"]=note87_zero_scope::run_no_action(scope,&mut runtime,id)?;
+     }
++    #[cfg(all(feature = "r44-split-zero-preflight", feature = "wsp-cue-latch-observer"))]
++
++    let mut split_paid_next=if let Some(scope)=split_paid {
++        if controlled_pressure!=Some(0)||isolated_archive||!software_simulation||split_zero.is_some()
++            ||request.max_decisions!=3||request.max_world_ticks!=3||request.cue_free_food_placement
++            ||request.direct_weights.is_some()||request.navigation_task.is_some()||scent_scope.is_some() {
++            return Err("split paid refuses other routes, pressure replay, or editorial work".into());
++        }
++        let sampler=runtime.foundation_training_sampling_state();
++        let tick=runtime.world().tick();
++        let (initial,aperture)=note87_zero_scope::begin_paid_stock_scope(scope,&mut runtime,id,&source_sha)?;
++        if sampler!=runtime.foundation_training_sampling_state() || tick!=runtime.world().tick()
++             || !TeacherCues::observe(runtime.world()).clear() {
++            return Err("native paid setup changed ordinary sampler, tick or Teacher authority".into());
++        }
++        receipt["split_cue_paid_inline_real_opening_aperture"]=aperture;
++        Some(initial)
++    }else{None};
++    #[cfg(all(feature = "r44-split-zero-preflight", feature = "wsp-cue-latch-observer"))]
++    let mut split_paid_good_rows=0usize;
++    #[cfg(all(feature = "r44-split-zero-preflight", feature = "wsp-cue-latch-observer"))]
++    let mut split_paid_opening_applied=false;
+     if let Some(edit) = &request.direct_weights {
+         let (next, bytes, calibration) = retained_direct_weights::install_and_seal_direct_weights(
+             &mut runtime,
+@@ -1029,11 +1053,51 @@
+             arm.arm(&mut runtime, id, before_tick)?;
+         }
+         calls += 1;
++        #[cfg(all(feature = "r44-split-zero-preflight", feature = "wsp-cue-latch-observer"))]
++        let mut split_paid_obs=None;
++        #[cfg(all(feature = "r44-split-zero-preflight", feature = "wsp-cue-latch-observer"))]
++        let mut split_paid_hold=false;
+         #[cfg(feature = "gpu-tests")]
+         let tick = match (
+             scent_scope.map(|scope| scope.arm),
+             experiment.as_ref().and_then(|scope| scope.visible_self_grip_v1()),
+         ) {
++            #[cfg(all(feature = "r44-split-zero-preflight", feature = "wsp-cue-latch-observer"))]
++            (None, None) if split_paid.is_some() => {
++                // No fallback or retry for an admitted coupled action/evidence attempt.
++                match split_paid_next.take() {
++                    Some(one) => match runtime.note87_observe_stock_paid_cut(one) {
++                        Ok((stock, observed)) => {
++                            let (chronology, joined)=match observed {
++                                Some(c)=>(c.actual_acoustic_chronology,c.joined_payment.ok()),
++                                None=>(None,None),
++                            };
++                            split_paid_obs=Some(match (chronology,joined) {
++                                (Some(raw_chronology),Some(observation))=>{
++                                    split_paid_opening_applied|=observation.live_opening_matches_independent_rails;
++                                    let (next,mut row)=crate::gpu_live_runtime::note87_expiry_paid_observer::retained::emit_private_row(observation)?;
++                                    split_paid_next=next;
++                                    split_paid_good_rows+=1;
++                                    row["actual_native_acoustic_cut"]=raw_chronology;
++                                    row
++                                }
++                                (raw_chronology,_)=>{
++                                    split_paid_hold=true;
++                                    serde_json::json!({"schema":1,"valid_affine_observation":false,
++                                        "raw_stock_action_preserved":true,"paid_101_verified":false,
++                                        "actual_native_acoustic_cut":raw_chronology,"authorizes_next":false})
++                                }
++                            });
++                            Ok(stock)
++                        }
++                        Err(error) => Err(error),
++                    },
++                    None => Err(ScaffoldContractError::InvalidDecisionEvidence.into()),
++                }
++            },
++            #[cfg(all(feature = "r44-split-zero-preflight", feature = "wsp-cue-latch-observer"))]
++            (Some(_), None) | (None, Some(_)) if split_paid.is_some() =>
++                return Err("split paid cannot coexist with a different retained tick arm".into()),
+             (None, Some(words)) => runtime.tick_outcome_with_visible_self_grip_v1(id, words),
+             (Some(RetainedScentArm::On), None) => runtime.tick_outcome_with_retention_near_field(id),
+             (_, None) => runtime.tick_outcome(),
+@@ -1334,6 +1398,8 @@
+                         crossed_before.ok_or("missing exact pre-World fixture readback")?, runtime.world())?;
+                     crossed_rows+=1;
+                 }
++                #[cfg(all(feature = "r44-split-zero-preflight", feature = "wsp-cue-latch-observer"))]
++                if let Some(n)=split_paid_obs { row["split_cue_paid_native_observation"]=n; }
+                 if controlled_pressure.is_some() {
+                     row["observer_host_pressure_control"] =
+                         runtime.controlled_pressure_evidence_for_test();
+@@ -1352,6 +1418,11 @@
+             rows_writer.flush()?;
+             rows_hash.update(&bytes);
+             rows += 1;
++        }
++        #[cfg(all(feature = "r44-split-zero-preflight", feature = "wsp-cue-latch-observer"))]
++        if split_paid_hold {
++            error=Some("split paid affine observation failed; raw stock action retained, no retry".into());
++            break "runtime_error";
+         }
+         if let Some(e) = tick_error {
+             error = Some(e);
+@@ -1598,6 +1669,22 @@
+             "retained_original_endpoint_verified":true,"shape_proof_only":true,
+             "control_calls":calls,"decisions":rows,"world_ticks":0,"authorizes_paid_arm":false,
+         });
++        for k in ["coverage_complete","measurement_valid","software_simulation_integrity_valid","qualified","retention_demonstrated"] {
++            receipt[k]=serde_json::json!(false);
++        }
++    }
++    #[cfg(all(feature = "r44-split-zero-preflight", feature = "wsp-cue-latch-observer"))]
++
++    if split_paid.is_some() {
++        let valid=rows==3&&calls==3&&split_paid_good_rows==3&&split_paid_next.is_none()&&split_paid_opening_applied
++            &&stop=="decision_limit"&&runtime.world().tick().raw().checked_sub(source_world_tick)==Some(3)
++            &&alive&&software_simulation&&base_unchanged&&prior_clear&&unchanged&&cue_free&&endpoint_preserved
++            &&error.is_none()&&controlled_pressure==Some(0)&&runtime.recorded_pressure_replay_remaining()==0;
++        receipt["split_cue_paid_native_integrity"]=serde_json::json!({
++            "valid_stock_physical_observation_transcript":valid,"observed_joined_rows":split_paid_good_rows,
++            "initial_aperture_applied_to_actual_finalized_native_frame":split_paid_opening_applied,
++            "same_stock_sampler_and_paid_world":true,"observation_only_no_weight_intervention":true,
++            "full_uploaded_payload_device_observed":false,"scorecard_eligible":false,"authorizes_next":false});
+         for k in ["coverage_complete","measurement_valid","software_simulation_integrity_valid","qualified","retention_demonstrated"] {
+             receipt[k]=serde_json::json!(false);
+         }
+diff --git a/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/experiments.rs b/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/experiments.rs
+--- a/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/experiments.rs
++++ b/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/experiments.rs
+@@ -95,11 +95,17 @@
+     #[cfg(feature = "r44-split-zero-preflight")]
+     #[serde(skip_serializing_if = "Option::is_none")]
+     split_zero: Option<super::note87_zero_scope::Scope>,
++    #[cfg(all(feature = "r44-split-zero-preflight", feature = "wsp-cue-latch-observer"))]
++    #[serde(skip_serializing_if = "Option::is_none")]
++    split_paid: Option<crate::gpu_live_runtime::note87_expiry_paid_observer::retained::Scope>,
+ }
+ 
+ impl ExperimentIdentity {
+     #[cfg(feature = "r44-split-zero-preflight")]
+     pub(super) fn split_zero(&self)->Option<&super::note87_zero_scope::Scope> { self.split_zero.as_ref() }
++
++    #[cfg(all(feature = "r44-split-zero-preflight", feature = "wsp-cue-latch-observer"))]
++    pub(super) fn split_paid(&self)->Option<&crate::gpu_live_runtime::note87_expiry_paid_observer::retained::Scope> { self.split_paid.as_ref() }
+ 
+     #[cfg(feature = "wsp-out-of-reach-fixture")]
+     pub(super) fn crossed_fixture(&self)->Option<&super::wsp_out_of_reach_scope::Scope> { self.crossed_fixture.as_ref() }
+@@ -295,6 +301,8 @@
+         crossed_fixture: None,
+         #[cfg(feature = "r44-split-zero-preflight")]
+         split_zero: None,
++        #[cfg(all(feature = "r44-split-zero-preflight", feature = "wsp-cue-latch-observer"))]
++        split_paid:None,
+         },
+         request,
+         scent,
+@@ -342,6 +350,8 @@
+         crossed_fixture: None,
+         #[cfg(feature = "r44-split-zero-preflight")]
+         split_zero: None,
++        #[cfg(all(feature = "r44-split-zero-preflight", feature = "wsp-cue-latch-observer"))]
++        split_paid:None,
+     }, request, scent: None })
+ }
+ 
+@@ -389,6 +399,8 @@
+         crossed_fixture: None,
+         #[cfg(feature = "r44-split-zero-preflight")]
+         split_zero: None,
++        #[cfg(all(feature = "r44-split-zero-preflight", feature = "wsp-cue-latch-observer"))]
++        split_paid:None,
+     }, request, scent: None })
+ }
+ 
+@@ -452,6 +464,40 @@
+     struct Version { schema: u16 }
+     let version: Version = serde_json::from_slice(&bytes)?;
+     // New grammar fails closed before opening Current or creating an output.
++    #[cfg(not(all(feature = "r44-split-zero-preflight", feature = "wsp-cue-latch-observer")))]
++    if version.schema==91 { return Err("retained paid cue observation is disabled".into()); }
++    #[cfg(all(feature = "r44-split-zero-preflight", feature = "wsp-cue-latch-observer"))]
++
++    if version.schema==crate::gpu_live_runtime::note87_expiry_paid_observer::retained::SCHEMA {
++        use crate::gpu_live_runtime::note87_expiry_paid_observer::retained as paid;
++        admitted_paths(admission_root,source,output,manifest_path)?;
++        let scope=paid::resolve(admission_root,manifest_path,&bytes)?;
++        let request=SavedLifeRetentionRequest {
++            schema:3,evaluation_nonce:scope.nonce(),cue_free_food_placement:false,direct_weights:None,
++            navigation_task:None,max_decisions:paid::CUTS,max_world_ticks:paid::CUTS as u64,max_output_bytes:256*1024*1024,
++            deadline_unix_seconds:scope.deadline(),finalization_deadline_unix_seconds:Some(scope.finalization()),
++        };
++        request.validate(now()?)?;
++        let identity=ExperimentIdentity {
++            schema:paid::SCHEMA,run_id:scope.run_id().to_string(),manifest_sha256:digest(&bytes),
++            semantic_settings_sha256:digest(&serde_json::to_vec(&(scope.source(),scope.points(),scope.case()))?),
++            owner:scope.owner(),source_current_sha256:scope.source().to_string(),scenario:ScenarioV1::RetainedOpening,
++            card_case:None,intervention:"stock_split_cue_paid_read_only",visible_self_grip_v1:None,research:None,
++            #[cfg(feature = "retained-language-pilot")]
++            language_pilot:None,
++            #[cfg(all(feature = "retained-language-pilot", feature = "contact211-witness"))]
++            contact211_parity:None,
++            #[cfg(feature = "wsp-cue-latch-observer")]
++            wsp_cue_latch:None,
++            #[cfg(feature = "wsp-cue-latch-armed")]
++            wsp_armed:None,
++            #[cfg(feature = "wsp-out-of-reach-fixture")]
++            crossed_fixture:None,
++            split_zero:None,
++            split_paid:Some(scope),
++        };
++        return evaluate_saved_life_retention_inner(source,output,request,None,Some(identity));
++    }
+     #[cfg(not(feature = "r44-split-zero-preflight"))]
+     if version.schema==87 { return Err("split Player zero aperture is disabled".into()); }
+     #[cfg(feature = "r44-split-zero-preflight")]
+@@ -482,6 +528,8 @@
+             #[cfg(feature = "wsp-out-of-reach-fixture")]
+             crossed_fixture:None,
+             split_zero:Some(scope),
++            #[cfg(all(feature = "r44-split-zero-preflight", feature = "wsp-cue-latch-observer"))]
++            split_paid:None,
+         };
+         return evaluate_saved_life_retention_inner(source,output,request,None,Some(identity));
+     }
+@@ -512,6 +560,8 @@
+             crossed_fixture:Some(scope),
+             #[cfg(feature = "r44-split-zero-preflight")]
+             split_zero: None,
++            #[cfg(all(feature = "r44-split-zero-preflight", feature = "wsp-cue-latch-observer"))]
++            split_paid:None,
+         };
+         admitted_paths(admission_root,source,output,manifest_path)?;
+         return evaluate_saved_life_retention_inner(source,output,request,None,Some(identity));
+diff --git a/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/note87_zero_scope.rs b/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/note87_zero_scope.rs
+--- a/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/note87_zero_scope.rs
++++ b/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/note87_zero_scope.rs
+@@ -7,2 +7,5 @@
+ use alife_world::HeadlessWorld;
++use super::wsp_out_of_reach_fixture::StagedFixtureV1;
++#[cfg(feature="wsp-cue-latch-observer")]
++use alife_core::{Tick,WorldEntityId};
+ use serde::{Deserialize,Serialize};
+@@ -94,4 +97,28 @@
+ }
+-fn propose(world:&HeadlessWorld,owner:OrganismId)->Result<(IndependentStimulusPlan,String)>{
+-    let s=build_fixed_fixture_v1(world,owner,FixtureLayoutV1::A)?;
++#[derive(Clone,Copy)]
++enum OpeningGeometry {
++    Legacy,
++    #[cfg(feature="wsp-cue-latch-observer")]
++    Admitted{tick:Tick,props:[WorldEntityId;2]},
++}
++impl OpeningGeometry {
++    fn stage(self,source:&HeadlessWorld,owner:OrganismId)->Result<StagedFixtureV1>{
++        match self {
++            Self::Legacy=>build_fixed_fixture_v1(source,owner,FixtureLayoutV1::A),
++            #[cfg(feature="wsp-cue-latch-observer")]
++            Self::Admitted{tick,props}=>super::wsp_out_of_reach_fixture::build_admitted_fixture_v1(source,owner,tick,props),
++        }
++    }
++    fn open(self,source:&HeadlessWorld,plan:IndependentStimulusPlan,role:ActualStimulus)
++        ->Result<super::note87_zero_player_fixture::StagedTwoAtomProbe>{
++        match self {
++            Self::Legacy=>create_opening(source,plan,role),
++            #[cfg(feature="wsp-cue-latch-observer")]
++            Self::Admitted{..}=>super::note87_zero_player_fixture::create_staged_opening(
++                source,self.stage(source,plan.owner)?,plan,role),
++        }
++    }
++}
++fn propose(world:&HeadlessWorld,owner:OrganismId,geometry:OpeningGeometry)->Result<(IndependentStimulusPlan,String)>{
++    let s=geometry.stage(world,owner)?;
+     let body=s.world.entity(s.witness.body()).ok_or("split zero lost native actor")?;
+@@ -131,4 +158,7 @@
+ pub(super) fn run_no_action(scope:&Scope,runtime:&mut GpuLiveBrainRuntime,id:OrganismId)->Result<Value>{
++    run_no_action_with_geometry(scope,runtime,id,OpeningGeometry::Legacy)
++}
++fn run_no_action_with_geometry(scope:&Scope,runtime:&mut GpuLiveBrainRuntime,id:OrganismId,geometry:OpeningGeometry)->Result<Value>{
+     if id.raw()!=scope.owner || now()?>=scope.deadline_unix_seconds {return Err("split zero stale or wrong owner".into());}
+-    let (plan,points)=propose(runtime.world(),id)?;
++    let (plan,points)=propose(runtime.world(),id,geometry)?;
+     if scope.expected_source_points_sha256!=points {return Err("split zero source tuple does not match the independently specified calculation".into());}
+@@ -143,3 +173,3 @@
+         if now()?>=scope.deadline_unix_seconds {return Err("split zero aperture budget elapsed".into());}
+-        let mut stage=create_opening(runtime.world(),plan,condition)
++        let mut stage=geometry.open(runtime.world(),plan,condition)
+             .map_err(|_| format!("split zero refused at {condition:?}: stock_world_opening"))?;
+@@ -179 +209,43 @@
+ }
++
++#[cfg(feature="wsp-cue-latch-observer")]
++pub(super) fn begin_paid_stock_scope(
++    scope:&crate::gpu_live_runtime::note87_expiry_paid_observer::retained::Scope,
++    runtime:&mut GpuLiveBrainRuntime,id:OrganismId,source:&str,
++)->Result<(crate::gpu_live_runtime::note87_expiry_paid_observer::ApprovedCut,Value)> {
++    use crate::gpu_live_runtime::note87_expiry_paid_observer::retained::Case;
++    if id.raw()!=scope.owner()||scope.source()!=source||now()?>=scope.deadline()
++        ||runtime.recorded_pressure_replay_remaining()!=0{return Err("paid scope source, independent clock or stock replay mismatch".into());}
++    // Repeat the inherited producer's four role comparison INSIDE this same
++    // copied live arm before any decision; never assert the raw installed upload.
++    let transient=Scope {schema:SCHEMA,purpose:PURPOSE.into(),run_id:scope.run_id().into(),owner:id.raw(),
++        source_current_sha256:source.into(),expected_source_points_sha256:scope.points().into(),
++        evaluation_nonce:scope.nonce(),deadline_unix_seconds:scope.deadline(),
++        finalization_deadline_unix_seconds:scope.finalization()};
++    scope.verify_actual_world(runtime.world(),id)?;
++    let geometry=OpeningGeometry::Admitted{tick:scope.opening_tick(),props:scope.ordered_props()};
++    let checked=run_no_action_with_geometry(&transient,runtime,id,geometry)?;
++    if checked["eligible_for_independent_acute_case_review"]!=true {
++        return Err("same entire copied stock runner no-action comparison did not earn live admission".into());
++    }
++    let (plan,points)=propose(runtime.world(),id,geometry)?;
++    if points!=scope.points(){return Err("authentic planned point digest changed".into());}
++    let role=match scope.case(){Case::Food=>ActualStimulus::GetFoodTwoAtoms,
++        Case::Ball=>ActualStimulus::GetBallTwoAtoms,Case::GetOnly=>ActualStimulus::GetOnly,Case::Never=>ActualStimulus::NoAtom};
++    let staged=geometry.open(runtime.world(),plan,role)?;
++    // The grounded draft updates tracking on its scratch object; do not use that
++    // already-prepared copy as a real World with prefilled tracking.
++    let mut throwaway=staged.world.clone();
++    let p=runtime.note87_prepare_opening_no_action(&mut throwaway,id)
++        .map_err(|phase|format!("paid arm genuine copied preflight refused: {phase}"))?;
++    let rails=staged.opening.confirm_native_opening(&throwaway,&p.frame)?;
++    if p.ingress.actual_first_sixteen_heard_words()!=&rails[..16] {
++        return Err("genuine final CPU/packer hearing discrepancy before paid authority".into());
++    }
++    let approved=scope.take_initial_after_native_preflight(&staged.world,&p.frame,
++        p.ingress.actual_first_sixteen_heard_words(),staged.opening.geometry.prop_ids(),source)?;
++    // Transfer exactly the genuine staged World, without runs or changes to
++    // sampler, acquired weights, route, memory, motion, or any action output.
++    *runtime.world_mut()=staged.world;
++    Ok((approved,checked))
++}
+diff --git a/crates/alife_game_app/src/gpu_live_runtime/note87_expiry_paid_observer.rs b/crates/alife_game_app/src/gpu_live_runtime/note87_expiry_paid_observer.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/alife_game_app/src/gpu_live_runtime/note87_expiry_paid_observer.rs
+@@ -0,0 +1,804 @@
++//! Private affine observation of a stock finalized input, selector and World payment.
++//! Does not issue research permission, write input/weights or add a GPU operation.
++use super::*;
++use alife_core::{ActionKind, CandidateActionFamily, CandidateObservationRef, MotorChannel, PerceptionFrameDigest, PhysicalContactKind, TrackedObjectId, UtteranceSourceKind};
++use alife_world::{AudibleUtterance, GroundedCandidateBinding, HeadlessActionIds, HeadlessWorldSignatureDigest, PhysicalTrackingKey};
++
++/// Must be built by a reviewed owner-scope reader, not by deserializing a
++/// runner assertion. Inert in this patch; there is no production mint.
++pub(crate) struct ApprovedCut {
++    case_sha256: [u8; 32],
++    lineage_current_sha256: [u8; 32],
++    actual_source_sha256: [u8; 32],
++    accepted_opening_sha256: [u8; 32],
++    owner: OrganismId,
++    tick: Tick,
++    opening_tick: Tick,
++    actor: WorldEntityId,
++    cohort: [PhysicalTrackingKey; 2],
++    // Outcome label only. Never enters any route, score, sampler or control gate.
++    intended_transfer_target: Option<PhysicalTrackingKey>,
++    opening_matched_rails: [u32; 16],
++    // Actual atoms obtained from original native World emitter, never from a
++    // manifest. An empty set is a genuinely never-emitted control, not expiry.
++    atoms: Vec<AudibleUtterance>,
++    // Only the successful finish below fills continuation. The private root
++    // reader may only construct the opening form (None).
++    continuation: Option<Continuation>,
++}
++struct Continuation {
++    settled_world: HeadlessWorldSignatureDigest,
++    exact_handle: GpuBrainHandle,
++    sampler_counter: u32,
++}
++
++#[derive(Clone, Copy)]
++struct Target {
++    entity: WorldEntityId,
++    track: TrackedObjectId,
++    spawn: PhysicalTrackingKey,
++    observed_slot: u16,
++    index: u16,
++    position: Vec3f,
++}
++
++fn fail() -> ScaffoldContractError { ScaffoldContractError::InvalidDecisionEvidence }
++fn bits(p: Vec3f) -> [u32; 3] { [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()] }
++fn dist(a: Vec3f, b: Vec3f) -> f64 {
++    let [x,y,z]=[f64::from(a.x)-f64::from(b.x), f64::from(a.y)-f64::from(b.y), f64::from(a.z)-f64::from(b.z)];
++    (x*x+y*y+z*z).sqrt()
++}
++// HeadlessWorld::execute_move computes subtract(destination,start) directly
++// in f32, then stores destination in the same registered actor. Require the
++// exact signed vector from the settled endpoints; reject reflex/other motion.
++fn matching_paid_motion(channel:MotorChannel, success:bool, cost:f32, native:Vec3f, before:Vec3f, settled:Vec3f)->bool{
++    let joined=Vec3f::new(settled.x-before.x,settled.y-before.y,settled.z-before.z);
++    let finite=|v: Vec3f| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
++    channel==MotorChannel::Locomotion && success && cost.is_finite() && cost>0.0 && finite(native) && finite(joined)
++        && bits(native)==bits(joined) && dist(native,Vec3f::ZERO)>0.001
++}
++fn exact_locomotion_support(candidate:u16, sampled:u16, mask:u32, representative:u16, rep_mask:u32)->bool {
++    1_u32.checked_shl(u32::from(candidate)).is_some_and(|bit|
++        sampled==candidate && (mask&bit!=0 || (representative==candidate && rep_mask&bit!=0)))
++}
++fn named_grade(intended:Option<PhysicalTrackingKey>, paid:Option<PhysicalTrackingKey>)->(Option<bool>,bool){
++    let agrees=intended.map(|w|paid==Some(w));
++    let genuine_paired_wrong_target=intended.is_some()&&paid.is_some()&&agrees==Some(false);
++    (agrees,genuine_paired_wrong_target)
++}
++fn free(world: &HeadlessWorld, o: Target) -> bool {
++    world.entity(o.entity).is_some_and(|e| e.tracking_key==o.spawn && !e.consumed
++        && e.carried_by.is_none() && !e.activity_hold && world.player_held_object()!=Some(o.entity))
++}
++
++pub(super) struct Flight {
++    scope: ApprovedCut,
++    prepared: Option<Prepared>,
++    admitted: Option<(GpuBrainHandle, PerceptionFrameDigest, u64, u32)>,
++}
++struct Prepared {
++    handle: GpuBrainHandle,
++    frame: PerceptionFrameDigest,
++    world: HeadlessWorldSignatureDigest,
++    actual_rails: [u32; 16],
++    pre_world_atoms: Vec<AudibleUtterance>,
++    sealed_heard_slots: serde_json::Value,
++    sealed_heard_confidence_bits: Vec<Option<u32>>,
++    body: Vec3f,
++    offers: [Target; 2],
++    expired: bool,
++}
++
++pub(crate) struct ObservedStockCut {
++    pub(crate) joined_payment: Result<Observation, ScaffoldContractError>,
++    pub(crate) actual_acoustic_chronology: Option<serde_json::Value>,
++}
++
++pub(crate) struct Observation {
++    /// Use only this owner-affine continuation on the same live evaluator.
++    /// There is no successor on error, no-progress, or after the third cut.
++    pub(crate) next_cut: Option<ApprovedCut>,
++    pub(crate) case_sha256: [u8;32],
++    pub(crate) actual_source_sha256: [u8;32],
++    pub(crate) accepted_opening_sha256: [u8;32],
++    pub(crate) owner: OrganismId,
++    pub(crate) tick: Tick,
++    pub(crate) actual_dispatch_generation: u64,
++    pub(crate) actual_weight_generation: u64,
++    pub(crate) actual_frame: PerceptionFrameDigest,
++    pub(crate) actual_finalized_hearing_rails: [u32; 16],
++    pub(crate) live_opening_matches_independent_rails: bool,
++    pub(crate) true_prior_atom_expired: bool,
++    pub(crate) never_emitted: bool,
++    pub(crate) paid_target: Option<(WorldEntityId, TrackedObjectId, PhysicalTrackingKey)>,
++    pub(crate) intended_post_action_label: Option<PhysicalTrackingKey>,
++    pub(crate) reproduced_named_instruction: Option<bool>,
++    pub(crate) genuine_paid_wrong_target: bool,
++    /// Telemetry, never passed into selection. Owner-private reader compares
++    /// pre-decision geometry across arms rather than ignoring physical forks.
++    pub(crate) native_101_offers: [(u16,u16,WorldEntityId,TrackedObjectId,PhysicalTrackingKey);2],
++    pub(crate) pre_position_bits:[u32;3],
++    pub(crate) settled_position_bits:[u32;3],
++    pub(crate) measured_body_displacement_m: f64,
++    pub(crate) measured_named_closure_m: Option<f64>,
++    pub(crate) exact_paid_energy_cost_and_motion: Option<(u32,[u32;3])>,
++    pub(crate) locomotion_execution: Option<(u32, Option<WorldEntityId>, bool, u32,[u32;3])>,
++    pub(crate) sampled_locomotion_index: u16,
++    pub(crate) actual_locomotion_mask: u32,
++    pub(crate) actual_representative_index: u16,
++    pub(crate) actual_representative_mask: u32,
++}
++
++impl Flight {
++    pub(super) fn new(scope: ApprovedCut) -> Result<Self, ScaffoldContractError> {
++        if scope.case_sha256==[0;32] || scope.lineage_current_sha256==[0;32]
++            || scope.actual_source_sha256==[0;32] || scope.accepted_opening_sha256==[0;32]
++            || scope.cohort[0]==scope.cohort[1]
++            || !(scope.opening_tick.raw()..=scope.opening_tick.raw().saturating_add(2)).contains(&scope.tick.raw())
++            || scope.atoms.len()>2
++            || scope.atoms.is_empty()!=(scope.opening_matched_rails==[0;16])
++            || (scope.tick==scope.opening_tick)!=scope.continuation.is_none() {
++            return Err(fail());
++        }
++        let token_ok = match scope.atoms.as_slice() {
++            []=>true,
++            [a]=>a.tokens.first().is_some_and(|t|t.raw()==9),
++            [a,b]=>a.tokens.first().is_some_and(|t|t.raw()==9)
++                && b.tokens.first().is_some_and(|t|matches!(t.raw(),1|14)),
++            _=>false,
++        };
++        if !token_ok || scope.atoms.iter().any(|a| a.source_kind!=UtteranceSourceKind::Player || a.speaker_id.is_some()
++                || a.teacher_channel.is_some() || a.addressee!=Some(scope.owner)
++                || a.emitted_tick!=scope.opening_tick || a.emitted_tick.raw().checked_add(1)!=Some(a.expires_after_tick.raw())
++                || a.tokens.len()!=1)
++            || scope.atoms.windows(2).any(|w|w[0].utterance_id.raw().checked_add(1)!=Some(w[1].utterance_id.raw())) {
++            return Err(fail());
++        }
++        Ok(Self{scope,prepared:None,admitted:None})
++    }
++
++    pub(super) fn capture(
++        &mut self, world: &HeadlessWorld, frame: &PerceptionFrame, binding: &GroundedCandidateBinding,
++        handle: GpuBrainHandle, actor: WorldEntityId,
++    ) -> Result<(), ScaffoldContractError> {
++        let scope=&self.scope;
++        if self.prepared.is_some() || self.admitted.is_some() || frame.organism_id()!=scope.owner
++            || handle.organism_id()!=scope.owner || frame.tick()!=scope.tick || world.tick()!=scope.tick || actor!=scope.actor
++            || world.organism_registry().get(scope.owner).is_none_or(|r|r.world_entity_id()!=actor||!r.lifecycle().is_alive())
++            || world.entity(actor).is_none_or(|o|o.organism_id!=Some(scope.owner)||bits(o.position)!=bits(frame.body().pose.translation))
++            || frame.sensory().semantic_context.is_some() {
++            return Err(fail());
++        }
++        let actual=world.audible_utterances();
++        let live: Vec<_>=scope.atoms.iter().filter(|a|scope.tick<=a.expires_after_tick).collect();
++        if actual.iter().ne(live.iter().copied()) {
++            return Err(fail()); // emitter, count, position and original atom identity all bind
++        }
++        let ear_slots=&frame.sensory().language_context.heard_tokens;
++        let heard: Vec<_>=ear_slots.iter().flatten().collect();
++        if heard.iter().any(|h| h.source_kind!=UtteranceSourceKind::Player
++            || h.sequence_position!=0 || h.speaker_id.is_some() || h.source_entity.is_some()
++            || h.teacher_channel.is_some() || h.addressee!=Some(scope.owner)
++            || !live.iter().any(|a| a.utterance_id==h.utterance_id && a.tokens.first().is_some_and(|t|u32::from(t.raw())==h.token_id)
++                 && bits(a.source_position)==bits(h.source_position))) {
++            return Err(fail());
++        }
++        let lan=frame.sensory().language_prior_neural_lanes().map(f32::to_bits);
++        let actual_rails: [u32;16]=lan[..16].try_into().map_err(|_|fail())?;
++        if (scope.tick==scope.opening_tick && (actual_rails!=scope.opening_matched_rails || heard.len()!=scope.atoms.len()))
++            || (live.is_empty() && (!heard.is_empty() || lan.iter().any(|w|*w!=0))) {
++            return Err(fail());
++        }
++        let sealed=world.cue_latch_world_witness(frame,binding)?;
++        if sealed.organism!=scope.owner || sealed.tick!=scope.tick || sealed.frame_digest!=frame.frame_digest()
++            || !sealed.hand_empty {
++            return Err(fail());
++        }
++        let mut offers=Vec::with_capacity(2);
++        for (index, op) in frame.candidates().iter().enumerate() {
++            if op.action_id!=HeadlessActionIds::APPROACH { continue; }
++            if op.kind!=ActionKind::Move || op.family!=CandidateActionFamily::Approach || usize::from(op.candidate_index)!=index || offers.len()==2 {
++                return Err(fail());
++            }
++            let CandidateObservationRef::ObjectSlot(slot)=op.observation else {return Err(fail());};
++            let mut rows=frame.grounded_object_slots().iter().filter(|r|r.slot_index==slot);
++            let row=rows.next().ok_or_else(fail)?;
++            if rows.next().is_some() || row.confidence.raw()<=0.0 {return Err(fail());}
++            let tracked=world.tracked_objects().record(scope.owner,row.tracked_object_id).ok_or_else(fail)?;
++            let mut seen=sealed.tracks.iter().filter(|r|r.observed_track==row.tracked_object_id);
++            let native=seen.next().ok_or_else(fail)?;
++            let entity=op.target.entity.ok_or_else(fail)?;
++            let object=world.entity(entity).ok_or_else(fail)?;
++            let target=Target{entity,track:row.tracked_object_id,spawn:tracked.tracking_key,observed_slot:slot,
++                index:op.candidate_index,position:object.position};
++            if !scope.cohort.contains(&target.spawn) || tracked.last_seen_tick!=scope.tick
++                || seen.next().is_some() || !native.stock_approach_offered || native.physical_target!=entity
++                || native.physical_spawn_key!=target.spawn || object.tracking_provenance!=tracked.tracking_provenance
++                || !op.target.position.is_some_and(|p| bits(p)==bits(target.position)) || !free(world,target)
++                || world.retained_language_pilot_grab_probe(scope.owner,entity)!=(false,false) {
++                return Err(fail());
++            }
++            offers.push(target);
++        }
++        let offers: [Target;2]=offers.try_into().map_err(|_|fail())?;
++        let [a,b]=offers;
++        if a.entity==b.entity || a.track==b.track || a.spawn==b.spawn || a.index==b.index || a.observed_slot==b.observed_slot {
++            return Err(fail());
++        }
++        // Read the actual finalized frame, including absent slots rather than
++        // rebuilding a hearing result from its atom, radius or neural rails.
++        let sealed_heard_slots=serde_json::to_value(ear_slots).map_err(|_|fail())?;
++        let sealed_heard_confidence_bits=ear_slots.iter()
++            .map(|slot|slot.as_ref().map(|h|h.confidence.raw().to_bits())).collect();
++        self.prepared=Some(Prepared{handle,frame:frame.frame_digest(),world:sealed.world_signature,actual_rails,
++            pre_world_atoms:actual,sealed_heard_slots,sealed_heard_confidence_bits,
++            body:frame.body().pose.translation,offers,expired:!scope.atoms.is_empty()&&live.is_empty()});
++        Ok(())
++    }
++
++    /// Exactly after stock validation/promotion and before stock sampler.
++    pub(super) fn readmit(&mut self, world: &HeadlessWorld, batch: &[PreparedGpuBrainFrame],
++        before: &[alife_gpu_backend::training_rollout::GpuTrainingStateSnapshot],
++        sampler: &[alife_gpu_backend::GpuTrainingSamplingConfig]) -> Result<(), ScaffoldContractError> {
++        let ([r],[saved],[config])=(batch,before,sampler) else {return Err(fail());};
++        let p=self.prepared.as_ref().ok_or_else(fail)?;
++        if self.admitted.is_some() || r.handle!=p.handle || r.frame.frame_digest()!=p.frame || r.frame.tick()!=self.scope.tick
++            || world.tick()!=self.scope.tick || world.canonical_signature_digest()?!=p.world
++            || config.demonstrator.is_some() || saved.active_weight_generation==0 {
++            return Err(fail());
++        }
++        let successor_counter=config.counter.checked_add(1).ok_or_else(fail)?;
++        self.admitted=Some((r.handle,p.frame,saved.active_weight_generation,successor_counter));
++        Ok(())
++    }
++    pub(super) fn require_one_prepared(&self,count:usize)->Result<(),ScaffoldContractError>{
++        if count!=1 || self.prepared.is_none() || self.admitted.is_some() {Err(fail())} else {Ok(())}
++    }
++
++    // Read raw World and hearing chronology only after the existing stock
++    // tick reports Progressed. No second sensing, inference, submit or poll.
++    fn settled_acoustic(&self,world:&HeadlessWorld)
++        ->Result<(HeadlessWorldSignatureDigest,serde_json::Value),ScaffoldContractError> {
++        let p=self.prepared.as_ref().ok_or_else(fail)?;
++        let settled_tick=world.tick();
++        if self.scope.tick.raw().checked_add(1)!=Some(settled_tick.raw()) {return Err(fail());}
++        let settled_world=world.canonical_signature_digest()?;
++        let post_world_atoms=world.audible_utterances();
++        // At most two admitted pre-World Player atoms; allow additional
++        // ordinary speech in the settled stock World, never truncate a record.
++        if p.pre_world_atoms.len()>2 || self.scope.atoms.len()>2 || post_world_atoms.len()>4 {
++            return Err(fail());
++        }
++        Ok((settled_world,serde_json::json!({
++            "pre_world_tick":self.scope.tick,"settled_world_tick":settled_tick,
++            "pre_world_digest_words":p.world.words,"settled_world_digest_words":settled_world.words,
++            "original_emitted_player_atoms":&self.scope.atoms,
++            "actual_pre_world_active_utterances":&p.pre_world_atoms,
++            "actual_settled_world_active_utterances":post_world_atoms,
++            "actual_finalized_heard_slots":&p.sealed_heard_slots,
++            "actual_finalized_heard_confidence_bits_by_slot":&p.sealed_heard_confidence_bits,
++            "actual_finalized_hearing_rails":p.actual_rails,
++            "actual_prepared_frame":p.frame
++        })))
++    }
++
++    /// Only after outer tick succeeds. A missing or bad observation never
++    /// retries or reclassifies an already paid World action.
++    pub(super) fn finish(self, world:&HeadlessWorld, rows:&[FoundationTrainingStep],
++        actual_after_sampling_counter: Option<u32>,settled_world:HeadlessWorldSignatureDigest)
++        -> Result<Observation,ScaffoldContractError>{
++        let [s]=rows else {return Err(fail());};
++        let p=self.prepared.ok_or_else(fail)?;
++        let (handle,frame,generation,next_counter)=self.admitted.ok_or_else(fail)?;
++        if actual_after_sampling_counter!=Some(next_counter) || handle!=p.handle || frame!=p.frame || s.frame.frame_digest()!=frame
++            || s.frame.organism_id()!=self.scope.owner || s.frame.tick()!=self.scope.tick
++            || s.behavior.frame_digest!=frame || s.behavior.tick!=self.scope.tick.raw()
++            || s.behavior.organism_id!=self.scope.owner.raw() || s.behavior.dispatch_generation==0
++            || s.behavior.sampling.counter.checked_add(1)!=Some(next_counter)
++            || s.behavior.on_policy_log_probability().is_err()
++            || s.before.active_weight_generation!=generation
++            || s.behavior.active_weight_generation!=generation || s.after_inference.active_weight_generation!=generation
++            || s.after_inference.logical_dispatch_generation!=s.behavior.dispatch_generation
++            || self.scope.tick.raw().checked_add(1)!=Some(world.tick().raw()) || s.patch.outcome().outcome_tick!=world.tick() {
++            return Err(fail());
++        }
++        s.patch.validate_contract()?;
++        let body=world.entity(self.scope.actor).ok_or_else(fail)?;
++        if body.organism_id!=Some(self.scope.owner) || !world.cue_latch_hand_empty(self.scope.owner)
++            || p.offers.iter().any(|t|!free(world,*t)
++            || world.entity(t.entity).is_none_or(|o|bits(o.position)!=bits(t.position))) {
++            return Err(fail());
++        }
++        let moved=dist(body.position,p.body);
++        if !moved.is_finite() {return Err(fail());}
++        let joint=s.patch.outcome().joint.as_ref().ok_or_else(fail)?;
++        let bundle=s.patch.selected_bundle().ok_or_else(fail)?;
++        if bundle.organism_id!=self.scope.owner || bundle.tick!=self.scope.tick {return Err(fail());}
++        let mut commands=bundle.channels.iter().filter(|c|c.channel==MotorChannel::Locomotion);
++        let cmd=commands.next();
++        if commands.next().is_some() {return Err(fail());}
++        let mut paid=joint.channel_outcomes.iter().filter(|c|c.channel==MotorChannel::Locomotion);
++        let motor=paid.next();
++        if paid.next().is_some() {return Err(fail());}
++        let sampled_index=s.behavior.motor_indices[0];
++        let mask=s.behavior.motor_masks[0];
++        let representative=s.behavior.representative_index;
++        let rep_mask=s.behavior.representative_mask;
++        let execution=motor.and_then(|c|c.execution_evidence.as_ref().map(|e|
++            (e.primitive.raw(),e.command_target,e.succeeded,c.physical.energy_cost.raw().to_bits(),bits(c.physical.displacement))));
++        let named=motor.and_then(|c|{
++            let selected=cmd?;
++            let e=c.execution_evidence.as_ref()?;
++            let t=*p.offers.iter().find(|t|Some(t.entity)==e.command_target)?;
++            let closure=dist(p.body,t.position)-dist(body.position,t.position);
++            let cost=c.physical.energy_cost.raw();
++            let disp=c.physical.displacement;
++            (exact_locomotion_support(t.index,sampled_index,mask,representative,rep_mask)
++                && selected.primitive==HeadlessActionIds::APPROACH && selected.target.and_then(|v|v.entity)==Some(t.entity)
++                && e.primitive==selected.primitive && c.physical.target_entity==Some(t.entity)
++                && c.physical.contact==PhysicalContactKind::Moved
++                && matching_paid_motion(c.channel,e.succeeded,cost,disp,p.body,body.position)
++                && moved>0.001 && closure.is_finite() && closure>0.001)
++                .then_some((t,closure,cost.to_bits(),bits(disp)))
++        });
++        let mut scope=self.scope;
++        let tick=scope.tick;
++        let (case_sha256,actual_source_sha256,accepted_opening_sha256,owner)=
++            (scope.case_sha256,scope.actual_source_sha256,scope.accepted_opening_sha256,scope.owner);
++        let live_opening_matches_independent_rails=tick==scope.opening_tick;
++        let never_emitted=scope.atoms.is_empty();
++        let intended_post_action_label=scope.intended_transfer_target;
++        let (reproduced_named_instruction,genuine_paid_wrong_target)=named_grade(
++            intended_post_action_label,named.map(|(t,_,_,_)|t.spawn));
++        let next_cut=if tick.raw()<scope.opening_tick.raw().saturating_add(2) {
++            scope.tick=world.tick();
++            scope.continuation=Some(Continuation{settled_world,exact_handle:handle,sampler_counter:next_counter});
++            Some(scope)
++        } else {None};
++        Ok(Observation{next_cut,case_sha256,actual_source_sha256,accepted_opening_sha256,owner,tick,
++            actual_dispatch_generation:s.behavior.dispatch_generation,
++            actual_weight_generation:generation,actual_frame:frame,actual_finalized_hearing_rails:p.actual_rails,
++            live_opening_matches_independent_rails,
++            true_prior_atom_expired:p.expired,never_emitted,
++            paid_target:named.map(|(t,_,_,_)|(t.entity,t.track,t.spawn)),
++            intended_post_action_label,reproduced_named_instruction,genuine_paid_wrong_target,
++            native_101_offers:p.offers.map(|t|(t.index,t.observed_slot,t.entity,t.track,t.spawn)),
++            pre_position_bits:bits(p.body),settled_position_bits:bits(body.position),measured_body_displacement_m:moved,
++            measured_named_closure_m:named.map(|(_,c,_,_)|c),
++            exact_paid_energy_cost_and_motion:named.map(|(_,_,e,d)|(e,d)),
++            locomotion_execution:execution,sampled_locomotion_index:sampled_index,actual_locomotion_mask:mask,
++            actual_representative_index:representative,actual_representative_mask:rep_mask})
++    }
++}
++
++impl GpuLiveBrainRuntime {
++    /// No manifest opens here; a root-authenticated initial cut must be
++    /// acquired by the retained caller, then advanced only by settled output.
++    #[allow(dead_code)]
++    pub(crate) fn note87_observe_stock_paid_cut(
++        &mut self, scope: ApprovedCut,
++    ) -> Result<(GpuLiveTickOutcome, Option<ObservedStockCut>),GameAppShellError> {
++        if self.note87_expiry_flight.is_some() || self.world.tick()!=scope.tick
++            || self.handles.len()!=1 || self.training_sampling.is_none() || self.training_demonstrator.is_some()
++            || self.recorded_pressure_replay_remaining()!=0
++            || self.semantic_prior.as_ref().ok_or_else(fail)?.split_zero_dormant_snapshot(scope.owner.raw()).is_err()
++            || self.cue_latch_observer.is_some() {
++            return Err(fail().into());
++        }
++        #[cfg(feature = "contact211-witness")]
++        if self.contact211_request.is_some() || self.contact211_strict_observer || self.contact211_reference_only {
++            return Err(fail().into());
++        }
++        #[cfg(feature = "contact211-rank32")]
++        if self.contact211_rank32_weights.is_some() { return Err(fail().into()); }
++        #[cfg(feature = "wsp-cue-latch-armed")]
++        if self.wsp_armed.is_some() { return Err(fail().into()); }
++        if let Some(previous)=scope.continuation.as_ref() {
++            if self.handles.get(&scope.owner.raw())!=Some(&previous.exact_handle)
++                || self.world.canonical_signature_digest()?!=previous.settled_world
++                || self.training_sampling.map(|s|s.counter)!=Some(previous.sampler_counter) {
++                return Err(fail().into());
++            }
++        }
++        self.note87_expiry_flight=Some(Flight::new(scope)?);
++        let result=self.tick_outcome();
++        let flight=self.note87_expiry_flight.take().ok_or_else(fail)?;
++        // After an actual committed action, diagnostic mismatch is a separate
++        // result. It must not redirect, retry, or roll back the stock World.
++        result.map(|out|{
++            let observed=matches!(&out,GpuLiveTickOutcome::Progressed(_)).then(||{
++                match flight.settled_acoustic(&self.world) {
++                    Ok((settled_digest,chronology))=>{
++                        let joined_payment=flight.finish(&self.world,&self.last_foundation_training_steps,
++                            self.training_sampling.map(|s|s.counter),settled_digest);
++                        // Keep raw boundary facts even when payment or
++                        // another post-commit condition cannot be proved.
++                        ObservedStockCut{joined_payment,actual_acoustic_chronology:Some(chronology)}
++                    }
++                    Err(error)=>ObservedStockCut{joined_payment:Err(error),actual_acoustic_chronology:None},
++                }
++            });
++            (out,observed)
++        })
++    }
++}
++
++#[cfg(test)]
++mod paid_truth_tests {
++    use super::*;
++
++    #[test]
++    fn signed_motion_requires_granted_paid_success_and_exact_vector(){
++        let pre=Vec3f::new(1.0,0.0,2.0);
++        let post=Vec3f::new(1.0625,0.0,1.96875);
++        let paid=Vec3f::new(0.0625,0.0,-0.03125);
++        assert!(matching_paid_motion(MotorChannel::Locomotion,true,0.08,paid,pre,post));
++        // Real positive Orientation charge cannot pay for zero-charge Locomotion.
++        assert!(!matching_paid_motion(MotorChannel::Orientation,true,0.08,paid,pre,post));
++        assert!(!matching_paid_motion(MotorChannel::Locomotion,true,0.0,paid,pre,post));
++        assert!(!matching_paid_motion(MotorChannel::Locomotion,true,0.08,
++            Vec3f::new(-0.0625,0.0,0.03125),pre,post)); // equal-length full reversal
++        assert!(!matching_paid_motion(MotorChannel::Locomotion,true,0.0,paid,pre,post));
++        assert!(!matching_paid_motion(MotorChannel::Locomotion,true,-0.0,paid,pre,post));
++        assert!(!matching_paid_motion(MotorChannel::Locomotion,true,f32::NAN,paid,pre,post));
++        assert!(!matching_paid_motion(MotorChannel::Locomotion,true,f32::INFINITY,paid,pre,post));
++        assert!(!matching_paid_motion(MotorChannel::Locomotion,false,0.08,paid,pre,post)); // penalty-only
++        assert!(!matching_paid_motion(MotorChannel::Locomotion,true,0.08,Vec3f::new(0.0625,0.0,0.03125),pre,post)); // equal norm, wrong sign
++        assert!(!matching_paid_motion(MotorChannel::Locomotion,true,0.08,Vec3f::new(f32::NAN,0.0,-0.03125),pre,post));
++        assert!(!matching_paid_motion(MotorChannel::Locomotion,true,0.08,Vec3f::ZERO,pre,pre));
++    }
++    #[test]
++    fn native_support_is_required_even_with_exact_positive_paid_motion(){
++        let pre=Vec3f::ZERO;
++        let post=Vec3f::new(0.0625,0.0,0.0);
++        let good_motion=matching_paid_motion(MotorChannel::Locomotion,true,0.08,post,pre,post);
++        assert!(good_motion);
++        let bit=1_u32<<17;
++        assert!(good_motion&&exact_locomotion_support(17,17,bit,0,0));
++        assert!(good_motion&&exact_locomotion_support(17,17,0,17,bit));
++        assert!(!(good_motion&&exact_locomotion_support(17,17,0,17,0))); // both support masks cleared
++        assert!(!(good_motion&&exact_locomotion_support(17,18,bit,17,bit))); // stock selected index swapped
++        assert!(!(good_motion&&exact_locomotion_support(17,17,0,18,bit))); // other representative
++        assert!(!exact_locomotion_support(32,32,u32::MAX,32,u32::MAX));
++    }
++    #[test]
++    fn wrong_track_remains_real_payment_without_named_instruction_credit(){
++        let food=PhysicalTrackingKey([13,17]);
++        let ball=PhysicalTrackingKey([21,31]);
++        let pre=Vec3f::ZERO;
++        let post=Vec3f::new(0.0625,0.0,0.0);
++        let real_payment=matching_paid_motion(MotorChannel::Locomotion,true,0.08,post,pre,post).then_some(ball);
++        assert_eq!(real_payment,Some(ball));
++        assert_eq!(named_grade(Some(food),real_payment),(Some(false),true));
++        assert_eq!(named_grade(Some(food),None),(Some(false),false));
++        assert_eq!(named_grade(Some(ball),real_payment),(Some(true),false));
++        assert_eq!(named_grade(None,real_payment),(None,false)); // true control has no named target
++    }
++}
++
++/// Strict diagnostic ingress for the shared evaluator. A copied observation
++/// remains evidence, not a permission. A separately active owner grant binds it.
++pub(crate) mod retained {
++    use super::*;
++    use serde::{Deserialize,Serialize};
++    use serde_json::{json,Value};
++    use sha2::{Digest,Sha256};
++    use std::{cell::Cell,fs,io::Read,path::Path,time::{SystemTime,UNIX_EPOCH}};
++
++    pub(crate) const SCHEMA:u16=91;
++    pub(crate) const CUTS:usize=3;
++    const APERTURE_CUSTODY_KIND:&str="qualia.saved_life.split_input_independent_custody.v1";
++    const PURPOSE:&str="qualia.saved_life.r44_split_cue_stock_paid_observation.v1";
++    pub(crate) type Error=Box<dyn std::error::Error>;
++    type R<T>=Result<T,Error>;
++
++    #[derive(Clone,Copy,Debug,Deserialize,Serialize,PartialEq,Eq)]
++    #[serde(rename_all="snake_case")]
++    pub(crate) enum Case { Food, Ball, GetOnly, Never }
++    impl Case {
++        fn index(self)->usize {match self {Self::Food=>0,Self::Ball=>1,Self::GetOnly=>2,Self::Never=>3}}
++        fn tokens(self)->&'static [u16] {
++            match self {Self::Food=>&[9,1],Self::Ball=>&[9,14],Self::GetOnly=>&[9],Self::Never=>&[]}
++        }
++    }
++
++    #[derive(Serialize,Deserialize,PartialEq,Eq)]
++    #[serde(deny_unknown_fields)]
++    struct Binding {
++        scope:String,run_id:String,case:Case,owner:u64,opening_tick:u64,
++        ordered_physical_prop_ids:[u64;2],ordered_physical_spawn_keys:[[u64;2];2],
++        actual_source_current_sha256:String,evaluator_sha256:String,boot_id:String,
++        independent_same_elf_ordinary_sha256:String,
++        accepted_no_action_aperture_sha256:String,aperture_artifact_sha256:String,
++        aperture_raw_retention_sha256:String,aperture_independent_custody_sha256:String,
++        expected_source_points_sha256:String,
++        evaluation_nonce:u64,decision_deadline_unix_seconds:u64,finalization_deadline_unix_seconds:u64,
++    }
++    #[derive(Deserialize)]
++    #[serde(deny_unknown_fields)]
++    struct Envelope {schema:u16,scope:String,admission_sha256:String}
++    #[derive(Deserialize)]
++    #[serde(deny_unknown_fields)]
++    struct Admission {schema:String,binding:Binding,independent_grant_sha256:String}
++    #[derive(Deserialize)]
++    #[serde(deny_unknown_fields)]
++    struct Grant {schema:String,binding:Binding}
++
++    // Independent owner-held projection with the exact original separately
++    // checked below. Historical version strings/keys never enter repo source.
++    #[derive(Deserialize)]
++    #[serde(deny_unknown_fields)]
++    struct ApertureCustody {
++        schema:String,original_independent_receipt_schema:String,
++        original_independent_receipt_sha256:String,original_raw_retention_sha256:String,
++        actual_source_current_sha256:String,original_comparator_ordinary_final_sha256:String,
++        owner:u64,opening_tick:u64,
++    }
++    #[derive(Clone,Copy)]
++    struct NativeOpening {
++        owner:OrganismId,tick:Tick,props:[WorldEntityId;2],spawn:[PhysicalTrackingKey;2],
++    }
++    impl NativeOpening {
++        fn checked(b:&Binding)->R<Self>{
++            let (owner,tick)=(OrganismId(b.owner),Tick::new(b.opening_tick));
++            let props=b.ordered_physical_prop_ids.map(WorldEntityId);
++            let spawn=b.ordered_physical_spawn_keys.map(PhysicalTrackingKey);
++            need(b.ordered_physical_prop_ids.iter().all(|v|*v!=0)&&props[0]!=props[1]
++                &&b.ordered_physical_spawn_keys.iter().all(|v|*v!=[0;2])&&spawn[0]!=spawn[1]
++                &&same_native_opening(owner,tick,owner,tick),"untyped or out-of-range opening identity")?;
++            Ok(Self{owner,tick,props,spawn})
++        }
++    }
++    fn same_native_opening(owner:OrganismId,tick:Tick,actual_owner:OrganismId,actual_tick:Tick)->bool{
++        owner.raw()!=0&&tick.raw()!=0&&tick.raw().checked_add(CUTS as u64).is_some()
++            &&owner==actual_owner&&tick==actual_tick
++    }
++
++    #[derive(Serialize)]
++    pub(crate) struct Scope {
++        schema:&'static str,
++        binding:Binding,
++        admission_sha256:String,
++        #[serde(skip)]
++        native:NativeOpening,
++        #[serde(skip)]
++        expected_opening:[u32;16],
++        #[serde(skip)]
++        consumed:Cell<bool>,
++    }
++    fn need(ok:bool,text:&'static str)->R<()> {if ok {Ok(())} else {Err(text.into())}}
++    fn hash(b:&[u8])->String {format!("{:x}",Sha256::digest(b))}
++    fn hex32(x:&str)->R<[u8;32]> {
++        need(x.len()==64&&x.bytes().all(|b|matches!(b,b'0'..=b'9'|b'a'..=b'f')),"invalid private digest")?;
++        let mut y=[0;32];for (i,v) in y.iter_mut().enumerate(){*v=u8::from_str_radix(&x[2*i..2*i+2],16)?;}
++        need(y!=[0;32],"missing private digest")?;
++        Ok(y)
++    }
++    #[cfg(target_os="linux")]
++    fn flat(root:&Path,path:&Path,cap:u64)->R<Vec<u8>> {
++        use std::os::unix::fs::{MetadataExt,OpenOptionsExt};
++        let d=fs::symlink_metadata(root)?;
++        need(root.is_absolute()&&root.canonicalize()?==root&&d.is_dir()&&d.mode()&0o777==0o700
++             && path.parent()==Some(root)&&path.canonicalize()?==path,"expected exact private direct child")?;
++        let seal=|m:&fs::Metadata|(m.dev(),m.ino(),m.uid(),m.mode(),m.nlink(),m.len(),m.mtime(),m.mtime_nsec(),m.ctime(),m.ctime_nsec());
++        let file=fs::OpenOptions::new().read(true).custom_flags(0o404000).open(path)?; // NOFOLLOW | NONBLOCK
++        let m=file.metadata()?;
++        need(m.is_file()&&m.uid()==d.uid()&&m.mode()&0o777==0o400&&m.nlink()==1
++             && m.len()>0&&m.len()<=cap,"expected one bounded owner-only proof file")?;
++        let mut raw=Vec::new();
++        (&file).take(cap+1).read_to_end(&mut raw)?;
++        need(raw.len() as u64==m.len()&&seal(&file.metadata()?)==seal(&m)&&seal(&fs::symlink_metadata(path)?)==seal(&m),
++             "owner proof changed while held")?;
++        Ok(raw)
++    }
++    #[cfg(not(target_os="linux"))]
++    fn flat(_: &Path,_: &Path,_:u64)->R<Vec<u8>> {Err("paid observation Linux owner scope required".into())}
++
++    fn self_binary_sha()->R<String> {
++        let file=fs::File::open("/proc/self/exe")?;
++        let meta=file.metadata()?;
++        need(meta.is_file()&&meta.len()>0&&meta.len()<=128*1024*1024,"unbounded actual executable")?;
++        let mut reader=&file;
++        let mut block=[0;65536];let mut total=0u64;let mut h=Sha256::new();
++        loop {let n=reader.read(&mut block)?;if n==0{break;}total+=n as u64;
++            need(total<=meta.len(),"executing ELF changed while hashing")?;h.update(&block[..n]);}
++        need(total==meta.len()&&file.metadata()?.len()==meta.len(),"actual linked ELF size mismatch")?;
++        Ok(format!("{:x}",h.finalize()))
++    }
++    fn proof(root:&Path,name:&str,cap:u64,sha:&str)->R<Value>{
++        hex32(sha)?;
++        let b=flat(root,&root.join(name),cap)?;
++        need(hash(&b)==sha,"independent or native proof digest changed")?;
++        Ok(serde_json::from_slice(&b)?)
++    }
++    fn no(v:&Value,ks:&[&str])->bool{ks.iter().all(|k|v[*k].as_bool()==Some(false))}
++    fn yes(v:&Value,ks:&[&str])->bool{ks.iter().all(|k|v[*k].as_bool()==Some(true))}
++    fn text_is(v:&Value,w:&str)->bool{v.as_str()==Some(w)}
++
++    /// Independent genuine measured compact rails, not synthesized in World.
++    fn read_rails(z:&Value,points:&str)->R<[[u32;16];4]>{
++        let cut=&z["split_player_zero_aperture"];
++        need(z["status"]=="finished"&&z["stop_reason"]=="restore_only"&&z["control_calls"]==0
++            &&z["captured_decisions"]==0&&z["world_ticks"]==0
++            &&z["split_player_zero_authority"]["retained_original_endpoint_verified"]==true
++            &&no(cut,&["authorizes_paid_arm","scorecard_eligible","device_kernel_or_output_observed"])
++            &&yes(cut,&["counts_unchanged","all_actual_world_gates","exact_four_noun_signs_only",
++                        "true_get_only_and_no_atom_controls","eligible_for_independent_acute_case_review"])
++            &&text_is(&cut["source_points_sha256"],points)&&cut["first_nonpair_input_block_and_word"].is_null(),
++            "original proof was not a true qualifying finished no-action aperture")?;
++        let rows=cut["witnesses"].as_array().ok_or("missing actual four rails")?;
++        need(rows.len()==4,"not four real native no-action cases")?;
++        let mut raw=[[0u32;16];4];
++        for (i,name) in ["GetFoodTwoAtoms","GetBallTwoAtoms","GetOnly","NoAtom"].into_iter().enumerate(){
++            let r=&rows[i];
++            let a=r["actual_wire_heard_bits"].as_array().ok_or("missing native raw rail bits")?;
++            need(r["condition"]==name&&r["same_native_world_and_hearing_guard"]==true&&a.len()==16,"invalid genuine rail shape")?;
++            for (j,v) in a.iter().enumerate(){raw[i][j]=u32::try_from(v.as_u64().ok_or("untyped native rail")?)?;}
++        }
++        let g=raw[0][0]&0x7fff_ffff;let n=raw[0][8]&0x7fff_ffff;
++        let finite=|x|{let f=f32::from_bits(x); f.is_finite()&&(0.02..=0.10).contains(&f)};
++        need(finite(g)&&finite(n)&&n<=g,"invalid common physical aperture gains")?;
++        let bit=|code:u16,j:usize,gain:u32|gain|if code&(1<<j)!=0{0}else{0x8000_0000};
++        for i in 0..8 {
++            need(raw[0][i]==bit(9,i,g)&&raw[1][i]==bit(9,i,g)&&raw[2][i]==bit(9,i,g)
++                &&raw[0][i+8]==bit(1,i,n)&&raw[1][i+8]==bit(14,i,n)&&raw[2][i+8]==0
++                && raw[3][i]==0&&raw[3][i+8]==0,"independently true paired/GET/never-emitted rails differ")?;
++        }
++        Ok(raw)
++    }
++
++    pub(crate) fn resolve(root:&Path,manifest:&Path,bytes:&[u8])->R<Scope>{
++        need(bytes.len()<=8192&&flat(root,manifest,8192)?.as_slice()==bytes,"outer owner manifest changed")?;
++        let e:Envelope=serde_json::from_slice(bytes)?;
++        need(e.schema==SCHEMA&&e.scope==PURPOSE,"not a shared split cue paid observation arm")?;
++        hex32(&e.admission_sha256)?;
++        let raw=flat(root,&root.join("split-cue-paid-admission.v1.json"),8192)?;
++        need(hash(&raw)==e.admission_sha256,"separate owner admission digest mismatch")?;
++        let a:Admission=serde_json::from_slice(&raw)?;
++        let b=a.binding;
++        let native=NativeOpening::checked(&b)?;
++        let now=SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
++        need(a.schema=="qualia.saved_life.split_cue_paid_admission.v1"&&b.scope==PURPOSE
++            && !b.run_id.is_empty()&&b.run_id.len()<=64&&b.run_id.bytes().all(|c|c.is_ascii_alphanumeric()||c==b'-'||c==b'_')
++            && b.evaluation_nonce!=0&&now<b.decision_deadline_unix_seconds
++            &&b.decision_deadline_unix_seconds<=b.finalization_deadline_unix_seconds
++            &&b.finalization_deadline_unix_seconds<=now.saturating_add(600)
++            &&b.finalization_deadline_unix_seconds<=b.decision_deadline_unix_seconds.saturating_add(120)
++            &&b.boot_id==fs::read_to_string("/proc/sys/kernel/random/boot_id")?.trim(),
++            "wrong physical retained case, boot or new absolute clock")?;
++        for x in [&b.actual_source_current_sha256,&b.evaluator_sha256,&b.aperture_artifact_sha256,&b.expected_source_points_sha256,
++                  &a.independent_grant_sha256]{hex32(x)?;}
++        need(self_binary_sha()?==b.evaluator_sha256,"actual executing binary not approved for this arm")?;
++        let g=flat(root,&root.join("split-cue-paid-independent-grant.v1.json"),8192)?;
++        need(hash(&g)==a.independent_grant_sha256,"private independent paid grant mismatch")?;
++        let g:Grant=serde_json::from_slice(&g)?;
++        need(g.schema=="qualia.saved_life.split_cue_paid_independent_grant.v1"&&g.binding==b,
++            "this grant and this private paid science arm differ")?;
++        let z=proof(root,"split-cue-paid-current-elf-ordinary.v1.json",65536,&b.independent_same_elf_ordinary_sha256)?;
++        need(z["schema"]=="qualia.private.schema16.independent_same_elf_ordinary_zero_accepted.v1"
++            && text_is(&z["evaluator_sha256"],&b.evaluator_sha256)&&text_is(&z["current_sha256"],&b.actual_source_current_sha256)
++            &&text_is(&z["boot_id"],&b.boot_id)&&z["fixed_applied_pressure_ns"]==0&&z["counts"]==json!([0,0,0])
++            &&z["organism_id"]==native.owner.raw()&&z["start_world_tick"]==native.tick.raw()
++            &&z["final_world_tick"]==native.tick.raw()
++            && yes(&z,&["independently_accepted","actual_exit0_clean_group_reap_and_fence_release",
++             "actual_inherited_locked_ofd","independent_source_to_portable_full_actor_value_adam_equal","semantic_prior_off"])
++            && no(&z,&["authorizes_next","scorecard_eligible","cue_or_edit_present"]),
++            "actual new same-ELF ordinary 0/0 is missing")?;
++        let custody:ApertureCustody=serde_json::from_value(proof(root,
++            "split-cue-paid-independent-aperture-custody.v1.json",8192,&b.aperture_independent_custody_sha256)?)?;
++        hex32(&custody.original_comparator_ordinary_final_sha256)?;
++        need(custody.schema==APERTURE_CUSTODY_KIND
++            &&!custody.original_independent_receipt_schema.is_empty()&&custody.original_independent_receipt_schema.len()<=128
++            &&custody.original_independent_receipt_sha256==b.accepted_no_action_aperture_sha256
++            &&custody.original_raw_retention_sha256==b.aperture_raw_retention_sha256
++            &&custody.actual_source_current_sha256==b.actual_source_current_sha256
++            &&same_native_opening(native.owner,native.tick,OrganismId(custody.owner),Tick::new(custody.opening_tick)),
++            "independently issued aperture custody does not bind this owner and opening")?;
++        let p=proof(root,"split-cue-paid-accepted-aperture.v1.json",65536,&b.accepted_no_action_aperture_sha256)?;
++        need(text_is(&p["schema"],&custody.original_independent_receipt_schema)
++            &&text_is(&p["frozen_source_sha256"],&b.actual_source_current_sha256)
++            &&text_is(&p["keeper_evaluator_sha256"],&b.aperture_artifact_sha256)
++            &&p["actual_world_tick"]==native.tick.raw()&&p["actual_native_no_action_counts"]==json!([0,0,0])
++            &&text_is(&p["strict_final_raw_sha256"],&custody.original_comparator_ordinary_final_sha256)
++            &&text_is(&p["actual_native_files"]["retention.json"],&b.aperture_raw_retention_sha256)
++            &&yes(&p,&["scope_process_clean_exit0_and_reap_and_fence_release","full_reported_block_comparison_is_producer_only",
++                         "same_mature_actor_value_adam_and_sampler_state"])
++            &&no(&p,&["device_kernel_or_output_observed","behavior_or_paid_effect_measured","authorizes_paid_arm",
++                      "authorizes_next","external_full_payload_memcmp_reproduced","scorecard_eligible"]),
++            "admitted auxiliary evidence was not a real independently measured aperture on this mature source")?;
++        let raw=proof(root,"split-cue-paid-original-aperture-retention.v1.json",4*1024*1024,&b.aperture_raw_retention_sha256)?;
++        need(text_is(&raw["source_sha256"],&b.actual_source_current_sha256)&&raw["organism_id"]==native.owner.raw()
++            &&raw["source_world_tick"]==native.tick.raw()&&p["strict_final_raw_sha256"]==raw["final_endpoint"]["sha256"],
++            "actual aperture raw retention and independent source/final do not join")?;
++        let expected_opening=read_rails(&raw,&b.expected_source_points_sha256)?[b.case.index()];
++        Ok(Scope{schema:PURPOSE,binding:b,native,admission_sha256:e.admission_sha256,expected_opening,consumed:Cell::new(false)})
++    }
++
++    impl Scope {
++        pub(crate) fn case(&self)->Case {self.binding.case}
++        pub(crate) fn owner(&self)->u64 {self.native.owner.raw()}
++        pub(crate) fn opening_tick(&self)->Tick {self.native.tick}
++        pub(crate) fn ordered_props(&self)->[WorldEntityId;2] {self.native.props}
++        pub(crate) fn verify_actual_world(&self,world:&HeadlessWorld,actual_owner:OrganismId)->R<()>{
++            let n=self.native;
++            need(same_native_opening(n.owner,n.tick,actual_owner,world.tick()),
++                "actual copied World belongs to a different owner or opening")?;
++            need(world.organism_registry().get(n.owner).is_some_and(|r|r.lifecycle().is_alive()
++                &&world.entity(r.world_entity_id()).is_some_and(|e|e.organism_id==Some(n.owner))),
++                "actual restored living owner is not physically registered")?;
++            let kinds=[alife_world::WorldObjectKind::Food,alife_world::WorldObjectKind::Ball];
++            need(n.props.iter().zip(n.spawn).zip(kinds).all(|((p,key),kind)|world.entity(*p).is_some_and(|o|
++                o.kind==kind&&o.tracking_key==key&&!o.consumed&&o.carried_by.is_none()&&!o.activity_hold
++                &&world.player_held_object()!=Some(*p))),
++                "actual ordered physical objects do not match independent opened custody")
++        }
++        pub(crate) fn nonce(&self)->u64 {self.binding.evaluation_nonce}
++        pub(crate) fn run_id(&self)->&str {&self.binding.run_id}
++        pub(crate) fn deadline(&self)->u64 {self.binding.decision_deadline_unix_seconds}
++        pub(crate) fn finalization(&self)->u64 {self.binding.finalization_deadline_unix_seconds}
++        pub(crate) fn source(&self)->&str {&self.binding.actual_source_current_sha256}
++        pub(crate) fn points(&self)->&str {&self.binding.expected_source_points_sha256}
++
++        // Only the retained caller passes a stock frame/ingress already produced
++        // from a separate throwaway clone of this exact unmodified opening.
++        pub(crate) fn take_initial_after_native_preflight(
++            &self,world:&HeadlessWorld,frame:&PerceptionFrame,raw:&[u32],
++            props:[WorldEntityId;2],actual_loaded_source:&str,
++        )->R<ApprovedCut>{
++            need(!self.consumed.replace(true),"this private opening was already consumed")?;
++            let owner=self.native.owner;let tick=world.tick();
++            self.verify_actual_world(world,frame.organism_id())?;
++            need(frame.tick()==tick&&props==self.native.props
++                &&actual_loaded_source==self.source()&&raw==&self.expected_opening[..],
++                "native live opening does not reproduce independent same-source no-action rails")?;
++            let a=world.audible_utterances();
++            need(a.iter().flat_map(|v|v.tokens.iter().map(|t|t.raw())).eq(self.case().tokens().iter().copied()),
++                "actual native attached opening ordered words differ from proved applied cue")?;
++            let r=world.organism_registry().get(owner).ok_or("missing living restored actor")?;
++            let actor=r.world_entity_id();
++            // Already matched against the actual restored and staged objects.
++            let cohort=self.native.spawn;
++            let intended_transfer_target=match self.case(){Case::Food=>Some(cohort[0]),Case::Ball=>Some(cohort[1]),_=>None};
++            Ok(ApprovedCut {case_sha256:hex32(&self.admission_sha256)?,
++                lineage_current_sha256:hex32(self.source())?,actual_source_sha256:hex32(actual_loaded_source)?,
++                accepted_opening_sha256:hex32(&self.binding.accepted_no_action_aperture_sha256)?,
++                owner,tick,opening_tick:tick,actor,cohort,intended_transfer_target,opening_matched_rails:self.expected_opening,atoms:a,continuation:None})
++        }
++    }
++
++    #[cfg(test)]
++    #[test]
++    fn protects_actual_opening_identity_without_a_baked_owner_or_tick(){
++        let owner=OrganismId(73);
++        let other=OrganismId(74);
++        let tick=Tick::new(113);
++        assert!(same_native_opening(owner,tick,owner,tick));
++        assert!(!same_native_opening(owner,tick,other,tick));
++        assert!(!same_native_opening(owner,tick,owner,Tick::new(114)));
++        assert!(!same_native_opening(OrganismId(0),tick,OrganismId(0),tick));
++        assert!(!same_native_opening(owner,Tick::new(u64::MAX),owner,Tick::new(u64::MAX)));
++    }
++
++    pub(crate) fn emit_private_row(o:Observation)->R<(Option<ApprovedCut>,Value)>{
++        let row=json!({"schema":1,"actual_finalized_hearing_rails":o.actual_finalized_hearing_rails,
++            "opening_matches_accepted_real_rails":o.live_opening_matches_independent_rails,
++            "true_prior_atom_expired":o.true_prior_atom_expired,"never_emitted_atom":o.never_emitted,
++            "actual_dispatch_generation":o.actual_dispatch_generation,"actual_weight_generation":o.actual_weight_generation,
++            "actual_frame":o.actual_frame,"actual_owner":o.owner.raw(),"actual_tick":o.tick.raw(),
++            "case_binding_digest":o.case_sha256,"actual_source_digest":o.actual_source_sha256,
++            "accepted_opening_digest":o.accepted_opening_sha256,"actual_paid_101_target":o.paid_target,
++            "intended_named_target_post_action_only":o.intended_post_action_label,
++            "actual_paid_101_matches_instruction":o.reproduced_named_instruction,
++            "genuine_paid_wrong_target":o.genuine_paid_wrong_target,
++            "actual_two_native_101_offers":o.native_101_offers,
++            "actual_pre_position_bits":o.pre_position_bits,"actual_settled_position_bits":o.settled_position_bits,
++            "measured_body_displacement_m":o.measured_body_displacement_m,"measured_named_closure_m":o.measured_named_closure_m,
++            "actual_locomotion_execution_primitive_target_success_cost_vector":o.locomotion_execution,
++            "sampled_locomotion_index":o.sampled_locomotion_index,"actual_locomotion_mask":o.actual_locomotion_mask,
++            "actual_representative_index":o.actual_representative_index,"actual_representative_mask":o.actual_representative_mask,
++            "exact_charged_energy_and_signed_motion_bits":o.exact_paid_energy_cost_and_motion,
++            "eligible_paid_101":o.paid_target.is_some(),"full_uploaded_numeric_ingredients_compared":false,
++            "neural_hinge_or_causal_memory_proved":false,"scorecard_eligible":false,"authorizes_next":false});
++        Ok((o.next_cut,row))
++    }
++}
+diff --git a/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/note87_zero_player_fixture.rs b/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/note87_zero_player_fixture.rs
+--- a/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/note87_zero_player_fixture.rs
++++ b/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/note87_zero_player_fixture.rs
+@@ -78,3 +78,9 @@
+ ) -> Result<StagedTwoAtomProbe> {
+-    let mut s=build_fixed_fixture_v1(source,recipe.owner,FixtureLayoutV1::A)?;
++    let s=build_fixed_fixture_v1(source,recipe.owner,FixtureLayoutV1::A)?;
++    create_staged_opening(source,s,recipe,stimulus)
++}
++pub(super) fn create_staged_opening(
++    source:&HeadlessWorld,mut s:super::wsp_out_of_reach_fixture::StagedFixtureV1,
++    recipe:IndependentStimulusPlan,stimulus:ActualStimulus,
++) -> Result<StagedTwoAtomProbe> {
+     let tick=s.world.tick();
+diff --git a/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/wsp_out_of_reach_fixture.rs b/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/wsp_out_of_reach_fixture.rs
+--- a/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/wsp_out_of_reach_fixture.rs
++++ b/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/wsp_out_of_reach_fixture.rs
+@@ -127,2 +127,14 @@
+     stage_geometry(world, owner, layout, [FOOD, BALL])
++}
++
++/// Uses the same exact physical setup for an independently admitted opening.
++/// The retained scope already verified the actor and born physical object keys.
++#[cfg(all(feature="r44-split-zero-preflight",feature="wsp-cue-latch-observer"))]
++pub(super) fn build_admitted_fixture_v1(
++    world:&HeadlessWorld,owner:OrganismId,opening:Tick,props:[WorldEntityId;2],
++)->Result<StagedFixtureV1>{
++    if owner.raw()==0 || world.tick()!=opening || props[0]==props[1] {
++        return Err("typed retained fixture opening, owner or objects do not match".into());
++    }
++    stage_geometry(world,owner,FixtureLayoutV1::A,props)
+ }
+@@ -312,2 +324,16 @@
+     }
+-}
++
++    #[cfg(all(feature="r44-split-zero-preflight",feature="wsp-cue-latch-observer"))]
++    #[test]
++    fn admitted_geometry_is_the_same_real_builder_without_baked_case_identity() {
++        let (world, ids)=native_world();
++        let tick=world.tick();
++        let before=world.canonical_signature_digest().unwrap();
++        assert!(build_admitted_fixture_v1(&world,OWNER,tick,ids).is_ok());
++        assert!(build_admitted_fixture_v1(&world,OWNER,Tick::new(tick.raw()+1),ids).is_err());
++        assert!(build_admitted_fixture_v1(&world,OrganismId(73),tick,ids).is_err());
++        assert!(build_admitted_fixture_v1(&world,OWNER,tick,[ids[1],ids[0]]).is_err());
++        assert!(build_admitted_fixture_v1(&world,OWNER,tick,[ids[0],ids[0]]).is_err());
++        assert_eq!(world.canonical_signature_digest().unwrap(),before);
++    }
++}

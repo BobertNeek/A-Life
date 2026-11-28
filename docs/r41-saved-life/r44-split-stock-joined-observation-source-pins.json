@@ -1,0 +1,51 @@
+{
+  "schema": "qualia.r44.split_stock_joined_observation.source_only.v1",
+  "parent": "d33109871ec469f815332d960cfa4ac15eeacd94",
+  "tree": "5c863764b6f9eb570eb7eec59f950431378ecdb9",
+  "compiled_parent_manifest_sha256": "6a6c5643a3dfcaf9b7eb62f027cb1fab1d51280e91b9bf9de0aecf5172b74edd",
+  "forward_sha256": "345467aeb9105d2a37b8f3b7b97b3c77c74bfca6108d590051d2c7e662c3a527",
+  "includes_private_case_data": false,
+  "authorizes_native": false,
+  "touched": [
+    {
+      "path": "crates/alife_game_app/src/gpu_live_runtime.rs",
+      "before": "6f627e93c146b693d149480784d99d166b8bf7c823adce5b6cca726acaa518ee",
+      "after": "8b6bd604b9457b62f4771bd6d06a01f7f62f66464e9d44fbe6c533e7fafefc60"
+    },
+    {
+      "path": "crates/alife_game_app/src/gpu_live_runtime/staged_tick.rs",
+      "before": "229b7a6da60675ff723df2140a06aa519d0704ba20671f0fa36e13848e0e56bc",
+      "after": "081b59de5dc09f1b6279555451286b2ed70997cdeff9303eca0f2e9bc805dad5"
+    },
+    {
+      "path": "crates/alife_game_app/src/foundation_training_cycle/saved_life_retention.rs",
+      "before": "42fe21832c04ea6b00258dfda844ea9ce22e531f4915ca1e1ce993a3d461a729",
+      "after": "6a8f3dff35b60705706ec7039f278a435d59ef43f2f5212dfd251f44eaf85868"
+    },
+    {
+      "path": "crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/experiments.rs",
+      "before": "87ee8105d72574635ad7b33de918a2508e4e59562cbc24ea9e953d1f20c01429",
+      "after": "aeb56d35b76e66d476c8e90f8198b6869e5d368cc2de12be23c7ba3ded5e0d49"
+    },
+    {
+      "path": "crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/note87_zero_scope.rs",
+      "before": "8804c52ae90f437df011fa6d9933b77da67180e2fa7419a4d01c38c7a71e41ad",
+      "after": "a2b4a9fb5b2df6fb051b335f60e5f998e2335a7370b75d491c208da0beebdeb8"
+    },
+    {
+      "path": "crates/alife_game_app/src/gpu_live_runtime/note87_expiry_paid_observer.rs",
+      "before": null,
+      "after": "399762327ff37672c88fc0d734ecc87d6658b7dd365b3952e0730d536f26b1a3"
+    },
+    {
+      "path": "crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/note87_zero_player_fixture.rs",
+      "before": "e88fb1ba792835c55cb24514b4a1d51385e8e630bde7e7ae3234f29cde50b911",
+      "after": "e7cba26f66fa5fe7c765b5823405d609493a2280e22c395cda5c2c981446f79b"
+    },
+    {
+      "path": "crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/wsp_out_of_reach_fixture.rs",
+      "before": "d6623b5284629f65ae7f35f36c8d55e3f98838cf257c057ff49fc0b85a26bfee",
+      "after": "82a76d2e7a2e5152a1cccc1ff8345a580a1932af0061275de55f46a911169acb"
+    }
+  ]
+}
