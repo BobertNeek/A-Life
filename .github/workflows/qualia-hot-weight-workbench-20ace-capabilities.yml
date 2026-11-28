@@ -1,0 +1,217 @@
+name: Qualia exact Hot Weight Workbench qualification
+
+on:
+  push:
+    branches: [bob/qualia-hot-workbench-20ace-capabilities-20261128]
+    paths: [.github/workflows/qualia-hot-weight-workbench-20ace-capabilities.yml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qualia-hot-workbench-20ace-qualification
+  cancel-in-progress: false
+
+jobs:
+  exact-workbench:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    defaults:
+      run:
+        shell: bash
+    env:
+      EXACT_SOURCE: 20ace8af0ce566bfa2bd55d33ddd8b40401f817e
+      EXACT_SOURCE_TREE: 86d6841a6ab9cbf7aed50e9a8317140ebb58f9ff
+      EXACT_LOCK_BLOB: a2879b5de049e83c92aea378be1461b9887c5487
+      QUAL_BRANCH: bob/qualia-hot-workbench-20ace-capabilities-20261128
+      QUAL_LEAF: .github/workflows/qualia-hot-weight-workbench-20ace-capabilities.yml
+      RUST_TOOLCHAIN: 1.100.0
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      RUST_TEST_THREADS: '1'
+      RUST_MIN_STACK: '33554432'
+      LP_NUM_THREADS: '2'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify one workflow-only child and detach to the exact producer
+        run: |
+          set -euo pipefail
+          test "$GITHUB_EVENT_NAME" = push
+          test "$GITHUB_REF" = "refs/heads/$QUAL_BRANCH"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = "$EXACT_SOURCE"
+          test "$(git rev-parse "$EXACT_SOURCE^{tree}")" = "$EXACT_SOURCE_TREE"
+          test "$(git diff-tree --no-commit-id --name-status -r HEAD)" = "$(printf 'A\t%s' "$QUAL_LEAF")"
+          git checkout --detach "$EXACT_SOURCE"
+          test "$(git rev-parse HEAD)" = "$EXACT_SOURCE"
+          test "$(git hash-object -- Cargo.lock)" = "$EXACT_LOCK_BLOB"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          test "$(git hash-object -- crates/alife_game_app/src/bin/hot_weight_workbench.rs)" = 8677e6863237dfe81061d30d47524dc8411cfaa0
+          test "$(git hash-object -- crates/alife_game_app/src/hot_weight_workbench/tests.rs)" = 7503db91e88fc063696960b9fcb9d221b9bf55f2
+          test "$(git hash-object -- crates/alife_game_app/src/hot_weight_workbench/protocol.rs)" = 1f0baa3c9bf4347090193f1eb2b70945a8d0c6bc
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: '1.100.0'
+      - name: Install signed Ubuntu software Vulkan dependencies
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          . /etc/os-release
+          test "$ID" = ubuntu
+          test "$VERSION_CODENAME" = noble
+          key=/usr/share/keyrings/ubuntu-archive-keyring.gpg
+          test -r "$key"
+          sources="$RUNNER_TEMP/qualia-hot-workbench-ubuntu.list"
+          printf '%s\n' \
+            "deb [signed-by=$key] https://archive.ubuntu.com/ubuntu noble main universe" \
+            "deb [signed-by=$key] https://archive.ubuntu.com/ubuntu noble-updates main universe" \
+            "deb [signed-by=$key] https://security.ubuntu.com/ubuntu noble-security main universe" > "$sources"
+          args=(-o "Dir::Etc::sourcelist=$sources" -o 'Dir::Etc::sourceparts=-'
+                -o 'Acquire::https::Timeout=20' -o 'Acquire::Retries=2' -o 'APT::Update::Error-Mode=any')
+          sudo apt-get "${args[@]}" update
+          sudo apt-get "${args[@]}" install --no-install-recommends -y libvulkan1 mesa-vulkan-drivers
+          dpkg-query -W libvulkan1 mesa-vulkan-drivers
+      - name: Build exact release CLI, check actual capabilities, run genuine existing synthetic Vulkan fixture
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/qualia-workbench-20ace"
+          install -d -m 700 "$root" "$root/target" "$root/xdg" "$root/tmp" "$root/egress"
+          export CARGO_TARGET_DIR="$root/target"
+          export TMPDIR="$root/tmp"
+          export XDG_RUNTIME_DIR="$root/xdg"
+          target_free() { df -PB1 "$CARGO_TARGET_DIR" | awk 'NR==2 {print $4}'; }
+          memory_free() { awk '/^MemAvailable:/ {print $2}' /proc/meminfo; }
+          resource_gate() {
+            local disk ram
+            disk="$(target_free)"; ram="$(memory_free)"
+            [[ "$disk" =~ ^[0-9]+$ && "$ram" =~ ^[0-9]+$ ]]
+            (( disk >= $1 && ram >= $2 ))
+          }
+          resource_gate 8589934592 3145728
+          v="$(rustc +"$RUST_TOOLCHAIN" -vV)"
+          grep -Fqx 'commit-hash: 0ef1bc386059596dada8fb65b50425aab2ea637a' <<< "$v"
+          grep -Fqx 'host: x86_64-unknown-linux-gnu' <<< "$v"
+          printf '%s\n' "$v"
+          printf 'phase=preflight project_free_bytes=%s host_mem_available_kib=%s\n' "$(target_free)" "$(memory_free)"
+          # Keep the process group bounded independently of runner job timeout.
+          watched() {
+            local limit="$1"; shift
+            setsid timeout --signal=TERM --kill-after=10s "$limit" "$@" &
+            local pg=$! rc
+            trap 'kill -TERM -- "-$pg" 2>/dev/null || true' INT TERM
+            while kill -0 "$pg" 2>/dev/null; do
+              if ! resource_gate 4294967296 1048576; then
+                printf 'disk/RAM hold; project_free_bytes=%s host_mem_available_kib=%s\n' "$(target_free)" "$(memory_free)" >&2
+                kill -TERM -- "-$pg" 2>/dev/null || kill -TERM "$pg" 2>/dev/null || true
+                sleep 3
+                kill -KILL -- "-$pg" 2>/dev/null || true
+                wait "$pg" || true
+                return 75
+              fi
+              sleep 2
+            done
+            if wait "$pg"; then rc=0; else rc=$?; fi
+            trap - INT TERM
+            resource_gate 4294967296 1048576
+            return "$rc"
+          }
+          watched 23m cargo +"$RUST_TOOLCHAIN" build --locked --release -p alife_game_app --features hot-weight-workbench --bin hot_weight_workbench
+          bin="$CARGO_TARGET_DIR/release/hot_weight_workbench"
+          test -x "$bin"
+          readelf -W -h "$bin" > "$root/elf-header.txt"
+          test "$(stat -c '%s' "$bin")" -le 134217728
+          cp -- "$bin" "$root/egress/hot_weight_workbench"
+          cmp -- "$bin" "$root/egress/hot_weight_workbench"
+          # No selected ICD, game setup, checkpoint, or native device in the CLI probe.
+          env -u VK_DRIVER_FILES -u VK_ICD_FILENAMES -u ALIFE_GPU_BACKEND \
+            timeout --kill-after=2s 15s "$root/egress/hot_weight_workbench" --capabilities > "$root/egress/capabilities.json"
+          python3 -B - "$root/egress/capabilities.json" <<'PY'
+          import json, pathlib, sys
+          p = pathlib.Path(sys.argv[1])
+          raw = p.read_bytes()
+          assert len(raw) <= 4096 and raw.endswith(b'\n') and raw.count(b'\n') == 1
+          expected = {
+              "protocol_schema": 1, "brain_class": "n2048",
+              "marked_same_individual_only": True, "awake_continuous_wake_only": True,
+              "dormant_prior_only": True, "default_controlled_gpu_time_ns": "1000000",
+              "supported_ops": ["capabilities", "load_checkpoint", "recover_backend", "list_synapses",
+                                "capture_cut", "patch_weights", "reset_weights", "evaluate",
+                                "export_recipe", "export_checkpoint", "shutdown"],
+              "limits": {"max_line_bytes": 16777216, "max_response_bytes": 16777216,
+                         "max_request_id_bytes": 256, "max_suite_rooms": 64, "max_parallel_slots": 64,
+                         "max_edits": 32768, "max_decisions": 256, "max_world_ticks": 8192,
+                         "max_pre_step_ticks": 256, "max_cuts_per_session": 16,
+                         "max_vram_snapshot_cache_bytes": "536870912"},
+          }
+          got = json.loads(raw)
+          assert got == expected
+          assert type(got["protocol_schema"]) is int
+          assert all(got[k] is True for k in ("marked_same_individual_only", "awake_continuous_wake_only", "dormant_prior_only"))
+          print("EXACT WORKBENCH CAPABILITIES PASS:", raw.decode().strip())
+          PY
+          shopt -s nullglob
+          icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+          test "${#icds[@]}" -eq 1
+          test -f "${icds[0]}"
+          export VK_DRIVER_FILES="${icds[0]}"
+          export VK_ICD_FILENAMES="${icds[0]}"
+          export ALIFE_GPU_BACKEND=vulkan
+          test_name=hot_weight_workbench::tests::hot_weight_workbench_software_vulkan_daemon_round_trip
+          # Test harness uses its own untouched generated fixture. Never pass a real checkpoint.
+          watched 23m cargo +"$RUST_TOOLCHAIN" test --locked --release -p alife_game_app --features hot-weight-workbench,gpu-tests --lib "$test_name" -- --exact --nocapture --test-threads=1 2>&1 | tee "$root/software-vulkan-fixture.log"
+          log="$root/software-vulkan-fixture.log"
+          test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log")" -eq 1
+          grep -Fq "test $test_name" "$log"
+          if grep -Fq 'software Vulkan fixture unavailable:' "$log"; then
+            echo 'software Vulkan fixture skipped; qualification failed' >&2
+            exit 1
+          fi
+          test "$(git rev-parse HEAD)" = "$EXACT_SOURCE"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$EXACT_SOURCE_TREE"
+          test "$(git hash-object -- Cargo.lock)" = "$EXACT_LOCK_BLOB"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          resource_gate 4294967296 1048576
+          printf '%s\n' "$v" > "$root/rustc.txt"
+          dpkg-query -W libvulkan1 mesa-vulkan-drivers > "$root/software-packages.txt"
+          export PROOF_ROOT="$root" PROOF_TEST="$test_name" PROOF_FREE="$(target_free)" PROOF_MEM="$(memory_free)"
+          python3 -B - <<'PY'
+          import hashlib, json, os, pathlib
+          e = os.environ
+          root = pathlib.Path(e["PROOF_ROOT"])
+          out = root / "egress"
+          def sha(p):
+              with p.open("rb") as f:
+                  return hashlib.file_digest(f, "sha256").hexdigest()
+          proof = dict(
+              schema="qualia.public.hot_weight_workbench_source_qualification.v1",
+              source=e["EXACT_SOURCE"], source_tree=e["EXACT_SOURCE_TREE"],
+              lock_git_blob=e["EXACT_LOCK_BLOB"], workflow_child=e["GITHUB_SHA"],
+              run_id=e["GITHUB_RUN_ID"], run_attempt=e["GITHUB_RUN_ATTEMPT"],
+              rustc=(root/"rustc.txt").read_text().splitlines(), release=True,
+              release_elf_bytes=(out/"hot_weight_workbench").stat().st_size,
+              release_elf_sha256=sha(out/"hot_weight_workbench"),
+              capabilities_sha256=sha(out/"capabilities.json"), capabilities_executed=True,
+              fixture=e["PROOF_TEST"], fixture_log_sha256=sha(root/"software-vulkan-fixture.log"),
+              fixture_synthetic=True, fixture_assertions_completed_no_skip=True,
+              software_driver=(root/"software-packages.txt").read_text().splitlines(),
+              driver_icd_sha256=sha(pathlib.Path(e["VK_DRIVER_FILES"])),
+              post_disk_free_bytes=int(e["PROOF_FREE"]), post_memory_available_kib=int(e["PROOF_MEM"]),
+              physical_gpu_qualified=False, r44_qualified=False, research_edit_qualified=False,
+              source_private_inputs_or_outputs_absent=True,
+          )
+          p = out/"QUALIFICATION.json"
+          p.write_text(json.dumps(proof, sort_keys=True, indent=2)+"\n")
+          names = ("QUALIFICATION.json", "capabilities.json", "hot_weight_workbench")
+          (out/"SHA256SUMS").write_text("".join(f"{sha(out/x)}  {x}\n" for x in names))
+          assert {x.name for x in out.iterdir()} == set(names) | {"SHA256SUMS"}
+          print(p.read_text(), end="")
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qualia-hot-weight-workbench-20ace8af-native-qualification
+          path: ${{ runner.temp }}/qualia-workbench-20ace/egress
+          if-no-files-found: error
+          retention-days: 2
