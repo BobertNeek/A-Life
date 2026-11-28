@@ -669,7 +669,10 @@ pub struct DecisionSnapshot {
     pub prediction_target: Option<PredictionTargetReceipt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cognitive_work: Option<CognitiveWorkReceipt>,
-    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "reject_workbench_seal")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "reject_workbench_seal"
+    )]
     workbench_row_seal: Option<WorkbenchDecisionRowSeal>,
 }
 

@@ -477,6 +477,7 @@ impl Session {
             || cold_gpu.topology.v11_checkpoint != expected_v11
             || !banks_equal(&self.base_cut, &cold_gpu)
             || cold_room.sampling != self.base_room.sampling
+            || cold_room.private_prior_resume != self.base_room.private_prior_resume
         {
             return Err(Error::source(
                 "independent restore changed policy, topology, banks or sampling",

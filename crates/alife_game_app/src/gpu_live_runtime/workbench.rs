@@ -17,6 +17,7 @@ pub(crate) struct WorkbenchRoom {
     residents: BTreeMap<u64, ResidentCognition>,
     memory: MemorySidecarState,
     topology: TopologySidecar,
+    pub private_prior_resume: Option<Vec<u8>>,
 }
 
 pub(crate) struct DecisionEvidenceRow {
@@ -77,7 +78,14 @@ impl GpuLiveBrainRuntime {
         let gpu = self
             .backend
             .capture_portable_typed_cut_from_production(handle, self.world.tick())?;
+        let private_prior_resume = self
+            .semantic_prior
+            .as_ref()
+            .map(|prior| prior.snapshot(raw))
+            .transpose()?
+            .flatten();
         let room = WorkbenchRoom {
+            private_prior_resume,
             world: self.world.clone(),
             actor,
             sampling: self.training_sampling.ok_or("training sampler missing")?,
@@ -667,6 +675,7 @@ impl WorkbenchRoom {
             && self.world.object_snapshots() == other.world.object_snapshots()
             && serde_json::to_vec(&actor(self))? == serde_json::to_vec(&actor(other))?
             && speech(self) == speech(other)
+            && self.private_prior_resume == other.private_prior_resume
             && self.parity_sidecars()? == other.parity_sidecars()?)
     }
 }

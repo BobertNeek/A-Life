@@ -234,6 +234,7 @@ impl RuntimeSemanticPrior {
             dropout_seed: None,
             metrics: SemanticPriorMetrics {
                 backend: "off".into(),
+                provider_identity: "off".into(),
                 ..Default::default()
             },
         }
