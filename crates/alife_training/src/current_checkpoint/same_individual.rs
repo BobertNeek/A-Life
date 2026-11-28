@@ -273,12 +273,15 @@ impl SameIndividualCurrentV1 {
         if self.counting_scope != "retained-same-individual-ppo-since-first-tag"
             || self.schema != 1
             || !(self.kind == "same-individual-ppo-v1"
-                || self.kind == "same-individual-direct-weights-v1")
-            || (self.kind == "same-individual-direct-weights-v1"
-                && (p.completed_updates != 0
-                    || p.trained_rows != 0
-                    || p.world_tick != p.session_start_world_tick
-                    || current.handoff.value.optimizer_step != self.baseline_value_optimizer_step))
+                || self.kind == "same-individual-direct-weights-v1"
+                || self.kind == "same-individual-workbench-calibration-v1")
+            || (matches!(
+                self.kind.as_str(),
+                "same-individual-direct-weights-v1" | "same-individual-workbench-calibration-v1"
+            ) && (p.completed_updates != 0
+                || p.trained_rows != 0
+                || p.world_tick != p.session_start_world_tick
+                || current.handoff.value.optimizer_step != self.baseline_value_optimizer_step))
             || current.handoff.continuation != FoundationContinuationKindV1::SameIndividual
             || p.session_nonce == 0
             || p.session_nonce == current.seed
@@ -396,6 +399,107 @@ impl CurrentTrainingCheckpointV1 {
         Ok(next)
     }
 
+    /// Device-independent admission for calibration of marked, retained lives.
+    pub fn require_workbench_calibratable(&self) -> Result<()> {
+        self.validate()?;
+        self.require_living_continuation()?;
+        let tag = self
+            .same_individual
+            .as_ref()
+            .ok_or("workbench requires marked same-individual state")?;
+        let life = self
+            .life
+            .as_ref()
+            .ok_or("workbench requires private life")?;
+        let inputs = &self.handoff.compiler_inputs;
+        if self.handoff.policy_version == 0
+            || inputs.n2048_candidate_asset().is_none()
+            || inputs.live_policy().map(|marker| marker.policy_version)
+                != Some(self.handoff.policy_version)
+        {
+            return Err("workbench requires a marked N2048 live policy".into());
+        }
+        if let Some(origin) = &self.training_attempt_origin {
+            let nonce = origin.attempt_nonce;
+            if !self.seeds.contains(nonce)
+                || self
+                    .seeds
+                    .pending_range
+                    .is_some_and(|[a, b]| a <= nonce && nonce <= b)
+            {
+                return Err("workbench requires a consumed training attempt".into());
+            }
+        }
+        if self.new_life_origin.is_some()
+            && (tag.total_completed_updates == 0
+                || alife_world::PortableSaveFile::from_json_str(&life.world_json)?
+                    .world
+                    .tick
+                    .raw()
+                    == 0)
+        {
+            return Err("workbench requires a trained continuation of new life".into());
+        }
+        Ok(())
+    }
+
+    /// Genetic calibration preserves the retained private life and every PPO optimizer coordinate.
+    #[allow(clippy::too_many_arguments)]
+    pub fn same_individual_workbench_calibration_successor(
+        &self,
+        baseline_bytes: &[u8],
+        handoff: FoundationTrainingHandoffV1,
+        life: CurrentLifeCheckpointV1,
+        progress: SameIndividualProgressV1,
+        seeds: CheckpointSeedsV1,
+        allow_branch_only_without_weight_delta: bool,
+    ) -> Result<Self> {
+        use alife_core::weights_bits_equal;
+        self.require_workbench_calibratable()?;
+        let old = &self.handoff.actor;
+        let new = &handoff.actor;
+        if progress.trained_rows != 0
+            || progress.completed_updates != 0
+            || progress.world_tick != progress.session_start_world_tick
+            || handoff.policy_version != self.handoff.policy_version
+            || old.optimizer_step != new.optimizer_step
+            || old.update_ages != new.update_ages
+            || !weights_bits_equal(&old.first_moment, &new.first_moment)
+            || !weights_bits_equal(&old.second_moment, &new.second_moment)
+            || sha(&self.handoff.value)? != sha(&handoff.value)?
+        {
+            return Err("workbench calibration changed optimizer, value or time state".into());
+        }
+        let capacity = BrainCapacityClass::n2048();
+        let old_phenotype =
+            PhenotypeCompiler::compile_validated(&self.handoff.compiler_inputs, &capacity)?;
+        let new_phenotype =
+            PhenotypeCompiler::compile_validated(&handoff.compiler_inputs, &capacity)?;
+        alife_core::validate_weight_only_policy_successor(&old_phenotype, &new_phenotype)?;
+        for (actor, phenotype) in [(old, &old_phenotype), (new, &new_phenotype)] {
+            if actor.weights.len() != phenotype.synapses().len()
+                || actor
+                    .weights
+                    .iter()
+                    .zip(phenotype.synapses())
+                    .any(|(w, s)| w.to_bits() != s.genetic_weight().to_bits())
+            {
+                return Err("workbench actor weights differ from the compiler coordinates".into());
+            }
+        }
+        if weights_bits_equal(&old.weights, &new.weights)
+            && (!allow_branch_only_without_weight_delta
+                || calibration_branches(
+                    self.life
+                        .as_ref()
+                        .ok_or("workbench requires private life")?,
+                )? == calibration_branches(&life)?)
+        {
+            return Err("workbench calibration has no genetic weight or branch edits".into());
+        }
+        self.build_same_individual_successor(baseline_bytes, handoff, life, progress, seeds, true)
+    }
+
     pub fn same_individual_successor(
         &self,
         baseline_bytes: &[u8],
@@ -403,6 +507,19 @@ impl CurrentTrainingCheckpointV1 {
         life: CurrentLifeCheckpointV1,
         progress: SameIndividualProgressV1,
         seeds: CheckpointSeedsV1,
+    ) -> Result<Self> {
+        self.build_same_individual_successor(baseline_bytes, handoff, life, progress, seeds, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_same_individual_successor(
+        &self,
+        baseline_bytes: &[u8],
+        handoff: FoundationTrainingHandoffV1,
+        life: CurrentLifeCheckpointV1,
+        progress: SameIndividualProgressV1,
+        seeds: CheckpointSeedsV1,
+        workbench_calibration: bool,
     ) -> Result<Self> {
         self.validate()?;
         self.require_training_session_nonce(progress.session_nonce)?;
@@ -423,7 +540,8 @@ impl CurrentTrainingCheckpointV1 {
         for i in 0..previous_actor.weights.len() {
             if next_actor.update_ages[i] < previous_actor.update_ages[i]
                 || (!previous_actor.stage_mask.is_trainable(i)
-                    && (next_actor.weights[i].to_bits() != previous_actor.weights[i].to_bits()
+                    && ((!workbench_calibration
+                        && next_actor.weights[i].to_bits() != previous_actor.weights[i].to_bits())
                         || next_actor.first_moment[i].to_bits()
                             != previous_actor.first_moment[i].to_bits()
                         || next_actor.second_moment[i].to_bits()
@@ -503,7 +621,12 @@ impl CurrentTrainingCheckpointV1 {
         });
         let tag = SameIndividualCurrentV1 {
             schema: 1,
-            kind: "same-individual-ppo-v1".into(),
+            kind: if workbench_calibration {
+                "same-individual-workbench-calibration-v1"
+            } else {
+                "same-individual-ppo-v1"
+            }
+            .into(),
             counting_scope: "retained-same-individual-ppo-since-first-tag".into(),
             baseline_current_sha256,
             baseline_policy_version: self.handoff.policy_version,
@@ -540,6 +663,34 @@ impl CurrentTrainingCheckpointV1 {
         next.validate()?;
         Ok(next)
     }
+}
+
+fn calibration_branches(life: &CurrentLifeCheckpointV1) -> Result<alife_core::DendriticBranchSet> {
+    let save = alife_world::PortableSaveFile::from_json_str(&life.world_json)?;
+    let gpu = save
+        .creatures
+        .first()
+        .and_then(|creature| creature.gpu_brain.as_ref())
+        .ok_or("workbench calibration needs a GPU checkpoint")?;
+    let topology_ref = gpu
+        .live_structural_topology
+        .as_ref()
+        .ok_or("workbench calibration needs live topology")?;
+    let exact_ref = gpu
+        .exact_cognitive_state
+        .as_ref()
+        .ok_or("workbench calibration needs exact state")?;
+    let topology: alife_gpu_backend::GpuLiveTopologyCheckpointV1 =
+        serde_json::from_slice(&private_asset(life, &save, &topology_ref.asset_id)?)?;
+    let exact: alife_world::ExactCognitiveCheckpointState =
+        serde_json::from_slice(&private_asset(life, &save, &exact_ref.asset_id)?)?;
+    if exact.dendritic_branches != topology.v11_checkpoint.dendritic_branches
+        || exact.structural_plasticity != topology.v11_checkpoint.structural
+        || topology.v11_checkpoint.pending_lifetime_synapse.is_some()
+    {
+        return Err("workbench calibration topology disagrees with exact state".into());
+    }
+    Ok(exact.dendritic_branches)
 }
 
 #[cfg(test)]
