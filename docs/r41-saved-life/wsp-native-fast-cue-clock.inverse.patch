@@ -1,0 +1,1308 @@
+--- a/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention.rs
++++ b/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention.rs
+@@ -39,9 +39,6 @@
+ #[cfg(feature = "wsp-out-of-reach-fixture")]
+ #[path = "saved_life_retention/wsp_out_of_reach_scope.rs"]
+ mod wsp_out_of_reach_scope;
+-#[cfg(feature = "wsp-out-of-reach-fixture")]
+-#[path = "saved_life_retention/fast_cue_clock_scope.rs"]
+-mod fast_cue_clock_scope;
+ #[cfg(feature = "gpu-tests")]
+ pub use experiments::evaluate_saved_life_retention_experiment;
+ 
+@@ -428,8 +425,6 @@
+     let wsp_armed = experiment.as_ref().and_then(experiments::ExperimentIdentity::wsp_armed);
+     #[cfg(feature = "wsp-out-of-reach-fixture")]
+     let crossed_fixture=experiment.as_ref().and_then(experiments::ExperimentIdentity::crossed_fixture);
+-    #[cfg(feature = "wsp-out-of-reach-fixture")]
+-    let fast_scope=experiment.as_ref().and_then(experiments::ExperimentIdentity::fast_cue_clock);
+     if let Some(scope) = scent_scope {
+         scope.validate(&request)?;
+     }
+@@ -896,8 +891,6 @@
+     } else {None};
+     #[cfg(feature = "wsp-out-of-reach-fixture")]
+     let mut crossed_rows=0usize;
+-    #[cfg(feature = "wsp-out-of-reach-fixture")]
+-    let mut fast_chain=fast_cue_clock_scope::Chain::default();
+     #[cfg(feature = "wsp-cue-latch-armed")]
+     let mut armed_rows=0usize;
+     #[cfg(feature = "wsp-cue-latch-armed")]
+@@ -1018,23 +1011,7 @@
+             arm.arm(&mut runtime, id, before_tick)?;
+         }
+         calls += 1;
+-        #[cfg(feature = "wsp-out-of-reach-fixture")]
+-        let mut fast_readback=None;
+-        #[cfg(feature = "wsp-out-of-reach-fixture")]
+-        let tick = if fast_scope.is_some_and(|s|s.observing()) {
+-            runtime.tick_outcome_with_native_fast_cue_clock(&mut fast_readback)
+-        } else {
+-            match (
+-                scent_scope.map(|s|s.arm),
+-                experiment.as_ref().and_then(|s|s.visible_self_grip_v1()),
+-            ) {
+-                (None, Some(words))=>runtime.tick_outcome_with_visible_self_grip_v1(id,words),
+-                (Some(RetainedScentArm::On),None)=>runtime.tick_outcome_with_retention_near_field(id),
+-                (_,None)=>runtime.tick_outcome(),
+-                (Some(_),Some(_))=>return Err("visible self grip cannot coexist with scent scope".into()),
+-            }
+-        };
+-        #[cfg(all(feature = "gpu-tests", not(feature = "wsp-out-of-reach-fixture")))]
++        #[cfg(feature = "gpu-tests")]
+         let tick = match (
+             scent_scope.map(|scope| scope.arm),
+             experiment.as_ref().and_then(|scope| scope.visible_self_grip_v1()),
+@@ -1339,19 +1316,6 @@
+                         crossed_before.ok_or("missing exact pre-World fixture readback")?, runtime.world())?;
+                     crossed_rows+=1;
+                 }
+-                #[cfg(feature = "wsp-out-of-reach-fixture")]
+-                if let Some(scope)=fast_scope {
+-                    let world=&row["shared_crossed_fixture_native_observation"];
+-                    row["native_fast_cue_clock"]=if scope.observing() {
+-                        match fast_readback.take() {
+-                            Some(Ok(probe))=>fast_chain.accept(probe,&step,world),
+-                            Some(Err(error))=>fast_chain.reject(&format!("{error:?}")),
+-                            None=>fast_chain.reject("stock cut settled without a native observer map"),
+-                        }
+-                    } else {
+-                        serde_json::json!({"observer_enabled":false,"readback_recorded":false,"causal_memory_credit":false})
+-                    };
+-                }
+                 if controlled_pressure.is_some() {
+                     row["observer_host_pressure_control"] =
+                         runtime.controlled_pressure_evidence_for_test();
+@@ -1604,10 +1568,6 @@
+         for k in ["coverage_complete","measurement_valid","software_simulation_integrity_valid","qualified","retention_demonstrated"] {
+             receipt[k]=serde_json::json!(false);
+         }
+-    }
+-    #[cfg(feature = "wsp-out-of-reach-fixture")]
+-    if let Some(scope)=fast_scope {
+-        receipt["native_fast_cue_clock_integrity"]=fast_chain.final_receipt(scope.observing());
+     }
+     alife_storage::write(
+         output.join("retention.json"),
+--- a/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/experiments.rs
++++ b/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/experiments.rs
+@@ -92,19 +92,11 @@
+     #[cfg(feature = "wsp-out-of-reach-fixture")]
+     #[serde(skip_serializing_if = "Option::is_none")]
+     crossed_fixture: Option<super::wsp_out_of_reach_scope::Scope>,
+-    #[cfg(feature = "wsp-out-of-reach-fixture")]
+-    #[serde(skip_serializing_if = "Option::is_none")]
+-    fast_cue_clock: Option<super::fast_cue_clock_scope::Scope>,
+ }
+ 
+ impl ExperimentIdentity {
+     #[cfg(feature = "wsp-out-of-reach-fixture")]
+     pub(super) fn crossed_fixture(&self)->Option<&super::wsp_out_of_reach_scope::Scope> { self.crossed_fixture.as_ref() }
+-
+-    #[cfg(feature = "wsp-out-of-reach-fixture")]
+-    pub(super) fn fast_cue_clock(&self) -> Option<&super::fast_cue_clock_scope::Scope> {
+-        self.fast_cue_clock.as_ref()
+-    }
+ 
+     pub(super) fn card_case(&self) -> Option<&str> {
+         self.card_case.as_deref()
+@@ -295,8 +287,6 @@
+         wsp_armed: None,
+         #[cfg(feature = "wsp-out-of-reach-fixture")]
+         crossed_fixture: None,
+-        #[cfg(feature = "wsp-out-of-reach-fixture")]
+-        fast_cue_clock: None,
+         },
+         request,
+         scent,
+@@ -342,8 +332,6 @@
+         wsp_armed: None,
+         #[cfg(feature = "wsp-out-of-reach-fixture")]
+         crossed_fixture: None,
+-        #[cfg(feature = "wsp-out-of-reach-fixture")]
+-        fast_cue_clock: None,
+     }, request, scent: None })
+ }
+ 
+@@ -389,8 +377,6 @@
+         wsp_armed: None,
+         #[cfg(feature = "wsp-out-of-reach-fixture")]
+         crossed_fixture: None,
+-        #[cfg(feature = "wsp-out-of-reach-fixture")]
+-        fast_cue_clock: None,
+     }, request, scent: None })
+ }
+ 
+@@ -454,36 +440,6 @@
+     struct Version { schema: u16 }
+     let version: Version = serde_json::from_slice(&bytes)?;
+     // New grammar fails closed before opening Current or creating an output.
+-    #[cfg(not(feature = "wsp-out-of-reach-fixture"))]
+-    if version.schema==88 { return Err("native fast cue-clock observation is disabled".into()); }
+-    #[cfg(feature = "wsp-out-of-reach-fixture")]
+-    if version.schema==super::fast_cue_clock_scope::SCHEMA {
+-        use super::{fast_cue_clock_scope as w, wsp_out_of_reach_scope::CUTS};
+-        let (fast, geometry)=w::resolve(admission_root, source, manifest_path, &bytes)?;
+-        let request=SavedLifeRetentionRequest {
+-            schema:3,evaluation_nonce:w::NONCE,cue_free_food_placement:false,direct_weights:None,
+-            navigation_task:None,max_decisions:CUTS,max_world_ticks:CUTS as u64,
+-            deadline_unix_seconds:geometry.decision_deadline(),
+-            finalization_deadline_unix_seconds:Some(geometry.finalization_deadline()),
+-            max_output_bytes:256*1024*1024,
+-        };
+-        request.validate(now()?)?;
+-        let identity=ExperimentIdentity {
+-            schema:w::SCHEMA,run_id:geometry.run_id().to_string(),manifest_sha256:digest(&bytes),
+-            semantic_settings_sha256:geometry.semantic()?,owner:3,source_current_sha256:geometry.source_current().to_string(),
+-            scenario:ScenarioV1::LanguagePilotV2,card_case:None,intervention:"native_fast_cue_clock_observer_stock_only",
+-            visible_self_grip_v1:None,research:None,language_pilot:None,
+-            #[cfg(all(feature = "retained-language-pilot", feature = "contact211-witness"))]
+-            contact211_parity:None,
+-            #[cfg(feature = "wsp-cue-latch-observer")]
+-            wsp_cue_latch:None,
+-            #[cfg(feature = "wsp-cue-latch-armed")]
+-            wsp_armed:None,
+-            crossed_fixture:Some(geometry),fast_cue_clock:Some(fast),
+-        };
+-        admitted_paths(admission_root,source,output,manifest_path)?;
+-        return evaluate_saved_life_retention_inner(source,output,request,None,Some(identity));
+-    }
+     #[cfg(not(feature = "wsp-out-of-reach-fixture"))]
+     if version.schema==16 { return Err("WSP crossed out-of-reach fixture is disabled".into()); }
+     #[cfg(feature = "wsp-out-of-reach-fixture")]
+@@ -509,7 +465,6 @@
+             #[cfg(feature = "wsp-cue-latch-armed")]
+             wsp_armed:None,
+             crossed_fixture:Some(scope),
+-            fast_cue_clock:None,
+         };
+         admitted_paths(admission_root,source,output,manifest_path)?;
+         return evaluate_saved_life_retention_inner(source,output,request,None,Some(identity));
+--- a/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/wsp_out_of_reach_scope.rs
++++ b/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/wsp_out_of_reach_scope.rs
+@@ -154,10 +154,6 @@
+ impl Scope {
+     pub(super) fn run_id(&self) -> &str { &self.binding.run_id }
+     pub(super) fn source_current(&self) -> &str { &self.binding.source_current_sha256 }
+-    pub(super) fn evaluator_sha256(&self) -> &str { &self.binding.evaluator_sha256 }
+-    pub(super) fn is_vetted_fast_clock_geometry(&self) -> bool {
+-        matches!(self.binding.stimulus, Stimulus::RearEdgeGetBall | Stimulus::RearEdgeGetFood | Stimulus::Silent)
+-    }
+     pub(super) fn decision_deadline(&self) -> u64 { self.binding.deadline_unix_seconds }
+     pub(super) fn finalization_deadline(&self) -> u64 { self.binding.finalization_deadline_unix_seconds }
+     pub(super) fn semantic(&self) -> Result<String> {
+--- a/crates/alife_game_app/src/gpu_live_runtime.rs
++++ b/crates/alife_game_app/src/gpu_live_runtime.rs
+@@ -7678,7 +7678,7 @@
+     }
+ 
+     pub fn tick_outcome(&mut self) -> Result<GpuLiveTickOutcome, GameAppShellError> {
+-        self.tick_outcome_with_retention_scent(None, None, #[cfg(feature = "wsp-out-of-reach-fixture")] None)
++        self.tick_outcome_with_retention_scent(None, None)
+     }
+ 
+     #[cfg(all(feature = "foundation-training", feature = "gpu-tests"))]
+@@ -7686,7 +7686,7 @@
+         &mut self,
+         owner: OrganismId,
+     ) -> Result<GpuLiveTickOutcome, GameAppShellError> {
+-        self.tick_outcome_with_retention_scent(Some(owner), None, #[cfg(feature = "wsp-out-of-reach-fixture")] None)
++        self.tick_outcome_with_retention_scent(Some(owner), None)
+     }
+ 
+     #[cfg(all(feature = "foundation-training", feature = "gpu-tests"))]
+@@ -7695,26 +7695,13 @@
+         owner: OrganismId,
+         weights: [u32; 16],
+     ) -> Result<GpuLiveTickOutcome, GameAppShellError> {
+-        self.tick_outcome_with_retention_scent(None, Some((owner, weights)), #[cfg(feature = "wsp-out-of-reach-fixture")] None)
+-    }
+-
+-    #[cfg(feature = "wsp-out-of-reach-fixture")]
+-    pub(crate) fn tick_outcome_with_native_fast_cue_clock(
+-        &mut self,
+-        observation:&mut Option<Result<alife_gpu_backend::GpuFastCueClockObservation, alife_gpu_backend::GpuClosedLoopError>>,
+-    ) -> Result<GpuLiveTickOutcome, GameAppShellError> {
+-        if observation.is_some() || self.training_sampling.is_none() || self.training_demonstrator.is_some() {
+-            return Err(ScaffoldContractError::InvalidDecisionEvidence.into());
+-        }
+-        self.tick_outcome_with_retention_scent(None, None, Some(observation))
++        self.tick_outcome_with_retention_scent(None, Some((owner, weights)))
+     }
+ 
+     fn tick_outcome_with_retention_scent(
+         &mut self,
+         near_field_owner: Option<OrganismId>,
+         visible_self_grip_v1: Option<(OrganismId, [u32; 16])>,
+-        #[cfg(feature = "wsp-out-of-reach-fixture")]
+-        fast_cue_clock: Option<&mut Option<Result<alife_gpu_backend::GpuFastCueClockObservation, alife_gpu_backend::GpuClosedLoopError>>>,
+     ) -> Result<GpuLiveTickOutcome, GameAppShellError> {
+         let started = Instant::now();
+         let result = self.tick_with_sleep_progress_outcome_scent(
+@@ -7732,8 +7719,6 @@
+             },
+             near_field_owner,
+             visible_self_grip_v1,
+-            #[cfg(feature = "wsp-out-of-reach-fixture")]
+-            fast_cue_clock,
+         );
+         self.performance_metrics.tick_calls = self.performance_metrics.tick_calls.saturating_add(1);
+         self.performance_metrics.tick_wall_ns = self
+@@ -7886,7 +7871,7 @@
+             Option<ConsolidationIntent>,
+         ) -> SleepProgressResult,
+     {
+-        self.tick_with_sleep_progress_outcome_scent(progress, None, None, #[cfg(feature = "wsp-out-of-reach-fixture")] None)
++        self.tick_with_sleep_progress_outcome_scent(progress, None, None)
+     }
+ 
+     fn tick_with_sleep_progress_outcome_scent<F>(
+@@ -7894,8 +7879,6 @@
+         mut progress: F,
+         near_field_owner: Option<OrganismId>,
+         visible_self_grip_v1: Option<(OrganismId, [u32; 16])>,
+-        #[cfg(feature = "wsp-out-of-reach-fixture")]
+-        fast_cue_clock: Option<&mut Option<Result<alife_gpu_backend::GpuFastCueClockObservation, alife_gpu_backend::GpuClosedLoopError>>>,
+     ) -> Result<GpuLiveTickOutcome, GameAppShellError>
+     where
+         F: FnMut(
+@@ -7950,9 +7933,7 @@
+         let staged_sleep = StagedSleepAuthority::capture(self);
+         let (result, clone_sample) =
+             tick_with_sleep_progress_inner(self, measure_clone_wall_time, |runtime| {
+-                runtime.tick_with_sleep_progress_staged(&mut progress, near_field_owner, visible_self_grip_v1,
+-                    #[cfg(feature = "wsp-out-of-reach-fixture")]
+-                    fast_cue_clock)
++                runtime.tick_with_sleep_progress_staged(&mut progress, near_field_owner, visible_self_grip_v1)
+             });
+         if result.is_err() {
+             #[cfg(feature = "foundation-training")]
+--- a/crates/alife_game_app/src/gpu_live_runtime/staged_tick.rs
++++ b/crates/alife_game_app/src/gpu_live_runtime/staged_tick.rs
+@@ -8,8 +8,6 @@
+         progress: &mut F,
+         near_field_owner: Option<OrganismId>,
+         visible_self_grip_v1: Option<(OrganismId, [u32; 16])>,
+-        #[cfg(feature = "wsp-out-of-reach-fixture")]
+-        mut fast_cue_clock: Option<&mut Option<Result<alife_gpu_backend::GpuFastCueClockObservation, alife_gpu_backend::GpuClosedLoopError>>>,
+     ) -> Result<Vec<LiveBrainTickSummary>, GameAppShellError>
+     where
+         F: FnMut(
+@@ -947,21 +945,6 @@
+                         ..sampling
+                     });
+                 }
+-                #[cfg(feature = "wsp-out-of-reach-fixture")]
+-                let observed = if let Some(out) = fast_cue_clock.as_deref_mut() {
+-                    if configs.len()!=1 || batch.len()!=1 || near_field_owner.is_some() || visible_self_grip_v1.is_some()
+-                        || configs[0].demonstrator.is_some()
+-                    { return Err(ScaffoldContractError::InvalidDecisionEvidence.into()); }
+-                    let (rows, result)=self.backend.tick_memory_batch_training_with_fast_cue_clock(&memory_batch,&configs)?;
+-                    self.training_sampling.as_mut().expect("training enabled").counter = next_counter;
+-                    *out=Some(result);
+-                    Some(rows)
+-                } else { None };
+-                #[cfg(not(feature = "wsp-out-of-reach-fixture"))]
+-                let observed:Option<Vec<alife_gpu_backend::GpuClosedLoopTick>> = None;
+-                match observed {
+-                    Some(ticks)=>ticks,
+-                    None=>{
+                 #[cfg(feature = "contact211-witness")]
+                 {
+                     self.submit_contact211_signed(
+@@ -976,13 +959,7 @@
+                         .counter = next_counter;
+                     self.backend.tick_memory_batch_training(&memory_batch, &configs)?
+                 }
+-                    }
+-                }
+             } else {
+-                #[cfg(feature = "wsp-out-of-reach-fixture")]
+-                if fast_cue_clock.is_some() {
+-                    return Err(ScaffoldContractError::InvalidDecisionEvidence.into());
+-                }
+                 #[cfg(feature = "wsp-cue-latch-armed")]
+                 if self.wsp_armed.is_some() {
+                     return Err(ScaffoldContractError::InvalidDecisionEvidence.into());
+--- a/crates/alife_gpu_backend/src/closed_loop_pipeline.rs
++++ b/crates/alife_gpu_backend/src/closed_loop_pipeline.rs
+@@ -26,14 +26,6 @@
+     GPU_FAST_PLASTICITY_COMMIT_BYTES, GPU_FAST_PLASTICITY_COMMIT_WORDS, GPU_LEARNING_HEADER_WORDS,
+     GPU_OUTCOME_CREDIT_WORDS,
+ };
+-
+-mod fast_cue_clock;
+-pub(crate) use fast_cue_clock::{GpuFastCueClockMapping, GpuFastCueClockProbe, GpuFastCueClockRecorded};
+-#[cfg(all(feature = "training-rollout", feature = "gpu-tests"))]
+-#[doc(hidden)]
+-pub use fast_cue_clock::GpuFastCueClockObservation;
+-#[cfg(not(all(feature = "training-rollout", feature = "gpu-tests")))]
+-pub(crate) use fast_cue_clock::GpuFastCueClockObservation;
+ 
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ enum BatchLifecycleStage {
+@@ -3281,7 +3273,6 @@
+             encoder, buffers, batch, None,
+             #[cfg(feature = "contact211-witness")]
+             false,
+-            None,
+         )
+     }
+ 
+@@ -3296,7 +3287,6 @@
+             encoder, buffers, batch, Some(selector_readback),
+             #[cfg(feature = "contact211-witness")]
+             false,
+-            None,
+         )
+     }
+ 
+@@ -3307,7 +3297,7 @@
+         &mut self, encoder: &mut wgpu::CommandEncoder, buffers: &impl ClosedLoopBufferSet,
+         batch: &GpuActiveBatchUpload, selector_readback: &wgpu::Buffer,
+     ) -> Result<u64, GpuClosedLoopError> {
+-        self.record_staged_closed_loop_inner(encoder, buffers, batch, Some(selector_readback), true, None)
++        self.record_staged_closed_loop_inner(encoder, buffers, batch, Some(selector_readback), true)
+     }
+ 
+     fn record_staged_closed_loop_inner(
+@@ -3317,7 +3307,6 @@
+         batch: &GpuActiveBatchUpload,
+         selector_readback: Option<&wgpu::Buffer>,
+         #[cfg(feature = "contact211-witness")] contact211_presample: bool,
+-        fast_cue_clock: Option<&fast_cue_clock::GpuFastCueClockProbe>,
+     ) -> Result<u64, GpuClosedLoopError> {
+         self.validate_buffers_and_dispatch(buffers, batch)?;
+         let readback_bytes = self.readback_bytes(buffers, batch)?;
+@@ -3373,11 +3362,7 @@
+                     }
+                 }
+                 Some(readback) => {
+-                    if let Some(probe) = fast_cue_clock {
+-                        self.record_fast_cue_clock_pre_context(encoder, buffers, batch, probe)?;
+-                    } else {
+-                        self.record_pre_context_compute_pass(encoder, batch)?;
+-                    }
++                    self.record_pre_context_compute_pass(encoder, batch)?;
+                     self.record_selector_logit_copy(encoder, buffers, batch, readback, false)?;
+                     self.record_post_context_compute_pass(encoder, batch)?;
+                     self.record_selector_logit_copy(encoder, buffers, batch, readback, true)?;
+--- a/crates/alife_gpu_backend/src/closed_loop_runtime/tick.rs
++++ b/crates/alife_gpu_backend/src/closed_loop_runtime/tick.rs
+@@ -1,61 +1,9 @@
+ //! Batched GPU tick preparation, submission, compact readback, and authoritative decode.
+ 
+ use super::*;
+-use crate::closed_loop_pipeline::{
+-    GpuFastCueClockMapping, GpuFastCueClockObservation, GpuFastCueClockProbe, GpuFastCueClockRecorded,
+-};
+ 
+ impl GpuClosedLoopBackend {
+     pub(super) fn tick_inputs_with_selector_diagnostic_capture(
+-        &mut self,
+-        batch: &[GpuRuntimeTickInput<'_>],
+-        selector_diagnostic_candidate_indices: Option<&[u16]>,
+-        selector_diagnostic_error_capture: Option<&mut SelectorDiagnosticErrorCapture>,
+-        #[cfg(feature = "training-rollout")] sampling: Option<&[crate::GpuTrainingSamplingConfig]>,
+-        #[cfg(feature = "contact211-witness")] capture_contact211_presample: bool,
+-        #[cfg(feature = "contact211-rank32")] contact211_rank32: Option<&crate::training_rollout::Contact211Rank32Input>,
+-    ) -> Result<Vec<GpuClosedLoopTick>, ScaffoldContractError> {
+-        self.tick_inputs_with_bound_fast_cue_clock(
+-            batch, selector_diagnostic_candidate_indices, selector_diagnostic_error_capture,
+-            #[cfg(feature = "training-rollout")] sampling,
+-            #[cfg(feature = "contact211-witness")] capture_contact211_presample,
+-            #[cfg(feature = "contact211-rank32")] contact211_rank32,
+-            None,
+-        )
+-    }
+-
+-    /// Internal capability only. No App issuer or activation path is added.
+-    /// The same already-authorized native role must supply this stock frame.
+-    /// A lost observer does not retry/relabel a submitted stock decision.
+-    #[cfg(all(feature = "training-rollout", feature = "gpu-tests"))]
+-    #[doc(hidden)]
+-    pub fn tick_memory_batch_training_with_fast_cue_clock(
+-        &mut self,
+-        batch: &GpuClosedLoopMemoryBatchInput<'_>,
+-        sampling: &[crate::GpuTrainingSamplingConfig],
+-    ) -> Result<(Vec<GpuClosedLoopTick>, Result<GpuFastCueClockObservation, GpuClosedLoopError>), ScaffoldContractError> {
+-        if self.controlled_host_pressure_ns != Some(0)
+-            || !self.recorded_pressure_replay.is_empty()
+-            || batch.members.len() != 1 || sampling.len() != 1
+-            || sampling[0].demonstrator.is_some()
+-        {
+-            return Err(ScaffoldContractError::InvalidDecisionEvidence);
+-        }
+-        let member = &batch.members[0];
+-        let inputs = [GpuRuntimeTickInput {
+-            handle: member.handle, frame: member.frame, memory_upload: Some(member.memory_upload),
+-        }];
+-        let mut observed = Err(GpuClosedLoopError::SubmissionFailed);
+-        let rows = self.tick_inputs_with_bound_fast_cue_clock(
+-            &inputs, None, None, Some(sampling),
+-            #[cfg(feature = "contact211-witness")] false,
+-            #[cfg(feature = "contact211-rank32")] None,
+-            Some(&mut observed),
+-        )?;
+-        Ok((rows, observed))
+-    }
+-
+-    fn tick_inputs_with_bound_fast_cue_clock(
+         &mut self,
+         batch: &[GpuRuntimeTickInput<'_>],
+         selector_diagnostic_candidate_indices: Option<&[u16]>,
+@@ -63,12 +11,7 @@
+         #[cfg(feature = "training-rollout")] sampling: Option<&[crate::GpuTrainingSamplingConfig]>,
+         #[cfg(feature = "contact211-witness")] capture_contact211_presample: bool,
+         #[cfg(feature = "contact211-rank32")] contact211_rank32: Option<&crate::training_rollout::Contact211Rank32Input>,
+-        mut fast_cue_output: Option<&mut Result<GpuFastCueClockObservation, GpuClosedLoopError>>,
+     ) -> Result<Vec<GpuClosedLoopTick>, ScaffoldContractError> {
+-        let mut cue_probe: Option<GpuFastCueClockProbe> = None;
+-        let mut cue_recorded: Option<GpuFastCueClockRecorded> = None;
+-        let mut cue_mapping: Option<GpuFastCueClockMapping> = None;
+-        let mut cue_decoded = None;
+         let capture_selector_diagnostics = selector_diagnostic_candidate_indices.is_some();
+         #[cfg(feature = "contact211-rank32")]
+         if contact211_rank32.is_some() && (!capture_contact211_presample || sampling.is_none() || batch.len() != 1) {
+@@ -305,24 +248,6 @@
+                 .pipelines
+                 .preflight_fixed_active_batch(&entries, 0, dispatch_generation)
+                 .map_err(map_gpu_contract_error)?;
+-            if fast_cue_output.is_some() {
+-                let [entry] = entries.as_slice() else {
+-                    return Err(ScaffoldContractError::InvalidDecisionEvidence);
+-                };
+-                let [original_index] = original_indices.as_slice() else {
+-                    return Err(ScaffoldContractError::InvalidDecisionEvidence);
+-                };
+-                if cue_probe.is_some() {
+-                    return Err(ScaffoldContractError::InvalidDecisionEvidence);
+-                }
+-                let handle = batch[*original_index].handle;
+-                let resident = bucket.slots[handle.slot as usize].as_ref()
+-                    .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
+-                cue_probe = Some(bucket.pipelines.bind_fast_cue_clock_probe(
+-                    &prepared, entry, u32::from(resident.active_weight_bank),
+-                    resident.active_weight_generation,
+-                ).map_err(map_gpu_contract_error)?);
+-            }
+             dispatches.push(PreparedClassDispatch {
+                 class_id,
+                 chunk_index,
+@@ -338,9 +263,6 @@
+             });
+         }
+ 
+-        if fast_cue_output.is_some() && (cue_probe.is_none() || dispatches.len() != 1) {
+-            return Err(ScaffoldContractError::InvalidDecisionEvidence);
+-        }
+         for index in 0..dispatches.len() {
+             let class_id = dispatches[index].class_id;
+             let prepared = dispatches[index]
+@@ -538,20 +460,7 @@
+                 .get_mut(&dispatch.class_id)
+                 .and_then(|pool| pool.chunks.get_mut(dispatch.chunk_index))
+                 .expect("begun bucket exists");
+-            let result = if let Some(probe) = cue_probe.take() {
+-                if let Some(readback) = dispatch.selector_readback.as_ref() {
+-                    bucket.pipelines.record_staged_closed_loop_with_fast_cue_clock(
+-                        &mut encoder, &bucket.buffers, dispatch.batch.as_ref().expect("begun batch"),
+-                        readback, probe,
+-                    ).map(|(bytes, recorded)| {
+-                        cue_recorded = Some(recorded);
+-                        bytes
+-                    })
+-                } else {
+-                    Err(GpuClosedLoopError::MalformedUpload)
+-                }
+-            } else {
+-            match dispatch.selector_readback.as_ref() {
++            let result = match dispatch.selector_readback.as_ref() {
+                 #[cfg(feature = "contact211-witness")]
+                 Some(readback) if capture_contact211_presample => bucket
+                     .pipelines
+@@ -574,7 +483,6 @@
+                     &bucket.buffers,
+                     dispatch.batch.as_ref().expect("begun batch"),
+                 ),
+-            }
+             };
+             if let Err(error) = result {
+                 self.cleanup_unsubmitted_dispatches(&mut dispatches);
+@@ -628,17 +536,6 @@
+                     return Err(map_gpu_contract_error(error));
+                 }
+             }
+-            if let Some(recorded) = cue_recorded.take() {
+-                match bucket.pipelines.register_fast_cue_clock_mapping(
+-                    &command_buffer, dispatch.batch.as_ref().expect("recorded batch"), recorded,
+-                ) {
+-                    Ok(mapping) => cue_mapping = Some(mapping),
+-                    Err(error) => {
+-                        self.cleanup_unsubmitted_dispatches(&mut dispatches);
+-                        return Err(map_gpu_contract_error(error));
+-                    }
+-                }
+-            }
+             if let Some(readback) = dispatch.selector_readback.as_ref() {
+                 if let Some(capture) = selector_diagnostic_error_capture.as_deref_mut() {
+                     capture.later_stage =
+@@ -656,10 +553,6 @@
+                     }
+                 }
+             }
+-        }
+-        if fast_cue_output.is_some() && cue_mapping.is_none() {
+-            self.cleanup_unsubmitted_dispatches(&mut dispatches);
+-            return Err(ScaffoldContractError::InvalidDecisionEvidence);
+         }
+         let (timestamp_sender, timestamp_receiver) = std::sync::mpsc::channel();
+         command_buffer.map_buffer_on_submit(
+@@ -1330,17 +1223,6 @@
+                 return Err(ScaffoldContractError::NeuralBackendUnavailable);
+             }
+         };
+-        if let Some(mapping) = cue_mapping.take() {
+-            let [dispatch] = dispatches.as_slice() else {
+-                self.poison_submitted_dispatches(&dispatches);
+-                return Err(ScaffoldContractError::InvalidDecisionEvidence);
+-            };
+-            let bucket = self.class_buckets.get(&dispatch.class_id)
+-                .and_then(|pool| pool.chunks.get(dispatch.chunk_index)).expect("validated bucket exists");
+-            cue_decoded = Some(bucket.pipelines.decode_fast_cue_clock_mapping(
+-                mapping, dispatch.validated.as_ref().expect("validated batch"),
+-            ));
+-        }
+         let mut commit_mismatch = false;
+         for dispatch in &mut dispatches {
+             if let Some(capture) = selector_diagnostic_error_capture.as_deref_mut() {
+@@ -1480,11 +1362,6 @@
+                 .map_err(|_| ScaffoldContractError::NeuralBackendUnavailable)?,
+             inference_timestamp_ticks,
+         });
+-        if let Some(out) = fast_cue_output.as_deref_mut() {
+-            // Observation failure stays diagnostic. The successful stock
+-            // decision has already completed once; callers must never retry it.
+-            *out = cue_decoded.unwrap_or(Err(GpuClosedLoopError::SubmissionFailed));
+-        }
+         Ok(prepared_ticks)
+     }
+ }
+--- a/crates/alife_runtime/src/session.rs
++++ b/crates/alife_runtime/src/session.rs
+@@ -196,31 +196,6 @@
+         result
+     }
+ 
+-    /// Read-only aperture on one stock training decision; the session remains
+-    /// the sole authority on begin and on any real backend contract failure.
+-    #[cfg(all(feature = "training-rollout", feature = "gpu-tests"))]
+-    #[doc(hidden)]
+-    pub fn tick_memory_batch_training_with_fast_cue_clock(
+-        &mut self,
+-        batch: &alife_gpu_backend::GpuClosedLoopMemoryBatchInput<'_>,
+-        sampling: &[alife_gpu_backend::GpuTrainingSamplingConfig],
+-    ) -> Result<(
+-        Vec<alife_gpu_backend::GpuClosedLoopTick>,
+-        Result<alife_gpu_backend::GpuFastCueClockObservation, alife_gpu_backend::GpuClosedLoopError>,
+-    ), ScaffoldContractError> {
+-        self.ensure_neural_actions_available()?;
+-        if self.authority.consumer() != GpuSessionConsumerKind::Training {
+-            return Err(ScaffoldContractError::InvalidDecisionEvidence);
+-        }
+-        let result = self.backend.tick_memory_batch_training_with_fast_cue_clock(batch, sampling);
+-        if let Err(error) = &result {
+-            self.record_contract_failure(error);
+-        }
+-        // The nested capture error is diagnostic loss, not a failed stock
+-        // decision. The caller must retain actual physics and never retry.
+-        result
+-    }
+-
+     pub fn ensure_neural_actions_available(&self) -> Result<(), ScaffoldContractError> {
+         #[cfg(feature = "gpu-tests")]
+         if self.backend.is_software_training_test() {
+--- a/crates/alife_gpu_backend/src/closed_loop_pipeline/fast_cue_clock.rs
++++ /dev/null
+@@ -1,430 +0,0 @@
+-//! Detached stock-only, single-frame neural clock witness. No permit issuer,
+-//! World mutation, candidate write, checkpoint format, or public App route.
+-
+-use super::*;
+-use std::ops::Range;
+-
+-const CELLS: u32 = 2048;
+-const N2048_CLASS: u32 = 3;
+-const WORKING: u32 = 1600;
+-const WORKING_LEN: u32 = 128;
+-const M: [u32; 5] = [743, 754, 769, 858, 869];
+-const ACTION: [u32; 2] = [1787, 1795];
+-const PHASES: usize = 4;
+-const ACTIVITY_LEN: usize = 135;
+-const V11_COUNT: u32 = 79;
+-const V11_BRANCHES: [u32; 5] = [62, 63, 64, 70, 71];
+-const V11_INPUTS: [&[(u32, f32)]; 5] = [
+-    &[(1787, 1.0)],
+-    &[(858, 6.0), (769, -6.0)],
+-    &[(754, 6.0), (743, -6.0)],
+-    &[(858, 6.0), (769, -6.0), (869, 2.88)],
+-    &[(754, 6.0), (743, -6.0), (869, 2.88)],
+-];
+-const V11_THRESHOLD: [f32; 5] = [-1.9620703, 3.5, 3.5, 2.92, 2.92];
+-const V11_GAIN: [f32; 5] = [6.0, 7.0, -4.0, 13.0, -9.0];
+-const STATIC_WORDS: usize = 5 + 6 + 1 + 1 + 4 + 5 * (8 + 12);
+-const PHASE_WORDS: usize = ACTIVITY_LEN + 1;
+-const WORDS: usize = STATIC_WORDS + PHASES * PHASE_WORDS;
+-const BYTES: u64 = WORDS as u64 * 4;
+-
+-#[derive(Clone)]
+-struct ClockStamp {
+-    bucket: u64,
+-    buffer_set: u64,
+-    organism: u64,
+-    frame_digest: [u64; 4],
+-    phenotype_hash: [u64; 4],
+-    tick: u64,
+-    sequence: u64,
+-    generation: u64,
+-    slot: u32,
+-    slot_generation: u32,
+-    before_side: u32,
+-    expected_weight_bank: u32,
+-    expected_weight_generation: u64,
+-    schedule_words: [u32; 8],
+-    activity_words: Vec<u32>,
+-}
+-
+-struct ClockRanges {
+-    activation: [Range<u32>; 2],
+-    encoded: Range<u32>,
+-    learning: Range<u32>,
+-    diagnostic: Range<u32>,
+-    extension: Range<u32>,
+-    dendritic: Range<u32>,
+-}
+-
+-type ClockCopies = Vec<(u32, u32)>;
+-pub(crate) struct GpuFastCueClockProbe {
+-    stamp: ClockStamp,
+-    ranges: ClockRanges,
+-    buffer: wgpu::Buffer,
+-}
+-pub(crate) struct GpuFastCueClockRecorded {
+-    probe: GpuFastCueClockProbe,
+-    nonce: u64,
+-}
+-pub(crate) struct GpuFastCueClockMapping {
+-    recorded: GpuFastCueClockRecorded,
+-    ticket: GpuCompactMapTicket,
+-}
+-
+-/// GPU operands and associated native record identities, not behavioral or
+-/// admission credit. Only the App can join real acoustic/World/paid semantics.
+-#[derive(Debug)]
+-pub struct GpuFastCueClockObservation {
+-    pub organism: u64,
+-    pub tick: u64,
+-    pub frame_digest: [u64; 4],
+-    pub phenotype_hash: [u64; 4],
+-    pub dispatch_generation: u64,
+-    pub activity_sequence: u64,
+-    pub slot: u32,
+-    pub slot_generation: u32,
+-    pub active_weight_bank: u32,
+-    pub active_weight_generation: u64,
+-    pub route_schedule_words: [u32; 8],
+-    pub activity_upload_words: Vec<u32>,
+-    pub initial_side: u32,
+-    pub after_sides: [u32; 3],
+-    pub encoded_m_bits: [u32; 5],
+-    /// Each row is [M[5], A1787, A1795, working context 1600..1727].
+-    /// Rows: before step 0, after 0, after 1, after 2, in that order.
+-    pub activation_bits: [[u32; ACTIVITY_LEN]; PHASES],
+-    /// CPU arithmetic reconstruction for each *actual* recurrent source
+-    /// side from copied WGPU branch operands and exact GPU-uploaded records.
+-    /// Not an existing per-branch flag from the shader. A positive hinge
+-    /// does not prove a decoded or paid action.
+-    pub reconstructed_hinges: [[f32; 5]; 3],
+-}
+-
+-fn pair(lo: u32, hi: u32) -> u64 {
+-    u64::from(lo) | (u64::from(hi) << 32)
+-}
+-
+-fn within(range: &Range<u32>, relative: u32, len: u32) -> Result<(u32, u32), GpuClosedLoopError> {
+-    let start = range.start.checked_add(relative).ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
+-    if len == 0 || start.checked_add(len).is_none_or(|end| end > range.end) {
+-        return Err(GpuClosedLoopError::MalformedUpload);
+-    }
+-    Ok((start, len))
+-}
+-
+-impl GpuFastCueClockProbe {
+-    fn validate_batch(&self, batch: &GpuActiveBatchUpload) -> Result<(), GpuClosedLoopError> {
+-        let [h] = batch.headers.as_slice() else { return Err(GpuClosedLoopError::MalformedUpload); };
+-        let [activity] = batch.activity_headers.as_slice() else { return Err(GpuClosedLoopError::MalformedUpload); };
+-        let [Some(mem)] = batch.memory_context_bindings.as_slice() else {
+-            return Err(GpuClosedLoopError::MalformedUpload);
+-        };
+-        let s = &self.stamp;
+-        if batch.bucket_ownership_token != s.bucket
+-            || h.brain_slot_index != s.slot || h.slot != s.slot
+-            || h.slot_generation != s.slot_generation || h.microstep_count != 3
+-            || h.active_activation_side != s.before_side
+-            || pair(h.tick_lo, h.tick_hi) != s.tick
+-            || pair(h.dispatch_generation_lo, h.dispatch_generation_hi) != s.generation
+-            || activity.words() != s.activity_words.as_slice()
+-            || mem.final_frame_digest.0 != s.frame_digest
+-        {
+-            return Err(GpuClosedLoopError::StaleOrForeignHandle);
+-        }
+-        Ok(())
+-    }
+-
+-    fn copies(&self) -> Result<(ClockCopies, ClockCopies, [ClockCopies; PHASES]), GpuClosedLoopError> {
+-        let r = &self.ranges;
+-        let mut state = M.into_iter().map(|cell| within(&r.encoded, cell, 1))
+-            .collect::<Result<Vec<_>, _>>()?;
+-        state.push(within(&r.learning, 0, 6)?);
+-        state.push(within(&r.extension, 19, 1)?);
+-
+-        // Stock plan: one count, N+1 target CSR offsets, fixed-capacity
+-        // descriptors of 8 words and 32x4 input words per descriptor.
+-        let base = 1 + CELLS + 1;
+-        let capacity_words = r.dendritic.end.checked_sub(r.dendritic.start)
+-            .and_then(|n| n.checked_sub(base)).ok_or(GpuClosedLoopError::MalformedUpload)?;
+-        if capacity_words % 136 != 0 || capacity_words / 136 < V11_COUNT {
+-            return Err(GpuClosedLoopError::MalformedUpload);
+-        }
+-        let input_base = base + capacity_words / 136 * 8;
+-        let mut plan = vec![within(&r.dendritic, 0, 1)?, within(&r.dendritic, 1+1787, 2)?,
+-            within(&r.dendritic, 1+1795, 2)?];
+-        for branch in V11_BRANCHES {
+-            plan.push(within(&r.dendritic, base + branch * 8, 8)?);
+-            plan.push(within(&r.dendritic, input_base + branch * 128, 12)?);
+-        }
+-        let mut phases: [ClockCopies; PHASES] = std::array::from_fn(|_| Vec::new());
+-        for (i, block) in phases.iter_mut().enumerate() {
+-            let bank = &r.activation[(self.stamp.before_side as usize) ^ (i & 1)];
+-            for cell in M.into_iter().chain(ACTION) {
+-                block.push(within(bank, cell, 1)?);
+-            }
+-            block.push(within(bank, WORKING, WORKING_LEN)?);
+-            // Before step 0 diagnostic clear has no completed side, 0 isn't
+-            // evidence. After each recurrent dispatch the GPU writes lane 3.
+-            block.push(within(&r.diagnostic, 3, 1)?);
+-        }
+-        Ok((state, plan, phases))
+-    }
+-
+-    fn interpret(&self, words: &[u32]) -> Result<GpuFastCueClockObservation, GpuClosedLoopError> {
+-        let s = &self.stamp;
+-        let fail = GpuClosedLoopError::SubmissionFailed;
+-        if words.len() != WORDS || words[6] != s.expected_weight_bank
+-            || pair(words[9], words[10]) != s.expected_weight_generation
+-            || words[11] != self.ranges.dendritic.start
+-            || words[12..17] != [79, 62, 65, 70, 72]
+-        {
+-            return Err(fail);
+-        }
+-        let mut input_offsets = self.copies()?.1.into_iter().skip(4).step_by(2);
+-        for i in 0..5 {
+-            let at = 17 + i * 20;
+-            let target = if i < 3 { 1787 } else { 1795 };
+-            let offset = input_offsets.next().ok_or(GpuClosedLoopError::MalformedUpload)?.0;
+-            let n = V11_INPUTS[i].len();
+-            if words[at..at+8] != [target, V11_THRESHOLD[i].to_bits(), V11_GAIN[i].to_bits(),
+-                                   offset, n as u32, 0, 0, 0] {
+-                return Err(fail);
+-            }
+-            let pairs = &words[at+8..at+20];
+-            for (&(source, weight), got) in V11_INPUTS[i].iter().zip(pairs.chunks_exact(4)) {
+-                if got != [source, weight.to_bits(), 0, 0] {
+-                    return Err(fail);
+-                }
+-            }
+-        }
+-        let mut activation_bits = [[0_u32; ACTIVITY_LEN]; PHASES];
+-        let mut after_sides = [0_u32; 3];
+-        for i in 0..PHASES {
+-            let start = STATIC_WORDS + i * PHASE_WORDS;
+-            let end = start + ACTIVITY_LEN;
+-            activation_bits[i].copy_from_slice(&words[start..end]);
+-            if i != 0 {
+-                let expected = s.before_side ^ ((i as u32) & 1);
+-                if words[end] != expected { return Err(fail); }
+-                after_sides[i-1] = words[end];
+-            }
+-        }
+-        if words[..5].iter().chain(activation_bits.iter().flatten()).any(|&w| !f32::from_bits(w).is_finite()) {
+-            return Err(fail);
+-        }
+-        let mut reconstructed_hinges = [[0.0; 5]; 3];
+-        for (step, hinges) in reconstructed_hinges.iter_mut().enumerate() {
+-            for (i, value) in hinges.iter_mut().enumerate() {
+-                let mut q = 0.0_f32;
+-                for &(n, w) in V11_INPUTS[i] {
+-                    let pos = M.into_iter().chain(ACTION).position(|cell| cell == n).ok_or(fail)?;
+-                    q += f32::from_bits(activation_bits[step][pos]) * w;
+-                }
+-                *value = q - V11_THRESHOLD[i];
+-            }
+-        }
+-        Ok(GpuFastCueClockObservation {
+-            organism: s.organism, tick: s.tick, frame_digest: s.frame_digest,
+-            phenotype_hash: s.phenotype_hash, dispatch_generation: s.generation,
+-            activity_sequence: s.sequence, slot: s.slot, slot_generation: s.slot_generation,
+-            active_weight_bank: words[6], active_weight_generation: pair(words[9], words[10]),
+-            route_schedule_words: s.schedule_words, activity_upload_words: s.activity_words.clone(),
+-            initial_side: s.before_side, after_sides,
+-            encoded_m_bits: words[..5].try_into().map_err(|_| fail)?,
+-            activation_bits, reconstructed_hinges,
+-        })
+-    }
+-}
+-
+-impl GpuClosedLoopPipelines {
+-    /// Takes the *same* preflight object and original typed actual entry. Never
+-    /// expose this function as an App request or make it a new frame producer.
+-    #[allow(dead_code)]
+-    pub(crate) fn bind_fast_cue_clock_probe(
+-        &self, prepared: &GpuPreparedActiveBatch, entry: &GpuActiveBatchEntry<'_>,
+-        expected_weight_bank: u32, expected_weight_generation: u64,
+-    ) -> Result<GpuFastCueClockProbe, GpuClosedLoopError> {
+-        let batch = &prepared.batch;
+-        let [h] = batch.headers.as_slice() else { return Err(GpuClosedLoopError::MalformedUpload); };
+-        let [activity] = batch.activity_headers.as_slice() else { return Err(GpuClosedLoopError::MalformedUpload); };
+-        let a = entry.activity;
+-        let slot = entry.slot;
+-        let cap = BrainCapacityClass::supported_for_id(entry.phenotype.brain_class_id())
+-            .map_err(|_| GpuClosedLoopError::MalformedUpload)?;
+-        let rebuilt = GpuActivityDispatchHeader::try_from_decision(a, entry.phenotype, cap.execution(), slot)
+-            .map_err(|_| GpuClosedLoopError::MalformedUpload)?;
+-        let is_route = |id: u16, from, to, projection| {
+-            entry.phenotype.projections().iter().any(|r| r.route_index() == id
+-                && r.source_lobe() == from && r.target_lobe() == to
+-                && r.projection_type() == projection && r.delay_microsteps() == 0
+-                && r.update_cadence() == alife_core::UpdateCadence::Hot15To60Hz)
+-        };
+-        self.authority.ensure_healthy()?;
+-        if self.authority.pending.is_some() || batch.authority_nonce != 0
+-            || batch.bucket_ownership_token != self.bucket_ownership_token
+-            || entry.phenotype.neuron_count() != CELLS || slot.record().neuron_count != CELLS
+-            || slot.record().class_id != N2048_CLASS || batch.visible_self_grip_v1
+-            || !is_route(13, alife_core::LobeKind::MultimodalAssociation,
+-                alife_core::LobeKind::WorkingContextExecutive, alife_core::ProjectionType::FeedForward)
+-            || !is_route(14, alife_core::LobeKind::WorkingContextExecutive,
+-                alife_core::LobeKind::MultimodalAssociation, alife_core::ProjectionType::Feedback)
+-            || slot.record().slot != h.slot || slot.record().slot_generation != h.slot_generation
+-            || slot.brain_slot_index() != h.brain_slot_index
+-            || phenotype_hash_from_gpu_words(slot.identity().phenotype_hash) != entry.phenotype.phenotype_hash()
+-            || a.organism_id_raw != entry.frame.organism_id().raw()
+-            || a.frame_digest != entry.frame.frame_digest().0 || a.tick != entry.frame.tick().raw()
+-            || a.enabled_route_ids.binary_search(&13).is_err() || a.enabled_route_ids.binary_search(&14).is_err()
+-            || a.microsteps != 3 || h.active_activation_side > 1
+-            || activity.words() != rebuilt.words() || a.decision_digest == [0; 4]
+-            || expected_weight_bank > 1 || expected_weight_generation == 0
+-        {
+-            return Err(GpuClosedLoopError::StaleOrForeignHandle);
+-        }
+-        let r = slot.word_ranges();
+-        let probe = GpuFastCueClockProbe {
+-            stamp: ClockStamp { bucket: self.bucket_ownership_token, buffer_set: self.buffer_set_token,
+-                organism: a.organism_id_raw, frame_digest: a.frame_digest,
+-                phenotype_hash: entry.phenotype.phenotype_hash().0, tick: a.tick, sequence: a.sequence_cursor,
+-                generation: a.dispatch_generation, slot: h.slot, slot_generation: h.slot_generation,
+-                before_side: h.active_activation_side, expected_weight_bank, expected_weight_generation,
+-                schedule_words: a.route_schedule_digest_words(), activity_words: activity.words().to_vec() },
+-            ranges: ClockRanges { activation: [r.activation_a_words.clone(), r.activation_b_words.clone()],
+-                encoded: r.encoded_input_words.clone(), learning:r.learning_state_words.clone(),
+-                diagnostic:r.diagnostic_words.clone(), extension:r.extension_words.clone(),
+-                dendritic:r.dendritic_branch_words.clone() },
+-            buffer: self.kernels.visible_self_grip_device.create_buffer(&wgpu::BufferDescriptor {
+-                label: Some("qualia-fast-cue-clock-readback-only"), size: BYTES,
+-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation:false
+-            }),
+-        };
+-        probe.validate_batch(batch)?;
+-        probe.copies()?;
+-        Ok(probe)
+-    }
+-
+-    #[allow(dead_code)]
+-    pub(crate) fn record_staged_closed_loop_with_fast_cue_clock(
+-        &mut self, encoder: &mut wgpu::CommandEncoder, buffers: &impl ClosedLoopBufferSet,
+-        batch: &GpuActiveBatchUpload, selector_readback: &wgpu::Buffer, probe: GpuFastCueClockProbe,
+-    ) -> Result<(u64, GpuFastCueClockRecorded), GpuClosedLoopError> {
+-        probe.validate_batch(batch)?;
+-        if probe.stamp.buffer_set != buffers.buffer_set_token() {
+-            return Err(GpuClosedLoopError::StaleOrForeignHandle);
+-        }
+-        #[cfg(feature = "contact211-rank32")]
+-        if batch.contact211_rank32 { return Err(GpuClosedLoopError::MalformedUpload); }
+-        #[cfg(feature = "wsp-cue-latch-armed")]
+-        if batch.wsp_armed_latch { return Err(GpuClosedLoopError::MalformedUpload); }
+-        #[cfg(feature = "training-rollout")]
+-        if batch.headers[0].reserved & crate::training_rollout::TRAINING_PAYLOAD_TAG == 0 {
+-            return Err(GpuClosedLoopError::MalformedUpload);
+-        }
+-        #[cfg(not(feature = "training-rollout"))]
+-        return Err(GpuClosedLoopError::MalformedUpload);
+-        #[cfg(feature = "training-rollout")]
+-        {
+-            let bytes = self.record_staged_closed_loop_inner(encoder, buffers, batch, Some(selector_readback),
+-                #[cfg(feature = "contact211-witness")]
+-                false,
+-                Some(&probe))?;
+-            Ok((bytes, GpuFastCueClockRecorded { probe, nonce: batch.authority_nonce }))
+-        }
+-    }
+-
+-    pub(super) fn record_fast_cue_clock_pre_context(
+-        &self, encoder: &mut wgpu::CommandEncoder, buffers: &impl ClosedLoopBufferSet,
+-        batch: &GpuActiveBatchUpload, p: &GpuFastCueClockProbe,
+-    ) -> Result<(), GpuClosedLoopError> {
+-        let (state, plan, phases) = p.copies()?;
+-        let bufs = buffers.neural_buffers();
+-        // Validate the whole fixed read-only plan before recording anything.
+-        let fits = |src: &wgpu::Buffer, r: &ClockCopies| {
+-            src.usage().contains(wgpu::BufferUsages::COPY_SRC)
+-                && r.iter().all(|&(at, n)| (u64::from(at) + u64::from(n)) * 4 <= src.size())
+-        };
+-        let mut bytes = 0;
+-        let lengths = state.iter().chain(plan.iter()).chain(phases.iter().flatten());
+-        let total = lengths.map(|&(_, n)| u64::from(n)*4).sum::<u64>();
+-        if !fits(bufs[6], &state) || !fits(bufs[2], &plan)
+-            || phases.iter().any(|phase| !fits(bufs[6], phase)) || total != BYTES {
+-            return Err(GpuClosedLoopError::MalformedUpload);
+-        }
+-        let mut copy = |enc: &mut wgpu::CommandEncoder, src: &wgpu::Buffer, ranges: &ClockCopies| {
+-            for &(from, words) in ranges {
+-                let n = u64::from(words)*4;
+-                enc.copy_buffer_to_buffer(src, u64::from(from)*4, &p.buffer, bytes, n);
+-                bytes += n;
+-            }
+-        };
+-        {
+-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+-                label: None, timestamp_writes: None,
+-            });
+-            self.record_encode(&mut pass, batch)?;
+-            pass.set_pipeline(&self.kernels.clear_v11_work_pipeline);
+-            pass.set_bind_group(0, &self.bind_group, &[]);
+-            pass.dispatch_workgroups(1, 1, 1);
+-        }
+-        copy(encoder, bufs[6], &state);
+-        copy(encoder, bufs[2], &plan);
+-        copy(encoder, bufs[6], &phases[0]);
+-        for step in 0..3 {
+-            {
+-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+-                label: None, timestamp_writes: None,
+-            });
+-                pass.set_pipeline(&self.kernels.recurrent_pipelines[step]);
+-                pass.set_bind_group(0, &self.bind_group, &[]);
+-                pass.dispatch_workgroups(self.max_neurons.div_ceil(WORKGROUP_SIZE), 1, 1);
+-            }
+-            copy(encoder, bufs[6], &phases[step+1]);
+-        }
+-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+-                label: None, timestamp_writes: None,
+-            });
+-        self.record_decode_candidates(&mut pass, batch)
+-    }
+-
+-    #[allow(dead_code)]
+-    pub(crate) fn register_fast_cue_clock_mapping(
+-        &self, command_buffer: &wgpu::CommandBuffer, batch: &GpuActiveBatchUpload,
+-        recorded: GpuFastCueClockRecorded,
+-    ) -> Result<GpuFastCueClockMapping, GpuClosedLoopError> {
+-        recorded.probe.validate_batch(batch)?;
+-        if recorded.nonce != batch.authority_nonce || recorded.probe.stamp.bucket != self.bucket_ownership_token {
+-            return Err(GpuClosedLoopError::StaleOrForeignHandle);
+-        }
+-        self.authority.require_stage(recorded.nonce, BatchLifecycleStage::EligibilityRecorded)?;
+-        let (sender, receiver) = mpsc::channel();
+-        command_buffer.map_buffer_on_submit(&recorded.probe.buffer, wgpu::MapMode::Read, 0..BYTES, move |result| {
+-            let _ = sender.send(result);
+-        });
+-        Ok(GpuFastCueClockMapping { recorded, ticket: GpuCompactMapTicket { receiver } })
+-    }
+-
+-    /// Call only after ordinary poll/compact accreditation, before ordinary
+-    /// commit. App may publish the observation only if the actual paid World
+-    /// transaction later settles and ordinary native provenance also passes.
+-    #[allow(dead_code)]
+-    pub(crate) fn decode_fast_cue_clock_mapping(
+-        &self, mapping: GpuFastCueClockMapping, valid: &GpuValidatedClassBatch,
+-    ) -> Result<GpuFastCueClockObservation, GpuClosedLoopError> {
+-        let GpuFastCueClockMapping {recorded, ticket} = mapping;
+-        let p = recorded.probe;
+-        if !ticket.mapping_succeeded() { return Err(GpuClosedLoopError::SubmissionFailed); }
+-        let check = (|| {
+-            self.prevalidate_commit_validated_batch(valid)?;
+-            let [r] = valid.records.as_slice() else { return Err(GpuClosedLoopError::SubmissionFailed); };
+-            if valid.bucket_ownership_token != p.stamp.bucket || valid.authority_nonce != recorded.nonce
+-                || r.status != 1 || r.active_activation_side != (p.stamp.before_side ^ 1) {
+-                return Err(GpuClosedLoopError::StaleOrForeignHandle);
+-            }
+-            let mapped = p.buffer.slice(..BYTES).get_mapped_range();
+-            let words = bytemuck::try_cast_slice::<u8,u32>(&mapped)
+-                .map_err(|_| GpuClosedLoopError::SubmissionFailed)?;
+-            p.interpret(words)
+-        })();
+-        p.buffer.unmap();
+-        check
+-    }
+-}
+--- a/crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/fast_cue_clock_scope.rs
++++ /dev/null
+@@ -1,248 +0,0 @@
+-//! Strict bounded retention observation admission, never a scope issuer.
+-use super::{digest, now, Result, wsp_out_of_reach_scope as crossed};
+-use serde::{Deserialize, Serialize};
+-use std::{fs, io::Read, path::Path};
+-
+-pub(super) const SCHEMA: u16 = 88;
+-pub(super) const NONCE: u64 = 1794935088;
+-const SCOPE: &str = "qualia.saved_life.native_fast_cue_clock_observer.v1";
+-const EMPTY_ROWS: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+-
+-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+-#[serde(rename_all = "snake_case")]
+-enum Mode { StockObserverOff, StockObserverOn }
+-
+-#[derive(Deserialize)]
+-#[serde(deny_unknown_fields)]
+-struct Envelope { schema: u16, scope: String, admission_sha256: String }
+-
+-#[derive(PartialEq, Eq, Serialize, Deserialize)]
+-#[serde(deny_unknown_fields)]
+-struct Binding {
+-    scope: String, run_id: String, mode: Mode, source_current_sha256: String,
+-    evaluator_sha256: String, boot_id: String, native_geometry_manifest_sha256: String,
+-    same_elf_ordinary_zero_sha256: String, decision_deadline_unix_seconds: u64,
+-    finalization_deadline_unix_seconds: u64,
+-}
+-
+-#[derive(Deserialize)]
+-#[serde(deny_unknown_fields)]
+-struct Admission { schema: String, binding: Binding, independent_grant_sha256: String }
+-#[derive(Deserialize)]
+-#[serde(deny_unknown_fields)]
+-struct Grant { schema: String, binding: Binding }
+-
+-#[derive(Serialize)]
+-pub(super) struct Scope { schema: &'static str, binding: Binding, admission_sha256: String }
+-
+-#[derive(Deserialize)]
+-struct SameElfZero {
+-    schema: String, evaluator_sha256: String, current_sha256: String, boot_id: String,
+-    independently_accepted: bool, actual_inherited_locked_ofd: bool,
+-    actual_exit0_clean_group_reap_and_fence_release: bool,
+-    actor_value_adam_native_unchanged: bool,
+-    independent_source_to_portable_full_actor_value_adam_equal: bool,
+-    source_and_portable_exact_private_life_record: serde_json::Value,
+-    start_world_tick: u64, final_world_tick: u64, organism_id: u64,
+-    counts: [u64;3], rows_sha256: String, portable_sha256: String, process_sha256: String,
+-    fixed_applied_pressure_ns: u64, semantic_prior_off: bool, cue_or_edit_present: bool,
+-    authorizes_next: bool, scorecard_eligible: bool, official_state_changed: bool,
+-    schema16_research_arm_started: bool,
+-}
+-
+-fn hex(x: &str) -> bool { x.len()==64 && x.bytes().all(|b|matches!(b,b'0'..=b'9'|b'a'..=b'f')) }
+-
+-#[cfg(target_os = "linux")]
+-fn regular_held(root: &Path, path: &Path, max: u64, content: bool) -> Result<Vec<u8>> {
+-    use std::fs::OpenOptions;
+-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+-    if path.parent()!=Some(root) || path.canonicalize()?!=path { return Err("retained fast-clock path escapes its private arm".into()); }
+-    let dir=fs::metadata(root)?;
+-    if !dir.is_dir() || dir.mode()&0o777!=0o700 { return Err("fast-clock arm must be owner-only 0700".into()); }
+-    // Linux O_NOFOLLOW. Only accept a one-inode owner-only leaf.
+-    let file=OpenOptions::new().read(true).custom_flags(0o400000).open(path)?;
+-    let before=file.metadata()?;
+-    let seal=|m:&fs::Metadata| (m.dev(),m.ino(),m.uid(),m.mode(),m.nlink(),m.len(),m.mtime(),m.mtime_nsec(),m.ctime(),m.ctime_nsec());
+-    if !before.is_file() || before.uid()!=dir.uid() || before.mode()&0o777!=0o400
+-        || before.nlink()!=1 || before.is_symlink() || before.len()==0 || before.len()>max {
+-        return Err("fast-clock leaf is not a bounded owner-only independent copy".into());
+-    }
+-    let mut raw=Vec::new();
+-    if content {
+-        (&file).take(max+1).read_to_end(&mut raw)?;
+-        if raw.len() as u64!=before.len() { return Err("fast-clock leaf extent changed".into()); }
+-    }
+-    if seal(&before)!=seal(&file.metadata()?) || seal(&before)!=seal(&fs::symlink_metadata(path)?) {
+-        return Err("fast-clock leaf identity changed".into());
+-    }
+-    Ok(raw)
+-}
+-
+-#[cfg(not(target_os = "linux"))]
+-fn regular_held(_: &Path, _: &Path, _: u64, _: bool) -> Result<Vec<u8>> {
+-    Err("fast-clock admission is Linux-only".into())
+-}
+-
+-pub(super) fn resolve(root: &Path, source: &Path, path: &Path, bytes: &[u8]) -> Result<(Scope, crossed::Scope)> {
+-    let e:Envelope=serde_json::from_slice(bytes)?;
+-    if e.schema!=SCHEMA || e.scope!=SCOPE || !hex(&e.admission_sha256) || bytes.len()>8192
+-        || std::env::var("ALIFE_EXPLICIT_RETENTION_ARCHIVE_TEST").is_ok_and(|x|x=="1")
+-        || std::env::var("ALIFE_EXPLICIT_SOFTWARE_RETENTION_TEST").ok().as_deref()!=Some("1")
+-        || std::env::var("ALIFE_EXPLICIT_FIXED_HOST_PRESSURE_NS").ok().as_deref()!=Some("0") {
+-        return Err("fast-clock requires this exact explicit software/native observer profile".into());
+-    }
+-    let read=|name:&str, max| regular_held(root,&root.join(name),max,true);
+-    if regular_held(root,path,8192,true)?.as_slice()!=bytes { return Err("fast-clock manifest bytes changed".into()); }
+-    let a=read("fast-cue-clock-admission.v1.json",8192)?;
+-    if digest(&a)!=e.admission_sha256 { return Err("fast-clock admission digest changed".into()); }
+-    let a:Admission=serde_json::from_slice(&a)?;
+-    let b=a.binding;
+-    let t=now()?;
+-    if a.schema!="qualia.saved_life.native_fast_cue_clock.admission.v1" || b.scope!=SCOPE
+-        || !hex(&b.source_current_sha256) || !hex(&b.evaluator_sha256) || !hex(&a.independent_grant_sha256)
+-        || !hex(&b.native_geometry_manifest_sha256) || !hex(&b.same_elf_ordinary_zero_sha256)
+-        || b.boot_id!=fs::read_to_string("/proc/sys/kernel/random/boot_id")?.trim()
+-        || b.decision_deadline_unix_seconds<=t
+-        || !(b.decision_deadline_unix_seconds..=b.decision_deadline_unix_seconds.saturating_add(120))
+-            .contains(&b.finalization_deadline_unix_seconds)
+-        || b.finalization_deadline_unix_seconds>t.saturating_add(600) {
+-        return Err("fast-clock admission owner, source, executable, clock or boot mismatch".into());
+-    }
+-    let g=read("fast-cue-clock-independent-grant.v1.json",8192)?;
+-    if digest(&g)!=a.independent_grant_sha256 { return Err("fast-clock independent grant digest changed".into()); }
+-    let g:Grant=serde_json::from_slice(&g)?;
+-    if g.schema!="qualia.saved_life.native_fast_cue_clock.independent_grant.v1" || g.binding!=b {
+-        return Err("independent grant is not bound to this fast-clock cell".into());
+-    }
+-    let z=read("fast-cue-clock-same-elf-ordinary-zero.v1.json",65536)?;
+-    if digest(&z)!=b.same_elf_ordinary_zero_sha256 { return Err("fast-clock ordinary reference changed".into()); }
+-    let z:SameElfZero=serde_json::from_slice(&z)?;
+-    if z.schema!="qualia.private.schema16.independent_same_elf_ordinary_zero_accepted.v1"
+-        || z.evaluator_sha256!=b.evaluator_sha256 || z.current_sha256!=b.source_current_sha256 || z.boot_id!=b.boot_id
+-        || !z.independently_accepted || !z.actual_inherited_locked_ofd || !z.actual_exit0_clean_group_reap_and_fence_release
+-        || !z.actor_value_adam_native_unchanged || !z.independent_source_to_portable_full_actor_value_adam_equal
+-        || !z.source_and_portable_exact_private_life_record.is_object()
+-        || z.counts!=[0,0,0] || z.organism_id!=3 || z.start_world_tick!=3074 || z.final_world_tick!=3074
+-        || z.fixed_applied_pressure_ns!=0 || z.rows_sha256!=EMPTY_ROWS || !hex(&z.portable_sha256) || !hex(&z.process_sha256)
+-        || !z.semantic_prior_off || z.cue_or_edit_present || z.authorizes_next || z.scorecard_eligible
+-        || z.official_state_changed || z.schema16_research_arm_started {
+-        return Err("actual clean same-ELF ordinary 0/0 reference is required, not authority".into());
+-    }
+-    let inner=read("fast-cue-clock-native-geometry.v1.json",8192)?;
+-    if digest(&inner)!=b.native_geometry_manifest_sha256 { return Err("fast-clock native geometry identity changed".into()); }
+-    regular_held(root,&root.join("wsp-crossed-out-of-reach-admission.v1.json"),8192,false)?;
+-    regular_held(root,&root.join("wsp-crossed-out-of-reach-independent-grant.v1.json"),8192,false)?;
+-    let scope=crossed::resolve(root,&inner)?;
+-    if !scope.is_vetted_fast_clock_geometry() || scope.run_id()!=b.run_id
+-        || scope.source_current()!=b.source_current_sha256 || scope.evaluator_sha256()!=b.evaluator_sha256
+-        || scope.decision_deadline()!=b.decision_deadline_unix_seconds
+-        || scope.finalization_deadline()!=b.finalization_deadline_unix_seconds {
+-        return Err("fast-clock admission must bind actual stock edge geometry or true silence".into());
+-    }
+-    if source.file_name().and_then(|x|x.to_str())!=Some("Current.alife-checkpoint") {
+-        return Err("fast-clock source is not the admitted private copy".into());
+-    }
+-    regular_held(root,source,alife_training::MAX_CURRENT_CHECKPOINT_BYTES,false)?;
+-    Ok((Scope{schema:SCOPE,binding:b,admission_sha256:e.admission_sha256},scope))
+-}
+-
+-impl Scope {
+-    pub(super) fn observing(&self)->bool { self.binding.mode==Mode::StockObserverOn }
+-}
+-
+-#[derive(Default)]
+-pub(super) struct Chain {
+-    previous: Option<alife_gpu_backend::GpuFastCueClockObservation>,
+-    sound: Vec<[bool;4]>,
+-    observed: usize,
+-    rejected: usize,
+-}
+-
+-impl Chain {
+-    pub(super) fn reject(&mut self, reason: &str) -> serde_json::Value {
+-        self.rejected += 1;
+-        serde_json::json!({"observer_enabled":true,"readback_recorded":false,
+-            "rejected_diagnostic":reason,"ordinary_paid_row_is_preserved":true,"causal_memory_credit":false})
+-    }
+-
+-    pub(super) fn accept(&mut self, c: alife_gpu_backend::GpuFastCueClockObservation,
+-        step: &crate::gpu_live_runtime::FoundationTrainingStep, world: &serde_json::Value)
+-        -> serde_json::Value {
+-        let b=&step.before;
+-        let a=&step.after_inference;
+-        let frame=step.frame.frame_digest().0;
+-        let side_ok=c.after_sides[2]==u32::from(a.active_activation_side)
+-            && c.initial_side==u32::from(b.active_activation_side);
+-        let sound=[world["genuine_fully_heard"].as_bool(),
+-            world["true_physical_dropout_before_expiry"].as_bool(),
+-            world["actual_emitted_atom_expired"].as_bool(),
+-            world["never_emitted_atom"].as_bool()];
+-        let [Some(heard),Some(dropout),Some(expired),Some(silence)]=sound else {
+-            return self.reject("authoritative World acoustic observation is missing");
+-        };
+-        let schedule=&step.throttle;
+-        if world["frame"]!=serde_json::json!(step.frame.frame_digest())
+-            || !side_ok || c.organism!=step.frame.organism_id().raw() || c.tick!=step.frame.tick().raw()
+-            || c.frame_digest!=frame || frame!=step.patch.pre_action().perception().frame_digest().0
+-            || step.patch.outcome().outcome_tick.raw()!=c.tick.saturating_add(1)
+-            || c.phenotype_hash!=a.phenotype.phenotype_hash().0 || c.phenotype_hash!=b.phenotype.phenotype_hash().0
+-            || c.active_weight_generation!=b.active_weight_generation || c.active_weight_generation!=a.active_weight_generation
+-            || c.active_weight_bank!=u32::from(b.active_weight_bank) || c.active_weight_bank!=u32::from(a.active_weight_bank)
+-            || c.dispatch_generation!=a.logical_dispatch_generation
+-            || b.logical_dispatch_generation.checked_add(1)!=Some(c.dispatch_generation)
+-            || schedule.organism_id_raw!=c.organism || schedule.tick!=c.tick || schedule.frame_digest!=frame
+-            || schedule.handle_slot!=c.slot || schedule.handle_generation!=c.slot_generation
+-            || schedule.dispatch_generation!=c.dispatch_generation || schedule.sequence_cursor!=c.activity_sequence
+-            || schedule.microsteps!=3 || schedule.enabled_route_ids.binary_search(&13).is_err()
+-            || schedule.enabled_route_ids.binary_search(&14).is_err()
+-            || schedule.route_schedule_digest_words()!=c.route_schedule_words
+-            || c.tick!=3074+(self.observed+self.rejected) as u64 {
+-            return self.reject("GPU capture did not join the actual sealed and settled owner/frame/weight/route");
+-        }
+-        let continuous=self.previous.as_ref().is_none_or(|p|
+-            p.organism==c.organism && p.slot==c.slot && p.slot_generation==c.slot_generation
+-                && p.phenotype_hash==c.phenotype_hash && p.tick.checked_add(1)==Some(c.tick)
+-                && p.activity_sequence.checked_add(1)==Some(c.activity_sequence)
+-                && p.dispatch_generation.checked_add(1)==Some(c.dispatch_generation)
+-                && p.after_sides[2]==c.initial_side && p.activation_bits[3]==c.activation_bits[0]);
+-        if !continuous { return self.reject("actual adjacent ping-pong activation lineage is broken"); }
+-        let bits=c.activation_bits.iter().map(|r|r.as_slice()).collect::<Vec<_>>();
+-        let record=serde_json::json!({
+-            "observer_enabled":true,"readback_recorded":true,"ordinary_paid_row_is_preserved":true,
+-            "causal_memory_credit":false,"sampled_route_or_target_effect":false,
+-            "actual_owner":c.organism,"slot":c.slot,"slot_generation":c.slot_generation,"tick":c.tick,
+-            "frame_digest":c.frame_digest,"phenotype_hash":c.phenotype_hash,"dispatch_generation":c.dispatch_generation,
+-            "activity_sequence":c.activity_sequence,"route_schedule_words":c.route_schedule_words,
+-            "activity_upload_words":c.activity_upload_words,
+-            "actual_active_weight_bank":c.active_weight_bank,"actual_active_weight_generation":c.active_weight_generation,
+-            "native_initial_side":c.initial_side,"native_microstep_result_sides":c.after_sides,
+-            "encoded_m_cells":[743,754,769,858,869],"actual_encoded_m_bits":c.encoded_m_bits,
+-            "activation_observation_prefix_cells":[743,754,769,858,869,1787,1795],
+-            "activation_observation_tail_cells":{"start":1600,"end_exclusive":1728},
+-            "actual_activation_words":bits, "activation_phases":["before0","after0","after1","after2"],
+-            "branch_abi_verified_indices":[62,63,64,70,71],
+-            "reconstructed_hinges_not_gpu_branch_flags":c.reconstructed_hinges,
+-            "same_owner_previous_after2_equals_current_before0":self.previous.is_some(),
+-            "complete_native_hearing":heard,"acoustically_absent_while_atom_live":dropout,
+-            "actual_expiry":expired,"never_heard_silence":silence,
+-        });
+-        self.sound.push([heard,dropout,expired,silence]);
+-        self.observed+=1;
+-        self.previous=Some(c);
+-        record
+-    }
+-
+-    pub(super) fn final_receipt(&self, observing:bool)->serde_json::Value {
+-        let complete=observing && self.observed==3 && self.rejected==0;
+-        let edge=complete && self.sound.as_slice()==[[true,false,false,false],[false,true,false,false],[false,false,true,false]];
+-        let quiet=complete && self.sound.as_slice()==[[false,false,false,true];3];
+-        serde_json::json!({
+-            "exact_native_cut_count":3,"observer_enabled":observing,"actual_good_observer_cuts":self.observed,
+-            "actual_rejected_observer_cuts":self.rejected,"complete_authenticated_observer":complete,
+-            "actual_same_atom_dropout_and_expiry_opportunity":edge,
+-            "true_never_emitted_quiet_observed":quiet,"stock_only":true,
+-            "no_retained_signal_or_paid_effect_claim":true,"requires_independent_off_on_parity_grade":true,
+-            "authorizes_next":false,"scorecard_eligible":false,
+-        })
+-    }
+-}

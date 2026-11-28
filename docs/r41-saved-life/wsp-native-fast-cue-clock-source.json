@@ -1,0 +1,34 @@
+{
+  "actual_rust_link_or_native_performed": false,
+  "after_sha256": {
+    "crates/alife_game_app/src/foundation_training_cycle/saved_life_retention.rs": "2f41a092ae821d8471ee049c0197dcf917b2e005275258f7b61ac8530617ab5f",
+    "crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/experiments.rs": "92a5c587b8b29eabd1aa2da1101d1d3cddfcffc005545a0537a38c38a549aa81",
+    "crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/fast_cue_clock_scope.rs": "6ca0159c8f7159a1b75b47e7bb95070ca569e262ce8e3211cb42b10149dfa897",
+    "crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/wsp_out_of_reach_scope.rs": "d08b2653a81073494eabfd6d9939521fe4e5c6744ee25cde3a03f748c93bc444",
+    "crates/alife_game_app/src/gpu_live_runtime.rs": "4c45db9ac94f2c49930825e7b89d65cdccbc4488e792ee89eabe03a6559142f8",
+    "crates/alife_game_app/src/gpu_live_runtime/staged_tick.rs": "4a91749a534404434003e291b257d2f688bcc6e4e943ed056a9cbcfee6c7dd9f",
+    "crates/alife_gpu_backend/src/closed_loop_pipeline.rs": "23b94d3ea46b91ab2df06c7d5dd677d8634c777432e38877267d851988e78202",
+    "crates/alife_gpu_backend/src/closed_loop_pipeline/fast_cue_clock.rs": "abba94994786662220610a0b1561f1ddf2d1ad9bb9367f06eb1d72b679aa4d26",
+    "crates/alife_gpu_backend/src/closed_loop_runtime/tick.rs": "c987227917349b1c9c191671577d8279647f53d4888b47b9367204109d0d81b9",
+    "crates/alife_runtime/src/session.rs": "0cee9bf1486025e1969297d31625cc4c0a072324ce5dc2238eb9cd7c23de9727"
+  },
+  "changed_before_sha256": {
+    "crates/alife_game_app/src/foundation_training_cycle/saved_life_retention.rs": "6a4cdf8ea7df35197d76857b3415470cff1ac88d9f33589141ecbdd649a0e303",
+    "crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/experiments.rs": "c284c74d8bae88946cde3dd67aedc3b4ec96db10a6792db56e34b7123635a592",
+    "crates/alife_game_app/src/foundation_training_cycle/saved_life_retention/wsp_out_of_reach_scope.rs": "8125c0417c4296e2cb3f4e0f20066742f6b94be0fd3127c6d97c75487d3dc6c2",
+    "crates/alife_game_app/src/gpu_live_runtime.rs": "55ef9737cbe4720c17c27665b444be8669e02212cea0bdcccbc91085545f3a18",
+    "crates/alife_game_app/src/gpu_live_runtime/staged_tick.rs": "229b7a6da60675ff723df2140a06aa519d0704ba20671f0fa36e13848e0e56bc",
+    "crates/alife_gpu_backend/src/closed_loop_pipeline.rs": "ddcde3a4d3b3bc08fb866b7c9be32382a2554ec5ec56ec30b375cd0a3f7ecb02",
+    "crates/alife_gpu_backend/src/closed_loop_runtime/tick.rs": "d88561a97b98bce11c563211deb7fa5b4bda4e5640db36dcc507a80c4b6734f4",
+    "crates/alife_runtime/src/session.rs": "d5150b237c251a0ccbaf28495c6c54a1d0567c812e2a280fccf3e4a4f763aa7b"
+  },
+  "emitted_source_parent": "c2ad4ad6004f2f60831cb3e364eaeb23b67fff18",
+  "emitted_source_parent_tree": "0771b06dca96dc7d27fe1fc05e3c1c09d6753129",
+  "forward_sha256": "6e25bf0a35fd6ba9dec80e82176a11843fe90c495e3ba6903f59a71b4abd323b",
+  "inverse_sha256": "d9aa5981e6e619f0fce460c3e775788161792324aadc551c18ed35aec1495e12",
+  "only_native_r44_stock_diagnostic": true,
+  "readout_predecessor_draft": "d1ac9d0f65e167515e56b797f1f8aad3c95343dee343d186497663967a523754",
+  "released_authority": false,
+  "schema": "qualia.source_only.fast_cue_clock_app_and_link.v1",
+  "unchanged_real_world_builder_sha256": "d6623b5284629f65ae7f35f36c8d55e3f98838cf257c057ff49fc0b85a26bfee"
+}
