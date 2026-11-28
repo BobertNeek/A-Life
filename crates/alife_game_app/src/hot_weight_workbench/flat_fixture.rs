@@ -305,6 +305,7 @@ pub(super) fn observe(
         .collect::<Vec<_>>();
     Ok(
         serde_json::json!({"tick":tick,"alive":alive,"pose":body.map(|o|(o.position,o.body_yaw)),
+        "head_yaw_relative_to_body":body.map(|o|o.head_yaw),
         "health":bio.map(|b|b.body.health),"injury":bio.map(|b|b.body.injury),"pain":bio.map(|b|b.homeostasis.drives.pain),
             "energy":bio.map(|b|b.body.energy),"hunger":bio.map(|b|b.homeostasis.drives.hunger),
             "fatigue":bio.map(|b|b.homeostasis.drives.fatigue),"sleeping":bio.map(|b|b.body.sleeping),
