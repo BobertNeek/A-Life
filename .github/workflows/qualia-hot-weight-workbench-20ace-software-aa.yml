@@ -1,0 +1,161 @@
+name: Qualia test-only Workbench A-A launcher build
+
+on:
+  push:
+    branches: [bob/qualia-hot-workbench-20ace-software-aa-20261128]
+    paths: [.github/workflows/qualia-hot-weight-workbench-20ace-software-aa.yml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qualia-hot-workbench-20ace-software-aa
+  cancel-in-progress: false
+
+jobs:
+  exact-software-aa-example:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    env:
+      SOURCE: 20ace8af0ce566bfa2bd55d33ddd8b40401f817e
+      TREE: 86d6841a6ab9cbf7aed50e9a8317140ebb58f9ff
+      LOCK: a2879b5de049e83c92aea378be1461b9887c5487
+      BRANCH: bob/qualia-hot-workbench-20ace-software-aa-20261128
+      WORKFLOW: .github/workflows/qualia-hot-weight-workbench-20ace-software-aa.yml
+      EXAMPLE: crates/alife_game_app/examples/workbench_software_vulkan_aa.rs
+      EXAMPLE_SHA: 4b34061a5a45655251deeded400e5f671f610f7ac732f74183ac8da7586c034f
+      EXAMPLE_BLOB: 2e69067b1f38e5b1211ff7a442c2c195d89601c7
+      RUST_TOOLCHAIN: '1.100.0'
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      RUST_TEST_THREADS: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify exact two leaves, detach and restore one example source only
+        run: |
+          set -euo pipefail
+          test "$GITHUB_EVENT_NAME" = push
+          test "$GITHUB_REF" = "refs/heads/$BRANCH"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = "$SOURCE"
+          test "$(git rev-parse "$SOURCE^{tree}")" = "$TREE"
+          test "$(git diff-tree --no-commit-id --name-status -r HEAD)" = "$(printf 'A\t%s\nA\t%s' "$WORKFLOW" "$EXAMPLE")"
+          test "$(git ls-tree HEAD -- "$EXAMPLE")" = "$(printf '100644 blob %s\t%s' "$EXAMPLE_BLOB" "$EXAMPLE")"
+          test "$(sha256sum -- "$EXAMPLE" | awk '{print $1}')" = "$EXAMPLE_SHA"
+          root="$RUNNER_TEMP/qualia-workbench-software-aa-20ace"
+          install -d -m 700 -- "$root" "$root/target" "$root/egress"
+          install -m 0400 -- "$EXAMPLE" "$root/verified-example.rs"
+          git checkout --detach "$SOURCE"
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          test "$(git hash-object -- Cargo.lock)" = "$LOCK"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          test ! -e "$EXAMPLE"
+          install -D -m 0644 -- "$root/verified-example.rs" "$EXAMPLE"
+          test "$(git status --porcelain --untracked-files=all)" = "?? $EXAMPLE"
+          test "$(sha256sum -- "$EXAMPLE" | awk '{print $1}')" = "$EXAMPLE_SHA"
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: '1.100.0'
+      - name: Run only inert launcher tests and link the reviewed test example
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/qualia-workbench-software-aa-20ace"
+          export CARGO_TARGET_DIR="$root/target"
+          export PROOF_DIR="$root"
+          target_free() { df -PB1 "$CARGO_TARGET_DIR" | awk 'NR==2 {print $4}'; }
+          memory_free() { awk '/^MemAvailable:/ {print $2}' /proc/meminfo; }
+          resource_gate() {
+            local disk ram
+            disk="$(target_free)"; ram="$(memory_free)"
+            [[ "$disk" =~ ^[0-9]+$ && "$ram" =~ ^[0-9]+$ ]]
+            (( disk >= $1 && ram >= $2 ))
+          }
+          resource_gate 8589934592 3145728
+          v="$(rustc +"$RUST_TOOLCHAIN" -vV)"
+          grep -Fqx 'commit-hash: 0ef1bc386059596dada8fb65b50425aab2ea637a' <<< "$v"
+          grep -Fqx 'host: x86_64-unknown-linux-gnu' <<< "$v"
+          printf '%s\n' "$v" > "$root/rustc.txt"
+          printf 'phase=preflight disk=%s memory_kib=%s\n' "$(target_free)" "$(memory_free)"
+          watched() {
+            local limit="$1"; shift
+            setsid timeout --signal=TERM --kill-after=10s "$limit" "$@" &
+            local pg=$! rc
+            trap 'kill -TERM -- "-$pg" 2>/dev/null || true' INT TERM
+            while kill -0 "$pg" 2>/dev/null; do
+              if ! resource_gate 4294967296 1048576; then
+                printf 'temporary disk/RAM floor refused\n' >&2
+                kill -TERM -- "-$pg" 2>/dev/null || kill -TERM "$pg" 2>/dev/null || true
+                sleep 3
+                kill -KILL -- "-$pg" 2>/dev/null || true
+                wait "$pg" || true
+                return 75
+              fi
+              sleep 2
+            done
+            if wait "$pg"; then rc=0; else rc=$?; fi
+            trap - INT TERM
+            resource_gate 4294967296 1048576
+            return "$rc"
+          }
+          cargo_args=(--locked --release -p alife_game_app --features hot-weight-workbench,gpu-tests --example workbench_software_vulkan_aa)
+          watched 22m cargo +"$RUST_TOOLCHAIN" test "${cargo_args[@]}" -- --test-threads=1 2>&1 | tee "$root/inert-tests.log"
+          grep -Ex 'test result: ok\. 4 passed; 0 failed; 0 ignored; .*' "$root/inert-tests.log"
+          for test in exact_plan_and_abort rejects_larger_alternate_failed_and_edit preserves_native_envelope_and_requires_success_after_flush fragmented_mismatch_schema_id_and_shape_never_allow_next_request; do
+            grep -Fx "test launcher::tests::$test ... ok" "$root/inert-tests.log"
+          done
+          watched 12m cargo +"$RUST_TOOLCHAIN" build "${cargo_args[@]}"
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$TREE"
+          test "$(git hash-object -- Cargo.lock)" = "$LOCK"
+          test "$(git status --porcelain --untracked-files=all)" = "?? $EXAMPLE"
+          test "$(sha256sum -- "$EXAMPLE" | awk '{print $1}')" = "$EXAMPLE_SHA"
+          resource_gate 4294967296 1048576
+          exe="$CARGO_TARGET_DIR/release/examples/workbench_software_vulkan_aa"
+          test -x "$exe"
+          test "$(stat -c '%s' "$exe")" -le 134217728
+          readelf -W -h "$exe" > "$root/elf-header.txt"
+          cp -- "$exe" "$root/egress/workbench_software_vulkan_aa"
+          cmp -- "$exe" "$root/egress/workbench_software_vulkan_aa"
+          export PROOF_FREE="$(target_free)" PROOF_MEM="$(memory_free)"
+          python3 -B - <<'PY'
+          import hashlib, json, os, pathlib
+          e = os.environ
+          p = pathlib.Path(e["PROOF_DIR"])
+          o = p / "egress"
+          def sha(f):
+              with f.open("rb") as h:
+                  return hashlib.file_digest(h, "sha256").hexdigest()
+          exe = o / "workbench_software_vulkan_aa"
+          record = dict(
+              schema="qualia.public.workbench_software_vulkan_aa_example_build.v1",
+              source_commit=e["SOURCE"], source_tree=e["TREE"], lock_git_blob=e["LOCK"],
+              workflow_commit=e["GITHUB_SHA"], example_sha256=e["EXAMPLE_SHA"], example_git_blob=e["EXAMPLE_BLOB"],
+              run_id=e["GITHUB_RUN_ID"], run_attempt=e["GITHUB_RUN_ATTEMPT"],
+              compiler=(p/"rustc.txt").read_text().splitlines(), release=True,
+              example_elf_sha256=sha(exe), example_elf_bytes=exe.stat().st_size,
+              elf_header_sha256=sha(p/"elf-header.txt"),
+              test_log_sha256=sha(p/"inert-tests.log"), inert_wire_tests_completed=4,
+              desktop_or_physical_gpu_used=False, adapter_opened=False, example_executed=False,
+              r44_provided_or_admitted=False, aa_executed=False, production_binary_modified=False,
+              production_cpu_adapter_guard_unchanged=True, private_inputs_or_outputs_absent=True,
+              post_disk_free_bytes=int(e["PROOF_FREE"]), post_memory_available_kib=int(e["PROOF_MEM"]),
+          )
+          proof = o / "QUALIFICATION.json"
+          proof.write_text(json.dumps(record, sort_keys=True, indent=2)+"\n")
+          names = ("QUALIFICATION.json", "workbench_software_vulkan_aa")
+          (o/"SHA256SUMS").write_text("".join(f"{sha(o/x)}  {x}\n" for x in names))
+          assert {x.name for x in o.iterdir()} == set(names) | {"SHA256SUMS"}
+          print(proof.read_text(), end="")
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qualia-workbench-20ace8af-software-aa-test-example
+          path: ${{ runner.temp }}/qualia-workbench-software-aa-20ace/egress
+          if-no-files-found: error
+          retention-days: 2
