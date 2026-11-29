@@ -4,7 +4,7 @@ from math import dist
 
 from .expression import paid_utterances
 from .learning import FOODS, MEAL, SURFACE_MATERIALS
-from .population import body, position
+from .population import NURSERY_BODY_TRAITS, body, position
 from .retention import offset, other, pair, prop
 from .social import first_choice, learner_events, seen_food_event
 
@@ -80,7 +80,9 @@ def peer_episode(actor, case, arm, seed, side, reverse):
         label=peer_label, position=offset(-0.46, 0.98 * side), face=offset(1.9, 0.0)
     )
     if history in ("fostered", "unrelated"):
-        learner["founder"] = dict(seed=1_933 + seed * 13 + side)
+        learner["founder"] = dict(
+            seed=1_933 + seed * 13 + side, standing_variation=NURSERY_BODY_TRAITS
+        )
     phases.append(
         (
             "live-peer",
@@ -101,7 +103,9 @@ def peer_episode(actor, case, arm, seed, side, reverse):
             label=successor, position=offset(-0.48, 0.98 * side), face=offset(1.9, 0.0)
         )
         if history in ("fostered", "unrelated"):
-            new_peer["founder"] = dict(seed=2_011 + seed * 19 - side)
+            new_peer["founder"] = dict(
+                seed=2_011 + seed * 19 - side, standing_variation=NURSERY_BODY_TRAITS
+            )
         phases.append(
             (
                 "second-peer",

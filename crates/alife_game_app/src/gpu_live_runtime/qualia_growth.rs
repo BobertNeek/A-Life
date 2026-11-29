@@ -31,6 +31,12 @@ struct GrowthNeuralAsset {
     topology: GpuV11Checkpoint,
 }
 
+fn growth_failure(step: &'static str, error: impl std::fmt::Display) -> GameAppShellError {
+    GameAppShellError::InvalidProductionFrontend {
+        message: format!("N4096 growth {step}: {error}"),
+    }
+}
+
 fn restore_growth_activity(
     target: &mut GpuClosedLoopBackend,
     handle: GpuBrainHandle,
@@ -143,6 +149,22 @@ fn restore_growth_activity(
 }
 
 impl GpuLiveBrainRuntime {
+    pub(crate) fn qualia_activation_anchor_readback(
+        &mut self,
+        organism: OrganismId,
+    ) -> Result<Vec<u32>, GameAppShellError> {
+        let handle = self.evidence_handle(organism)?;
+        let state = self
+            .backend
+            .snapshot_brain(handle, self.world.tick())?
+            .into_parts();
+        Ok(if state.active_activation_side == 0 {
+            state.activation_a_bits
+        } else {
+            state.activation_b_bits
+        })
+    }
+
     pub(crate) fn verify_qualia_growth_anchors(
         &mut self,
         organism: OrganismId,
@@ -171,19 +193,30 @@ impl GpuLiveBrainRuntime {
             migration.phenotype.neuron_count(),
         )?;
         let source = self.backend.snapshot_brain(prior, tick)?;
-        let mut target = GpuClosedLoopBackend::new_required(GpuRuntimeProfile::production_v1())?;
-        let scratch = target.insert_research_brain(organism, migration.phenotype.clone())?;
-        target.restore_v11(scratch, topology.clone())?;
-        let target_topology = target.checkpoint_live_topology(scratch)?;
-        let template = target.snapshot_brain(scratch, tick)?;
-        let migrated = source.transport_growth_anchors(
-            &template,
-            &migration.receipt,
-            &resident.phenotype,
-            &migration.phenotype,
-            &source_topology,
-            &target_topology,
-        )?;
+        let mut target = GpuClosedLoopBackend::new_required(GpuRuntimeProfile::production_v1())
+            .map_err(|error| growth_failure("device creation", error))?;
+        let scratch = target
+            .insert_research_brain(organism, migration.phenotype.clone())
+            .map_err(|error| growth_failure("slot admission", error))?;
+        target
+            .restore_v11(scratch, topology.clone())
+            .map_err(|error| growth_failure("topology install", error))?;
+        let target_topology = target
+            .checkpoint_live_topology(scratch)
+            .map_err(|error| growth_failure("topology readback", error))?;
+        let template = target
+            .snapshot_brain(scratch, tick)
+            .map_err(|error| growth_failure("template readback", error))?;
+        let migrated = source
+            .transport_growth_anchors(
+                &template,
+                &migration.receipt,
+                &resident.phenotype,
+                &migration.phenotype,
+                &source_topology,
+                &target_topology,
+            )
+            .map_err(|error| growth_failure("bank and replay remap", error))?;
         target.remove_brain(scratch)?;
         fs::create_dir(evidence_dir)?;
         let asset_file = evidence_dir.join("growth-neural.json");
@@ -214,12 +247,14 @@ impl GpuLiveBrainRuntime {
             alife_storage::write(&asset_file, serde_json::to_vec(&asset)?)?;
             migrated.clone()
         };
-        let restored = target.restore_research_brain_with_topology(
-            organism,
-            migration.phenotype.clone(),
-            Some(topology),
-            GpuBrainRestoreRequest::try_new(asset)?,
-        )?;
+        let restored = target
+            .restore_research_brain_with_topology(
+                organism,
+                migration.phenotype.clone(),
+                Some(topology),
+                GpuBrainRestoreRequest::try_new(asset)?,
+            )
+            .map_err(|error| growth_failure("neural restore", error))?;
         let opening_activity = self.backend.snapshot_activity_state(prior)?;
         restore_growth_activity(
             &mut target,
@@ -227,7 +262,8 @@ impl GpuLiveBrainRuntime {
             &migration.phenotype,
             opening_activity.clone(),
             tick.raw(),
-        )?;
+        )
+        .map_err(|error| growth_failure("activity restore", error))?;
         let resumed_activity = target.snapshot_activity_state(restored.handle)?;
         let independent = target.snapshot_brain(restored.handle, tick)?;
         if independent != migrated

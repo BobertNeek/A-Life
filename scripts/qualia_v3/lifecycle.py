@@ -1,7 +1,7 @@
 """Disclosed newborn recombination trials with genetic and live save evidence."""
 
 from .learning import FOODS, SURFACE_MATERIALS
-from .population import paid
+from .population import NURSERY_BODY_TRAITS, paid
 from .retention import offset, pair, prop
 
 CROSS_ARMS = ("cross", "incompatible", "unbred")
@@ -18,7 +18,9 @@ def cross_episode(actor, arm, seed, side, reverse):
             position=offset(1.25, 0.18 * side),
             face=offset(2.8, 0.24 * side),
             founder=dict(
-                seed=seed * 23 + side + 10, distinct_dependency=arm == "incompatible"
+                seed=seed * 23 + side + 10,
+                distinct_dependency=arm == "incompatible",
+                standing_variation=NURSERY_BODY_TRAITS,
             ),
         ),
     )
@@ -82,6 +84,8 @@ def measure_cross(design, stages, receipts):
         )
     results = {}
     for name in ("probe", "cold"):
+        if name not in receipts:
+            continue
         receipt = receipts[name]
         if receipt["source_sha256"] != receipts["birth"]["endpoint_sha256"] or (
             {c["id"]: c for c in receipt["opened_creatures"]} != closing
@@ -148,7 +152,10 @@ def paired_cross(arms):
         ):
             issues.add("the native managed request kept the same parental role order")
         for name, probe in result["probes"].items():
-            control = other["probes"][name]
+            control = other["probes"].get(name)
+            if control is None:
+                issues.add("paired allocation did not independently admit the newborn")
+                continue
             if any(
                 probe["targets"][role] == control["targets"][role]
                 for role in probe["targets"]

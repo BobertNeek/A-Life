@@ -3,7 +3,7 @@
 from .advanced import leakage_interval
 from .learning import FOODS, SURFACE_MATERIALS
 from .plan_compose import paid_on
-from .population import body
+from .population import NURSERY_BODY_TRAITS, body
 from .retention import offset, pair, prop
 from .social import first_choice, learner_events
 
@@ -109,6 +109,7 @@ def inherited_episode(actor, case, arm, seed, side, reverse):
                         + index
                         + (137 if mode == "unrelated" else 0),
                         learned_developmental_prior=mode == "promoted",
+                        standing_variation=NURSERY_BODY_TRAITS,
                     ),
                 ),
             ),

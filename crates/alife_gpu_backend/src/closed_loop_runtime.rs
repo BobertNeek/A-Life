@@ -3448,10 +3448,15 @@ impl GpuClosedLoopBackend {
                 .filter(|region| region.enabled && region.len >= 2)
                 .ok_or(ScaffoldContractError::PhenotypeCompile)?)
         } else { None };
+        let live_topology = self.checkpoint_live_topology(handle)?;
+        let live_synapses = bytemuck::try_cast_slice::<u32, crate::GpuSynapseLearningMetadata>(
+            &live_topology.synapse_learning_metadata_words,
+        )
+        .map_err(|_| ScaffoldContractError::InvalidSparseProjectionSchema)?;
         replay.validate_contract(
             phenotype.replay_capture_plan().event_capacity(),
             phenotype.replay_capture_plan().sample_capacity(),
-            phenotype.budgets().global.total_synapses,
+            live_topology.total_synapse_count,
         )?;
         let base_pairs = phenotype
             .synapses()
@@ -3475,13 +3480,14 @@ impl GpuClosedLoopBackend {
                 if eligibility == 0 {
                     return None;
                 }
-                let synapse = phenotype
-                    .synapses()
-                    .get(usize::try_from(span.local_synapse_id).ok()?)?;
-                if reserve.is_some_and(|region| !region.contains_neuron(synapse.target())) {
+                // Replay names the packed live coordinate. Phenotype ordering
+                // and live structural insertions can give that index a
+                // different source and target in the immutable scaffold.
+                let synapse = live_synapses.get(usize::try_from(span.local_synapse_id).ok()?)?;
+                if reserve.is_some_and(|region| !region.contains_neuron(synapse.target_neuron)) {
                     return None;
                 }
-                Some((synapse.source(), synapse.target(), eligibility))
+                Some((synapse.source_neuron, synapse.target_neuron, eligibility))
             })
             .take(32)
             .collect::<Vec<_>>();
@@ -5374,8 +5380,15 @@ impl GpuClosedLoopBackend {
                     .max_hot_brains
                     .checked_sub(self.admission.live_brains)
                     .ok_or(ScaffoldContractError::NeuralBackendUnavailable)?;
-                let slot_capacity =
-                    u32::from(self.runtime_profile.growth_chunk_slots).min(remaining_hot);
+                // Research growth admits an individual life. A production
+                // cohort-sized N4096 arena can exceed a single storage binding
+                // even when the individual slot fits the device.
+                let chunk_slots = if allow_research {
+                    1
+                } else {
+                    u32::from(self.runtime_profile.growth_chunk_slots)
+                };
+                let slot_capacity = chunk_slots.min(remaining_hot);
                 if slot_capacity == 0 {
                     return Err(ScaffoldContractError::NeuralBackendUnavailable);
                 }

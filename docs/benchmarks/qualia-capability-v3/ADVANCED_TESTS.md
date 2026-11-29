@@ -188,6 +188,9 @@ Private-history cells query sensitive adults separately and observe descendants
 without the private cue. Wild trials establish founding trait variation, let
 ordinary world biology and creature actions determine reproduction, and record
 lineage depth, resource regrowth, movement and neutral marker frequency.
+Matched nursery founders use the same starting body alleles within each
+comparison. The trace retains actual energy, survival and adaptation after
+birth.
 Use `--selection-intervals` for a short fixture diagnostic.
 
 ```sh
@@ -198,8 +201,9 @@ python scripts/run_qualia_v3_episodes.py target/release/qualia_v3_stage CURRENT.
 Expansion uses a mature canonical N2048 source and compares the unchanged life,
 a same-size checkpoint rebuild and a research N4096 admission. The runner
 records the old-anchor map, exact native neural readbacks, completed decisions
-and GPU work. It independently reloads both the migration boundary and an
-awake post-growth checkpoint. The latter binds the starting save digest,
+and GPU work. It compares the first 32 paid activation readbacks through the
+stable address map and independently reloads both the migration boundary
+and an awake post-growth checkpoint. The latter binds the starting save digest,
 grown world and neural state, remapped live topology, memory, predictor,
 language, replay and activity state. It uses explicit research admission.
 Campaign qualification also requires productive use of additional capacity

@@ -906,8 +906,9 @@ pub struct FoundationWeightAsset {
 }
 
 impl FoundationWeightAsset {
-    /// Same hereditary coordinates and source training stage. Changes to a
-    /// child's plasticity program can require a new manifest for these weights.
+    /// Same complete packed address map, hereditary weight bytes and training
+    /// stage. Child-specific route, decoder and plasticity parameters are
+    /// checked against the phenotype when constructing the child's manifest.
     pub(crate) fn same_n2048_founder_coordinates(&self, other: &Self) -> bool {
         let a = self.manifest();
         let b = other.manifest();
@@ -918,14 +919,12 @@ impl FoundationWeightAsset {
             && b.capacity_class_id == a.capacity_class_id
             && b.sensor_profile == a.sensor_profile
             && b.layout_digest == a.layout_digest
-            && b.action_decoder_digest == a.action_decoder_digest
-            && b.speech_decoder_digest == a.speech_decoder_digest
-            && b.memory_decoder_digest == a.memory_decoder_digest
             && b.language_codebook_digest == a.language_codebook_digest
-            && b.route_abi_digest == a.route_abi_digest
             && b.address_map_digest == a.address_map_digest
             && b.training_stage == a.training_stage
-            && other.weights == self.weights
+            && self.weights.len() == other.weights.len()
+            && self.weights.iter().zip(&other.weights)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
     }
 
     pub const fn is_n2048_signed_motor_v3(&self) -> bool {

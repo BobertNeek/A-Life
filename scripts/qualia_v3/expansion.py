@@ -1,6 +1,7 @@
 """Measure a same-life N2048 rebuild and research capacity continuation."""
 
 from math import dist, remainder, tau
+from struct import pack, unpack
 
 from .learning import MEAL, SURFACE_MATERIALS
 from .population import body, paid, position
@@ -11,6 +12,7 @@ DYNAMICS_DECISIONS = 32
 POSITION_TOLERANCE_M = 0.02
 YAW_TOLERANCE_RAD = 0.04
 PHYSIOLOGY_TOLERANCE = 0.002
+ACTIVATION_TOLERANCE = 0.03
 
 
 def expansion_episode(actor, arm, seed, side, reverse):
@@ -153,6 +155,7 @@ def measure_expansion(design, stages, receipts):
                     body=resident,
                     work=work["counters"],
                     neural_cost_q24=work["neural_cost_q24"],
+                    activation_anchors=frame.get("activation_anchors"),
                 )
             )
         if expanded:
@@ -227,6 +230,36 @@ def compare_dynamics(a, b):
     return continuous
 
 
+def activation_values(words):
+    return unpack(f"<{len(words)}f", pack(f"<{len(words)}I", *words))
+
+
+def compare_activation_anchors(a, b, growth=None):
+    count, largest = 0, None
+    prefix_within_tolerance = True
+    for left, right in zip(a, b):
+        source, target = left["activation_anchors"], right["activation_anchors"]
+        if source is None or target is None or left["tick"] != right["tick"]:
+            break
+        indices = growth if growth is not None else range(len(target))
+        if len(indices) != len(source) or any(i >= len(target) for i in indices):
+            raise ValueError(
+                "GPU activation readback does not fit its retained anchor map"
+            )
+        values = activation_values(target)
+        delta = max(
+            abs(old - values[i]) for old, i in zip(activation_values(source), indices)
+        )
+        largest = delta if largest is None else max(largest, delta)
+        prefix_within_tolerance &= delta <= ACTIVATION_TOLERANCE
+        count += prefix_within_tolerance
+    return dict(
+        paid_decisions_within_tolerance=count,
+        maximum_absolute_delta=largest,
+        tolerance=ACTIVATION_TOLERANCE,
+    )
+
+
 def paired_expansion(arms):
     issues = {issue for result in arms.values() for issue in result["unresolved"]}
     comparisons = []
@@ -259,6 +292,14 @@ def paired_expansion(arms):
                     ),
                     consecutive_matching_larger_decisions=compare_dynamics(
                         a["decisions"], c["decisions"]
+                    ),
+                    sham_activations=compare_activation_anchors(
+                        a["decisions"], b["decisions"]
+                    ),
+                    larger_activations=compare_activation_anchors(
+                        a["decisions"],
+                        c["decisions"],
+                        c["anchor_audit"]["neural_mapping"]["source_to_target_neurons"],
                     ),
                     target_decisions=DYNAMICS_DECISIONS,
                     retained_meals=[len(result["meal_ticks"]) for result in (a, b, c)],

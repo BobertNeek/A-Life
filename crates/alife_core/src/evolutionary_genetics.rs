@@ -1138,7 +1138,8 @@ impl CreatureGenome {
 
     /// Anchored V2 or signed-motor V3 founders may carry different inherited
     /// weights within the same immutable policy/family and structural identity.
-    /// V1 and ordinary candidate assets retain the existing exact-match rule.
+    /// A V1 dependency may be rebound only within its exact learned coordinates
+    /// and hereditary weight payload.
     pub fn compatible_n2048_foundation_assets(&self, other: &Self) -> bool {
         match (
             &self.n2048_foundation_candidate,

@@ -4912,6 +4912,24 @@ impl GpuLiveBrainRuntime {
         deterministic_seed: u64,
         brain_class: BrainScaleTier,
     ) -> Result<Self, GameAppShellError> {
+        Self::restore_loaded_save_with_options(
+            backend,
+            durable_manifest,
+            loaded_save,
+            deterministic_seed,
+            brain_class,
+            GpuLiveRuntimeConstructionOptions::production(),
+        )
+    }
+
+    fn restore_loaded_save_with_options(
+        backend: GpuClosedLoopBackend,
+        durable_manifest: GpuDurableSaveManifest,
+        loaded_save: GpuLoadedSaveManifest,
+        deterministic_seed: u64,
+        brain_class: BrainScaleTier,
+        options: GpuLiveRuntimeConstructionOptions,
+    ) -> Result<Self, GameAppShellError> {
         let save = &loaded_save.save;
         if save.config.deterministic_seed != save.deterministic_seed {
             return Err(GameAppShellError::InvalidGraphicalLaunch {
@@ -4945,7 +4963,7 @@ impl GpuLiveBrainRuntime {
                         retained_credit: state.memory.retained_learning.is_some(),
                     }),
             );
-        let mut runtime = Self::restore_with_checkpoints(
+        let mut runtime = Self::restore_with_checkpoint_options(
             backend,
             world,
             deterministic_seed,
@@ -4953,6 +4971,7 @@ impl GpuLiveBrainRuntime {
             &store,
             &save.assets,
             &checkpoints,
+            options,
         )?;
         for creature in &save.creatures {
             if !runtime.residents.contains_key(&creature.organism_id.raw()) {
@@ -6293,17 +6312,15 @@ impl GpuLiveBrainRuntime {
     #[cfg(feature = "hot-weight-workbench")]
     pub(crate) fn restore_qualia_population(
         backend: GpuClosedLoopBackend,
-        world: HeadlessWorld,
-        store: &GpuCheckpointAssetStore,
-        manifest: &AssetManifest,
-        checkpoints: &[GpuBrainSaveState],
+        manifest: GpuDurableSaveManifest,
+        loaded: GpuLoadedSaveManifest,
     ) -> Result<Self, GameAppShellError> {
-        let seed = world.seed();
+        let seed = loaded.save.deterministic_seed;
         let mut options = GpuLiveRuntimeConstructionOptions::production();
         options.audited_cognition = true;
         options.preserve_disabled_prior_resume = true;
-        Self::restore_with_checkpoint_options(
-            backend, world, seed, BrainScaleTier::Standard2048, store, manifest, checkpoints, options,
+        Self::restore_loaded_save_with_options(
+            backend, manifest, loaded, seed, BrainScaleTier::Standard2048, options,
         )
     }
 

@@ -7,7 +7,7 @@ use super::{
     qualia_stage::PressureLink,
 };
 use crate::{
-    GpuCheckpointAssetStore, GpuDurableSaveManifest, gpu_live_runtime::GpuLiveBrainRuntime,
+    GpuDurableSaveManifest, gpu_live_runtime::GpuLiveBrainRuntime,
     hot_weight_workbench::scenario::ScenarioSpawnPropSpec,
 };
 use alife_core::{LanguageTokenId, OrganismId, TeacherPerceptionChannel, Vec3f, WorldEntityId};
@@ -418,28 +418,15 @@ pub fn run_qualia_population(source: &Path, output: &Path, bytes: &[u8]) -> Resu
     }
     let save_path = life.join("world.json");
     let assets = life.join("world-assets");
-    let (_, loaded) = GpuDurableSaveManifest::open_loaded(&save_path, &assets)?;
-    let world = loaded.save.restore_headless_world()?;
-    if world.organism_registry().iter().count() > if recipe.lineage_monitor { 16 } else { 4 } {
+    let (manifest, loaded) = GpuDurableSaveManifest::open_loaded(&save_path, &assets)?;
+    if loaded.save.creatures.len() > if recipe.lineage_monitor { 16 } else { 4 } {
         return Err("population fixture supports up to four resident lives".into());
     }
-    let checkpoints = loaded
-        .save
-        .creatures
-        .iter()
-        .filter_map(|c| c.gpu_brain.clone())
-        .collect::<Vec<_>>();
     let backend = GpuClosedLoopBackend::new_required(GpuRuntimeProfile::production_v1())?;
     let hardware = serde_json::to_value(backend.hardware_receipt())?;
-    let store = GpuCheckpointAssetStore::new(&assets)?;
-    let mut runtime = GpuLiveBrainRuntime::restore_qualia_population(
-        backend,
-        world,
-        &store,
-        &loaded.save.assets,
-        &checkpoints,
-    )?;
-    runtime.rebind_durable_checkpoint_boundary(&save_path, &assets, &loaded.save)?;
+    let mut runtime =
+        GpuLiveBrainRuntime::restore_qualia_population(backend, manifest, loaded.clone())
+            .map_err(|error| format!("could not reopen native population: {error}"))?;
     let origin_sha256 = sha256(&original);
     let growth_anchor_audit =
         if recipe.verify_growth_anchors || recipe.growth_anchor_reopen.is_some() {
@@ -716,6 +703,7 @@ pub fn run_qualia_population(source: &Path, output: &Path, bytes: &[u8]) -> Resu
         .iter()
         .find(|record| record.organism_id() != recipe.actor && record.lifecycle().is_alive())
         .map(WorldOrganismRecord::organism_id);
+    let mut activation_readbacks = 0;
     while runtime.world().tick().raw() < end {
         if SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() >= deadline {
             return Err("population runtime did not reach the declared endpoint".into());
@@ -739,7 +727,9 @@ pub fn run_qualia_population(source: &Path, output: &Path, bytes: &[u8]) -> Resu
         }
         let before = bodies(runtime.world())?;
         let props_before = objects(runtime.world(), &observed);
-        runtime.tick()?;
+        runtime
+            .tick()
+            .map_err(|error| format!("native population tick {tick}: {error}"))?;
         if runtime.world().tick().raw() == tick {
             std::thread::yield_now();
             continue;
@@ -747,6 +737,18 @@ pub fn run_qualia_population(source: &Path, output: &Path, bytes: &[u8]) -> Resu
         if runtime.world().tick().raw() != tick + 1 {
             return Err("discontinuous population interval".into());
         }
+        let activation_anchors = if recipe.observe_neural_work
+            && activation_readbacks < 32
+            && runtime
+                .last_activity_work_receipts()
+                .iter()
+                .any(|work| work.organism_id_raw == recipe.actor.raw() && work.tick == tick)
+        {
+            activation_readbacks += 1;
+            Some(runtime.qualia_activation_anchor_readback(recipe.actor)?)
+        } else {
+            None
+        };
         let mut row = serde_json::to_vec(&json!({
             "tick":tick, "before":before, "after":bodies(runtime.world())?,
             "props_before":props_before, "props_after":objects(runtime.world(), &observed),
@@ -755,6 +757,7 @@ pub fn run_qualia_population(source: &Path, output: &Path, bytes: &[u8]) -> Resu
             "lineage":recipe.lineage_monitor.then(|| qualia_lifecycle::lineage_census(runtime.world())),
             "ecology":recipe.lineage_monitor.then(|| runtime.world().ecology_metrics()),
             "neural_work":recipe.observe_neural_work.then(|| runtime.last_activity_work_receipts()),
+            "activation_anchors":activation_anchors,
             "teacher_emissions":nursery_events,
         }))?;
         row.push(b'\n');
@@ -789,7 +792,9 @@ pub fn run_qualia_population(source: &Path, output: &Path, bytes: &[u8]) -> Resu
         )?;
         ("growth/grown-life.json", None, Some(growth))
     } else {
-        let exact = runtime.capture_portable_checkpoint()?;
+        let exact = runtime.capture_portable_checkpoint().map_err(|error| {
+            format!("could not capture native population at tick {end}: {error}")
+        })?;
         let published = GpuDurableSaveManifest::publish_snapshot(&save_path, &assets, &exact)?;
         if published.save != exact {
             return Err("portable population boundary changed during publication".into());

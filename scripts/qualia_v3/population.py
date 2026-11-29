@@ -13,6 +13,7 @@ from pathlib import Path
 from .retention import offset, prop
 
 POPULATION_ARMS = {"danger-defense": ("threat", "neutral", "occluded", "quiet")}
+NURSERY_BODY_TRAITS = (0.42, -8.7, 0.32)
 
 
 def danger_defense(actor, arm, seed, side, reverse):
@@ -97,18 +98,16 @@ def run_population(binary, source, output, phases, design):
             if recipe.get("scene_peer") == "@offspring":
                 birth = (receipts["birth"]["managed_cross"] or {}).get("outcome", {})
                 if "organism" not in birth:
-                    raise ValueError(
-                        "managed cross did not admit an offspring to probe"
-                    )
+                    break
                 recipe = dict(recipe, scene_peer=f"organism-{birth['organism']}")
             args = output / f"{phase}.request.json"
             dump(args, recipe)
             root = Path(directory) / phase
             previous = endpoints[design["reopen_from"].get(phase, last)]
             with (output / f"{phase}.stderr.log").open("x") as stderr:
-                subprocess.run(
+                completed = subprocess.run(
                     [binary, "--population", previous, root, args],
-                    check=True,
+                    check=False,
                     stdout=subprocess.DEVNULL,
                     stderr=stderr,
                     env={
@@ -119,6 +118,11 @@ def run_population(binary, source, output, phases, design):
                         "TMP": directory,
                     },
                 )
+            if completed.returncode:
+                audit = root / "growth" / "growth-anchors.json"
+                if audit.is_file():
+                    shutil.copyfile(audit, output / f"{phase}.growth-anchors.json")
+                completed.check_returncode()
             receipt = json.loads((root / "population.receipt.json").read_bytes())
             dump(output / f"{phase}.receipt.json", receipt)
             trace = (root / "population.jsonl").read_bytes()
