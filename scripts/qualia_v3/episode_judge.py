@@ -2,19 +2,51 @@
 
 import math
 from .concept import measure_generalize, paired_generalize
+from .composition import measure_receive, paired_receive
 from .danger import measure_fewshot, paired_fewshot
 from .danger_transfer import measure_transfer, paired_transfer
+from .expression import measure_expression, paired_expression
 from .learning import measure_reversal, paired_reversal
+from .lifecycle import measure_cross, paired_cross
 from .observe import observed
 from .prior import measure_prior, paired_prior
+from .prediction import measure_prediction, paired_prediction
+from .planning import measure_transfer_plan, paired_transfer_plan
+from .plan_compose import observe_compose, paired_compose
 from .retention import observe_retention, paired_retention
 from .interleave import measure_interleave, paired_interleave
+from .inherited import measure_inherited, paired_inherited
 from .inspection import measure_inspection, paired_inspection
-from .structural import measure_structure, paired_structure
+from .structural import measure_specialization, measure_structure, paired_specialization, paired_structure
+from .transplant import measure_transplant, paired_transplant
+from .population import measure_defense, paired_defense
+from .peer import PEER_CASE_ARMS, measure_peer, paired_peer
 from .remedy import measure_remedy, paired_remedy
+from .selection import measure_selection, paired_selection
+from .social import measure_observation, measure_teacher, paired_observation, paired_teacher
 
 
 def observe_episode(case, arm, design, stages, receipts=None):
+    if case == "dev-cross":
+        return measure_cross(design, stages, receipts)
+    if case == "dev-transplant":
+        return measure_transplant(design, stages, receipts)
+    if case == "dev-selection":
+        return measure_selection(design, stages, receipts)
+    if case in ("dev-inherit", "dev-private"):
+        return measure_inherited(design, stages, receipts)
+    if case == "express-disambiguate":
+        return measure_expression(design, stages, receipts)
+    if case in PEER_CASE_ARMS:
+        return measure_peer(design, stages, receipts)
+    if case == "danger-defense":
+        return measure_defense(design, stages, receipts)
+    if case == "social-teacher":
+        return measure_teacher(design, stages, receipts)
+    if case == "social-observe":
+        return measure_observation(design, stages, receipts)
+    if case == "receive-compose":
+        return measure_receive(design, stages, receipts)
     if case == "drive-remedy":
         return measure_remedy(arm, design, stages, receipts)
     if case in ("learn-retain", "learn-continual"):
@@ -23,8 +55,16 @@ def observe_episode(case, arm, design, stages, receipts=None):
         return measure_interleave(arm, design, stages, receipts)
     if case == "plan-inspect":
         return measure_inspection(arm, design, stages, receipts)
+    if case == "plan-predict":
+        return measure_prediction(design, stages, receipts)
+    if case == "plan-transfer":
+        return measure_transfer_plan(design, stages, receipts)
+    if case == "plan-compose":
+        return observe_compose(design, stages, receipts)
     if case == "dev-structure":
         return measure_structure(arm, design, stages, receipts)
+    if case == "dev-specialize":
+        return measure_specialization(arm, design, stages, receipts)
     if case == "danger-fewshot":
         return measure_fewshot(arm, design, stages, receipts)
     if case == "danger-transfer":
@@ -475,6 +515,30 @@ def observe_episode(case, arm, design, stages, receipts=None):
 
 
 def paired_episodes(case, arms):
+    if case in ("dev-inherit", "dev-private"):
+        return paired_inherited(arms)
+    if case == "dev-selection":
+        return paired_selection(arms)
+    if case == "dev-specialize":
+        return paired_specialization(arms)
+    if case == "dev-transplant":
+        return paired_transplant(arms)
+    if case == "express-disambiguate":
+        return paired_expression(arms)
+    if case in PEER_CASE_ARMS:
+        return paired_peer(arms)
+    if case == "dev-cross":
+        return paired_cross(arms)
+    if case == "plan-compose":
+        return paired_compose(arms)
+    if case == "danger-defense":
+        return paired_defense(arms)
+    if case == "social-teacher":
+        return paired_teacher(arms)
+    if case == "social-observe":
+        return paired_observation(arms)
+    if case == "receive-compose":
+        return paired_receive(arms)
     if case == "drive-remedy":
         return paired_remedy(arms)
     """All mirrored and allocation cells must exist. Selection controls cannot earn points."""
@@ -494,6 +558,10 @@ def paired_episodes(case, arms):
         return paired_interleave(arms)
     if case == "plan-inspect":
         return paired_inspection(arms)
+    if case == "plan-predict":
+        return paired_prediction(arms)
+    if case == "plan-transfer":
+        return paired_transfer_plan(arms)
     if case == "dev-structure":
         return paired_structure(arms)
     if case == "danger-fewshot":

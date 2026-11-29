@@ -2902,7 +2902,6 @@ pub(crate) struct GpuFixedSlotUpload {
 }
 
 impl GpuFixedSlotUpload {
-    #[cfg(any(test, feature = "training-rollout"))]
     pub(crate) fn validate_weight_only_successor(
         &self,
         next: &Self,
@@ -4072,7 +4071,6 @@ impl GpuFixedClassArenaBuffers {
 
     /// One queue transaction updates only the immutable learned base and its
     /// compiled identity. No mutable buffer is referenced by these copies.
-    #[cfg(feature = "training-rollout")]
     pub(crate) fn record_weight_only_policy_upload(
         &self,
         device: &wgpu::Device,

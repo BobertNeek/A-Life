@@ -325,6 +325,9 @@ pub(crate) trait StageObserver {
     fn real_time_cadence(&self) -> bool;
     fn observe_recall_sources(&self) -> bool;
     fn sleep_structural_edits_enabled(&self) -> bool;
+    fn sleep_reserve_recruitment(&self) -> bool;
+    fn candidate_forecasts_enabled(&self) -> bool;
+    fn candidate_lookahead_enabled(&self) -> bool;
     fn open(
         &mut self,
         world: &mut alife_world::HeadlessWorld,
@@ -533,6 +536,9 @@ pub(crate) fn evaluate_with_observer(
     if let Some(stage) = observer.as_deref_mut() {
         runtime.capture_foundation_recall_sources(stage.observe_recall_sources());
         runtime.set_saved_life_structural_edits(stage.sleep_structural_edits_enabled());
+        runtime.set_saved_life_reserve_structural_edits(stage.sleep_reserve_recruitment());
+        runtime.set_saved_life_candidate_forecasts(stage.candidate_forecasts_enabled());
+        runtime.set_saved_life_candidate_lookahead(stage.candidate_lookahead_enabled());
         receipt["kind"] = serde_json::json!("qualia-v3-native-stage");
         receipt["stage"] = stage.open(runtime.world_mut(), id)?;
     }

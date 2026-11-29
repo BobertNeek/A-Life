@@ -2317,6 +2317,7 @@ struct AuthoritativeGpuSleepDriver<'a> {
 
 struct AuthoritativeSleepContext<'a> {
     structural_edits_enabled: bool,
+    reserve_structural_edits: bool,
     memory: &'a mut MemorySidecarState,
     predictor: &'a mut GroundedSuccessorPredictor,
     topology: &'a mut TopologySidecar,
@@ -2575,8 +2576,9 @@ impl GpuSleepConsolidationDriver for AuthoritativeGpuSleepDriver<'_> {
             if let Some(armed) = self.fail_stop_armed.as_deref_mut() {
                 *armed = true;
             }
-            self.backend
-                .apply_v11_sleep_structural_phase(self.handle, &evidence)?;
+            self.backend.apply_v11_sleep_structural_phase_with_reserve_scope(
+                self.handle, &evidence, context.reserve_structural_edits,
+            )?;
         }
         if let Some(last_sleep_work) = self.last_sleep_work.as_mut() {
             **last_sleep_work = Some(receipt.clone());
@@ -3798,6 +3800,11 @@ pub struct GpuLiveBrainRuntime {
     #[cfg(feature = "foundation-training")]
     capture_foundation_recall_sources: bool,
     sleep_structural_edits_enabled: bool,
+    reserve_structural_edits: bool,
+    candidate_forecasts_enabled: bool,
+    candidate_lookahead_enabled: bool,
+    #[cfg(feature = "hot-weight-workbench")]
+    qualia_candidate_uploads: Option<Vec<(OrganismId, alife_core::PerceptionFrameDigest, Vec<alife_gpu_backend::GpuCognitiveProjectionRecord>)>>,
     #[cfg(feature = "foundation-training")]
     recent_foundation_activity: BTreeMap<u64, Vec<FoundationActivityEvidence>>,
     #[cfg(feature = "foundation-training")]
@@ -4701,12 +4708,17 @@ fn seal_prepared_selection_core(
         &prediction_update.error,
         prediction_update.prediction.category_coverage,
     )?;
+    let continuation_work = cognitive_context.cognitive_projection.as_ref()
+        .map_or(0, |projection| projection.candidates.iter()
+            .filter_map(|candidate| candidate.continuation.as_ref())
+            .map(|next| next.prediction.predicted_successor.len() as u64)
+            .sum::<u64>());
     let cognitive_work = cognitive_work_receipt(
         &cognitive_context,
         &memory,
         &work.counters,
         &v11_work,
-        prediction_update.error.len() as u64,
+        (prediction_update.error.len() as u64).saturating_add(continuation_work),
         frame.grip_proprioception().map_or(0, |r| r.work_units()),
     )?;
     resident.last_cognitive_context = Some(cognitive_context.clone());
@@ -5926,6 +5938,21 @@ impl GpuLiveBrainRuntime {
         self.sleep_structural_edits_enabled = enabled;
     }
 
+    #[cfg(feature = "foundation-training")]
+    pub(crate) fn set_saved_life_reserve_structural_edits(&mut self, enabled: bool) {
+        self.reserve_structural_edits = enabled;
+    }
+
+    #[cfg(feature = "foundation-training")]
+    pub(crate) fn set_saved_life_candidate_forecasts(&mut self, enabled: bool) {
+        self.candidate_forecasts_enabled = enabled;
+    }
+
+    #[cfg(feature = "foundation-training")]
+    pub(crate) fn set_saved_life_candidate_lookahead(&mut self, enabled: bool) {
+        self.candidate_lookahead_enabled = enabled;
+    }
+
     /// Read final world-owned biology without consuming the retirement evidence.
     #[cfg(feature = "foundation-training")]
     pub fn foundation_terminal_biology(
@@ -6146,6 +6173,11 @@ impl GpuLiveBrainRuntime {
             #[cfg(feature = "foundation-training")]
             capture_foundation_recall_sources: false,
             sleep_structural_edits_enabled: true,
+            reserve_structural_edits: false,
+            candidate_forecasts_enabled: true,
+            candidate_lookahead_enabled: false,
+            #[cfg(feature = "hot-weight-workbench")]
+            qualia_candidate_uploads: None,
             #[cfg(feature = "foundation-training")]
             recent_foundation_activity: BTreeMap::new(),
             #[cfg(feature = "foundation-training")]
@@ -6253,6 +6285,23 @@ impl GpuLiveBrainRuntime {
             manifest,
             checkpoints,
             GpuLiveRuntimeConstructionOptions::production(),
+        )
+    }
+
+    #[cfg(feature = "hot-weight-workbench")]
+    pub(crate) fn restore_qualia_population(
+        backend: GpuClosedLoopBackend,
+        world: HeadlessWorld,
+        store: &GpuCheckpointAssetStore,
+        manifest: &AssetManifest,
+        checkpoints: &[GpuBrainSaveState],
+    ) -> Result<Self, GameAppShellError> {
+        let seed = world.seed();
+        let mut options = GpuLiveRuntimeConstructionOptions::production();
+        options.audited_cognition = true;
+        options.preserve_disabled_prior_resume = true;
+        Self::restore_with_checkpoint_options(
+            backend, world, seed, BrainScaleTier::Standard2048, store, manifest, checkpoints, options,
         )
     }
 
@@ -8579,6 +8628,75 @@ impl GpuLiveBrainRuntime {
     }
 
     #[cfg(feature = "hot-weight-workbench")]
+    pub(crate) fn capture_qualia_candidate_uploads(&mut self) {
+        self.qualia_candidate_uploads = Some(Vec::new());
+    }
+
+    #[cfg(feature = "hot-weight-workbench")]
+    pub(crate) fn clear_qualia_candidate_uploads(&mut self) {
+        if let Some(uploads) = &mut self.qualia_candidate_uploads {
+            uploads.clear();
+        }
+    }
+
+    #[cfg(feature = "hot-weight-workbench")]
+    pub(crate) fn qualia_candidate_upload(
+        &self, organism: OrganismId, frame: alife_core::PerceptionFrameDigest,
+    ) -> &[alife_gpu_backend::GpuCognitiveProjectionRecord] {
+        self.qualia_candidate_uploads.as_ref()
+            .and_then(|uploads| uploads.iter().find(|(id, digest, _)| *id == organism && *digest == frame))
+            .map_or(&[], |(_, _, rows)| rows.as_slice())
+    }
+
+    #[cfg(feature = "hot-weight-workbench")]
+    pub(crate) fn sealed_language_grounding(
+        &self,
+        organism: OrganismId,
+        sequence: ExperienceSequenceId,
+    ) -> Option<&alife_core::UtteranceGroundingReceiptV2> {
+        self.residents
+            .get(&organism.raw())?
+            .language_grounding
+            .utterance_receipts_v2()
+            .last()
+            .filter(|receipt| receipt.sequence_id == sequence)
+    }
+
+    #[cfg(feature = "hot-weight-workbench")]
+    pub(crate) fn qualia_compact_development_prior(
+        &self, organism: OrganismId,
+    ) -> Result<Option<alife_core::CompactDevelopmentPriorV1>, ScaffoldContractError> {
+        alife_core::CompactDevelopmentPriorV1::derive(organism,
+            self.restored_replay_patches.iter().chain(self.last_sealed_patches.iter()))
+    }
+
+    #[cfg(feature = "hot-weight-workbench")]
+    pub(crate) fn qualia_private_inventory(
+        &mut self, organism: OrganismId,
+    ) -> Result<serde_json::Value, ScaffoldContractError> {
+        let handle = self.evidence_handle(organism)?;
+        let tick = self.world.tick();
+        let snapshot = self.backend.snapshot_brain(handle, tick)?;
+        let digest = snapshot.canonical_digest();
+        let parts = snapshot.into_parts();
+        let key = organism.raw();
+        let resident = self.residents.get(&key).ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
+        let memory = self.memories.get(&key).ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
+        let topology = self.topologies.get(&key).ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
+        Ok(serde_json::json!({
+            "organism":organism,"tick":tick,"snapshot_digest":digest,"next_sequence":resident.next_sequence,
+            "memory_entries":memory.bank().len(),"concepts":topology.map().concepts().len(),
+            "language_groundings":resident.language_grounding.utterance_receipts_v2().len(),
+            "pending_eligibility":parts.pending_eligibility.is_some(),
+            "replay_events":parts.replay_journal_event_count,"learning_key":parts.last_learning_replay_key.is_some(),
+            "active_state_words":parts.activation_a_bits.iter().chain(&parts.activation_b_bits).filter(|&&w| w != 0).count(),
+            "fast_state_words":parts.fast_bank_0_bits.iter().chain(&parts.fast_bank_1_bits).filter(|&&w| w != 0).count(),
+            "lifetime_state_words":parts.lifetime_bank_0_bits.iter().chain(&parts.lifetime_bank_1_bits).filter(|&&w| w != 0).count(),
+            "has_retained_sampler":self.training_sampling_resume.contains_key(&key),
+        }))
+    }
+
+    #[cfg(feature = "hot-weight-workbench")]
     pub(crate) fn observe_sleep_structure(&self, organism: OrganismId) -> Option<serde_json::Value> {
         let resident = self.residents.get(&organism.raw())?;
         let handle = self.evidence_handle(organism).ok()?;
@@ -8599,11 +8717,13 @@ impl GpuLiveBrainRuntime {
     ) -> Result<serde_json::Value, ScaffoldContractError> {
         let handle = self.evidence_handle(organism)?;
         let topology = self.backend.checkpoint_live_topology(handle)?;
+        let resident = self.residents.get(&organism.raw()).ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
         // Work counters legitimately change on an awake tick. Publish the
         // validated device digest and the connectivity they describe.
         Ok(serde_json::json!({
             "device_digest": topology.canonical_digest,
             "phenotype": topology.phenotype_hash,
+            "lobe_interfaces": resident.phenotype.lobe_layout().regions,
             "sparse_spans": topology.v11_checkpoint.sparse_spans,
             "branch_set": topology.v11_checkpoint.dendritic_branches,
         }))

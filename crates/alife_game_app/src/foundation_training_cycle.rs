@@ -46,9 +46,15 @@ pub use retained_navigation_tasks::{
 };
 #[cfg(feature = "hot-weight-workbench")]
 mod qualia_stage;
+#[cfg(feature = "hot-weight-workbench")]
+mod qualia_population;
+#[cfg(feature = "hot-weight-workbench")]
+mod qualia_lifecycle;
 mod saved_life_retention;
 #[cfg(feature = "hot-weight-workbench")]
 pub use qualia_stage::run_qualia_stage;
+#[cfg(feature = "hot-weight-workbench")]
+pub use qualia_population::run_qualia_population;
 pub use saved_life_retention::{evaluate_saved_life_retention, SavedLifeRetentionRequest};
 
 mod critic_residual;

@@ -3415,6 +3415,17 @@ impl GpuClosedLoopBackend {
         handle: GpuBrainHandle,
         evidence: &alife_core::sleep::SleepReplayEvidence,
     ) -> Result<(), ScaffoldContractError> {
+        self.apply_v11_sleep_structural_phase_with_reserve_scope(handle, evidence, false)
+    }
+
+    /// Restrict replay-supported recruitment to the flexible reserve. Existing
+    /// founder routing and base genetic synapses are preserved.
+    pub fn apply_v11_sleep_structural_phase_with_reserve_scope(
+        &mut self,
+        handle: GpuBrainHandle,
+        evidence: &alife_core::sleep::SleepReplayEvidence,
+        reserve_only: bool,
+    ) -> Result<(), ScaffoldContractError> {
         self.require_production()?;
         evidence.validate_contract()?;
         if evidence
@@ -3432,6 +3443,11 @@ impl GpuClosedLoopBackend {
             .phenotype
             .clone();
         let replay = &evidence.batch;
+        let reserve = if reserve_only {
+            Some(phenotype.lobe_layout().region(alife_core::LobeKind::FlexibleReserve)
+                .filter(|region| region.enabled && region.len >= 2)
+                .ok_or(ScaffoldContractError::PhenotypeCompile)?)
+        } else { None };
         replay.validate_contract(
             phenotype.replay_capture_plan().event_capacity(),
             phenotype.replay_capture_plan().sample_capacity(),
@@ -3462,6 +3478,9 @@ impl GpuClosedLoopBackend {
                 let synapse = phenotype
                     .synapses()
                     .get(usize::try_from(span.local_synapse_id).ok()?)?;
+                if reserve.is_some_and(|region| !region.contains_neuron(synapse.target())) {
+                    return None;
+                }
                 Some((synapse.source(), synapse.target(), eligibility))
             })
             .take(32)
@@ -3484,7 +3503,7 @@ impl GpuClosedLoopBackend {
                 concept_gap_support: 0,
             });
         }
-        if structural_evidence.is_empty() {
+        if structural_evidence.is_empty() && !reserve_only {
             if let Some((source, target, eligibility)) = active.first().copied() {
                 for offset in 1..=8_u32 {
                     let candidate_target = (target % phenotype.neuron_count()).wrapping_add(offset)
@@ -3505,6 +3524,9 @@ impl GpuClosedLoopBackend {
                     break;
                 }
             }
+        }
+        if reserve_only && structural_evidence.is_empty() {
+            return Ok(());
         }
         self.apply_v11_structural_phase(handle, &structural_evidence)?;
         Ok(())

@@ -556,6 +556,32 @@ impl LanguageGroundingLedger {
             return Err(ScaffoldContractError::LearningReplayRejected);
         }
         self.last_sequence_id = sequence;
+        // Only an addressed alias coupled to a paid, successful
+        // grounded choice enters the acquired ledger. The same receipt
+        // validation is shared with independently audited exposures.
+        if let Some(target) = patch.decision().selected_action.target_entity {
+            let receipt = patch
+                .pre_action()
+                .perception()
+                .sensory()
+                .language_context
+                .heard_tokens
+                .iter()
+                .flatten()
+                .filter(|heard| (129..=192).contains(&heard.token_id))
+                .find_map(|heard| {
+                    UtteranceGroundingReceiptV2::try_from_sealed(
+                        patch, heard.utterance_id, heard.sequence_position, target,
+                    )
+                    .ok()
+                });
+            if let Some(receipt) = receipt {
+                if self.utterance_receipts_v2.len() == LANGUAGE_GROUNDING_LEDGER_CAPACITY {
+                    self.utterance_receipts_v2.remove(0);
+                }
+                self.observe_grounding_v2(receipt)?;
+            }
+        }
         self.validate_contract()?;
         Ok(())
     }

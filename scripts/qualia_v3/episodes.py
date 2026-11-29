@@ -2,15 +2,27 @@
 
 from .scenes import Scene
 from .concept import GENERALIZE_ARMS, generalize
+from .composition import COMPOSITION_ARMS, receive_episode
 from .danger import FEWSHOT_ARMS, fewshot
 from .danger_transfer import TRANSFER_ARMS, transfer
+from .expression import EXPRESSION_ARMS, express_episode
 from .learning import REVERSAL_ARMS, reversal
+from .lifecycle import CROSS_ARMS, cross_episode
 from .interleave import INTERLEAVE_ARMS, interleave
+from .inherited import INHERIT_ARMS, PRIVATE_ARMS, inherited_episode
 from .inspection import INSPECT_ARMS, inspect_episode
+from .population import POPULATION_ARMS, danger_defense
+from .peer import PEER_CASE_ARMS, peer_episode
 from .prior import PRIOR_ARMS, prior_episode
+from .prediction import PREDICT_ARMS, prediction_episode
+from .planning import TRANSFER_ARMS as PLAN_TRANSFER_ARMS, planning_transfer
+from .plan_compose import COMPOSE_ARMS as PLAN_COMPOSE_ARMS, compose_episode
 from .retention import CONTINUAL_ARMS, RETAIN_ARMS, continual, retain
 from .remedy import REMEDY_ARMS, remedy_episode
-from .structural import STRUCTURE_ARMS, structural_episode
+from .selection import SELECTION_ARMS, selection_episode
+from .structural import SPECIALIZE_ARMS, STRUCTURE_ARMS, specialization_episode, structural_episode
+from .transplant import TRANSPLANT_ARMS, transplant_episode
+from .social import SOCIAL_ARMS, social_observe, social_teacher
 
 ARMS = {
     "motor-hunt": ("slow", "fast", "stationary", "rolling-sham"),
@@ -31,14 +43,52 @@ ADVANCED_EPISODE_ARMS = {
     "learn-continual": CONTINUAL_ARMS,
     "memory-interleave": INTERLEAVE_ARMS,
     "plan-inspect": INSPECT_ARMS,
+    "plan-predict": PREDICT_ARMS,
+    "plan-transfer": PLAN_TRANSFER_ARMS,
+    "plan-compose": PLAN_COMPOSE_ARMS,
     "dev-structure": STRUCTURE_ARMS,
+    "dev-specialize": SPECIALIZE_ARMS,
     "dev-prior": PRIOR_ARMS,
     "drive-remedy": REMEDY_ARMS,
+    "dev-cross": CROSS_ARMS,
+    "dev-transplant": TRANSPLANT_ARMS,
+    "dev-selection": SELECTION_ARMS,
+    "dev-inherit": INHERIT_ARMS,
+    "dev-private": PRIVATE_ARMS,
+    "express-disambiguate": EXPRESSION_ARMS,
+    **POPULATION_ARMS,
+    **SOCIAL_ARMS,
+    **COMPOSITION_ARMS,
+    **PEER_CASE_ARMS,
 }
 EPISODE_ARMS = ARMS | ADVANCED_EPISODE_ARMS
+POPULATION_CASES = set(POPULATION_ARMS) | set(SOCIAL_ARMS) | set(COMPOSITION_ARMS) | set(PEER_CASE_ARMS) | {
+    "dev-cross", "dev-transplant", "dev-selection", "plan-compose", "express-disambiguate",
+    "dev-inherit", "dev-private",
+}
 
 
 def episode(actor, case, arm, seed, side, reverse, prior_backend="local"):
+    if case == "dev-cross":
+        return cross_episode(actor, arm, seed, side, reverse)
+    if case == "dev-transplant":
+        return transplant_episode(actor, arm, seed, side, reverse)
+    if case == "dev-selection":
+        return selection_episode(actor, arm, seed, side, reverse)
+    if case in ("dev-inherit", "dev-private"):
+        return inherited_episode(actor, case, arm, seed, side, reverse)
+    if case == "express-disambiguate":
+        return express_episode(actor, arm, seed, side, reverse)
+    if case in PEER_CASE_ARMS:
+        return peer_episode(actor, case, arm, seed, side, reverse)
+    if case == "danger-defense":
+        return danger_defense(actor, arm, seed, side, reverse)
+    if case == "social-teacher":
+        return social_teacher(actor, arm, seed, side, reverse)
+    if case == "social-observe":
+        return social_observe(actor, arm, seed, side, reverse)
+    if case == "receive-compose":
+        return receive_episode(actor, arm, seed, side, reverse)
     if case == "drive-remedy":
         return remedy_episode(actor, arm, seed, side, reverse)
     if case == "danger-fewshot":
@@ -55,8 +105,16 @@ def episode(actor, case, arm, seed, side, reverse, prior_backend="local"):
         return interleave(actor, arm, seed, side, reverse)
     if case == "plan-inspect":
         return inspect_episode(actor, arm, seed, side, reverse)
+    if case == "plan-predict":
+        return prediction_episode(actor, arm, seed, side, reverse)
+    if case == "plan-transfer":
+        return planning_transfer(actor, arm, seed, side, reverse)
+    if case == "plan-compose":
+        return compose_episode(actor, arm, seed, side, reverse)
     if case == "dev-structure":
         return structural_episode(actor, arm, seed, side, reverse)
+    if case == "dev-specialize":
+        return specialization_episode(actor, arm, seed, side, reverse)
     if case == "dev-prior":
         return prior_episode(actor, arm, seed, side, reverse, prior_backend)
     if case == "learn-reverse":

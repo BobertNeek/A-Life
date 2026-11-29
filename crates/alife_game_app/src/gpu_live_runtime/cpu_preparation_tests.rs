@@ -199,6 +199,8 @@ impl OwnerFixture {
         }
         Self {
             input: CapturedCpuPreparation {
+                forecast_enabled: true,
+                lookahead_enabled: false,
                 candidate_binding: None,
                 approximate_cache: None,
                 draft,

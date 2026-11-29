@@ -3912,6 +3912,53 @@ impl HeadlessWorld {
             .collect()
     }
 
+    /// The next unused world-owned identity for a staged organism admission.
+    /// Spawning the actor advances this allocator in the candidate world.
+    pub const fn next_organism_id(&self) -> OrganismId {
+        OrganismId(self.next_organism_id)
+    }
+
+    /// Change a resident's physical adapter at the ordinary sealed body
+    /// boundary. Brain and chemistry references remain bound to that life.
+    pub fn bind_simulated_embodiment(
+        &mut self,
+        organism: OrganismId,
+        candidate: alife_core::EmbodimentState,
+    ) -> Result<(), ScaffoldContractError> {
+        if candidate.source_tick() != self.tick {
+            return Err(ScaffoldContractError::InvalidDecisionEvidence);
+        }
+        let mut record = self.organism_registry.get(organism)
+            .filter(|resident| resident.lifecycle().is_alive()).cloned()
+            .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
+        record.replace_embodiment_state(candidate)?;
+        self.organism_registry.replace_existing_exact(record)
+            .map_err(|_| ScaffoldContractError::BrainOwnershipMismatch)
+    }
+
+    /// Set the authored initial heading of a resident born at this boundary.
+    /// Later orientation belongs to the resident's ordinary motor commands.
+    pub fn editor_face_newborn(
+        &mut self,
+        organism: OrganismId,
+        toward: Vec3f,
+    ) -> Result<(), ScaffoldContractError> {
+        toward.validate()?;
+        let id = self
+            .organism_registry
+            .get(organism)
+            .filter(|record| record.birth_tick() == self.tick)
+            .ok_or(ScaffoldContractError::InvalidId)?
+            .world_entity_id();
+        let body = self.objects.get_mut(&id.raw()).ok_or(ScaffoldContractError::InvalidId)?;
+        let delta = subtract(toward, body.position);
+        if delta.x == 0.0 && delta.z == 0.0 {
+            return Err(ScaffoldContractError::ScalarOutOfRange);
+        }
+        body.body_yaw = delta.z.atan2(delta.x);
+        Ok(())
+    }
+
     pub fn organism_registry(&self) -> &WorldOrganismRegistry {
         &self.organism_registry
     }
@@ -5242,6 +5289,7 @@ impl HeadlessWorld {
                 if language_context.heard_tokens.iter().any(Option::is_some) {
                     language_context.word_confidence = Confidence::new(0.8)?;
                 }
+                alife_core::ScopedDialogueAcousticV1::apply(&language_context, &mut sensory.channels);
                 sensory.language_context = language_context;
                 sensory.validate_contract()?;
                 let draft = if maze_heading2346 {
@@ -6700,8 +6748,12 @@ impl HeadlessWorld {
             return Ok(result);
         }
         let utterance_id = UtteranceId::new(self.next_utterance_id)?;
-        let utterance =
-            self.emit_creature_utterance(utterance_id, command.organism_id, None, payload)?;
+        let addressee = command.target_entity.and_then(|entity| {
+            self.organism_registry.get_by_world_entity_id(entity)
+                .filter(|resident| resident.lifecycle().is_alive() && resident.organism_id() != command.organism_id)
+                .map(WorldOrganismRecord::organism_id)
+        });
+        let utterance = self.emit_creature_utterance(utterance_id, command.organism_id, addressee, payload)?;
         self.last_creature_utterance_ticks
             .insert(command.organism_id.raw(), self.tick);
         let mut result = self.finish_action(
@@ -8063,6 +8115,16 @@ impl HeadlessWorld {
 
     fn first_motion_blocker(&self, start: Vec3f, end: Vec3f) -> Option<WorldEntityId> {
         self.first_motion_blocker_with_radius(start, end, self.locomotion_body_radius())
+    }
+
+    /// Read-only route witness under the ordinary body and terrain envelope.
+    pub fn route_segment_is_clear(&self, start: Vec3f, end: Vec3f) -> bool {
+        start.validate().is_ok()
+            && end.validate().is_ok()
+            && self.first_motion_blocker(start, end).is_none()
+            && self.terrain.as_ref().is_none_or(|terrain| {
+                terrain.surface().resolve_move_with(start, end, terrain.limits()) == Some(end)
+            })
     }
 
     fn first_motion_blocker_with_radius(

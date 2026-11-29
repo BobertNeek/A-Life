@@ -271,6 +271,24 @@ impl EmbodimentState {
         }
         Ok(())
     }
+
+    /// Rebind the same port contract to a different simulated body. Calibration
+    /// values belong to the new embodiment and are supplied in port order.
+    pub fn bind_simulated_adapter(
+        &mut self,
+        adapter_id: u64,
+        source_tick: Tick,
+        sensor_calibration: Vec<f32>,
+        effector_controllability: Vec<f32>,
+        body_schema: Vec<f32>,
+    ) -> Result<(), ScaffoldContractError> {
+        if adapter_id == 0 || adapter_id == self.adapter_id {
+            return Err(ScaffoldContractError::InvalidId);
+        }
+        self.replace_calibration(source_tick, sensor_calibration, effector_controllability, body_schema)?;
+        self.adapter_id = adapter_id;
+        Ok(())
+    }
 }
 
 impl Validate for EmbodimentState {

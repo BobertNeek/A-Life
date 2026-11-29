@@ -392,6 +392,17 @@ impl HabitatAuthority {
         &self.habitats
     }
 
+    pub fn register_habitat(&mut self, habitat: Habitat) -> Result<(), HabitatAuthorityError> {
+        habitat.validate()?;
+        match self.habitats.binary_search_by_key(&habitat.id.raw(), |item| item.id.raw()) {
+            Ok(_) => Err(HabitatAuthorityError::DuplicateHabitat(habitat.id)),
+            Err(index) => {
+                self.habitats.insert(index, habitat);
+                Ok(())
+            }
+        }
+    }
+
     pub fn memberships(&self) -> &[HabitatMembership] {
         &self.memberships
     }

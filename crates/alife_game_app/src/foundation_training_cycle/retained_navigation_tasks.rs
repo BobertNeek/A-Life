@@ -74,6 +74,8 @@ pub(crate) struct TaskState {
     pub preserved_held_entities: Vec<WorldEntityId>,
     pub origin: Vec3f,
     pub goal_position: Vec3f,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_witness: Option<RouteWitness>,
     pub geometry_yaw: f32,
     pub start_tick: Tick,
     pub last_tick: Tick,
@@ -97,6 +99,13 @@ pub(crate) struct TaskState {
     previous_ownership: Option<FoodOwnershipSnapshot>,
     motion_direction: f32,
     consecutive_held_ticks: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct RouteWitness {
+    pub lane_centres: Vec<Vec3f>,
+    pub verified_segments: usize,
+    pub length_m: f32,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct TaskObservation {
@@ -575,6 +584,26 @@ pub(crate) fn configure(
         return Err("task setup altered actor".into());
     }
     let minimum = distance(origin, staged.entity(target).ok_or("target")?.position);
+    let route_witness = if spec.kind == TaskKind::TwoTurnVisibleMaze {
+        let route = [
+            [0.0, 0.0],
+            [1.24, 2.16],
+            [2.76, 2.16],
+            [4.24, -2.16],
+            [5.76, -2.16],
+            target_local,
+        ].into_iter().map(|[x, z]| position(origin, yaw, x, sign * z))
+            .collect::<Vec<_>>();
+        let verified_segments = route.windows(2)
+            .filter(|p| staged.route_segment_is_clear(p[0], p[1])).count();
+        Some(RouteWitness {
+            length_m: route.windows(2).map(|p| distance(p[0], p[1])).sum(),
+            lane_centres: route,
+            verified_segments,
+        })
+    } else {
+        None
+    };
     let state = TaskState {
         spec,
         actor,
@@ -584,6 +613,7 @@ pub(crate) fn configure(
         preserved_held_entities: held,
         origin,
         goal_position: staged.entity(target).ok_or("target")?.position,
+        route_witness,
         geometry_yaw: yaw,
         start_tick: world.tick(),
         last_tick: world.tick(),

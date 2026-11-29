@@ -28,6 +28,7 @@ def full_roster():
 def full_inventory():
     cases, tier_a = full_roster()
     rehearsal = set(ADVANCED_ROOM_VARIANTS) | set(ADVANCED_EPISODE_ARMS)
+    rendered = {"dev-compute"}
     coverage = {}
     for name, case in cases.items():
         record = {"tier": case["tier"], "weight": case["weight"]}
@@ -43,6 +44,8 @@ def full_inventory():
             )
             if name in rehearsal:
                 record["local_rehearsal"] = f"qualia_v3_bench.py run --cases {name}"
+            if name in rendered:
+                record["local_rehearsal"] = "run_qualia_v3_compute.py"
         elif name in tier_a:
             record["mode"] = "qualia_v3_bench.py run"
         else:
@@ -67,11 +70,11 @@ def full_inventory():
         "advanced_scorer_points": str(
             sum(Fraction(str(cases[k]["weight"])) for k in CASES)
         ),
-        "advanced_disclosed_runners": sorted(rehearsal),
+        "advanced_disclosed_runners": sorted(rehearsal | rendered),
         "advanced_disclosed_rubric_weight": str(
-            sum(Fraction(str(cases[k]["weight"])) for k in rehearsal)
+            sum(Fraction(str(cases[k]["weight"])) for k in rehearsal | rendered)
         ),
-        "advanced_cases_without_disclosed_runners": sorted(CASES.keys() - rehearsal),
+        "advanced_cases_without_disclosed_runners": sorted(CASES.keys() - rehearsal - rendered),
         "required_advanced_cells_per_seed": CELLS,
         "cases": coverage,
     }

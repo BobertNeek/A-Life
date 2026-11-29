@@ -2892,6 +2892,7 @@ impl CpuCanonicalHost {
             };
             let preparation = prepare_frame(
                 &CanonicalPreparationInput {
+                    lookahead_enabled: false,
                     draft,
                     candidate_binding,
                     sequence_id: sequence,

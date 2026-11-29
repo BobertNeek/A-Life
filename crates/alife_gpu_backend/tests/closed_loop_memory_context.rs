@@ -812,6 +812,7 @@ fn populated_projected_memory(
                         tracked_object_id: None,
                         prediction: prediction.clone(),
                         forecast_available: true,
+                        continuation: None,
                         concept_match: NormalizedScalar::new(0.2).unwrap(),
                         gap_match: NormalizedScalar::new(0.3).unwrap(),
                         prior_residual: NormalizedScalar::new(0.4).unwrap(),

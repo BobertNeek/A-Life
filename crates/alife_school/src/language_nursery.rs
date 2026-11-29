@@ -101,15 +101,7 @@ impl LanguageNursery {
             world.editor_move_object(existing, position)?;
             existing
         } else {
-            let raw = world
-                .organism_entity_ids()
-                .iter()
-                .map(|(id, _)| id.raw())
-                .max()
-                .unwrap_or(0)
-                .checked_add(1)
-                .ok_or(ScaffoldContractError::InvalidId)?;
-            world.spawn_social_agent("nursery-teacher", OrganismId(raw), position, 0.75)?
+            world.spawn_social_agent("nursery-teacher", world.next_organism_id(), position, 0.75)?
         };
         world.grounded_teacher_actor(teacher)?.speak(
             world,

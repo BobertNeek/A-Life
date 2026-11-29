@@ -160,6 +160,14 @@ pub(super) fn write_phase31_performance_receipt(
             "end": final_world_tick
         },
         "frame": duration_summary(&metrics.frame_ns),
+        "completed_tick": duration_summary(&metrics.completed_tick_ns),
+        "resident_progress": {
+            "baseline": metrics.opening_lives,
+            "completed": phase31_lives(runtime),
+        },
+        "active_synapse_visits": metrics.active_synapse_visits,
+        "teacher_exposures": metrics.teacher_exposures,
+        "semantic_prior": runtime.semantic_prior_metrics(),
         "slow_frames": {
             "threshold_ms": PHASE31_SLOW_FRAME_THRESHOLD_NS as f64 / 1_000_000.0,
             "total_count": metrics.slow_frame_count,

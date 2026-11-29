@@ -151,6 +151,66 @@ ordinary sleep schedule and replay work enabled. Both probe copies load the
 same sleep endpoint independently. A source that remains awake can still
 produce probe evidence, with zero qualifying structural sleep commits.
 
+## Run social, language and planning diagnostics
+
+```sh
+python scripts/qualia_v3_bench.py run CURRENT.alife-checkpoint resident-run --bin-dir target/release --cases danger-defense social-observe social-teacher receive-compose express-disambiguate social-peer social-culture plan-predict plan-transfer plan-compose
+```
+
+Multi-resident trials materialize the supplied exact life, admit each new
+resident through the normal world and GPU path and fork the resulting portable
+save independently. The evidence records the creature, paid action, physical
+target and outcome, raw heard tokens, and each published stage digest. Peer-only
+phases keep the semantic prior disabled. Controls isolate optical occlusion,
+speaker and addressee, direct peer practice and native candidate order. Reserved
+raw marker `239` identifies the scoped dialogue projection. Unmarked speech
+keeps its existing projection.
+
+The planning fixtures record settled pressure-gate receipts and predecision
+candidate forecasts. To test forecast use, supply a saved brain with the native
+cognitive projection ABI. Earlier admitted brains can show actual world
+choices but leave the forecast-use precondition unresolved. The two-turn route
+witness is checked against the world's physical sweep and remains observer data.
+
+## Run newborn and mature development diagnostics
+
+```sh
+python scripts/qualia_v3_bench.py run CURRENT.alife-checkpoint lineage-run --bin-dir target/release --cases dev-specialize dev-cross dev-transplant dev-inherit dev-private dev-selection
+python scripts/run_qualia_v3_episodes.py target/release/qualia_v3_stage CURRENT.alife-checkpoint wild-first-interval --cases dev-selection --seeds 11 --cell dev-selection-11-1-0-common-garden --selection-intervals 1
+```
+
+The managed cross uses live habitat authorization, recombination, genetic
+archive admission and an independently reopened ordinary newborn. The compact
+developmental prior needs sealed nourishment from distinct adult exemplars. Its
+genetic payload carries a bounded foraging predisposition, and the fresh-life
+receipt inventories acquired host and GPU state before the first decision.
+Private-history cells query sensitive adults separately and observe descendants
+without the private cue. Wild trials establish founding trait variation, let
+ordinary world biology and creature actions determine reproduction, and record
+lineage depth, resource regrowth, movement and neutral marker frequency.
+Use `--selection-intervals` for a short fixture diagnostic. `dev-expand` still
+requires same-life admission to an active larger class and a durable reopen.
+
+Simulated transplant trials retain the mature core while rebinding its native
+body ports to a declared new calibration. Newborn and unchanged counterparts
+face the same authored alternatives. The cold probe checks the restored adapter
+binding and reports paid viability actions.
+
+## Run the rendered compute diagnostic
+
+```sh
+cargo build --locked --release -p alife_game_app --features production-voxel-frontend --bin alife_game_app
+python scripts/run_qualia_v3_compute.py target/release/alife_game_app rendered-run --candidate n2048:CANDIDATE.alife-foundation --baseline n2048:BASELINE.alife-foundation
+```
+
+The production frontend measures cohorts of 1, 10, 25 and 50 at 1080p in 20 Hz
+wall-paced mode. Each declared cell runs for at least 300 seconds. The report
+keeps actual completed-tick and frame timings, active synapse work, resident
+progress, memory samples and renderer identity. Use `--cell dev-compute-11-1-candidate`
+for one rendered smoke cell. Compare population scaling only on the same
+hardware, fixture and pacing. Reference-hardware qualification remains a
+campaign requirement.
+
 ## Score advanced native packets
 
 A campaign operator captures each case through a qualified native adapter and projects its sealed outcomes into the named numeric measurements. Layout and allocation changes must be independent. Each seed requires original and mirrored layouts, both allocations, and positive, foil and silence groups. Where the rubric names several variants within an arm, capture each variant in that group.
@@ -172,4 +232,4 @@ The independent operator needs to verify the projection against the native trace
 
 Use `python scripts/qualia_v3_full.py ceiling public-registry.json REGISTRY_SHA256 ceiling.json` to calculate the ceiling of an independently pinned campaign. The registry schema is `qualia.v3.activation.v1`. It includes `rubric_sha256`, `campaign_id`, `holdout_commitment_sha256`, `holdout_algorithm` and `blind_master_seed_count`. The `cases` map covers every rubric entry. A qualified entry gives `status: "qualified"`, `qualification_receipt_sha256`, `runner_sha256` and `generator_sha256`. An unavailable advanced entry gives `status: "unimplemented_engine_capability"`. This check calculates the ceiling from the pinned case list. It cannot create qualification receipts.
 
-The remaining native mechanisms are listed in [Tier B and Tier C engine hooks](TIER_B_ENGINE_HOOKS.md). The speech cases need a native grammar and nonce enrollment, and the efficiency case needs a rendered reference-hardware population.
+The full engine and qualification requirements are listed in [Tier B and Tier C engine hooks](TIER_B_ENGINE_HOOKS.md).

@@ -861,6 +861,23 @@ const PHASE31_PERSISTENCE_DRAIN_TIMEOUT: Duration = Duration::from_secs(20);
 const PHASE31_PERFORMANCE_ARTIFACT_DIR: &str = "target/artifacts/phase31-performance";
 
 #[cfg(feature = "gpu-runtime")]
+fn phase31_measurement_duration() -> Duration {
+    std::env::var("ALIFE_PHASE31_MEASUREMENT_SECONDS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|seconds| (60..=600).contains(seconds))
+        .map_or(PHASE31_MEASUREMENT_DURATION, Duration::from_secs)
+}
+
+#[cfg(feature = "gpu-runtime")]
+fn phase31_lives(runtime: &crate::GpuLiveBrainRuntime) -> Vec<alife_core::PassiveLifeStatistics> {
+    runtime.world().organism_registry().iter()
+        .filter(|record| record.lifecycle().is_alive())
+        .filter_map(|record| runtime.passive_life_statistics(record.organism_id()).cloned())
+        .collect()
+}
+
+#[cfg(feature = "gpu-runtime")]
 #[derive(Debug, Clone, Copy, Default, serde::Serialize)]
 struct Phase31FrameUpdateCpu {
     input_ns: u64,
@@ -941,6 +958,7 @@ pub(crate) struct Phase31PerformanceMetricsResource {
     launched_at: Instant,
     last_frame_at: Instant,
     measurement_started_at: Option<Instant>,
+    measurement_duration: Duration,
     measurement_completed_at: Option<Instant>,
     measurement_start_world_tick: Option<u64>,
     runtime_baseline: Option<crate::gpu_live_runtime::GpuLivePerformanceMetrics>,
@@ -949,6 +967,10 @@ pub(crate) struct Phase31PerformanceMetricsResource {
     frame_snapshot: Option<Phase31FrameSnapshot>,
     current_frame_update_cpu: Phase31FrameUpdateCpu,
     frame_ns: Vec<u64>,
+    completed_tick_ns: Vec<u64>,
+    active_synapse_visits: u64,
+    teacher_exposures: u64,
+    opening_lives: Vec<alife_core::PassiveLifeStatistics>,
     slow_frame_count: u64,
     slow_frames: Vec<Phase31SlowFrameSample>,
     input_cpu_ns: u64,
@@ -979,6 +1001,7 @@ impl Phase31PerformanceMetricsResource {
             launched_at: now,
             last_frame_at: now,
             measurement_started_at: None,
+            measurement_duration: phase31_measurement_duration(),
             measurement_completed_at: None,
             measurement_start_world_tick: None,
             runtime_baseline: None,
@@ -987,6 +1010,10 @@ impl Phase31PerformanceMetricsResource {
             frame_snapshot: None,
             current_frame_update_cpu: Phase31FrameUpdateCpu::default(),
             frame_ns: Vec::new(),
+            completed_tick_ns: Vec::new(),
+            active_synapse_visits: 0,
+            teacher_exposures: 0,
+            opening_lives: Vec::new(),
             slow_frame_count: 0,
             slow_frames: Vec::new(),
             input_cpu_ns: 0,
@@ -1003,7 +1030,7 @@ impl Phase31PerformanceMetricsResource {
 
     pub(crate) fn measuring(&self) -> bool {
         self.measurement_started_at.is_some_and(|started| {
-            started.elapsed() < PHASE31_MEASUREMENT_DURATION
+            started.elapsed() < self.measurement_duration
                 && self.artifact_path.is_none()
                 && self.write_error.is_none()
         })
@@ -1011,7 +1038,7 @@ impl Phase31PerformanceMetricsResource {
 
     pub(crate) fn draining(&self) -> bool {
         self.measurement_started_at.is_some_and(|started| {
-            started.elapsed() >= PHASE31_MEASUREMENT_DURATION
+            started.elapsed() >= self.measurement_duration
                 && self.artifact_path.is_none()
                 && self.write_error.is_none()
         })
@@ -1027,6 +1054,27 @@ impl Phase31PerformanceMetricsResource {
     pub(crate) fn record_gpu_sample(&mut self, sample: alife_gpu_backend::GpuNeuralTimingSample) {
         if self.measuring() {
             self.gpu_samples.push(sample);
+        }
+    }
+
+    pub(crate) fn record_completed_tick(
+        &mut self,
+        elapsed: Duration,
+        runtime: &crate::GpuLiveBrainRuntime,
+    ) {
+        self.completed_tick_ns.push(u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX));
+        for receipt in runtime.last_activity_work_receipts() {
+            self.active_synapse_visits = self.active_synapse_visits.saturating_add(receipt.counters.synapse_ops);
+        }
+        for patch in runtime.last_sealed_patches() {
+            if patch.outcome().outcome_tick != runtime.world().tick() {
+                continue;
+            }
+            let exposed = patch.pre_action().perception().sensory()
+                .language_context.heard_tokens.iter().flatten()
+                .filter(|word| word.source_kind == alife_core::UtteranceSourceKind::Teacher)
+                .count();
+            self.teacher_exposures = self.teacher_exposures.saturating_add(exposed as u64);
         }
     }
 }
@@ -6050,6 +6098,7 @@ fn phase31_performance_frame_begin(
             Some(presentation.current.authoritative_world_tick.raw());
         metrics.runtime_baseline = Some(runtime.runtime.performance_metrics());
         metrics.scheduler_baseline = Some(schedule.performance_counters());
+        metrics.opening_lives = phase31_lives(&runtime.runtime);
         metrics.last_frame_at = now;
         metrics.frame_snapshot = Some(end_snapshot);
     } else if metrics.measuring() {
@@ -6114,7 +6163,7 @@ fn phase31_performance_frame_begin(
     if metrics.measurement_completed_at.is_none()
         && metrics
             .measurement_started_at
-            .is_some_and(|started| now.duration_since(started) >= PHASE31_MEASUREMENT_DURATION)
+            .is_some_and(|started| now.duration_since(started) >= metrics.measurement_duration)
     {
         metrics.measurement_completed_at = Some(now);
     }
@@ -6841,6 +6890,7 @@ mod tests {
             launched_at: now,
             last_frame_at: now,
             measurement_started_at: Some(now - PHASE31_MEASUREMENT_DURATION),
+            measurement_duration: PHASE31_MEASUREMENT_DURATION,
             measurement_completed_at: None,
             measurement_start_world_tick: Some(1),
             runtime_baseline: None,
@@ -6849,6 +6899,10 @@ mod tests {
             frame_snapshot: None,
             current_frame_update_cpu: Phase31FrameUpdateCpu::default(),
             frame_ns: Vec::new(),
+            completed_tick_ns: Vec::new(),
+            active_synapse_visits: 0,
+            teacher_exposures: 0,
+            opening_lives: Vec::new(),
             slow_frame_count: 0,
             slow_frames: Vec::new(),
             input_cpu_ns: 0,

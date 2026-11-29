@@ -278,6 +278,8 @@ impl WorkbenchRoom {
             &index,
         )?;
         let captured = cpu_preparation::CapturedCpuPreparation {
+            forecast_enabled: true,
+            lookahead_enabled: false,
             approximate_cache: None,
             draft,
             candidate_binding,

@@ -843,6 +843,8 @@ pub struct CreatureGenome {
     pub nano512_action_credit_candidate_v2: Option<crate::Nano512ActionCreditCandidateV2>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub n2048_foundation_candidate: Option<crate::FoundationWeightAsset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact_development_prior: Option<crate::CompactDevelopmentPriorV1>,
     pub provenance: GeneticLineageProvenance,
     pub body: BodyChromosome,
     pub brain: BrainChromosome,
@@ -961,6 +963,18 @@ pub struct CreaturePhenotype {
 }
 
 impl CreatureGenome {
+    pub fn with_compact_development_prior(mut self, prior: crate::CompactDevelopmentPriorV1)
+        -> Result<Self, ScaffoldContractError> {
+        if !self.parent_genome_ids.is_empty() || self.compact_development_prior.is_some() {
+            return Err(ScaffoldContractError::InvalidGeneticBounds);
+        }
+        prior.validate_contract()?;
+        let content = u64::from(u16::from_le_bytes(prior.canonical_bytes()));
+        self.id = GenomeId(nonzero_mix(self.id.0 ^ content.rotate_left(19)));
+        self.compact_development_prior = Some(prior);
+        self.validate_contract()?;
+        Ok(self)
+    }
     /// Persist the exact inherited N2048 asset, never acquired life state.
     pub fn with_n2048_foundation_candidate(
         mut self,
@@ -1025,6 +1039,7 @@ impl CreatureGenome {
             nano512_readout_candidate: None,
             nano512_action_credit_candidate_v2: None,
             n2048_foundation_candidate: None,
+            compact_development_prior: None,
             provenance: GeneticLineageProvenance::founder(species_seed),
             body: BodyChromosome {
                 size: ContinuousLocus::mean(0.42, 0.48)?,
@@ -1225,6 +1240,8 @@ impl CreatureGenome {
             nano512_readout_candidate: maternal.nano512_readout_candidate.clone(),
             nano512_action_credit_candidate_v2: maternal.nano512_action_credit_candidate_v2.clone(),
             n2048_foundation_candidate: maternal.n2048_foundation_candidate.clone(),
+            compact_development_prior: crate::CompactDevelopmentPriorV1::blend(
+                maternal.compact_development_prior, paternal.compact_development_prior),
             provenance: GeneticLineageProvenance {
                 conception_seed,
                 ordinary_birth: true,
@@ -1395,7 +1412,10 @@ impl CreatureGenome {
         let mut chemistry = express_chemistry(&self.chemistry)?;
         let development = express_development(&self.development)?;
         let reproduction = express_reproduction(&self.reproduction)?;
-        let predisposition = express_predisposition(&self.predisposition)?;
+        let mut predisposition = express_predisposition(&self.predisposition)?;
+        if let Some(prior) = self.compact_development_prior {
+            predisposition.food_attraction = (predisposition.food_attraction + prior.foraging_gain()).min(1.0);
+        }
         chemistry.biochemical = chemistry
             .biochemical
             .with_chromosome_traits(&chemistry, &predisposition)?;
@@ -1697,7 +1717,8 @@ fn express_brain_genome(
     genome.id = source.id;
     genome.innate_priority = InnatePriorityGenes {
         reflex_strength: source.predisposition.reflex_strength.expressed()?,
-        food_attraction: source.predisposition.food_attraction.expressed()?,
+        food_attraction: (source.predisposition.food_attraction.expressed()?
+            + source.compact_development_prior.map_or(0.0, crate::CompactDevelopmentPriorV1::foraging_gain)).min(1.0),
         hazard_aversion: source.predisposition.hazard_aversion.expressed()?,
     };
     genome.parent_genome_ids = source.parent_genome_ids.clone();
@@ -2983,6 +3004,9 @@ fn recombine_predisposition(
 
 impl Validate for CreatureGenome {
     fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+        if let Some(prior) = self.compact_development_prior {
+            prior.validate_contract()?;
+        }
         crate::require_version(
             SchemaKind::Genome,
             CREATURE_GENOME_SCHEMA_VERSION,

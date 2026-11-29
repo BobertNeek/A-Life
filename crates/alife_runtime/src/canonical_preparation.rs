@@ -482,6 +482,7 @@ pub fn cognitive_projection_for_draft(
             tracked_object_id,
             prediction,
             forecast_available,
+            continuation: None,
             concept_match,
             gap_match,
             prior_residual,
@@ -509,6 +510,49 @@ pub fn cognitive_projection_for_draft(
     };
     projection.validate_contract()?;
     Ok(projection)
+}
+
+fn extend_candidate_continuations(
+    projection: &mut alife_core::cognitive_context::CognitiveProjectionFrame,
+    draft: &PerceptionFrameDraft,
+    predictor: &GroundedSuccessorPredictor,
+) -> Result<(), ScaffoldContractError> {
+    if !predictor.has_acquired_state() {
+        return Ok(());
+    }
+    let proposals = draft.candidates().iter().enumerate()
+        .filter(|(_, c)| c.kind == ActionKind::Move && c.action_id == alife_world::HeadlessActionIds::APPROACH)
+        .filter_map(|(first, c)| {
+            let target = c.target.entity?;
+            let second = draft.candidates().iter().position(|other| {
+                other.kind == ActionKind::Inspect && other.target.entity == Some(target)
+            })?;
+            Some((first, second))
+        })
+        .take(4)
+        .collect::<Vec<_>>();
+    for (first, second) in proposals {
+        let current = &projection.candidates[first];
+        let following = &projection.candidates[second];
+        let predicted = SemanticStateVector::new(current.prediction.predicted_successor.clone())?;
+        let mut prediction = predictor.predict(&predicted, &following.prediction.motor_condition)?;
+        prediction.source_digest = predicted.canonical_digest()?;
+        let uncertainty = |coverage: alife_core::predictive::PredictionCategoryCoverage| {
+            let count = coverage.modelled_categories + coverage.unmodelled_categories;
+            if count == 0 { 1.0 } else { f32::from(coverage.unmodelled_categories) / f32::from(count) }
+        };
+        let uncertainty = NormalizedScalar::new(uncertainty(current.prediction.category_coverage)
+                                               .max(uncertainty(prediction.category_coverage)))?;
+        projection.candidates[first].continuation = Some(
+            alife_core::cognitive_context::CognitiveContinuationV1 {
+                candidate_index: following.candidate_index,
+                candidate_feature_digest: following.candidate_feature_digest,
+                prediction,
+                uncertainty,
+            },
+        );
+    }
+    projection.validate_contract()
 }
 
 fn bounded_successor_scalar(value: f32) -> Result<f32, ScaffoldContractError> {
@@ -658,6 +702,7 @@ pub fn sleep_consolidation_config_for(
 
 #[derive(Debug, Clone)]
 pub struct CanonicalPreparationInput {
+    pub lookahead_enabled: bool,
     pub draft: PerceptionFrameDraft,
     pub candidate_binding: Option<GroundedCandidateBinding>,
     pub sequence_id: ExperienceSequenceId,
@@ -1068,13 +1113,16 @@ fn prepare_canonical_frame_impl(
         let routed_context_ns = leaf_started.map_or(0, elapsed_ns);
         preparation_stage = "cognitive projection";
         let leaf_started = measure.then(std::time::Instant::now);
-        let cognitive_projection = cognitive_projection_for_draft(
+        let mut cognitive_projection = cognitive_projection_for_draft(
             &routed_draft,
             &routed_recall,
             sequence_id,
             predictor,
             &topology_evidence,
         )?;
+        if input.lookahead_enabled {
+            extend_candidate_continuations(&mut cognitive_projection, &routed_draft, predictor)?;
+        }
         let cognitive_context =
             cognitive_context_with_projection(cognitive_context, cognitive_projection)?;
         let cognitive_projection_ns = leaf_started.map_or(0, elapsed_ns);

@@ -60,9 +60,17 @@ struct Stage {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     observe_predictions: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    disable_candidate_forecasts: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    enable_candidate_lookahead: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pressure_links: Vec<PressureLink>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     observe_sleep_structure: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     disable_sleep_structural_edits: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    sleep_reserve_recruitment: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     local_semantic_prior: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -84,6 +92,16 @@ struct RelativeMove {
 struct CoveredPanel {
     label: String,
     inner_material: [f32; 3],
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PressureLink {
+    pub(super) plate: String,
+    pub(super) gate: String,
+    pub(super) opens_at: Vec3f,
+    pub(super) minimum_load_radius: f32,
+    pub(super) delay_ticks: u16,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -182,6 +200,18 @@ impl StageObserver for Recorder {
         !self.stage.disable_sleep_structural_edits
     }
 
+    fn sleep_reserve_recruitment(&self) -> bool {
+        self.stage.sleep_reserve_recruitment
+    }
+
+    fn candidate_forecasts_enabled(&self) -> bool {
+        !self.stage.disable_candidate_forecasts
+    }
+
+    fn candidate_lookahead_enabled(&self) -> bool {
+        self.stage.enable_candidate_lookahead
+    }
+
     fn open(&mut self, world: &mut HeadlessWorld, actor: OrganismId) -> Result<Value> {
         self.start = world.tick().raw();
         if self.stage.utterances.iter().any(|cue| cue.address_peer) {
@@ -197,15 +227,16 @@ impl StageObserver for Recorder {
             self.scene_anchor = Some((body.position, body.body_yaw));
         }
         self.output = Some(BufWriter::new(File::create_new(&self.path)?));
-        if self.stage.spawn_props.len() > 4
+        if self.stage.spawn_props.len() > 8
             || self.stage.move_props.len() > 8
             || self.stage.relative_moves.len() > 4
-            || self.stage.retire_props.len() > 4
-            || self.stage.observe_labels.len() > 4
+            || self.stage.retire_props.len() > 8
+            || self.stage.observe_labels.len() > 8
             || self.stage.utterances.len() > 8
             || self.stage.timed_moves.len() > 16
             || self.stage.timed_remove_hazards.len() > 4
             || self.stage.inspection_panels.len() > 4
+            || self.stage.pressure_links.len() > 4
             || self.stage.food_reversals.len() > 16
             || self.stage.food_repair.len() > 4
             || self.stage.regrowing_food.len() > 4
@@ -287,6 +318,20 @@ impl StageObserver for Recorder {
             world.editor_cover_inspection_panel(
                 resolve(world, &panel.label)?,
                 panel.inner_material,
+            )?;
+        }
+        for link in &self.stage.pressure_links {
+            if !self.stage.observe_labels.contains(&link.plate)
+                || !self.stage.observe_labels.contains(&link.gate)
+            {
+                return Err("pressure link requires observed plate and gate".into());
+            }
+            world.editor_link_pressure_gate_after(
+                resolve(world, &link.plate)?,
+                resolve(world, &link.gate)?,
+                self.scene_position(link.opens_at)?,
+                link.minimum_load_radius,
+                link.delay_ticks,
             )?;
         }
         let mut opening = json!({"recipe":self.stage,"owner":actor,"opening_tick":self.start,"entities":self.labels});
@@ -548,6 +593,7 @@ impl StageObserver for Recorder {
                 })
                 .collect::<Vec<_>>();
             line["inspection_panels"] = json!(panels);
+            line["pressure_gates"] = json!(world.pressure_gates().collect::<Vec<_>>());
         }
         if self.stage.observe_sleep_structure {
             if let Some(mut structure) = runtime.observe_sleep_structure(actor) {
@@ -699,8 +745,14 @@ pub fn run_qualia_stage(source: &Path, output: &Path, bytes: &[u8]) -> Result<Va
     if request.stage.local_semantic_prior && request.stage.recorded_semantic_prior {
         return Err("a stage must select one semantic prior backend".into());
     }
-    if request.stage.disable_sleep_structural_edits && !request.stage.observe_sleep_structure {
+    if (request.stage.disable_sleep_structural_edits || request.stage.sleep_reserve_recruitment)
+        && !request.stage.observe_sleep_structure {
         return Err("structural comparison requires native sleep evidence".into());
+    }
+    if (request.stage.disable_candidate_forecasts || request.stage.enable_candidate_lookahead)
+        && !request.stage.observe_predictions
+    {
+        return Err("forecast comparison requires native projection evidence".into());
     }
     if request.retention.direct_weights.is_some() || request.retention.max_decisions == 0 {
         return Err("a v3 stage requires committed input weights and a positive horizon".into());

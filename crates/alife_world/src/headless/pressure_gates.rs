@@ -5,6 +5,7 @@ use super::*;
 const MAX_LINKS: usize = 32;
 const PLATE_TRAVEL: f32 = 4.0;
 const LOAD_SNAP_DISTANCE: f32 = 0.25;
+const MAX_DELAY_TICKS: u16 = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -23,7 +24,15 @@ pub struct PressureGate {
     pub open_position: Vec3f,
     /// A footprint restriction, expressed in ordinary world metres.
     pub minimum_load_radius: f32,
+    #[serde(default, skip_serializing_if = "delay_is_zero")]
+    pub delay_ticks: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub armed_at: Option<PressureGateActivation>,
     pub activation: Option<PressureGateActivation>,
+}
+
+fn delay_is_zero(delay: &u16) -> bool {
+    *delay == 0
 }
 
 impl PressureGate {
@@ -43,6 +52,7 @@ impl PressureGate {
         if key != self.plate.raw()
             || !(0.6..=PLATE_TRAVEL).contains(&travel)
             || !(0.10..=1.0).contains(&self.minimum_load_radius)
+            || self.delay_ticks > MAX_DELAY_TICKS
             || plate != Some((WorldObjectKind::PressurePlate, false))
             || gate
                 != Some((
@@ -54,8 +64,9 @@ impl PressureGate {
         {
             return Err(ScaffoldContractError::InvalidId);
         }
-        if let Some(activation) = self.activation {
+        for activation in [self.activation, self.armed_at].into_iter().flatten() {
             activation.load.validate()?;
+            activation.load_position.validate()?;
             activation.load_position.validate()?;
             if activation.tick > tick
                 || activation.load.raw() >= next_id
@@ -64,6 +75,15 @@ impl PressureGate {
             {
                 return Err(ScaffoldContractError::InvalidId);
             }
+        }
+        match (self.delay_ticks, self.armed_at, self.activation) {
+            (0, None, _) | (1.., _, None) => {}
+            (1.., Some(armed), Some(active))
+                if active.tick.raw().saturating_sub(armed.tick.raw())
+                    >= u64::from(self.delay_ticks)
+                    && active.load == armed.load
+                    && active.load_position == armed.load_position => {}
+            _ => return Err(ScaffoldContractError::InvalidId),
         }
         Ok(())
     }
@@ -76,8 +96,22 @@ impl HeadlessWorld {
         &mut self,
         plate: WorldEntityId,
         gate: WorldEntityId,
+        open_position: Vec3f,
+        minimum_load_radius: f32,
+    ) -> Result<(), ScaffoldContractError> {
+        self.editor_link_pressure_gate_after(plate, gate, open_position, minimum_load_radius, 0)
+    }
+
+    /// Create a pressure latch whose displacement occurs at least
+    /// `delay_ticks` after a load is admitted. The latch and the subsequent
+    /// move have separate committed world-tick evidence.
+    pub fn editor_link_pressure_gate_after(
+        &mut self,
+        plate: WorldEntityId,
+        gate: WorldEntityId,
         mut open_position: Vec3f,
         minimum_load_radius: f32,
+        delay_ticks: u16,
     ) -> Result<(), ScaffoldContractError> {
         if self.pressure_gates.len() >= MAX_LINKS
             || self.pressure_gates.contains_key(&plate.raw())
@@ -102,6 +136,8 @@ impl HeadlessWorld {
             closed_position: gate_object.position,
             open_position,
             minimum_load_radius,
+            delay_ticks,
+            armed_at: None,
             activation: None,
         };
         link.validate(
@@ -135,32 +171,43 @@ impl HeadlessWorld {
             .collect::<Vec<_>>();
         for link in links {
             let plate = &self.objects[&link.plate.raw()];
-            let load = self
-                .objects
-                .values()
-                .filter(|o| {
-                    matches!(
-                        o.kind,
-                        WorldObjectKind::Ball
-                            | WorldObjectKind::ActivityToy
-                            | WorldObjectKind::Food
-                    ) && !o.consumed
-                        && o.carried_by.is_none()
-                        && self.player_held_object() != Some(o.id)
-                        && o.radius >= link.minimum_load_radius
-                        && distance(o.position, plate.position)
-                            <= plate.radius.min(LOAD_SNAP_DISTANCE)
-                })
-                .min_by(|a, b| {
-                    distance(a.position, plate.position)
-                        .total_cmp(&distance(b.position, plate.position))
-                })
-                .map(|o| PressureGateActivation {
-                    tick: self.tick,
-                    load: o.id,
-                    load_position: o.position,
-                });
+            let load = link.armed_at.or_else(|| {
+                self.objects
+                    .values()
+                    .filter(|o| {
+                        matches!(
+                            o.kind,
+                            WorldObjectKind::Ball
+                                | WorldObjectKind::ActivityToy
+                                | WorldObjectKind::Food
+                        ) && !o.consumed
+                            && o.carried_by.is_none()
+                            && self.player_held_object() != Some(o.id)
+                            && o.radius >= link.minimum_load_radius
+                            && distance(o.position, plate.position)
+                                <= plate.radius.min(LOAD_SNAP_DISTANCE)
+                    })
+                    .min_by(|a, b| {
+                        distance(a.position, plate.position)
+                            .total_cmp(&distance(b.position, plate.position))
+                    })
+                    .map(|o| PressureGateActivation {
+                        tick: self.tick,
+                        load: o.id,
+                        load_position: o.position,
+                    })
+            });
             let Some(activation) = load else { continue };
+            if link.delay_ticks != 0 && link.armed_at.is_none() {
+                self.pressure_gates
+                    .get_mut(&link.plate.raw())
+                    .expect("active link exists")
+                    .armed_at = Some(activation);
+                continue;
+            }
+            if self.tick.raw().saturating_sub(activation.tick.raw()) < u64::from(link.delay_ticks) {
+                continue;
+            }
             let gate_radius = self.objects[&link.gate.raw()].radius;
             // Never slide solid geometry through a living body or a held prop.
             if self.objects.values().any(|o| {
@@ -186,7 +233,10 @@ impl HeadlessWorld {
             self.pressure_gates
                 .get_mut(&link.plate.raw())
                 .expect("active link exists")
-                .activation = Some(activation);
+                .activation = Some(PressureGateActivation {
+                tick: self.tick,
+                ..activation
+            });
         }
     }
 }
@@ -346,5 +396,35 @@ mod tests {
                 Vec3f::new(2.0, 0.0, 0.0)
             );
         }
+    }
+
+    #[test]
+    fn armed_delayed_latch_reopens_and_moves_only_after_the_saved_delay() {
+        let (mut world, load, plate, gate) = fixture(false, 0.30);
+        let open = Vec3f::new(2.0, 0.0, 1.5);
+        world
+            .editor_link_pressure_gate_after(plate, gate, open, 0.25, 4)
+            .unwrap();
+        assert_eq!(grab(&mut world, load), GripTransferKind::Acquired);
+        world.try_advance_tick().unwrap();
+        assert_eq!(grab(&mut world, load), GripTransferKind::Released);
+        world.try_advance_tick().unwrap();
+        let saved = world.save_state();
+        let mut reopened = HeadlessWorld::from_save_state(&saved).unwrap();
+        for life in [&mut world, &mut reopened] {
+            let armed = life.pressure_gates().next().unwrap().armed_at.unwrap();
+            assert_eq!(armed.load, load);
+            assert_eq!(armed.tick, life.tick());
+            for _ in 0..3 {
+                life.try_advance_tick().unwrap();
+                assert!(life.pressure_gates().next().unwrap().activation.is_none());
+            }
+            life.try_advance_tick().unwrap();
+            let triggered = life.pressure_gates().next().unwrap().activation.unwrap();
+            assert_eq!(triggered.tick.raw() - armed.tick.raw(), 4);
+            assert_eq!(triggered.load, load);
+            assert_eq!(life.entity(gate).unwrap().position, open);
+        }
+        assert_eq!(world.save_state(), reopened.save_state());
     }
 }

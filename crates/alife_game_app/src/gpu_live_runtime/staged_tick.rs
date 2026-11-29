@@ -271,6 +271,7 @@ impl GpuLiveBrainRuntime {
                         sleep_config: Some(sleep_config),
                         context: Some(AuthoritativeSleepContext {
                             structural_edits_enabled: self.sleep_structural_edits_enabled,
+                            reserve_structural_edits: self.reserve_structural_edits,
                             memory: self
                                 .memories
                                 .get_mut(&raw)
@@ -578,6 +579,8 @@ impl GpuLiveBrainRuntime {
                     handle,
                     world_entity_id,
                     input: CapturedCpuPreparation {
+                        forecast_enabled: self.candidate_forecasts_enabled,
+                        lookahead_enabled: self.candidate_lookahead_enabled,
                         approximate_cache: (!audited_cognition)
                             .then(|| resident.approximate_cache.clone()),
                         draft,
@@ -969,6 +972,16 @@ impl GpuLiveBrainRuntime {
                 return Err(ScaffoldContractError::InvalidDecisionEvidence.into());
             }
             self.record_gpu_tick_metrics(&gpu_ticks)?;
+            #[cfg(feature = "hot-weight-workbench")]
+            if let Some(uploads) = &mut self.qualia_candidate_uploads {
+                for (prepared, gpu_tick) in batch.iter().zip(&gpu_ticks) {
+                    if gpu_tick.frame_digest != prepared.frame.frame_digest() {
+                        return Err(ScaffoldContractError::InvalidDecisionEvidence.into());
+                    }
+                    uploads.push((prepared.frame.organism_id(), gpu_tick.frame_digest,
+                        prepared.memory_upload.cognitive_records().to_vec()));
+                }
+            }
             // These inputs were accepted by the authoritative GPU dispatch.
             // A prepared packet or a setup-only prime is not a delivery receipt.
             if let Some(prior) = self.semantic_prior.as_mut() {

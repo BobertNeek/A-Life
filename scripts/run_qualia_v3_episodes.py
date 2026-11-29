@@ -11,8 +11,9 @@ import time
 from itertools import product
 from pathlib import Path
 
-from qualia_v3.episodes import ARMS, EPISODE_ARMS, episode
+from qualia_v3.episodes import ARMS, EPISODE_ARMS, POPULATION_CASES, episode
 from qualia_v3.episode_judge import observe_episode
+from qualia_v3.population import run_population
 from qualia_workbench_v3_terrain import read_world
 from run_hot_weight_workbench_capacity import sha256
 from run_qualia_v3_cases import CARD, MANIFEST, save
@@ -110,6 +111,12 @@ def run_cell(args, binary, nonce, actor, case, seed, side, reverse, arm, dest):
     phases, design = episode(
         actor, case, arm, seed, side, reverse, "recorded" if bank else "local"
     )
+    if case == "dev-selection" and args.selection_intervals is not None:
+        phases = phases[: args.selection_intervals]
+    if case in POPULATION_CASES:
+        stages, receipts = run_population(binary, args.checkpoint.resolve(), dest, phases, design)
+        save(dest / "behavior.json", observe_episode(case, arm, design, stages, receipts))
+        return
     save(dest / "plan.json", dict(phases=phases, design=design))
     stages = {}
     stage_receipts = {}
@@ -180,7 +187,13 @@ def main():
     p.add_argument(
         "--cell", help="run one exact case-seed-side-order-arm for diagnosis"
     )
+    p.add_argument(
+        "--selection-intervals", type=int, choices=range(1, 49), metavar="1-48",
+        help="shorten a single dev-selection diagnostic cell",
+    )
     args = p.parse_args()
+    if args.selection_intervals is not None and (args.cases != ["dev-selection"] or not args.cell):
+        p.error("selection interval override requires one exact dev-selection diagnostic cell")
     bank_bytes = None
     if args.recorded_prior_bank is not None:
         if "dev-prior" not in args.cases or (
