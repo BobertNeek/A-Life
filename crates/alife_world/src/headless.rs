@@ -2232,12 +2232,36 @@ impl HeadlessWorld {
     /// Check an unladen route against the same terrain and obstacle sweeps as
     /// locomotion. This witness never moves an object or submits a command.
     pub fn grounded_unladen_endpoint(&self, start: Vec3f, end: Vec3f) -> Option<Vec3f> {
+        self.grounded_witness_endpoint(start, end, self.locomotion_body_radius())
+    }
+
+    /// Conservative route proof for a prop held at any body yaw, without changing custody.
+    pub fn grounded_carry_endpoint(
+        &self,
+        start: Vec3f,
+        end: Vec3f,
+        prop_radius: f32,
+    ) -> Option<Vec3f> {
+        if !prop_radius.is_finite() || prop_radius <= 0.0 {
+            return None;
+        }
+        self.grounded_witness_endpoint(
+            start,
+            end,
+            self.locomotion_body_radius()
+                .max(CARRY_GRIP_DISTANCE + prop_radius),
+        )
+    }
+
+    fn grounded_witness_endpoint(&self, start: Vec3f, end: Vec3f, radius: f32) -> Option<Vec3f> {
         let terrain = self.terrain.as_ref()?;
-        let resolved = terrain.resolve_move(start, end)?;
+        let mut limits = terrain.limits();
+        limits.body_radius = radius;
+        let resolved = terrain.surface().resolve_move_with(start, end, limits)?;
         let segments = terrain.surface().grounded_sweep_segments(start, resolved)?;
         let point = |p: [f64; 3]| Vec3f::new(p[0] as f32, p[1] as f32, p[2] as f32);
         if segments.iter().any(|s| {
-            self.first_motion_blocker(point(s.start), point(s.end))
+            self.first_motion_blocker_with_radius(point(s.start), point(s.end), radius)
                 .is_some()
         }) {
             return None;
@@ -7990,7 +8014,15 @@ impl HeadlessWorld {
     }
 
     fn first_motion_blocker(&self, start: Vec3f, end: Vec3f) -> Option<WorldEntityId> {
-        let body_radius = self.locomotion_body_radius();
+        self.first_motion_blocker_with_radius(start, end, self.locomotion_body_radius())
+    }
+
+    fn first_motion_blocker_with_radius(
+        &self,
+        start: Vec3f,
+        end: Vec3f,
+        body_radius: f32,
+    ) -> Option<WorldEntityId> {
         self.objects
             .values()
             .filter(|object| object.kind == WorldObjectKind::Obstacle && !object.consumed)

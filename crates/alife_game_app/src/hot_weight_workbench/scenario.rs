@@ -39,7 +39,13 @@ pub enum ScenarioSetup {
         #[serde(default)]
         observe_labels: Vec<String>,
         #[serde(default)]
+        record_visibility: bool,
+        #[serde(default)]
+        social_peer_position: Option<Vec3f>,
+        #[serde(default)]
         move_props: Vec<MovePropSpec>,
+        #[serde(default)]
+        events: Vec<RoomEvent>,
         #[serde(default)]
         spawn_props: Vec<ScenarioSpawnPropSpec>,
         #[serde(default)]
@@ -56,6 +62,8 @@ pub enum ScenarioSetup {
 pub struct TerrainRoomSpec {
     pub surface: alife_world::TerrainData,
     pub route_witness: Vec<Vec3f>,
+    #[serde(default)]
+    pub carry_prop: Option<String>,
 }
 
 impl TerrainRoomSpec {
@@ -99,17 +107,47 @@ impl TerrainRoomSpec {
             ));
         }
         let mut grounded = vec![at];
+        let cargo_radius = self
+            .carry_prop
+            .as_ref()
+            .map(|label| {
+                props
+                    .iter()
+                    .find(|(name, _)| name == label)
+                    .and_then(|(_, id)| world.entity(*id))
+                    .filter(|o| {
+                        matches!(o.kind, WorldObjectKind::Ball | WorldObjectKind::ActivityToy)
+                    })
+                    .map(|o| o.radius)
+                    .ok_or_else(|| Error::request("missing carry route cargo"))
+            })
+            .transpose()?;
         for &point in &self.route_witness {
-            at = world
-                .grounded_unladen_endpoint(at, point)
-                .ok_or_else(|| Error::request("terrain witness crosses impassable geometry"))?;
+            at = match cargo_radius {
+                Some(radius) => world.grounded_carry_endpoint(at, point, radius),
+                None => world.grounded_unladen_endpoint(at, point),
+            }
+            .ok_or_else(|| Error::request("terrain witness crosses impassable geometry"))?;
             grounded.push(at);
         }
-        Ok(serde_json::json!({
+        let mut opening = serde_json::json!({
             "kind":"retained_terrain_room_v1", "binding":world.terrain_binding(),
             "route_witness":grounded,
             "opening_body_observation":super::flat_fixture::observe(world, room.actor, false, props).map_err(Error::request)?
-        }))
+        });
+        if let Some(radius) = cargo_radius {
+            opening["carried_prop_radius"] = serde_json::json!(radius);
+        }
+        for (name, id) in props {
+            if let Some(o) = world
+                .entity(*id)
+                .filter(|o| o.kind == WorldObjectKind::Hazard)
+            {
+                opening["hazard_properties"][name] =
+                    serde_json::json!([o.hazard_pain, o.grounded_physical.surface_temperature]);
+            }
+        }
+        Ok(opening)
     }
 }
 
@@ -156,6 +194,56 @@ pub struct ScenarioSpawnPropSpec {
     pub hazard_pain: f32,
     pub radius: f32,
     pub token_id: Option<u32>,
+    #[serde(default)]
+    pub surface_temperature: Option<f32>,
+}
+
+impl ScenarioSpawnPropSpec {
+    pub(crate) fn apply_temperature(
+        &self,
+        world: &mut alife_world::HeadlessWorld,
+        id: WorldEntityId,
+    ) -> std::result::Result<(), String> {
+        if let Some(temperature) = self.surface_temperature {
+            if !(-0.9..=0.9).contains(&temperature) {
+                return Err("surface temperature outside fixture bounds".into());
+            }
+            let mut physical = world
+                .entity(id)
+                .ok_or("missing fixture object")?
+                .grounded_physical;
+            physical.surface_temperature = temperature;
+            world
+                .set_grounded_physical_properties(id, physical)
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoomEvent {
+    pub when: EventTrigger,
+    pub move_prop: MovePropSpec,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum EventTrigger {
+    AtTick { offset: u16 },
+    NearWaypoint { position: Vec3f, radius: f32 },
+}
+
+impl EventTrigger {
+    fn matches(&self, elapsed: u64, actor: Option<Vec3f>) -> bool {
+        match *self {
+            Self::AtTick { offset } => elapsed == u64::from(offset),
+            Self::NearWaypoint { position, radius } => {
+                actor.is_some_and(|p| (p.x - position.x).hypot(p.z - position.z) <= radius)
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -164,6 +252,8 @@ pub struct ScheduledUtteranceSpec {
     pub offset_ticks: u16,
     pub source_position: Vec3f,
     pub addressee_organism: bool,
+    #[serde(default)]
+    pub address_peer: bool,
     pub words: Vec<String>,
 }
 
@@ -262,6 +352,7 @@ impl RoomTargetResolver {
 #[derive(Clone)]
 struct Utterance {
     spec: ScheduledUtteranceSpec,
+    addressee: Option<alife_core::OrganismId>,
     tokens: Vec<LanguageTokenId>,
 }
 
@@ -275,6 +366,7 @@ pub(super) struct RoomCut {
     resolver: RoomTargetResolver,
     navigation: Option<navigation::TaskState>,
     scheduled: Vec<Utterance>,
+    events: Vec<(usize, RoomEvent, WorldEntityId)>,
     teacher_free: bool,
     silence: bool,
     lexicon: BTreeMap<String, LanguageTokenId>,
@@ -337,6 +429,7 @@ impl RoomCut {
             let mut observed_props = Vec::new();
             let mut navigation = None;
             let mut scheduled = Vec::new();
+            let mut pending_events = Vec::new();
             let (mut teacher_free, mut silence) = (false, false);
             match &spec.setup {
                 ScenarioSetup::SavedLifeBaseline => {}
@@ -363,7 +456,10 @@ impl RoomCut {
                     terrain,
                     remove_labels,
                     observe_labels,
+                    record_visibility: _,
+                    social_peer_position,
                     move_props,
+                    events,
                     spawn_props,
                     utterances,
                     require_teacher_free,
@@ -415,6 +511,8 @@ impl RoomCut {
                                 token_id: prop.token_id,
                             })
                             .map_err(Error::request)?;
+                        prop.apply_temperature(&mut room.world, id)
+                            .map_err(Error::request)?;
                         resolver.insert(prop.label.clone(), id);
                         resolver.insert(format!("entity_{}", id.raw()), id);
                     }
@@ -430,6 +528,54 @@ impl RoomCut {
                         }
                         observed_props.push((label.clone(), id));
                     }
+                    if events.len() > 16 {
+                        return Err(Error::request("room supports at most sixteen world events"));
+                    }
+                    for (ordinal, event) in events.iter().enumerate() {
+                        event
+                            .move_prop
+                            .position
+                            .validate()
+                            .map_err(Error::request)?;
+                        if let EventTrigger::NearWaypoint { position, radius } = event.when {
+                            position.validate().map_err(Error::request)?;
+                            if !radius.is_finite() || radius <= 0.0 {
+                                return Err(Error::request(
+                                    "waypoint needs a positive finite radius",
+                                ));
+                            }
+                        }
+                        let id = resolver.resolve(&event.move_prop.label)?;
+                        if !spawn_props.iter().any(|p| p.label == event.move_prop.label) {
+                            return Err(Error::request("world events may move only fixture props"));
+                        }
+                        if !observed_props.iter().any(|(_, observed)| *observed == id) {
+                            return Err(Error::request("event target must be an observed prop"));
+                        }
+                        pending_events.push((ordinal, event.clone(), id));
+                    }
+                    let peer = if let Some(position) = social_peer_position {
+                        let next = room
+                            .world
+                            .organism_entity_ids()
+                            .iter()
+                            .map(|(id, _)| id.raw())
+                            .max()
+                            .unwrap_or(room.actor.raw())
+                            .checked_add(1)
+                            .ok_or_else(|| Error::request("peer ID exhausted"))?;
+                        let id = alife_core::OrganismId(next);
+                        let entity = room
+                            .world
+                            .spawn_social_agent("qualia-social-peer", id, *position, 0.0)
+                            .map_err(Error::request)?;
+                        opening = Some(
+                            serde_json::json!({"social_peer":id,"social_entity":entity,"position":position}),
+                        );
+                        Some(id)
+                    } else {
+                        None
+                    };
                     for utterance in utterances {
                         if !(1..=6).contains(&utterance.words.len()) {
                             return Err(Error::request("scripted speech needs one to six tokens"));
@@ -450,6 +596,16 @@ impl RoomCut {
                             .collect::<Result<_>>()?;
                         scheduled.push(Utterance {
                             spec: utterance.clone(),
+                            addressee: if utterance.address_peer {
+                                if utterance.addressee_organism {
+                                    return Err(Error::request("cue has two addressees"));
+                                }
+                                Some(peer.ok_or_else(|| {
+                                    Error::request("peer cue requires a native peer")
+                                })?)
+                            } else {
+                                utterance.addressee_organism.then_some(room.actor)
+                            },
                             tokens,
                         });
                     }
@@ -474,6 +630,7 @@ impl RoomCut {
                 resolver,
                 navigation,
                 scheduled,
+                events: pending_events,
                 teacher_free,
                 silence,
                 lexicon,
@@ -492,6 +649,13 @@ impl RoomCut {
             flat: self.flat.clone(),
             observed_props: self.observed_props.clone(),
             observed_pre: None,
+            record_visibility: matches!(
+                &self.spec.setup,
+                ScenarioSetup::CustomWorld {
+                    record_visibility: true,
+                    ..
+                }
+            ),
             interval_observations: Vec::new(),
             room: self.room.clone(),
             gpu: self.gpu.clone(),
@@ -500,6 +664,7 @@ impl RoomCut {
             navigation: self.navigation.clone(),
             navigation_outcome: None,
             scheduled: self.scheduled.clone(),
+            events: self.events.clone(),
             teacher_free: self.teacher_free,
             silence: self.silence,
             lexicon: self.lexicon.clone(),
@@ -724,6 +889,7 @@ pub struct RoomEvaluationOutcome {
 
 pub(super) struct RoomRun {
     observed_pre: Option<serde_json::Value>,
+    record_visibility: bool,
     flat: Option<super::flat_fixture::Opened>,
     observed_props: Vec<(String, WorldEntityId)>,
     interval_observations: Vec<serde_json::Value>,
@@ -735,6 +901,7 @@ pub(super) struct RoomRun {
     navigation: Option<navigation::TaskState>,
     navigation_outcome: Option<navigation::TaskObservation>,
     scheduled: Vec<Utterance>,
+    events: Vec<(usize, RoomEvent, WorldEntityId)>,
     teacher_free: bool,
     silence: bool,
     lexicon: BTreeMap<String, LanguageTokenId>,
@@ -792,7 +959,30 @@ impl RoomRun {
 
     pub fn before_tick(&mut self, emit: bool) -> Result<()> {
         let tick = self.room.world.tick().raw();
+        let mut applied = Vec::new();
         if emit {
+            let position = self.actor_position();
+            for (ordinal, event, id) in &self.events {
+                if event.when.matches(tick - self.cut_tick, position) {
+                    if self
+                        .room
+                        .world
+                        .entity(*id)
+                        .is_none_or(|o| o.carried_by.is_some() || o.consumed)
+                    {
+                        return Err(
+                            Error::request("world event target is no longer loose").room(&self.id)
+                        );
+                    }
+                    self.room
+                        .world
+                        .editor_move_object(*id, event.move_prop.position)
+                        .map_err(|e| Error::request(e).room(&self.id))?;
+                    applied.push(*ordinal);
+                }
+            }
+            self.events
+                .retain(|(ordinal, _, _)| !applied.contains(ordinal));
             for utterance in &self.scheduled {
                 if self
                     .cut_tick
@@ -802,7 +992,7 @@ impl RoomRun {
                     self.room
                         .world
                         .emit_player_tokens(
-                            utterance.spec.addressee_organism.then_some(self.room.actor),
+                            utterance.addressee,
                             utterance.spec.source_position,
                             utterance.tokens.clone(),
                         )
@@ -816,6 +1006,19 @@ impl RoomRun {
             let mut observation =
                 super::flat_fixture::observe(world, self.room.actor, false, &self.observed_props)
                     .map_err(Error::request)?;
+            if self.record_visibility {
+                let report = world
+                    .sensory_report(self.room.actor, world.tick())
+                    .map_err(Error::request)?;
+                observation["visible"] = serde_json::json!(report
+                    .visible_entities
+                    .iter()
+                    .map(|v| v.id)
+                    .collect::<Vec<_>>());
+            }
+            if !applied.is_empty() {
+                observation["world_events"] = serde_json::json!(applied);
+            }
             observation["player_utterances"] = serde_json::json!(world
                 .audible_utterances()
                 .iter()

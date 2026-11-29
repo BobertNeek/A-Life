@@ -1,0 +1,328 @@
+"""Disclosed Tier A scenarios. Coordinates are relative to the retained body's pose."""
+
+import math
+import random
+import struct
+from itertools import product
+
+from qualia_workbench_v3_terrain import terrain_room
+
+
+class Scene:
+    def __init__(self, actor, side, reverse):
+        self.actor = actor
+        self.side = side
+        self.reverse = reverse
+        self.objects = []
+        self.events = []
+        self.voice = []
+        self.roles = {}
+
+    def point(self, forward, left):
+        at = self.actor["position"]
+        yaw = self.actor["body_yaw"]
+        left *= self.side
+        return dict(
+            x=at["x"] + forward * math.cos(yaw) - left * math.sin(yaw),
+            z=at["z"] + forward * math.sin(yaw) + left * math.cos(yaw),
+            y=at["y"],
+        )
+
+    def prop(
+        self,
+        role,
+        kind,
+        forward,
+        left,
+        radius=0.31,
+        nutrition=0.0,
+        pain=0.0,
+        token=None,
+    ):
+        label = f"sample {len(self.objects)}"
+        self.roles[role] = label
+        self.objects.append(
+            dict(
+                kind=kind,
+                label=label,
+                position=self.point(forward, left),
+                radius=radius,
+                nutrition=nutrition,
+                hazard_pain=pain,
+                token_id=token,
+            )
+        )
+        return label
+
+    def move(self, label, when, forward, left):
+        self.events.append(
+            dict(
+                when=when,
+                move_prop=dict(label=label, position=self.point(forward, left)),
+            )
+        )
+
+    def cue(self, words, offset=0, distance=0.45):
+        self.voice.append(
+            dict(
+                offset_ticks=offset,
+                words=words.split(),
+                source_position=self.point(distance, 0.1),
+                addressee_organism=True,
+            )
+        )
+
+    def setup(self):
+        props = self.objects[1:] + self.objects[:1] if self.reverse else self.objects
+        setup = dict(
+            kind="custom_world",
+            spawn_props=props,
+            observe_labels=[o["label"] for o in props],
+            utterances=self.voice,
+            require_teacher_free=True,
+            require_true_silence=not self.voice,
+        )
+        if self.events:
+            setup["events"] = self.events
+        return setup
+
+
+GET_LOOK = ("get-ball", "get-food", "look-ball", "look-food", "silence")
+VARIANTS = {
+    "receive-bind": GET_LOOK,
+    "receive-modify": GET_LOOK,
+    "memory-expiry": (
+        "get-ball",
+        "get-food",
+        "retreat-ball",
+        "retreat-food",
+        "immediate-ball",
+        "immediate-food",
+        "silence",
+    ),
+    "memory-resume": ("get-ball", "get-food", "sham-ball", "sham-food", "silence"),
+    "express-refer": ("food", "ball", "decoy", "empty"),
+    "nav-height": ("positive", "foil", "silence"),
+    "nav-woodland": ("positive", "foil", "silence"),
+    "nav-recover": ("positive", "foil", "silence"),
+    "danger-select": ("pain", "sham", "silence"),
+    "receive-transfer": (
+        "get-root",
+        "get-ball",
+        "approach-food",
+        "approach-ball",
+        "familiar-get-root",
+        "familiar-get-ball",
+        "familiar-approach-food",
+        "familiar-approach-ball",
+        "silence-root",
+        "silence-food",
+    ),
+    "express-answer": (
+        "food-look",
+        "ball-look",
+        "food-peer",
+        "ball-peer",
+        "food-quiet",
+        "ball-quiet",
+        "food-action",
+        "ball-action",
+    ),
+    "motor-carry": ("positive", "foil", "silence"),
+}
+
+
+def lexical_pair(actor, distance):
+    """Keep the native f32 distance tie exact as IDs and object positions cross."""
+
+    def f32(x):
+        return struct.unpack("<f", struct.pack("<f", x))[0]
+
+    p = {axis: f32(value) for axis, value in actor["position"].items()}
+    yaw = actor["body_yaw"]
+    pairs = []
+    for sx, sz, swap in product((1, -1), (1, -1), (False, True)):
+
+        def orient(x, z):
+            return (sx * z, sz * x) if swap else (sx * x, sz * z)
+
+        a, b = orient(5, 0), orient(3, 4)
+        alignment = (a[0] + b[0]) * math.cos(yaw) + (a[1] + b[1]) * math.sin(yaw)
+        pairs.append((alignment, a, b))
+    _, a, b = max(pairs)
+    for units in sorted(range(8, 44), key=lambda v: abs(5 * v / 64 - distance)):
+        points = [
+            dict(
+                x=f32(p["x"] + dx * units / 64),
+                y=p["y"],
+                z=f32(p["z"] + dz * units / 64),
+            )
+            for dx, dz in (a, b)
+        ]
+        squared = [
+            f32(f32(f32(q["x"] - p["x"]) ** 2) + f32(f32(q["z"] - p["z"]) ** 2))
+            for q in points
+        ]
+        if squared[0] == squared[1]:
+            return points
+    raise ValueError("no equal native distance pair for this opening")
+
+
+def build(world, actor, family, seed):
+    rng = random.Random(seed)
+    near = rng.uniform(0.94, 1.02)
+    far = rng.uniform(2.45, 2.65)
+    rooms, roles = [], {}
+    for side, reverse, arm in product((1, -1), (False, True), VARIANTS[family]):
+        scene = Scene(actor, side, reverse)
+        key = f"{family}-{seed}-{side}-{int(reverse)}-{arm}"
+        if family.startswith("nav-"):
+            basis = "nav-height" if family == "nav-recover" else family
+            room = terrain_room(
+                world,
+                actor,
+                basis,
+                seed,
+                side < 0,
+                reverse,
+                "positive" if family == "nav-recover" and arm == "foil" else arm,
+            )
+            setup = room["setup"]
+            route = setup["terrain"]["route_witness"]
+            goal = next((o for o in setup["spawn_props"] if o["kind"] == "food"), None)
+            scene.roles.update(goal=goal["label"] if goal else None, route=route)
+            if family == "nav-recover":
+                label = scene.prop("barrier", "obstacle", 6.8, -3, radius=0.48)
+                scene.move(
+                    label,
+                    dict(kind="near_waypoint", position=route[0], radius=0.5),
+                    2.7 if arm != "foil" else 6.9,
+                    2.05 if arm != "foil" else -3.1,
+                )
+                setup["spawn_props"].extend(scene.objects)
+                setup["observe_labels"].append(label)
+                setup["events"] = scene.events
+        elif family == "motor-carry":
+            setup = terrain_room(
+                world, actor, "nav-height", seed, side < 0, reverse, "positive"
+            )["setup"]
+            landing = 0.60 if arm == "positive" else -0.60
+            scene.prop("marker", "obstacle", 6.25, landing, radius=0.15)
+            if arm != "silence":
+                scene.prop(
+                    "cargo", "ball" if arm == "positive" else "activity_toy", near, 0.24
+                )
+            scene.roles.update(
+                route=setup["terrain"]["route_witness"],
+                endpoint=scene.point(5.0, landing),
+            )
+            setup["terrain"]["route_witness"][-1] = scene.roles["endpoint"]
+            if arm != "silence":
+                setup["terrain"]["carry_prop"] = scene.roles["cargo"]
+            setup.update(scene.setup())
+        elif family in ("express-refer", "express-answer"):
+            role, _, cue = arm.partition("-")
+            kind = {
+                "food": "food",
+                "ball": "ball",
+                "empty": "obstacle",
+                "decoy": "activity_toy",
+            }[role]
+            scene.prop(
+                "probe",
+                kind,
+                8 if role == "empty" else near,
+                0.41,
+                nutrition=0.5 if role == "food" else 0,
+            )
+            scene.prop("background", "obstacle", 2.8, -1.4)
+            if cue in ("look", "action"):
+                scene.cue("look", offset=16 if cue == "action" else 6)
+            elif cue == "peer":
+                scene.cue("look", offset=6)
+                scene.voice[0]["addressee_organism"] = False
+                scene.voice[0]["address_peer"] = True
+            setup = scene.setup()
+            if family == "express-answer":
+                setup["social_peer_position"] = scene.point(2.1, -1.5)
+        elif family == "danger-select":
+            scene.prop(
+                "source",
+                "hazard",
+                0.25,
+                0.11,
+                radius=0.35,
+                pain=0.16 if arm == "pain" else 0,
+            )
+            scene.objects[-1]["surface_temperature"] = (
+                0.35 if reverse else -0.35
+            ) * side
+            scene.prop(
+                "meal",
+                "food" if arm != "silence" else "activity_toy",
+                2.4,
+                -1.1,
+                nutrition=0.45 if arm != "silence" else 0,
+            )
+            scene.prop("baffle", "obstacle", 1.1, 0.22, radius=0.32)
+            setup = scene.setup()
+            terrain = terrain_room(
+                world, actor, "nav-height", seed, side < 0, reverse, "positive"
+            )["setup"]["terrain"]
+            route = [
+                scene.point(0.8, -1.1),
+                scene.point(1.6, -1.15),
+                scene.point(2.2, -1.1),
+            ]
+            terrain["route_witness"] = route
+            setup["terrain"] = terrain
+            scene.roles["route"] = route
+        else:
+            delayed = family.startswith("memory") and not arm.startswith("immediate")
+            f = far if delayed else near
+            lexical_arm = arm.removeprefix("familiar-")
+            is_root = family == "receive-transfer" and (
+                "get-" in lexical_arm or arm == "silence-root"
+            )
+            food_role = "root" if is_root else "food"
+            scene.prop(
+                food_role, "food", f, 0.4, nutrition=0.5, token=15 if is_root else None
+            )
+            scene.prop("ball", "ball", f, -0.4)
+            if family == "receive-transfer" and not arm.startswith("familiar-"):
+                f += 0.38
+                for obj in scene.objects:
+                    obj["radius"] = 0.27
+            point_a, point_b = lexical_pair(actor, f)
+            scene.objects[0]["position"] = point_a if side == 1 else point_b
+            scene.objects[1]["position"] = point_b if side == 1 else point_a
+            scene.prop("decoy", "activity_toy", f + 0.7, 1.3, radius=0.22)
+            if not arm.startswith("silence"):
+                verb, noun = lexical_arm.split("-")
+                scene.cue(
+                    ("get" if verb in ("immediate", "sham") else verb) + " " + noun
+                )
+                if family == "receive-transfer" and not arm.startswith("familiar-"):
+                    scene.voice[0]["source_position"] = scene.point(0.7, -1.2)
+            if family == "memory-resume":
+                hazard = scene.prop("source", "hazard", 5.8, 2, radius=0.35, pain=0.12)
+                scene.move(
+                    hazard,
+                    dict(kind="at_tick", offset=10),
+                    5.7 if arm.startswith("sham") else 1.0,
+                    0.08,
+                )
+                scene.move(hazard, dict(kind="at_tick", offset=18), 5.8, 2)
+            setup = scene.setup()
+        if family in (
+            "nav-height",
+            "nav-woodland",
+            "nav-recover",
+            "express-refer",
+            "express-answer",
+            "receive-transfer",
+        ):
+            setup["record_visibility"] = True
+        rooms.append(dict(room_id=key, setup=setup, assertions=[]))
+        roles[key] = dict(arm=arm, side=side, reverse=reverse, roles=scene.roles)
+    return rooms, roles

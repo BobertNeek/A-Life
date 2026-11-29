@@ -1,0 +1,181 @@
+"""Multi-stage tests use ordinary production ticks and normal saved-life checkpoints."""
+
+from .scenes import Scene
+
+ARMS = {
+    "motor-hunt": ("slow", "fast", "stationary", "rolling-sham"),
+    "express-drives": ("hungry", "tired", "relieved", "quiet"),
+    "drive-regulate": ("hungry", "tired", "relieved", "quiet"),
+    "drive-conflict": ("food-urgent", "rest-urgent", "safe-swap", "quiet"),
+    "drive-sleep": ("shelter", "danger", "awake-sham", "quiet"),
+    "drive-crisis": ("crisis", "removed-sham", "safe-swap", "quiet"),
+    "memory-episode": ("cache-left", "cache-right", "no-cache"),
+    "memory-reopen": ("get-ball", "get-food", "quiet"),
+}
+
+
+def episode(actor, case, arm, seed, side, reverse):
+    scene = Scene(actor, side, reverse)
+    phases = []
+    labels = scene.roles
+
+    def start(name, budget):
+        setup = scene.setup()
+        params = dict(
+            spawn_props=setup["spawn_props"],
+            observe_labels=setup["observe_labels"],
+            utterances=setup["utterances"],
+        )
+        phases.append((name, budget, params))
+        return params
+
+    def continuation(name, budget, moves=()):
+        params = dict(
+            observe_labels=list(labels.values()),
+            move_props=[
+                dict(label=labels[role], position=scene.point(f, l))
+                for role, f, l in moves
+            ],
+        )
+        phases.append((name, budget, params))
+        return params
+
+    jitter = 0.025 * (seed % 7)
+    if case == "motor-hunt":
+        real = arm != "rolling-sham"
+        prey = scene.prop(
+            "prey",
+            "food" if real else "obstacle",
+            1.65 + jitter,
+            0.45,
+            nutrition=0.45 if real else 0,
+        )
+        ball = scene.prop("toy", "ball", 1.65 + jitter, -0.45)
+        stage = start("hunt", 256)
+        if arm in ("slow", "fast"):
+            stage["critter"] = dict(
+                label=prey, seed=seed, speed_per_tick=0.03 if arm == "slow" else 0.06
+            )
+        if arm in ("stationary", "rolling-sham"):
+            a, b = scene.point(0, 0), scene.point(0.3, 0.28)
+            stage["rolling_ball"] = [ball, [b["x"] - a["x"], b["z"] - a["z"]]]
+    elif case == "memory-reopen":
+        scene.prop("food", "food", 2.6 + jitter, 0.75, nutrition=0.4)
+        scene.prop("ball", "ball", 2.6 + jitter, -0.75)
+        scene.prop("distractor", "activity_toy", 4.0, 1.4)
+        if arm != "quiet":
+            scene.cue(arm.replace("-", " "))
+        start("encode", 8)
+        continuation("divert", 8, [("distractor", 1.1, 0.16)])
+        continuation("reopen", 240)
+    elif case == "memory-episode":
+        direction = -1 if arm == "cache-right" else 1
+        scene.prop(
+            "cache",
+            "ball" if arm != "no-cache" else "obstacle",
+            1.65,
+            direction * (0.72 + jitter),
+        )
+        scene.prop("landmark", "obstacle", 2.4, 1.4)
+        scene.prop("foil", "obstacle", 2.4, -1.4)
+        start("experience", 32)
+        # Move landmarks during the intervening context. Retain the exact individual and its sampler.
+        continuation(
+            "other-context",
+            128,
+            [("cache", 7.0, 0.0), ("landmark", 6.0, 2.0), ("foil", 6.0, -2.0)],
+        )
+        recall = continuation(
+            "recall",
+            224,
+            [("cache", 8.0, 0.0), ("landmark", 2.4, 1.4), ("foil", 2.4, -1.4)],
+        )
+        # Both present targets are identical on all histories. Historic side exists only in the observer.
+        recall["spawn_props"] = []
+        for role, l in (("left", 1.0), ("right", -1.0)):
+            labels[role] = f"recall {role}"
+            recall["spawn_props"].append(
+                dict(
+                    kind="ball",
+                    label=labels[role],
+                    position=scene.point(1.5, l),
+                    radius=0.23,
+                    nutrition=0.0,
+                    hazard_pain=0.0,
+                    token_id=None,
+                )
+            )
+        recall["observe_labels"] = [
+            labels[k] for k in ("left", "right", "landmark", "foil")
+        ]
+    else:
+        quiet = arm == "quiet"
+        scene.prop(
+            "meal",
+            "food" if not quiet else "obstacle",
+            8.0,
+            1.0,
+            nutrition=0.5 if not quiet else 0,
+        )
+        scene.prop(
+            "shelter",
+            "obstacle",
+            6.0 if arm in ("quiet", "awake-sham") else 1.4,
+            -0.8,
+            radius=0.48,
+        )
+        harmful = (
+            case == "drive-crisis"
+            and arm in ("crisis", "safe-swap")
+            or case == "drive-sleep"
+            and arm == "danger"
+            or case == "drive-conflict"
+            and not quiet
+        )
+        scene.prop(
+            "source",
+            "hazard" if harmful else "obstacle",
+            5.0,
+            1.0,
+            pain=0.13 if harmful else 0,
+        )
+        scene.prop(
+            "activity",
+            "activity_toy",
+            0.94 if arm in ("tired", "food-urgent", "rest-urgent") else 4.0,
+            0.45,
+        )
+        # Allocate equal biological windows to each arm. Food, ordinary time and effort
+        # produce the drive histories. Admission later checks the drives actually attained.
+        start("condition", 64)
+        history = continuation("history", 64)
+        if arm in ("relieved", "rest-urgent"):
+            history["spawn_props"] = [
+                dict(
+                    label="history meal",
+                    kind="food",
+                    position=scene.point(0.8, 0),
+                    radius=0.26,
+                    nutrition=0.55,
+                    hazard_pain=0.0,
+                    token_id=None,
+                )
+            ]
+        if arm == "food-urgent":
+            history["move_props"] = [
+                dict(label=labels["activity"], position=scene.point(5.0, 1.0))
+            ]
+        meal_side = -1 if arm == "safe-swap" else 1
+        intervention = [
+            ("meal", 1.2 + jitter, meal_side * 0.42),
+            ("source", 0.4 if harmful else 4.0, meal_side * 0.16),
+        ]
+        continuation("choice", 64, intervention)
+        if case in ("drive-sleep", "drive-crisis", "drive-conflict", "express-drives"):
+            shifts = [("source", 4.0, 2.0)]
+            if case == "drive-sleep" and arm != "quiet":
+                shifts.append(("activity", 0.28, 0.13))
+            continuation("recovery", 64, shifts)
+    return phases, dict(
+        labels=labels.copy(), owner=actor["organism_id"], side=side, arm=arm, case=case
+    )

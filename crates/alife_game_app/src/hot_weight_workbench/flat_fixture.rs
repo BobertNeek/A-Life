@@ -276,7 +276,7 @@ pub(super) fn configure(
     Ok(Opened { slots, setup })
 }
 
-pub(super) fn observe(
+pub(crate) fn observe(
     world: &HeadlessWorld,
     owner: OrganismId,
     decision: bool,

@@ -44,7 +44,11 @@ pub(crate) mod retained_navigation_tasks;
 pub use retained_navigation_tasks::{
     TaskKind as RetainedNavigationTaskKind, TaskSpec as RetainedNavigationTaskSpec,
 };
+#[cfg(feature = "hot-weight-workbench")]
+mod qualia_stage;
 mod saved_life_retention;
+#[cfg(feature = "hot-weight-workbench")]
+pub use qualia_stage::run_qualia_stage;
 pub use saved_life_retention::{evaluate_saved_life_retention, SavedLifeRetentionRequest};
 
 mod critic_residual;

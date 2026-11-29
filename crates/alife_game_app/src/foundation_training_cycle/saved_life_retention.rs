@@ -317,6 +317,30 @@ pub fn evaluate_saved_life_retention(
     output: &Path,
     request: SavedLifeRetentionRequest,
 ) -> Result<serde_json::Value> {
+    evaluate_with_observer(source, output, request, None)
+}
+
+pub(crate) trait StageObserver {
+    fn open(
+        &mut self,
+        world: &mut alife_world::HeadlessWorld,
+        actor: alife_core::OrganismId,
+    ) -> Result<serde_json::Value>;
+    fn before(&mut self, world: &mut alife_world::HeadlessWorld) -> Result<()>;
+    fn after(
+        &mut self,
+        world: &alife_world::HeadlessWorld,
+        step: Option<&crate::gpu_live_runtime::FoundationTrainingStep>,
+    ) -> Result<()>;
+    fn finish(&mut self) -> Result<serde_json::Value>;
+}
+
+pub(crate) fn evaluate_with_observer(
+    source: &Path,
+    output: &Path,
+    request: SavedLifeRetentionRequest,
+    mut observer: Option<&mut dyn StageObserver>,
+) -> Result<serde_json::Value> {
     request.validate(now()?)?;
     if std::env::var("ALIFE_SLM_PRIOR").ok().as_deref() != Some("off")
         || std::env::var("ALIFE_SLM_PRIOR_BACKEND").ok().as_deref() != Some("off")
@@ -469,6 +493,10 @@ pub fn evaluate_saved_life_retention(
     receipt["navigation_task_setup"] = serde_json::to_value(&task)?;
     receipt["sampling_before"] =
         serde_json::to_value(runtime.foundation_training_sampling_state())?;
+    if let Some(stage) = observer.as_deref_mut() {
+        receipt["kind"] = serde_json::json!("qualia-v3-native-stage");
+        receipt["stage"] = stage.open(runtime.world_mut(), id)?;
+    }
     let rows_path = output.join("rows.jsonl");
     let rows_file = fs::OpenOptions::new()
         .create_new(true)
@@ -524,6 +552,9 @@ pub fn evaluate_saved_life_retention(
             cue_free = false;
             break "teacher_cue_observed";
         }
+        if let Some(stage) = observer.as_deref_mut() {
+            stage.before(runtime.world_mut())?;
+        }
         let before_tick = runtime.world().tick();
         let before_pose = runtime
             .world()
@@ -573,6 +604,9 @@ pub fn evaluate_saved_life_retention(
             return Err("retention observed a non-canonical tick/row boundary".into());
         }
         if after_tick != before_tick {
+            if let Some(stage) = observer.as_deref_mut() {
+                stage.after(runtime.world(), steps.last())?;
+            }
             if let Some(state) = &mut task {
                 let observation = retained_navigation_tasks::advance_after_actual_tick(
                     runtime.world_mut(),
@@ -643,25 +677,29 @@ pub fn evaluate_saved_life_retention(
             }
             // Read only the CPU snapshot already captured for this inference boundary.
             // No additional GPU dispatch/readback or sampler advancement is performed.
-            let motor_snapshot = &step.after_inference;
-            let activation = crate::foundation_training::snapshot_activation(motor_snapshot)?;
-            let decoder = motor_snapshot.phenotype.candidate_decoder();
-            let motor_start = usize::try_from(decoder.motor_start())
-                .map_err(|_| "retention motor start conversion overflow")?;
-            let motor_width = usize::from(decoder.motor_width());
-            let motor_end = motor_start
-                .checked_add(motor_width)
-                .ok_or("retention motor range overflow")?;
-            let motor_activations = activation
-                .get(motor_start..motor_end)
-                .ok_or("retention motor range outside captured activation bank")?;
-            // Observer-only copies of already captured GPU behavior and native candidates.
-            // This adds no dispatch, sampling, selection, or biological work. The receipt
-            // contains logits, candidate-major decoder inputs/stride, masks, factor log
-            // probabilities, sampling identity, and representative/motor indices. Invalid
-            // logits serialize as null; the receipt's masks identify eligible candidates.
-            // Keep this inside the existing cumulative MAX_TRACE_BYTES check below.
-            let row = serde_json::json!({"row":rows,"organism":id.raw(),"decision_tick":before_tick.raw(),
+            let row = if observer.is_some() {
+                serde_json::json!({"row": rows, "organism":id.raw(), "decision_tick":before_tick.raw(),
+                    "outcome_tick":after_tick.raw(), "food_events":events, "teacher_heard":heard})
+            } else {
+                let motor_snapshot = &step.after_inference;
+                let activation = crate::foundation_training::snapshot_activation(motor_snapshot)?;
+                let decoder = motor_snapshot.phenotype.candidate_decoder();
+                let motor_start = usize::try_from(decoder.motor_start())
+                    .map_err(|_| "retention motor start conversion overflow")?;
+                let motor_width = usize::from(decoder.motor_width());
+                let motor_end = motor_start
+                    .checked_add(motor_width)
+                    .ok_or("retention motor range overflow")?;
+                let motor_activations = activation
+                    .get(motor_start..motor_end)
+                    .ok_or("retention motor range outside captured activation bank")?;
+                // Observer-only copies of already captured GPU behavior and native candidates.
+                // This adds no dispatch, sampling, selection, or biological work. The receipt
+                // contains logits, candidate-major decoder inputs/stride, masks, factor log
+                // probabilities, sampling identity, and representative/motor indices. Invalid
+                // logits serialize as null; the receipt's masks identify eligible candidates.
+                // Keep this inside the existing cumulative MAX_TRACE_BYTES check below.
+                serde_json::json!({"row":rows,"organism":id.raw(),"decision_tick":before_tick.raw(),
                 "outcome_tick":after_tick.raw(),"frame_digest":step.frame.frame_digest(),
                 "selected_action":step.patch.decision().selected_action,"selected_bundle":step.patch.selected_bundle(),
                 "physical":step.patch.outcome().physical,"joint_physical":step.patch.outcome().joint,
@@ -695,7 +733,8 @@ pub fn evaluate_saved_life_retention(
                 },
                 "cognitive_work":step.patch.cognitive_work(),"full_outcome":step.patch.outcome(),
                 "observer_pose_before":before_pose,"observer_pose_after":after_pose,
-                "observer_diagnostics_not_biologically_charged":true});
+                "observer_diagnostics_not_biologically_charged":true})
+            };
             let mut bytes = serde_json::to_vec(&row)?;
             bytes.push(b'\n');
             rows_bytes = rows_bytes
@@ -731,6 +770,9 @@ pub fn evaluate_saved_life_retention(
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
     };
+    if let Some(stage) = observer {
+        receipt["interval_evidence"] = stage.finish()?;
+    }
     rows_writer.flush()?;
     sync_rows.sync_all()?;
     drop(rows_writer);
@@ -770,6 +812,15 @@ pub fn evaluate_saved_life_retention(
     receipt["rows_sha256"] = serde_json::json!(format!("{:x}", rows_hash.finalize()));
     // Release the pre-reserved capacity only for final durable publication.
     drop(final_headroom);
+    let request_digest = if let Some(stage) = receipt.get("stage") {
+        digest(&serde_json::to_vec(&(
+            &request,
+            &stage["recipe"],
+            &receipt["interval_evidence"],
+        ))?)
+    } else {
+        digest(&serde_json::to_vec(&request)?)
+    };
     let endpoint = preserve_endpoint(
         &mut runtime,
         &baseline,
@@ -782,7 +833,7 @@ pub fn evaluate_saved_life_retention(
         source_world_tick,
         request.evaluation_nonce,
         sampling_temperature,
-        &digest(&serde_json::to_vec(&request)?),
+        &request_digest,
         endpoint_seeds,
         request
             .finalization_deadline_unix_seconds

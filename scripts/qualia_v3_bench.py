@@ -1,0 +1,140 @@
+"""Prepare or run the 20-case Qualia Tier A supplement on a saved life."""
+
+import argparse
+import json
+import subprocess
+import sys
+from pathlib import Path
+from itertools import product
+
+from qualia_v3.episodes import ARMS, episode
+from qualia_v3.scenes import VARIANTS, build
+from qualia_v3.report import case_result
+from run_qualia_v3_cases import CARD, MANIFEST, save
+from qualia_workbench_v3_terrain import read_world
+from run_hot_weight_workbench_capacity import sha256
+
+SCRIPTS = Path(__file__).resolve().parent
+
+
+def roster():
+    if sha256(CARD) != MANIFEST:
+        raise ValueError("Qualia v3 manifest hash differs")
+    cases = {
+        c["id"]: c
+        for d in json.loads(CARD.read_bytes())["domains"]
+        for c in d["cases"]
+        if c["activation_status"] == "requires_native_runner_adapter"
+    }
+    if set(cases) != set(ARMS) | set(VARIANTS) or set(ARMS) & set(VARIANTS):
+        raise ValueError("runner inventory differs from the pinned Tier A supplement")
+    return cases
+
+
+def main():
+    cases = roster()
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("mode", choices=["prepare", "run"])
+    p.add_argument("checkpoint", type=Path)
+    p.add_argument("output", type=Path)
+    p.add_argument(
+        "--bin-dir", type=Path, help="directory containing both Cargo binaries"
+    )
+    p.add_argument("--cases", nargs="+", choices=sorted(cases), default=list(cases))
+    p.add_argument("--seeds", nargs="+", type=int, choices=[11, 29], default=[11, 29])
+    p.add_argument("--slots", type=int, default=4)
+    args = p.parse_args()
+    if args.mode == "run" and not args.bin_dir:
+        p.error("--bin-dir required to run")
+    if (
+        len(set(args.cases)) != len(args.cases)
+        or len(set(args.seeds)) != len(args.seeds)
+        or args.slots < 1
+    ):
+        p.error("use unique cases, unique seeds and positive slots")
+    args.output.mkdir(parents=True, exist_ok=False)
+    world, actor = read_world(args.checkpoint)
+    index = {}
+    errors = {}
+    for case in args.cases:
+        case_dir = args.output / case
+        case_dir.mkdir()
+        directory = case_dir / "designs"
+        directory.mkdir()
+        total = 0
+        for seed in args.seeds:
+            if case in ARMS:
+                plans = {}
+                for side, reverse, arm in product((1, -1), (False, True), ARMS[case]):
+                    key = f"{case}-{seed}-{side}-{int(reverse)}-{arm}"
+                    phases, design = episode(actor, case, arm, seed, side, reverse)
+                    plans[key] = dict(phases=phases, design=design)
+                total += len(plans)
+                save(directory / f"{seed}.json", plans)
+            else:
+                rooms, bindings = build(world, actor, case, seed)
+                total += len(rooms)
+                save(directory / f"{seed}.json", dict(suite=rooms, bindings=bindings))
+        index[case] = dict(
+            weight=cases[case]["weight"],
+            families=1,
+            cells=total,
+            design_sha256={
+                seed: sha256(directory / f"{seed}.json") for seed in args.seeds
+            },
+        )
+        if args.mode == "run":
+            binary = "qualia_v3_stage" if case in ARMS else "hot_weight_workbench"
+            program = (
+                "run_qualia_v3_episodes.py"
+                if case in ARMS
+                else "run_qualia_v3_cases.py"
+            )
+            exe = args.bin_dir / (binary + (".exe" if sys.platform == "win32" else ""))
+            if not exe.is_file():
+                raise FileNotFoundError(exe)
+            cmd = [
+                sys.executable,
+                SCRIPTS / program,
+                exe,
+                args.checkpoint,
+                case_dir / "run",
+                "--cases",
+                case,
+                "--seeds",
+                *map(str, args.seeds),
+            ]
+            if case in VARIANTS:
+                cmd += ["--slots", str(args.slots)]
+            with (case_dir / "run.log").open("x") as log:
+                code = subprocess.run(
+                    cmd, stdout=log, stderr=subprocess.STDOUT
+                ).returncode
+            if code:
+                errors[case] = code
+            index[case]["rehearsal"] = case_result(
+                case_dir / "run", case, cases[case]["weight"], args.seeds
+            )
+            print(
+                case,
+                "finished" if not code else f"unresolved (exit {code})",
+                flush=True,
+            )
+    save(
+        args.output / "index.json",
+        dict(
+            mode=args.mode,
+            rubric_sha256=MANIFEST,
+            source_sha256=sha256(args.checkpoint),
+            covered_rubric_weight=sum(cases[k]["weight"] for k in index),
+            cases=index,
+            run_errors=errors,
+            master_score=None,
+        ),
+    )
+    if errors:
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()

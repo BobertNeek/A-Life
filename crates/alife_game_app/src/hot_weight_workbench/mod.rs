@@ -1,10 +1,10 @@
 //! Opt-in, saved-life calibration and independent GPU evaluation rooms.
-mod flat_fixture;
+pub(crate) mod flat_fixture;
 mod patch;
 mod protocol;
 mod published_rooms;
 pub use flat_fixture::FlatFixture;
-mod scenario;
+pub(crate) mod scenario;
 
 use crate::foundation_training_cycle::current::{life, read_current_training_checkpoint};
 use crate::gpu_live_runtime::{
