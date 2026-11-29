@@ -208,6 +208,11 @@ stable address map and independently reloads both the migration boundary
 and an awake post-growth checkpoint. The latter binds the starting save digest,
 grown world and neural state, remapped live topology, memory, predictor,
 language, replay and activity state. It uses explicit research admission.
+The held-out food test forks a pretest and an acquisition sequence from the
+same endpoint. Acquisition swaps both materials across the two sides. The
+final probe opens the paid acquisition endpoint and uses fresh entities at the
+pretest geometry. Compare choices and meals alongside paid decisions, active
+synapse visits, ATP cost and activity in the added neurons.
 Campaign qualification also requires productive use of additional capacity
 under matched work.
 

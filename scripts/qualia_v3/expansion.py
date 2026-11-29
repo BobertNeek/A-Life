@@ -13,6 +13,36 @@ POSITION_TOLERANCE_M = 0.02
 YAW_TOLERANCE_RAD = 0.04
 PHYSIOLOGY_TOLERANCE = 0.002
 ACTIVATION_TOLERANCE = 0.03
+NOVEL_MATERIALS = ((0.26, 0.35, 0.92), (0.89, 0.72, 0.15))
+RETAINED_PHASES = ("retained", "cold", "continued")
+NOVEL_PHASES = ("novel-before", "novel-exposure-a", "novel-exposure-b", "novel-after")
+
+
+def novel_foods(name, seed, side, reverse):
+    probe = name in ("novel-before", "novel-after")
+    positive = (seed // 2 + (side < 0)) % 2
+    # Hold the probe geometry out of training. During exposure, each material
+    # appears on both sides and in both native allocation orders.
+    crossed = name == "novel-exposure-b"
+    distance = 1.14 if probe else 0.66
+    foods = []
+    for i, material in enumerate(NOVEL_MATERIALS):
+        reward = i == positive
+        sign = 1 if (i == 0) != crossed else -1
+        scale = 1.0 + (-0.08 if reverse != crossed else 0.08) * sign
+        food = prop(
+            f"{name} material {i}",
+            "food",
+            distance * scale,
+            0.32 * side * sign * scale,
+            nutrition=MEAL if reward else 0.0,
+        )
+        food["surface_material"] = material
+        foods.append(food)
+    meal, foil = foods[positive]["label"], foods[1 - positive]["label"]
+    if reverse != crossed:
+        foods.reverse()
+    return foods, (meal, foil)
 
 
 def expansion_episode(actor, arm, seed, side, reverse):
@@ -69,12 +99,48 @@ def expansion_episode(actor, arm, seed, side, reverse):
         )
         continuation_source = source
     phases.append(("continued", later_ticks, continued))
+    phase_sources = dict(retained=source, cold=source, continued=continuation_source)
+    novel_labels = {}
+    previous, retired = "continued", continued["observe_props"]
+    for name in NOVEL_PHASES:
+        objects, novel_labels[name] = novel_foods(name, seed, side, reverse)
+        count = 96 if name in NOVEL_PHASES[1:3] else 48
+        recipe = dict(
+            actor=owner,
+            world_ticks=count,
+            spawn_props=objects,
+            observe_props=[item["label"] for item in objects],
+            observe_neural_work=True,
+            retire_props=retired,
+        )
+        phase_sources[name] = previous
+        if arm == "expanded":
+            recipe.update(
+                growth_anchor_reopen="retained",
+                growth_endpoint_reopen=previous,
+                activate_research_growth=True,
+            )
+            phase_sources[name] = source
+        phases.append((name, count, recipe))
+        # The pretest is a separate fork. Its reward cannot enter training.
+        if name != "novel-before":
+            previous, retired = name, recipe["observe_props"]
     return phases, dict(
         arm=arm,
         owner=owner,
         meal="expansion a",
         foil="expansion b",
-        reopen_from=dict(retained=source, cold=source, continued=continuation_source),
+        novel_labels=novel_labels,
+        continued_from=dict(
+            continued="retained",
+            **dict(
+                zip(
+                    NOVEL_PHASES,
+                    ("continued", "continued", "novel-exposure-a", "novel-exposure-b"),
+                )
+            ),
+        ),
+        reopen_from=phase_sources,
     )
 
 
@@ -94,12 +160,20 @@ def measure_expansion(design, stages, receipts):
         ):
             issues.append("same-size rebuild changed checkpoint identity or state")
     results = {}
-    for name in ("retained", "cold", "continued"):
+    for name in (*RETAINED_PHASES, *NOVEL_PHASES):
         receipt = receipts[name]
-        label = design["meal"] + (" continued" if name == "continued" else "")
-        target = dict(receipt["props"])[label]
+        novel_labels = design["novel_labels"].get(name)
+        labels = novel_labels or tuple(
+            design[role] + (" continued" if name == "continued" else "")
+            for role in ("meal", "foil")
+        )
+        ids = [dict(receipt["props"])[label] for label in labels]
+        target, foil = ids
         audit = receipt.get("growth_anchor_audit")
-        decisions, meal_ticks, target_slots = [], [], set()
+        decisions, meal_ticks, foil_ticks, target_slots = [], [], [], set()
+        first_choice = None
+        added_neurons = set()
+        extra = None
         for frame in stages[name]:
             tick = frame["tick"]
             resident = body(frame, "after", owner)
@@ -132,21 +206,35 @@ def measure_expansion(design, stages, receipts):
                 for c in event["channels"]
                 if c["energy"] > 0
             ]
-            present = any(
-                p["id"] == target and not p["consumed"] for p in frame["props_before"]
-            )
-            remains = any(
-                p["id"] == target and not p["consumed"] for p in frame["props_after"]
-            )
-            if (
-                present
-                and not remains
-                and any(
-                    entity == target and succeeded
-                    for _, _, entity, succeeded in actions
-                )
-            ):
+            available = {p["id"] for p in frame["props_before"] if not p["consumed"]}
+            remaining = {p["id"] for p in frame["props_after"] if not p["consumed"]}
+            contacted = available - remaining
+            consumed = {
+                entity for _, _, entity, succeeded in actions if succeeded
+            } & contacted
+            if target in consumed:
                 meal_ticks.append(tick)
+            if foil in consumed:
+                foil_ticks.append(tick)
+            options = {
+                entity for action, entity, _ in event["candidates"] if action == 101
+            }
+            if first_choice is None and set(ids) <= options and set(ids) <= available:
+                first_choice = next(
+                    (
+                        labels[ids.index(entity)]
+                        for _, action, entity, success in actions
+                        if action == 101 and entity in ids and success
+                    ),
+                    None,
+                )
+            anchors = frame.get("activation_anchors")
+            if novel_labels and anchors and audit:
+                if extra is None:
+                    extra = set(range(len(anchors))) - set(
+                        audit["neural_mapping"]["source_to_target_neurons"]
+                    )
+                added_neurons.update(i for i in extra if anchors[i] & 0x7FFFFFFF)
             decisions.append(
                 dict(
                     tick=tick,
@@ -155,7 +243,7 @@ def measure_expansion(design, stages, receipts):
                     body=resident,
                     work=work["counters"],
                     neural_cost_q24=work["neural_cost_q24"],
-                    activation_anchors=frame.get("activation_anchors"),
+                    activation_anchors=anchors,
                 )
             )
         if expanded:
@@ -173,25 +261,29 @@ def measure_expansion(design, stages, receipts):
                 or endpoint.get("organism") != owner
             ):
                 issues.append(f"{name} lacks an exact active larger-class readback")
-        if name == "continued":
-            retained = receipts["retained"]
+        if name in design["continued_from"]:
+            prior = receipts[design["continued_from"][name]]
             if expanded:
-                closed = retained["growth_endpoint"]
+                closed = prior["growth_endpoint"]
                 opened = receipt["reopened_growth_endpoint"] or {}
                 if any(
                     opened.get(k) != closed[k]
                     for k in ("tick", "organism", "readback_digest", "world_digest")
                 ):
                     issues.append(
-                        "cold continuation differs from the post-growth world or GPU boundary"
+                        f"{name} differs from its sealed world or GPU boundary"
                     )
-            elif receipt["source_sha256"] != retained["endpoint_sha256"]:
-                issues.append("cold control failed to reopen its paid endpoint")
+            elif receipt["source_sha256"] != prior["endpoint_sha256"]:
+                issues.append(f"{name} failed to reopen its paid endpoint")
         results[name] = dict(
             decisions=decisions,
             meal_ticks=meal_ticks,
             props=receipt["props"],
             meal_candidate_indices=sorted(target_slots),
+            foil_contact_ticks=foil_ticks,
+            first_qualified_approach=first_choice,
+            target_label=labels[0],
+            observed_active_added_neurons=len(added_neurons),
             anchor_audit=audit,
             post_stage_endpoint=receipt.get("growth_endpoint"),
             starting_creatures=receipt["opened_creatures"],
@@ -262,7 +354,7 @@ def compare_activation_anchors(a, b, growth=None):
 
 def paired_expansion(arms):
     issues = {issue for result in arms.values() for issue in result["unresolved"]}
-    comparisons = []
+    comparisons, novel = [], []
     for side, reverse in sorted({(s, r) for s, r, _ in arms}):
         base, sham, larger = [
             arms[side, reverse, arm]["phases"] for arm in EXPANSION_ARMS
@@ -275,7 +367,7 @@ def paired_expansion(arms):
             issues.add(
                 "retained food did not cross its native entity and candidate allocation"
             )
-        for phase in ("retained", "cold", "continued"):
+        for phase in RETAINED_PHASES:
             a, b, c = (result[phase] for result in (base, sham, larger))
             if phase != "continued" and (
                 a["starting_creatures"] != b["starting_creatures"]
@@ -309,6 +401,31 @@ def paired_expansion(arms):
                     ],
                 )
             )
+        rows = {}
+        for arm, result in zip(EXPANSION_ARMS, (base, sham, larger)):
+            rows[arm] = {}
+            for phase in NOVEL_PHASES:
+                row = result[phase]
+                overall_work = sum(d["neural_cost_q24"] for d in row["decisions"])
+                rows[arm][phase] = dict(
+                    paid_decisions=len(row["decisions"]),
+                    gpu_cost_q24=overall_work,
+                    active_synapse_visits=sum(
+                        d["work"]["synapse_ops"] for d in row["decisions"]
+                    ),
+                    meals=len(row["meal_ticks"]),
+                    foil_contacts=len(row["foil_contact_ticks"]),
+                    qualified_choice=(
+                        None
+                        if row["first_qualified_approach"] is None
+                        else row["first_qualified_approach"] == row["target_label"]
+                    ),
+                    observed_active_added_neurons=row["observed_active_added_neurons"],
+                )
+        novel.append(dict(side=side, reverse=reverse, arms=rows))
     return dict(
-        unresolved=sorted(issues), comparisons=comparisons, official_points=None
+        unresolved=sorted(issues),
+        comparisons=comparisons,
+        novel_skill=novel,
+        official_points=None,
     )
