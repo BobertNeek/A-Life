@@ -948,6 +948,18 @@ impl RankedSlowFrame for Phase31SlowFrameSample {
 }
 
 #[cfg(feature = "gpu-runtime")]
+#[derive(Debug, serde::Serialize)]
+struct Phase31PaidWorkStage {
+    opening_tick: u64,
+    end_tick: u64,
+    paid_decisions: u64,
+    active_synapse_visits: u64,
+}
+
+#[cfg(feature = "gpu-runtime")]
+const QUALIA_RENDER_PAID_DECISIONS_PER_STAGE: u64 = 4_096;
+
+#[cfg(feature = "gpu-runtime")]
 #[derive(Debug, Resource)]
 pub(crate) struct Phase31PerformanceMetricsResource {
     profile: String,
@@ -969,6 +981,7 @@ pub(crate) struct Phase31PerformanceMetricsResource {
     frame_ns: Vec<u64>,
     completed_tick_ns: Vec<u64>,
     active_synapse_visits: u64,
+    paid_work_stages: Vec<Phase31PaidWorkStage>,
     teacher_exposures: u64,
     opening_lives: Vec<alife_core::PassiveLifeStatistics>,
     slow_frame_count: u64,
@@ -1012,6 +1025,7 @@ impl Phase31PerformanceMetricsResource {
             frame_ns: Vec::new(),
             completed_tick_ns: Vec::new(),
             active_synapse_visits: 0,
+            paid_work_stages: Vec::new(),
             teacher_exposures: 0,
             opening_lives: Vec::new(),
             slow_frame_count: 0,
@@ -1063,8 +1077,25 @@ impl Phase31PerformanceMetricsResource {
         runtime: &crate::GpuLiveBrainRuntime,
     ) {
         self.completed_tick_ns.push(u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX));
-        for receipt in runtime.last_activity_work_receipts() {
-            self.active_synapse_visits = self.active_synapse_visits.saturating_add(receipt.counters.synapse_ops);
+        let end_tick = runtime.world().tick().raw();
+        let work = runtime.last_activity_work_receipts();
+        let paid = work.len() as u64;
+        let visits = work.iter().map(|receipt| receipt.counters.synapse_ops).sum::<u64>();
+        self.active_synapse_visits = self.active_synapse_visits.saturating_add(visits);
+        if self.paid_work_stages.last().is_none_or(|stage| {
+            stage.paid_decisions + paid > QUALIA_RENDER_PAID_DECISIONS_PER_STAGE
+        }) {
+            self.paid_work_stages.push(Phase31PaidWorkStage {
+                opening_tick: end_tick.saturating_sub(1),
+                end_tick,
+                paid_decisions: 0,
+                active_synapse_visits: 0,
+            });
+        }
+        if let Some(stage) = self.paid_work_stages.last_mut() {
+            stage.end_tick = end_tick;
+            stage.paid_decisions += paid;
+            stage.active_synapse_visits = stage.active_synapse_visits.saturating_add(visits);
         }
         for patch in runtime.last_sealed_patches() {
             if patch.outcome().outcome_tick != runtime.world().tick() {
@@ -6901,6 +6932,7 @@ mod tests {
             frame_ns: Vec::new(),
             completed_tick_ns: Vec::new(),
             active_synapse_visits: 0,
+            paid_work_stages: Vec::new(),
             teacher_exposures: 0,
             opening_lives: Vec::new(),
             slow_frame_count: 0,

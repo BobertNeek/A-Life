@@ -14,6 +14,8 @@ from run_hot_weight_workbench_capacity import sha256
 
 POPULATIONS = (1, 10, 25, 50)
 REFERENCE_WIDTH, REFERENCE_HEIGHT = 1920, 1080
+MAX_PAID_DECISIONS_PER_STAGE = 4096
+MAX_WORLD_TICKS_PER_STAGE = 65536
 
 
 def nvidia_metrics():
@@ -146,14 +148,41 @@ def matched_cost_comparisons(cells):
     return comparisons
 
 
+def paid_work_stages(receipt):
+    stages = receipt.get("paid_work_stages")
+    if not stages:
+        raise RuntimeError("rendered receipt has no native bounded paid-work stages")
+    next_tick = receipt["world_tick"]["start"]
+    for stage in stages:
+        if (
+            stage["opening_tick"] != next_tick
+            or not 0 < stage["end_tick"] - next_tick <= MAX_WORLD_TICKS_PER_STAGE
+            or not 0 <= stage["paid_decisions"] <= MAX_PAID_DECISIONS_PER_STAGE
+        ):
+            raise RuntimeError(
+                "rendered paid-work stages exceed their tick or decision budget"
+            )
+        next_tick = stage["end_tick"]
+    if (
+        next_tick != receipt["world_tick"]["end"]
+        or sum(stage["active_synapse_visits"] for stage in stages)
+        != receipt["active_synapse_visits"]
+    ):
+        raise RuntimeError("rendered paid-work stages do not cover the native interval")
+    return stages
+
+
 def render_cell(
     binary, workspace, output, population, seed, founder, seconds, revision
 ):
     output.mkdir()
     output = output.resolve()
+    founder_digest = None
     if founder.startswith(("n2048:", "n2048-experimental:")):
         kind, path = founder.split(":", 1)
-        founder = f"{kind}:{Path(path).resolve(strict=True)}"
+        founder_path = Path(path).resolve(strict=True)
+        founder_digest = sha256(founder_path)
+        founder = f"{kind}:{founder_path}"
     settings = output / "workbench-settings.json"
     args = [
         str(binary),
@@ -250,18 +279,26 @@ def render_cell(
         != revision
     ):
         raise RuntimeError("workspace revision changed during rendered campaign")
+    if founder_digest is not None and sha256(founder_path) != founder_digest:
+        raise RuntimeError("founder asset changed during rendered campaign")
+    stages = paid_work_stages(receipt)
     lives = cohort(receipt)
     return dict(
         seed=seed,
         population=population,
         founder=founder,
+        founder_sha256=founder_digest,
         renderer=receipt["backend"],
         adapter=receipt["adapter"],
         seconds=receipt["measurement_seconds"],
         achieved_hz=sim["achieved_tps"],
+        tick_p50_ms=tick["p50_ms"],
         tick_p95_ms=tick["p95_ms"],
+        frame_p50_ms=receipt["frame"]["p50_ms"],
         frame_p95_ms=receipt["frame"]["p95_ms"],
         frame_count=receipt["frame"]["count"],
+        average_fps=receipt["frame"]["count"] / receipt["measurement_seconds"],
+        paid_work_stages=stages,
         active_synapse_visits=receipt["active_synapse_visits"],
         peak_resident_bytes=peak,
         adapter_peak_memory_used_mib=gpu_peaks,

@@ -22,6 +22,7 @@ from qualia_v3.learning import REVERSAL_ARMS, paired_reversal
 from qualia_v3.observe import measure_pressure, measure_reroute
 from qualia_v3_full import activation_report, full_inventory, full_roster
 from run_qualia_v3_cases import MANIFEST
+from run_qualia_v3_compute import paid_work_stages
 
 
 def satisfying_observations(case):
@@ -62,6 +63,34 @@ class AdvancedRubricTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "incomplete paired episode roster"):
             paired_episodes("danger-defense", {(1, False, "threat"): {}})
 
+    def test_compute_joins_bounded_work_to_the_measured_interval(self):
+        receipt = dict(
+            world_tick=dict(start=60, end=240),
+            active_synapse_visits=500,
+            paid_work_stages=[
+                dict(
+                    opening_tick=60,
+                    end_tick=180,
+                    paid_decisions=4096,
+                    active_synapse_visits=400,
+                ),
+                dict(
+                    opening_tick=180,
+                    end_tick=240,
+                    paid_decisions=20,
+                    active_synapse_visits=100,
+                ),
+            ],
+        )
+        self.assertEqual(paid_work_stages(receipt), receipt["paid_work_stages"])
+        receipt["paid_work_stages"][1]["opening_tick"] += 1
+        with self.assertRaisesRegex(RuntimeError, "tick or decision budget"):
+            paid_work_stages(receipt)
+        receipt["paid_work_stages"][1]["opening_tick"] -= 1
+        receipt["paid_work_stages"][0]["paid_decisions"] += 1
+        with self.assertRaisesRegex(RuntimeError, "tick or decision budget"):
+            paid_work_stages(receipt)
+
     def test_reversal_needs_swapped_slots_and_learning_within_six_ingestions(self):
         arms = {}
         for side, reverse, arm in product((-1, 1), (False, True), REVERSAL_ARMS):
@@ -76,7 +105,9 @@ class AdvancedRubricTests(unittest.TestCase):
                 experiences_to_reacquire=6,
                 protected_probe=[True, True],
             )
-        self.assertEqual(paired_reversal(arms)["paired_diagnostic_milestones"], [True] * 4)
+        self.assertEqual(
+            paired_reversal(arms)["paired_diagnostic_milestones"], [True] * 4
+        )
         late = arms[1, False, "swap-a"]
         late["experiences_to_reacquire"] = 7
         self.assertEqual(
@@ -89,7 +120,9 @@ class AdvancedRubricTests(unittest.TestCase):
             paired_reversal(arms)["unresolved"],
         )
         arms[1, True, "sham-a"]["post"] = 0.5
-        self.assertEqual(paired_reversal(arms)["paired_diagnostic_milestones"], [False] * 4)
+        self.assertEqual(
+            paired_reversal(arms)["paired_diagnostic_milestones"], [False] * 4
+        )
 
     def test_plate_credit_requires_same_paid_release_and_world_effect(self):
         def point(x, z=0):

@@ -233,9 +233,11 @@ python scripts/run_qualia_v3_compute.py target/release/alife_game_app rendered-r
 ```
 
 The production frontend measures cohorts of 1, 10, 25 and 50 at 1080p in 20 Hz
-wall-paced mode. Each declared cell runs for at least 300 seconds. The report
-keeps actual completed-tick and frame timings, active synapse work, resident
-progress, memory samples and renderer identity. Use `--cell dev-compute-11-1-candidate`
+wall-paced mode. Each declared cell runs for at least 300 seconds. The native
+receipt partitions consecutive completed ticks into stages with at most 4,096
+paid decisions. The report keeps median and p95 completed-tick and frame
+timings, rendered FPS, active synapse work, resident progress, memory samples
+and renderer identity. Use `--cell dev-compute-11-1-candidate`
 for one rendered smoke cell. Compare population scaling only on the same
 hardware, fixture and pacing. Reference-hardware qualification remains a
 campaign requirement.

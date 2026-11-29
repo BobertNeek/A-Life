@@ -166,6 +166,7 @@ pub(super) fn write_phase31_performance_receipt(
             "completed": phase31_lives(runtime),
         },
         "active_synapse_visits": metrics.active_synapse_visits,
+        "paid_work_stages": metrics.paid_work_stages,
         "teacher_exposures": metrics.teacher_exposures,
         "semantic_prior": runtime.semantic_prior_metrics(),
         "slow_frames": {
