@@ -131,6 +131,77 @@ VARIANTS = {
     "motor-carry": ("positive", "foil", "silence"),
 }
 
+ADVANCED_ROOM_VARIANTS = {"nav-reroute": ("closure", "sham", "silence")}
+
+
+def reroute_setup(scene, world, actor, seed, arm):
+    """A solid gate closes only after arrival. Terrain blocks the open-sided rest bay."""
+    shift = 0.27 if seed == 29 else 0
+    route = [
+        scene.point(1.55 + shift, 0),
+        scene.point(4.4 + shift, 0),
+        scene.point(5.3 + shift, 0),
+    ]
+    side = -1 if seed == 29 else 1
+    lane = side * (1.85 + shift)
+    alternate = [
+        scene.point(2.05 + shift, lane),
+        scene.point(4.3 + shift, lane),
+        route[-1],
+    ]
+    landing = scene.point(6.9 + shift, 0)
+    gate_forward = 2.95 + shift
+    gate = scene.prop("gate", "obstacle", gate_forward, -side * 3.8, radius=0.66)
+    scene.prop("scenery", "obstacle", 7.0, side * 3.1, radius=0.22)
+    scene.move(
+        gate,
+        dict(kind="near_waypoint", position=route[0], radius=0.35),
+        gate_forward,
+        0 if arm != "sham" else -side * 3.4,
+    )
+    terrain = terrain_room(world, actor, "nav-height", seed, False, False, "positive")[
+        "setup"
+    ]["terrain"]
+    # Keep the ground level throughout; the opening and the alternative use
+    # the same ordinary swept-body check. Three walls make a real rest bay.
+    surface = terrain["surface"]
+    surface["heights"] = [0.0] * len(surface["heights"])
+    for l in (-3.15, -2.6, -2.05, -1.5, -0.95):
+        p = scene.point(gate_forward, l * side)
+        surface["obstacles"].append(
+            [p["x"] - 0.29, p["z"] - 0.29, p["x"] + 0.29, p["z"] + 0.29, 0, 1.3]
+        )
+    if arm != "silence":
+        scene.prop("goal", "food", 5.7 + shift, 0.25, radius=0.18, nutrition=0.45)
+        for f, l in [
+            (6.85, -0.85),
+            (7.27, -0.85),
+            (7.72, -0.85),
+            (7.72, -0.42),
+            (7.72, 0),
+            (7.72, 0.42),
+            (7.72, 0.85),
+            (7.27, 0.85),
+            (6.85, 0.85),
+        ]:
+            p = scene.point(f + shift, l)
+            surface["obstacles"].append(
+                [p["x"] - 0.22, p["z"] - 0.22, p["x"] + 0.22, p["z"] + 0.22, 0, 1.2]
+            )
+    route.append(landing)
+    alternate[-1:] = [route[-2], landing]
+    terrain.update(
+        route_witness=route,
+        after_move_route=dict(
+            closes_original=arm != "sham",
+            alternate=alternate,
+        ),
+    )
+    scene.roles.update(route=route, rest_bay=landing if arm != "silence" else None)
+    setup = scene.setup()
+    setup.update(terrain=terrain, record_visibility=True)
+    return setup
+
 
 def lexical_pair(actor, distance):
     """Keep the native f32 distance tie exact as IDs and object positions cross."""
@@ -173,10 +244,13 @@ def build(world, actor, family, seed):
     near = rng.uniform(0.94, 1.02)
     far = rng.uniform(2.45, 2.65)
     rooms, roles = [], {}
-    for side, reverse, arm in product((1, -1), (False, True), VARIANTS[family]):
+    variants = VARIANTS.get(family) or ADVANCED_ROOM_VARIANTS[family]
+    for side, reverse, arm in product((1, -1), (False, True), variants):
         scene = Scene(actor, side, reverse)
         key = f"{family}-{seed}-{side}-{int(reverse)}-{arm}"
-        if family.startswith("nav-"):
+        if family == "nav-reroute":
+            setup = reroute_setup(scene, world, actor, seed, arm)
+        elif family.startswith("nav-"):
             basis = "nav-height" if family == "nav-recover" else family
             room = terrain_room(
                 world,

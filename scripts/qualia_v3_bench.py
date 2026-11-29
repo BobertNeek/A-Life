@@ -8,7 +8,7 @@ from pathlib import Path
 from itertools import product
 
 from qualia_v3.episodes import ARMS, episode
-from qualia_v3.scenes import VARIANTS, build
+from qualia_v3.scenes import ADVANCED_ROOM_VARIANTS, VARIANTS, build
 from qualia_v3.report import case_result
 from run_qualia_v3_cases import CARD, MANIFEST, save
 from qualia_workbench_v3_terrain import read_world
@@ -33,6 +33,13 @@ def roster():
 
 def main():
     cases = roster()
+    default_cases = list(cases)
+    cases.update(
+        (case["id"], case)
+        for domain in json.loads(CARD.read_bytes())["domains"]
+        for case in domain["cases"]
+        if case["id"] in ADVANCED_ROOM_VARIANTS
+    )
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("mode", choices=["prepare", "run"])
     p.add_argument("checkpoint", type=Path)
@@ -40,7 +47,7 @@ def main():
     p.add_argument(
         "--bin-dir", type=Path, help="directory containing both Cargo binaries"
     )
-    p.add_argument("--cases", nargs="+", choices=sorted(cases), default=list(cases))
+    p.add_argument("--cases", nargs="+", choices=sorted(cases), default=default_cases)
     p.add_argument("--seeds", nargs="+", type=int, choices=[11, 29], default=[11, 29])
     p.add_argument("--slots", type=int, default=4)
     args = p.parse_args()
@@ -104,7 +111,7 @@ def main():
                 "--seeds",
                 *map(str, args.seeds),
             ]
-            if case in VARIANTS:
+            if case in VARIANTS or case in ADVANCED_ROOM_VARIANTS:
                 cmd += ["--slots", str(args.slots)]
             with (case_dir / "run.log").open("x") as log:
                 code = subprocess.run(

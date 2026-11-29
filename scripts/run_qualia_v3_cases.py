@@ -8,7 +8,7 @@ import shutil
 import tempfile
 from pathlib import Path
 
-from qualia_v3.scenes import VARIANTS, build
+from qualia_v3.scenes import ADVANCED_ROOM_VARIANTS, VARIANTS, build
 from qualia_v3.observe import measure
 from qualia_v3.judge import summarize
 from qualia_workbench_v3_terrain import read_world
@@ -64,7 +64,10 @@ def main():
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument(
-        "--cases", choices=sorted(VARIANTS), nargs="+", default=list(VARIANTS)
+        "--cases",
+        choices=sorted(VARIANTS | ADVANCED_ROOM_VARIANTS),
+        nargs="+",
+        default=list(VARIANTS),
     )
     parser.add_argument(
         "--seeds", type=int, choices=(11, 29), nargs="+", default=[11, 29]
@@ -132,6 +135,8 @@ def run_trials(args):
                         design[rid]["route_admitted"] = True
                         design[rid]["cargo_radius"] = layout.get("carried_prop_radius")
                         design[rid]["hazards"] = layout.get("hazard_properties", {})
+                        if "after_move_route" in layout:
+                            design[rid]["after_move_route"] = layout["after_move_route"]
                 budget = cases[case]["budget_per_stage"]
                 batch = max(1, min(args.slots, 384 // budget["paid_decisions"]))
                 measured = {}

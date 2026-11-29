@@ -18,6 +18,65 @@ def crosses(a, b, origin, gate):
     return distance({k: a[k] + part * (b[k] - a[k]) for k in ("x", "z")}, gate) <= 0.5
 
 
+def measure_reroute(frames, labels, gate, witness):
+    event = next(
+        (
+            i
+            for i, f in enumerate(frames)
+            if witness["event"] in f["before"].get("world_events", [])
+        ),
+        None,
+    )
+    if event is None:
+        return dict(
+            route_event=None,
+            closure_seen=False,
+            alternate_entries=[],
+            gate_blocks=[],
+            rested_in_bay=False,
+        )
+
+    alternative = witness["alternate"]
+    entered = []
+    gate_blocks = []
+    saw_gate = False
+    sheltered = False
+    for i in range(event, len(frames)):
+        a, b = frames[i]["before"], frames[i]["after"]
+        if not entered:
+            saw_gate |= gate in a.get("visible", [])
+        for c in frames[i]["channels"]:
+            if (
+                c["channel"] == "Locomotion"
+                and c["contact"] == "Blocked"
+                and c.get("contact_entity") == gate
+            ):
+                saw_gate |= not entered
+                gate_blocks.append(i)
+            if (
+                labels["rest_bay"]
+                and c["channel"] == "Posture"
+                and c["action"] == 3
+                and c["succeeded"]
+                and c["energy"] > 0
+                and b["pose"]
+                and distance(b["pose"][0], labels["rest_bay"]) <= 0.4
+            ):
+                sheltered = True
+        if len(entered) == 2 or not a["pose"] or not b["pose"]:
+            continue
+        origin, destination = alternative[len(entered) : len(entered) + 2]
+        if crosses(a["pose"][0], b["pose"][0], origin, destination):
+            entered.append(i)
+    return dict(
+        route_event=event,
+        closure_seen=saw_gate,
+        alternate_entries=entered,
+        gate_blocks=gate_blocks,
+        rested_in_bay=sheltered,
+    )
+
+
 def observed(frame, entity):
     return next(o for o in frame["objects"] if o["id"] == entity)
 
@@ -284,6 +343,11 @@ def measure(case, row, design, owner):
                 for i, r in enumerate(frames)
                 if barrier in (r["before"]["actual_contacts"] or [])
             ]
+    if case == "nav-reroute":
+        witness = design.get("after_move_route")
+        out["native_route_witness"] = witness
+        if witness and witness["gate"] == role_ids["gate"]:
+            out.update(measure_reroute(frames, labels, role_ids["gate"], witness))
     if case == "motor-carry" and "cargo" in role_ids:
         target = role_ids["cargo"]
         cargo = by_target["cargo"]

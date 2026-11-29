@@ -1,7 +1,7 @@
 //! Ordinary single-life stages for biological sleep and independent checkpoint continuations.
 use super::saved_life_retention::{evaluate_with_observer, StageObserver};
 use super::{Result, SavedLifeRetentionRequest};
-use crate::gpu_live_runtime::FoundationTrainingStep;
+use crate::gpu_live_runtime::{FoundationTrainingStep, GpuLiveBrainRuntime};
 use crate::hot_weight_workbench::{
     flat_fixture,
     scenario::{MovePropSpec, ScenarioSpawnPropSpec, ScheduledUtteranceSpec},
@@ -21,6 +21,8 @@ use std::{
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Stage {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    record_cognition: bool,
     #[serde(default)]
     spawn_props: Vec<ScenarioSpawnPropSpec>,
     #[serde(default)]
@@ -204,9 +206,10 @@ impl StageObserver for Recorder {
 
     fn after(
         &mut self,
-        world: &HeadlessWorld,
+        runtime: &GpuLiveBrainRuntime,
         step: Option<&FoundationTrainingStep>,
     ) -> Result<()> {
+        let world = runtime.world();
         let before = self
             .before
             .take()
@@ -224,9 +227,45 @@ impl StageObserver for Recorder {
             }
         }
         let heard = step.map(|s| &s.frame.sensory().language_context.heard_tokens);
-        let line = json!({"before":before,"after":after,"heard":heard,"channels":channels,"paid":step.is_some(),
+        let mut line = json!({"before":before,"after":after,"heard":heard,"channels":channels,"paid":step.is_some(),
             "candidate_order":step.map(|s|s.frame.candidates().iter().map(|c|(c.action_id.raw(),c.target.entity)).collect::<Vec<_>>()),
             "utterances":world.audible_utterances(),"owner":actor});
+        if let Some(step) = step.filter(|_| self.stage.record_cognition) {
+            let header = step.patch.header();
+            let upload = &step.memory_upload;
+            let recall = runtime
+                .last_memory_recall_receipts()
+                .iter()
+                .rev()
+                .find(|receipt| {
+                    receipt.organism_id_raw == actor.raw()
+                        && receipt.base_frame_digest == upload.base_frame_digest()
+                        && receipt.context_digest == upload.context_digest()
+                });
+            let updates = runtime
+                .last_memory_update_receipts()
+                .iter()
+                .rev()
+                .take_while(|receipt| receipt.sealed_sequence_id == header.sequence_id)
+                .filter(|receipt| receipt.organism_id_raw == actor.raw())
+                .collect::<Vec<_>>();
+            let target = step.patch.prediction_target();
+            let prediction =
+                target.and_then(|t| runtime.stage_prediction_update(actor, t.target_digest));
+            line["cognition"] = json!({
+                "header":header,
+                "causal_digest":step.patch.causal_digest()?,
+                "memory_recall":recall,
+                "memory_updates":updates,
+                "candidate_forecasts":upload.cognitive_records().iter().filter(|record| record.forecast_available != 0)
+                    .map(|record| json!([record.candidate_index, record.schema_version, record.values]))
+                    .collect::<Vec<_>>(),
+                "selected_prediction_target":target,
+                "selected_prediction_error":prediction.map(|update|
+                    json!([update.mean_absolute_error, update.mean_squared_error])),
+                "cognitive_work":step.patch.cognitive_work(),
+            });
+        }
         let mut bytes = serde_json::to_vec(&line)?;
         bytes.push(b'\n');
         self.output

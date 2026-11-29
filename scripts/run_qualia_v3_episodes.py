@@ -77,6 +77,9 @@ def run_phase(binary, current, temp, evidence, name, steps, recipe, nonce):
 
 def run_cell(args, binary, nonce, actor, case, seed, side, reverse, arm, dest):
     phases, design = episode(actor, case, arm, seed, side, reverse)
+    if args.record_cognition:
+        for _, _, recipe in phases:
+            recipe["record_cognition"] = True
     save(dest / "plan.json", dict(phases=phases, design=design))
     stages = {}
     with tempfile.TemporaryDirectory(dir=args.output, prefix="stage-") as tmp:
@@ -122,6 +125,11 @@ def main():
     p.add_argument("--seeds", choices=(11, 29), type=int, nargs="+", default=[11, 29])
     p.add_argument(
         "--cell", help="run one exact case-seed-side-order-arm for diagnosis"
+    )
+    p.add_argument(
+        "--record-cognition",
+        action="store_true",
+        help="record candidate forecasts, prediction error and sealed memory evidence",
     )
     args = p.parse_args()
     args.output = args.output.resolve()

@@ -64,6 +64,16 @@ pub struct TerrainRoomSpec {
     pub route_witness: Vec<Vec3f>,
     #[serde(default)]
     pub carry_prop: Option<String>,
+    #[serde(default)]
+    pub after_move_route: Option<AfterMoveRoute>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AfterMoveRoute {
+    /// The validated original route starts its post-event segment at this waypoint.
+    pub closes_original: bool,
+    pub alternate: Vec<Vec3f>,
 }
 
 impl TerrainRoomSpec {
@@ -87,6 +97,7 @@ impl TerrainRoomSpec {
         &self,
         room: &WorkbenchRoom,
         props: &[(String, WorldEntityId)],
+        events: &[(usize, RoomEvent, WorldEntityId)],
     ) -> Result<serde_json::Value> {
         let world = &room.world;
         let actor = world
@@ -137,6 +148,62 @@ impl TerrainRoomSpec {
         });
         if let Some(radius) = cargo_radius {
             opening["carried_prop_radius"] = serde_json::json!(radius);
+        }
+        if let Some(change) = &self.after_move_route {
+            let [(ordinal, event, entity)] = events else {
+                return Err(Error::request(
+                    "route change needs one observed native event",
+                ));
+            };
+            let EventTrigger::NearWaypoint { position, .. } = event.when else {
+                return Err(Error::request(
+                    "route change must follow reaching the waypoint",
+                ));
+            };
+            if self.route_witness.first() != Some(&position)
+                || self.route_witness.len() < 2
+                || cargo_radius.is_some()
+                || !(2..=16).contains(&change.alternate.len())
+                || change.alternate.last() != self.route_witness.last()
+                || world
+                    .entity(*entity)
+                    .is_none_or(|gate| gate.kind != WorldObjectKind::Obstacle)
+            {
+                return Err(Error::request(
+                    "route evidence needs matched physical start, gate and exit",
+                ));
+            }
+            // Use the same ordinary editor move on an isolated world copy. The
+            // actual room still receives the event only after its actor arrives.
+            let mut moved = world.clone();
+            moved
+                .editor_move_object(*entity, event.move_prop.position)
+                .map_err(Error::request)?;
+            let waypoint = grounded[1];
+            let original = self.route_witness[1..]
+                .iter()
+                .try_fold(waypoint, |start, &end| {
+                    moved.grounded_unladen_endpoint(start, end)
+                });
+            if original.is_none() != change.closes_original {
+                return Err(Error::request(
+                    "native gate move does not produce the declared closure",
+                ));
+            }
+            let mut alternative = vec![waypoint];
+            for &end in &change.alternate {
+                let next = moved
+                    .grounded_unladen_endpoint(*alternative.last().unwrap(), end)
+                    .ok_or_else(|| {
+                        Error::request("alternate route is impassable after the native gate move")
+                    })?;
+                alternative.push(next);
+            }
+            opening["after_move_route"] = serde_json::json!({
+                "event": ordinal, "gate":entity,
+                "original_blocked":original.is_none(),
+                "alternate":alternative,
+            });
         }
         for (name, id) in props {
             if let Some(o) = world
@@ -610,7 +677,7 @@ impl RoomCut {
                         });
                     }
                     if let Some(terrain) = terrain {
-                        opening = Some(terrain.inspect(&room, &observed_props)?);
+                        opening = Some(terrain.inspect(&room, &observed_props, &pending_events)?);
                     }
                 }
             }
@@ -1084,7 +1151,8 @@ impl RoomRun {
                 "before":before, "after":after, "heard":heard, "candidates":selection,
                 "channels":channels.iter().filter_map(|c| c.execution_evidence.map(|e| serde_json::json!({
                     "channel":c.channel, "action":e.primitive, "target":e.command_target, "succeeded":e.succeeded,
-                    "energy":c.physical.energy_cost, "contact":c.physical.contact, "nutrition":e.body_inputs.nutrition
+                    "energy":c.physical.energy_cost, "contact":c.physical.contact,
+                    "contact_entity":c.physical.target_entity, "nutrition":e.body_inputs.nutrition
                 }))).collect::<Vec<_>>()
             }));
         }

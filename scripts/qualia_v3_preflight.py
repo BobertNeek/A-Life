@@ -5,7 +5,7 @@ import os
 import tempfile
 from pathlib import Path
 
-from qualia_v3.scenes import VARIANTS, build
+from qualia_v3.scenes import ADVANCED_ROOM_VARIANTS, VARIANTS, build
 from qualia_workbench_v3_terrain import read_world
 from run_hot_weight_workbench_capacity import daemon, sha256
 from run_qualia_v3_cases import Native, save
@@ -19,7 +19,10 @@ def main():
     p.add_argument("--seed", type=int, choices=(11, 29), default=11)
     p.add_argument("--slots", type=int, choices=range(1, 65), default=4)
     p.add_argument(
-        "--cases", choices=sorted(VARIANTS), nargs="+", default=list(VARIANTS)
+        "--cases",
+        choices=sorted(VARIANTS | ADVANCED_ROOM_VARIANTS),
+        nargs="+",
+        default=list(VARIANTS),
     )
     args = p.parse_args()
     args.output.mkdir(parents=True, exist_ok=False)

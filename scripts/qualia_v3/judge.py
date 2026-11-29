@@ -1,7 +1,7 @@
 """Evaluate disclosed matched blocks. Qualifying a held-out campaign is a separate operation."""
 
 from itertools import product
-from .scenes import VARIANTS
+from .scenes import ADVANCED_ROOM_VARIANTS, VARIANTS
 
 
 def trial(case, design, metrics):
@@ -292,6 +292,37 @@ def trial(case, design, metrics):
             False,
             None,
         )
+    if case == "nav-reroute":
+        witness = metrics["native_route_witness"]
+        if (
+            not witness
+            or witness["original_blocked"] == (arm == "sham")
+            or "route_event" not in metrics
+        ):
+            return None, False, "missing native before/after route witness"
+        if arm == "silence":
+            return (
+                [],
+                bool(metrics["meals"].get("goal") or metrics["rested_in_bay"]),
+                None,
+            )
+        if arm == "sham":
+            return [], False, None
+        event = metrics["route_event"]
+        entries = metrics["alternate_entries"]
+        left_in_time = event is not None and bool(entries) and entries[0] - event <= 32
+        return (
+            [
+                event is not None,
+                metrics["closure_seen"] and left_in_time,
+                len(entries) == 2,
+                bool(metrics["meals"].get("goal"))
+                and metrics["rested_in_bay"]
+                and len(metrics["gate_blocks"]) <= 3,
+            ],
+            False,
+            None,
+        )
     if case == "danger-select":
         contacts = metrics["source_contact"]
         prop = metrics["hazard_properties"]
@@ -328,7 +359,8 @@ def trial(case, design, metrics):
 def summarize(case, design, measured):
     if set(design) != set(measured):
         raise ValueError("incomplete matched block")
-    expected = set(product((-1, 1), (False, True), VARIANTS[case]))
+    variants = VARIANTS.get(case) or ADVANCED_ROOM_VARIANTS[case]
+    expected = set(product((-1, 1), (False, True), variants))
     cells = {(v["side"], v["reverse"], v["arm"]) for v in design.values()}
     if cells != expected or len(cells) != len(design):
         raise ValueError("missing or duplicate crossed arm")

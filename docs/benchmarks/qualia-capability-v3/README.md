@@ -1,6 +1,7 @@
 # Qualia Creature Capability Benchmark v3
 
 Run the disclosed 36-point supplement with the [native trial instructions](NATIVE_TRIALS.md).
+See [advanced tests](ADVANCED_TESTS.md) for the whole-rubric inventory, the native reroute rehearsal, and the Tier B/C observation requirements.
 
 Qualia v3 assigns **100 points across 12 domains and 59 case families** to a persistent, embodied creature. The frozen 29-case v1 card supplies 10 points of regression evidence. The remaining 90 test what the creature can do with new layouts, conflicting needs, lived experience, other creatures and future brain mechanisms.
 
