@@ -29,6 +29,8 @@ def prior_episode(actor, arm, seed, side, reverse):
         recipe = {k: setup[k] for k in ("spawn_props", "observe_labels", "utterances")}
         recipe["observe_cognition"] = True
         recipe["local_semantic_prior"] = arm != "off"
+        if phase == "semantic":
+            recipe["real_time_cadence"] = True
         phases.append((phase, 256, recipe))
         targets[phase] = dict(food=target, toy=scene.roles["toy"])
     return phases, dict(

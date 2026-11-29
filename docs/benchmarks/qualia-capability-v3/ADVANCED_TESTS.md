@@ -90,7 +90,7 @@ Start the production llama.cpp service on localhost port 18081 with an identifie
 python scripts/qualia_v3_bench.py run CURRENT.alife-checkpoint prior-run --bin-dir target/release --cases dev-prior
 ```
 
-The near meal, locomotion, and misleading EAT BALL probes each start from the same committed Current and sampler. The on and quiet stages opt into the local provider and run with disposable provider caches. The off stage uses the frozen observer's off mode. Receipts report model and provider identity, requests, replies, failures, and prior inputs that reached the encoder on a specific native decision. Compare the sealed meals and paid motion in the matching core stages. A failed attempt on the ball and subsequent feeding alone cannot establish that the creature rejected a particular prior association.
+The near meal, locomotion, and misleading EAT BALL probes each start from the same committed Current and sampler. The on and quiet stages opt into the local provider and run with disposable provider caches. The off stage uses the frozen observer's off mode. All semantic arms pace their world ticks at the ordinary 20 Hz cadence. Receipts report model and provider identity, requests, replies, failures, and prior inputs that reached the encoder on a specific native decision. Compare the sealed meals and paid motion in the matching core stages. A failed attempt on the ball and subsequent feeding alone cannot establish that the creature rejected a particular prior association.
 
 ## Score advanced native packets
 

@@ -47,6 +47,8 @@ struct Stage {
     observe_cognition: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     local_semantic_prior: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    real_time_cadence: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -126,6 +128,10 @@ fn frame(
 impl StageObserver for Recorder {
     fn local_semantic_prior(&self) -> bool {
         self.stage.local_semantic_prior
+    }
+
+    fn real_time_cadence(&self) -> bool {
+        self.stage.real_time_cadence
     }
 
     fn open(&mut self, world: &mut HeadlessWorld, actor: OrganismId) -> Result<Value> {

@@ -7,7 +7,7 @@ use std::{
     collections::BTreeMap,
     fs,
     io::Write,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const MAX_TRACE_BYTES: usize = 16 * 1024 * 1024;
@@ -322,6 +322,7 @@ pub fn evaluate_saved_life_retention(
 
 pub(crate) trait StageObserver {
     fn local_semantic_prior(&self) -> bool;
+    fn real_time_cadence(&self) -> bool;
     fn open(
         &mut self,
         world: &mut alife_world::HeadlessWorld,
@@ -346,6 +347,10 @@ pub(crate) fn evaluate_with_observer(
     let local_prior = observer
         .as_deref()
         .is_some_and(StageObserver::local_semantic_prior);
+    let real_time_cadence = observer
+        .as_deref()
+        .is_some_and(StageObserver::real_time_cadence);
+    let tick_duration = Duration::from_secs(1) / alife_world::WORLD_TICKS_PER_SECOND;
     let backend_mode = std::env::var("ALIFE_SLM_PRIOR_BACKEND").ok();
     let disabled = std::env::var("ALIFE_SLM_PRIOR").ok().as_deref() == Some("off");
     if local_prior {
@@ -537,6 +542,7 @@ pub(crate) fn evaluate_with_observer(
     let mut error = None;
     let mut outcomes = BTreeMap::<u64, crate::FoundationFoodOutcome>::new();
     let stop = loop {
+        let iteration_started = real_time_cadence.then(Instant::now);
         let alive = runtime
             .world()
             .organism_registry()
@@ -791,7 +797,11 @@ pub(crate) fn evaluate_with_observer(
         }
         if after_tick == before_tick {
             // External GPU polling backoff: this is not organism rest or a world tick.
-            std::thread::sleep(std::time::Duration::from_millis(1));
+            std::thread::sleep(Duration::from_millis(1));
+        } else if let Some(started) = iteration_started {
+            // Stage-local wall pacing leaves the ordinary biological cadence
+            // and decision budget intact while an optional provider works.
+            std::thread::sleep(tick_duration.saturating_sub(started.elapsed()));
         }
     };
     if let Some(stage) = observer {
