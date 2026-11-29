@@ -22,7 +22,13 @@ python scripts/qualia_v3_bench.py run CURRENT.alife-checkpoint reroute-run --bin
 
 The runner witnesses the body sweep through the open route and repeats it on a world copy after moving the solid gate through the ordinary editor. The closed route must block the original sweep while leaving an alternate legal route. The sham must keep the original route open. In a live trial the gate moves only after the creature enters the first waypoint radius. Native intervals record visibility or actual gate contact, signed alternate crossings, and whether the creature got the designated meal and paid for REST inside a walled bay.
 
-Use + marker_here + for an opening check. Full behavioral results require both seeds. The local reroute receipts are disclosed research evidence.
+Run a native opening check with the same binary. On Windows, use the `.exe` suffix.
+
+```sh
+python scripts/qualia_v3_preflight.py target/release/hot_weight_workbench CURRENT.alife-checkpoint reroute-opening --cases nav-reroute --seed 11
+```
+
+Full behavioral results require both seeds. The local reroute receipts are disclosed research evidence.
 
 ## Score advanced native packets
 
@@ -43,7 +49,7 @@ Store packets at `native-evidence/<case>/<seed>.json`. The packet schema is `qua
 
 The independent operator needs to verify the projection against the native traces before pinning it. The scorer checks hashes, identity, matched-cell completeness, admission and controls. It uses the original weights and keeps missing cases unresolved. An official Master run still needs an independently pinned activation registry and its complete qualified cohort.
 
-The stage runner accepts `--record-cognition` on its ordinary saved-life trials. Its interval evidence includes the sealed causal sequence, candidate forecasts uploaded for GPU selection when available, target-bound prediction error and committed memory updates. Forecasts for a single decision do not satisfy the multi-step Tier C planning criteria.
+The stage runner accepts `--record-cognition` on its ordinary saved-life trials. Its interval evidence includes the sealed causal sequence, candidate forecasts uploaded for GPU selection when available, target-bound prediction error and committed memory updates. The Tier C planning criteria require production multi-step rollouts.
 
 Use `python scripts/qualia_v3_full.py ceiling public-registry.json REGISTRY_SHA256 ceiling.json` to calculate the ceiling of an independently pinned campaign. The registry schema is `qualia.v3.activation.v1`. It includes `rubric_sha256`, `campaign_id`, `holdout_commitment_sha256`, `holdout_algorithm` and `blind_master_seed_count`. The `cases` map covers every rubric entry. A qualified entry gives `status: "qualified"`, `qualification_receipt_sha256`, `runner_sha256` and `generator_sha256`. An unavailable advanced entry gives `status: "unimplemented_engine_capability"`. This check calculates the ceiling from the pinned case list. It cannot create qualification receipts.
 
