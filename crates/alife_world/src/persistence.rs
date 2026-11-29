@@ -1065,6 +1065,8 @@ pub struct WorldSaveState {
     pub player_hold: Option<crate::headless::player_hand::PlayerHold>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub toy_rolls: BTreeMap<u64, [f32; 2]>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pressure_gates: BTreeMap<u64, crate::PressureGate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub organism_records: Option<Vec<WorldOrganismRecord>>,
     /// Exact saves distinguish external actors from lives whose biology must
@@ -1272,6 +1274,8 @@ impl<'de> Deserialize<'de> for WorldSaveState {
             player_hold: Option<crate::headless::player_hand::PlayerHold>,
             #[serde(default)]
             toy_rolls: BTreeMap<u64, [f32; 2]>,
+            #[serde(default)]
+            pressure_gates: BTreeMap<u64, crate::PressureGate>,
             #[serde(default, deserialize_with = "deserialize_present_organism_records")]
             organism_records: Option<Vec<WorldOrganismRecord>>,
             #[serde(default)]
@@ -1366,6 +1370,7 @@ impl<'de> Deserialize<'de> for WorldSaveState {
             ingestion_observations: wire.ingestion_observations,
             player_hold: wire.player_hold,
             toy_rolls: wire.toy_rolls,
+            pressure_gates: wire.pressure_gates,
             organism_records: wire.organism_records,
             external_actor_ids: wire.external_actor_ids,
             ecology: wire.ecology,
@@ -2207,8 +2212,9 @@ impl WorldSaveState {
                 message: "world seed must be nonzero",
             });
         }
-        crate::WorldTerrain::restore(self.terrain, self.terrain_state.as_ref())?;
+        let terrain = crate::WorldTerrain::restore(self.terrain, self.terrain_state.as_ref())?;
         self.validate_toy_rolls()?;
+        self.validate_pressure_gates(terrain.as_ref())?;
         let mut ids = BTreeSet::new();
         let mut labels = BTreeSet::new();
         let mut max_id = 0_u64;

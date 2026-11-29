@@ -30,6 +30,18 @@ python scripts/qualia_v3_preflight.py target/release/hot_weight_workbench CURREN
 
 Full behavioral results require both seeds. The local reroute receipts are disclosed research evidence.
 
+## Run the tool and manipulation cases
+
+```sh
+python scripts/qualia_v3_bench.py run CURRENT.alife-checkpoint tool-run --bin-dir target/release --cases motor-tool motor-compose
+```
+
+These rooms use a saved world pressure plate and a linked solid gate. A loose object with sufficient footprint has to reach the plate. The light-load control uses a smaller object. The disconnected control uses the same plate and solid gate with the connection absent. The mechanism only changes world geometry. The paid native carry, release, later movement and meal or delivery determine the score.
+
+The composition rooms add a waypoint-triggered moving obstruction. They require the creature to carry the original food, recover custody after the obstruction, open the gate, and pick up and deliver that same food with its nourishment intact. The native opening check proves that the closed gate blocks the corridor and that its committed open pose clears it.
+
+The ordinary stage runner also accepts `food_reversals` for learning experiments. Each entry declares a world-tick `offset` and a `changes` list with observed object `label`, `nutrition`, and `ingestion_pain`. The whole batch applies before observation at that tick. The object IDs, appearance and positions stay stable, and later intake uses the ordinary ingestion path. The stage records the applied IDs and the episode saves the changed food contents. A complete `learn-reverse` result additionally needs the matched baseline, post-switch probes and unrelated skill control.
+
 ## Score advanced native packets
 
 A campaign operator captures each case through a qualified native adapter and projects its sealed outcomes into the named numeric measurements. Layout and allocation changes must be independent. Each seed requires original and mirrored layouts, both allocations, and positive, foil and silence groups. Where the rubric names several variants within an arm, capture each variant in that group.

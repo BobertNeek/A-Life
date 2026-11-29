@@ -16,7 +16,7 @@ from qualia_v3.advanced import (
     sha,
 )
 from qualia_v3.judge import trial
-from qualia_v3.observe import measure_reroute
+from qualia_v3.observe import measure_pressure, measure_reroute
 from qualia_v3_full import activation_report, full_inventory, full_roster
 from run_qualia_v3_cases import MANIFEST
 
@@ -55,6 +55,114 @@ def satisfying_observations(case):
 
 
 class AdvancedRubricTests(unittest.TestCase):
+    def test_plate_credit_requires_same_paid_release_and_world_effect(self):
+        def point(x, z=0):
+            return {"x": x, "y": 0, "z": z}
+
+        roles = {"cargo": 6, "plate": 7, "gate": 8}
+        link = dict(
+            plate=7, gate=8, closed_position=point(2), open_position=point(2, 1.6)
+        )
+        design = {
+            "roles": dict(
+                plate_center=point(1.6),
+                carry_crossing=point(0.6),
+                crossing_origin=point(0),
+                landing=point(3),
+            ),
+            "pressure_gate": dict(
+                link=link, connected=True, corridor=[point(1.6), point(2.8)]
+            ),
+        }
+
+        def snap(x, owner, tick, activation=None):
+            return dict(
+                tick=tick,
+                pose=[point(x), 0],
+                world_events=[],
+                pressure_gates=[{**link, "activation": activation}],
+                object_nutrition=[[6, 0.0]],
+                objects=[
+                    dict(
+                        id=6,
+                        position=point(x + 0.5),
+                        carrier=owner,
+                        present=True,
+                        consumed=False,
+                    ),
+                    dict(
+                        id=8,
+                        position=link[
+                            "open_position" if activation else "closed_position"
+                        ],
+                    ),
+                ],
+            )
+
+        activation = {"tick": 3, "load": 6, "load_position": point(1.6)}
+        stages = [
+            (snap(0.1, None, 0), snap(0.2, 3, 1)),
+            (snap(0.2, 3, 1), snap(0.8, 3, 2)),
+            (snap(0.8, 3, 2), snap(1.1, None, 3, activation)),
+            (snap(1.7, None, 3, activation), snap(2.15, None, 4, activation)),
+        ]
+        frames = [{"before": start, "after": end} for start, end in stages]
+        proof = {
+            "cargo": dict(acquired=[0], joint_carry=[1], released=[(2, point(1.6))])
+        }
+        observations = measure_pressure(frames, design, roles, proof, 3, [5])
+        metrics = {"targets": {}, "heard": [], **observations}
+        self.assertEqual(
+            trial("motor-tool", {"arm": "positive"}, metrics)[0], [True] * 4
+        )
+        activation["load"] = 9
+        observations = measure_pressure(frames, design, roles, proof, 3, [5])
+        self.assertFalse(observations["gate_committed"])
+        self.assertTrue(
+            trial(
+                "motor-tool",
+                {"arm": "small-load"},
+                {"targets": {}, "heard": [], **observations},
+            )[1]
+        )
+
+        activation["load"] = 6
+        frames[1]["before"]["world_events"] = [0]
+        frames.extend(
+            [
+                {
+                    "before": snap(2.15, None, 4, activation),
+                    "after": snap(2.35, 3, 5, activation),
+                },
+                {
+                    "before": snap(2.35, 3, 5, activation),
+                    "after": snap(2.5, None, 6, activation),
+                },
+            ]
+        )
+        for frame in frames:
+            frame["after"]["object_nutrition"] = [[6, 0.45]]
+        proof = {
+            "cargo": dict(
+                acquired=[0, 4],
+                joint_carry=[1],
+                released=[(2, point(1.6)), (5, point(3))],
+            )
+        }
+        observations = measure_pressure(frames, design, roles, proof, 3, [])
+        self.assertEqual(
+            trial(
+                "motor-compose",
+                {"arm": "positive"},
+                {"targets": {}, "heard": [], **observations},
+            )[0],
+            [True] * 4,
+        )
+        frames[-1]["after"]["object_nutrition"] = [[6, 0.1]]
+        self.assertFalse(
+            measure_pressure(frames, design, roles, proof, 3, [])["payload_delivered"]
+        )
+
     def test_ceiling_follows_qualified_cases_and_reaches_100_at_full_activation(self):
         cases, _ = full_roster()
         pin = "1" * 64

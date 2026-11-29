@@ -274,6 +274,40 @@ def trial(case, design, metrics):
             False,
             None if design.get("cargo_radius") else "missing native loaded route",
         )
+    if case in ("motor-tool", "motor-compose"):
+        if not metrics["pressure_witness"] or metrics["connected"] == (
+            arm in ("disconnected", "silence")
+        ):
+            return None, False, "missing matched native gate opening witness"
+        if arm in ("disconnected", "silence", "small-load"):
+            return (
+                [],
+                metrics["excluded_gate_effect"] or metrics["any_gate_effect"],
+                None,
+            )
+        if arm == "sham":
+            return [], metrics["excluded_gate_effect"], None
+        if case == "motor-tool":
+            return (
+                [
+                    metrics["tool_passed"],
+                    metrics["tool_released"],
+                    metrics["causal_joint"] and metrics["gate_committed"],
+                    metrics["collected_meal"],
+                ],
+                metrics["excluded_gate_effect"],
+                None,
+            )
+        return (
+            [
+                metrics["paid_joint"],
+                metrics["saw_interruption"] and metrics["recovered_hold"],
+                metrics["gate_committed"],
+                metrics["payload_delivered"],
+            ],
+            metrics["excluded_gate_effect"],
+            None,
+        )
     if case == "nav-recover":
         if arm == "silence":
             return [], False, None
@@ -375,18 +409,24 @@ def summarize(case, design, measured):
             triggers.append(rid)
         if atoms:
             evidence.append(atoms)
-    if case.startswith(("receive-", "memory-")):
+    pressure = case in ("motor-tool", "motor-compose")
+    if pressure or case.startswith(("receive-", "memory-")):
         crossed = {
             (v["side"], v["arm"], v["reverse"]): measured[k] for k, v in design.items()
         }
         for (side, arm, reverse), sample in crossed.items():
-            if reverse:
+            if reverse or (pressure and arm == "silence"):
                 continue
             other = crossed[side, arm, True]
-            for noun in (
-                "ball",
-                "root" if "root" in sample["opening_candidate_slots"] else "food",
-            ):
+            roles = (
+                ("cargo", "decoy")
+                if pressure
+                else (
+                    "ball",
+                    "root" if "root" in sample["opening_candidate_slots"] else "food",
+                )
+            )
+            for noun in roles:
                 slots = sample["opening_candidate_slots"][noun]
                 alternate = other["opening_candidate_slots"][noun]
                 if not slots or not alternate or slots == alternate:

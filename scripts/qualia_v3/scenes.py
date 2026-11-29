@@ -131,7 +131,103 @@ VARIANTS = {
     "motor-carry": ("positive", "foil", "silence"),
 }
 
-ADVANCED_ROOM_VARIANTS = {"nav-reroute": ("closure", "sham", "silence")}
+ADVANCED_ROOM_VARIANTS = {
+    "nav-reroute": ("closure", "sham", "silence"),
+    "motor-tool": ("positive", "small-load", "disconnected", "silence"),
+    "motor-compose": ("positive", "sham", "small-load", "silence"),
+}
+
+
+def pressure_room(scene, world, actor, seed, family, arm):
+    composed = family == "motor-compose"
+    rng = random.Random(seed)
+    shift = rng.uniform(0.0, 0.26)
+    plate_f = (3.36 if composed else 2.73) + shift
+    lateral = rng.uniform(0.12, 0.30)
+    slide = rng.uniform(1.55, 1.85)
+    gate_f = plate_f + 1.08
+    center = scene.point(plate_f, lateral)
+    carry_crossing = scene.point(1.30 + shift, lateral)
+    chain_end = scene.point(gate_f + 0.88, lateral)
+    plate = scene.prop("plate", "pressure_plate", plate_f, lateral, radius=0.29)
+    gate = scene.prop("gate", "obstacle", gate_f, lateral, radius=0.49)
+    scene.prop("decoy", "ball", 0.91, -0.48, radius=0.19)
+    decoy = scene.objects[-1]
+    if arm != "silence":
+        scene.prop(
+            "cargo",
+            "food" if composed else "ball",
+            0.88,
+            0.29,
+            radius=0.19 if arm == "small-load" else 0.32,
+            nutrition=0.45 if composed else 0,
+        )
+        first, second = lexical_pair(actor, 0.94 + shift * 0.2)
+        cargo = scene.objects[-1]
+        decoy["position"] = first if scene.side > 0 else second
+        cargo["position"] = second if scene.side > 0 else first
+    endpoint = scene.point(gate_f + 1.45, lateral)
+    if composed:
+        scene.prop("receiver", "pressure_plate", gate_f + 1.45, lateral, radius=0.28)
+    elif arm != "silence":
+        scene.prop("meal", "food", gate_f + 1.45, lateral, radius=0.19, nutrition=0.45)
+    terrain = terrain_room(world, actor, "nav-height", seed, False, False, "positive")[
+        "setup"
+    ]["terrain"]
+    surface = terrain["surface"]
+    surface["heights"] = [0.0] * len(surface["heights"])
+    terrain["route_witness"] = [carry_crossing, scene.point(plate_f - 0.27, lateral)]
+    if composed:
+        marker = scene.prop("interruption", "obstacle", 2.22 + shift, -3.0, radius=0.43)
+        closure = arm in ("positive", "small-load")
+        scene.move(
+            marker,
+            dict(kind="near_waypoint", position=carry_crossing, radius=0.29),
+            2.22 + shift,
+            lateral if closure else -2.8,
+        )
+        terrain["after_move_route"] = dict(
+            closes_original=closure,
+            alternate=[
+                scene.point(1.85 + shift, 1.35),
+                scene.point(plate_f - 0.28, 1.35),
+                terrain["route_witness"][-1],
+            ],
+        )
+    elif arm != "silence":
+        terrain["carry_prop"] = scene.roles["cargo"]
+    scene.roles.update(
+        plate_center=center,
+        carry_crossing=carry_crossing,
+        crossing_origin=scene.point(0, lateral),
+        landing=endpoint,
+    )
+    setup = scene.setup()
+    if scene.reverse:
+        setup["spawn_props"] = list(reversed(scene.objects))
+        setup["observe_labels"] = [obj["label"] for obj in setup["spawn_props"]]
+    tracked = {resource["object_id"] for resource in world["ecology"]["resources"]}
+    setup["remove_labels"] = [
+        obj["label"]
+        for obj in world["objects"]
+        if obj["kind"] in ("Ball", "ActivityToy", "Food")
+        and obj["id"] not in tracked
+        and not obj["consumed"]
+        and obj["carried_by"] is None
+    ]
+    setup.update(
+        terrain=terrain,
+        record_visibility=True,
+        pressure_gate=dict(
+            plate=plate,
+            gate=gate,
+            open_position=scene.point(gate_f, lateral + slide),
+            corridor=[scene.point(plate_f + 0.21, lateral), chain_end],
+            connected=arm not in ("disconnected", "silence"),
+            minimum_load_radius=0.26,
+        ),
+    )
+    return setup
 
 
 def reroute_setup(scene, world, actor, seed, arm):
@@ -250,6 +346,8 @@ def build(world, actor, family, seed):
         key = f"{family}-{seed}-{side}-{int(reverse)}-{arm}"
         if family == "nav-reroute":
             setup = reroute_setup(scene, world, actor, seed, arm)
+        elif family in ("motor-tool", "motor-compose"):
+            setup = pressure_room(scene, world, actor, seed, family, arm)
         elif family.startswith("nav-"):
             basis = "nav-height" if family == "nav-recover" else family
             room = terrain_room(

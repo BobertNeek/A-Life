@@ -137,6 +137,8 @@ def run_trials(args):
                         design[rid]["hazards"] = layout.get("hazard_properties", {})
                         if "after_move_route" in layout:
                             design[rid]["after_move_route"] = layout["after_move_route"]
+                        if "pressure_gate" in layout:
+                            design[rid]["pressure_gate"] = layout["pressure_gate"]
                 budget = cases[case]["budget_per_stage"]
                 batch = max(1, min(args.slots, 384 // budget["paid_decisions"]))
                 measured = {}

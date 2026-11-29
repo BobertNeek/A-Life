@@ -107,7 +107,9 @@ impl GroundedPhysicalProperties {
         properties.chemical[0] = match kind {
             crate::WorldObjectKind::Food => 0.75 + variation,
             crate::WorldObjectKind::Hazard => -0.75 - variation,
-            crate::WorldObjectKind::Obstacle => properties.chemical[0] * 0.2,
+            crate::WorldObjectKind::Obstacle | crate::WorldObjectKind::PressurePlate => {
+                properties.chemical[0] * 0.2
+            }
             crate::WorldObjectKind::Agent => 0.35 + properties.chemical[0] * 0.1,
             crate::WorldObjectKind::Token => -0.35 + properties.chemical[0] * 0.1,
             crate::WorldObjectKind::Ball | crate::WorldObjectKind::ActivityToy => 0.0,
@@ -124,6 +126,11 @@ impl GroundedPhysicalProperties {
                 [0.9, 0.65, 0.6]
             };
             properties.chemical = [0.0; 3];
+        }
+        if kind == crate::WorldObjectKind::PressurePlate {
+            properties.color = [0.54, 0.48, 0.30];
+            properties.material = [0.12, 0.20, 0.75];
+            properties.shape = [0.9, 0.08, 0.9];
         }
         properties
     }

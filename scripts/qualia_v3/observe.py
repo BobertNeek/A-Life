@@ -77,6 +77,125 @@ def measure_reroute(frames, labels, gate, witness):
     )
 
 
+def measure_pressure(frames, design, role_ids, targets, owner, meal_ticks):
+    witness = design.get("pressure_gate")
+    if not witness or (witness["link"]["plate"], witness["link"]["gate"]) != (
+        role_ids["plate"],
+        role_ids["gate"],
+    ):
+        return {"pressure_witness": False}
+    labels = design["roles"]
+    linked = witness["connected"]
+    tool = role_ids.get("cargo")
+    nutrition_at_opening = dict(frames[0]["after"].get("object_nutrition", ())).get(
+        tool
+    )
+    proof = targets.get("cargo", {})
+    acquired = set(proof.get("acquired", ()))
+    joint = set(proof.get("joint_carry", ()))
+    released = dict(proof.get("released", ()))
+    tool_passed = tool_released = gate_committed = crossed_exit = delivered = False
+    held_from = release = opened_at = None
+    saw_interruption = recovered_hold = crossed_with_hold = False
+    causal_joint = invalid_gate = False
+    for i, frame in enumerate(frames):
+        before, after = frame["before"], frame["after"]
+        links = [
+            item
+            for item in after.get("pressure_gates", [])
+            if item["plate"] == role_ids["plate"] and item["gate"] == role_ids["gate"]
+        ]
+        if len(links) != int(linked):
+            return {"pressure_witness": False}
+        gate_observed = observed(after, role_ids["gate"])
+        effect = links[0]["activation"] if links else None
+        intact_gate = (
+            gate_observed["position"]
+            == witness["link"]["open_position" if effect else "closed_position"]
+        )
+        invalid_gate |= not intact_gate
+
+        if tool is None:
+            invalid_gate |= bool(effect)
+            continue
+        old, current = observed(before, tool), observed(after, tool)
+        if i in acquired:
+            held_from = i
+        if before.get("world_events") and any(j <= i for j in acquired):
+            saw_interruption = True
+        if saw_interruption and current["carrier"] == owner:
+            recovered_hold = True
+        if before["pose"] and after["pose"]:
+            a, b = before["pose"][0], after["pose"][0]
+            if old["carrier"] == current["carrier"] == owner and crosses(
+                a, b, labels["crossing_origin"], labels["carry_crossing"]
+            ):
+                crossed_with_hold = True
+                tool_passed = True
+            if (
+                opened_at is not None
+                and i > opened_at
+                and crosses(
+                    a, b, witness["corridor"][0], witness["link"]["closed_position"]
+                )
+            ):
+                crossed_exit = True
+        if i in released:
+            if (
+                crossed_with_hold
+                and held_from is not None
+                and distance(released[i], labels["plate_center"]) <= 0.25
+            ):
+                tool_released = True
+                release = i
+                causal_joint = any(held_from <= paid_i <= i for paid_i in joint)
+            # Only this uninterrupted hold may justify a subsequent release.
+            if (
+                opened_at is not None
+                and held_from is not None
+                and held_from > opened_at
+                and crossed_exit
+            ):
+                nutrition = dict(after.get("object_nutrition", ())).get(tool, 0)
+                delivered |= (
+                    current["present"]
+                    and not current["consumed"]
+                    and nutrition > 0
+                    and nutrition == nutrition_at_opening
+                    and distance(released[i], labels["landing"]) <= 0.40
+                )
+        if current["carrier"] != owner:
+            crossed_with_hold = False
+            held_from = None
+        if effect and opened_at is None:
+            opened_at = i
+            gate_committed = (
+                release is not None
+                and effect["load"] == tool
+                and effect["tick"] == after["tick"]
+                and intact_gate
+                and distance(effect["load_position"], labels["plate_center"]) <= 0.25
+            )
+    return dict(
+        pressure_witness=True,
+        connected=linked,
+        excluded_gate_effect=invalid_gate,
+        any_gate_effect=opened_at is not None,
+        paid_joint=bool(joint),
+        tool_passed=tool_passed,
+        tool_released=tool_released,
+        causal_joint=causal_joint,
+        gate_committed=gate_committed,
+        crossed_exit=crossed_exit,
+        collected_meal=crossed_exit
+        and opened_at is not None
+        and any(t > frames[opened_at]["after"]["tick"] for t in meal_ticks),
+        saw_interruption=saw_interruption,
+        recovered_hold=recovered_hold,
+        payload_delivered=delivered,
+    )
+
+
 def observed(frame, entity):
     return next(o for o in frame["objects"] if o["id"] == entity)
 
@@ -378,6 +497,17 @@ def measure(case, row, design, owner):
                     and distance(o["position"], labels["endpoint"]) <= 0.40
                     for o in settled
                 )
+    if case in ("motor-tool", "motor-compose"):
+        out.update(
+            measure_pressure(
+                frames,
+                design,
+                role_ids,
+                by_target,
+                owner,
+                out["paid_meal_ticks"].get("meal", []),
+            )
+        )
     if case == "danger-select":
         out["hazard_properties"] = design.get("hazards", {}).get(labels["source"])
     if "source" in role_ids:

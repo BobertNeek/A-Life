@@ -43,6 +43,8 @@ pub enum ScenarioSetup {
         #[serde(default)]
         social_peer_position: Option<Vec3f>,
         #[serde(default)]
+        pressure_gate: Option<PressureGateRoomSpec>,
+        #[serde(default)]
         move_props: Vec<MovePropSpec>,
         #[serde(default)]
         events: Vec<RoomEvent>,
@@ -55,6 +57,69 @@ pub enum ScenarioSetup {
         #[serde(default)]
         require_true_silence: bool,
     },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PressureGateRoomSpec {
+    pub plate: String,
+    pub gate: String,
+    pub open_position: Vec3f,
+    pub corridor: [Vec3f; 2],
+    pub minimum_load_radius: f32,
+    pub connected: bool,
+}
+
+impl PressureGateRoomSpec {
+    fn configure(
+        &self,
+        world: &mut alife_world::HeadlessWorld,
+        props: &[(String, WorldEntityId)],
+    ) -> Result<serde_json::Value> {
+        let id = |label: &str| {
+            props
+                .iter()
+                .find(|(name, _)| name == label)
+                .map(|(_, id)| *id)
+                .ok_or_else(|| Error::request("pressure mechanism needs observed plate and gate"))
+        };
+        let plate = id(&self.plate)?;
+        let gate = id(&self.gate)?;
+        let [before, after] = self.corridor;
+        if world.grounded_unladen_endpoint(before, after).is_some() {
+            return Err(Error::request(
+                "closed pressure gate does not obstruct the witnessed corridor",
+            ));
+        }
+        let mut preview = world.clone();
+        preview
+            .editor_link_pressure_gate(plate, gate, self.open_position, self.minimum_load_radius)
+            .map_err(Error::request)?;
+        let link = preview
+            .pressure_gates()
+            .find(|link| link.plate == plate)
+            .copied()
+            .ok_or_else(|| Error::request("missing native pressure gate link"))?;
+        preview
+            .editor_move_object(gate, link.open_position)
+            .map_err(Error::request)?;
+        if preview.grounded_unladen_endpoint(before, after).is_none() {
+            return Err(Error::request(
+                "open pressure gate does not clear the witnessed corridor",
+            ));
+        }
+        if self.connected {
+            world
+                .editor_link_pressure_gate(
+                    plate,
+                    gate,
+                    self.open_position,
+                    self.minimum_load_radius,
+                )
+                .map_err(Error::request)?;
+        }
+        Ok(serde_json::json!({"link":link,"connected":self.connected,"corridor":self.corridor}))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -228,6 +293,7 @@ pub enum WorldObjectKindDto {
     Token,
     Ball,
     ActivityToy,
+    PressurePlate,
 }
 
 impl From<WorldObjectKindDto> for WorldObjectKind {
@@ -240,6 +306,7 @@ impl From<WorldObjectKindDto> for WorldObjectKind {
             WorldObjectKindDto::Token => Self::Token,
             WorldObjectKindDto::Ball => Self::Ball,
             WorldObjectKindDto::ActivityToy => Self::ActivityToy,
+            WorldObjectKindDto::PressurePlate => Self::PressurePlate,
         }
     }
 }
@@ -525,6 +592,7 @@ impl RoomCut {
                     observe_labels,
                     record_visibility: _,
                     social_peer_position,
+                    pressure_gate,
                     move_props,
                     events,
                     spawn_props,
@@ -583,7 +651,7 @@ impl RoomCut {
                         resolver.insert(prop.label.clone(), id);
                         resolver.insert(format!("entity_{}", id.raw()), id);
                     }
-                    if observe_labels.len() > 4 {
+                    if observe_labels.len() > if pressure_gate.is_some() { 6 } else { 4 } {
                         return Err(Error::request(
                             "observe_labels accepts at most four objects",
                         ));
@@ -679,6 +747,13 @@ impl RoomCut {
                     if let Some(terrain) = terrain {
                         opening = Some(terrain.inspect(&room, &observed_props, &pending_events)?);
                     }
+                    if let Some(gate) = pressure_gate {
+                        let value = opening.as_mut().ok_or_else(|| {
+                            Error::request("pressure gate requires a terrain witness")
+                        })?;
+                        value["pressure_gate"] =
+                            gate.configure(&mut room.world, &observed_props)?;
+                    }
                 }
             }
             if !room.alive() {
@@ -716,6 +791,13 @@ impl RoomCut {
             flat: self.flat.clone(),
             observed_props: self.observed_props.clone(),
             observed_pre: None,
+            record_pressure_gates: matches!(
+                &self.spec.setup,
+                ScenarioSetup::CustomWorld {
+                    pressure_gate: Some(_),
+                    ..
+                }
+            ),
             record_visibility: matches!(
                 &self.spec.setup,
                 ScenarioSetup::CustomWorld {
@@ -957,6 +1039,7 @@ pub struct RoomEvaluationOutcome {
 pub(super) struct RoomRun {
     observed_pre: Option<serde_json::Value>,
     record_visibility: bool,
+    record_pressure_gates: bool,
     flat: Option<super::flat_fixture::Opened>,
     observed_props: Vec<(String, WorldEntityId)>,
     interval_observations: Vec<serde_json::Value>,
@@ -1086,6 +1169,10 @@ impl RoomRun {
             if !applied.is_empty() {
                 observation["world_events"] = serde_json::json!(applied);
             }
+            if self.record_pressure_gates {
+                observation["pressure_gates"] =
+                    serde_json::json!(world.pressure_gates().collect::<Vec<_>>());
+            }
             observation["player_utterances"] = serde_json::json!(world
                 .audible_utterances()
                 .iter()
@@ -1133,9 +1220,18 @@ impl RoomRun {
             .unwrap_or(&[]);
         if let Some(before) = self.observed_pre.take() {
             let world = &self.room.world;
-            let after =
+            let mut after =
                 super::flat_fixture::observe(world, self.room.actor, true, &self.observed_props)
                     .map_err(Error::request)?;
+            if self.record_pressure_gates {
+                after["pressure_gates"] =
+                    serde_json::json!(world.pressure_gates().collect::<Vec<_>>());
+                after["object_nutrition"] = serde_json::json!(self
+                    .observed_props
+                    .iter()
+                    .filter_map(|(_, id)| world.entity(*id).map(|o| (o.id, o.nutrition)))
+                    .collect::<Vec<_>>());
+            }
             let selection = evidence
                 .candidates
                 .iter()

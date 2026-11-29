@@ -1427,6 +1427,7 @@ pub enum WorldObjectKind {
     Token,
     Ball,
     ActivityToy,
+    PressurePlate,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1470,7 +1471,7 @@ impl WorldObject {
             WorldObjectKind::Agent => AffordanceBits::SOCIAL_AGENT,
             WorldObjectKind::Food => AffordanceBits::FOOD,
             WorldObjectKind::Hazard => AffordanceBits::HAZARD,
-            WorldObjectKind::Obstacle => AffordanceBits::RESOURCE,
+            WorldObjectKind::Obstacle | WorldObjectKind::PressurePlate => AffordanceBits::RESOURCE,
             WorldObjectKind::Ball | WorldObjectKind::ActivityToy => AffordanceBits::RESOURCE,
             WorldObjectKind::Token => {
                 let mut affordances = AffordanceBits::GLYPH_OR_WRITING;
@@ -2030,6 +2031,7 @@ pub struct HeadlessWorld {
     last_familiarity: BTreeMap<u64, PlayerFamiliarity>,
     player_hold: Option<player_hand::PlayerHold>,
     toy_rolls: BTreeMap<u64, [f32; 2]>,
+    pressure_gates: BTreeMap<u64, PressureGate>,
     last_chime_strike: Option<(Tick, WorldEntityId)>,
     tracked_objects: TrackedObjectRegistry,
     habitats: HabitatAuthority,
@@ -2047,6 +2049,10 @@ pub use thermal_contact_candidate::ThermalContactCandidate;
 
 mod hands;
 pub use hands::{ActionPhase, GripTransfer, GripTransferKind};
+mod pressure_gates;
+pub use pressure_gates::{PressureGate, PressureGateActivation};
+mod food_consequences;
+pub use food_consequences::FoodConsequence;
 mod local_steering;
 mod mating_reach;
 pub use local_steering::LocalSteeringState;
@@ -2211,6 +2217,7 @@ impl HeadlessWorld {
                     .all(|(dx, dz)| surface.height(p.x + dx, p.z + dz) == Some(0.0))
         };
         if self.terrain.is_some()
+            || !self.pressure_gates.is_empty()
             || terrain.water_level().is_some()
             || self.objects.values().any(|o| {
                 !compatible(o.position, o.radius)
@@ -2282,7 +2289,7 @@ impl HeadlessWorld {
         origin: Vec3f,
     ) -> Result<(), ScaffoldContractError> {
         origin.validate()?;
-        if self.tick != Tick::ZERO || self.terrain.is_some() {
+        if self.tick != Tick::ZERO || self.terrain.is_some() || !self.pressure_gates.is_empty() {
             return Err(ScaffoldContractError::InvalidId);
         }
         let surface = terrain.surface();
@@ -2355,6 +2362,7 @@ impl HeadlessWorld {
             last_familiarity: BTreeMap::new(),
             player_hold: None,
             toy_rolls: BTreeMap::new(),
+            pressure_gates: BTreeMap::new(),
             last_chime_strike: None,
             tracked_objects: TrackedObjectRegistry::new(
                 seed,
@@ -3142,6 +3150,7 @@ impl HeadlessWorld {
 
         candidate.advance_autonomous_critters();
         candidate.advance_toy_rolls();
+        candidate.advance_pressure_gates();
         candidate.speech.retire_expired(candidate.tick);
         let _ = candidate.advance_ecology();
         Ok(next_tick)
@@ -3655,6 +3664,13 @@ impl HeadlessWorld {
                 write_f32_bits(&mut digest, x);
                 write_f32_bits(&mut digest, z);
             }
+        }
+        if !self.pressure_gates.is_empty() {
+            digest.write_bytes(b"pressure-gates-v1");
+            digest.write_bytes(
+                &serde_json::to_vec(&self.pressure_gates)
+                    .map_err(|_| ScaffoldContractError::InvalidId)?,
+            );
         }
         for object in self.objects.values() {
             write_world_object_signature(&mut digest, object)?;
@@ -4285,6 +4301,7 @@ impl HeadlessWorld {
             .remove(&id.raw())
             .ok_or(ScaffoldContractError::InvalidId)?;
         self.toy_rolls.remove(&id.raw());
+        self.detach_pressure_gate_for(id);
         self.labels.remove(&object.label);
         self.last_touched_entities.retain(|touched| *touched != id);
         if self
@@ -4344,6 +4361,7 @@ impl HeadlessWorld {
         object.grounded_physical.velocity = displacement;
         object.position = position;
         self.toy_rolls.remove(&id.raw());
+        self.detach_pressure_gate_for(id);
         if let Some(carrier) = carrier {
             self.sync_carried_pose(carrier)?;
         }
@@ -4533,6 +4551,7 @@ impl HeadlessWorld {
             ingestion_observations: self.ingestion_observations.clone(),
             player_hold: self.player_hold.clone(),
             toy_rolls: self.toy_rolls.clone(),
+            pressure_gates: self.pressure_gates.clone(),
             last_creature_utterance_ticks: self
                 .last_creature_utterance_ticks
                 .iter()
@@ -4640,6 +4659,7 @@ impl HeadlessWorld {
             return Err(ScaffoldContractError::InvalidId);
         }
         state.validate_toy_rolls()?;
+        state.validate_pressure_gates(terrain.as_ref())?;
         let mut cooldown_organisms = std::collections::BTreeSet::new();
         for (organism, tick) in &state.last_creature_utterance_ticks {
             organism.validate()?;
@@ -4721,6 +4741,7 @@ impl HeadlessWorld {
             last_familiarity: state.last_familiarity.clone(),
             player_hold: state.player_hold.clone(),
             toy_rolls: state.toy_rolls.clone(),
+            pressure_gates: state.pressure_gates.clone(),
             last_chime_strike: None,
             last_creature_utterance_ticks: state
                 .last_creature_utterance_ticks
@@ -5731,7 +5752,9 @@ impl HeadlessWorld {
                         HEADLESS_CONTACT_RADIUS * 2.0,
                     ));
                 }
-                WorldObjectKind::Ball | WorldObjectKind::ActivityToy => {
+                WorldObjectKind::Ball
+                | WorldObjectKind::ActivityToy
+                | WorldObjectKind::PressurePlate => {
                     visual[2] = visual[2].max(salience);
                 }
                 WorldObjectKind::Obstacle => {
@@ -8351,6 +8374,7 @@ fn write_world_object_signature(
         WorldObjectKind::Token => 4,
         WorldObjectKind::Ball => 5,
         WorldObjectKind::ActivityToy => 6,
+        WorldObjectKind::PressurePlate => 7,
     });
     write_optional_u64(digest, object.organism_id.map(OrganismId::raw));
     write_vec3_bits(digest, object.position);
@@ -8584,6 +8608,24 @@ impl HeadlessScenarioBuilder {
     pub fn toy(mut self, label: &str, position: Vec3f, movable: bool) -> Self {
         if self.error.is_none() {
             if let Err(error) = self.world.spawn_toy(label, position, movable) {
+                self.error = Some(error);
+            }
+        }
+        self
+    }
+
+    pub fn pressure_plate(mut self, label: &str, position: Vec3f, radius: f32) -> Self {
+        if self.error.is_none() {
+            if let Err(error) = self.world.editor_spawn_object(WorldEditorSpawnSpec {
+                label: label.to_owned(),
+                kind: WorldObjectKind::PressurePlate,
+                organism_id: None,
+                position,
+                radius,
+                nutrition: 0.0,
+                hazard_pain: 0.0,
+                token_id: None,
+            }) {
                 self.error = Some(error);
             }
         }

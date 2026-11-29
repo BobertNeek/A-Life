@@ -7,7 +7,7 @@ use crate::hot_weight_workbench::{
     scenario::{MovePropSpec, ScenarioSpawnPropSpec, ScheduledUtteranceSpec},
 };
 use alife_core::{LanguageTokenId, OrganismId, WorldEntityId};
-use alife_world::{HeadlessWorld, WorldEditorSpawnSpec, WorldObjectKind};
+use alife_world::{FoodConsequence, HeadlessWorld, WorldEditorSpawnSpec, WorldObjectKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -34,6 +34,23 @@ struct Stage {
     rolling_ball: Option<(String, [f32; 2])>,
     #[serde(default)]
     timed_moves: Vec<(u16, MovePropSpec)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    food_reversals: Vec<FoodReversal>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FoodReversal {
+    offset: u16,
+    changes: Vec<FoodContent>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FoodContent {
+    label: String,
+    nutrition: f32,
+    ingestion_pain: f32,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -100,6 +117,7 @@ impl StageObserver for Recorder {
             || self.stage.observe_labels.len() > 4
             || self.stage.utterances.len() > 8
             || self.stage.timed_moves.len() > 16
+            || self.stage.food_reversals.len() > 16
         {
             return Err("stage exceeds fixture bounds".into());
         }
@@ -160,6 +178,29 @@ impl StageObserver for Recorder {
         } // A GPU poll may leave biological time unchanged.
         let actor = self.actor.ok_or("stage was not opened")?;
         let tick = world.tick().raw();
+        let mut changed_food = Vec::new();
+        for reversal in &self.stage.food_reversals {
+            if tick - self.start == u64::from(reversal.offset) {
+                let changes = reversal
+                    .changes
+                    .iter()
+                    .map(|food| {
+                        if !self.stage.observe_labels.contains(&food.label) {
+                            return Err("food reversal requires an observed object".into());
+                        }
+                        Ok(FoodConsequence {
+                            object: resolve(world, &food.label)?,
+                            nutrition: food.nutrition,
+                            ingestion_pain: food.ingestion_pain,
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                changed_food.extend(changes);
+            }
+        }
+        if !changed_food.is_empty() {
+            world.editor_set_food_consequences(&changed_food)?;
+        }
         for (offset, p) in &self.stage.timed_moves {
             if tick - self.start == u64::from(*offset) {
                 let id = resolve(world, &p.label)?;
@@ -193,6 +234,9 @@ impl StageObserver for Recorder {
             }
         }
         let mut frame = frame(world, actor, false, &self.labels)?;
+        if !changed_food.is_empty() {
+            frame["food_reversal"] = json!(changed_food);
+        }
         frame["player_utterances"] = json!(world
             .audible_utterances()
             .iter()
