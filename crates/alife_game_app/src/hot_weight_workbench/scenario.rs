@@ -1077,6 +1077,8 @@ impl RoomRun {
                 decision_index: self.records.len(),
                 world_tick: DecimalU64(evidence.tick),
                 active_activation_side: activation.active_side,
+                brain_atp_q16: evidence.brain_atp_q16,
+                microsteps: evidence.microsteps,
                 active_weight_bank: activation.weight_bank,
                 active_weight_generation: DecimalU64(activation.weight_generation),
                 transport_dispatch_generation: DecimalU64(activation.dispatch_generation),

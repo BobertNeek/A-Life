@@ -980,6 +980,21 @@ impl GpuClosedLoopBackend {
         Ok(())
     }
 
+    /// Uses the awake organism's biochemical work budget on a cloned slot.
+    pub fn prepare_workbench_biochemical_tick(
+        &mut self,
+        handle: GpuBrainHandle,
+        world_tick: Tick,
+        development: &alife_core::DevelopmentState,
+        parameters: &alife_core::PlasticityGenomeParameters,
+        brain_atp: f32,
+    ) -> Result<(), WorkbenchGpuError> {
+        self.clone_resident(handle)?;
+        self.set_developmental_plasticity_internal(handle, development, parameters)?;
+        self.bind_canonical_brain_atp(handle, world_tick.raw(), brain_atp)?;
+        Ok(())
+    }
+
     pub fn tick_workbench_batch(
         &mut self,
         rows: &[WorkbenchTickInput<'_>],

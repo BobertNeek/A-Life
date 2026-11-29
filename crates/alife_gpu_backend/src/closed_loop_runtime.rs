@@ -3950,6 +3950,15 @@ impl GpuClosedLoopBackend {
         canonical_brain_atp: f32,
     ) -> Result<u32, ScaffoldContractError> {
         self.require_production()?;
+        self.bind_canonical_brain_atp(handle, world_tick, canonical_brain_atp)
+    }
+
+    fn bind_canonical_brain_atp(
+        &mut self,
+        handle: GpuBrainHandle,
+        world_tick: u64,
+        canonical_brain_atp: f32,
+    ) -> Result<u32, ScaffoldContractError> {
         self.ensure_ready()?;
         self.validate_handle_backend(handle)?;
         if !canonical_brain_atp.is_finite() {

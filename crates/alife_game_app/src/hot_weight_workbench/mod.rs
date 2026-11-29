@@ -307,12 +307,16 @@ pub struct CaptureCutArgs {
     pub pre_step_ticks: Option<usize>,
     pub pre_step_plasticity: Option<WorkbenchPlasticity>,
     pub controlled_gpu_time_ns: Option<DecimalU64>,
+    /// Bind native body chemistry each awake tick instead of continuous-wake recovery.
+    #[serde(default)]
+    pub biochemical_atp: bool,
 }
 
 #[derive(Debug, Serialize)]
 pub struct CaptureCutResult {
     pub cut_id: String,
     pub captured_at_revision: DecimalU64,
+    pub biochemical_atp: bool,
     pub room_count: usize,
     pub room_ticks: BTreeMap<String, DecimalU64>,
     pub pin_eligible: bool,
@@ -339,6 +343,8 @@ struct ActivationTrace {
     decision_index: usize,
     world_tick: DecimalU64,
     active_activation_side: u8,
+    brain_atp_q16: u32,
+    microsteps: u8,
     active_weight_bank: u8,
     active_weight_generation: DecimalU64,
     transport_dispatch_generation: DecimalU64,
@@ -709,9 +715,11 @@ impl HotWeightWorkbench {
                 return Err(Error::request("room IDs must be unique and 1 to 128 bytes")
                     .room(&spec.room_id));
             }
+            let mut room = session.base_room.clone();
+            room.biochemical_atp = args.biochemical_atp;
             rooms.push(scenario::RoomCut::new(
                 spec,
-                session.base_room.clone(),
+                room,
                 session.base_cut.clone(),
                 &session.current.phenotype,
                 ticks,
@@ -798,6 +806,7 @@ impl HotWeightWorkbench {
         }
         let result = CaptureCutResult {
             cut_id: args.cut_id.clone(),
+            biochemical_atp: args.biochemical_atp,
             captured_at_revision: DecimalU64(cut.revision),
             room_count: cut.rooms.len(),
             room_ticks: cut

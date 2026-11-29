@@ -18,6 +18,7 @@ pub(crate) struct WorkbenchRoom {
     memory: MemorySidecarState,
     topology: TopologySidecar,
     pub private_prior_resume: Option<Vec<u8>>,
+    pub biochemical_atp: bool,
 }
 
 pub(crate) struct DecisionEvidenceRow {
@@ -26,6 +27,8 @@ pub(crate) struct DecisionEvidenceRow {
     pub candidates: Vec<alife_core::ActionCandidate>,
     pub patch: ExperiencePatch,
     pub activation: Option<alife_gpu_backend::WorkbenchActivation>,
+    pub brain_atp_q16: u32,
+    pub microsteps: u8,
 }
 
 impl GpuLiveBrainRuntime {
@@ -86,6 +89,7 @@ impl GpuLiveBrainRuntime {
             .flatten();
         let room = WorkbenchRoom {
             private_prior_resume,
+            biochemical_atp: false,
             world: self.world.clone(),
             actor,
             sampling: self.training_sampling.ok_or("training sampler missing")?,
@@ -138,8 +142,16 @@ impl GpuLiveBrainRuntime {
             return Err("cold verification did not execute exactly one decision".into());
         }
         let step = steps.pop().expect("one decision checked");
+        let [work] = self.last_activity_work_receipts() else {
+            return Err("cold verification requires a single native work receipt".into());
+        };
+        if work.tick != step.frame.tick().raw() {
+            return Err("cold verification work tick differs from the decision".into());
+        }
         Ok(DecisionEvidenceRow {
             tick: step.frame.tick().raw(),
+            brain_atp_q16: work.atp_before_q16,
+            microsteps: u8::try_from(work.counters.microsteps)?,
             candidates: step.frame.candidates().to_vec(),
             behavior: step.behavior,
             patch: step.patch,
@@ -234,12 +246,23 @@ impl WorkbenchRoom {
             .get_mut(&self.actor.raw())
             .ok_or("resident missing")?;
         synchronize_resident_from_record(resident, record, tick)?;
-        backend.prepare_workbench_world_tick(
-            handle,
-            tick,
-            &resident.development,
-            resident.compiler_inputs.genome().plasticity_parameters(),
-        )?;
+        let parameters = resident.compiler_inputs.genome().plasticity_parameters();
+        if self.biochemical_atp {
+            backend.prepare_workbench_biochemical_tick(
+                handle,
+                tick,
+                &resident.development,
+                parameters,
+                record.biochemistry().homeostasis.drives.brain_atp,
+            )?;
+        } else {
+            backend.prepare_workbench_world_tick(
+                handle,
+                tick,
+                &resident.development,
+                parameters,
+            )?;
+        }
         let neural_receptors = record
             .biochemistry()
             .neural_receptor_frame(record.phenotype())?;
@@ -305,6 +328,8 @@ impl WorkbenchRoom {
             .clone()
             .ok_or("GPU sampler evidence missing")?;
         let candidates = prepared.frame.candidates().to_vec();
+        let brain_atp_q16 = tick.pressure.brain_atp_fraction_q16;
+        let microsteps = tick.throttle.microsteps;
         let row = GpuLiveBrainRuntime::prepare_selection_core(
             &self.residents,
             backend.hardware_receipt().generation,
@@ -346,6 +371,8 @@ impl WorkbenchRoom {
             candidates,
             patch: sealed.patch,
             activation: None,
+            brain_atp_q16,
+            microsteps,
         })
     }
 

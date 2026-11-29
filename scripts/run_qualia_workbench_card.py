@@ -88,6 +88,8 @@ def main():
     for flag in ("binary","checkpoint","card","output"):
         parser.add_argument("--"+flag, type=Path, required=True)
     parser.add_argument("--recipe", type=Path)
+    parser.add_argument("--biochemical-atp", action="store_true",
+                        help="Use the saved creature's biochemical ATP budget on each awake tick.")
     args = parser.parse_args()
     cases = load_card(args.card)
     args.output.mkdir(parents=True,exist_ok=False)
@@ -98,11 +100,14 @@ def main():
                         max_parallel_slots=len(cases),max_vram_snapshot_cache_bytes="536870912")
         if source["source_sha256"] != source_hash:
             raise ValueError("Workbench source identity differs")
-        cut = c.call("capture_cut",cut_id="card",suite=room_specs(cases),controlled_gpu_time_ns="0")
+        budget = {"biochemical_atp": True} if args.biochemical_atp else {}
+        cut = c.call("capture_cut",cut_id="card",suite=room_specs(cases),controlled_gpu_time_ns="0",**budget)
+        if bool(cut.get("biochemical_atp", False)) != args.biochemical_atp:
+            raise ValueError("Workbench cut used a different ATP policy")
         differences = opening_differences(cases,cut)
         report = dict(qualification="detached physical Workbench research",binary_sha256=sha256(args.binary),
                       card_sha256=CARD_SHA256,source_sha256=source_hash,hardware=source["hardware"],
-                      opening_differences=differences,arms={})
+                      biochemical_atp=args.biochemical_atp,opening_differences=differences,arms={})
         if differences:
             raise ValueError(f"Published scene opening mismatch in {differences}")
         prior = {}
