@@ -50,12 +50,19 @@ def main():
     scope = p.add_mutually_exclusive_group()
     scope.add_argument("--cases", nargs="+", choices=sorted(cases))
     scope.add_argument(
-        "--all-runnable", action="store_true", help="include the advanced disclosed cases"
+        "--all-runnable",
+        action="store_true",
+        help="include the advanced disclosed cases",
     )
     p.add_argument("--seeds", nargs="+", type=int, choices=[11, 29], default=[11, 29])
+    p.add_argument(
+        "--recorded-prior-bank", type=Path, help="frozen development bank for dev-prior"
+    )
     p.add_argument("--slots", type=int, default=4)
     args = p.parse_args()
     args.cases = args.cases or (list(cases) if args.all_runnable else default_cases)
+    if args.recorded_prior_bank is not None and "dev-prior" not in args.cases:
+        p.error("--recorded-prior-bank requires dev-prior in the selected cases")
     if args.mode == "run" and not args.bin_dir:
         p.error("--bin-dir required to run")
     if (
@@ -69,6 +76,7 @@ def main():
     index = {}
     errors = {}
     for case in args.cases:
+        bank = args.recorded_prior_bank if case == "dev-prior" else None
         case_dir = args.output / case
         case_dir.mkdir()
         directory = case_dir / "designs"
@@ -77,9 +85,19 @@ def main():
         for seed in args.seeds:
             if case in EPISODE_ARMS:
                 plans = {}
-                for side, reverse, arm in product((1, -1), (False, True), EPISODE_ARMS[case]):
+                for side, reverse, arm in product(
+                    (1, -1), (False, True), EPISODE_ARMS[case]
+                ):
                     key = f"{case}-{seed}-{side}-{int(reverse)}-{arm}"
-                    phases, design = episode(actor, case, arm, seed, side, reverse)
+                    phases, design = episode(
+                        actor,
+                        case,
+                        arm,
+                        seed,
+                        side,
+                        reverse,
+                        "recorded" if bank is not None else "local",
+                    )
                     plans[key] = dict(phases=phases, design=design)
                 total += len(plans)
                 save(directory / f"{seed}.json", plans)
@@ -96,7 +114,9 @@ def main():
             },
         )
         if args.mode == "run":
-            binary = "qualia_v3_stage" if case in EPISODE_ARMS else "hot_weight_workbench"
+            binary = (
+                "qualia_v3_stage" if case in EPISODE_ARMS else "hot_weight_workbench"
+            )
             program = (
                 "run_qualia_v3_episodes.py"
                 if case in EPISODE_ARMS
@@ -118,6 +138,8 @@ def main():
             ]
             if case in VARIANTS or case in ADVANCED_ROOM_VARIANTS:
                 cmd += ["--slots", str(args.slots)]
+            if bank is not None:
+                cmd += ["--recorded-prior-bank", bank]
             with (case_dir / "run.log").open("x") as log:
                 code = subprocess.run(
                     cmd, stdout=log, stderr=subprocess.STDOUT

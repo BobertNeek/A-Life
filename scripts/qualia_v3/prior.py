@@ -1,4 +1,4 @@
-"""Paired replay with the ordinary local semantic service enabled or dormant."""
+"""Paired replay with the local provider or a frozen development bank."""
 
 from .observe import approach_indices
 from .scenes import Scene, crossed_candidate_pair
@@ -7,7 +7,7 @@ PRIOR_ARMS = ("off", "on", "quiet")
 PHASES = ("food", "locomotion", "semantic")
 
 
-def prior_episode(actor, arm, seed, side, reverse):
+def prior_episode(actor, arm, seed, side, reverse, prior_backend="local"):
     phases, targets = [], {}
     for phase in PHASES:
         scene = Scene(actor, side, reverse)
@@ -28,8 +28,11 @@ def prior_episode(actor, arm, seed, side, reverse):
         setup = scene.setup()
         recipe = {k: setup[k] for k in ("spawn_props", "observe_labels", "utterances")}
         recipe["observe_cognition"] = True
-        recipe["local_semantic_prior"] = arm != "off"
-        if phase == "semantic":
+        if prior_backend == "recorded":
+            recipe["recorded_semantic_prior"] = arm != "off"
+        else:
+            recipe["local_semantic_prior"] = arm != "off"
+        if phase == "semantic" and prior_backend == "local":
             recipe["real_time_cadence"] = True
         phases.append((phase, 256, recipe))
         targets[phase] = dict(food=target, toy=scene.roles["toy"])
@@ -37,11 +40,13 @@ def prior_episode(actor, arm, seed, side, reverse):
         owner=actor["organism_id"],
         targets=targets,
         reopen_from={phase: "source" for phase in PHASES},
+        prior_backend=prior_backend,
     )
 
 
 def measure_prior(arm, design, stages, receipts):
     issues, facts = [], {}
+    backend = design.get("prior_backend", "local")
     for phase in PHASES:
         frames = stages.get(phase)
         if not frames:
@@ -49,12 +54,20 @@ def measure_prior(arm, design, stages, receipts):
             continue
         receipt = receipts[phase]
         metrics = receipt.get("prior_metrics") or {}
-        local = arm != "off"
-        if local and (
-            metrics.get("backend") != "local" or receipt.get("prior_mode") != "local"
+        enabled = arm != "off"
+        if enabled and (
+            metrics.get("backend") != backend or receipt.get("prior_mode") != backend
         ):
-            issues.append("requested local production provider did not open")
-        if not local and (
+            issues.append(f"requested {backend} provider did not open")
+        if (
+            enabled
+            and backend == "recorded"
+            and (not metrics.get("recorded_bank_digest") or metrics.get("requests", 0))
+        ):
+            issues.append(
+                "recorded stage lacks a validated bank or made a live request"
+            )
+        if not enabled and (
             not receipt["prior_remained_off"] or metrics.get("requests", 0)
         ):
             issues.append("the off arm had prior service activity")
@@ -129,10 +142,12 @@ def measure_prior(arm, design, stages, receipts):
                 issues.append("quiet semantic arm heard a player cue")
             if arm != "quiet" and not heard:
                 issues.append("semantic opening lacked audible cue provenance")
-            if arm == "on" and not metrics.get("requests"):
+            if arm == "on" and backend == "local" and not metrics.get("requests"):
                 issues.append(
                     "semantic probe did not reach an eligible live service request"
                 )
+            if arm == "on" and backend == "recorded" and not metrics.get("cache_hits"):
+                issues.append("semantic probe had no usable exact-context bank match")
         reached = min_food_clearance <= 0.60 and any(
             role == "food" for _, role in approaches
         )
@@ -154,16 +169,35 @@ def measure_prior(arm, design, stages, receipts):
             provider=metrics.get("provider_identity"),
             model=metrics.get("model"),
             model_sha256=metrics.get("model_sha256"),
+            recorded_bank_digest=metrics.get("recorded_bank_digest"),
+            cache_hits=metrics.get("cache_hits", 0),
             requests=metrics.get("requests", 0),
             replies=metrics.get("validated_provider_replies", 0),
             provider_failures=metrics.get("provider_failures", []),
             encoded_deliveries=encoded,
         )
-    return dict(unresolved=sorted(set(issues)), phases=facts, official_points=None)
+    return dict(
+        unresolved=sorted(set(issues)),
+        phases=facts,
+        prior_backend=backend,
+        official_points=None,
+    )
 
 
 def paired_prior(arms):
     issues = {issue for a in arms.values() for issue in a["unresolved"]}
+    backends = {a.get("prior_backend", "local") for a in arms.values()}
+    if len(backends) != 1:
+        issues.add("mixed live and recorded prior cells")
+    if backends == {"recorded"}:
+        banks = {
+            trial.get("recorded_bank_digest")
+            for (*_, arm), result in arms.items()
+            if arm != "off"
+            for trial in result["phases"].values()
+        }
+        if len(banks) != 1 or None in banks:
+            issues.add("recorded prior cells did not share one validated bank")
     if any(set(a["phases"]) != set(PHASES) for a in arms.values()):
         return dict(unresolved=sorted(issues), official_points=None)
     modes = {arm: [] for arm in PRIOR_ARMS}
@@ -197,12 +231,16 @@ def paired_prior(arms):
     # affordance followed by a meal alone cannot identify a rejected hint.
     return dict(
         unresolved=sorted(issues),
+        prior_backend=next(iter(backends)) if len(backends) == 1 else None,
         off_core_food=off_food,
         off_core_locomotion=off_motion,
         on_core_food=on_food,
         on_core_locomotion=on_motion,
         off_minus_on_core_fraction=delta,
         semantic_requests=sum(p["semantic"]["requests"] for p in modes["on"]),
+        semantic_cache_hits=sum(
+            p["semantic"].get("cache_hits", 0) for p in modes["on"]
+        ),
         semantic_encoded_deliveries=sum(
             len(p["semantic"]["encoded_deliveries"]) for p in modes["on"]
         ),

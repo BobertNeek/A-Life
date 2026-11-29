@@ -48,6 +48,8 @@ struct Stage {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     local_semantic_prior: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    recorded_semantic_prior: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     real_time_cadence: bool,
 }
 
@@ -126,8 +128,12 @@ fn frame(
 }
 
 impl StageObserver for Recorder {
-    fn local_semantic_prior(&self) -> bool {
-        self.stage.local_semantic_prior
+    fn semantic_prior_backend(&self) -> Option<&'static str> {
+        if self.stage.recorded_semantic_prior {
+            Some("recorded")
+        } else {
+            self.stage.local_semantic_prior.then_some("local")
+        }
     }
 
     fn real_time_cadence(&self) -> bool {
@@ -508,6 +514,9 @@ impl Recorder {
 
 pub fn run_qualia_stage(source: &Path, output: &Path, bytes: &[u8]) -> Result<Value> {
     let request: Request = serde_json::from_slice(bytes)?;
+    if request.stage.local_semantic_prior && request.stage.recorded_semantic_prior {
+        return Err("a stage must select one semantic prior backend".into());
+    }
     if request.retention.direct_weights.is_some() || request.retention.max_decisions == 0 {
         return Err("a v3 stage requires committed input weights and a positive horizon".into());
     }

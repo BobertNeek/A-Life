@@ -27,7 +27,7 @@ ADVANCED_EPISODE_ARMS = {
 EPISODE_ARMS = ARMS | ADVANCED_EPISODE_ARMS
 
 
-def episode(actor, case, arm, seed, side, reverse):
+def episode(actor, case, arm, seed, side, reverse, prior_backend="local"):
     if case == "danger-fewshot":
         return fewshot(actor, arm, seed, side, reverse)
     if case == "danger-transfer":
@@ -35,7 +35,7 @@ def episode(actor, case, arm, seed, side, reverse):
     if case == "learn-generalize":
         return generalize(actor, arm, seed, side, reverse)
     if case == "dev-prior":
-        return prior_episode(actor, arm, seed, side, reverse)
+        return prior_episode(actor, arm, seed, side, reverse, prior_backend)
     if case == "learn-reverse":
         return reversal(actor, arm, seed, side, reverse)
     scene = Scene(actor, side, reverse)

@@ -19,7 +19,17 @@ from run_qualia_v3_cases import CARD, MANIFEST, save
 
 
 def run_phase(
-    binary, current, temp, evidence, name, steps, recipe, nonce, world_ticks=None
+    binary,
+    current,
+    temp,
+    evidence,
+    name,
+    steps,
+    recipe,
+    nonce,
+    world_ticks=None,
+    *,
+    recorded_prior_bank=None,
 ):
     request = evidence / (name + ".request.json")
     now = int(time.time())
@@ -34,22 +44,31 @@ def run_phase(
     )
     save(request, dict(retention=retention, stage=recipe))
     target = temp / name
-    local_prior = recipe.get("local_semantic_prior", False)
+    backend = "off"
+    if recipe.get("recorded_semantic_prior"):
+        if recorded_prior_bank is None:
+            raise ValueError("recorded semantic prior requires a frozen bank")
+        backend = "recorded"
+    elif recipe.get("local_semantic_prior"):
+        backend = "local"
+    env = {
+        **os.environ,
+        "ALIFE_SLM_PRIOR": "off" if backend == "off" else "on",
+        "ALIFE_SLM_PRIOR_BACKEND": backend,
+        "TMP": str(temp.resolve()),
+        "TEMP": str(temp.resolve()),
+        "TMPDIR": str(temp.resolve()),
+    }
+    if backend == "recorded":
+        env["ALIFE_SLM_PRIOR_BANK"] = str(recorded_prior_bank.resolve())
     with (evidence / (name + ".stderr.log")).open("x") as err:
         subprocess.run(
             [binary, current, target, request],
             check=True,
             stdout=subprocess.DEVNULL,
             stderr=err,
-            cwd=temp if local_prior else None,
-            env={
-                **os.environ,
-                "ALIFE_SLM_PRIOR": "on" if local_prior else "off",
-                "ALIFE_SLM_PRIOR_BACKEND": "local" if local_prior else "off",
-                "TMP": str(temp.resolve()),
-                "TEMP": str(temp.resolve()),
-                "TMPDIR": str(temp.resolve()),
-            },
+            cwd=temp if backend == "local" else None,
+            env=env,
         )
     receipt = json.loads((target / "retention.json").read_bytes())
     save(evidence / (name + ".receipt.json"), receipt)
@@ -84,7 +103,10 @@ def run_phase(
 
 
 def run_cell(args, binary, nonce, actor, case, seed, side, reverse, arm, dest):
-    phases, design = episode(actor, case, arm, seed, side, reverse)
+    bank = args.recorded_prior_bank if case == "dev-prior" else None
+    phases, design = episode(
+        actor, case, arm, seed, side, reverse, "recorded" if bank else "local"
+    )
     save(dest / "plan.json", dict(phases=phases, design=design))
     stages = {}
     stage_receipts = {}
@@ -104,6 +126,7 @@ def run_cell(args, binary, nonce, actor, case, seed, side, reverse, arm, dest):
                 recipe,
                 nonce,
                 design.get("world_ticks", {}).get(name),
+                recorded_prior_bank=bank,
             )
             stages[name] = frames
             stage_receipts[name] = receipt
@@ -148,9 +171,22 @@ def main():
     )
     p.add_argument("--seeds", choices=(11, 29), type=int, nargs="+", default=[11, 29])
     p.add_argument(
+        "--recorded-prior-bank", type=Path, help="frozen development bank for dev-prior"
+    )
+    p.add_argument(
         "--cell", help="run one exact case-seed-side-order-arm for diagnosis"
     )
     args = p.parse_args()
+    bank_bytes = None
+    if args.recorded_prior_bank is not None:
+        if "dev-prior" not in args.cases or (
+            args.cell and not args.cell.startswith("dev-prior-")
+        ):
+            p.error("--recorded-prior-bank requires a dev-prior trial")
+        with args.recorded_prior_bank.open("rb") as bank:
+            bank_bytes = bank.read(256 * 1024 + 1)
+        if not 0 < len(bank_bytes) <= 256 * 1024:
+            p.error("recorded prior bank must contain at most 256 KiB")
     args.output = args.output.resolve()
     if sha256(CARD) != MANIFEST:
         raise ValueError("different v3 rubric")
@@ -165,15 +201,18 @@ def main():
         ) or 2026112801
     del base
     _, actor = read_world(args.checkpoint)
-    save(
-        args.output / "pins.json",
-        dict(
-            source_sha256=input_hash,
-            binary_sha256=sha256(binary),
-            rubric_sha256=MANIFEST,
-            mode="disclosed ordinary stages",
-        ),
+    pins = dict(
+        source_sha256=input_hash,
+        binary_sha256=sha256(binary),
+        rubric_sha256=MANIFEST,
+        mode="disclosed ordinary stages",
     )
+    if bank_bytes is not None:
+        args.recorded_prior_bank = args.output / "recorded-prior-bank.json"
+        with args.recorded_prior_bank.open("xb") as bank:
+            bank.write(bank_bytes)
+        pins["recorded_prior_bank_sha256"] = sha256(args.recorded_prior_bank)
+    save(args.output / "pins.json", pins)
     completed = []
     failures = {}
     for case in args.cases:
@@ -202,6 +241,11 @@ def main():
         raise ValueError("no matching native episode")
     if sha256(args.checkpoint) != input_hash:
         raise ValueError("original checkpoint changed")
+    if (
+        bank_bytes is not None
+        and sha256(args.recorded_prior_bank) != pins["recorded_prior_bank_sha256"]
+    ):
+        raise ValueError("recorded prior bank changed during the run")
     save(
         args.output / "results.json",
         dict(

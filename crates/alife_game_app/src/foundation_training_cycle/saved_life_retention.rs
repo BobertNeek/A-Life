@@ -321,7 +321,7 @@ pub fn evaluate_saved_life_retention(
 }
 
 pub(crate) trait StageObserver {
-    fn local_semantic_prior(&self) -> bool;
+    fn semantic_prior_backend(&self) -> Option<&'static str>;
     fn real_time_cadence(&self) -> bool;
     fn open(
         &mut self,
@@ -344,18 +344,18 @@ pub(crate) fn evaluate_with_observer(
     mut observer: Option<&mut dyn StageObserver>,
 ) -> Result<serde_json::Value> {
     request.validate(now()?)?;
-    let local_prior = observer
+    let prior_backend = observer
         .as_deref()
-        .is_some_and(StageObserver::local_semantic_prior);
+        .and_then(StageObserver::semantic_prior_backend);
     let real_time_cadence = observer
         .as_deref()
         .is_some_and(StageObserver::real_time_cadence);
     let tick_duration = Duration::from_secs(1) / alife_world::WORLD_TICKS_PER_SECOND;
     let backend_mode = std::env::var("ALIFE_SLM_PRIOR_BACKEND").ok();
     let disabled = std::env::var("ALIFE_SLM_PRIOR").ok().as_deref() == Some("off");
-    if local_prior {
-        if disabled || backend_mode.as_deref() != Some("local") {
-            return Err("local semantic probe requires ALIFE_SLM_PRIOR_BACKEND=local".into());
+    if let Some(backend) = prior_backend {
+        if disabled || backend_mode.as_deref() != Some(backend) {
+            return Err(format!("semantic probe requires ALIFE_SLM_PRIOR_BACKEND={backend}").into());
         }
     } else if !disabled || backend_mode.as_deref() != Some("off") {
         return Err(
@@ -453,7 +453,7 @@ pub(crate) fn evaluate_with_observer(
     // The frozen observer suspends the provider checkpoint byte for byte. The
     // live arm uses the ordinary provider-aware restore and retains its saved
     // developmental controller when the provider identity changes.
-    let restore = if local_prior {
+    let restore = if prior_backend.is_some() {
         GpuLiveBrainRuntime::restore_foundation_rehearsal
     } else {
         GpuLiveBrainRuntime::restore_foundation_observation
@@ -487,14 +487,20 @@ pub(crate) fn evaluate_with_observer(
     }
     let prior_matches = |runtime: &GpuLiveBrainRuntime| {
         let metrics = runtime.semantic_prior_metrics();
-        if local_prior {
-            metrics.is_some_and(|m| m.backend == "local")
-        } else {
-            prior_off(metrics)
+        match prior_backend {
+            Some("recorded") => metrics.is_some_and(|m| {
+                m.backend == "recorded" && m.recorded_bank_digest.is_some() && m.requests == 0
+            }),
+            Some(backend) => metrics.is_some_and(|m| m.backend == backend),
+            None => prior_off(metrics),
         }
     };
     if !prior_matches(&runtime) {
-        return Err("retention prior differs from the declared stage mode".into());
+        let error = runtime
+            .semantic_prior_metrics()
+            .and_then(|m| m.last_error.as_deref())
+            .unwrap_or("retention prior differs from the declared stage mode");
+        return Err(error.to_owned().into());
     }
     if let Some(edit) = &request.direct_weights {
         let (next, bytes, calibration) = retained_direct_weights::install_and_seal_direct_weights(
@@ -838,8 +844,8 @@ pub(crate) fn evaluate_with_observer(
     receipt["source_unchanged"] = serde_json::json!(unchanged);
     receipt["saved_policy_base_unchanged"] = serde_json::json!(base_unchanged);
     receipt["prior_remained_off"] = serde_json::json!(prior_off(runtime.semantic_prior_metrics()));
-    if local_prior {
-        receipt["prior_mode"] = serde_json::json!("local");
+    if let Some(backend) = prior_backend {
+        receipt["prior_mode"] = serde_json::json!(backend);
     }
     receipt["prior_metrics"] = serde_json::to_value(runtime.semantic_prior_metrics())?;
     receipt["sampling_after"] = serde_json::to_value(runtime.foundation_training_sampling_state())?;

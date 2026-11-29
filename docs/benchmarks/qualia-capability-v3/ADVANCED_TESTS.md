@@ -92,6 +92,14 @@ python scripts/qualia_v3_bench.py run CURRENT.alife-checkpoint prior-run --bin-d
 
 The near meal, locomotion, and misleading EAT BALL probes each start from the same committed Current and sampler. The on and quiet stages opt into the local provider and run with disposable provider caches. The off stage uses the frozen observer's off mode. All semantic arms pace their world ticks at the ordinary 20 Hz cadence. Receipts report model and provider identity, requests, replies, failures, and prior inputs that reached the encoder on a specific native decision. Compare the sealed meals and paid motion in the matching core stages. A failed attempt on the ball and subsequent feeding alone cannot establish that the creature rejected a particular prior association.
 
+For repeatable training and development, export previously captured model responses with the `recorded_prior_bank` example in `alife_semantic`. Keep the model provenance and the context contract from the capture. Set `ALIFE_SLM_PRIOR=on`, `ALIFE_SLM_PRIOR_BACKEND=recorded`, and `ALIFE_SLM_PRIOR_BANK` to the absolute bank path when launching a training run.
+
+```sh
+python scripts/qualia_v3_bench.py run CURRENT.alife-checkpoint prior-replay --bin-dir target/release --cases dev-prior --recorded-prior-bank BANK.json
+```
+
+This development run snapshots the bank, pins its digest, and reports exact-context hits and encoded hints. Unrecorded contexts proceed unaided. Live provider responsiveness still uses the live-service trial above, and recorded replay contributes no official score.
+
 ## Score advanced native packets
 
 A campaign operator captures each case through a qualified native adapter and projects its sealed outcomes into the named numeric measurements. Layout and allocation changes must be independent. Each seed requires original and mirrored layouts, both allocations, and positive, foil and silence groups. Where the rubric names several variants within an arm, capture each variant in that group.
