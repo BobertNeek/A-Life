@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+from contextlib import nullcontext
 from itertools import product
 from pathlib import Path
 
@@ -106,7 +107,19 @@ def run_phase(
     return endpoint, receipt, frames
 
 
-def run_cell(args, binary, nonce, actor, case, seed, side, reverse, arm, dest):
+def run_cell(
+    args,
+    binary,
+    nonce,
+    actor,
+    case,
+    seed,
+    side,
+    reverse,
+    arm,
+    dest,
+    matched_history=None,
+):
     bank = args.recorded_prior_bank if case == "dev-prior" else None
     phases, design = episode(
         actor, case, arm, seed, side, reverse, "recorded" if bank else "local"
@@ -114,8 +127,12 @@ def run_cell(args, binary, nonce, actor, case, seed, side, reverse, arm, dest):
     if case == "dev-selection" and args.selection_intervals is not None:
         phases = phases[: args.selection_intervals]
     if case in POPULATION_CASES:
-        stages, receipts = run_population(binary, args.checkpoint.resolve(), dest, phases, design)
-        save(dest / "behavior.json", observe_episode(case, arm, design, stages, receipts))
+        stages, receipts = run_population(
+            binary, args.checkpoint.resolve(), dest, phases, design, matched_history
+        )
+        save(
+            dest / "behavior.json", observe_episode(case, arm, design, stages, receipts)
+        )
         return
     save(dest / "plan.json", dict(phases=phases, design=design))
     stages = {}
@@ -188,12 +205,19 @@ def main():
         "--cell", help="run one exact case-seed-side-order-arm for diagnosis"
     )
     p.add_argument(
-        "--selection-intervals", type=int, choices=range(1, 49), metavar="1-48",
+        "--selection-intervals",
+        type=int,
+        choices=range(1, 49),
+        metavar="1-48",
         help="shorten a single dev-selection diagnostic cell",
     )
     args = p.parse_args()
-    if args.selection_intervals is not None and (args.cases != ["dev-selection"] or not args.cell):
-        p.error("selection interval override requires one exact dev-selection diagnostic cell")
+    if args.selection_intervals is not None and (
+        args.cases != ["dev-selection"] or not args.cell
+    ):
+        p.error(
+            "selection interval override requires one exact dev-selection diagnostic cell"
+        )
     bank_bytes = None
     if args.recorded_prior_bank is not None:
         if "dev-prior" not in args.cases or (
@@ -233,27 +257,48 @@ def main():
     completed = []
     failures = {}
     for case in args.cases:
-        for seed, side, reverse, arm in product(
-            args.seeds, (1, -1), (False, True), EPISODE_ARMS[case]
-        ):
-            key = f"{case}-{seed}-{side}-{int(reverse)}-{arm}"
-            if args.cell and args.cell != key:
-                continue
-            dest = args.output / key
-            dest.mkdir()
-            try:
-                run_cell(
-                    args, binary, nonce, actor, case, seed, side, reverse, arm, dest
-                )
-            except (ValueError, RuntimeError, subprocess.CalledProcessError) as error:
-                if sha256(args.checkpoint) != input_hash:
-                    raise ValueError("source checkpoint changed") from error
-                failures[key] = str(error)
-                save(dest / "unresolved.json", {"error": str(error)})
-                print(key, str(error), flush=True)
-                continue
-            completed.append(key)
-            print(key, "finished", flush=True)
+        for seed, side, reverse in product(args.seeds, (1, -1), (False, True)):
+            share = case in ("dev-inherit", "dev-private") and not args.cell
+            context = (
+                tempfile.TemporaryDirectory(dir=args.output, prefix="matched-adult-")
+                if share
+                else nullcontext()
+            )
+            with context as history_root:
+                history = (Path(history_root), {}) if history_root else None
+                for arm in EPISODE_ARMS[case]:
+                    key = f"{case}-{seed}-{side}-{int(reverse)}-{arm}"
+                    if args.cell and args.cell != key:
+                        continue
+                    dest = args.output / key
+                    dest.mkdir()
+                    try:
+                        run_cell(
+                            args,
+                            binary,
+                            nonce,
+                            actor,
+                            case,
+                            seed,
+                            side,
+                            reverse,
+                            arm,
+                            dest,
+                            history,
+                        )
+                    except (
+                        ValueError,
+                        RuntimeError,
+                        subprocess.CalledProcessError,
+                    ) as error:
+                        if sha256(args.checkpoint) != input_hash:
+                            raise ValueError("source checkpoint changed") from error
+                        failures[key] = str(error)
+                        save(dest / "unresolved.json", {"error": str(error)})
+                        print(key, str(error), flush=True)
+                        continue
+                    completed.append(key)
+                    print(key, "finished", flush=True)
     if not completed and not failures:
         raise ValueError("no matching native episode")
     if sha256(args.checkpoint) != input_hash:

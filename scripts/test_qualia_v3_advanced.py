@@ -17,6 +17,7 @@ from qualia_v3.advanced import (
     sha,
 )
 from qualia_v3.judge import trial
+from qualia_v3.episode_judge import paired_episodes
 from qualia_v3.learning import REVERSAL_ARMS, paired_reversal
 from qualia_v3.observe import measure_pressure, measure_reroute
 from qualia_v3_full import activation_report, full_inventory, full_roster
@@ -57,6 +58,10 @@ def satisfying_observations(case):
 
 
 class AdvancedRubricTests(unittest.TestCase):
+    def test_population_pair_requires_all_layouts_before_comparing(self):
+        with self.assertRaisesRegex(ValueError, "incomplete paired episode roster"):
+            paired_episodes("danger-defense", {(1, False, "threat"): {}})
+
     def test_reversal_needs_swapped_slots_and_learning_within_six_ingestions(self):
         arms = {}
         for side, reverse, arm in product((-1, 1), (False, True), REVERSAL_ARMS):

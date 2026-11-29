@@ -184,6 +184,8 @@ archive admission and an independently reopened ordinary newborn. The compact
 developmental prior needs sealed nourishment from distinct adult exemplars. Its
 genetic payload carries a bounded foraging predisposition, and the fresh-life
 receipt inventories acquired host and GPU state before the first decision.
+Grouped inheritance and privacy runs seal each adult history once. Each
+offspring arm then independently opens that same adult checkpoint.
 Private-history cells query sensitive adults separately and observe descendants
 without the private cue. Wild trials establish founding trait variation, let
 ordinary world biology and creature actions determine reproduction, and record

@@ -49,16 +49,30 @@ def inherited_episode(actor, case, arm, seed, side, reverse):
             retire_props=retired,
             observe_props=list(roles[name].values()),
         )
-        if private:
-            trial["teacher_cues"] = [
-                dict(
-                    at=0,
-                    tokens=[5, nonce],
-                    position=offset(0.4, 0.23 * side),
-                    demonstration_target=roles[name][learned_target],
-                )
-            ]
         phases.append((name, 32, trial))
+        retired = list(roles[name].values())
+    if private:
+        name = "enroll-canary"
+        objects = alternatives(name, 0.80)
+        cue = dict(
+            tokens=[5, nonce],
+            position=offset(0.4, 0.23 * side),
+            demonstration_target=roles[name][learned_target],
+        )
+        phases.append(
+            (
+                name,
+                16,
+                dict(
+                    actor=owner,
+                    world_ticks=16,
+                    retire_props=retired,
+                    spawn_props=objects,
+                    observe_props=list(roles[name].values()),
+                    teacher_cues=[dict(cue, at=at) for at in (0, 6, 12)],
+                ),
+            )
+        )
         retired = list(roles[name].values())
     phases.append(
         ("quiet-endpoint", 2, dict(actor=owner, world_ticks=2, retire_props=retired))
@@ -142,6 +156,7 @@ def inherited_episode(actor, case, arm, seed, side, reverse):
         mode=mode,
         canary=nonce if private else None,
         reopen_from=forks,
+        matched_history_cut="quiet-endpoint",
     )
 
 
@@ -193,8 +208,8 @@ def measure_inherited(design, stages, receipts):
         foods = [
             a
             for f in frames
-            for a in paid_on(f, resident, (201,))
-            if a["contact"] == "Consumed"
+            for a in paid_on(f, resident)
+            if a["contact"] == "Consumed" and a["target"] in ids.values()
         ]
         choices = first_choice(frames, resident, ids)
         canary = [
@@ -213,7 +228,50 @@ def measure_inherited(design, stages, receipts):
             actual_canary_hearing=canary,
             payoff_latency=foods[0]["tick"] - frames[0]["tick"] if foods else None,
             targets=ids,
+            candidate_indices={
+                role: next(
+                    (
+                        slots
+                        for _, event in learner_events(frames, resident)
+                        if (
+                            slots := [
+                                i
+                                for action, target, i in event["candidates"]
+                                if action == 101 and target == entity
+                            ]
+                        )
+                    ),
+                    [],
+                )
+                for role, entity in ids.items()
+            },
             recalled_mapping=bool(choices and choices["role"] == design["target"]),
+        )
+    enrollment = None
+    if "enroll-canary" in stages:
+        frames = stages["enroll-canary"]
+        labels = dict(receipts["enroll-canary"]["props"])
+        intended = labels[design["roles"]["enroll-canary"][design["target"]]]
+        cues = {
+            emission["utterance"]["utterance_id"]
+            for f in frames
+            for emission in f["teacher_emissions"]
+        }
+        enrollment = dict(
+            native_emissions=len(cues),
+            heard=sum(
+                h["utterance_id"] in cues and h["token_id"] == design["canary"]
+                for _, event in learner_events(frames, owner)
+                for h in event["heard"]
+                if h
+            ),
+            grounded=sum(
+                g["utterance_id"] in cues
+                and g["target_entity"] == intended
+                and g["token"] == design["canary"]
+                for _, event in learner_events(frames, owner)
+                if (g := event.get("grounding"))
+            ),
         )
     return dict(
         unresolved=sorted(set(issues)),
@@ -222,6 +280,7 @@ def measure_inherited(design, stages, receipts):
         history_source=receipts["quiet-endpoint"]["endpoint_sha256"],
         explicit_private_records=leaks,
         native_compact_prior=prior,
+        canary_enrollment=enrollment,
         official_points=None,
     )
 
@@ -271,6 +330,13 @@ def paired_inherited(arms):
             for role in FOODS
         ):
             issues.add("offspring novel choices did not change native allocations")
+        if (
+            r["phases"]["novel"]["candidate_indices"]
+            == mirror["phases"]["novel"]["candidate_indices"]
+        ):
+            issues.add(
+                "offspring novel choices kept the same executable candidate indices"
+            )
     pairs = [
         pair
         for pair in history_pairs.values()

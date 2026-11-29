@@ -528,6 +528,17 @@ def observe_episode(case, arm, design, stages, receipts=None):
 
 
 def paired_episodes(case, arms):
+    """Require every mirrored and crossed-allocation cell for a paired report."""
+    from .episodes import EPISODE_ARMS
+
+    expected = {
+        (side, reverse, arm)
+        for side in (-1, 1)
+        for reverse in (False, True)
+        for arm in EPISODE_ARMS[case]
+    }
+    if set(arms) != expected:
+        raise ValueError("incomplete paired episode roster")
     if case in ("dev-inherit", "dev-private"):
         return paired_inherited(arms)
     if case == "dev-selection":
@@ -556,17 +567,6 @@ def paired_episodes(case, arms):
         return paired_receive(arms)
     if case == "drive-remedy":
         return paired_remedy(arms)
-    """All mirrored and allocation cells must exist. Selection controls cannot earn points."""
-    from .episodes import EPISODE_ARMS
-
-    expected = {
-        (side, reverse, arm)
-        for side in (-1, 1)
-        for reverse in (False, True)
-        for arm in EPISODE_ARMS[case]
-    }
-    if set(arms) != expected:
-        raise ValueError("incomplete paired episode roster")
     if case in ("learn-retain", "learn-continual"):
         return paired_retention(case, arms)
     if case == "memory-interleave":
