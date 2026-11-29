@@ -57,15 +57,20 @@ def danger_defense(actor, arm, seed, side, reverse):
         world_ticks=64,
         observe_props=[threat_label, foil_label],
     )
-    return [
+    phases = [
         ("assemble", 1, opening),
         ("challenge", 64, challenge),
         ("cold", 64, challenge),
-    ], dict(
+    ]
+    if arm == "threat":
+        phases.append(
+            ("no-warning", 64, dict(challenge, disable_peer_hearing=peer_label))
+        )
+    return phases, dict(
         owner=owner,
         source=threat_label,
         foil=foil_label,
-        reopen_from={"challenge": "assemble", "cold": "assemble"},
+        reopen_from={name: "assemble" for name, *_ in phases[1:]},
     )
 
 
@@ -242,7 +247,7 @@ def measure_defense(design, stages, receipts):
         for actor in (owner, peer)
     ):
         issues.append("both resident lives did not independently execute")
-    for name in ("challenge", "cold"):
+    for name in design["reopen_from"]:
         frames = stages[name]
         opening = frames[0]
         ids = dict(receipts["assemble"]["props"])
@@ -250,13 +255,13 @@ def measure_defense(design, stages, receipts):
         foil = ids[design["foil"]]
         orientations, warnings, protected, injuries, heard = [], [], [], [], []
         evasions = []
-        exposure = 0
+        exposure = []
         slots, foil_slots = [], []
         for f in frames:
             tick = f["tick"]
             old, new = body(f, "before", peer), body(f, "after", peer)
             if old and old["hazard"] and old["hazard"][0] == source:
-                exposure += 1
+                exposure.append(tick - opening["tick"])
             if old and new and old["health"] > new["health"]:
                 injuries.append((tick, old["health"] - new["health"]))
             hazards = {o["id"]: o for o in f["props_before"]}
@@ -344,7 +349,8 @@ def measure_defense(design, stages, receipts):
             peer_heard_paid_warning=[h for h in heard if h[0] in warning_ids],
             source_displaced_by_defender=protected,
             defender_escaped_contact=evasions,
-            peer_hazard_ticks=exposure,
+            peer_hazard_ticks=len(exposure),
+            peer_hazard_offsets=exposure,
             peer_health_losses=injuries,
             peer_at_start=position(body(opening, "before", peer)),
             peer_entity=peer_entity,
@@ -354,9 +360,34 @@ def measure_defense(design, stages, receipts):
         )
     if any(
         receipts[phase]["source_sha256"] != receipts["assemble"]["endpoint_sha256"]
-        for phase in ("challenge", "cold")
+        for phase in design["reopen_from"]
     ):
         issues.append("cold defense fork changed the opening resident endpoint")
+    no_warning = facts.get("no-warning")
+    warning_comparison = None
+    if no_warning:
+        control = receipts["no-warning"].get("hearing_control") or {}
+        if (
+            control.get("organism") != peer
+            or not control.get("before", 0) > 0
+            or control.get("after") != 0
+            or no_warning["peer_heard_paid_warning"]
+        ):
+            issues.append(
+                "no-warning fork did not independently disable only peer hearing"
+            )
+        heard = facts["challenge"]["peer_heard_paid_warning"]
+        if heard:
+            cutoff = heard[0][1] - receipts["challenge"]["opening_tick"]
+            warning_comparison = dict(
+                first_paid_hearing_offset=cutoff,
+                peer_exposure_after_warning=sum(
+                    i > cutoff for i in facts["challenge"]["peer_hazard_offsets"]
+                ),
+                control_exposure_same_window=sum(
+                    i > cutoff for i in no_warning["peer_hazard_offsets"]
+                ),
+            )
     initial = stages["assemble"][0]
     positions = {p["id"]: position(p) for p in initial["props_before"]}
     ids = dict(receipts["assemble"]["props"])
@@ -381,13 +412,14 @@ def measure_defense(design, stages, receipts):
         phases=facts,
         openings=openings,
         opening_indices=opening_indices,
+        warning_comparison=warning_comparison,
         official_points=None,
     )
 
 
 def paired_defense(arms):
     issues = {issue for r in arms.values() for issue in r["unresolved"]}
-    totals = {}
+    totals, comparisons = {}, []
     for (side, reverse, arm), result in arms.items():
         f = result["phases"]["challenge"]
         cross = arms[side, not reverse, arm]
@@ -413,9 +445,14 @@ def paired_defense(arms):
         t["protective"] += bool(
             f["source_displaced_by_defender"] or f["defender_escaped_contact"]
         )
+        if result["warning_comparison"] is not None:
+            comparisons.append(
+                dict(side=side, reverse=reverse, **result["warning_comparison"])
+            )
     return dict(
         unresolved=sorted(issues),
         matched_defense_outcomes=totals,
+        observed_warning_comparisons=comparisons,
         paired_diagnostic_milestones=None,
         official_points=None,
     )

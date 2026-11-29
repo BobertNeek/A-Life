@@ -289,6 +289,39 @@ impl EmbodimentState {
         self.adapter_id = adapter_id;
         Ok(())
     }
+
+    /// Rebind a simulated body with one unavailable sensor and keep all other
+    /// calibration, including the retained sensor lanes, in port order.
+    pub fn bind_simulated_adapter_without_sensor(
+        &mut self,
+        adapter_id: u64,
+        source_tick: Tick,
+        capability: SensorCapability,
+    ) -> Result<(), ScaffoldContractError> {
+        let index = self
+            .sensors
+            .iter()
+            .position(|port| port.capability == capability)
+            .ok_or(ScaffoldContractError::InvalidId)?;
+        let offset: usize = self.sensors[..index]
+            .iter()
+            .map(|port| usize::from(port.value_lanes))
+            .sum();
+        let width = usize::from(self.sensors[index].value_lanes);
+        let mut candidate = self.clone();
+        candidate.sensors.remove(index);
+        let mut calibration = self.sensor_calibration.clone();
+        calibration.drain(offset..offset + width);
+        candidate.bind_simulated_adapter(
+            adapter_id,
+            source_tick,
+            calibration,
+            self.effector_controllability.clone(),
+            self.proprioceptive_body_schema.clone(),
+        )?;
+        *self = candidate;
+        Ok(())
+    }
 }
 
 impl Validate for EmbodimentState {

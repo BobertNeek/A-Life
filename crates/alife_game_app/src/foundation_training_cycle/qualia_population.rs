@@ -49,6 +49,7 @@ struct Recipe {
     separate_focal: bool,
     #[serde(default)]
     transparent_props: Vec<String>,
+    disable_peer_hearing: Option<String>,
     #[serde(default)]
     managed_cross: Option<Cross>,
     #[serde(default)]
@@ -377,6 +378,8 @@ pub fn run_qualia_population(source: &Path, output: &Path, bytes: &[u8]) -> Resu
         || recipe.transparent_props.len() > 4
         || recipe.pressure_links.len() > 2
         || recipe.inspection_panels.len() > 2
+        || (recipe.disable_peer_hearing.is_some()
+            && (recipe.peer.is_some() || recipe.lineage_monitor))
         || recipe.cohort.len() > 3
         || ((!recipe.cohort.is_empty() || recipe.ecology.is_some()) && !recipe.lineage_monitor)
         || (recipe.lineage_monitor
@@ -515,6 +518,35 @@ pub fn run_qualia_population(source: &Path, output: &Path, bytes: &[u8]) -> Resu
         .transplant
         .as_ref()
         .map(|profile| qualia_lifecycle::replace_body(world, anchor, profile))
+        .transpose()?;
+    let hearing_control = recipe
+        .disable_peer_hearing
+        .as_deref()
+        .map(|label| {
+            use alife_core::SensorCapability;
+
+            let target = world
+                .entity_id(label)
+                .ok_or("hearing control peer absent")?;
+            let resident = world
+                .organism_registry()
+                .get_by_world_entity_id(target)
+                .filter(|row| row.organism_id() != recipe.actor && row.lifecycle().is_alive())
+                .ok_or("hearing control requires an independent live resident")?;
+            let id = resident.organism_id();
+            let mut body = resident.embodiment().clone();
+            let before = body.sensor_gain(SensorCapability::Hearing);
+            body.bind_simulated_adapter_without_sensor(
+                0x5143_C190,
+                world.tick(),
+                SensorCapability::Hearing,
+            )?;
+            let after = body.sensor_gain(SensorCapability::Hearing);
+            world.bind_simulated_embodiment(id, body)?;
+            Ok::<_, Box<dyn std::error::Error>>(
+                json!({"organism":id, "before":before, "after":after}),
+            )
+        })
         .transpose()?;
     if recipe.separate_focal {
         if focal == anchor {
@@ -782,7 +814,11 @@ pub fn run_qualia_population(source: &Path, output: &Path, bytes: &[u8]) -> Resu
     }
     trace.flush()?;
     trace.get_ref().sync_all()?;
-    runtime.quiesce_live_foundation_checkpoint(deadline + 120)?;
+    runtime
+        .quiesce_live_foundation_checkpoint(deadline + 120)
+        .map_err(|error| {
+            format!("could not drain population persistence at tick {end}: {error}")
+        })?;
     let (endpoint, closed_creatures, growth_end) = if recipe.activate_research_growth {
         let growth = runtime.publish_grown_life(
             recipe.actor,
@@ -795,7 +831,10 @@ pub fn run_qualia_population(source: &Path, output: &Path, bytes: &[u8]) -> Resu
         let exact = runtime.capture_portable_checkpoint().map_err(|error| {
             format!("could not capture native population at tick {end}: {error}")
         })?;
-        let published = GpuDurableSaveManifest::publish_snapshot(&save_path, &assets, &exact)?;
+        let published = GpuDurableSaveManifest::publish_snapshot(&save_path, &assets, &exact)
+            .map_err(|error| {
+                format!("could not publish native population at tick {end}: {error}")
+            })?;
         if published.save != exact {
             return Err("portable population boundary changed during publication".into());
         }
@@ -814,6 +853,7 @@ pub fn run_qualia_population(source: &Path, output: &Path, bytes: &[u8]) -> Resu
         "opening_tick":start, "end_tick":end, "actor":recipe.actor, "peer":peer, "props":props,
         "scene_anchor":{"origin":origin,"yaw":yaw,"entity":anchor},
         "player_query":player_query,
+        "hearing_control":hearing_control,
         "managed_cross":birth, "transplant":transplant, "opened_creatures":qualia_lifecycle::census(&loaded.save),
         "opening_lineage":opening_lineage,
         "development_prior":development_prior.map(|prior| prior.canonical_bytes()),

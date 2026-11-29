@@ -5263,16 +5263,18 @@ impl HeadlessWorld {
                         .max((event.social_contact * touch_gain).clamp(0.0, 1.0))
                         .max((event.damage * touch_gain).clamp(0.0, 1.0));
                 }
-                let heard = self
-                    .speech
-                    .heard_tokens(organism_id, body.pose.translation, tick)?;
+                let hearing_gain =
+                    embodiment.map_or(1.0, |body| body.sensor_gain(SensorCapability::Hearing));
+                let heard = if hearing_gain > 0.0 {
+                    self.speech.heard_tokens(organism_id, body.pose.translation, tick)?
+                } else {
+                    Vec::new()
+                };
                 let mut language_context = LanguageContextSnapshot::default();
                 for (index, mut token) in heard.into_iter().take(MAX_HEARD_TOKENS).enumerate() {
                     if terrain_vision {
-                        let gain = embodiment
-                            .map_or(1.0, |body| body.sensor_gain(SensorCapability::Hearing));
                         token.confidence =
-                            Confidence::new((token.confidence.raw() * gain).clamp(0.0, 1.0))?;
+                            Confidence::new((token.confidence.raw() * hearing_gain).clamp(0.0, 1.0))?;
                     }
                     token.confidence = Confidence::new(
                         (token.confidence.raw()

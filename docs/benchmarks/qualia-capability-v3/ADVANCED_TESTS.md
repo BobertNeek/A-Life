@@ -165,6 +165,10 @@ phases keep the semantic prior disabled. Controls isolate optical occlusion,
 speaker and addressee, direct peer practice and native candidate order. Reserved
 raw marker `239` identifies the scoped dialogue projection. Unmarked speech
 keeps its existing projection.
+The defense trial independently reopens the same exposed peer for the
+warning control. Its simulated body adapter removes only the peer's hearing
+port. Compare the exposure ticks after the first paid hearing with the same
+window in that control.
 
 The planning fixtures record settled pressure-gate receipts and predecision
 candidate forecasts. To test forecast use, supply a saved brain with the native
