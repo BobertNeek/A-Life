@@ -8507,19 +8507,6 @@ impl GpuLiveBrainRuntime {
         &self.last_memory_update_receipts
     }
 
-    #[cfg(feature = "hot-weight-workbench")]
-    pub(crate) fn stage_prediction_update(
-        &self,
-        owner: OrganismId,
-        target_digest: [u64; 4],
-    ) -> Option<&alife_core::predictive::PredictionUpdate> {
-        self.residents
-            .get(&owner.raw())?
-            .predictor
-            .last_update()
-            .filter(|update| update.target_digest == target_digest)
-    }
-
     /// v1.1 context digests whose corresponding sealed GPU outcome reached
     /// fast plasticity in the most recent world tick.
     pub fn last_cognitive_context_digests(&self) -> &[[u64; 4]] {
