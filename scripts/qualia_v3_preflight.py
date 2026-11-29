@@ -17,6 +17,7 @@ def main():
     p.add_argument("checkpoint", type=Path)
     p.add_argument("output", type=Path)
     p.add_argument("--seed", type=int, choices=(11, 29), default=11)
+    p.add_argument("--slots", type=int, choices=range(1, 65), default=4)
     p.add_argument(
         "--cases", choices=sorted(VARIANTS), nargs="+", default=list(VARIANTS)
     )
@@ -32,9 +33,7 @@ def main():
             loaded = client.call(
                 "load_checkpoint",
                 checkpoint_path=str(args.checkpoint.resolve()),
-                max_parallel_slots=max(
-                    4, max(len(VARIANTS[case]) * 4 for case in args.cases)
-                ),
+                max_parallel_slots=args.slots,
             )
             for case in args.cases:
                 suite, _ = build(world, actor, case, args.seed)
@@ -46,22 +45,25 @@ def main():
                         biochemical_atp=True,
                         controlled_gpu_time_ns="0",
                     )
-                    run = client.call(
-                        "evaluate",
-                        cut_id=case,
-                        plasticity_mode="active",
-                        max_decisions=1,
-                        max_world_ticks=1,
-                        controlled_gpu_time_ns="0",
-                        include_decision_traces=True,
-                    )
-                    if {r["room_id"] for r in run["rooms"]} != {
-                        r["room_id"] for r in suite
-                    } or any(
-                        len(r["interval_observations"]) != 1 for r in run["rooms"]
-                    ):
-                        raise ValueError("incomplete native fixture preflight")
-                    report[case] = len(run["rooms"])
+                    for offset in range(0, len(suite), args.slots):
+                        wave = [
+                            r["room_id"] for r in suite[offset : offset + args.slots]
+                        ]
+                        run = client.call(
+                            "evaluate",
+                            room_ids=wave,
+                            cut_id=case,
+                            plasticity_mode="active",
+                            max_decisions=1,
+                            max_world_ticks=1,
+                            controlled_gpu_time_ns="0",
+                            include_decision_traces=True,
+                        )
+                        if [r["room_id"] for r in run["rooms"]] != wave or any(
+                            len(r["interval_observations"]) != 1 for r in run["rooms"]
+                        ):
+                            raise ValueError("incomplete native fixture preflight")
+                    report[case] = len(suite)
                 except (RuntimeError, ValueError) as err:
                     errors[case] = str(err)
                 print(case, errors.get(case, report.get(case)), flush=True)
