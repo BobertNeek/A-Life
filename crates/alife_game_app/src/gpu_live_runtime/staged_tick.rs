@@ -940,6 +940,11 @@ impl GpuLiveBrainRuntime {
                 training_rows.push((
                     prepared.frame.clone(),
                     prepared.memory_upload.clone(),
+                    if self.capture_foundation_recall_sources {
+                        prepared.memory_recall.context().candidates.clone()
+                    } else {
+                        Vec::new()
+                    },
                     before,
                     after,
                     behavior,
@@ -991,7 +996,7 @@ impl GpuLiveBrainRuntime {
                     message: format!("selected action processing failed: {error}"),
                 })?;
             #[cfg(feature = "foundation-training")]
-            for (frame, memory_upload, before, after_inference, behavior, work, throttle) in
+            for (frame, memory_upload, memory_sources, before, after_inference, behavior, work, throttle) in
                 training_rows
             {
                 let patch = self
@@ -1032,6 +1037,7 @@ impl GpuLiveBrainRuntime {
                         activity_evidence,
                         frame,
                         memory_upload,
+                        memory_sources,
                         before,
                         after_inference,
                         behavior,

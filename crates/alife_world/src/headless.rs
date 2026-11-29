@@ -1457,6 +1457,7 @@ pub struct WorldObject {
     /// Bounded actuator non-progress state; contains no route or hidden pose.
     pub local_steering: Option<LocalSteeringState>,
     pub grounded_physical: GroundedPhysicalProperties,
+    pub inspection_panel: Option<InspectionPanel>,
     pub tracking_provenance: PhysicalTrackingProvenance,
     pub tracking_key: PhysicalTrackingKey,
 }
@@ -2051,6 +2052,8 @@ mod hands;
 pub use hands::{ActionPhase, GripTransfer, GripTransferKind};
 mod pressure_gates;
 pub use pressure_gates::{PressureGate, PressureGateActivation};
+mod inspection_panel;
+pub use inspection_panel::{InspectionPanel, InspectionReveal};
 mod food_consequences;
 pub use food_consequences::FoodConsequence;
 mod local_steering;
@@ -3894,6 +3897,9 @@ impl HeadlessWorld {
             .objects
             .get_mut(&id.raw())
             .ok_or(ScaffoldContractError::InvalidId)?;
+        if let Some(panel) = object.inspection_panel {
+            panel.validate(object.kind, properties.material)?;
+        }
         object.grounded_physical = properties;
         Ok(())
     }
@@ -4623,6 +4629,14 @@ impl HeadlessWorld {
         let mut max_id = 0_u64;
         for object in state.objects.iter().cloned().map(WorldObject::from) {
             validate_persisted_object(&object)?;
+            if let Some(panel) = object.inspection_panel {
+                panel.validate(object.kind, object.grounded_physical.material)?;
+                if panel.reveal.is_some_and(|r| {
+                    r.tick > state.tick || r.actor.raw() >= state.next_organism_id
+                }) {
+                    return Err(ScaffoldContractError::InvalidId);
+                }
+            }
             let raw_id = object.id.raw();
             if object.tracking_provenance.world_seed != state.seed
                 || objects.contains_key(&raw_id)
@@ -6795,6 +6809,7 @@ impl HeadlessWorld {
                 spec.kind,
                 spawn_sequence,
             ),
+            inspection_panel: None,
             tracking_provenance,
             tracking_key,
         };
@@ -6989,14 +7004,18 @@ impl HeadlessWorld {
                     PhysicalContactKind::None
                 };
                 let touched = if in_reach { vec![target] } else { Vec::new() };
-                self.finish_action(
+                let result = self.finish_action(
                     *command,
                     true,
                     None,
                     physical(contact, Some(target), Vec3f::ZERO, 0.02)?,
                     profile,
                     touched,
-                )
+                )?;
+                if in_reach {
+                    self.reveal_inspection_panel(target, command.organism_id);
+                }
+                Ok(result)
             }
             HeadlessAction::Eat => self.execute_eat(*command),
             HeadlessAction::Move => self.execute_move(*command, agent_id, MoveIntent::Absolute),
@@ -8440,6 +8459,20 @@ fn write_world_object_signature(
     digest.write_u64(tracking.lineage_key);
     for word in object.tracking_key.0 {
         digest.write_u64(word);
+    }
+    if let Some(panel) = object.inspection_panel {
+        panel.validate(object.kind, physical.material)?;
+        digest.write_bytes(b"covered-inspection-panel-v1");
+        for value in panel.covered_material.into_iter().chain(panel.inner_material) {
+            write_f32_bits(digest, value);
+        }
+        if let Some(reveal) = panel.reveal {
+            digest.write_some();
+            digest.write_u64(reveal.actor.raw());
+            digest.write_u64(reveal.tick.raw());
+        } else {
+            digest.write_none();
+        }
     }
     Ok(())
 }

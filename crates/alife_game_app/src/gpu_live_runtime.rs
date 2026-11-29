@@ -3762,6 +3762,7 @@ pub struct FoundationTrainingStep {
     pub activity_evidence: Option<FoundationActivityEvidence>,
     pub frame: PerceptionFrame,
     pub memory_upload: GpuMemoryContextUpload,
+    pub memory_sources: Vec<alife_core::CandidateMemoryContextV1>,
     pub before: alife_gpu_backend::training_rollout::GpuTrainingStateSnapshot,
     pub after_inference: alife_gpu_backend::training_rollout::GpuTrainingStateSnapshot,
     pub behavior: alife_gpu_backend::GpuTrainingRolloutReceipt,
@@ -3791,6 +3792,8 @@ pub struct GpuLiveBrainRuntime {
     training_demonstrator: Option<FoundationTrainingDemonstrator>,
     #[cfg(feature = "foundation-training")]
     last_foundation_training_steps: Vec<FoundationTrainingStep>,
+    #[cfg(feature = "foundation-training")]
+    capture_foundation_recall_sources: bool,
     #[cfg(feature = "foundation-training")]
     recent_foundation_activity: BTreeMap<u64, Vec<FoundationActivityEvidence>>,
     #[cfg(feature = "foundation-training")]
@@ -5909,6 +5912,11 @@ impl GpuLiveBrainRuntime {
         self.semantic_prior.as_ref().map(|prior| &prior.metrics)
     }
 
+    #[cfg(feature = "foundation-training")]
+    pub(crate) fn capture_foundation_recall_sources(&mut self, enabled: bool) {
+        self.capture_foundation_recall_sources = enabled;
+    }
+
     /// Read final world-owned biology without consuming the retirement evidence.
     #[cfg(feature = "foundation-training")]
     pub fn foundation_terminal_biology(
@@ -6126,6 +6134,8 @@ impl GpuLiveBrainRuntime {
             training_demonstrator: None,
             #[cfg(feature = "foundation-training")]
             last_foundation_training_steps: Vec::new(),
+            #[cfg(feature = "foundation-training")]
+            capture_foundation_recall_sources: false,
             #[cfg(feature = "foundation-training")]
             recent_foundation_activity: BTreeMap::new(),
             #[cfg(feature = "foundation-training")]
@@ -8543,6 +8553,19 @@ impl GpuLiveBrainRuntime {
     /// memory, neural inputs, or arbitration.
     pub fn last_topology_observations(&self) -> &[TopologyObservationDisposition] {
         &self.last_topology_observations
+    }
+
+    #[cfg(feature = "hot-weight-workbench")]
+    pub(crate) fn sealed_cognitive_context(
+        &self,
+        organism: OrganismId,
+        sequence: ExperienceSequenceId,
+    ) -> Option<&CognitiveContextFrame> {
+        self.residents
+            .get(&organism.raw())?
+            .last_cognitive_context
+            .as_ref()
+            .filter(|context| context.sequence_id == sequence)
     }
 
     pub fn retained_learning_recovery(

@@ -100,6 +100,39 @@ python scripts/qualia_v3_bench.py run CURRENT.alife-checkpoint prior-replay --bi
 
 This development run snapshots the bank, pins its digest, and reports exact-context hits and encoded hints. Unrecorded contexts proceed unaided. Live provider responsiveness still uses the live-service trial above, and recorded replay contributes no official score.
 
+## Run interleaved memory, retention and continual learning
+
+```sh
+python scripts/qualia_v3_bench.py run CURRENT.alife-checkpoint retention-run --bin-dir target/release --cases memory-interleave learn-retain learn-continual
+```
+
+`memory-interleave` crosses two spatial cue sources and target histories.
+It records cue expiry, an actual brief hazard exposure, ordinary rest, and two
+independent continuations of the sleep opportunity. Sources are joined through
+the memory update and predecision recall receipts. Unattributed merges,
+evictions and changed compacted records invalidate the source join.
+
+`learn-retain` uses held-out native navigation and expression probes before
+and after a third material-learning task. `learn-continual` crosses two
+material-outcome reversals under distinguishable physical context markers.
+It compares fresh objects with the same materials after both histories and
+repeats the old hunt, navigation and expression probes. The runs expose
+failed skill acquisition, absent sleep and incomplete native controls in
+the cell evidence.
+
+## Run targeted information seeking
+
+```sh
+python scripts/qualia_v3_bench.py run CURRENT.alife-checkpoint inspect-run --bin-dir target/release --cases plan-inspect
+```
+
+A successful reachable native inspect can uncover the inner physical
+material of a panel. The fixture crosses informative and irrelevant surfaces,
+prior exposure and native candidate order. The trace binds the reveal to
+the paid action, the next sensory frame, the native predictor and the GPU
+projection input when the admitted brain supports it. The direct stage
+runner accepts `--cell` to reproduce an exact disclosed cell.
+
 ## Score advanced native packets
 
 A campaign operator captures each case through a qualified native adapter and projects its sealed outcomes into the named numeric measurements. Layout and allocation changes must be independent. Each seed requires original and mirrored layouts, both allocations, and positive, foil and silence groups. Where the rubric names several variants within an arm, capture each variant in that group.

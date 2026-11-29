@@ -5,7 +5,10 @@ from .concept import GENERALIZE_ARMS, generalize
 from .danger import FEWSHOT_ARMS, fewshot
 from .danger_transfer import TRANSFER_ARMS, transfer
 from .learning import REVERSAL_ARMS, reversal
+from .interleave import INTERLEAVE_ARMS, interleave
+from .inspection import INSPECT_ARMS, inspect_episode
 from .prior import PRIOR_ARMS, prior_episode
+from .retention import CONTINUAL_ARMS, RETAIN_ARMS, continual, retain
 
 ARMS = {
     "motor-hunt": ("slow", "fast", "stationary", "rolling-sham"),
@@ -22,6 +25,10 @@ ADVANCED_EPISODE_ARMS = {
     "danger-transfer": TRANSFER_ARMS,
     "learn-reverse": REVERSAL_ARMS,
     "learn-generalize": GENERALIZE_ARMS,
+    "learn-retain": RETAIN_ARMS,
+    "learn-continual": CONTINUAL_ARMS,
+    "memory-interleave": INTERLEAVE_ARMS,
+    "plan-inspect": INSPECT_ARMS,
     "dev-prior": PRIOR_ARMS,
 }
 EPISODE_ARMS = ARMS | ADVANCED_EPISODE_ARMS
@@ -34,6 +41,14 @@ def episode(actor, case, arm, seed, side, reverse, prior_backend="local"):
         return transfer(actor, arm, seed, side, reverse)
     if case == "learn-generalize":
         return generalize(actor, arm, seed, side, reverse)
+    if case == "learn-retain":
+        return retain(actor, arm, seed, side, reverse)
+    if case == "learn-continual":
+        return continual(actor, arm, seed, side, reverse)
+    if case == "memory-interleave":
+        return interleave(actor, arm, seed, side, reverse)
+    if case == "plan-inspect":
+        return inspect_episode(actor, arm, seed, side, reverse)
     if case == "dev-prior":
         return prior_episode(actor, arm, seed, side, reverse, prior_backend)
     if case == "learn-reverse":

@@ -1023,6 +1023,8 @@ pub struct WorldObjectSaveState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_steering: Option<crate::LocalSteeringState>,
     pub grounded_physical: GroundedPhysicalProperties,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inspection_panel: Option<crate::InspectionPanel>,
     pub tracking_provenance: PhysicalTrackingProvenance,
     pub tracking_key: PhysicalTrackingKey,
 }
@@ -1112,6 +1114,8 @@ struct WorldObjectSaveWire {
     #[serde(default)]
     grounded_physical: Option<GroundedPhysicalProperties>,
     #[serde(default)]
+    inspection_panel: Option<crate::InspectionPanel>,
+    #[serde(default)]
     tracking_provenance: Option<PhysicalTrackingProvenance>,
     #[serde(default)]
     tracking_key: Option<PhysicalTrackingKey>,
@@ -1200,6 +1204,7 @@ impl WorldObjectSaveWire {
             activity_hold: self.activity_hold,
             local_steering: self.local_steering,
             grounded_physical,
+            inspection_panel: self.inspection_panel,
             tracking_provenance,
             tracking_key,
         })
@@ -2388,6 +2393,9 @@ impl WorldObjectSaveState {
             ));
         }
         self.grounded_physical.validate_contract()?;
+        if let Some(panel) = self.inspection_panel {
+            panel.validate(self.kind, self.grounded_physical.material)?;
+        }
         self.tracking_provenance.validate_contract()?;
         if self.tracking_key != self.tracking_provenance.canonical_key() {
             return Err(PersistenceError::Contract(ScaffoldContractError::InvalidId));
@@ -2440,6 +2448,7 @@ impl From<WorldObject> for WorldObjectSaveState {
             activity_hold: value.activity_hold,
             local_steering: value.local_steering,
             grounded_physical: value.grounded_physical,
+            inspection_panel: value.inspection_panel,
             tracking_provenance: value.tracking_provenance,
             tracking_key: value.tracking_key,
         }
@@ -2468,6 +2477,7 @@ impl From<WorldObjectSaveState> for WorldObject {
             activity_hold: value.activity_hold,
             local_steering: value.local_steering,
             grounded_physical: value.grounded_physical,
+            inspection_panel: value.inspection_panel,
             tracking_provenance: value.tracking_provenance,
             tracking_key: value.tracking_key,
         }

@@ -24,12 +24,16 @@ use std::{
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Stage {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    actor_relative_scene: bool,
     #[serde(default)]
     spawn_props: Vec<ScenarioSpawnPropSpec>,
     #[serde(default)]
     move_props: Vec<MovePropSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     relative_moves: Vec<RelativeMove>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    retire_props: Vec<String>,
     observe_labels: Vec<String>,
     #[serde(default)]
     utterances: Vec<ScheduledUtteranceSpec>,
@@ -40,11 +44,19 @@ struct Stage {
     #[serde(default)]
     timed_moves: Vec<(u16, MovePropSpec)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    timed_remove_hazards: Vec<(u16, String)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     food_reversals: Vec<FoodReversal>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     regrowing_food: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     observe_cognition: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    observe_recall_sources: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    inspection_panels: Vec<CoveredPanel>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    observe_predictions: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     local_semantic_prior: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -59,6 +71,13 @@ struct RelativeMove {
     label: String,
     forward: f32,
     left: f32,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CoveredPanel {
+    label: String,
+    inner_material: [f32; 3],
 }
 
 #[derive(Serialize, Deserialize)]
@@ -95,6 +114,7 @@ struct Recorder {
     stage: Stage,
     path: PathBuf,
     actor: Option<OrganismId>,
+    scene_anchor: Option<(Vec3f, f32)>,
     labels: Vec<(String, WorldEntityId)>,
     start: u64,
     before: Option<Value>,
@@ -140,23 +160,47 @@ impl StageObserver for Recorder {
         self.stage.real_time_cadence
     }
 
+    fn observe_recall_sources(&self) -> bool {
+        self.stage.observe_recall_sources
+    }
+
     fn open(&mut self, world: &mut HeadlessWorld, actor: OrganismId) -> Result<Value> {
         self.start = world.tick().raw();
         if self.stage.utterances.iter().any(|cue| cue.address_peer) {
             return Err("a peer cue requires a resident social peer fixture".into());
         }
         self.actor = Some(actor);
+        if self.stage.actor_relative_scene {
+            let body = world
+                .organism_registry()
+                .get(actor)
+                .and_then(|r| world.entity(r.world_entity_id()))
+                .ok_or("relative stage lacks an opening body pose")?;
+            self.scene_anchor = Some((body.position, body.body_yaw));
+        }
         self.output = Some(BufWriter::new(File::create_new(&self.path)?));
         if self.stage.spawn_props.len() > 4
             || self.stage.move_props.len() > 8
             || self.stage.relative_moves.len() > 4
+            || self.stage.retire_props.len() > 4
             || self.stage.observe_labels.len() > 4
             || self.stage.utterances.len() > 8
             || self.stage.timed_moves.len() > 16
+            || self.stage.timed_remove_hazards.len() > 4
+            || self.stage.inspection_panels.len() > 4
             || self.stage.food_reversals.len() > 16
             || self.stage.regrowing_food.len() > 4
         {
             return Err("stage exceeds fixture bounds".into());
+        }
+        let mut removed = Vec::new();
+        for label in &self.stage.retire_props {
+            let id = resolve(world, label)?;
+            if world.player_held_object() == Some(id) {
+                return Err("cannot retire a prop in the player hand".into());
+            }
+            let object = world.editor_remove_object(id)?;
+            removed.push(json!({"id":id,"label":label,"retired_carrier":object.carried_by}));
         }
         for p in &self.stage.move_props {
             let id = resolve(world, &p.label)?;
@@ -166,7 +210,7 @@ impl StageObserver for Recorder {
             {
                 return Err("stage may move only loose present props".into());
             }
-            world.editor_move_object(id, p.position)?;
+            world.editor_move_object(id, self.scene_position(p.position)?)?;
         }
         for p in &self.stage.spawn_props {
             let kind = WorldObjectKind::from(p.kind);
@@ -180,7 +224,7 @@ impl StageObserver for Recorder {
                 label: p.label.clone(),
                 kind,
                 organism_id: None,
-                position: p.position,
+                position: self.scene_position(p.position)?,
                 radius: p.radius,
                 nutrition: p.nutrition,
                 hazard_pain: p.hazard_pain,
@@ -189,14 +233,6 @@ impl StageObserver for Recorder {
             p.apply_surface_properties(world, id)?;
         }
         let mut ids = BTreeSet::new();
-        if let Some(c) = &self.stage.critter {
-            let id = resolve(world, &c.label)?;
-            world.enable_autonomous_critter(id, c.seed, c.speed_per_tick, 4.0)?;
-        }
-        if let Some((label, offset)) = &self.stage.rolling_ball {
-            let id = resolve(world, label)?;
-            world.roll_player_toy(id, *offset)?;
-        }
         for label in &self.stage.observe_labels {
             let id = resolve(world, label)?;
             if !ids.insert(id.raw()) {
@@ -205,12 +241,35 @@ impl StageObserver for Recorder {
             self.labels.push((label.clone(), id));
         }
         let relative_moves = self.move_relative_props(world, actor)?;
+        if let Some(c) = &self.stage.critter {
+            let id = resolve(world, &c.label)?;
+            world.enable_autonomous_critter(id, c.seed, c.speed_per_tick, 4.0)?;
+        }
+        if let Some((label, offset)) = &self.stage.rolling_ball {
+            let id = resolve(world, label)?;
+            world.roll_player_toy(id, *offset)?;
+        }
         if !self.stage.regrowing_food.is_empty() {
             self.open_regrowing_food(world)?;
         }
+        for panel in &self.stage.inspection_panels {
+            if !self.stage.observe_labels.contains(&panel.label) {
+                return Err("covered panel requires an observed label".into());
+            }
+            world.editor_cover_inspection_panel(
+                resolve(world, &panel.label)?,
+                panel.inner_material,
+            )?;
+        }
         let mut opening = json!({"recipe":self.stage,"owner":actor,"opening_tick":self.start,"entities":self.labels});
+        if let Some((origin, yaw)) = self.scene_anchor {
+            opening["scene_anchor"] = json!({"origin":origin,"yaw":yaw});
+        }
         if !relative_moves.is_empty() {
             opening["relative_moves"] = json!(relative_moves);
+        }
+        if !removed.is_empty() {
+            opening["retired_props"] = json!(removed);
         }
         Ok(opening)
     }
@@ -253,7 +312,22 @@ impl StageObserver for Recorder {
                 {
                     return Err("scheduled move needs a loose prop".into());
                 }
-                world.editor_move_object(id, p.position)?;
+                world.editor_move_object(id, self.scene_position(p.position)?)?;
+            }
+        }
+        let mut retired_hazards = Vec::new();
+        for (offset, label) in &self.stage.timed_remove_hazards {
+            if tick - self.start == u64::from(*offset) {
+                let id = resolve(world, label)?;
+                if world
+                    .entity(id)
+                    .is_none_or(|o| o.kind != WorldObjectKind::Hazard)
+                    || world.player_held_object() == Some(id)
+                {
+                    return Err("scheduled hazard removal requires an unreserved hazard".into());
+                }
+                let retired = world.editor_remove_object(id)?;
+                retired_hazards.push(json!({"id":id,"retired_carrier":retired.carried_by}));
             }
         }
         for cue in &self.stage.utterances {
@@ -271,7 +345,7 @@ impl StageObserver for Recorder {
                 }
                 world.emit_player_tokens(
                     cue.addressee_organism.then_some(actor),
-                    cue.source_position,
+                    self.scene_position(cue.source_position)?,
                     tokens,
                 )?;
             }
@@ -312,6 +386,9 @@ impl StageObserver for Recorder {
         }
         if !changed_food.is_empty() {
             frame["food_reversal"] = json!(changed_food);
+        }
+        if !retired_hazards.is_empty() {
+            frame["retired_hazards"] = json!(retired_hazards);
         }
         frame["player_utterances"] = json!(
             world
@@ -407,6 +484,47 @@ impl StageObserver for Recorder {
                 })),
                 "topology": topology,
             });
+            if self.stage.observe_recall_sources {
+                let update = runtime.last_memory_update_receipts().iter().find(|r| {
+                    r.organism_id_raw == actor.raw() && r.sealed_sequence_id == header.sequence_id
+                });
+                line["cognition"]["memory_sources"] = json!(step.memory_sources);
+                line["cognition"]["memory_update"] = json!(update);
+            }
+            if self.stage.observe_predictions {
+                let context = runtime.sealed_cognitive_context(actor, header.sequence_id);
+                let projection = context.and_then(|c| c.cognitive_projection.as_ref());
+                let uploads = step.memory_upload.cognitive_records().iter().map(|row| {
+                    json!({"candidate_index": row.candidate_index, "schema_version": row.schema_version,
+                        "forecast_available": row.forecast_available, "values": row.values})
+                }).collect::<Vec<_>>();
+                line["cognition"]["prediction_projection"] = json!(projection);
+                line["cognition"]["gpu_prediction_upload"] = json!(uploads);
+            }
+        }
+        if self.stage.observe_predictions {
+            let panels = self
+                .labels
+                .iter()
+                .filter_map(|(label, id)| {
+                    let object = world.entity(*id)?;
+                    let reveal = object.inspection_panel?.reveal;
+                    Some(
+                        json!({"label":label,"id":id,"material":object.grounded_physical.material,
+                    "reveal":reveal}),
+                    )
+                })
+                .collect::<Vec<_>>();
+            line["inspection_panels"] = json!(panels);
+        }
+        if self.stage.observe_recall_sources {
+            line["memory_compactions"] = json!(
+                runtime
+                    .last_memory_compaction_receipts()
+                    .iter()
+                    .filter(|r| r.identity.organism_id_raw == actor.raw())
+                    .collect::<Vec<_>>()
+            );
         }
         let mut bytes = serde_json::to_vec(&line)?;
         bytes.push(b'\n');
@@ -430,6 +548,21 @@ impl StageObserver for Recorder {
 }
 
 impl Recorder {
+    fn scene_position(&self, position: Vec3f) -> Result<Vec3f> {
+        let Some((origin, yaw)) = self.scene_anchor else {
+            return Ok(position);
+        };
+        if !(position.x.hypot(position.z).hypot(position.y) <= 32.0) {
+            return Err("relative scene position outside fixture bounds".into());
+        }
+        let (sin, cos) = yaw.sin_cos();
+        Ok(Vec3f::new(
+            origin.x + position.x * cos - position.z * sin,
+            origin.y + position.y,
+            origin.z + position.x * sin + position.z * cos,
+        ))
+    }
+
     fn move_relative_props(
         &self,
         world: &mut HeadlessWorld,
@@ -514,6 +647,11 @@ impl Recorder {
 
 pub fn run_qualia_stage(source: &Path, output: &Path, bytes: &[u8]) -> Result<Value> {
     let request: Request = serde_json::from_slice(bytes)?;
+    if (request.stage.observe_recall_sources || request.stage.observe_predictions)
+        && !request.stage.observe_cognition
+    {
+        return Err("advanced evidence requires the sealed cognition observer".into());
+    }
     if request.stage.local_semantic_prior && request.stage.recorded_semantic_prior {
         return Err("a stage must select one semantic prior backend".into());
     }
@@ -524,6 +662,7 @@ pub fn run_qualia_stage(source: &Path, output: &Path, bytes: &[u8]) -> Result<Va
         stage: request.stage,
         path: output.join("intervals.jsonl"),
         actor: None,
+        scene_anchor: None,
         labels: Vec::new(),
         start: 0,
         before: None,

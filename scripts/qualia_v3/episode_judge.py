@@ -7,9 +7,18 @@ from .danger_transfer import measure_transfer, paired_transfer
 from .learning import measure_reversal, paired_reversal
 from .observe import observed
 from .prior import measure_prior, paired_prior
+from .retention import observe_retention, paired_retention
+from .interleave import measure_interleave, paired_interleave
+from .inspection import measure_inspection, paired_inspection
 
 
 def observe_episode(case, arm, design, stages, receipts=None):
+    if case in ("learn-retain", "learn-continual"):
+        return observe_retention(case, arm, design, stages, receipts)
+    if case == "memory-interleave":
+        return measure_interleave(arm, design, stages, receipts)
+    if case == "plan-inspect":
+        return measure_inspection(arm, design, stages, receipts)
     if case == "danger-fewshot":
         return measure_fewshot(arm, design, stages, receipts)
     if case == "danger-transfer":
@@ -471,6 +480,12 @@ def paired_episodes(case, arms):
     }
     if set(arms) != expected:
         raise ValueError("incomplete paired episode roster")
+    if case in ("learn-retain", "learn-continual"):
+        return paired_retention(case, arms)
+    if case == "memory-interleave":
+        return paired_interleave(arms)
+    if case == "plan-inspect":
+        return paired_inspection(arms)
     if case == "danger-fewshot":
         return paired_fewshot(arms)
     if case == "danger-transfer":

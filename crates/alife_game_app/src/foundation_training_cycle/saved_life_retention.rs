@@ -323,6 +323,7 @@ pub fn evaluate_saved_life_retention(
 pub(crate) trait StageObserver {
     fn semantic_prior_backend(&self) -> Option<&'static str>;
     fn real_time_cadence(&self) -> bool;
+    fn observe_recall_sources(&self) -> bool;
     fn open(
         &mut self,
         world: &mut alife_world::HeadlessWorld,
@@ -529,6 +530,7 @@ pub(crate) fn evaluate_with_observer(
     receipt["sampling_before"] =
         serde_json::to_value(runtime.foundation_training_sampling_state())?;
     if let Some(stage) = observer.as_deref_mut() {
+        runtime.capture_foundation_recall_sources(stage.observe_recall_sources());
         receipt["kind"] = serde_json::json!("qualia-v3-native-stage");
         receipt["stage"] = stage.open(runtime.world_mut(), id)?;
     }

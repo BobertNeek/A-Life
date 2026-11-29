@@ -30,6 +30,7 @@ def run_phase(
     world_ticks=None,
     *,
     recorded_prior_bank=None,
+    navigation_task=None,
 ):
     request = evidence / (name + ".request.json")
     now = int(time.time())
@@ -42,6 +43,8 @@ def run_phase(
         finalization_deadline_unix_seconds=now + 710,
         max_output_bytes=2**30,
     )
+    if navigation_task is not None:
+        retention["navigation_task"] = navigation_task
     save(request, dict(retention=retention, stage=recipe))
     target = temp / name
     backend = "off"
@@ -127,6 +130,7 @@ def run_cell(args, binary, nonce, actor, case, seed, side, reverse, arm, dest):
                 nonce,
                 design.get("world_ticks", {}).get(name),
                 recorded_prior_bank=bank,
+                navigation_task=design.get("navigation_tasks", {}).get(name),
             )
             stages[name] = frames
             stage_receipts[name] = receipt
