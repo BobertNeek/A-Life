@@ -383,10 +383,18 @@ impl BrainCapacityClass {
     }
 
     pub const fn n4096_research() -> Self {
+        const STRUCTURAL_RESERVE: u32 = crate::MAX_STRUCTURAL_EDGES as u32;
         Self {
             id: Self::N4096_RESEARCH_ID,
             execution: BrainExecutionBudget::production(
-                4_096, 65_536, 49_152, 8_192, 8_192, 384, 256, 16_384,
+                4_096,
+                65_536 + STRUCTURAL_RESERVE,
+                49_152 + STRUCTURAL_RESERVE,
+                8_192,
+                8_192,
+                384,
+                256,
+                16_384,
             ),
         }
     }

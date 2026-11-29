@@ -906,6 +906,28 @@ pub struct FoundationWeightAsset {
 }
 
 impl FoundationWeightAsset {
+    /// Same hereditary coordinates and source training stage. Changes to a
+    /// child's plasticity program can require a new manifest for these weights.
+    pub(crate) fn same_n2048_founder_coordinates(&self, other: &Self) -> bool {
+        let a = self.manifest();
+        let b = other.manifest();
+        a.foundation_id == FoundationId::N2048_V1
+            && b.foundation_id == a.foundation_id
+            && b.foundation_version == a.foundation_version
+            && b.compatibility_family_id == a.compatibility_family_id
+            && b.capacity_class_id == a.capacity_class_id
+            && b.sensor_profile == a.sensor_profile
+            && b.layout_digest == a.layout_digest
+            && b.action_decoder_digest == a.action_decoder_digest
+            && b.speech_decoder_digest == a.speech_decoder_digest
+            && b.memory_decoder_digest == a.memory_decoder_digest
+            && b.language_codebook_digest == a.language_codebook_digest
+            && b.route_abi_digest == a.route_abi_digest
+            && b.address_map_digest == a.address_map_digest
+            && b.training_stage == a.training_stage
+            && other.weights == self.weights
+    }
+
     pub const fn is_n2048_signed_motor_v3(&self) -> bool {
         self.manifest.foundation_id.raw() == FoundationId::N2048_EXPERIMENTAL_SIGNED_MOTOR_V3.raw()
     }

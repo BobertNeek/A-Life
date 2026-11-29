@@ -280,6 +280,7 @@ impl WorkbenchRoom {
         let captured = cpu_preparation::CapturedCpuPreparation {
             forecast_enabled: true,
             lookahead_enabled: false,
+            alias_evidence: alife_runtime::canonical_preparation::bound_alias_evidence(&draft, &resident.language_grounding),
             approximate_cache: None,
             draft,
             candidate_binding,

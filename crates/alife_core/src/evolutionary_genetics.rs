@@ -1160,6 +1160,7 @@ impl CreatureGenome {
                     && x.training_stage() == y.training_stage()
                     && a.weights().len() == b.weights().len()
             }
+            (Some(a), Some(b)) if a.same_n2048_founder_coordinates(b) => true,
             (a, b) => a == b,
         }
     }
@@ -1402,6 +1403,28 @@ impl CreatureGenome {
                     asset.manifest().training_stage(),
                 )?);
             genome.validate_contract()?;
+        }
+        if let Some(asset) = genome.n2048_foundation_candidate.as_ref()
+            .filter(|asset| asset.manifest().foundation_id() == crate::FoundationId::N2048_V1)
+        {
+            let newborn = genome.express()?;
+            let development = crate::DevelopmentState::new(genome.id, Tick::ZERO, NormalizedScalar::new(1.0)?);
+            let capacity = BrainCapacityClass::n2048();
+            let profile = asset.manifest().sensor_profile();
+            if crate::PhenotypeCompiler::compile_n2048_foundation_candidate(
+                newborn.brain_genome.clone(), development.clone(), asset.clone(),
+            ).is_err() {
+                let baseline = crate::PhenotypeCompiler::compile(&newborn.brain_genome, &capacity, &development, profile)?;
+                let rebound = crate::FoundationWeightAsset::from_trained_weights(
+                    &baseline, asset.weights().to_vec(), asset.manifest().training_stage(),
+                )?;
+                if !asset.same_n2048_founder_coordinates(&rebound) {
+                    return Err(ScaffoldContractError::IncompatibleGeneticClass);
+                }
+                crate::PhenotypeCompiler::compile_n2048_foundation_candidate(newborn.brain_genome, development, rebound.clone())?;
+                genome.n2048_foundation_candidate = Some(rebound);
+                genome.validate_contract()?;
+            }
         }
         Ok(genome)
     }
@@ -1717,8 +1740,14 @@ fn express_brain_genome(
     genome.id = source.id;
     genome.innate_priority = InnatePriorityGenes {
         reflex_strength: source.predisposition.reflex_strength.expressed()?,
+        // Explicit N2048 founders bind their inherited action-decoder ABI.
+        // Their compact prior is expressed by the ordinary hunger receptors.
         food_attraction: (source.predisposition.food_attraction.expressed()?
-            + source.compact_development_prior.map_or(0.0, crate::CompactDevelopmentPriorV1::foraging_gain)).min(1.0),
+            + if source.n2048_foundation_candidate.is_some() {
+                0.0
+            } else {
+                source.compact_development_prior.map_or(0.0, crate::CompactDevelopmentPriorV1::foraging_gain)
+            }).min(1.0),
         hazard_aversion: source.predisposition.hazard_aversion.expressed()?,
     };
     genome.parent_genome_ids = source.parent_genome_ids.clone();

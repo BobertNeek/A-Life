@@ -6,6 +6,7 @@ from .composition import measure_receive, paired_receive
 from .danger import measure_fewshot, paired_fewshot
 from .danger_transfer import measure_transfer, paired_transfer
 from .expression import measure_expression, paired_expression
+from .expansion import measure_expansion, paired_expansion
 from .learning import measure_reversal, paired_reversal
 from .lifecycle import measure_cross, paired_cross
 from .observe import observed
@@ -17,16 +18,28 @@ from .retention import observe_retention, paired_retention
 from .interleave import measure_interleave, paired_interleave
 from .inherited import measure_inherited, paired_inherited
 from .inspection import measure_inspection, paired_inspection
-from .structural import measure_specialization, measure_structure, paired_specialization, paired_structure
+from .structural import (
+    measure_specialization,
+    measure_structure,
+    paired_specialization,
+    paired_structure,
+)
 from .transplant import measure_transplant, paired_transplant
 from .population import measure_defense, paired_defense
 from .peer import PEER_CASE_ARMS, measure_peer, paired_peer
 from .remedy import measure_remedy, paired_remedy
 from .selection import measure_selection, paired_selection
-from .social import measure_observation, measure_teacher, paired_observation, paired_teacher
+from .social import (
+    measure_observation,
+    measure_teacher,
+    paired_observation,
+    paired_teacher,
+)
 
 
 def observe_episode(case, arm, design, stages, receipts=None):
+    if case == "dev-expand":
+        return measure_expansion(design, stages, receipts)
     if case == "dev-cross":
         return measure_cross(design, stages, receipts)
     if case == "dev-transplant":
@@ -529,6 +542,8 @@ def paired_episodes(case, arms):
         return paired_peer(arms)
     if case == "dev-cross":
         return paired_cross(arms)
+    if case == "dev-expand":
+        return paired_expansion(arms)
     if case == "plan-compose":
         return paired_compose(arms)
     if case == "danger-defense":

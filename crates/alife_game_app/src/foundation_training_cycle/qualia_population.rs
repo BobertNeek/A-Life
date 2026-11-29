@@ -22,7 +22,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
     io::{BufWriter, Write},
-    path::Path,
+    path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -70,6 +70,17 @@ struct Recipe {
     ecology: Option<PopulationEcology>,
     #[serde(default)]
     private_inventory: bool,
+    #[serde(default)]
+    verify_growth_anchors: bool,
+    growth_anchor_reopen: Option<PathBuf>,
+    #[serde(default)]
+    growth_endpoint_reopen: Option<PathBuf>,
+    #[serde(default)]
+    activate_research_growth: bool,
+    #[serde(default)]
+    observe_neural_work: bool,
+    #[serde(default)]
+    rebuild_control: bool,
 }
 
 #[derive(Deserialize)]
@@ -258,6 +269,7 @@ fn decisions(runtime: &GpuLiveBrainRuntime, observe_planning: bool) -> Result<Ve
                 "social":perception.sensory().social_context.nearest_agents,
                 "grounded":perception.grounded_object_slots(),
                 "grounding":runtime.sealed_language_grounding(header.organism_id, header.sequence_id),
+                "alias_similarity":runtime.observed_alias_similarity(perception),
                 "planning":planning,
                 "channels":channels, "pain":outcome.pain_delta, "outcome_tick":outcome.outcome_tick,
             }))
@@ -352,7 +364,13 @@ fn objects(world: &HeadlessWorld, ids: &[WorldEntityId]) -> Vec<Value> {
 
 pub fn run_qualia_population(source: &Path, output: &Path, bytes: &[u8]) -> Result<Value> {
     let recipe: Recipe = serde_json::from_slice(bytes)?;
-    if !(1..=256).contains(&recipe.world_ticks)
+    if recipe.world_ticks > 256
+        || (recipe.world_ticks == 0 && !recipe.rebuild_control)
+        || (recipe.rebuild_control
+            && (recipe.world_ticks != 0
+                || recipe.activate_research_growth
+                || !recipe.spawn_props.is_empty()
+                || !recipe.retire_props.is_empty()))
         || recipe.spawn_props.len() > 10
         || recipe.retire_props.len() > 8
         || recipe.observe_props.len() > 10
@@ -367,6 +385,13 @@ pub fn run_qualia_population(source: &Path, output: &Path, bytes: &[u8]) -> Resu
                 || recipe.player_query.is_some()))
         || recipe.separate_residents.len() > 3
         || (recipe.separate_focal && recipe.scene_peer.is_none())
+        || (recipe.activate_research_growth
+            && !recipe.verify_growth_anchors
+            && recipe.growth_anchor_reopen.is_none())
+        || (recipe.growth_endpoint_reopen.is_some()
+            && (!recipe.activate_research_growth || recipe.growth_anchor_reopen.is_none()))
+        || (recipe.activate_research_growth
+            && (recipe.peer.is_some() || recipe.lineage_monitor || recipe.managed_cross.is_some()))
         || recipe.teacher_cues.len() > 16
         || recipe.teacher_cues.windows(2).any(|c| c[0].at >= c[1].at)
         || recipe
@@ -415,7 +440,30 @@ pub fn run_qualia_population(source: &Path, output: &Path, bytes: &[u8]) -> Resu
         &checkpoints,
     )?;
     runtime.rebind_durable_checkpoint_boundary(&save_path, &assets, &loaded.save)?;
-    if recipe.lineage_monitor {
+    let origin_sha256 = sha256(&original);
+    let growth_anchor_audit =
+        if recipe.verify_growth_anchors || recipe.growth_anchor_reopen.is_some() {
+            Some(runtime.verify_qualia_growth_anchors(
+                recipe.actor,
+                &output.join("growth"),
+                recipe.growth_anchor_reopen.as_deref(),
+                recipe.activate_research_growth,
+            )?)
+        } else {
+            None
+        };
+    let reopened_growth = recipe
+        .growth_endpoint_reopen
+        .as_ref()
+        .map(|endpoint| {
+            runtime.reopen_qualia_grown_life(recipe.actor, &loaded.save, &origin_sha256, endpoint)
+        })
+        .transpose()?;
+    if recipe.lineage_monitor
+        || recipe.peer.is_some()
+        || recipe.managed_cross.is_some()
+        || runtime.world().organism_registry().iter().count() > 1
+    {
         qualia_lifecycle::attach_genetic_archive(&mut runtime, &output.join("lineage"))?;
     }
     if recipe.observe_planning {
@@ -647,9 +695,7 @@ pub fn run_qualia_population(source: &Path, output: &Path, bytes: &[u8]) -> Resu
     let birth = recipe
         .managed_cross
         .as_ref()
-        .map(|cross| {
-            qualia_lifecycle::cross(&mut runtime, &output.join("lineage"), recipe.actor, cross)
-        })
+        .map(|cross| qualia_lifecycle::cross(&mut runtime, recipe.actor, cross))
         .transpose()?;
     let start = runtime.world().tick().raw();
     let opening_lineage = recipe
@@ -708,6 +754,7 @@ pub fn run_qualia_population(source: &Path, output: &Path, bytes: &[u8]) -> Resu
             "pressure_gates":runtime.world().pressure_gates().collect::<Vec<_>>(),
             "lineage":recipe.lineage_monitor.then(|| qualia_lifecycle::lineage_census(runtime.world())),
             "ecology":recipe.lineage_monitor.then(|| runtime.world().ecology_metrics()),
+            "neural_work":recipe.observe_neural_work.then(|| runtime.last_activity_work_receipts()),
             "teacher_emissions":nursery_events,
         }))?;
         row.push(b'\n');
@@ -733,17 +780,32 @@ pub fn run_qualia_population(source: &Path, output: &Path, bytes: &[u8]) -> Resu
     trace.flush()?;
     trace.get_ref().sync_all()?;
     runtime.quiesce_live_foundation_checkpoint(deadline + 120)?;
-    let exact = runtime.capture_portable_checkpoint()?;
-    let published = GpuDurableSaveManifest::publish_snapshot(&save_path, &assets, &exact)?;
-    if published.save != exact
-        || fs::read(&source)? != original
-        || runtime.world().tick().raw() != end
-    {
+    let (endpoint, closed_creatures, growth_end) = if recipe.activate_research_growth {
+        let growth = runtime.publish_grown_life(
+            recipe.actor,
+            &loaded.save,
+            &origin_sha256,
+            &output.join("growth"),
+        )?;
+        ("growth/grown-life.json", None, Some(growth))
+    } else {
+        let exact = runtime.capture_portable_checkpoint()?;
+        let published = GpuDurableSaveManifest::publish_snapshot(&save_path, &assets, &exact)?;
+        if published.save != exact {
+            return Err("portable population boundary changed during publication".into());
+        }
+        (
+            "life/world.json",
+            Some(qualia_lifecycle::census(&exact)),
+            None,
+        )
+    };
+    if fs::read(&source)? != original || runtime.world().tick().raw() != end {
         return Err("population checkpoint boundary changed during publication".into());
     }
     let receipt = json!({
         "schema":1, "kind":"qualia-v3-population-stage", "hardware":hardware,
-        "source_sha256":sha256(&original), "recipe_sha256":sha256(bytes),
+        "source_sha256":origin_sha256, "recipe_sha256":sha256(bytes),
         "opening_tick":start, "end_tick":end, "actor":recipe.actor, "peer":peer, "props":props,
         "scene_anchor":{"origin":origin,"yaw":yaw,"entity":anchor},
         "player_query":player_query,
@@ -751,8 +813,10 @@ pub fn run_qualia_population(source: &Path, output: &Path, bytes: &[u8]) -> Resu
         "opening_lineage":opening_lineage,
         "development_prior":development_prior.map(|prior| prior.canonical_bytes()),
         "private_opening":opening_private, "private_admitted":admitted_private,
-        "closed_creatures":qualia_lifecycle::census(&exact),
-        "endpoint":"life/world.json", "endpoint_sha256":sha256(&fs::read(&save_path)?),
+        "growth_anchor_audit":growth_anchor_audit,"growth_endpoint":growth_end,
+        "reopened_growth_endpoint":reopened_growth,
+        "closed_creatures":closed_creatures,
+        "endpoint":endpoint, "endpoint_sha256":sha256(&fs::read(output.join(endpoint))?),
         "trace_sha256":format!("{:x}", trace_sha.finalize()),
         "prior":runtime.semantic_prior_metrics(),
     });

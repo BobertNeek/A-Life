@@ -6,6 +6,7 @@ from .composition import COMPOSITION_ARMS, receive_episode
 from .danger import FEWSHOT_ARMS, fewshot
 from .danger_transfer import TRANSFER_ARMS, transfer
 from .expression import EXPRESSION_ARMS, express_episode
+from .expansion import EXPANSION_ARMS, expansion_episode
 from .learning import REVERSAL_ARMS, reversal
 from .lifecycle import CROSS_ARMS, cross_episode
 from .interleave import INTERLEAVE_ARMS, interleave
@@ -20,7 +21,12 @@ from .plan_compose import COMPOSE_ARMS as PLAN_COMPOSE_ARMS, compose_episode
 from .retention import CONTINUAL_ARMS, RETAIN_ARMS, continual, retain
 from .remedy import REMEDY_ARMS, remedy_episode
 from .selection import SELECTION_ARMS, selection_episode
-from .structural import SPECIALIZE_ARMS, STRUCTURE_ARMS, specialization_episode, structural_episode
+from .structural import (
+    SPECIALIZE_ARMS,
+    STRUCTURE_ARMS,
+    specialization_episode,
+    structural_episode,
+)
 from .transplant import TRANSPLANT_ARMS, transplant_episode
 from .social import SOCIAL_ARMS, social_observe, social_teacher
 
@@ -51,6 +57,7 @@ ADVANCED_EPISODE_ARMS = {
     "dev-prior": PRIOR_ARMS,
     "drive-remedy": REMEDY_ARMS,
     "dev-cross": CROSS_ARMS,
+    "dev-expand": EXPANSION_ARMS,
     "dev-transplant": TRANSPLANT_ARMS,
     "dev-selection": SELECTION_ARMS,
     "dev-inherit": INHERIT_ARMS,
@@ -62,13 +69,27 @@ ADVANCED_EPISODE_ARMS = {
     **PEER_CASE_ARMS,
 }
 EPISODE_ARMS = ARMS | ADVANCED_EPISODE_ARMS
-POPULATION_CASES = set(POPULATION_ARMS) | set(SOCIAL_ARMS) | set(COMPOSITION_ARMS) | set(PEER_CASE_ARMS) | {
-    "dev-cross", "dev-transplant", "dev-selection", "plan-compose", "express-disambiguate",
-    "dev-inherit", "dev-private",
-}
+POPULATION_CASES = (
+    set(POPULATION_ARMS)
+    | set(SOCIAL_ARMS)
+    | set(COMPOSITION_ARMS)
+    | set(PEER_CASE_ARMS)
+    | {
+        "dev-cross",
+        "dev-expand",
+        "dev-transplant",
+        "dev-selection",
+        "plan-compose",
+        "express-disambiguate",
+        "dev-inherit",
+        "dev-private",
+    }
+)
 
 
 def episode(actor, case, arm, seed, side, reverse, prior_backend="local"):
+    if case == "dev-expand":
+        return expansion_episode(actor, arm, seed, side, reverse)
     if case == "dev-cross":
         return cross_episode(actor, arm, seed, side, reverse)
     if case == "dev-transplant":

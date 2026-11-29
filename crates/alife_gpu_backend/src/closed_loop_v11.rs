@@ -197,6 +197,62 @@ impl GpuV11Checkpoint {
     ) -> Result<Self, ScaffoldContractError> {
         Ok(GpuV11CausalState::for_phenotype(phenotype)?.checkpoint())
     }
+
+    /// Remap the actual live graph and preserve the order of dendritic taps.
+    pub fn transport_growth_topology(
+        &self,
+        anchors: &[u32],
+        target_count: u32,
+    ) -> Result<Self, ScaffoldContractError> {
+        GpuV11CausalState::restore(self.clone())?;
+        if self.pending_lifetime_synapse.is_some() || anchors.len() != self.neuron_count as usize {
+            return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
+        }
+        let structural = self
+            .structural
+            .remap_growth_anchors(anchors, target_count)
+            .map_err(|_| ScaffoldContractError::InvalidSparseProjectionSchema)?;
+        let map = |index: u32| anchors[index as usize];
+        let dendritic_branches = DendriticBranchSet::new(
+            self.dendritic_branches
+                .branches()
+                .iter()
+                .cloned()
+                .map(|mut branch| {
+                    branch.target = map(branch.target);
+                    for tap in &mut branch.inputs {
+                        tap.source = map(tap.source);
+                    }
+                    branch
+                })
+                .collect(),
+        )?;
+        let sparse_spans = self
+            .sparse_spans
+            .iter()
+            .map(|span| GpuV11SparseSpan {
+                target: map(span.target),
+                edges: span
+                    .edges
+                    .iter()
+                    .map(|edge| GpuV11SparseEdge {
+                        source: map(edge.source),
+                        target: map(edge.target),
+                        ..*edge
+                    })
+                    .collect(),
+            })
+            .collect();
+        let grown = Self {
+            neuron_count: target_count,
+            dendritic_branches,
+            structural,
+            sparse_spans,
+            ..self.clone()
+        };
+        GpuV11CausalState::restore(grown.clone())?;
+        Ok(grown)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

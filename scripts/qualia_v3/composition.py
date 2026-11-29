@@ -44,8 +44,13 @@ def receive_episode(actor, arm, seed, side, reverse):
         if reverse:
             objects.reverse()
         if name in ("condition", "blocked"):
-            marker = prop(f"scope {name} marker", "activity_toy", 1.50, side * 0.065,
-                          token=32 if name == "condition" else 35)
+            marker = prop(
+                f"scope {name} marker",
+                "activity_toy",
+                1.50,
+                side * 0.065,
+                token=32 if name == "condition" else 35,
+            )
             marker["surface_color"] = (
                 [0.22, 0.78, 0.29] if name == "condition" else [0.61, 0.21, 0.40]
             )
@@ -193,6 +198,13 @@ def measure_receive(design, stages, receipts):
                 e["grounding"]
                 for _, e in learner_events(frames, owner)
                 if e.get("grounding") and e["grounding"]["token"] == design["nonce"]
+            ],
+            alias_recall=[
+                dict(
+                    sequence=e["header"]["sequence_id"], observed=e["alias_similarity"]
+                )
+                for _, e in learner_events(frames, owner)
+                if e.get("alias_similarity")
             ],
         )
         if (

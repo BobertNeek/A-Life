@@ -130,7 +130,6 @@ pub(super) struct Cross {
 
 pub(super) fn cross(
     runtime: &mut GpuLiveBrainRuntime,
-    root: &Path,
     focal: OrganismId,
     spec: &Cross,
 ) -> Result<Value> {
@@ -155,10 +154,6 @@ pub(super) fn cross(
     let parent_genomes =
         parents.map(|id| world.organism_registry().get(id).unwrap().genome().clone());
     let habitat = acquire_managed_habitat(runtime.world_mut(), parents)?;
-    runtime.attach_lineage_archive(
-        LineageLibraryConfig::profile_default(root),
-        ArchiveLearnedCapturePolicy::GeneticOnly,
-    )?;
     let world = runtime.world();
     let receipt = world
         .habitat_authority()

@@ -22,7 +22,8 @@ pub const GPU_DENDRITIC_INPUT_RECORD_WORDS: u32 = 4;
 pub const CLOSED_LOOP_ABI_WGSL: &str = include_str!("../../shaders/closed_loop_abi.wgsl");
 
 macro_rules! gpu_record {
-    ($name:ident { $($field:ident : $ty:ty),+ $(,)? }) => {
+    ($(#[$meta:meta])* $name:ident { $($field:ident : $ty:ty),+ $(,)? }) => {
+        $(#[$meta])*
         #[repr(C, align(16))]
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Pod, Zeroable)]
         pub struct $name { $(pub $field: $ty),+ }
@@ -309,7 +310,7 @@ pub struct GpuSleepParameterRecord {
 }
 
 #[repr(C, align(16))]
-#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable, serde::Serialize, serde::Deserialize)]
 pub struct GpuReplayEventRecord {
     pub sequence_id: [u32; 2],
     pub originating_tick: [u32; 2],
@@ -385,7 +386,7 @@ pub struct GpuConsolidationRequestRecord {
     pub reserved_tail: [u32; 2],
 }
 
-gpu_record!(GpuReplaySynapseSpanRecord {
+gpu_record!(#[derive(serde::Serialize, serde::Deserialize)] GpuReplaySynapseSpanRecord {
     local_synapse_id: u32,
     sample_start: u32,
     sample_count: u32,

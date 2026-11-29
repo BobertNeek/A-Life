@@ -2893,6 +2893,7 @@ impl CpuCanonicalHost {
             let preparation = prepare_frame(
                 &CanonicalPreparationInput {
                     lookahead_enabled: false,
+                    alias_evidence: alife_runtime::canonical_preparation::bound_alias_evidence(&draft, &r.language_grounding),
                     draft,
                     candidate_binding,
                     sequence_id: sequence,

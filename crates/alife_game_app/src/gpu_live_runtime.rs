@@ -50,6 +50,8 @@ pub(crate) mod semantic_prior;
 mod sleep_atomicity_tests;
 #[cfg(test)]
 mod sleeping_body_contact_tests;
+#[cfg(feature = "hot-weight-workbench")]
+mod qualia_growth;
 mod staged_tick;
 #[cfg(feature = "hot-weight-workbench")]
 pub(crate) mod workbench;
@@ -7136,7 +7138,7 @@ impl GpuLiveBrainRuntime {
             self.brain_class,
             self.sensor_profile,
             child_organism_id,
-        )?;
+        ).map_err(|error| invalid_receipt(format!("managed newborn neural dependency cannot be admitted: {error}")))?;
 
         self.world = candidate_world;
         self.reconcile_population()?;
@@ -8660,6 +8662,16 @@ impl GpuLiveBrainRuntime {
             .utterance_receipts_v2()
             .last()
             .filter(|receipt| receipt.sequence_id == sequence)
+    }
+
+    #[cfg(feature = "hot-weight-workbench")]
+    pub(crate) fn observed_alias_similarity(&self, frame: &PerceptionFrame) -> Vec<(alife_core::TrackedObjectId, f32)> {
+        let Some(resident) = self.residents.get(&frame.organism_id().raw()) else { return Vec::new(); };
+        let words = &frame.sensory().language_context;
+        frame.grounded_object_slots().iter().filter_map(|slot| {
+            let confidence = resident.language_grounding.alias_material_match(words, slot, frame.tick());
+            (confidence > 0.0).then_some((slot.tracked_object_id, confidence))
+        }).collect()
     }
 
     #[cfg(feature = "hot-weight-workbench")]

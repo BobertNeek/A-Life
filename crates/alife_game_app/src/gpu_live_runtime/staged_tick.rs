@@ -575,14 +575,18 @@ impl GpuLiveBrainRuntime {
                 };
                 grounded_perception_wall_ns = grounded_perception_wall_ns
                     .saturating_add(grounded_perception_started.map_or(0, elapsed_ns));
+                let alias_evidence = alife_runtime::canonical_preparation::bound_alias_evidence(
+                    &draft, &resident.language_grounding,
+                );
                 Ok(CapturedLivePreparation {
                     handle,
                     world_entity_id,
                     input: CapturedCpuPreparation {
                         forecast_enabled: self.candidate_forecasts_enabled,
                         lookahead_enabled: self.candidate_lookahead_enabled,
-                        approximate_cache: (!audited_cognition)
+                        approximate_cache: (!audited_cognition && alias_evidence.is_empty())
                             .then(|| resident.approximate_cache.clone()),
+                        alias_evidence,
                         draft,
                         candidate_binding,
                         sequence_id: ExperienceSequenceId(resident.next_sequence),

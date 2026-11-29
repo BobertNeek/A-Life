@@ -357,6 +357,16 @@ fn target_prior_residual(
 pub type ObjectTopologyEvidence =
     BTreeMap<alife_core::TrackedObjectId, (NormalizedScalar, NormalizedScalar)>;
 
+pub fn bound_alias_evidence(
+    draft: &PerceptionFrameDraft, ledger: &LanguageGroundingLedger,
+) -> BTreeMap<TrackedObjectId, NormalizedScalar> {
+    let words = &draft.sensory().language_context;
+    draft.grounded_object_slots().iter().filter_map(|slot| {
+        let confidence = ledger.alias_material_match(words, slot, draft.tick());
+        (confidence > 0.0).then_some((slot.tracked_object_id, NormalizedScalar(confidence)))
+    }).collect()
+}
+
 pub fn topology_evidence_for_draft(
     draft: &PerceptionFrameDraft,
     topology: &TopologySidecar,
@@ -703,6 +713,7 @@ pub fn sleep_consolidation_config_for(
 #[derive(Debug, Clone)]
 pub struct CanonicalPreparationInput {
     pub lookahead_enabled: bool,
+    pub alias_evidence: BTreeMap<TrackedObjectId, NormalizedScalar>,
     pub draft: PerceptionFrameDraft,
     pub candidate_binding: Option<GroundedCandidateBinding>,
     pub sequence_id: ExperienceSequenceId,
@@ -993,7 +1004,14 @@ fn prepare_canonical_frame_impl(
         let attention_context_started = measure.then(std::time::Instant::now);
         let mut peripheral_summaries =
             grounded_peripheral_summaries(draft.grounded_object_slots())?;
-        let topology_evidence = topology_evidence_for_draft(draft, topology)?;
+        let mut topology_evidence = topology_evidence_for_draft(draft, topology)?;
+        for (object, &confidence) in &input.alias_evidence {
+            NormalizedScalar::new(confidence.raw())?;
+            let (concept, _) = topology_evidence.get_mut(object).ok_or(ScaffoldContractError::InvalidPerceptionFrame)?;
+            if confidence.raw() > concept.raw() {
+                *concept = confidence;
+            }
+        }
         let body_need = input
             .homeostasis
             .drives

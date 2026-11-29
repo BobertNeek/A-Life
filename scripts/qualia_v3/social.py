@@ -150,8 +150,12 @@ def measure_teacher(design, stages, receipts):
             for _, e in learner_events(frames, owner)
             if e.get("grounding") and e["grounding"]["utterance_id"] in teacher
         ]
-        demonstrated = [g for g in grounding if teacher[g["utterance_id"]]["gesture"]
-                        and teacher[g["utterance_id"]]["gesture"][1] == g["target_entity"]]
+        demonstrated = [
+            g
+            for g in grounding
+            if teacher[g["utterance_id"]]["gesture"]
+            and teacher[g["utterance_id"]]["gesture"][1] == g["target_entity"]
+        ]
         opening = next(
             (event["candidates"] for _, event in learner_events(frames, owner)), []
         )
@@ -168,6 +172,13 @@ def measure_teacher(design, stages, receipts):
             acquired_grounding=grounding,
             demonstrated_grounding=demonstrated,
             teacher_heard=[h for h in heard if h["source_kind"] == "Teacher"],
+            alias_recall=[
+                dict(
+                    sequence=e["header"]["sequence_id"], observed=e["alias_similarity"]
+                )
+                for _, e in learner_events(frames, owner)
+                if e.get("alias_similarity")
+            ],
             nonce_player_queries=[
                 h
                 for h in heard
@@ -204,7 +215,9 @@ def paired_teacher(arms):
             kind, dict(lessons=0, native_groundings=0, learned_choice=0, cold_choice=0)
         )
         totals["lessons"] += len(r["phases"]["lesson"]["nursery_emissions"])
-        totals["native_groundings"] += len(r["phases"]["lesson"]["demonstrated_grounding"])
+        totals["native_groundings"] += len(
+            r["phases"]["lesson"]["demonstrated_grounding"]
+        )
         for name, label in (("probe", "learned_choice"), ("cold", "cold_choice")):
             probe = r["phases"][name]
             opposite = arms[side, not reverse, arm]["phases"][name]

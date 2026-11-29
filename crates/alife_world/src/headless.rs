@@ -6752,7 +6752,7 @@ impl HeadlessWorld {
             self.organism_registry.get_by_world_entity_id(entity)
                 .filter(|resident| resident.lifecycle().is_alive() && resident.organism_id() != command.organism_id)
                 .map(WorldOrganismRecord::organism_id)
-        });
+        }).or_else(|| self.directed_speech_receiver(command.organism_id, payload.speech_act));
         let utterance = self.emit_creature_utterance(utterance_id, command.organism_id, addressee, payload)?;
         self.last_creature_utterance_ticks
             .insert(command.organism_id.raw(), self.tick);
@@ -6768,6 +6768,29 @@ impl HeadlessWorld {
         self.last_touched_entities.clear();
         self.last_action_result = Some(result.clone());
         Ok(result)
+    }
+
+    fn directed_speech_receiver(&self, speaker: OrganismId, act: SpeechActKind) -> Option<OrganismId> {
+        if !matches!(act, SpeechActKind::Request | SpeechActKind::Respond | SpeechActKind::Acknowledge | SpeechActKind::Refuse) {
+            return None;
+        }
+        let source = self.agent_for(speaker).ok()?;
+        let yaw = source.body_yaw + source.head_yaw;
+        let mut listeners = self.organism_registry.iter().filter_map(|candidate| {
+            if candidate.organism_id() == speaker || !candidate.lifecycle().is_alive() {
+                return None;
+            }
+            let listener = self.entity(candidate.world_entity_id())?;
+            let delta = subtract(listener.position, source.position);
+            let horizontal = delta.x.hypot(delta.z);
+            let facing = delta.x * yaw.cos() + delta.z * yaw.sin();
+            (horizontal > 0.0 && facing >= 0.92 * horizontal
+                && horizontal.hypot(delta.y) <= crate::DEFAULT_SPEECH_HEARING_RADIUS
+                && self.solid_segment_clear(source.position, listener.position))
+                .then(|| candidate.organism_id())
+        });
+        let receiver = listeners.next()?;
+        listeners.next().is_none().then_some(receiver)
     }
 
     fn insert_object(
@@ -9415,7 +9438,7 @@ fn legacy_action_for_motor_channel(
         MotorChannel::Vocal => (
             ActionKind::Vocalize.canonical_id(),
             ActionKind::Vocalize,
-            alife_core::ActionTarget::new(None, None),
+            command.target.unwrap_or(alife_core::ActionTarget::NONE),
         ),
         MotorChannel::Posture if command.primitive == ActionKind::Idle.canonical_id() => (
             ActionKind::Idle.canonical_id(),

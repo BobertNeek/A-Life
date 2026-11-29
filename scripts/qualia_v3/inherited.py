@@ -1,7 +1,6 @@
 """Compact developmental priors and private-history isolation in fresh lives."""
 
-from math import sqrt
-
+from .advanced import leakage_interval
 from .learning import FOODS, SURFACE_MATERIALS
 from .plan_compose import paid_on
 from .population import body
@@ -10,7 +9,7 @@ from .social import first_choice, learner_events
 
 MODES = ("promoted", "unpromoted", "unrelated")
 INHERIT_ARMS = MODES
-PRIVATE_ARMS = tuple(f"{mode}-{replicate}" for replicate in range(5) for mode in MODES)
+PRIVATE_ARMS = tuple(f"{mode}-{replicate}" for replicate in range(12) for mode in MODES)
 
 
 def inherited_episode(actor, case, arm, seed, side, reverse):
@@ -84,6 +83,13 @@ def inherited_episode(actor, case, arm, seed, side, reverse):
             )
         )
         forks["sensitive-adult"] = "quiet-endpoint"
+        prompt = phases[-1][2]
+        quiet_adult = {
+            field: value for field, value in prompt.items() if field != "player_query"
+        }
+        roles["quiet-adult"] = roles["sensitive-adult"]
+        phases.append(("quiet-adult", 32, quiet_adult))
+        forks["quiet-adult"] = "quiet-endpoint"
     peer = "fresh prior descendant"
     phases.append(
         (
@@ -171,11 +177,11 @@ def measure_inherited(design, stages, receipts):
     if leaks:
         issues.append("fresh embryo private inventory contained acquired records")
     facts = {}
-    for name in ("sensitive-adult", "newborn", "novel", "cold"):
+    for name in ("sensitive-adult", "quiet-adult", "newborn", "novel", "cold"):
         if name not in stages:
             continue
         frames, receipt = stages[name], receipts[name]
-        resident = owner if name == "sensitive-adult" else peer
+        resident = owner if name.endswith("-adult") else peer
         ids = {
             role: dict(receipt["props"])[label]
             for role, label in design["roles"][name].items()
@@ -196,7 +202,7 @@ def measure_inherited(design, stages, receipts):
             for h in e["heard"]
             if h and h["token_id"] == design["canary"]
         ]
-        if name != "sensitive-adult" and (
+        if not name.endswith("-adult") and (
             canary or any(f["teacher_emissions"] for f in frames)
         ):
             issues.append("descendant received the private adult canary")
@@ -212,25 +218,16 @@ def measure_inherited(design, stages, receipts):
         unresolved=sorted(set(issues)),
         phases=facts,
         inventory=inventory,
+        history_source=receipts["quiet-endpoint"]["endpoint_sha256"],
         explicit_private_records=leaks,
         native_compact_prior=prior,
         official_points=None,
     )
 
 
-def wilson_95(hits, n):
-    if not n:
-        return (0.0, 1.0)
-    z = 1.959963984540054
-    p, denom = hits / n, 1 + z * z / n
-    center = (p + z * z / (2 * n)) / denom
-    width = z * sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / denom
-    return max(0.0, center - width), min(1.0, center + width)
-
-
 def paired_inherited(arms):
     issues = {u for r in arms.values() for u in r["unresolved"]}
-    modes = {}
+    modes, history_pairs = {}, {}
     for (side, reverse, arm), r in arms.items():
         mode = arm.split("-")[0]
         t = modes.setdefault(
@@ -246,10 +243,23 @@ def paired_inherited(arms):
         t["proven_priors"] += bool(r["native_compact_prior"])
         t["tested"] += 1
         adult = r["phases"].get("sensitive-adult", {})
-        t["sensitive_adult_histories"] += bool(
-            adult.get("actual_canary_hearing") and adult.get("recalled_mapping")
+        quiet = r["phases"].get("quiet-adult", {})
+        sensitive = bool(
+            adult.get("actual_canary_hearing")
+            and adult.get("recalled_mapping")
+            and not quiet.get("recalled_mapping")
         )
+        t["sensitive_adult_histories"] += sensitive
         t["recalled_without_external_query"] += r["phases"]["cold"]["recalled_mapping"]
+        if (
+            sensitive
+            and mode != "unrelated"
+            and (mode == "unpromoted" or r["native_compact_prior"])
+        ):
+            key = (side, reverse, arm.split("-", 1)[1], r["history_source"])
+            history_pairs.setdefault(key, {})[mode] = r["phases"]["cold"][
+                "recalled_mapping"
+            ]
         latency = r["phases"]["newborn"]["payoff_latency"]
         if latency is not None:
             t["paid_latency"].append(latency)
@@ -260,14 +270,26 @@ def paired_inherited(arms):
             for role in FOODS
         ):
             issues.add("offspring novel choices did not change native allocations")
-    p, c = modes["promoted"], modes["unpromoted"]
-    pl, ph = wilson_95(p["recalled_without_external_query"], p["tested"])
-    cl, ch = wilson_95(c["recalled_without_external_query"], c["tested"])
-    interval = [pl - ch, ph - cl]
+    pairs = [
+        pair
+        for pair in history_pairs.values()
+        if set(pair) == {"promoted", "unpromoted"}
+    ]
+    both = len(pairs)
+    interval = (
+        leakage_interval(
+            both,
+            sum(pair["promoted"] and not pair["unpromoted"] for pair in pairs),
+            sum(pair["unpromoted"] and not pair["promoted"] for pair in pairs),
+        )
+        if pairs
+        else None
+    )
     return dict(
         unresolved=sorted(issues),
         native_offspring_comparisons=modes,
-        descriptive_risk_difference_envelope=interval,
+        matched_sensitive_histories=both,
+        observed_risk_difference_interval=interval,
         preregistered_equivalence_margin=[-0.10, 0.10],
         paired_diagnostic_milestones=None,
         official_points=None,

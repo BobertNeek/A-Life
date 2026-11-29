@@ -2,6 +2,7 @@
 
 import gzip
 import json
+import shutil
 import subprocess
 import tempfile
 from hashlib import sha256
@@ -76,12 +77,29 @@ def run_population(binary, source, output, phases, design):
         dir=output.parent, prefix="population-"
     ) as directory:
         endpoints = {"source": source}
+        neural_assets = {}
         last = "source"
         for phase, count, recipe in phases:
+            if "growth_anchor_reopen" in recipe:
+                recipe = dict(
+                    recipe,
+                    growth_anchor_reopen=str(
+                        neural_assets[recipe["growth_anchor_reopen"]]
+                    ),
+                )
+            if "growth_endpoint_reopen" in recipe:
+                recipe = dict(
+                    recipe,
+                    growth_endpoint_reopen=str(
+                        endpoints[recipe["growth_endpoint_reopen"]]
+                    ),
+                )
             if recipe.get("scene_peer") == "@offspring":
                 birth = (receipts["birth"]["managed_cross"] or {}).get("outcome", {})
                 if "organism" not in birth:
-                    raise ValueError("managed cross did not admit an offspring to probe")
+                    raise ValueError(
+                        "managed cross did not admit an offspring to probe"
+                    )
                 recipe = dict(recipe, scene_peer=f"organism-{birth['organism']}")
             args = output / f"{phase}.request.json"
             dump(args, recipe)
@@ -122,6 +140,25 @@ def run_population(binary, source, output, phases, design):
                 output / f"{phase}.jsonl.gz", "xb", compresslevel=1
             ) as archived:
                 archived.write(trace)
+            growth = receipt.get("growth_anchor_audit")
+            if growth and growth.get("new_neural_asset") == "growth-neural.json":
+                asset = root / "growth" / "growth-neural.json"
+                neural_assets[phase] = asset
+                with (
+                    asset.open("rb") as src,
+                    gzip.open(
+                        output / f"{phase}.growth-neural.json.gz", "xb", compresslevel=1
+                    ) as dest,
+                ):
+                    shutil.copyfileobj(src, dest)
+            if (receipt.get("growth_endpoint") or {}).get("continuation"):
+                with (
+                    endpoint.open("rb") as src,
+                    gzip.open(
+                        output / f"{phase}.grown-life.json.gz", "xb", compresslevel=1
+                    ) as dest,
+                ):
+                    shutil.copyfileobj(src, dest)
             stages[phase], receipts[phase], endpoints[phase] = frames, receipt, endpoint
             last = phase
     return stages, receipts

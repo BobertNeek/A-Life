@@ -188,8 +188,22 @@ Private-history cells query sensitive adults separately and observe descendants
 without the private cue. Wild trials establish founding trait variation, let
 ordinary world biology and creature actions determine reproduction, and record
 lineage depth, resource regrowth, movement and neutral marker frequency.
-Use `--selection-intervals` for a short fixture diagnostic. `dev-expand` still
-requires same-life admission to an active larger class and a durable reopen.
+Use `--selection-intervals` for a short fixture diagnostic.
+
+```sh
+python scripts/qualia_v3_bench.py run CURRENT.alife-checkpoint growth-run --bin-dir target/release --cases dev-expand
+python scripts/run_qualia_v3_episodes.py target/release/qualia_v3_stage CURRENT.alife-checkpoint growth-cell --cases dev-expand --seeds 11 --cell dev-expand-11-1-0-expanded
+```
+
+Expansion uses a mature canonical N2048 source and compares the unchanged life,
+a same-size checkpoint rebuild and a research N4096 admission. The runner
+records the old-anchor map, exact native neural readbacks, completed decisions
+and GPU work. It independently reloads both the migration boundary and an
+awake post-growth checkpoint. The latter binds the starting save digest,
+grown world and neural state, remapped live topology, memory, predictor,
+language, replay and activity state. It uses explicit research admission.
+Campaign qualification also requires productive use of additional capacity
+under matched work.
 
 Simulated transplant trials retain the mature core while rebinding its native
 body ports to a declared new calibration. Newborn and unchanged counterparts

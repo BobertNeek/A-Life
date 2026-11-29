@@ -8,6 +8,9 @@ from .retention import offset, prop
 SELECTION_ARMS = ("resource-scarce", "hazard-pressure", "common-garden")
 INTERVALS = 48
 TICKS = 256
+# Vary log2 turnover around a mature viable metabolism. All selection arms
+# carry the same standing variation, including the unpressured common garden.
+FOUNDER_LOG2_TURNOVER = (-7.9, -8.5, -9.1)
 
 
 def selection_episode(actor, arm, seed, side, reverse):
@@ -22,7 +25,7 @@ def selection_episode(actor, arm, seed, side, reverse):
                 face=offset(1.4, 0.0),
                 founder=dict(
                     seed=1_513 + seed * 43 + i * 101,
-                    standing_variation=[0.36 + i * 0.18, -0.45 * i - 0.22, hue],
+                    standing_variation=[0.36 + i * 0.18, FOUNDER_LOG2_TURNOVER[i], hue],
                 ),
             )
         )
@@ -129,6 +132,9 @@ def measure_selection(design, stages, receipts):
                 active_resources=last["ecology"]["active_resources"],
                 native_regrowth=last["ecology"]["resources_regrown"],
                 actual_moving_subjects=len(moved),
+                retained_energy={
+                    b["id"]: b["energy"] for b in last["after"] if b["alive"]
+                },
             )
         )
     end = [row for row in last["lineage"] if row["alive"]]
