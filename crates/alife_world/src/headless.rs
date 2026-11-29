@@ -1446,6 +1446,7 @@ pub struct WorldObject {
     pub radius: f32,
     pub nutrition: f32,
     pub hazard_pain: f32,
+    pub ingested_repair_v1: f32,
     pub token_id: Option<u32>,
     pub social_affinity: f32,
     pub teacher_channel: Option<TeacherPerceptionChannel>,
@@ -2054,7 +2055,7 @@ mod pressure_gates;
 pub use pressure_gates::{PressureGate, PressureGateActivation};
 mod inspection_panel;
 pub use inspection_panel::{InspectionPanel, InspectionReveal};
-mod food_consequences;
+pub(crate) mod food_consequences;
 pub use food_consequences::FoodConsequence;
 mod local_steering;
 mod mating_reach;
@@ -4724,6 +4725,7 @@ impl HeadlessWorld {
                 || (event.damage != 0.0 && event.damage != 0.02)
                 || event.temperature_stress != 0.0
                 || event.nutrition != 0.0
+                || event.ingested_repair_v1 != 0.0
                 || event.play_stimulation != 0.0
                 || event.perceived_novelty != 0.0
                 || event.investigation != 0.0
@@ -6798,6 +6800,7 @@ impl HeadlessWorld {
             radius: HEADLESS_CONTACT_RADIUS,
             nutrition: spec.nutrition.clamp(0.0, 1.0),
             hazard_pain: spec.hazard_pain.clamp(0.0, 1.0),
+            ingested_repair_v1: 0.0,
             token_id: spec.token_id,
             social_affinity: spec.social_affinity.clamp(-1.0, 1.0),
             teacher_channel: spec.teacher_channel,
@@ -7402,6 +7405,7 @@ impl HeadlessWorld {
             .ok_or(ScaffoldContractError::InvalidId)?;
         let nutrition = object.nutrition;
         let pain = object.hazard_pain;
+        let repair = object.ingested_repair_v1;
         let taste = object.grounded_physical.chemical[2];
         object.consumed = true;
         object.carried_by = None;
@@ -7415,6 +7419,8 @@ impl HeadlessWorld {
         );
         self.ecology.record_consumed(target, self.tick);
         self.rebuild_ecology_metrics();
+        let mut profile = OutcomeProfile::food(nutrition, pain);
+        profile.body_event.ingested_repair_v1 = repair;
         let mut result = self.finish_action(
             command,
             true,
@@ -7425,7 +7431,7 @@ impl HeadlessWorld {
                 Vec3f::ZERO,
                 0.03,
             )?,
-            OutcomeProfile::food(nutrition, pain),
+            profile,
             vec![target],
         )?;
         result.grip_transfers.push(GripTransfer {
@@ -8474,6 +8480,10 @@ fn write_world_object_signature(
             digest.write_none();
         }
     }
+    if object.ingested_repair_v1 != 0.0 {
+        digest.write_bytes(b"food-repair-v1");
+        write_f32_bits(digest, object.ingested_repair_v1);
+    }
     Ok(())
 }
 
@@ -9436,6 +9446,7 @@ fn combine_body_event(total: BodyEventDelta, event: BodyEventDelta) -> BodyEvent
         damage: (total.damage + event.damage).clamp(0.0, 1.0),
         temperature_stress: (total.temperature_stress + event.temperature_stress).clamp(0.0, 1.0),
         nutrition: (total.nutrition + event.nutrition).clamp(0.0, 1.0),
+        ingested_repair_v1: (total.ingested_repair_v1 + event.ingested_repair_v1).clamp(0.0, 1.0),
         // Contact is exposure in this interval, not a count of reporting channels.
         social_contact: total.social_contact.max(event.social_contact),
         player_reward: (total.player_reward + event.player_reward).clamp(0.0, 1.0),
@@ -9522,6 +9533,7 @@ fn physical_contact_priority(contact: PhysicalContactKind) -> u8 {
 }
 
 fn validate_persisted_object(object: &WorldObject) -> Result<(), ScaffoldContractError> {
+    food_consequences::validate_food_repair(object.kind, object.ingested_repair_v1)?;
     object.id.validate()?;
     if object.label.is_empty() {
         return Err(ScaffoldContractError::InvalidId);
@@ -13523,6 +13535,7 @@ mod task_6_factorized_motor_tests {
             damage: 0.02,
             temperature_stress: 0.03,
             nutrition: 0.04,
+            ingested_repair_v1: 0.0,
             social_contact: 0.05,
             player_reward: 0.06,
             social_disapproval_v1: 0.0,

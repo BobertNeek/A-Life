@@ -248,6 +248,11 @@ impl BodyState {
                 let repair = repair_signal.map_or(recovery * organ.repair_capacity, |signal| {
                     signal * organ.repair_capacity * cadence_steps as f32 * turnover
                 });
+                let repair = if event.ingested_repair_v1 > 0.0 {
+                    repair + event.ingested_repair_v1 * organ.repair_capacity
+                } else {
+                    repair
+                };
                 let repair = repair
                     .min(organ.damage.max(1.0 - organ.integrity))
                     .min(organ.energy);
@@ -466,6 +471,10 @@ pub struct BodyEventDelta {
     pub damage: f32,
     pub temperature_stress: f32,
     pub nutrition: f32,
+    /// Repair substrate from a consumed material. Organs still pay the repair
+    /// cost from their own reserve and terminal bodies cannot use it.
+    #[serde(default, skip_serializing_if = "is_zero_player_reward")]
+    pub ingested_repair_v1: f32,
     pub social_contact: f32,
     #[serde(default, skip_serializing_if = "is_zero_player_reward")]
     pub player_reward: f32,
@@ -489,6 +498,7 @@ impl BodyEventDelta {
             damage: 0.0,
             temperature_stress: 0.0,
             nutrition: 0.0,
+            ingested_repair_v1: 0.0,
             social_contact: 0.0,
             player_reward: 0.0,
             social_disapproval_v1: 0.0,
@@ -508,6 +518,7 @@ impl Validate for BodyEventDelta {
             self.damage,
             self.temperature_stress,
             self.nutrition,
+            self.ingested_repair_v1,
             self.social_contact,
             self.player_reward,
             self.social_disapproval_v1,
@@ -1239,6 +1250,28 @@ mod tests {
     use crate::{
         BrainCapacityClass, CreatureGenome, FoundationGeneticIdentity, MeasuredPhysiologyTransition,
     };
+
+    #[test]
+    fn ingested_repair_uses_reserve_to_restore_injured_organs() {
+        let genome = CreatureGenome::early_mammal_founder(
+            0xE10_3201,
+            FoundationGeneticIdentity::new(10, 1, 7, BrainCapacityClass::N2048_ID).unwrap(),
+        )
+        .unwrap();
+        let phenotype = genome.express().unwrap();
+        let wounded = BiochemistryState::new(&phenotype, Tick(600))
+            .unwrap()
+            .advance(Tick(601), BodyEventDelta { damage: 0.32, ..BodyEventDelta::zero() }, &phenotype)
+            .unwrap();
+        let inert = wounded.advance(Tick(602), BodyEventDelta::zero(), &phenotype).unwrap();
+        let meal = wounded.advance(Tick(602), BodyEventDelta {
+            ingested_repair_v1: 0.19, ..BodyEventDelta::zero()
+        }, &phenotype).unwrap();
+        assert!(meal.body.injury < inert.body.injury);
+        assert!(meal.body.health > inert.body.health);
+        assert!(meal.body.energy < inert.body.energy);
+        assert!(!meal.body.sleeping);
+    }
 
     #[test]
     fn food_relief_is_greater_when_biology_is_hungry_than_when_sated() {

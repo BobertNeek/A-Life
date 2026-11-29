@@ -2316,6 +2316,7 @@ struct AuthoritativeGpuSleepDriver<'a> {
 }
 
 struct AuthoritativeSleepContext<'a> {
+    structural_edits_enabled: bool,
     memory: &'a mut MemorySidecarState,
     predictor: &'a mut GroundedSuccessorPredictor,
     topology: &'a mut TopologySidecar,
@@ -2568,7 +2569,9 @@ impl GpuSleepConsolidationDriver for AuthoritativeGpuSleepDriver<'_> {
             context,
             &evidence,
         )?;
-        if due_work.contains(SleepWorkDue::STRUCTURAL_GROWTH_PRUNING) {
+        if context.structural_edits_enabled
+            && due_work.contains(SleepWorkDue::STRUCTURAL_GROWTH_PRUNING)
+        {
             if let Some(armed) = self.fail_stop_armed.as_deref_mut() {
                 *armed = true;
             }
@@ -3794,6 +3797,7 @@ pub struct GpuLiveBrainRuntime {
     last_foundation_training_steps: Vec<FoundationTrainingStep>,
     #[cfg(feature = "foundation-training")]
     capture_foundation_recall_sources: bool,
+    sleep_structural_edits_enabled: bool,
     #[cfg(feature = "foundation-training")]
     recent_foundation_activity: BTreeMap<u64, Vec<FoundationActivityEvidence>>,
     #[cfg(feature = "foundation-training")]
@@ -5917,6 +5921,11 @@ impl GpuLiveBrainRuntime {
         self.capture_foundation_recall_sources = enabled;
     }
 
+    #[cfg(feature = "foundation-training")]
+    pub(crate) fn set_saved_life_structural_edits(&mut self, enabled: bool) {
+        self.sleep_structural_edits_enabled = enabled;
+    }
+
     /// Read final world-owned biology without consuming the retirement evidence.
     #[cfg(feature = "foundation-training")]
     pub fn foundation_terminal_biology(
@@ -6136,6 +6145,7 @@ impl GpuLiveBrainRuntime {
             last_foundation_training_steps: Vec::new(),
             #[cfg(feature = "foundation-training")]
             capture_foundation_recall_sources: false,
+            sleep_structural_edits_enabled: true,
             #[cfg(feature = "foundation-training")]
             recent_foundation_activity: BTreeMap::new(),
             #[cfg(feature = "foundation-training")]
@@ -8566,6 +8576,37 @@ impl GpuLiveBrainRuntime {
             .last_cognitive_context
             .as_ref()
             .filter(|context| context.sequence_id == sequence)
+    }
+
+    #[cfg(feature = "hot-weight-workbench")]
+    pub(crate) fn observe_sleep_structure(&self, organism: OrganismId) -> Option<serde_json::Value> {
+        let resident = self.residents.get(&organism.raw())?;
+        let handle = self.evidence_handle(organism).ok()?;
+        let work = self.backend.v11_work(handle).ok()?;
+        Some(serde_json::json!({
+            "state": resident.sleep_scheduler.state(),
+            "replay_work": resident.last_sleep_work,
+            "phenotype": handle.phenotype_hash(),
+            "structural_edits_enabled": self.sleep_structural_edits_enabled,
+            "device": work,
+        }))
+    }
+
+    #[cfg(feature = "hot-weight-workbench")]
+    pub(crate) fn readback_sleep_topology(
+        &self,
+        organism: OrganismId,
+    ) -> Result<serde_json::Value, ScaffoldContractError> {
+        let handle = self.evidence_handle(organism)?;
+        let topology = self.backend.checkpoint_live_topology(handle)?;
+        // Work counters legitimately change on an awake tick. Publish the
+        // validated device digest and the connectivity they describe.
+        Ok(serde_json::json!({
+            "device_digest": topology.canonical_digest,
+            "phenotype": topology.phenotype_hash,
+            "sparse_spans": topology.v11_checkpoint.sparse_spans,
+            "branch_set": topology.v11_checkpoint.dendritic_branches,
+        }))
     }
 
     pub fn retained_learning_recovery(

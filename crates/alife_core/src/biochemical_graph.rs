@@ -2291,6 +2291,7 @@ mod awake_rest_v1_tests {
             damage: 0.2,
             temperature_stress: 0.3,
             nutrition: 0.4,
+            ingested_repair_v1: 0.0,
             social_contact: 0.5,
             player_reward: 0.6,
             social_disapproval_v1: 0.0,

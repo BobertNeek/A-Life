@@ -133,6 +133,24 @@ the paid action, the next sensory frame, the native predictor and the GPU
 projection input when the admitted brain supports it. The direct stage
 runner accepts `--cell` to reproduce an exact disclosed cell.
 
+## Run cause-specific recovery and structural sleep
+
+```sh
+python scripts/qualia_v3_bench.py run CURRENT.alife-checkpoint development-run --bin-dir target/release --cases drive-remedy dev-structure
+```
+
+`drive-remedy` forks ordinary contact and energy-deficit histories. Edible
+repair substrate and nutrition are separate world-owned properties. A paid
+same-target ingestion carries the actual contents into organ repair or
+metabolism. The diagnostic reports dose, injury, hunger and reserve changes
+alongside inert and natural-recovery comparisons.
+
+`dev-structure` joins natural sleep cycle commits to the replay work and
+validated GPU connectivity readback. Its structural-off arm leaves the
+ordinary sleep schedule and replay work enabled. Both probe copies load the
+same sleep endpoint independently. A source that remains awake can still
+produce probe evidence, with zero qualifying structural sleep commits.
+
 ## Score advanced native packets
 
 A campaign operator captures each case through a qualified native adapter and projects its sealed outcomes into the named numeric measurements. Layout and allocation changes must be independent. Each seed requires original and mirrored layouts, both allocations, and positive, foil and silence groups. Where the rubric names several variants within an arm, capture each variant in that group.

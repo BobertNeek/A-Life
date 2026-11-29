@@ -9,6 +9,8 @@ from .interleave import INTERLEAVE_ARMS, interleave
 from .inspection import INSPECT_ARMS, inspect_episode
 from .prior import PRIOR_ARMS, prior_episode
 from .retention import CONTINUAL_ARMS, RETAIN_ARMS, continual, retain
+from .remedy import REMEDY_ARMS, remedy_episode
+from .structural import STRUCTURE_ARMS, structural_episode
 
 ARMS = {
     "motor-hunt": ("slow", "fast", "stationary", "rolling-sham"),
@@ -29,12 +31,16 @@ ADVANCED_EPISODE_ARMS = {
     "learn-continual": CONTINUAL_ARMS,
     "memory-interleave": INTERLEAVE_ARMS,
     "plan-inspect": INSPECT_ARMS,
+    "dev-structure": STRUCTURE_ARMS,
     "dev-prior": PRIOR_ARMS,
+    "drive-remedy": REMEDY_ARMS,
 }
 EPISODE_ARMS = ARMS | ADVANCED_EPISODE_ARMS
 
 
 def episode(actor, case, arm, seed, side, reverse, prior_backend="local"):
+    if case == "drive-remedy":
+        return remedy_episode(actor, arm, seed, side, reverse)
     if case == "danger-fewshot":
         return fewshot(actor, arm, seed, side, reverse)
     if case == "danger-transfer":
@@ -49,6 +55,8 @@ def episode(actor, case, arm, seed, side, reverse, prior_backend="local"):
         return interleave(actor, arm, seed, side, reverse)
     if case == "plan-inspect":
         return inspect_episode(actor, arm, seed, side, reverse)
+    if case == "dev-structure":
+        return structural_episode(actor, arm, seed, side, reverse)
     if case == "dev-prior":
         return prior_episode(actor, arm, seed, side, reverse, prior_backend)
     if case == "learn-reverse":

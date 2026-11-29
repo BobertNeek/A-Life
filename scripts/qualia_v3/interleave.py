@@ -106,6 +106,7 @@ def interleave(actor, arm, seed, side, reverse):
             source=endpoint,
             observe=labels.values(),
             relative_moves=moves(),
+            retire_props=["interleave shelter"] if endpoint == "sleep" else [],
             observe_recall_sources=True,
             utterances=cues(
                 source, [] if kind in ("quiet", "no-key") else ["look"], (0, 12)

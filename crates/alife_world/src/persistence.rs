@@ -1013,6 +1013,8 @@ pub struct WorldObjectSaveState {
     pub radius: f32,
     pub nutrition: f32,
     pub hazard_pain: f32,
+    #[serde(default, skip_serializing_if = "food_repair_is_zero")]
+    pub ingested_repair_v1: f32,
     pub token_id: Option<u32>,
     pub social_affinity: f32,
     pub teacher_channel: Option<TeacherPerceptionChannel>,
@@ -1102,6 +1104,8 @@ struct WorldObjectSaveWire {
     radius: f32,
     nutrition: f32,
     hazard_pain: f32,
+    #[serde(default)]
+    ingested_repair_v1: f32,
     token_id: Option<u32>,
     social_affinity: f32,
     teacher_channel: Option<TeacherPerceptionChannel>,
@@ -1196,6 +1200,7 @@ impl WorldObjectSaveWire {
             radius: self.radius,
             nutrition: self.nutrition,
             hazard_pain: self.hazard_pain,
+            ingested_repair_v1: self.ingested_repair_v1,
             token_id: self.token_id,
             social_affinity: self.social_affinity,
             teacher_channel: self.teacher_channel,
@@ -2327,6 +2332,7 @@ impl WorldSaveState {
                 || (event.damage != 0.0 && event.damage != 0.02)
                 || event.temperature_stress != 0.0
                 || event.nutrition != 0.0
+                || event.ingested_repair_v1 != 0.0
                 || event.play_stimulation != 0.0
                 || event.perceived_novelty != 0.0
                 || event.investigation != 0.0
@@ -2363,6 +2369,7 @@ impl WorldObjectSaveState {
             });
         }
         self.id.validate()?;
+        crate::headless::food_consequences::validate_food_repair(self.kind, self.ingested_repair_v1)?;
         if self.label.is_empty() {
             return Err(PersistenceError::Contract(ScaffoldContractError::InvalidId));
         }
@@ -2440,6 +2447,7 @@ impl From<WorldObject> for WorldObjectSaveState {
             radius: value.radius,
             nutrition: value.nutrition,
             hazard_pain: value.hazard_pain,
+            ingested_repair_v1: value.ingested_repair_v1,
             token_id: value.token_id,
             social_affinity: value.social_affinity,
             teacher_channel: value.teacher_channel,
@@ -2469,6 +2477,7 @@ impl From<WorldObjectSaveState> for WorldObject {
             radius: value.radius,
             nutrition: value.nutrition,
             hazard_pain: value.hazard_pain,
+            ingested_repair_v1: value.ingested_repair_v1,
             token_id: value.token_id,
             social_affinity: value.social_affinity,
             teacher_channel: value.teacher_channel,
@@ -2482,6 +2491,10 @@ impl From<WorldObjectSaveState> for WorldObject {
             tracking_key: value.tracking_key,
         }
     }
+}
+
+fn food_repair_is_zero(value: &f32) -> bool {
+    *value == 0.0
 }
 
 fn require_asset_reference(assets: &AssetManifest, asset_id: &str) -> Result<(), PersistenceError> {

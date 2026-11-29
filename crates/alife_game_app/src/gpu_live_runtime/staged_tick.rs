@@ -270,6 +270,7 @@ impl GpuLiveBrainRuntime {
                         handle,
                         sleep_config: Some(sleep_config),
                         context: Some(AuthoritativeSleepContext {
+                            structural_edits_enabled: self.sleep_structural_edits_enabled,
                             memory: self
                                 .memories
                                 .get_mut(&raw)

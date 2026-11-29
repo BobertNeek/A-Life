@@ -48,6 +48,8 @@ struct Stage {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     food_reversals: Vec<FoodReversal>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    food_repair: Vec<FoodRepair>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     regrowing_food: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     observe_cognition: bool,
@@ -57,6 +59,10 @@ struct Stage {
     inspection_panels: Vec<CoveredPanel>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     observe_predictions: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    observe_sleep_structure: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    disable_sleep_structural_edits: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     local_semantic_prior: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -97,6 +103,13 @@ struct FoodContent {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct FoodRepair {
+    label: String,
+    dose: f32,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Critter {
     label: String,
     seed: u64,
@@ -121,6 +134,7 @@ struct Recorder {
     output: Option<BufWriter<File>>,
     digest: Sha256,
     intervals: u64,
+    last_observed_sleep_cycle: Option<u64>,
 }
 
 fn resolve(world: &HeadlessWorld, label: &str) -> Result<WorldEntityId> {
@@ -164,6 +178,10 @@ impl StageObserver for Recorder {
         self.stage.observe_recall_sources
     }
 
+    fn sleep_structural_edits_enabled(&self) -> bool {
+        !self.stage.disable_sleep_structural_edits
+    }
+
     fn open(&mut self, world: &mut HeadlessWorld, actor: OrganismId) -> Result<Value> {
         self.start = world.tick().raw();
         if self.stage.utterances.iter().any(|cue| cue.address_peer) {
@@ -189,6 +207,7 @@ impl StageObserver for Recorder {
             || self.stage.timed_remove_hazards.len() > 4
             || self.stage.inspection_panels.len() > 4
             || self.stage.food_reversals.len() > 16
+            || self.stage.food_repair.len() > 4
             || self.stage.regrowing_food.len() > 4
         {
             return Err("stage exceeds fixture bounds".into());
@@ -251,6 +270,15 @@ impl StageObserver for Recorder {
         }
         if !self.stage.regrowing_food.is_empty() {
             self.open_regrowing_food(world)?;
+        }
+        let mut repair_labels = BTreeSet::new();
+        for payload in &self.stage.food_repair {
+            if !repair_labels.insert(&payload.label)
+                || !self.stage.observe_labels.contains(&payload.label)
+            {
+                return Err("food repair needs a unique observed label".into());
+            }
+            world.editor_set_food_repair(resolve(world, &payload.label)?, payload.dose)?;
         }
         for panel in &self.stage.inspection_panels {
             if !self.stage.observe_labels.contains(&panel.label) {
@@ -378,7 +406,7 @@ impl StageObserver for Recorder {
                     Ok(
                         json!({"slot": label, "id": id, "tracking_key": o.tracking_key,
                         "appearance": o.grounded_physical, "nutrition": o.nutrition,
-                        "ingestion_pain": o.hazard_pain, "token": o.token_id}),
+                        "ingestion_pain": o.hazard_pain, "repair":o.ingested_repair_v1, "token": o.token_id}),
                     )
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -425,6 +453,10 @@ impl StageObserver for Recorder {
                         "nutrition":e.body_inputs.nutrition});
                     if self.stage.observe_cognition || !self.stage.regrowing_food.is_empty() {
                         channel["damage"] = json!(e.body_inputs.damage);
+                    }
+                    if !self.stage.food_repair.is_empty() || e.body_inputs.ingested_repair_v1 != 0.0
+                    {
+                        channel["repair"] = json!(e.body_inputs.ingested_repair_v1);
                     }
                     channels.push(channel);
                 }
@@ -516,6 +548,18 @@ impl StageObserver for Recorder {
                 })
                 .collect::<Vec<_>>();
             line["inspection_panels"] = json!(panels);
+        }
+        if self.stage.observe_sleep_structure {
+            if let Some(mut structure) = runtime.observe_sleep_structure(actor) {
+                let cycle = structure["state"]["last_consolidated_cycle_id"]
+                    .as_u64()
+                    .ok_or("missing native sleep cycle")?;
+                if self.last_observed_sleep_cycle != Some(cycle) {
+                    structure["readback"] = runtime.readback_sleep_topology(actor)?;
+                    self.last_observed_sleep_cycle = Some(cycle);
+                }
+                line["sleep_structure"] = structure;
+            }
         }
         if self.stage.observe_recall_sources {
             line["memory_compactions"] = json!(
@@ -655,6 +699,9 @@ pub fn run_qualia_stage(source: &Path, output: &Path, bytes: &[u8]) -> Result<Va
     if request.stage.local_semantic_prior && request.stage.recorded_semantic_prior {
         return Err("a stage must select one semantic prior backend".into());
     }
+    if request.stage.disable_sleep_structural_edits && !request.stage.observe_sleep_structure {
+        return Err("structural comparison requires native sleep evidence".into());
+    }
     if request.retention.direct_weights.is_some() || request.retention.max_decisions == 0 {
         return Err("a v3 stage requires committed input weights and a positive horizon".into());
     }
@@ -669,6 +716,7 @@ pub fn run_qualia_stage(source: &Path, output: &Path, bytes: &[u8]) -> Result<Va
         output: None,
         digest: Sha256::new(),
         intervals: 0,
+        last_observed_sleep_cycle: None,
     };
     evaluate_with_observer(source, output, request.retention, Some(&mut recorder))
 }

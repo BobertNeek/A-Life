@@ -10,15 +10,21 @@ from .prior import measure_prior, paired_prior
 from .retention import observe_retention, paired_retention
 from .interleave import measure_interleave, paired_interleave
 from .inspection import measure_inspection, paired_inspection
+from .structural import measure_structure, paired_structure
+from .remedy import measure_remedy, paired_remedy
 
 
 def observe_episode(case, arm, design, stages, receipts=None):
+    if case == "drive-remedy":
+        return measure_remedy(arm, design, stages, receipts)
     if case in ("learn-retain", "learn-continual"):
         return observe_retention(case, arm, design, stages, receipts)
     if case == "memory-interleave":
         return measure_interleave(arm, design, stages, receipts)
     if case == "plan-inspect":
         return measure_inspection(arm, design, stages, receipts)
+    if case == "dev-structure":
+        return measure_structure(arm, design, stages, receipts)
     if case == "danger-fewshot":
         return measure_fewshot(arm, design, stages, receipts)
     if case == "danger-transfer":
@@ -469,6 +475,8 @@ def observe_episode(case, arm, design, stages, receipts=None):
 
 
 def paired_episodes(case, arms):
+    if case == "drive-remedy":
+        return paired_remedy(arms)
     """All mirrored and allocation cells must exist. Selection controls cannot earn points."""
     from .episodes import EPISODE_ARMS
 
@@ -486,6 +494,8 @@ def paired_episodes(case, arms):
         return paired_interleave(arms)
     if case == "plan-inspect":
         return paired_inspection(arms)
+    if case == "dev-structure":
+        return paired_structure(arms)
     if case == "danger-fewshot":
         return paired_fewshot(arms)
     if case == "danger-transfer":

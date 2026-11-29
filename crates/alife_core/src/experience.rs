@@ -1274,6 +1274,10 @@ impl ExecutedChannelEvidenceV1 {
         ] {
             builder.write_f32(value)?;
         }
+        if b.ingested_repair_v1 != 0.0 {
+            builder.write_bytes(b"ingested-repair-v1");
+            builder.write_f32(b.ingested_repair_v1)?;
+        }
         Ok(())
     }
 }
