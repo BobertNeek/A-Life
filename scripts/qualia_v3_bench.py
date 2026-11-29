@@ -72,6 +72,7 @@ def main():
     ):
         p.error("use unique cases, unique seeds and positive slots")
     args.output.mkdir(parents=True, exist_ok=False)
+    source_digest = sha256(args.checkpoint)
     world, actor = read_world(args.checkpoint)
     index = {}
     errors = {}
@@ -125,6 +126,9 @@ def main():
             exe = args.bin_dir / (binary + (".exe" if sys.platform == "win32" else ""))
             if not exe.is_file():
                 raise FileNotFoundError(exe)
+            index[case]["binary_sha256"] = sha256(exe)
+            if bank is not None:
+                index[case]["recorded_prior_bank_sha256"] = sha256(bank)
             cmd = [
                 sys.executable,
                 SCRIPTS / program,
@@ -144,6 +148,10 @@ def main():
                 code = subprocess.run(
                     cmd, stdout=log, stderr=subprocess.STDOUT
                 ).returncode
+            if sha256(exe) != index[case]["binary_sha256"]:
+                raise ValueError(f"{case}: evaluator binary changed during run")
+            if bank is not None and sha256(bank) != index[case]["recorded_prior_bank_sha256"]:
+                raise ValueError(f"{case}: recorded prior bank changed during run")
             if code:
                 errors[case] = code
             index[case]["rehearsal"] = case_result(
@@ -154,12 +162,15 @@ def main():
                 "finished" if not code else f"unresolved (exit {code})",
                 flush=True,
             )
+    if sha256(args.checkpoint) != source_digest:
+        raise ValueError("source checkpoint changed during the run")
     save(
         args.output / "index.json",
         dict(
             mode=args.mode,
             rubric_sha256=MANIFEST,
-            source_sha256=sha256(args.checkpoint),
+            source_sha256=source_digest,
+            seeds=args.seeds,
             covered_rubric_weight=sum(cases[k]["weight"] for k in index),
             cases=index,
             run_errors=errors,

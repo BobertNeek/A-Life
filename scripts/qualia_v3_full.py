@@ -205,6 +205,11 @@ def main():
             "candidate_sha256": args.candidate_sha256,
             "rubric_sha256": MANIFEST,
             "seeds": args.seeds,
+            "producers": {
+                case: registry["cases"][case].get("producer")
+                for case in results
+                if isinstance(registry["cases"].get(case), dict)
+            },
             "advanced_points_graded": str(
                 sum(Fraction(str(r["weight"])) for r in resolved)
             ),

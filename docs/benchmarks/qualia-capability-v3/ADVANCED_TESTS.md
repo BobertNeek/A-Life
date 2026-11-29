@@ -23,6 +23,24 @@ Windows, include `.exe` when passing an explicit binary path to a script.
 
 The inventory lists all 32 advanced runners and the native observations each scorer requires. Compare candidates on the same completed cases and seeds. Official Master results use their independently pinned activation registry.
 
+## Build and compare disclosed scorecards
+
+Run the incumbent and each candidate on the same fixtures, seeds and native binaries. Save or export each candidate as an exact Current before running its evaluations. Build a scorecard from any completed components.
+
+```sh
+python scripts/qualia_v3_scorecard.py build CURRENT.alife-checkpoint candidate-scorecard.json --bench disclosed-run/index.json --frozen frozen-run/detached-card.json --frozen-card active-disclosed29-v1.json --flat flat-11/screen-index.json --flat flat-29/screen-index.json --advanced rendered-points.json
+python scripts/qualia_v3_scorecard.py compare incumbent-scorecard.json candidate-scorecard.json matched-delta.json
+```
+
+Supply only the components you ran. `--bench` can take multiple run indexes with disjoint graded cases. For fast iteration, grade the same short list of cases and seeds for the incumbent and each edit. The comparison lists excluded cases and reports the fixed-point change over the matching graded weight. Keep the runtime and hardware fixed when gathering evidence.
+
+- The saved-life supplement and advanced cases use the `index.json` from `qualia_v3_bench.py run`.
+- The frozen component uses `run_qualia_workbench_card.py` with `--biochemical-atp` and the published `docs/r41-saved-life/lab/active-disclosed29-v1.json` from the frozen source pin `24b08ce2`. Use the exact bytes from that Git revision. The scorecard applies the original rational atoms and divides the frozen total by ten.
+- Generate scored flat receipts with `qualia_workbench_v3_screen.py QUALIA_MANIFEST FROZEN_CARD WAVE_JSON --seed 11 --binary WORKBENCH --checkpoint CURRENT --session-dir flat-11`. Repeat for seed 29. Each report requires native evidence and an exact rewind for credit.
+- Cases that produce diagnostics without graded milestones use a report from `qualia_v3_full.py score` with the native packets described below. This includes `dev-compute`. Select the cases you need with `--cases` and pass `--seeds 11 29` for full disclosed coverage.
+
+The scorecard reports exact earned points and graded weight. A measured miss earns zero. Missing or unresolved evidence stays ungraded. `score_out_of_100` is populated when all 59 cases are graded and each procedural case covers both public seeds. The disclosed score uses the original weights without changing official activation.
+
 ## Run the physical reroute case
 
 Build the Workbench and test the new route fixtures against a saved creature.

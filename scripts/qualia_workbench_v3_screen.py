@@ -9,6 +9,7 @@ import struct
 
 from run_qualia_workbench_card import load_card, opening_differences, room_specs
 from run_hot_weight_workbench_capacity import Client, daemon, sha256
+from qualia_v3.flat import flat_block
 
 MANIFEST = "eb613d79982d0e9224081bcc2791ba3537f412985d968483ef6727b3242fa85c"
 VARIANTS = {
@@ -153,7 +154,8 @@ def run_screen(wave, card_path, binary, checkpoint, session_dir, recipe_path):
     session_dir.mkdir(parents=True, exist_ok=False)
     receipt_path = session_dir / "screen-index.json"
     report = dict(status="incomplete", seed=wave["seed"], manifest_sha256=MANIFEST,
-                  source_sha256=source_digest, binary_sha256=binary_digest, arms={})
+                  source_sha256=source_digest, binary_sha256=binary_digest,
+                  geometry_revision=wave["geometry_revision"], arms={})
     def seal():
         temporary = receipt_path.with_suffix(".part")
         temporary.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
@@ -203,13 +205,21 @@ def run_screen(wave, card_path, binary, checkpoint, session_dir, recipe_path):
                                         captured_decisions=sum(r["decisions_executed"] for r in results),
                                         incomplete_horizons=[r["room_id"] for r in results
                                                              if r["decisions_executed"] != group["paid_decisions"]])
+                if family in VARIANTS:
+                    measured[family]["design_sha256"] = hashlib.sha256(
+                        json.dumps(group, sort_keys=True, separators=(",", ":")).encode()
+                    ).hexdigest()
+                    measured[family]["block"] = flat_block(
+                        family, cut["published_openings"], results,
+                        group["paid_decisions"], measured[family]["allocation"]
+                    )
                 seal()
     if sha256(checkpoint) != source_digest:
         raise ValueError("Source changed during native evaluation")
     unresolved = sorted({family for measured in report["arms"].values()
                          for family, evidence in measured.items()
                          if evidence["incomplete_horizons"]
-                         or evidence["allocation"] is not None and not evidence["allocation"]["verified"]})
+                         or evidence.get("block", {}).get("unresolved")})
     report["unresolved_families"] = unresolved
     report["status"] = "disclosed_screen_unresolved" if unresolved else "disclosed_screen_recorded"
     seal()
