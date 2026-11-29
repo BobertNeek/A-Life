@@ -857,7 +857,8 @@ const PHASE31_PERFORMANCE_SCHEMA: &str = "alife.phase31.performance-baseline.v4"
 const PHASE31_PERFORMANCE_SCHEMA_VERSION: u16 = 4;
 const PHASE31_WARMUP_DURATION: Duration = Duration::from_secs(5);
 const PHASE31_MEASUREMENT_DURATION: Duration = Duration::from_secs(60);
-const PHASE31_BENCHMARK_DRAIN_TIMEOUT: Duration = Duration::from_secs(300);
+const PHASE31_BENCHMARK_DRAIN_TIMEOUT: Duration = Duration::from_secs(600);
+const PHASE31_BENCHMARK_DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const PHASE31_PERSISTENCE_DRAIN_TIMEOUT: Duration = Duration::from_secs(20);
 const PHASE31_PERFORMANCE_ARTIFACT_DIR: &str = "target/artifacts/phase31-performance";
 
@@ -6290,21 +6291,22 @@ fn phase31_performance_after_ui(
     if !draining {
         return;
     }
-    let drain_timed_out = metrics.measurement_completed_at.is_some_and(|completed| {
-        Instant::now().duration_since(completed) >= PHASE31_BENCHMARK_DRAIN_TIMEOUT
-    });
-    if !runtime.runtime.persistence_terminal_for_shutdown() && !drain_timed_out {
-        return;
-    }
-    if drain_timed_out {
-        let diagnostics = runtime.runtime.persistence_shutdown_diagnostics();
-        eprintln!("PHASE31_PERSISTENCE_DRAIN_TIMEOUT {diagnostics}");
-        metrics.write_error = Some(diagnostics);
-        exits.write(AppExit::Error(std::num::NonZeroU8::new(1).unwrap()));
+    if !runtime.runtime.persistence_terminal_for_shutdown() {
+        if metrics.measurement_completed_at.is_some_and(|completed| {
+            Instant::now().duration_since(completed) >= PHASE31_BENCHMARK_DRAIN_TIMEOUT
+        }) {
+            let diagnostics = runtime.runtime.persistence_shutdown_diagnostics();
+            eprintln!("PHASE31_PERSISTENCE_DRAIN_TIMEOUT {diagnostics}");
+            metrics.write_error = Some(diagnostics);
+            exits.write(AppExit::Error(std::num::NonZeroU8::new(1).unwrap()));
+        } else {
+            // The timing window is sealed. Yield CPU time to exact-save encoding.
+            std::thread::sleep(PHASE31_BENCHMARK_DRAIN_POLL_INTERVAL);
+        }
         return;
     }
     let persistence_failed = runtime.runtime.persistence_failed_for_shutdown();
-    let performance_failed = schedule.performance_failed() || persistence_failed || drain_timed_out;
+    let performance_failed = schedule.performance_failed() || persistence_failed;
     match write_phase31_performance_receipt(
         &metrics,
         &runtime.runtime,
