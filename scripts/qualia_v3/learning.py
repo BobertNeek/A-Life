@@ -161,8 +161,14 @@ def measure_reversal(arm, design, frames):
                     protected[1] = True
     if len(frames) > SWITCH and applied != ([] if kind == "quiet" else [SWITCH]):
         issues.append("missed scheduled native intervention")
-    original_choices = [choices[i] for i in range(4) if i in choices]
-    post_correct = [choices[i][0] for i in range(6, 10) if i in choices and choices[i][1]]
+    original_choices = [
+        choices[i] for i in range(SWITCH // WINDOW_TICKS) if i in choices
+    ]
+    post_correct = [
+        choices[i][0]
+        for i in range(POST_START // WINDOW_TICKS, PROBE_END // WINDOW_TICKS)
+        if i in choices and choices[i][1]
+    ]
     experiences = (
         sum(SWITCH <= tick <= post_correct[2] for tick, _, _ in ingestions)
         if len(post_correct) >= 3
@@ -177,8 +183,8 @@ def measure_reversal(arm, design, frames):
         offered_windows=sorted(offered),
         probe_choices=choices,
         ingestions=ingestions,
-        changed_consequence_sampled=any(
-            SWITCH <= tick < POST_START for tick, _, _ in ingestions
+        changed_consequence_sampled=kind == "swap" and any(
+            SWITCH <= tick < PROBE_END for tick, _, _ in ingestions
         ),
         experiences_to_reacquire=experiences,
         protected_probe=protected,
