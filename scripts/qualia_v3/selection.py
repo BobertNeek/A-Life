@@ -2,7 +2,7 @@
 
 from statistics import fmean, pvariance
 
-from .population import position
+from .population import paid, position
 from .retention import offset, prop
 
 SELECTION_ARMS = ("resource-scarce", "hazard-pressure", "common-garden")
@@ -11,6 +11,7 @@ TICKS = 256
 # Vary log2 turnover around a mature viable metabolism. All selection arms
 # carry the same standing variation, including the unpressured common garden.
 FOUNDER_LOG2_TURNOVER = (-7.9, -8.5, -9.1)
+TRAITS = ("turnover", "injury_resistance", "neutral_hue")
 
 
 def selection_episode(actor, arm, seed, side, reverse):
@@ -58,7 +59,7 @@ def selection_episode(actor, arm, seed, side, reverse):
         spawn_props=objects,
         observe_props=foods,
         ecology=dict(
-            foods=foods, habitat_pressure=0.22 if arm == "hazard-pressure" else 0.0
+            foods=foods, habitat_pressure=0.08 if arm == "hazard-pressure" else 0.0
         ),
     )
     phases = [("wild-00", TICKS, opening)]
@@ -80,8 +81,8 @@ def selection_episode(actor, arm, seed, side, reverse):
 
 def measure_selection(design, stages, receipts):
     opening = receipts["wild-00"]["opening_lineage"]
-    founder_genomes = {row["genome"] for row in opening}
-    generations = dict.fromkeys(founder_genomes, 0)
+    seen = {row["id"] for row in opening}
+    generations = {row["genome"]: 0 for row in opening}
     previous = None
     births, issues, windows = {}, set(), []
     for name, frames in stages.items():
@@ -91,13 +92,42 @@ def measure_selection(design, stages, receipts):
                 "wild lineage did not independently reopen at its declared boundary"
             )
         previous = receipt
+        moved, fed = set(), set()
+        regrown = 0
         for f in frames:
             if f["teacher_emissions"]:
                 issues.add("an external teacher entered a wild generation")
+            positions = {b["id"]: position(b) for b in f["before"]}
+            displaced = {
+                b["id"]
+                for b in f["after"]
+                if b["id"] in positions and positions[b["id"]] != position(b)
+            }
+            food_was = {p["id"]: p["consumed"] for p in f["props_before"]}
+            food_now = {p["id"]: p["consumed"] for p in f["props_after"]}
+            regrown += sum(
+                consumed and food_now.get(entity) is False
+                for entity, consumed in food_was.items()
+            )
+            for event in f["events"]:
+                owner = event["header"]["organism_id"]
+                if not paid(event, owner, f["tick"]):
+                    continue
+                for channel in event["channels"]:
+                    if channel["succeeded"] and channel["energy"] > 0:
+                        target = channel["target"]
+                        if owner in displaced and channel["channel"] == "Locomotion":
+                            moved.add(owner)
+                        if (
+                            food_was.get(target) is False
+                            and food_now.get(target) is True
+                        ):
+                            fed.add(owner)
             for row in sorted(f["lineage"], key=lambda r: r["birth"]):
                 genome = row["genome"]
-                if genome in generations:
+                if row["id"] in seen:
                     continue
+                seen.add(row["id"])
                 if not row["ordinary_birth"] or len(row["parents"]) != 2:
                     issues.add(
                         "an unbred founder appeared inside the selection interval"
@@ -112,18 +142,11 @@ def measure_selection(design, stages, receipts):
                     issues.add(
                         "a selection birth occurred outside the default wild habitat"
                     )
-                generations[genome] = 1 + max(
-                    generations[parent] for parent in row["parents"]
-                )
-                births[genome] = dict(generation=generations[genome], **row)
+                generation = 1 + max(generations[parent] for parent in row["parents"])
+                generations.setdefault(genome, generation)
+                births[row["id"]] = dict(generation=generation, **row)
         last = frames[-1]
         alive = [row for row in last["lineage"] if row["alive"]]
-        positions = {b["id"]: position(b) for b in frames[0]["before"]}
-        moved = [
-            b["id"]
-            for b in last["after"]
-            if b["id"] in positions and positions[b["id"]] != position(b)
-        ]
         windows.append(
             dict(
                 phase=name,
@@ -131,7 +154,9 @@ def measure_selection(design, stages, receipts):
                 population=len(alive),
                 active_resources=last["ecology"]["active_resources"],
                 native_regrowth=last["ecology"]["resources_regrown"],
+                observed_fixture_food_regrowth=regrown,
                 actual_moving_subjects=len(moved),
+                actual_feeding_subjects=len(fed),
                 retained_energy={
                     b["id"]: b["energy"] for b in last["after"] if b["alive"]
                 },
@@ -139,37 +164,32 @@ def measure_selection(design, stages, receipts):
         )
     end = [row for row in last["lineage"] if row["alive"]]
     trait = "injury_resistance" if design["arm"] == "hazard-pressure" else "turnover"
-    difference = (
-        (fmean(row[trait] for row in end) - fmean(row[trait] for row in opening))
+    changes = {
+        key: fmean(row[key] for row in end) - fmean(row[key] for row in opening)
         if end
         else None
-    )
-    drift = (
-        (
-            fmean(row["neutral_hue"] for row in end)
-            - fmean(row["neutral_hue"] for row in opening)
-        )
-        if end
-        else None
-    )
+        for key in TRAITS
+    }
     return dict(
         unresolved=sorted(issues),
         windows=windows,
         observed_births=list(births.values()),
-        generations=max(generations.values(), default=0),
+        generations=max((row["generation"] for row in births.values()), default=0),
         founders=opening,
         retained=end,
+        extinction=not end,
         founding_trait_variance=pvariance(row[trait] for row in opening),
         changed_trait=trait,
-        native_trait_change=difference,
-        marker_drift=drift,
+        native_trait_change=changes[trait],
+        marker_drift=changes["neutral_hue"],
+        trait_changes=changes,
         official_points=None,
     )
 
 
 def paired_selection(arms):
     issues = {u for run in arms.values() for u in run["unresolved"]}
-    records = {}
+    records, matched_gradients = {}, []
     for (side, reverse, arm), row in arms.items():
         control = arms[side, reverse, "common-garden"]
         if {f["genome"] for f in row["founders"]} != {
@@ -187,9 +207,32 @@ def paired_selection(arms):
                 )
             }
         )
+        if arm != "common-garden":
+            trait = row["changed_trait"]
+            treatment, baseline = (
+                row["native_trait_change"],
+                control["trait_changes"][trait],
+            )
+            matched_gradients.append(
+                dict(
+                    side=side,
+                    reverse=reverse,
+                    arm=arm,
+                    trait=trait,
+                    treatment_change=treatment,
+                    common_garden_change=baseline,
+                    signed_effect=(
+                        None
+                        if treatment is None or baseline is None
+                        else (treatment - baseline) * (-1 if trait == "turnover" else 1)
+                    ),
+                    neutral_marker_drift=[row["marker_drift"], control["marker_drift"]],
+                )
+            )
     return dict(
         unresolved=sorted(issues),
         ecological_comparisons=records,
+        matched_gradients=matched_gradients,
         paired_diagnostic_milestones=None,
         official_points=None,
     )

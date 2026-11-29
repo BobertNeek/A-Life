@@ -2644,37 +2644,12 @@ impl GpuClosedLoopBackend {
                     parts.fast_bank_1_bits.as_slice(),
                 )
             };
+        // Stage the inactive weights while retaining the exact input replay
+        // and eligibility. The commit kernel applies their validated reset
+        // only after the durable Completed permit has been admitted.
         for (range, words) in [
             (output_lifetime_range, output_lifetime),
             (output_fast_range, output_fast),
-            (
-                &snapshot.ranges.layout.recurrent_eligibility_words,
-                parts.recurrent_eligibility_bank_0_bits.as_slice(),
-            ),
-            (
-                &snapshot.ranges.layout.recurrent_eligibility_bank_1_words,
-                parts.recurrent_eligibility_bank_1_bits.as_slice(),
-            ),
-            (
-                &snapshot.ranges.layout.decoder_eligibility_words,
-                parts.decoder_eligibility_bank_0_bits.as_slice(),
-            ),
-            (
-                &snapshot.ranges.layout.decoder_eligibility_bank_1_words,
-                parts.decoder_eligibility_bank_1_bits.as_slice(),
-            ),
-            (
-                &snapshot.ranges.layout.replay_event_words,
-                bytemuck::cast_slice(parts.replay_events.as_slice()),
-            ),
-            (
-                &snapshot.ranges.layout.replay_span_words,
-                bytemuck::cast_slice(parts.replay_spans.as_slice()),
-            ),
-            (
-                &snapshot.ranges.layout.replay_sample_words,
-                parts.replay_samples.as_slice(),
-            ),
         ] {
             write_exact_prefix(&self.queue, buffer, range, words)?;
         }

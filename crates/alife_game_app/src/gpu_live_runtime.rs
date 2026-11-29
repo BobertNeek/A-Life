@@ -4268,7 +4268,7 @@ fn validate_replacement_policy(
 // Archive attachment validates and commits these distinct runtime authorities together.
 #[allow(clippy::too_many_arguments)]
 fn attach_lineage_archive_with_owned_authorities(
-    checkpoint_durability: Option<&GpuLiveCheckpointDurability>,
+    source_run_id: Option<String>,
     sensor_profile: SensorProfile,
     world_tick: Tick,
     residents: &BTreeMap<u64, ResidentCognition>,
@@ -4285,11 +4285,10 @@ fn attach_lineage_archive_with_owned_authorities(
             message: "lineage archive is already attached".to_string(),
         });
     }
-    let durability =
-        checkpoint_durability.ok_or_else(|| GameAppShellError::InvalidProductionFrontend {
+    let source_run_id =
+        source_run_id.ok_or_else(|| GameAppShellError::InvalidProductionFrontend {
             message: "lineage archive attachment requires the durable save boundary".to_string(),
         })?;
-    let source_run_id = derive_lineage_run_id(&durability.published);
     let mut candidate_library = LineageLibrary::open(config)?;
     let mut candidate_birth_manifests = BTreeMap::new();
     for (&raw, resident) in residents {
@@ -5016,25 +5015,8 @@ impl GpuLiveBrainRuntime {
         if requires_checkpoint_reconciliation {
             runtime.persist_sleep_checkpoint_boundary()?;
         }
-        // Restoring a Completed sleep checkpoint can hand the durable boundary
-        // to a recommit worker. Return only after that worker gives it back:
-        // archive attachment and replacement both need the restored authority.
-        let restore_deadline = Instant::now() + std::time::Duration::from_secs(30);
-        while !runtime.persistence_idle_for_shutdown() {
-            runtime.poll_persistence_for_shutdown()?;
-            if runtime.persistence_failed_for_shutdown() {
-                return Err(ScaffoldContractError::NeuralBackendUnavailable.into());
-            }
-            if Instant::now() >= restore_deadline {
-                return Err(GameAppShellError::InvalidProductionFrontend {
-                    message: format!(
-                        "restored checkpoint publication timed out: {}",
-                        runtime.persistence_shutdown_diagnostics()
-                    ),
-                });
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+        // A restored Completed permit must reach the first ordinary tick.
+        // A shutdown drain would finalize it without committing sleep.
         Ok(runtime)
     }
 
@@ -5139,6 +5121,8 @@ impl GpuLiveBrainRuntime {
         let transaction_id = self
             .exact_checkpoint_coordinator
             .admit_durable_recommit(checkpoint_tick, expected_base_digest)?;
+        self.backend
+            .reserve_restored_recommit_generation(transaction_id)?;
         self.exact_checkpoint_transaction_started_at =
             self.performance_measurement_enabled.then(Instant::now);
         self.performance_metrics
@@ -5202,10 +5186,7 @@ impl GpuLiveBrainRuntime {
             candidate.retain_sealed_patch_history = retain_sealed_patch_history;
             candidate.archive_learned_capture_policy = archive_learned_capture_policy;
             candidate.lineage_run_id = if preserve_lineage_archive {
-                candidate
-                    .checkpoint_durability
-                    .as_ref()
-                    .map(|durability| derive_lineage_run_id(&durability.published))
+                candidate.published_lineage_boundary().map(derive_lineage_run_id)
             } else {
                 None
             };
@@ -7289,8 +7270,9 @@ impl GpuLiveBrainRuntime {
         config: LineageLibraryConfig,
         learned_capture_policy: ArchiveLearnedCapturePolicy,
     ) -> Result<(), GameAppShellError> {
+        let source_run_id = self.published_lineage_boundary().map(derive_lineage_run_id);
         attach_lineage_archive_with_owned_authorities(
-            self.checkpoint_durability.as_ref(),
+            source_run_id,
             self.sensor_profile,
             self.world.tick(),
             &self.residents,
@@ -7301,6 +7283,18 @@ impl GpuLiveBrainRuntime {
             config,
             learned_capture_policy,
         )
+    }
+
+    fn published_lineage_boundary(&self) -> Option<&GpuLoadedSaveManifest> {
+        if let Some(durability) = &self.checkpoint_durability {
+            Some(&durability.published)
+        } else if let ExactPopulationCheckpointRuntimeWorkV1::AwaitingJournal { permit, .. } =
+            &self.exact_checkpoint_work
+        {
+            Some(permit.published())
+        } else {
+            None
+        }
     }
 
     /// Performs the canonical death transaction. The immutable life manifest
@@ -12186,7 +12180,9 @@ mod tests {
             learned_capture_policy: ArchiveLearnedCapturePolicy,
         ) -> Result<(), GameAppShellError> {
             attach_lineage_archive_with_owned_authorities(
-                self.checkpoint_durability.as_ref(),
+                self.checkpoint_durability
+                    .as_ref()
+                    .map(|d| derive_lineage_run_id(&d.published)),
                 self.sensor_profile,
                 self.world_tick,
                 &self.residents,
