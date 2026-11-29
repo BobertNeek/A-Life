@@ -4,6 +4,16 @@ import math
 from itertools import groupby
 
 
+def approach_indices(candidates, role_ids):
+    return {
+        role: [
+            i for i, (action, target) in enumerate(candidates)
+            if action == 101 and target == id_
+        ]
+        for role, id_ in role_ids.items()
+    }
+
+
 def distance(a, b):
     return math.hypot(a["x"] - b["x"], a["z"] - b["z"])
 
@@ -520,12 +530,7 @@ def measure(case, row, design, owner):
             ],
             injury_change=frames[-1]["after"]["injury"] - first["injury"],
         )
-    out["opening_candidate_slots"] = {
-        k: [
-            i
-            for i, (act, target) in enumerate(frames[0].get("candidates", []))
-            if target == v and act == 101
-        ]
-        for k, v in role_ids.items()
-    }
+    out["opening_candidate_slots"] = approach_indices(
+        frames[0].get("candidates", []), role_ids
+    )
     return out

@@ -1,5 +1,5 @@
 //! Ordinary single-life stages for biological sleep and independent checkpoint continuations.
-use super::saved_life_retention::{evaluate_with_observer, StageObserver};
+use super::saved_life_retention::{StageObserver, evaluate_with_observer};
 use super::{Result, SavedLifeRetentionRequest};
 use crate::gpu_live_runtime::FoundationTrainingStep;
 use crate::hot_weight_workbench::{
@@ -7,9 +7,12 @@ use crate::hot_weight_workbench::{
     scenario::{MovePropSpec, ScenarioSpawnPropSpec, ScheduledUtteranceSpec},
 };
 use alife_core::{LanguageTokenId, OrganismId, WorldEntityId};
-use alife_world::{FoodConsequence, HeadlessWorld, WorldEditorSpawnSpec, WorldObjectKind};
+use alife_world::{
+    EcologyZoneId, FoodConsequence, HeadlessWorld, TerrainZone, TerrainZoneKind,
+    WorldEditorSpawnSpec, WorldObjectKind,
+};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
@@ -36,6 +39,8 @@ struct Stage {
     timed_moves: Vec<(u16, MovePropSpec)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     food_reversals: Vec<FoodReversal>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    regrowing_food: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -118,6 +123,7 @@ impl StageObserver for Recorder {
             || self.stage.utterances.len() > 8
             || self.stage.timed_moves.len() > 16
             || self.stage.food_reversals.len() > 16
+            || self.stage.regrowing_food.len() > 4
         {
             return Err("stage exceeds fixture bounds".into());
         }
@@ -166,6 +172,9 @@ impl StageObserver for Recorder {
                 return Err("duplicate stage observation".into());
             }
             self.labels.push((label.clone(), id));
+        }
+        if !self.stage.regrowing_food.is_empty() {
+            self.open_regrowing_food(world)?;
         }
         Ok(
             json!({"recipe":self.stage,"owner":actor,"opening_tick":self.start,"entities":self.labels}),
@@ -234,14 +243,34 @@ impl StageObserver for Recorder {
             }
         }
         let mut frame = frame(world, actor, false, &self.labels)?;
+        if !self.stage.regrowing_food.is_empty() {
+            let food = self
+                .labels
+                .iter()
+                .filter(|(label, _)| self.stage.regrowing_food.contains(label))
+                .map(|(label, id)| {
+                    let o = world
+                        .entity(*id)
+                        .ok_or("regrowing food lost its identity")?;
+                    Ok(
+                        json!({"slot": label, "id": id, "tracking_key": o.tracking_key,
+                        "appearance": o.grounded_physical, "nutrition": o.nutrition,
+                        "ingestion_pain": o.hazard_pain, "token": o.token_id}),
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?;
+            frame["food_contents"] = json!(food);
+        }
         if !changed_food.is_empty() {
             frame["food_reversal"] = json!(changed_food);
         }
-        frame["player_utterances"] = json!(world
-            .audible_utterances()
-            .iter()
-            .filter(|u| u.source_kind == alife_core::UtteranceSourceKind::Player)
-            .collect::<Vec<_>>());
+        frame["player_utterances"] = json!(
+            world
+                .audible_utterances()
+                .iter()
+                .filter(|u| u.source_kind == alife_core::UtteranceSourceKind::Player)
+                .collect::<Vec<_>>()
+        );
         self.before = Some(frame);
         Ok(())
     }
@@ -261,9 +290,13 @@ impl StageObserver for Recorder {
         if let Some(joint) = step.and_then(|s| s.patch.outcome().joint.as_ref()) {
             for c in &joint.channel_outcomes {
                 if let Some(e) = c.execution_evidence {
-                    channels.push(json!({"channel":c.channel,"action":e.primitive,"target":e.command_target,
+                    let mut channel = json!({"channel":c.channel,"action":e.primitive,"target":e.command_target,
                         "succeeded":e.succeeded,"energy":c.physical.energy_cost,"contact":c.physical.contact,
-                        "nutrition":e.body_inputs.nutrition}));
+                        "nutrition":e.body_inputs.nutrition});
+                    if !self.stage.regrowing_food.is_empty() {
+                        channel["damage"] = json!(e.body_inputs.damage);
+                    }
+                    channels.push(channel);
                 }
             }
         }
@@ -289,6 +322,44 @@ impl StageObserver for Recorder {
             json!({"file":"intervals.jsonl","sha256":format!("{:x}",self.digest.clone().finalize()),
             "intervals":self.intervals}),
         )
+    }
+}
+
+impl Recorder {
+    fn open_regrowing_food(&self, world: &mut HeadlessWorld) -> Result<()> {
+        let mut seen = BTreeSet::new();
+        let food = self
+            .stage
+            .regrowing_food
+            .iter()
+            .map(|label| {
+                if !seen.insert(label) || !self.stage.observe_labels.contains(label) {
+                    return Err("regrowing food needs a unique observed label".into());
+                }
+                let id = resolve(world, label)?;
+                world
+                    .entity(id)
+                    .filter(|o| {
+                        o.kind == WorldObjectKind::Food && !o.consumed && o.carried_by.is_none()
+                    })
+                    .map(|o| (id, o.position))
+                    .ok_or_else(|| "regrowing food must start present and loose".into())
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let zone = TerrainZone::new(
+            EcologyZoneId(u32::MAX),
+            "Qualia trial food",
+            TerrainZoneKind::Meadow,
+            food[0].1,
+            3.0,
+            0.0,
+            0.0,
+        )?;
+        world.add_terrain_zone(zone.clone())?;
+        for (id, _) in food {
+            world.track_resource_lifecycle(id, zone.id, 16, 4096)?;
+        }
+        Ok(())
     }
 }
 

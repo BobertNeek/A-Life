@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 from qualia_v3.advanced import CASES, CELLS, is_digest, report_case, requirements, sha
+from qualia_v3.episodes import ADVANCED_EPISODE_ARMS
 from qualia_v3.scenes import ADVANCED_ROOM_VARIANTS
 from qualia_v3_bench import roster
 from run_qualia_v3_cases import CARD, MANIFEST, save
@@ -26,6 +27,7 @@ def full_roster():
 
 def full_inventory():
     cases, tier_a = full_roster()
+    rehearsal = set(ADVANCED_ROOM_VARIANTS) | set(ADVANCED_EPISODE_ARMS)
     coverage = {}
     for name, case in cases.items():
         record = {"tier": case["tier"], "weight": case["weight"]}
@@ -39,7 +41,7 @@ def full_inventory():
                 atoms=case["atoms"],
                 required_measurements=sorted(requirements(name)),
             )
-            if name in ADVANCED_ROOM_VARIANTS:
+            if name in rehearsal:
                 record["local_rehearsal"] = f"qualia_v3_bench.py run --cases {name}"
         elif name in tier_a:
             record["mode"] = "qualia_v3_bench.py run"
@@ -65,6 +67,11 @@ def full_inventory():
         "advanced_scorer_points": str(
             sum(Fraction(str(cases[k]["weight"])) for k in CASES)
         ),
+        "advanced_disclosed_runners": sorted(rehearsal),
+        "advanced_disclosed_rubric_weight": str(
+            sum(Fraction(str(cases[k]["weight"])) for k in rehearsal)
+        ),
+        "advanced_cases_without_disclosed_runners": sorted(CASES.keys() - rehearsal),
         "required_advanced_cells_per_seed": CELLS,
         "cases": coverage,
     }

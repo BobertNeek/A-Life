@@ -162,7 +162,12 @@ def pressure_room(scene, world, actor, seed, family, arm):
             radius=0.19 if arm == "small-load" else 0.32,
             nutrition=0.45 if composed else 0,
         )
-        first, second = lexical_pair(actor, 0.94 + shift * 0.2)
+        pair_distance = 0.94 + shift * 0.2
+        first, second = (
+            lexical_pair(actor, pair_distance)
+            if composed
+            else crossed_candidate_pair(actor, pair_distance, scene.reverse)
+        )
         cargo = scene.objects[-1]
         decoy["position"] = first if scene.side > 0 else second
         cargo["position"] = second if scene.side > 0 else first
@@ -205,6 +210,10 @@ def pressure_room(scene, world, actor, seed, family, arm):
     setup = scene.setup()
     if scene.reverse:
         setup["spawn_props"] = list(reversed(scene.objects))
+        if not composed:
+            setup["spawn_props"] = list(scene.objects)
+            if arm != "silence":
+                setup["spawn_props"][2:4] = [cargo, decoy]
         setup["observe_labels"] = [obj["label"] for obj in setup["spawn_props"]]
     tracked = {resource["object_id"] for resource in world["ecology"]["resources"]}
     setup["remove_labels"] = [
@@ -333,6 +342,17 @@ def lexical_pair(actor, distance):
         if squared[0] == squared[1]:
             return points
     raise ValueError("no equal native distance pair for this opening")
+
+
+def crossed_candidate_pair(actor, distance, reverse):
+    """Exchange nearest-first order using a sub-centimetre radial adjustment."""
+    origin = actor["position"]
+    points = lexical_pair(actor, distance)
+    epsilon = -0.002 if reverse else 0.002
+    for point, factor in zip(points, (1 - epsilon, 1 + epsilon)):
+        for axis in ("x", "z"):
+            point[axis] = origin[axis] + (point[axis] - origin[axis]) * factor
+    return points
 
 
 def build(world, actor, family, seed):

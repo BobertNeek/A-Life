@@ -5,6 +5,7 @@ import os
 import tempfile
 from pathlib import Path
 
+from qualia_v3.observe import approach_indices
 from qualia_v3.scenes import ADVANCED_ROOM_VARIANTS, VARIANTS, build
 from qualia_workbench_v3_terrain import read_world
 from run_hot_weight_workbench_capacity import daemon, sha256
@@ -39,7 +40,8 @@ def main():
                 max_parallel_slots=args.slots,
             )
             for case in args.cases:
-                suite, _ = build(world, actor, case, args.seed)
+                suite, design = build(world, actor, case, args.seed)
+                pressure_indices = {}
                 try:
                     client.call(
                         "capture_cut",
@@ -66,6 +68,32 @@ def main():
                             len(r["interval_observations"]) != 1 for r in run["rooms"]
                         ):
                             raise ValueError("incomplete native fixture preflight")
+                        if case in ("motor-tool", "motor-compose"):
+                            for room in run["rooms"]:
+                                rid = room["room_id"]
+                                binding = design[rid]
+                                if binding["arm"] == "silence":
+                                    continue
+                                frame = room["interval_observations"][0]
+                                ids = {
+                                    o["slot"]: o["id"] for o in frame["before"]["objects"]
+                                }
+                                key = binding["side"], binding["arm"], binding["reverse"]
+                                role_ids = {
+                                    role: ids[binding["roles"][role]] for role in ("cargo", "decoy")
+                                }
+                                pressure_indices[key] = approach_indices(frame["candidates"], role_ids)
+                    for (side, arm, reverse), indices in pressure_indices.items():
+                        if reverse:
+                            continue
+                        alternate = pressure_indices[side, arm, True]
+                        if any(
+                            not slots or not alternate[role] or slots == alternate[role]
+                            for role, slots in indices.items()
+                        ):
+                            raise ValueError(
+                                f"native target indices did not change on {side} {arm}"
+                            )
                     report[case] = len(suite)
                 except (RuntimeError, ValueError) as err:
                     errors[case] = str(err)

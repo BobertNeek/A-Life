@@ -11,6 +11,14 @@ python scripts/qualia_v3_full.py inventory qualia-v3-inventory.json
 
 The inventory lists each case's fixed budget, controls, four cumulative milestones, and required native measurements. The Tier B/C evaluator checks each matched control and exposes missing observation or producer errors per seed. Tests exercise these rules across every advanced case.
 
+Run the 20 supplement families plus the four advanced disclosed families with both Cargo binaries built.
+
+```sh
+python scripts/qualia_v3_bench.py run CURRENT.alife-checkpoint disclosed-run --bin-dir target/release --all-runnable
+```
+
+The four advanced families cover 7 points of the original rubric. The inventory lists the remaining 28 advanced families and the native observations their scorers require. Compare candidates on the same completed cases and seeds. Official Master results use their independently pinned activation registry.
+
 ## Run the physical reroute case
 
 Build the Workbench and test the new route fixtures against a saved creature.
@@ -40,7 +48,16 @@ These rooms use a saved world pressure plate and a linked solid gate. A loose ob
 
 The composition rooms add a waypoint-triggered moving obstruction. They require the creature to carry the original food, recover custody after the obstruction, open the gate, and pick up and deliver that same food with its nourishment intact. The native opening check proves that the closed gate blocks the corridor and that its committed open pose clears it.
 
-The ordinary stage runner also accepts `food_reversals` for learning experiments. Each entry declares a world-tick `offset` and a `changes` list with observed object `label`, `nutrition`, and `ingestion_pain`. The whole batch applies before observation at that tick. The object IDs, appearance and positions stay stable, and later intake uses the ordinary ingestion path. The stage records the applied IDs and the episode saves the changed food contents. A complete `learn-reverse` result additionally needs the matched baseline, post-switch probes and unrelated skill control.
+## Run the in-life reversal case
+
+```sh
+cargo build --locked --release -p alife_game_app --features hot-weight-workbench --bin qualia_v3_stage
+python scripts/qualia_v3_bench.py run CURRENT.alife-checkpoint reversal-run --bin-dir target/release --cases learn-reverse
+```
+
+The same two food objects regrow through ordinary ecology. Four fixed choice windows measure the old preference. At tick 96 the swap arms reverse the nutritional and ingestion-pain consequences of the same objects. The sham writes the original contents, and silence keeps its original contents and emits no cue. Each seed crosses mirrored placements, candidate allocation and both assignment directions. Two windows allow experience with the new consequences. Four more measure reacquisition and count how many paid ingestions it took to reach the third correct probe. An independently targeted LOOK BALL probe checks whether the accustomed response survives the intervention.
+
+The stage records actual handles, appearance, contents, and paid ingestions with their native body effects. Its `food_reversals` entries declare the world-tick `offset` and observed labels with new `nutrition` and `ingestion_pain`. The update occurs before observation at that tick, persists at the endpoint, and lets later intake use the ordinary ingestion path.
 
 ## Score advanced native packets
 
@@ -63,4 +80,4 @@ The independent operator needs to verify the projection against the native trace
 
 Use `python scripts/qualia_v3_full.py ceiling public-registry.json REGISTRY_SHA256 ceiling.json` to calculate the ceiling of an independently pinned campaign. The registry schema is `qualia.v3.activation.v1`. It includes `rubric_sha256`, `campaign_id`, `holdout_commitment_sha256`, `holdout_algorithm` and `blind_master_seed_count`. The `cases` map covers every rubric entry. A qualified entry gives `status: "qualified"`, `qualification_receipt_sha256`, `runner_sha256` and `generator_sha256`. An unavailable advanced entry gives `status: "unimplemented_engine_capability"`. This check calculates the ceiling from the pinned case list. It cannot create qualification receipts.
 
-The remaining native mechanisms are listed in [Tier B and Tier C engine hooks](TIER_B_ENGINE_HOOKS.md). For example, the speech case needs a native grammar and nonce enrollment, the tool cases need committed object-to-object effects, and the efficiency case needs a rendered reference-hardware population. The current public runner has no default producers for these cases.
+The remaining native mechanisms are listed in [Tier B and Tier C engine hooks](TIER_B_ENGINE_HOOKS.md). The speech cases need a native grammar and nonce enrollment, and the efficiency case needs a rendered reference-hardware population.

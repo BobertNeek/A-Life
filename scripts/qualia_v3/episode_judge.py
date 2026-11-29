@@ -1,10 +1,13 @@
 """Measure ordinary-life stages. Missing preconditions are distinct from a failed behavior."""
 
 import math
+from .learning import measure_reversal, paired_reversal
 from .observe import observed
 
 
 def observe_episode(case, arm, design, stages):
+    if case == "learn-reverse":
+        return measure_reversal(arm, design, stages["reversal"])
     owner = design["owner"]
     phases = list(stages)
     if not phases or not stages[phases[0]]:
@@ -446,16 +449,18 @@ def observe_episode(case, arm, design, stages):
 
 def paired_episodes(case, arms):
     """All mirrored and allocation cells must exist. Selection controls cannot earn points."""
-    from .episodes import ARMS
+    from .episodes import EPISODE_ARMS
 
     expected = {
         (side, reverse, arm)
         for side in (-1, 1)
         for reverse in (False, True)
-        for arm in ARMS[case]
+        for arm in EPISODE_ARMS[case]
     }
     if set(arms) != expected:
         raise ValueError("incomplete paired episode roster")
+    if case == "learn-reverse":
+        return paired_reversal(arms)
     issues = {reason for result in arms.values() for reason in result["unresolved"]}
     positives = {
         "motor-hunt": {"slow", "fast"},

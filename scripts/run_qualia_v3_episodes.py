@@ -11,7 +11,7 @@ import time
 from itertools import product
 from pathlib import Path
 
-from qualia_v3.episodes import ARMS, episode
+from qualia_v3.episodes import ARMS, EPISODE_ARMS, episode
 from qualia_v3.episode_judge import observe_episode
 from qualia_workbench_v3_terrain import read_world
 from run_hot_weight_workbench_capacity import sha256
@@ -118,7 +118,7 @@ def main():
     p.add_argument("binary", type=Path)
     p.add_argument("checkpoint", type=Path)
     p.add_argument("output", type=Path)
-    p.add_argument("--cases", choices=sorted(ARMS), nargs="+", default=list(ARMS))
+    p.add_argument("--cases", choices=sorted(EPISODE_ARMS), nargs="+", default=list(ARMS))
     p.add_argument("--seeds", choices=(11, 29), type=int, nargs="+", default=[11, 29])
     p.add_argument(
         "--cell", help="run one exact case-seed-side-order-arm for diagnosis"
@@ -151,7 +151,7 @@ def main():
     failures = {}
     for case in args.cases:
         for seed, side, reverse, arm in product(
-            args.seeds, (1, -1), (False, True), ARMS[case]
+            args.seeds, (1, -1), (False, True), EPISODE_ARMS[case]
         ):
             key = f"{case}-{seed}-{side}-{int(reverse)}-{arm}"
             if args.cell and args.cell != key:

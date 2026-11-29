@@ -1,6 +1,7 @@
 """Executable acceptance tests for the fixed v3 advanced case inventory."""
 
 import json
+from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -16,6 +17,7 @@ from qualia_v3.advanced import (
     sha,
 )
 from qualia_v3.judge import trial
+from qualia_v3.learning import REVERSAL_ARMS, paired_reversal
 from qualia_v3.observe import measure_pressure, measure_reroute
 from qualia_v3_full import activation_report, full_inventory, full_roster
 from run_qualia_v3_cases import MANIFEST
@@ -55,6 +57,35 @@ def satisfying_observations(case):
 
 
 class AdvancedRubricTests(unittest.TestCase):
+    def test_reversal_needs_swapped_slots_and_learning_within_six_ingestions(self):
+        arms = {}
+        for side, reverse, arm in product((-1, 1), (False, True), REVERSAL_ARMS):
+            a, b = (12, 11) if reverse else (11, 12)
+            arms[side, reverse, arm] = dict(
+                unresolved=[],
+                opening_ids={"a": a, "b": b},
+                opening_indices={"a": [a - 10], "b": [b - 10]},
+                baseline=0.75,
+                post=0.75,
+                changed_consequence_sampled=True,
+                experiences_to_reacquire=6,
+                protected_probe=[True, True],
+            )
+        self.assertEqual(paired_reversal(arms)["paired_diagnostic_milestones"], [True] * 4)
+        late = arms[1, False, "swap-a"]
+        late["experiences_to_reacquire"] = 7
+        self.assertEqual(
+            paired_reversal(arms)["paired_diagnostic_milestones"],
+            [True, True, False, False],
+        )
+        late["opening_indices"] = arms[1, True, "swap-a"]["opening_indices"]
+        self.assertIn(
+            "food allocation did not change both native candidate indices",
+            paired_reversal(arms)["unresolved"],
+        )
+        arms[1, True, "sham-a"]["post"] = 0.5
+        self.assertEqual(paired_reversal(arms)["paired_diagnostic_milestones"], [False] * 4)
+
     def test_plate_credit_requires_same_paid_release_and_world_effect(self):
         def point(x, z=0):
             return {"x": x, "y": 0, "z": z}

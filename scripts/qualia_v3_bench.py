@@ -1,4 +1,4 @@
-"""Prepare or run the 20-case Qualia Tier A supplement on a saved life."""
+"""Prepare or run disclosed Qualia v3 tests on a saved life."""
 
 import argparse
 import json
@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 from itertools import product
 
-from qualia_v3.episodes import ARMS, episode
+from qualia_v3.episodes import ADVANCED_EPISODE_ARMS, ARMS, EPISODE_ARMS, episode
 from qualia_v3.scenes import ADVANCED_ROOM_VARIANTS, VARIANTS, build
 from qualia_v3.report import case_result
 from run_qualia_v3_cases import CARD, MANIFEST, save
@@ -38,7 +38,7 @@ def main():
         (case["id"], case)
         for domain in json.loads(CARD.read_bytes())["domains"]
         for case in domain["cases"]
-        if case["id"] in ADVANCED_ROOM_VARIANTS
+        if case["id"] in ADVANCED_ROOM_VARIANTS or case["id"] in ADVANCED_EPISODE_ARMS
     )
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("mode", choices=["prepare", "run"])
@@ -47,10 +47,15 @@ def main():
     p.add_argument(
         "--bin-dir", type=Path, help="directory containing both Cargo binaries"
     )
-    p.add_argument("--cases", nargs="+", choices=sorted(cases), default=default_cases)
+    scope = p.add_mutually_exclusive_group()
+    scope.add_argument("--cases", nargs="+", choices=sorted(cases))
+    scope.add_argument(
+        "--all-runnable", action="store_true", help="include the advanced disclosed cases"
+    )
     p.add_argument("--seeds", nargs="+", type=int, choices=[11, 29], default=[11, 29])
     p.add_argument("--slots", type=int, default=4)
     args = p.parse_args()
+    args.cases = args.cases or (list(cases) if args.all_runnable else default_cases)
     if args.mode == "run" and not args.bin_dir:
         p.error("--bin-dir required to run")
     if (
@@ -70,9 +75,9 @@ def main():
         directory.mkdir()
         total = 0
         for seed in args.seeds:
-            if case in ARMS:
+            if case in EPISODE_ARMS:
                 plans = {}
-                for side, reverse, arm in product((1, -1), (False, True), ARMS[case]):
+                for side, reverse, arm in product((1, -1), (False, True), EPISODE_ARMS[case]):
                     key = f"{case}-{seed}-{side}-{int(reverse)}-{arm}"
                     phases, design = episode(actor, case, arm, seed, side, reverse)
                     plans[key] = dict(phases=phases, design=design)
@@ -91,10 +96,10 @@ def main():
             },
         )
         if args.mode == "run":
-            binary = "qualia_v3_stage" if case in ARMS else "hot_weight_workbench"
+            binary = "qualia_v3_stage" if case in EPISODE_ARMS else "hot_weight_workbench"
             program = (
                 "run_qualia_v3_episodes.py"
-                if case in ARMS
+                if case in EPISODE_ARMS
                 else "run_qualia_v3_cases.py"
             )
             exe = args.bin_dir / (binary + (".exe" if sys.platform == "win32" else ""))

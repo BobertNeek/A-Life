@@ -4,19 +4,19 @@ from fractions import Fraction
 import json
 from itertools import product
 from .episode_judge import paired_episodes
-from .episodes import ARMS
+from .episodes import EPISODE_ARMS
 
 
 def case_result(root, case, weight, seeds):
     blocks = {}
     for seed in seeds:
-        if case in ARMS:
+        if case in EPISODE_ARMS:
             arms = {}
-            for side, rev, arm in product((1, -1), (False, True), ARMS[case]):
+            for side, rev, arm in product((1, -1), (False, True), EPISODE_ARMS[case]):
                 f = root / f"{case}-{seed}-{side}-{int(rev)}-{arm}" / "behavior.json"
                 if f.is_file():
                     arms[side, rev, arm] = json.loads(f.read_bytes())
-            if len(arms) != 4 * len(ARMS[case]):
+            if len(arms) != 4 * len(EPISODE_ARMS[case]):
                 blocks[seed] = dict(unresolved=["incomplete matched episode cells"])
                 continue
             blocks[seed] = paired_episodes(case, arms)
