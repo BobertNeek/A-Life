@@ -857,6 +857,7 @@ const PHASE31_PERFORMANCE_SCHEMA: &str = "alife.phase31.performance-baseline.v4"
 const PHASE31_PERFORMANCE_SCHEMA_VERSION: u16 = 4;
 const PHASE31_WARMUP_DURATION: Duration = Duration::from_secs(5);
 const PHASE31_MEASUREMENT_DURATION: Duration = Duration::from_secs(60);
+const PHASE31_BENCHMARK_DRAIN_TIMEOUT: Duration = Duration::from_secs(300);
 const PHASE31_PERSISTENCE_DRAIN_TIMEOUT: Duration = Duration::from_secs(20);
 const PHASE31_PERFORMANCE_ARTIFACT_DIR: &str = "target/artifacts/phase31-performance";
 
@@ -6201,6 +6202,11 @@ fn phase31_performance_frame_begin(
             .is_some_and(|started| now.duration_since(started) >= metrics.measurement_duration)
     {
         metrics.measurement_completed_at = Some(now);
+        eprintln!(
+            "PHASE31_MEASUREMENT_END world_tick={} completed_ticks={}",
+            presentation.current.authoritative_world_tick.raw(),
+            metrics.completed_tick_ns.len()
+        );
     }
     metrics.stage_mark = metrics.measuring().then_some(now);
 }
@@ -6285,7 +6291,7 @@ fn phase31_performance_after_ui(
         return;
     }
     let drain_timed_out = metrics.measurement_completed_at.is_some_and(|completed| {
-        Instant::now().duration_since(completed) >= PHASE31_PERSISTENCE_DRAIN_TIMEOUT
+        Instant::now().duration_since(completed) >= PHASE31_BENCHMARK_DRAIN_TIMEOUT
     });
     if !runtime.runtime.persistence_terminal_for_shutdown() && !drain_timed_out {
         return;

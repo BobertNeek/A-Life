@@ -241,7 +241,8 @@ eight-founder limit. Each declared cell runs for at least 300 seconds. The nativ
 receipt partitions consecutive completed ticks into stages with at most 4,096
 paid decisions. The report keeps median and p95 completed-tick and frame
 timings, rendered FPS, active synapse work, resident progress, memory samples
-and renderer identity. Use `--cell dev-compute-11-1-candidate`
+and renderer identity. Setup and the final exact-checkpoint drain are outside
+the timing window. Use `--cell dev-compute-11-1-candidate`
 for one rendered smoke cell. Compare population scaling only on the same
 hardware, fixture and pacing. Reference-hardware qualification remains a
 campaign requirement.
