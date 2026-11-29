@@ -11,15 +11,17 @@ python scripts/qualia_v3_full.py inventory qualia-v3-inventory.json
 
 The inventory lists each case's fixed budget, controls, four cumulative milestones, and required native measurements. The Tier B/C evaluator checks each matched control and exposes missing observation or producer errors per seed. Tests exercise these rules across every advanced case.
 
-Run the 20 supplement families plus the advanced disclosed runners with both Cargo binaries built.
+Run the 20 supplement families and 31 advanced saved-life families with both Cargo binaries built.
 
 ```sh
 python scripts/qualia_v3_bench.py run CURRENT.alife-checkpoint disclosed-run --bin-dir target/release --all-runnable
 ```
 
-The `dev-prior` on arm requires the local service described below.
+The `dev-prior` on arm can use the local service or a recorded development bank.
+Run `dev-compute` separately with the production frontend command below. On
+Windows, include `.exe` when passing an explicit binary path to a script.
 
-The inventory lists the advanced runners, the families that still need runners, and the native observations each scorer requires. Compare candidates on the same completed cases and seeds. Official Master results use their independently pinned activation registry.
+The inventory lists all 32 advanced runners and the native observations each scorer requires. Compare candidates on the same completed cases and seeds. Official Master results use their independently pinned activation registry.
 
 ## Run the physical reroute case
 
@@ -233,7 +235,9 @@ python scripts/run_qualia_v3_compute.py target/release/alife_game_app rendered-r
 ```
 
 The production frontend measures cohorts of 1, 10, 25 and 50 at 1080p in 20 Hz
-wall-paced mode. Each declared cell runs for at least 300 seconds. The native
+wall-paced mode. The runner opts into performance recording, which admits the
+larger cohorts into the shared island ecology. Ordinary New Game keeps its
+eight-founder limit. Each declared cell runs for at least 300 seconds. The native
 receipt partitions consecutive completed ticks into stages with at most 4,096
 paid decisions. The report keeps median and p95 completed-tick and frame
 timings, rendered FPS, active synapse work, resident progress, memory samples

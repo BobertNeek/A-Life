@@ -16,6 +16,7 @@ POPULATIONS = (1, 10, 25, 50)
 REFERENCE_WIDTH, REFERENCE_HEIGHT = 1920, 1080
 MAX_PAID_DECISIONS_PER_STAGE = 4096
 MAX_WORLD_TICKS_PER_STAGE = 65536
+RENDER_STARTUP_AND_DRAIN_SECONDS = 600
 
 
 def nvidia_metrics():
@@ -229,7 +230,8 @@ def render_cell(
             args, cwd=output, env=env, stdout=log, stderr=subprocess.STDOUT
         ) as process,
     ):
-        deadline = time.monotonic() + seconds + 180
+        # Large cohorts publish and reload an exact GPU save before warmup.
+        deadline = time.monotonic() + seconds + RENDER_STARTUP_AND_DRAIN_SECONDS
         while process.poll() is None:
             if time.monotonic() > deadline:
                 process.terminate()

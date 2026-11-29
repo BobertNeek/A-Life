@@ -895,6 +895,11 @@ fn prepare_production_runtime(
     GameAppShellError,
 > {
     if let crate::ProductionWorldSource::NewGame { seed } = launch.world_source {
+        let population = launch.effective_population();
+        crate::production_voxel_frontend::validate_production_population_budget(
+            launch.profile_id,
+            population,
+        )?;
         let save_path = launch.canonical_new_game_save_path()?;
         let save_directory =
             save_path
@@ -911,10 +916,18 @@ fn prepare_production_runtime(
             alife_core::BrainScaleTier::Nano512,
         );
         config.features.gpu_backend_enabled = true;
-        let created = crate::create_canonical_new_game_runtime_with_founder(
+        let create = if launch.record_performance
+            && launch.run_mode != Some(crate::ProductionRunMode::HeadlessMaxSpeed)
+            && population > alife_world::PHASE3_MAX_POPULATION
+        {
+            crate::new_game_lifecycle::create_rendered_performance_cohort_runtime
+        } else {
+            crate::create_canonical_new_game_runtime_with_founder
+        };
+        let created = create(
             crate::CanonicalNewGameLaunchRequest {
                 world_seed: seed,
-                population: launch.effective_population(),
+                population,
                 disable_age_death: launch.disable_age_death.unwrap_or(true),
                 save_path,
                 asset_root: launch.app_launch.asset_root.clone(),

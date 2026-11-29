@@ -113,33 +113,63 @@ pub fn stage_phase3_new_game_with_founder(
     request: CanonicalNewGameLaunchRequest,
     founder: NewGameFounderSelection,
 ) -> Result<StagedCanonicalNewGame, GameAppShellError> {
-    validate_stage_request(&request)?;
+    stage_new_game(request, founder, false)
+}
 
-    let mut config = CanonicalNewGameConfig::phase3(request.world_seed, request.population)?;
+fn stage_new_game(
+    request: CanonicalNewGameLaunchRequest,
+    founder: NewGameFounderSelection,
+    rendered_cohort: bool,
+) -> Result<StagedCanonicalNewGame, GameAppShellError> {
+    validate_stage_request(&request, rendered_cohort)?;
+
+    let mut config = if rendered_cohort {
+        CanonicalNewGameConfig::rendered_performance(request.world_seed, request.population)?
+    } else {
+        CanonicalNewGameConfig::phase3(request.world_seed, request.population)?
+    };
+    let nano512 = |profile| FoundationWeightAsset::builtin_nano512_v1(profile);
     let mut game = match founder {
-        NewGameFounderSelection::BuiltinNano512 => create_canonical_new_game(
-            &config,
-            &FoundationWeightAsset::builtin_nano512_v1(SensorProfile::GroundedObjectSlotsV1)?,
-        )?,
-        NewGameFounderSelection::ScaledChoiceNociceptiveV1 => {
-            alife_world::create_canonical_new_game_with_nociceptive_candidate(
-                &config,
-                &scaled_choice_candidate()?,
-            )?
+        NewGameFounderSelection::BuiltinNano512
+        | NewGameFounderSelection::ScaledChoiceNociceptiveV1 => {
+            let candidate = matches!(founder, NewGameFounderSelection::ScaledChoiceNociceptiveV1)
+                .then(scaled_choice_candidate)
+                .transpose()?;
+            if rendered_cohort {
+                alife_world::create_canonical_rendered_performance_cohort(
+                    &config,
+                    &nano512(config.sensor_profile)?,
+                    candidate.as_ref(),
+                )?
+            } else if let Some(candidate) = &candidate {
+                alife_world::create_canonical_new_game_with_nociceptive_candidate(
+                    &config, candidate,
+                )?
+            } else {
+                create_canonical_new_game(&config, &nano512(config.sensor_profile)?)?
+            }
         }
-        NewGameFounderSelection::N2048ExperimentalCandidate { asset_path } => {
+        NewGameFounderSelection::N2048Candidate { ref asset_path }
+        | NewGameFounderSelection::N2048ExperimentalCandidate { ref asset_path } => {
             config.brain_class = BrainScaleTier::Standard2048;
             let asset = FoundationWeightAsset::decode_canonical(&fs::read(asset_path)?)?;
             config.sensor_profile = asset.manifest().sensor_profile();
-            alife_world::create_canonical_new_game_with_n2048_experimental_candidate(
-                &config, &asset,
-            )?
-        }
-        NewGameFounderSelection::N2048Candidate { asset_path } => {
-            config.brain_class = BrainScaleTier::Standard2048;
-            let asset = FoundationWeightAsset::decode_canonical(&fs::read(asset_path)?)?;
-            config.sensor_profile = asset.manifest().sensor_profile();
-            alife_world::create_canonical_new_game_with_n2048_candidate(&config, &asset)?
+            let experimental = matches!(
+                founder,
+                NewGameFounderSelection::N2048ExperimentalCandidate { .. }
+            );
+            if rendered_cohort {
+                if experimental != asset.is_n2048_experimental_graph() {
+                    return Err(alife_core::ScaffoldContractError::PhenotypeCompile.into());
+                }
+                alife_world::create_canonical_rendered_performance_cohort(&config, &asset, None)?
+            } else if experimental {
+                alife_world::create_canonical_new_game_with_n2048_experimental_candidate(
+                    &config, &asset,
+                )?
+            } else {
+                alife_world::create_canonical_new_game_with_n2048_candidate(&config, &asset)?
+            }
         }
     };
     game.world.enable_island_for_new_game()?;
@@ -186,14 +216,27 @@ pub fn create_canonical_new_game_runtime_with_founder(
     request: CanonicalNewGameLaunchRequest,
     founder: NewGameFounderSelection,
 ) -> Result<CanonicalNewGameLaunchResult, GameAppShellError> {
-    create_canonical_new_game_runtime_inner(request, founder, false)
+    create_canonical_new_game_runtime_inner(request, founder, false, false)
+}
+
+#[cfg(all(feature = "gpu-runtime", feature = "bevy-app"))]
+pub(crate) fn create_rendered_performance_cohort_runtime(
+    request: CanonicalNewGameLaunchRequest,
+    founder: NewGameFounderSelection,
+) -> Result<CanonicalNewGameLaunchResult, GameAppShellError> {
+    create_canonical_new_game_runtime_inner(request, founder, false, true)
 }
 
 #[cfg(feature = "gpu-tests")]
 pub fn create_canonical_new_game_runtime_with_forced_late_failure_for_test(
     request: CanonicalNewGameLaunchRequest,
 ) -> Result<CanonicalNewGameLaunchResult, GameAppShellError> {
-    create_canonical_new_game_runtime_inner(request, NewGameFounderSelection::default(), true)
+    create_canonical_new_game_runtime_inner(
+        request,
+        NewGameFounderSelection::default(),
+        true,
+        false,
+    )
 }
 
 #[cfg(feature = "gpu-runtime")]
@@ -201,11 +244,13 @@ fn create_canonical_new_game_runtime_inner(
     request: CanonicalNewGameLaunchRequest,
     founder: NewGameFounderSelection,
     force_late_failure_for_test: bool,
+    rendered_cohort: bool,
 ) -> Result<CanonicalNewGameLaunchResult, GameAppShellError> {
     create_canonical_new_game_runtime_using_backend(
         request,
         founder,
         force_late_failure_for_test,
+        rendered_cohort,
         || GpuClosedLoopBackend::new_required(GpuRuntimeProfile::production_v1()),
     )
 }
@@ -220,6 +265,7 @@ pub(crate) fn create_canonical_new_game_software_runtime_test(
         request,
         NewGameFounderSelection::default(),
         false,
+        false,
         || {
             GpuClosedLoopBackend::new_software_vulkan_runtime_test(
                 GpuRuntimeProfile::production_v1(),
@@ -233,6 +279,7 @@ fn create_canonical_new_game_runtime_using_backend(
     request: CanonicalNewGameLaunchRequest,
     founder: NewGameFounderSelection,
     force_late_failure_for_test: bool,
+    rendered_cohort: bool,
     create_backend: impl FnOnce() -> Result<GpuClosedLoopBackend, alife_core::ScaffoldContractError>,
 ) -> Result<CanonicalNewGameLaunchResult, GameAppShellError> {
     let brain_class = match &founder {
@@ -242,7 +289,7 @@ fn create_canonical_new_game_runtime_using_backend(
         }
         _ => BrainScaleTier::Nano512,
     };
-    let staged = stage_phase3_new_game_with_founder(request, founder)?;
+    let staged = stage_new_game(request, founder, rendered_cohort)?;
     let sensor_profile = staged
         .world
         .organism_registry()
@@ -360,14 +407,18 @@ fn create_canonical_new_game_runtime_using_backend(
 
 fn validate_stage_request(
     request: &CanonicalNewGameLaunchRequest,
+    rendered_cohort: bool,
 ) -> Result<(), GameAppShellError> {
-    if !(alife_world::PHASE3_MIN_POPULATION..=alife_world::PHASE3_MAX_POPULATION)
-        .contains(&request.population)
-    {
+    let max_population = if rendered_cohort {
+        alife_world::RENDERED_PERFORMANCE_MAX_POPULATION
+    } else {
+        alife_world::PHASE3_MAX_POPULATION
+    };
+    if !(alife_world::PHASE3_MIN_POPULATION..=max_population).contains(&request.population) {
         return Err(invalid_launch(&format!(
             "New Game requires {} to {} creatures; requested {}",
             alife_world::PHASE3_MIN_POPULATION,
-            alife_world::PHASE3_MAX_POPULATION,
+            max_population,
             request.population,
         )));
     }
@@ -740,6 +791,7 @@ mod tests {
                 asset_path: candidate_path,
             },
             false,
+            false,
             || {
                 let backend = GpuClosedLoopBackend::new_software_vulkan_runtime_test(
                     GpuRuntimeProfile::production_v1(),
@@ -805,6 +857,7 @@ mod tests {
             NewGameFounderSelection::N2048ExperimentalCandidate {
                 asset_path: candidate_path,
             },
+            false,
             false,
             || {
                 let backend = GpuClosedLoopBackend::new_software_vulkan_runtime_test(
