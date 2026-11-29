@@ -34,16 +34,18 @@ def run_phase(
     )
     save(request, dict(retention=retention, stage=recipe))
     target = temp / name
+    local_prior = recipe.get("local_semantic_prior", False)
     with (evidence / (name + ".stderr.log")).open("x") as err:
         subprocess.run(
             [binary, current, target, request],
             check=True,
             stdout=subprocess.DEVNULL,
             stderr=err,
+            cwd=temp if local_prior else None,
             env={
                 **os.environ,
-                "ALIFE_SLM_PRIOR": "off",
-                "ALIFE_SLM_PRIOR_BACKEND": "off",
+                "ALIFE_SLM_PRIOR": "on" if local_prior else "off",
+                "ALIFE_SLM_PRIOR_BACKEND": "local" if local_prior else "off",
                 "TMP": str(temp.resolve()),
                 "TEMP": str(temp.resolve()),
                 "TMPDIR": str(temp.resolve()),

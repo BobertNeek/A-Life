@@ -5,6 +5,7 @@ from .concept import measure_generalize, paired_generalize
 from .danger import measure_fewshot, paired_fewshot
 from .learning import measure_reversal, paired_reversal
 from .observe import observed
+from .prior import measure_prior, paired_prior
 
 
 def observe_episode(case, arm, design, stages, receipts=None):
@@ -12,6 +13,8 @@ def observe_episode(case, arm, design, stages, receipts=None):
         return measure_fewshot(arm, design, stages, receipts)
     if case == "learn-generalize":
         return measure_generalize(arm, design, stages, receipts)
+    if case == "dev-prior":
+        return measure_prior(arm, design, stages, receipts)
     if case == "learn-reverse":
         return measure_reversal(arm, design, stages["reversal"])
     owner = design["owner"]
@@ -469,6 +472,8 @@ def paired_episodes(case, arms):
         return paired_fewshot(arms)
     if case == "learn-generalize":
         return paired_generalize(arms)
+    if case == "dev-prior":
+        return paired_prior(arms)
     if case == "learn-reverse":
         return paired_reversal(arms)
     issues = {reason for result in arms.values() for reason in result["unresolved"]}

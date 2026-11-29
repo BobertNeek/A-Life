@@ -72,6 +72,16 @@ Concept probes compare novel instances of a temperature relation with matched ne
 
 Each cell contains a plan, native receipts, compressed interval evidence, and a behavior summary. Frozen window boundaries and custody checks keep unavailable opportunities visible in the report. Use the stage runner's `--cell CASE-SEED-SIDE-ORDER-ARM` option for one diagnostic cell. Neither runner changes the independent activation registry or the 51.5-point official ceiling.
 
+## Run semantic-prior off/on trials
+
+Start the production llama.cpp service on localhost port 18081 with an identified model. On Windows, `scripts/start_llamacpp_slm_prior.ps1 -ModelPath MODEL.gguf -GpuLayers 0` uses CPU inference and keeps the GPU available for the creature.
+
+```sh
+python scripts/qualia_v3_bench.py run CURRENT.alife-checkpoint prior-run --bin-dir target/release --cases dev-prior
+```
+
+The near meal, locomotion, and misleading EAT BALL probes each start from the same committed Current and sampler. The on and quiet stages opt into the local provider and run with disposable provider caches. The off stage uses the frozen observer's off mode. Receipts report model and provider identity, requests, replies, failures, and prior inputs that reached the encoder on a specific native decision. Compare the sealed meals and paid motion in the matching core stages. A failed attempt on the ball and subsequent feeding alone cannot establish that the creature rejected a particular prior association.
+
 ## Score advanced native packets
 
 A campaign operator captures each case through a qualified native adapter and projects its sealed outcomes into the named numeric measurements. Layout and allocation changes must be independent. Each seed requires original and mirrored layouts, both allocations, and positive, foil and silence groups. Where the rubric names several variants within an arm, capture each variant in that group.

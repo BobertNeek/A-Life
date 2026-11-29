@@ -45,6 +45,8 @@ struct Stage {
     regrowing_food: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     observe_cognition: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    local_semantic_prior: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -122,6 +124,10 @@ fn frame(
 }
 
 impl StageObserver for Recorder {
+    fn local_semantic_prior(&self) -> bool {
+        self.stage.local_semantic_prior
+    }
+
     fn open(&mut self, world: &mut HeadlessWorld, actor: OrganismId) -> Result<Value> {
         self.start = world.tick().raw();
         if self.stage.utterances.iter().any(|cue| cue.address_peer) {
