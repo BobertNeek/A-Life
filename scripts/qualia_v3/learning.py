@@ -1,5 +1,7 @@
 """Disclosed in-life reversal through ordinary ingestion and timed regrowth."""
 
+from math import cos, sin
+
 from .observe import approach_indices
 from .scenes import Scene, crossed_candidate_pair
 
@@ -77,6 +79,43 @@ def body_matches(obj, nourishing):
 def offered_food_pair(frame, ids):
     approaches = {t for a, t in frame["candidate_order"] or [] if a == 101}
     return set(ids.values()) <= approaches
+
+
+def first_food_choice(frames, ids):
+    """Join the paid approach with both legal candidates before either contact."""
+    for f in frames:
+        if any(
+            o["id"] in ids.values()
+            and o["radial_clearance_m"] is not None
+            and o["radial_clearance_m"] <= 0.30
+            for o in f["before"]["objects"]
+        ):
+            break
+        if not f["paid"] or not offered_food_pair(f, ids):
+            continue
+        for c in f["channels"]:
+            if c["action"] != 101 or not c["succeeded"] or c["energy"] <= 0:
+                continue
+            for role, target in ids.items():
+                if c["target"] == target:
+                    return dict(
+                        role=role,
+                        tick=f["before"]["tick"],
+                        sequence=f["cognition"]["patch"]["sequence_id"],
+                    )
+    return None
+
+
+def lateral_order(frame, ids):
+    """Read the opening layout in the body's native coordinate frame."""
+    origin, yaw = frame["pose"]
+    props = {o["id"]: o["position"] for o in frame["objects"]}
+
+    def lateral(role):
+        p = props[ids[role]]
+        return (p["z"] - origin["z"]) * cos(yaw) - (p["x"] - origin["x"]) * sin(yaw)
+
+    return sorted(ids, key=lateral)
 
 
 def identity(obj):

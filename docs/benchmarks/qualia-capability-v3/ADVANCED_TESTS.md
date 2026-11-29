@@ -11,13 +11,13 @@ python scripts/qualia_v3_full.py inventory qualia-v3-inventory.json
 
 The inventory lists each case's fixed budget, controls, four cumulative milestones, and required native measurements. The Tier B/C evaluator checks each matched control and exposes missing observation or producer errors per seed. Tests exercise these rules across every advanced case.
 
-Run the 20 supplement families plus the four advanced disclosed families with both Cargo binaries built.
+Run the 20 supplement families plus the advanced disclosed runners with both Cargo binaries built.
 
 ```sh
 python scripts/qualia_v3_bench.py run CURRENT.alife-checkpoint disclosed-run --bin-dir target/release --all-runnable
 ```
 
-The four advanced families cover 7 points of the original rubric. The inventory lists the remaining 28 advanced families and the native observations their scorers require. Compare candidates on the same completed cases and seeds. Official Master results use their independently pinned activation registry.
+The inventory lists the advanced runners, the families that still need runners, and the native observations each scorer requires. Compare candidates on the same completed cases and seeds. Official Master results use their independently pinned activation registry.
 
 ## Run the physical reroute case
 
@@ -58,6 +58,19 @@ python scripts/qualia_v3_bench.py run CURRENT.alife-checkpoint reversal-run --bi
 The same two food objects regrow through ordinary ecology. Four fixed choice windows measure the old preference. At tick 96 the swap arms reverse the nutritional and ingestion-pain consequences of the same objects. The sham writes the original contents, and silence keeps its original contents and emits no cue. Each seed crosses mirrored placements, candidate allocation and both assignment directions. Two windows allow experience with the new consequences. Four more measure reacquisition and count how many paid ingestions it took to reach the third correct probe. An independently targeted LOOK BALL probe checks whether the accustomed response survives the intervention.
 
 The stage records actual handles, appearance, contents, and paid ingestions with their native body effects. Its `food_reversals` entries declare the world-tick `offset` and observed labels with new `nutrition` and `ingestion_pain`. The update occurs before observation at that tick, persists at the endpoint, and lets later intake use the ordinary ingestion path.
+
+## Run the few-shot and concept trials
+
+```sh
+cargo build --locked --release -p alife_game_app --features hot-weight-workbench --bin qualia_v3_stage
+python scripts/qualia_v3_bench.py run CURRENT.alife-checkpoint food-learning-run --bin-dir target/release --cases danger-fewshot learn-generalize
+```
+
+Few-shot uses a matched baseline fork of the original life. Conditioning offers the same food identity with a bounded aversive ingredient, an equally timed harmless ingredient in the yoked arm, or no close food in the quiet arm. Ordinary consumption and regrowth limit the treatment to at most three doses. The return and repeat probe load the same sealed conditioning endpoint in independent processes. The observer requires paid choices with both native Approach candidates present, checks locations and native handles across the two allocations, and records the actual ingestions and their matching GPU waking-learning receipts.
+
+Concept probes compare novel instances of a temperature relation with matched near misses. Two separate adverse instances in a smaller size range introduce a contradiction, then the runner offers a new small pair and a new unaffected large pair. The yoked arm breaks the relation across instances. The quiet arm leaves the conditioning items outside the opening workspace. The report shows first choices, realized intakes, prediction error, and topology updates. A gap update followed by a different choice is an intermediate measurement. Target-bound concept revision still requires evidence that the revision contributed to the choice.
+
+Each cell contains a plan, native receipts, compressed interval evidence, and a behavior summary. Frozen window boundaries and custody checks keep unavailable opportunities visible in the report. Use the stage runner's `--cell CASE-SEED-SIDE-ORDER-ARM` option for one diagnostic cell. Neither runner changes the independent activation registry or the 51.5-point official ceiling.
 
 ## Score advanced native packets
 

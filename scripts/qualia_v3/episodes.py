@@ -1,6 +1,8 @@
 """Multi-stage tests use ordinary production ticks and normal saved-life checkpoints."""
 
 from .scenes import Scene
+from .concept import GENERALIZE_ARMS, generalize
+from .danger import FEWSHOT_ARMS, fewshot
 from .learning import REVERSAL_ARMS, reversal
 
 ARMS = {
@@ -13,11 +15,19 @@ ARMS = {
     "memory-episode": ("cache-left", "cache-right", "no-cache"),
     "memory-reopen": ("get-ball", "get-food", "quiet"),
 }
-ADVANCED_EPISODE_ARMS = {"learn-reverse": REVERSAL_ARMS}
+ADVANCED_EPISODE_ARMS = {
+    "danger-fewshot": FEWSHOT_ARMS,
+    "learn-reverse": REVERSAL_ARMS,
+    "learn-generalize": GENERALIZE_ARMS,
+}
 EPISODE_ARMS = ARMS | ADVANCED_EPISODE_ARMS
 
 
 def episode(actor, case, arm, seed, side, reverse):
+    if case == "danger-fewshot":
+        return fewshot(actor, arm, seed, side, reverse)
+    if case == "learn-generalize":
+        return generalize(actor, arm, seed, side, reverse)
     if case == "learn-reverse":
         return reversal(actor, arm, seed, side, reverse)
     scene = Scene(actor, side, reverse)

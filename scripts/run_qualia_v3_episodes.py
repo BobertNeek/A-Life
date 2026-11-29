@@ -18,14 +18,16 @@ from run_hot_weight_workbench_capacity import sha256
 from run_qualia_v3_cases import CARD, MANIFEST, save
 
 
-def run_phase(binary, current, temp, evidence, name, steps, recipe, nonce):
+def run_phase(
+    binary, current, temp, evidence, name, steps, recipe, nonce, world_ticks=None
+):
     request = evidence / (name + ".request.json")
     now = int(time.time())
     retention = dict(
         schema=2,
         evaluation_nonce=nonce,
         max_decisions=steps,
-        max_world_ticks=steps * 8,
+        max_world_ticks=world_ticks if world_ticks is not None else steps * 8,
         deadline_unix_seconds=now + 590,
         finalization_deadline_unix_seconds=now + 710,
         max_output_bytes=2**30,
@@ -49,7 +51,11 @@ def run_phase(binary, current, temp, evidence, name, steps, recipe, nonce):
         )
     receipt = json.loads((target / "retention.json").read_bytes())
     save(evidence / (name + ".receipt.json"), receipt)
-    if not receipt["qualified"] or receipt["source_sha256"] != sha256(current):
+    if (
+        not receipt["qualified"]
+        or not receipt["gpu_restored"]
+        or receipt["source_sha256"] != sha256(current)
+    ):
         raise RuntimeError(f"{name} stage not admitted; see its native receipt")
     endpoint = target / "final.alife-checkpoint"
     descriptor = receipt["interval_evidence"]
@@ -79,15 +85,29 @@ def run_cell(args, binary, nonce, actor, case, seed, side, reverse, arm, dest):
     phases, design = episode(actor, case, arm, seed, side, reverse)
     save(dest / "plan.json", dict(phases=phases, design=design))
     stages = {}
+    stage_receipts = {}
     with tempfile.TemporaryDirectory(dir=args.output, prefix="stage-") as tmp:
-        current = args.checkpoint.resolve()
+        source = current = args.checkpoint.resolve()
+        forks = design.get("reopen_from", {})
+        retained = {"source": source}
         for name, steps, recipe in phases:
-            previous = current
+            previous = retained[forks[name]] if name in forks else current
             current, receipt, frames = run_phase(
-                binary, current, Path(tmp), dest, name, steps, recipe, nonce
+                binary,
+                previous,
+                Path(tmp),
+                dest,
+                name,
+                steps,
+                recipe,
+                nonce,
+                design.get("world_ticks", {}).get(name),
             )
             stages[name] = frames
-            if previous != args.checkpoint.resolve():
+            stage_receipts[name] = receipt
+            if name in forks.values():
+                retained[name] = current
+            if previous not in retained.values():
                 previous.unlink()
             if not receipt["alive"]:
                 break
@@ -110,7 +130,10 @@ def run_cell(args, binary, nonce, actor, case, seed, side, reverse, arm, dest):
             )
             cut = offset + len(stages["divert"])
             stages["uninterrupted"] = control[cut:]
-    save(dest / "behavior.json", observe_episode(case, arm, design, stages))
+    save(
+        dest / "behavior.json",
+        observe_episode(case, arm, design, stages, stage_receipts),
+    )
 
 
 def main():
@@ -118,7 +141,9 @@ def main():
     p.add_argument("binary", type=Path)
     p.add_argument("checkpoint", type=Path)
     p.add_argument("output", type=Path)
-    p.add_argument("--cases", choices=sorted(EPISODE_ARMS), nargs="+", default=list(ARMS))
+    p.add_argument(
+        "--cases", choices=sorted(EPISODE_ARMS), nargs="+", default=list(ARMS)
+    )
     p.add_argument("--seeds", choices=(11, 29), type=int, nargs="+", default=[11, 29])
     p.add_argument(
         "--cell", help="run one exact case-seed-side-order-arm for diagnosis"

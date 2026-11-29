@@ -1,12 +1,12 @@
 //! Ordinary single-life stages for biological sleep and independent checkpoint continuations.
 use super::saved_life_retention::{StageObserver, evaluate_with_observer};
 use super::{Result, SavedLifeRetentionRequest};
-use crate::gpu_live_runtime::FoundationTrainingStep;
+use crate::gpu_live_runtime::{FoundationTrainingStep, GpuLiveBrainRuntime};
 use crate::hot_weight_workbench::{
     flat_fixture,
     scenario::{MovePropSpec, ScenarioSpawnPropSpec, ScheduledUtteranceSpec},
 };
-use alife_core::{LanguageTokenId, OrganismId, WorldEntityId};
+use alife_core::{LanguageTokenId, OrganismId, Vec3f, WorldEntityId};
 use alife_world::{
     EcologyZoneId, FoodConsequence, HeadlessWorld, TerrainZone, TerrainZoneKind,
     WorldEditorSpawnSpec, WorldObjectKind,
@@ -28,6 +28,8 @@ struct Stage {
     spawn_props: Vec<ScenarioSpawnPropSpec>,
     #[serde(default)]
     move_props: Vec<MovePropSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    relative_moves: Vec<RelativeMove>,
     observe_labels: Vec<String>,
     #[serde(default)]
     utterances: Vec<ScheduledUtteranceSpec>,
@@ -41,6 +43,16 @@ struct Stage {
     food_reversals: Vec<FoodReversal>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     regrowing_food: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    observe_cognition: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RelativeMove {
+    label: String,
+    forward: f32,
+    left: f32,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -119,6 +131,7 @@ impl StageObserver for Recorder {
         self.output = Some(BufWriter::new(File::create_new(&self.path)?));
         if self.stage.spawn_props.len() > 4
             || self.stage.move_props.len() > 8
+            || self.stage.relative_moves.len() > 4
             || self.stage.observe_labels.len() > 4
             || self.stage.utterances.len() > 8
             || self.stage.timed_moves.len() > 16
@@ -173,12 +186,15 @@ impl StageObserver for Recorder {
             }
             self.labels.push((label.clone(), id));
         }
+        let relative_moves = self.move_relative_props(world, actor)?;
         if !self.stage.regrowing_food.is_empty() {
             self.open_regrowing_food(world)?;
         }
-        Ok(
-            json!({"recipe":self.stage,"owner":actor,"opening_tick":self.start,"entities":self.labels}),
-        )
+        let mut opening = json!({"recipe":self.stage,"owner":actor,"opening_tick":self.start,"entities":self.labels});
+        if !relative_moves.is_empty() {
+            opening["relative_moves"] = json!(relative_moves);
+        }
+        Ok(opening)
     }
 
     fn before(&mut self, world: &mut HeadlessWorld) -> Result<()> {
@@ -243,11 +259,16 @@ impl StageObserver for Recorder {
             }
         }
         let mut frame = frame(world, actor, false, &self.labels)?;
-        if !self.stage.regrowing_food.is_empty() {
+        if self.stage.observe_cognition || !self.stage.regrowing_food.is_empty() {
             let food = self
                 .labels
                 .iter()
-                .filter(|(label, _)| self.stage.regrowing_food.contains(label))
+                .filter(|(label, id)| {
+                    self.stage.regrowing_food.contains(label)
+                        || world
+                            .entity(*id)
+                            .is_some_and(|o| o.kind == WorldObjectKind::Food)
+                })
                 .map(|(label, id)| {
                     let o = world
                         .entity(*id)
@@ -277,9 +298,10 @@ impl StageObserver for Recorder {
 
     fn after(
         &mut self,
-        world: &HeadlessWorld,
+        runtime: &GpuLiveBrainRuntime,
         step: Option<&FoundationTrainingStep>,
     ) -> Result<()> {
+        let world = runtime.world();
         let before = self
             .before
             .take()
@@ -293,7 +315,7 @@ impl StageObserver for Recorder {
                     let mut channel = json!({"channel":c.channel,"action":e.primitive,"target":e.command_target,
                         "succeeded":e.succeeded,"energy":c.physical.energy_cost,"contact":c.physical.contact,
                         "nutrition":e.body_inputs.nutrition});
-                    if !self.stage.regrowing_food.is_empty() {
+                    if self.stage.observe_cognition || !self.stage.regrowing_food.is_empty() {
                         channel["damage"] = json!(e.body_inputs.damage);
                     }
                     channels.push(channel);
@@ -301,9 +323,43 @@ impl StageObserver for Recorder {
             }
         }
         let heard = step.map(|s| &s.frame.sensory().language_context.heard_tokens);
-        let line = json!({"before":before,"after":after,"heard":heard,"channels":channels,"paid":step.is_some(),
+        let mut line = json!({"before":before,"after":after,"heard":heard,"channels":channels,"paid":step.is_some(),
             "candidate_order":step.map(|s|s.frame.candidates().iter().map(|c|(c.action_id.raw(),c.target.entity)).collect::<Vec<_>>()),
             "utterances":world.audible_utterances(),"owner":actor});
+        if let Some(step) = step.filter(|_| self.stage.observe_cognition) {
+            let header = step.patch.header();
+            let outcome = step.patch.outcome();
+            let learning = runtime
+                .last_learning_receipts()
+                .iter()
+                .find(|r| r.handle == step.before.handle && r.sequence_id == header.sequence_id);
+            let topology = runtime
+                .last_topology_observations()
+                .iter()
+                .filter_map(|observation| observation.receipt())
+                .find(|r| {
+                    r.organism_id_raw == actor.raw() && r.sealed_sequence_id == header.sequence_id
+                });
+            line["cognition"] = json!({
+                "patch": header,
+                "frame_digest": step.frame.frame_digest(),
+                "outcome_tick": outcome.outcome_tick,
+                "patch_digest": step.patch.causal_digest()?,
+                "selected_bundle": step.patch.selected_bundle(),
+                "memory_key": step.patch.decision().episodic_key(),
+                "prediction_target": step.patch.prediction_target(),
+                "prediction_error": outcome.prediction_error,
+                "fresh_pain": outcome.pain_delta,
+                "work": step.work,
+                "learning": learning.map(|r| json!({
+                    "dispatch_generation": r.dispatch_generation,
+                    "hardware_receipt_generation": r.hardware_receipt_generation,
+                    "fast_weights_changed": r.fast_weights_changed,
+                    "max_abs_delta": r.max_abs_delta,
+                })),
+                "topology": topology,
+            });
+        }
         let mut bytes = serde_json::to_vec(&line)?;
         bytes.push(b'\n');
         self.output
@@ -326,6 +382,51 @@ impl StageObserver for Recorder {
 }
 
 impl Recorder {
+    fn move_relative_props(
+        &self,
+        world: &mut HeadlessWorld,
+        actor: OrganismId,
+    ) -> Result<Vec<Value>> {
+        if self.stage.relative_moves.is_empty() {
+            return Ok(Vec::new());
+        }
+        let body = world
+            .organism_registry()
+            .get(actor)
+            .and_then(|r| world.entity(r.world_entity_id()))
+            .ok_or("stage lacks a body pose")?;
+        let origin = body.position;
+        let (sin, cos) = body.body_yaw.sin_cos();
+        let mut moves = Vec::new();
+        for p in &self.stage.relative_moves {
+            if !(p.forward.hypot(p.left) <= 32.0) {
+                return Err("relative move outside fixture bounds".into());
+            }
+            let id = self
+                .labels
+                .iter()
+                .find(|(label, _)| label == &p.label)
+                .map(|(_, id)| *id)
+                .ok_or("relative move needs an observed prop")?;
+            let loose = world
+                .entity(id)
+                .is_some_and(|o| o.carried_by.is_none() && !o.consumed)
+                && world.player_held_object() != Some(id);
+            if loose {
+                world.editor_move_object(
+                    id,
+                    Vec3f::new(
+                        origin.x + p.forward * cos - p.left * sin,
+                        origin.y,
+                        origin.z + p.forward * sin + p.left * cos,
+                    ),
+                )?;
+            }
+            moves.push(json!({"object":id,"label":p.label,"moved":loose}));
+        }
+        Ok(moves)
+    }
+
     fn open_regrowing_food(&self, world: &mut HeadlessWorld) -> Result<()> {
         let mut seen = BTreeSet::new();
         let food = self

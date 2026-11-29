@@ -1,11 +1,17 @@
 """Measure ordinary-life stages. Missing preconditions are distinct from a failed behavior."""
 
 import math
+from .concept import measure_generalize, paired_generalize
+from .danger import measure_fewshot, paired_fewshot
 from .learning import measure_reversal, paired_reversal
 from .observe import observed
 
 
-def observe_episode(case, arm, design, stages):
+def observe_episode(case, arm, design, stages, receipts=None):
+    if case == "danger-fewshot":
+        return measure_fewshot(arm, design, stages, receipts)
+    if case == "learn-generalize":
+        return measure_generalize(arm, design, stages, receipts)
     if case == "learn-reverse":
         return measure_reversal(arm, design, stages["reversal"])
     owner = design["owner"]
@@ -459,6 +465,10 @@ def paired_episodes(case, arms):
     }
     if set(arms) != expected:
         raise ValueError("incomplete paired episode roster")
+    if case == "danger-fewshot":
+        return paired_fewshot(arms)
+    if case == "learn-generalize":
+        return paired_generalize(arms)
     if case == "learn-reverse":
         return paired_reversal(arms)
     issues = {reason for result in arms.values() for reason in result["unresolved"]}

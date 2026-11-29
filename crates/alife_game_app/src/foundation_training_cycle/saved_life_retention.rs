@@ -329,7 +329,7 @@ pub(crate) trait StageObserver {
     fn before(&mut self, world: &mut alife_world::HeadlessWorld) -> Result<()>;
     fn after(
         &mut self,
-        world: &alife_world::HeadlessWorld,
+        runtime: &GpuLiveBrainRuntime,
         step: Option<&crate::gpu_live_runtime::FoundationTrainingStep>,
     ) -> Result<()>;
     fn finish(&mut self) -> Result<serde_json::Value>;
@@ -605,7 +605,7 @@ pub(crate) fn evaluate_with_observer(
         }
         if after_tick != before_tick {
             if let Some(stage) = observer.as_deref_mut() {
-                stage.after(runtime.world(), steps.last())?;
+                stage.after(&runtime, steps.last())?;
             }
             if let Some(state) = &mut task {
                 let observation = retained_navigation_tasks::advance_after_actual_tick(
