@@ -2223,7 +2223,11 @@ impl GpuFixedClassArenaPlan {
         let frame_words_per_row = 77_u64
             .checked_add(4 + u64::from(execution.max_active_tiles()))
             .ok_or(GpuClosedLoopError::ArithmeticOverflow)?
-            .checked_add(256)
+            // Language, visible objects, and receptor effects are frame-local.
+            .checked_add(
+                256 + alife_core::visible_object_neural::NEURAL_VISIBLE_OBJECT_LANES as u64
+                    + crate::GPU_NEURAL_RECEPTOR_EFFECTS_WORDS as u64,
+            )
             .ok_or(GpuClosedLoopError::ArithmeticOverflow)?
             .checked_add(
                 u64::from(candidates)
@@ -2234,7 +2238,10 @@ impl GpuFixedClassArenaPlan {
             .and_then(|value| value.checked_add(crate::GPU_PENDING_ELIGIBILITY_WORDS as u64))
             .and_then(|value| {
                 value.checked_add(
-                    u64::from(candidates) * crate::GAME_EXPLORATION_IDENTITY_WORDS as u64,
+                    u64::from(candidates)
+                        * (crate::GAME_EXPLORATION_IDENTITY_WORDS
+                            + crate::GPU_CANDIDATE_MEMORY_RECORD_WORDS
+                            + crate::GPU_COGNITIVE_PROJECTION_RECORD_WORDS) as u64,
                 )
             })
             .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;

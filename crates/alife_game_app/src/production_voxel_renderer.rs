@@ -6132,6 +6132,10 @@ fn phase31_performance_frame_begin(
         metrics.opening_lives = phase31_lives(&runtime.runtime);
         metrics.last_frame_at = now;
         metrics.frame_snapshot = Some(end_snapshot);
+        eprintln!(
+            "PHASE31_MEASUREMENT_BEGIN world_tick={}",
+            presentation.current.authoritative_world_tick.raw()
+        );
     } else if metrics.measuring() {
         let frame_ns =
             u64::try_from(now.duration_since(metrics.last_frame_at).as_nanos()).unwrap_or(u64::MAX);
@@ -6256,6 +6260,16 @@ fn phase31_performance_after_ui(
     let measuring = metrics.measuring();
     let draining = metrics.draining();
     if !measuring && !draining {
+        if schedule.performance_failed() {
+            let reason = authority
+                .telemetry
+                .unavailable_reason
+                .as_deref()
+                .unwrap_or("production tick schedule failed");
+            eprintln!("PHASE31_WARMUP_FAILED {reason}");
+            metrics.write_error = Some(reason.to_string());
+            exits.write(AppExit::Error(std::num::NonZeroU8::new(1).unwrap()));
+        }
         return;
     }
     if measuring {

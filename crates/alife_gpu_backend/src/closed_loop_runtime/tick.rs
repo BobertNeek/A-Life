@@ -225,7 +225,15 @@ impl GpuClosedLoopBackend {
             let prepared = bucket
                 .pipelines
                 .preflight_fixed_active_batch(&entries, 0, dispatch_generation)
-                .map_err(map_gpu_contract_error)?;
+                .map_err(|error| {
+                    if error == GpuClosedLoopError::CapacityExceeded {
+                        eprintln!(
+                            "GPU frame budget exceeded for class {class_id}, arena {chunk_index}, {} rows",
+                            entries.len(),
+                        );
+                    }
+                    map_gpu_contract_error(error)
+                })?;
             dispatches.push(PreparedClassDispatch {
                 class_id,
                 chunk_index,

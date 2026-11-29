@@ -25,36 +25,49 @@ impl Fixture {
         Self::with_profile(capacity, SensorProfile::PrivilegedAffordanceV1)
     }
     fn with_profile(capacity: BrainCapacityClass, profile: SensorProfile) -> Self {
+        Self::with_rows(capacity, profile, 2, 1)
+    }
+
+    fn with_rows(
+        capacity: BrainCapacityClass,
+        profile: SensorProfile,
+        rows: u32,
+        object_profile_candidates: usize,
+    ) -> Self {
         let genome = BrainGenome::scaffold(41, capacity.id());
         let development =
             DevelopmentState::new(genome.id, Tick::ZERO, NormalizedScalar::new(0.35).unwrap());
         let phenotype =
             PhenotypeCompiler::compile(&genome, &capacity, &development, profile).unwrap();
-        let mut plan = crate::GpuClassBucketPlan::new(capacity, 2).unwrap();
+        let mut plan = crate::GpuClassBucketPlan::new(capacity, rows).unwrap();
         let mut slots = Vec::new();
         let mut frames = Vec::new();
         let mut decisions = Vec::new();
         let mut memories = Vec::new();
         let mut recalls = Vec::new();
-        for row in 0..2 {
+        for row in 0..rows {
             let slot = plan.insert_phenotype(row, row + 7, &phenotype).unwrap();
             let owner = OrganismId(u64::from(row) + 1);
             let tick = Tick(100);
             let candidates = if profile == SensorProfile::GroundedTerrainObjectPortsV2 {
-                vec![ActionCandidate::new(
-                    0,
-                    ActionKind::Idle.canonical_id(),
-                    ActionKind::Idle,
-                    CandidateActionFamily::Idle,
-                    CandidateObservationRef::None,
-                    ActionTarget::NONE,
-                    CandidateFeatureVector::zero(),
-                    Confidence::new(1.0).unwrap(),
-                    NormalizedScalar::new(0.0).unwrap(),
-                    DurationTicks::new(1),
-                    DurationTicks::new(1),
-                )
-                .unwrap()]
+                (0..object_profile_candidates)
+                    .map(|index| {
+                        ActionCandidate::new(
+                            index as u16,
+                            ActionKind::Idle.canonical_id(),
+                            ActionKind::Idle,
+                            CandidateActionFamily::Idle,
+                            CandidateObservationRef::None,
+                            ActionTarget::NONE,
+                            CandidateFeatureVector::zero(),
+                            Confidence::new(1.0).unwrap(),
+                            NormalizedScalar::new(0.0).unwrap(),
+                            DurationTicks::new(1),
+                            DurationTicks::new(1),
+                        )
+                        .unwrap()
+                    })
+                    .collect()
             } else {
                 [
                     (ActionKind::Idle, CandidateActionFamily::Idle),
@@ -192,7 +205,7 @@ impl Fixture {
         with_memory: bool,
         payload_capacity: usize,
     ) -> Result<GpuActiveBatchUpload, GpuClosedLoopError> {
-        let entries = (0..2)
+        let entries = (0..self.frames.len())
             .map(|row| GpuActiveBatchEntry {
                 frame: &self.frames[row],
                 slot: &self.slots[row],
@@ -202,7 +215,14 @@ impl Fixture {
                 active_eligibility_generation: 3 + row as u64,
             })
             .collect::<Vec<_>>();
-        let sides = BTreeMap::from([((0, 7), 0), ((1, 8), 1)]);
+        let sides = self
+            .slots
+            .iter()
+            .map(|slot| {
+                let record = slot.record();
+                ((record.slot, record.slot_generation), record.slot % 2)
+            })
+            .collect();
         GpuActiveBatchUpload::try_from_views(
             &entries,
             37,
@@ -214,6 +234,29 @@ impl Fixture {
             13,
         )
     }
+}
+
+#[test]
+fn fixed_arena_packs_full_candidate_context_for_every_resident() {
+    let capacity = BrainCapacityClass::n2048();
+    let slots = u32::from(crate::GpuRuntimeProfile::production_v1().growth_chunk_slots);
+    let arena =
+        crate::GpuFixedClassArenaPlan::new(capacity, slots, 2 * 1024 * 1024 * 1024).unwrap();
+    let fixture = Fixture::with_rows(
+        capacity,
+        SensorProfile::GroundedTerrainObjectPortsV2,
+        slots,
+        MAX_ACTION_CANDIDATES,
+    );
+    let batch = fixture
+        .build_with_capacity(
+            true,
+            (arena.buffer_sizes().frame_payload_words / 4) as usize,
+        )
+        .unwrap();
+    assert_eq!(batch.memory_context_bindings.len(), slots as usize);
+    assert!(batch.memory_context_bindings.iter().all(Option::is_some));
+    validate_dispatch(fixture.phenotype.neuron_count(), &batch).unwrap();
 }
 
 #[test]
