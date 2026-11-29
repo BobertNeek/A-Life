@@ -330,28 +330,43 @@ pub struct ScenarioSpawnPropSpec {
     pub token_id: Option<u32>,
     #[serde(default)]
     pub surface_temperature: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface_material: Option<[f32; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface_color: Option<[f32; 3]>,
 }
 
 impl ScenarioSpawnPropSpec {
-    pub(crate) fn apply_temperature(
+    pub(crate) fn apply_surface_properties(
         &self,
         world: &mut alife_world::HeadlessWorld,
         id: WorldEntityId,
     ) -> std::result::Result<(), String> {
+        if self.surface_temperature.is_none()
+            && self.surface_material.is_none()
+            && self.surface_color.is_none()
+        {
+            return Ok(());
+        }
+        let mut physical = world
+            .entity(id)
+            .ok_or("missing fixture object")?
+            .grounded_physical;
         if let Some(temperature) = self.surface_temperature {
             if !(-0.9..=0.9).contains(&temperature) {
                 return Err("surface temperature outside fixture bounds".into());
             }
-            let mut physical = world
-                .entity(id)
-                .ok_or("missing fixture object")?
-                .grounded_physical;
             physical.surface_temperature = temperature;
-            world
-                .set_grounded_physical_properties(id, physical)
-                .map_err(|e| e.to_string())?;
         }
-        Ok(())
+        if let Some(material) = self.surface_material {
+            physical.material = material;
+        }
+        if let Some(color) = self.surface_color {
+            physical.color = color;
+        }
+        world
+            .set_grounded_physical_properties(id, physical)
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -646,7 +661,7 @@ impl RoomCut {
                                 token_id: prop.token_id,
                             })
                             .map_err(Error::request)?;
-                        prop.apply_temperature(&mut room.world, id)
+                        prop.apply_surface_properties(&mut room.world, id)
                             .map_err(Error::request)?;
                         resolver.insert(prop.label.clone(), id);
                         resolver.insert(format!("entity_{}", id.raw()), id);

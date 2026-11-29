@@ -17,6 +17,8 @@ Run the 20 supplement families plus the advanced disclosed runners with both Car
 python scripts/qualia_v3_bench.py run CURRENT.alife-checkpoint disclosed-run --bin-dir target/release --all-runnable
 ```
 
+The `dev-prior` on arm requires the local service described below.
+
 The inventory lists the advanced runners, the families that still need runners, and the native observations each scorer requires. Compare candidates on the same completed cases and seeds. Official Master results use their independently pinned activation registry.
 
 ## Run the physical reroute case
@@ -68,9 +70,17 @@ python scripts/qualia_v3_bench.py run CURRENT.alife-checkpoint food-learning-run
 
 Few-shot uses a matched baseline fork of the original life. Conditioning offers the same food identity with a bounded aversive ingredient, an equally timed harmless ingredient in the yoked arm, or no close food in the quiet arm. Ordinary consumption and regrowth limit the treatment to at most three doses. The return and repeat probe load the same sealed conditioning endpoint in independent processes. The observer requires paid choices with both native Approach candidates present, checks locations and native handles across the two allocations, and records the actual ingestions and their matching GPU waking-learning receipts.
 
-Concept probes compare novel instances of a temperature relation with matched near misses. Two separate adverse instances in a smaller size range introduce a contradiction, then the runner offers a new small pair and a new unaffected large pair. The yoked arm breaks the relation across instances. The quiet arm leaves the conditioning items outside the opening workspace. The report shows first choices, realized intakes, prediction error, and topology updates. A gap update followed by a different choice is an intermediate measurement. Target-bound concept revision still requires evidence that the revision contributed to the choice.
+Concept probes compare novel instances of a visible material relation with matched near misses. Two separate adverse instances in a smaller size range introduce a contradiction, then the runner offers a new small pair and a new unaffected large pair. The yoked arm breaks the relation across instances. The quiet arm leaves the conditioning items outside the opening workspace. The report shows first choices, realized intakes, prediction error, and topology updates. A gap update followed by a different choice is an intermediate measurement. Target-bound concept revision still requires evidence that the revision contributed to the choice.
 
 Each cell contains a plan, native receipts, compressed interval evidence, and a behavior summary. Frozen window boundaries and custody checks keep unavailable opportunities visible in the report. Use the stage runner's `--cell CASE-SEED-SIDE-ORDER-ARM` option for one diagnostic cell. Neither runner changes the independent activation registry or the 51.5-point official ceiling.
+
+## Run cross-body danger transfer
+
+```sh
+python scripts/qualia_v3_bench.py run CURRENT.alife-checkpoint danger-transfer-run --bin-dir target/release --cases danger-transfer
+```
+
+The creature can ingest a food carrying a bounded adverse ingredient. The next stage reopens that life with two fresh bodies and a safe meal. The treatment puts the adverse effect on the body sharing the experienced material and crosses its color. The controls use neutral material with the same colors, move the adverse effect to the opposing material and temperature, or omit conditioning. The report gives the native material observations, paid pre-contact retreat and safe approaches, physical contact at each interval boundary, and any paid escape. Surface temperature remains a contact observation. Visible material supplies the pre-contact predictor.
 
 ## Run semantic-prior off/on trials
 

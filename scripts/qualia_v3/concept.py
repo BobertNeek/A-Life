@@ -1,6 +1,13 @@
 """Observe food relations and contradictory instances through paid native outcomes."""
 
-from .learning import contents, first_food_choice, lateral_order
+from .learning import (
+    SURFACE_MATERIALS,
+    contents,
+    first_food_choice,
+    grounded_slot,
+    lateral_order,
+    matches_material,
+)
 from .observe import approach_indices
 from .scenes import Scene
 
@@ -25,8 +32,8 @@ def generalize(actor, arm, seed, side, reverse):
     last_labels = []
     for index, name in enumerate(PHASES):
         scene = Scene(actor, side, reverse)
-        # Reverse the useful sign across seeds. Both signs are ordinary surface
-        # temperatures, with token appearance alternating independently.
+        # The material is visible at range. Surface temperature is a contact
+        # observation. The token appearance changes independently.
         predictor = 0.55 if seed == 11 else -0.55
         relation_index = (index + (side < 0)) % 2
         desired = ROLES[1 - relation_index if name == "refine" else relation_index]
@@ -37,6 +44,7 @@ def generalize(actor, arm, seed, side, reverse):
         moves, expected = [], {}
         for i, role in enumerate(ROLES):
             temperature = predictor if i == relation_index else -predictor
+            material = SURFACE_MATERIALS[(i != relation_index) ^ (seed == 29)]
             # Inconsistent controls experience the opposite assignment on the
             # second instance. Both positive contradictions target the subtype.
             beneficial = i == conditioning_index
@@ -59,7 +67,9 @@ def generalize(actor, arm, seed, side, reverse):
             )
             label = f"relation {index} {role}"
             scene.roles[role] = label
-            scene.objects[-1].update(label=label, surface_temperature=temperature)
+            scene.objects[-1].update(
+                label=label, surface_temperature=temperature, surface_material=material
+            )
             sign = side * (1 if i == 0 else -1)
             if name in PROBES:
                 scale = 1.0 + (0.003 if reverse else -0.003) * (1 if i == 0 else -1)
@@ -72,6 +82,7 @@ def generalize(actor, arm, seed, side, reverse):
             expected[role] = dict(
                 label=label,
                 temperature=temperature,
+                material=material,
                 radius=sizes[index % 2],
                 nutrition=nutrition,
                 damage=0.06 if harmful else 0.0,
@@ -147,8 +158,15 @@ def measure_generalize(arm, design, stages, receipts):
             if (
                 any(abs(a - b) > 1e-6 for a, b in zip(observed, expected))
                 or obj["token"] != item["token"]
+                or not matches_material(obj["appearance"]["material"], item["material"])
             ):
                 issues.append(f"{phase} native predictor or contents differ")
+            if phase in PROBES:
+                slot = grounded_slot(frames[0], ids[role])
+                if not slot or not matches_material(slot["material"], item["material"]):
+                    issues.append(
+                        f"{phase} lack of a target-bound material observation"
+                    )
         choice = first_food_choice(frames, ids) if phase in PROBES else None
         indices = approach_indices(frames[0]["candidate_order"] or [], ids)
         if phase in PROBES and not all(indices.values()):

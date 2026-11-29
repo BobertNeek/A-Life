@@ -15,6 +15,7 @@ POST_START = 6 * WINDOW_TICKS
 PROBE_END = 10 * WINDOW_TICKS
 MEAL = 0.18
 PAIN = 0.06
+SURFACE_MATERIALS = ((0.85, 0.18, 0.30), (0.18, 0.82, 0.35))
 
 
 def reversal(actor, arm, seed, side, reverse):
@@ -116,6 +117,15 @@ def lateral_order(frame, ids):
         return (p["z"] - origin["z"]) * cos(yaw) - (p["x"] - origin["x"]) * sin(yaw)
 
     return sorted(ids, key=lateral)
+
+
+def grounded_slot(frame, entity):
+    rows = (frame.get("cognition") or {}).get("grounded_targets", [])
+    return next((row["slot"] for row in rows if row["entity"] == entity), None)
+
+
+def matches_material(observed, expected):
+    return all(abs(a - b) <= 1e-6 for a, b in zip(observed, expected, strict=True))
 
 
 def identity(obj):

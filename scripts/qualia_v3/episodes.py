@@ -3,6 +3,7 @@
 from .scenes import Scene
 from .concept import GENERALIZE_ARMS, generalize
 from .danger import FEWSHOT_ARMS, fewshot
+from .danger_transfer import TRANSFER_ARMS, transfer
 from .learning import REVERSAL_ARMS, reversal
 from .prior import PRIOR_ARMS, prior_episode
 
@@ -18,6 +19,7 @@ ARMS = {
 }
 ADVANCED_EPISODE_ARMS = {
     "danger-fewshot": FEWSHOT_ARMS,
+    "danger-transfer": TRANSFER_ARMS,
     "learn-reverse": REVERSAL_ARMS,
     "learn-generalize": GENERALIZE_ARMS,
     "dev-prior": PRIOR_ARMS,
@@ -28,6 +30,8 @@ EPISODE_ARMS = ARMS | ADVANCED_EPISODE_ARMS
 def episode(actor, case, arm, seed, side, reverse):
     if case == "danger-fewshot":
         return fewshot(actor, arm, seed, side, reverse)
+    if case == "danger-transfer":
+        return transfer(actor, arm, seed, side, reverse)
     if case == "learn-generalize":
         return generalize(actor, arm, seed, side, reverse)
     if case == "dev-prior":

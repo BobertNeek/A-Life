@@ -6,7 +6,7 @@ use crate::hot_weight_workbench::{
     flat_fixture,
     scenario::{MovePropSpec, ScenarioSpawnPropSpec, ScheduledUtteranceSpec},
 };
-use alife_core::{LanguageTokenId, OrganismId, Vec3f, WorldEntityId};
+use alife_core::{CandidateObservationRef, LanguageTokenId, OrganismId, Vec3f, WorldEntityId};
 use alife_world::{
     EcologyZoneId, FoodConsequence, HeadlessWorld, TerrainZone, TerrainZoneKind,
     WorldEditorSpawnSpec, WorldObjectKind,
@@ -174,7 +174,7 @@ impl StageObserver for Recorder {
                 hazard_pain: p.hazard_pain,
                 token_id: p.token_id,
             })?;
-            p.apply_temperature(world, id)?;
+            p.apply_surface_properties(world, id)?;
         }
         let mut ids = BTreeSet::new();
         if let Some(c) = &self.stage.critter {
@@ -265,6 +265,16 @@ impl StageObserver for Recorder {
             }
         }
         let mut frame = frame(world, actor, false, &self.labels)?;
+        if self.stage.observe_cognition {
+            frame["body_hazard_contact"] = json!(world.hazard_contact_at_body(actor)?);
+            frame["object_properties"] = json!(self.labels.iter().filter_map(|(label, id)| {
+                let o = world.entity(*id)?;
+                Some(json!({"slot":label,"id":id,"kind":o.kind,"radius":o.radius,
+                    "hazard_pain":o.hazard_pain,"temperature":o.grounded_physical.surface_temperature,
+                    "material":o.grounded_physical.material,"color":o.grounded_physical.color,
+                    "token":o.token_id,"tracking_key":o.tracking_key}))
+            }).collect::<Vec<_>>());
+        }
         if self.stage.observe_cognition || !self.stage.regrowing_food.is_empty() {
             let food = self
                 .labels
@@ -313,7 +323,10 @@ impl StageObserver for Recorder {
             .take()
             .ok_or("stage lacks pre-action observation")?;
         let actor = self.actor.ok_or("stage lacks owner")?;
-        let after = frame(world, actor, step.is_some(), &self.labels)?;
+        let mut after = frame(world, actor, step.is_some(), &self.labels)?;
+        if self.stage.observe_cognition && after["alive"] == true {
+            after["body_hazard_contact"] = json!(world.hazard_contact_at_body(actor)?);
+        }
         let mut channels = Vec::new();
         if let Some(joint) = step.and_then(|s| s.patch.outcome().joint.as_ref()) {
             for c in &joint.channel_outcomes {
@@ -346,6 +359,22 @@ impl StageObserver for Recorder {
                 .find(|r| {
                     r.organism_id_raw == actor.raw() && r.sealed_sequence_id == header.sequence_id
                 });
+            let grounded_targets = step
+                .frame
+                .candidates()
+                .iter()
+                .filter_map(|c| {
+                    let entity = c.target.entity?;
+                    if !self.labels.iter().any(|(_, id)| *id == entity) {
+                        return None;
+                    }
+                    let CandidateObservationRef::ObjectSlot(index) = c.observation else {
+                        return None;
+                    };
+                    let slot = step.frame.grounded_object_slots().get(usize::from(index))?;
+                    Some(json!({"candidate_index":c.candidate_index,"entity":entity,"slot":slot}))
+                })
+                .collect::<Vec<_>>();
             line["cognition"] = json!({
                 "patch": header,
                 "frame_digest": step.frame.frame_digest(),
@@ -356,6 +385,7 @@ impl StageObserver for Recorder {
                 "prediction_target": step.patch.prediction_target(),
                 "prediction_error": outcome.prediction_error,
                 "fresh_pain": outcome.pain_delta,
+                "grounded_targets": grounded_targets,
                 "work": step.work,
                 "learning": learning.map(|r| json!({
                     "dispatch_generation": r.dispatch_generation,

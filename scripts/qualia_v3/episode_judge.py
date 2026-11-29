@@ -3,6 +3,7 @@
 import math
 from .concept import measure_generalize, paired_generalize
 from .danger import measure_fewshot, paired_fewshot
+from .danger_transfer import measure_transfer, paired_transfer
 from .learning import measure_reversal, paired_reversal
 from .observe import observed
 from .prior import measure_prior, paired_prior
@@ -11,6 +12,8 @@ from .prior import measure_prior, paired_prior
 def observe_episode(case, arm, design, stages, receipts=None):
     if case == "danger-fewshot":
         return measure_fewshot(arm, design, stages, receipts)
+    if case == "danger-transfer":
+        return measure_transfer(arm, design, stages, receipts)
     if case == "learn-generalize":
         return measure_generalize(arm, design, stages, receipts)
     if case == "dev-prior":
@@ -470,6 +473,8 @@ def paired_episodes(case, arms):
         raise ValueError("incomplete paired episode roster")
     if case == "danger-fewshot":
         return paired_fewshot(arms)
+    if case == "danger-transfer":
+        return paired_transfer(arms)
     if case == "learn-generalize":
         return paired_generalize(arms)
     if case == "dev-prior":

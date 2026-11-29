@@ -8119,6 +8119,16 @@ impl HeadlessWorld {
 
     /// Reuse the endpoint hazard scan for peer overlap, including stationary
     /// bodies. No contact list, relationship state, or extra bundle scan is built.
+    /// Read the source and dose used by the ordinary stationary contact path.
+    /// Unlike the sensory contact list, this uses each hazard's physical radius.
+    pub fn hazard_contact_at_body(
+        &self,
+        organism: OrganismId,
+    ) -> Result<Option<(WorldEntityId, f32)>, ScaffoldContractError> {
+        let body = self.agent_for(organism)?;
+        Ok(self.body_contacts_at(body.id, body.position).0)
+    }
+
     fn body_contacts_at(
         &self,
         own_entity: WorldEntityId,
