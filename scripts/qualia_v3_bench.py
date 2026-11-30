@@ -164,8 +164,9 @@ def main():
             )
     if sha256(args.checkpoint) != source_digest:
         raise ValueError("source checkpoint changed during the run")
+    index_path = args.output / "index.json"
     save(
-        args.output / "index.json",
+        index_path,
         dict(
             mode=args.mode,
             rubric_sha256=MANIFEST,
@@ -177,6 +178,13 @@ def main():
             master_score=None,
         ),
     )
+    if args.mode == "run":
+        # Import after the roster is available to the full rubric loader.
+        from qualia_v3_scorecard import Scorecard, write_scorecard
+
+        card = Scorecard(source_digest)
+        card.bench(index_path)
+        write_scorecard(args.output / "scorecard.json", card.report())
     if errors:
         raise SystemExit(1)
 

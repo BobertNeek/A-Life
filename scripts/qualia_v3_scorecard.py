@@ -300,10 +300,18 @@ class Scorecard:
             rubric_weight=str(total),
             graded_weight=str(measured),
             earned_points=str(points),
-            score_out_of_100=str(points) if full else None,
+            score_out_of_100=str(points),
+            complete=full,
             ungraded_cases=sorted(self.cases.keys() - graded.keys()),
             cases={k: self.cases[k] for k in self.roster},
         )
+
+
+def write_scorecard(path, result):
+    save(path, result)
+    score = float(fraction(result["score_out_of_100"]))
+    coverage = float(fraction(result["graded_weight"]))
+    print(f"Development score {score:g}/100 ({coverage:g} points graded)")
 
 
 def compare(incumbent, candidate):
@@ -387,12 +395,7 @@ def main():
         result = card.report()
         if sha256(args.checkpoint) != result["candidate_sha256"]:
             raise ValueError("candidate checkpoint changed")
-        save(args.output, result)
-        print(
-            f"{float(fraction(result['earned_points'])):g} points earned "
-            f"with {float(fraction(result['graded_weight'])):g} of "
-            f"{result['rubric_weight']} rubric points graded"
-        )
+        write_scorecard(args.output, result)
     except (KeyError, OSError, TypeError, ValueError, ZeroDivisionError) as exc:
         parser.error(str(exc))
 

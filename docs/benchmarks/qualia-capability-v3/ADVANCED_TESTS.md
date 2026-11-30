@@ -17,6 +17,8 @@ Run the 20 supplement families and 31 advanced saved-life families with both Car
 python scripts/qualia_v3_bench.py run CURRENT.alife-checkpoint disclosed-run --bin-dir target/release --all-runnable
 ```
 
+The run prints the development score out of 100 and writes `disclosed-run/scorecard.json`. The score adds the points earned so far using the original case weights. The line also shows how much of the rubric the run graded.
+
 The `dev-prior` on arm can use the local service or a recorded development bank.
 Run `dev-compute` separately with the production frontend command below. On
 Windows, include `.exe` when passing an explicit binary path to a script.
@@ -39,7 +41,7 @@ Supply only the components you ran. `--bench` can take multiple run indexes with
 - Generate scored flat receipts with `qualia_workbench_v3_screen.py QUALIA_MANIFEST FROZEN_CARD WAVE_JSON --seed 11 --binary WORKBENCH --checkpoint CURRENT --session-dir flat-11`. Repeat for seed 29. Each report requires native evidence and an exact rewind for credit.
 - Cases that produce diagnostics without graded milestones use a report from `qualia_v3_full.py score` with the native packets described below. This includes `dev-compute`. Select the cases you need with `--cases` and pass `--seeds 11 29` for full disclosed coverage.
 
-The scorecard reports exact earned points and graded weight. A measured miss earns zero. Missing or unresolved evidence stays ungraded. `score_out_of_100` is populated when all 59 cases are graded and each procedural case covers both public seeds. The disclosed score uses the original weights without changing official activation.
+The scorecard reports `score_out_of_100` and `graded_weight` on every run. A measured miss earns zero. Missing or unresolved evidence stays ungraded and adds no points to the total. `complete` indicates that all 59 cases were graded with both public seeds for the procedural cases.
 
 ## Run the physical reroute case
 

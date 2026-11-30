@@ -79,7 +79,8 @@ class DisclosedScorecardTests(unittest.TestCase):
             for seed in (11, 29)
         ])
         self.assertEqual(card.report()["graded_weight"], "199/2")
-        self.assertIsNone(card.report()["score_out_of_100"])
+        self.assertEqual(card.report()["score_out_of_100"], "199/2")
+        self.assertFalse(card.report()["complete"])
         card.advanced(self.evidence("rendered", dict(
             candidate_sha256=DIGEST, rubric_sha256=MANIFEST, seeds=[11, 29],
             producers={"dev-compute": dict(binary_sha256=BINARY, projection_sha256=DESIGN)},
@@ -91,6 +92,7 @@ class DisclosedScorecardTests(unittest.TestCase):
         )))
         report = card.report()
         self.assertEqual(report["score_out_of_100"], "100")
+        self.assertTrue(report["complete"])
         self.assertEqual(len(report["cases"]), 59)
         self.assertEqual(report["ungraded_cases"], [])
         self.assertEqual(report["authority"], "disclosed")
@@ -109,7 +111,8 @@ class DisclosedScorecardTests(unittest.TestCase):
         self.assertEqual(result["delta_points"], "3/2")
         self.assertIn("motor-tool", result["excluded_cases"])
         self.assertIn("motor-compose", result["excluded_cases"])
-        self.assertIsNone(new.report()["score_out_of_100"])
+        self.assertEqual(new.report()["score_out_of_100"], "9/4")
+        self.assertFalse(new.report()["complete"])
 
     def test_mixed_candidate_and_duplicate_credit_are_rejected(self):
         old, new = Scorecard(DIGEST), Scorecard("d" * 64)
