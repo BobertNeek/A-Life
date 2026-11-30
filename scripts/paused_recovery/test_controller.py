@@ -95,6 +95,19 @@ class Test(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'different operation'):
             self.apply(self.permit(disposition='RECORDED_HISTORICAL_DISPOSITION'))
 
+    def test_expiry_during_staging_refuses_to_publish(self):
+        permit=self.permit()
+        before=(self.db/'HEAD.json').read_bytes()
+        state={'clock':self.marker}
+        def interrupt(point):
+            if point=='before-head':
+                state['clock']=self.marker+timedelta(seconds=20)
+        with self.assertRaisesRegex(ValueError,'expired before head publication'):
+            self.apply(permit,now=lambda:state['clock'].isoformat(timespec='microseconds'),inject=interrupt)
+        self.assertEqual((self.db/'HEAD.json').read_bytes(),before)
+        self.assertEqual(self.cli('replay','--expected-head',self.g).returncode,0)
+        self.assertTrue(list(self.db.glob('*.pending')))
+
     def test_unused_expired_permit_and_forged_signature(self):
         before=(self.db/'HEAD.json').read_bytes()
         with self.assertRaisesRegex(ValueError,'expired'):
