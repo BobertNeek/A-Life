@@ -291,6 +291,8 @@ def commit(d,policy_digest,permit,proof,private,evidence,expected_head,now=utc,i
     os.fsync(d)
     inject('before-head')
     require(sha(read(d,'HEAD.json'))==head,'head moved under lock')
+    require(timestamp(when)<=timestamp(now())<timestamp(v['expires']),
+            'permit expired before head publication or clock moved backward')
     os.replace(temp,'HEAD.json',src_dir_fd=d,dst_dir_fd=d)
     os.fsync(d)
     inject('after-durable-head')
