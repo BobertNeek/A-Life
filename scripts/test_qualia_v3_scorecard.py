@@ -6,7 +6,9 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from qualia_v3_scorecard import CARD_SHA256, FLAT, MANIFEST, Scorecard, compare, weight
+from qualia_v3_scorecard import (
+    CARD_SHA256, FLAT, MANIFEST, Scorecard, compare, score_out_of_100, weight,
+)
 
 
 DIGEST = "a" * 64
@@ -79,7 +81,7 @@ class DisclosedScorecardTests(unittest.TestCase):
             for seed in (11, 29)
         ])
         self.assertEqual(card.report()["graded_weight"], "199/2")
-        self.assertEqual(card.report()["score_out_of_100"], "199/2")
+        self.assertEqual(card.report()["score_out_of_100"], "100")
         self.assertFalse(card.report()["complete"])
         card.advanced(self.evidence("rendered", dict(
             candidate_sha256=DIGEST, rubric_sha256=MANIFEST, seeds=[11, 29],
@@ -109,10 +111,17 @@ class DisclosedScorecardTests(unittest.TestCase):
         self.assertIsNone(new.report()["cases"]["motor-compose"]["earned_points"])
         self.assertEqual(result["matched_weight"], "2")
         self.assertEqual(result["delta_points"], "3/2")
+        self.assertEqual(result["incumbent_score_out_of_100"], "0")
+        self.assertEqual(result["candidate_score_out_of_100"], "75")
         self.assertIn("motor-tool", result["excluded_cases"])
         self.assertIn("motor-compose", result["excluded_cases"])
-        self.assertEqual(new.report()["score_out_of_100"], "9/4")
+        self.assertEqual(new.report()["score_out_of_100"], "900/11")
         self.assertFalse(new.report()["complete"])
+
+    def test_development_score_uses_only_graded_points(self):
+        self.assertEqual(score_out_of_100(45, 45), "100")
+        self.assertEqual(score_out_of_100(36, 45), "80")
+        self.assertIsNone(Scorecard(DIGEST).report()["score_out_of_100"])
 
     def test_mixed_candidate_and_duplicate_credit_are_rejected(self):
         old, new = Scorecard(DIGEST), Scorecard("d" * 64)

@@ -50,6 +50,10 @@ def points_in_range(value, cap):
     return result
 
 
+def score_out_of_100(earned, graded):
+    return str(Fraction(100) * earned / graded) if graded else None
+
+
 def grade_blocks(blocks, pins, cap, milestones_key):
     """Grade only complete declared cohorts. An observed failed milestone earns zero."""
     if not pins:
@@ -300,7 +304,7 @@ class Scorecard:
             rubric_weight=str(total),
             graded_weight=str(measured),
             earned_points=str(points),
-            score_out_of_100=str(points),
+            score_out_of_100=score_out_of_100(points, measured),
             complete=full,
             ungraded_cases=sorted(self.cases.keys() - graded.keys()),
             cases={k: self.cases[k] for k in self.roster},
@@ -309,9 +313,12 @@ class Scorecard:
 
 def write_scorecard(path, result):
     save(path, result)
-    score = float(fraction(result["score_out_of_100"]))
-    coverage = float(fraction(result["graded_weight"]))
-    print(f"Development score {score:g}/100 ({coverage:g} points graded)")
+    score = result["score_out_of_100"]
+    if score is None:
+        print("No graded results yet.")
+    else:
+        coverage = float(fraction(result["graded_weight"]))
+        print(f"Development score {float(fraction(score)):g}/100 ({coverage:g} points graded)")
 
 
 def compare(incumbent, candidate):
@@ -340,14 +347,19 @@ def compare(incumbent, candidate):
             old = points_in_range(a["earned_points"], cap)
             new = points_in_range(b["earned_points"], cap)
             matched[case] = dict(weight=str(cap), incumbent=str(old), candidate=str(new), delta=str(new - old))
+    graded = sum(weight(row) for row in matched.values())
+    old = sum(fraction(row["incumbent"]) for row in matched.values())
+    new = sum(fraction(row["candidate"]) for row in matched.values())
     return dict(
         rubric_sha256=MANIFEST,
         incumbent_sha256=incumbent["candidate_sha256"],
         candidate_sha256=candidate["candidate_sha256"],
-        matched_weight=str(sum(weight(row) for row in matched.values())),
-        incumbent_points_on_matched_cases=str(sum(fraction(row["incumbent"]) for row in matched.values())),
-        candidate_points_on_matched_cases=str(sum(fraction(row["candidate"]) for row in matched.values())),
-        delta_points=str(sum(fraction(row["delta"]) for row in matched.values())) if matched else None,
+        matched_weight=str(graded),
+        incumbent_points_on_matched_cases=str(old),
+        candidate_points_on_matched_cases=str(new),
+        incumbent_score_out_of_100=score_out_of_100(old, graded),
+        candidate_score_out_of_100=score_out_of_100(new, graded),
+        delta_points=str(new - old) if matched else None,
         matched_cases=matched,
         excluded_cases=excluded,
     )
@@ -375,11 +387,13 @@ def main():
         if args.mode == "compare":
             result = compare(read(args.incumbent), read(args.candidate))
             save(args.output, result)
-            delta = result["delta_points"]
-            if delta is None:
+            if result["candidate_score_out_of_100"] is None:
                 print("No comparable graded cases.")
             else:
-                print(f"{float(fraction(delta)):+g} points over {result['matched_weight']} matched rubric points")
+                old = float(fraction(result["incumbent_score_out_of_100"]))
+                new = float(fraction(result["candidate_score_out_of_100"]))
+                graded = float(fraction(result["matched_weight"]))
+                print(f"Development score {old:g}/100 to {new:g}/100 ({graded:g} matched points graded)")
             return
         if bool(args.frozen) != bool(args.frozen_card):
             raise ValueError("--frozen and --frozen-card must be supplied together")

@@ -17,7 +17,7 @@ Run the 20 supplement families and 31 advanced saved-life families with both Car
 python scripts/qualia_v3_bench.py run CURRENT.alife-checkpoint disclosed-run --bin-dir target/release --all-runnable
 ```
 
-The run prints the development score out of 100 and writes `disclosed-run/scorecard.json`. The score adds the points earned so far using the original case weights. The line also shows how much of the rubric the run graded.
+The run prints the development score out of 100 and writes `disclosed-run/scorecard.json`. It divides points earned by points graded and multiplies by 100. For example, earning all 45 points graded gives a development score of 100/100 with 45 points graded.
 
 The `dev-prior` on arm can use the local service or a recorded development bank.
 Run `dev-compute` separately with the production frontend command below. On
@@ -34,14 +34,14 @@ python scripts/qualia_v3_scorecard.py build CURRENT.alife-checkpoint candidate-s
 python scripts/qualia_v3_scorecard.py compare incumbent-scorecard.json candidate-scorecard.json matched-delta.json
 ```
 
-Supply only the components you ran. `--bench` can take multiple run indexes with disjoint graded cases. For fast iteration, grade the same short list of cases and seeds for the incumbent and each edit. The comparison lists excluded cases and reports the fixed-point change over the matching graded weight. Keep the runtime and hardware fixed when gathering evidence.
+Supply only the components you ran. `--bench` can take multiple run indexes with disjoint graded cases. For fast iteration, grade the same short list of cases and seeds for the incumbent and each edit. The comparison gives both development scores on their shared graded cases and lists excluded cases. Keep the runtime and hardware fixed when gathering evidence.
 
 - The saved-life supplement and advanced cases use the `index.json` from `qualia_v3_bench.py run`.
 - The frozen component uses `run_qualia_workbench_card.py` with `--biochemical-atp` and the published `docs/r41-saved-life/lab/active-disclosed29-v1.json` from the frozen source pin `24b08ce2`. Use the exact bytes from that Git revision. The scorecard applies the original rational atoms and divides the frozen total by ten.
 - Generate scored flat receipts with `qualia_workbench_v3_screen.py QUALIA_MANIFEST FROZEN_CARD WAVE_JSON --seed 11 --binary WORKBENCH --checkpoint CURRENT --session-dir flat-11`. Repeat for seed 29. Each report requires native evidence and an exact rewind for credit.
 - Cases that produce diagnostics without graded milestones use a report from `qualia_v3_full.py score` with the native packets described below. This includes `dev-compute`. Select the cases you need with `--cases` and pass `--seeds 11 29` for full disclosed coverage.
 
-The scorecard reports `score_out_of_100` and `graded_weight` on every run. A measured miss earns zero. Missing or unresolved evidence stays ungraded and adds no points to the total. `complete` indicates that all 59 cases were graded with both public seeds for the procedural cases.
+The scorecard reports `score_out_of_100` as soon as there is graded evidence. A measured miss earns zero and counts toward `graded_weight`. Missing or unresolved cases are excluded from both the numerator and the denominator. `complete` indicates that all 59 cases were graded with both public seeds for the procedural cases.
 
 ## Run the physical reroute case
 
