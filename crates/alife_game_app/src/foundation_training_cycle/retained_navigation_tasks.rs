@@ -231,7 +231,8 @@ struct ShapeLayout {
     regions: Vec<[f32; 4]>, // inclusive x_min, x_max, z_min, z_max
     gates: Vec<ShapeGate>,
     goal: [f32; 2],
-    route: Vec<[f32; 2]>, // geometry-test witness, never supplied to the organism
+    #[cfg_attr(not(test), expect(dead_code, reason = "witness for geometry tests"))]
+    route: Vec<[f32; 2]>,
 }
 fn wall_line(walls: &mut Vec<[f32; 2]>, p: [f32; 2], q: [f32; 2]) {
     let steps = ((q[0] - p[0]).abs().max((q[1] - p[1]).abs()) * 2.0).round() as usize;
