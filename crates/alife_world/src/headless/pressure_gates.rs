@@ -344,6 +344,27 @@ mod tests {
     }
 
     #[test]
+    fn plate_occludes_at_its_surface_but_leaves_the_grip_visible_above_it() {
+        let (mut world, load, plate, _) = fixture(false, 0.24);
+        grab(&mut world, load);
+        let observer = world.agent_for(OWNER).unwrap();
+        assert!(world.object_in_sight(observer, world.entity(load).unwrap()));
+        let pad = world.entity(plate).unwrap();
+        let height = pad.sight_sample_height();
+        let ray = |y| {
+            world.first_sight_hit(
+                Vec3f::new(0.0, y, 0.0),
+                Vec3f::new(1.0, 0.0, 0.0),
+                0.8,
+                observer.id,
+                Some(load),
+            )
+        };
+        assert!(ray(height).is_some());
+        assert!(ray(height * 3.0).is_none());
+    }
+
+    #[test]
     fn releasing_a_held_load_commits_one_physical_gate_move_and_reopens() {
         let (mut world, load, plate, gate) = fixture(true, 0.30);
         assert_eq!(grab(&mut world, load), GripTransferKind::Acquired);

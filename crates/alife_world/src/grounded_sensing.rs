@@ -16,6 +16,7 @@ use crate::{
 };
 
 pub const GROUNDED_VISION_RADIUS: f32 = 8.0;
+pub(crate) const PRESSURE_PLATE_SHAPE: [f32; 3] = [0.9, 0.08, 0.9];
 pub const GROUNDED_VELOCITY_CEILING: f32 = 4.0;
 
 /// Converts only grounded sensory facts into cheap peripheral cues. It never
@@ -130,7 +131,7 @@ impl GroundedPhysicalProperties {
         if kind == crate::WorldObjectKind::PressurePlate {
             properties.color = [0.54, 0.48, 0.30];
             properties.material = [0.12, 0.20, 0.75];
-            properties.shape = [0.9, 0.08, 0.9];
+            properties.shape = PRESSURE_PLATE_SHAPE;
         }
         properties
     }

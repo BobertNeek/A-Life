@@ -1464,6 +1464,15 @@ pub struct WorldObject {
 }
 
 impl WorldObject {
+    fn sight_sample_height(&self) -> f32 {
+        if self.kind == WorldObjectKind::PressurePlate {
+            let [width, height, _] = crate::grounded_sensing::PRESSURE_PLATE_SHAPE;
+            self.radius * height / width
+        } else {
+            self.radius * 0.5
+        }
+    }
+
     pub const fn is_consumed(&self) -> bool {
         self.consumed
     }
@@ -5580,7 +5589,7 @@ impl HeadlessWorld {
         );
         let target_point = Vec3f::new(
             target.position.x,
-            target.position.y + target.radius * 0.5,
+            target.position.y + target.sight_sample_height(),
             target.position.z,
         );
         let to_target = subtract(target_point, eye);
@@ -5669,12 +5678,21 @@ impl HeadlessWorld {
             {
                 continue;
             }
-            let center = Vec3f::new(
-                object.position.x,
-                object.position.y + object.radius * 0.5,
-                object.position.z,
-            );
-            if let Some(hit) = sight_sphere_hit(origin, direction, center, object.radius, nearest) {
+            let p = object.position;
+            let r = object.radius;
+            let hit = if object.kind == WorldObjectKind::PressurePlate {
+                let top = p.y + 2.0 * object.sight_sample_height();
+                sight_box_hit(
+                    origin,
+                    direction,
+                    [p.x - r, p.z - r, p.x + r, p.z + r, p.y, top],
+                    nearest,
+                )
+            } else {
+                let center = Vec3f::new(p.x, p.y + object.sight_sample_height(), p.z);
+                sight_sphere_hit(origin, direction, center, r, nearest)
+            };
+            if let Some(hit) = hit {
                 nearest = hit;
                 found = true;
                 solid_surface = true;
