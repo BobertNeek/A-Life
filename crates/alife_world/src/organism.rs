@@ -795,6 +795,7 @@ impl WorldOrganismRecord {
             neural,
             thermal_balance,
             alife_core::AwakeRestEventV1::NONE,
+            true,
         )
     }
 
@@ -805,6 +806,7 @@ impl WorldOrganismRecord {
         neural: Option<&NeuralEmissionFrame>,
         thermal_balance: alife_core::ThermalBalanceCandidate,
         awake_rest: alife_core::AwakeRestEventV1,
+        age_organs: bool,
     ) -> Result<(), OrganismRegistryError> {
         if !self.lifecycle.is_alive() {
             return Err(OrganismRegistryError::DeadOrganism(self.organism_id));
@@ -814,7 +816,7 @@ impl WorldOrganismRecord {
         let original_state_graph = self.state_graph.clone();
         let next_age = self.age_at(next_tick)?;
         let result = (|| -> Result<(), ScaffoldContractError> {
-            self.biochemistry = self.biochemistry.advance_with_body_research_events_v1(
+            self.biochemistry = self.biochemistry.advance_with_organ_aging(
                 next_tick,
                 next_age,
                 event,
@@ -822,6 +824,7 @@ impl WorldOrganismRecord {
                 &self.phenotype,
                 thermal_balance,
                 awake_rest,
+                age_organs,
             )?;
             self.advance_body_state_ref()?;
             self.validate_contract()
@@ -1423,6 +1426,7 @@ impl WorldOrganismRegistry {
             .advance_biology_thermal_candidate(next_tick, event, neural, thermal_balance)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn advance_biology_body_research_v1(
         &mut self,
         organism_id: OrganismId,
@@ -1431,11 +1435,19 @@ impl WorldOrganismRegistry {
         neural: Option<&NeuralEmissionFrame>,
         thermal_balance: alife_core::ThermalBalanceCandidate,
         awake_rest: alife_core::AwakeRestEventV1,
+        age_organs: bool,
     ) -> Result<(), OrganismRegistryError> {
         self.records_by_organism
             .get_mut(&organism_id.raw())
             .ok_or(OrganismRegistryError::UnknownOrganism(organism_id))?
-            .advance_biology_body_research_v1(next_tick, event, neural, thermal_balance, awake_rest)
+            .advance_biology_body_research_v1(
+                next_tick,
+                event,
+                neural,
+                thermal_balance,
+                awake_rest,
+                age_organs,
+            )
     }
 
     pub fn account_cognitive_work(

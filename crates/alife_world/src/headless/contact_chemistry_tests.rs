@@ -60,12 +60,17 @@ fn same_tick_death_preserves_contact_exposure_across_order_and_action_paths() {
         for id in [OWN, PEER] {
             let record = base.organism_registry.get(id).unwrap();
             let age = if id == expiring { next - 1 } else { 600 };
+            let mut biology =
+                BiochemistryState::new_with_age(record.phenotype(), base.tick, Tick(age)).unwrap();
+            if id == expiring {
+                biology.body.set_health(0.0).unwrap();
+            }
             let replacement = crate::WorldOrganismRecord::new(
                 id,
                 record.world_entity_id(),
                 record.genome().clone(),
                 record.phenotype().clone(),
-                BiochemistryState::new_with_age(record.phenotype(), base.tick, Tick(age)).unwrap(),
+                biology,
                 Tick(base.tick.raw() - age),
             )
             .unwrap();
