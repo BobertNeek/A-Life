@@ -260,6 +260,10 @@ def long_habitat(seed, actor):
     """Ten active minutes, starting with the same compound course and living peer."""
     phases = [(p, False) for p in single_phases(seed, "reversal")[1:]]
     phases.extend((p, True) for p in population_phases(seed, actor))
+    crops = ["red crop", "green crop"]
+    for (_, _, recipe), population in phases:
+        if population:
+            recipe["observe_props"] = crops + recipe["observe_props"]
     elapsed = 192 + sum(p[1] for p, _ in phases)
     for visit in range(1, 1 + (12_000 - elapsed + 255) // 256):
         ticks = min(256, 12_000 - elapsed)
@@ -269,7 +273,7 @@ def long_habitat(seed, actor):
             "world_ticks": ticks,
             "lineage_monitor": True,
             "observe_props": [
-                "green crop",
+                *crops,
                 "field ball",
                 "lesson root",
                 "lesson ball",
@@ -277,9 +281,10 @@ def long_habitat(seed, actor):
                 "thorn",
             ],
         }
+        crop = f"seasonal food {visit - (visit - 1) % 6}"
+        recipe["observe_props"].append(crop)
         if visit % 6 == 1:
             # Seasonal fresh food is available to either resident. They choose whether to eat.
-            crop = f"seasonal food {visit}"
             recipe.update(
                 spawn_props=[
                     prop(
@@ -291,7 +296,6 @@ def long_habitat(seed, actor):
                         token=1,
                     )
                 ],
-                observe_props=recipe["observe_props"] + [crop],
             )
         if visit % 6 == 3:
             recipe["lineage_monitor"] = False
