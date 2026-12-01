@@ -3,6 +3,7 @@ import base64
 from datetime import datetime,timedelta,timezone
 import json,os,shutil,subprocess,sys,tempfile,unittest
 from pathlib import Path
+from unittest.mock import patch
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 import controller as c
 
@@ -107,6 +108,34 @@ class Test(unittest.TestCase):
         self.assertEqual((self.db/'HEAD.json').read_bytes(),before)
         self.assertEqual(self.cli('replay','--expected-head',self.g).returncode,0)
         self.assertTrue(list(self.db.glob('*.pending')))
+
+    def test_post_rename_fsync_failure_requires_barrier_on_exact_retry(self):
+        permit=self.permit()
+        head_path=self.db/'HEAD.json'
+        old_head=head_path.read_bytes()
+        db_stat=self.db.stat()
+        real_fsync=os.fsync
+        def fail_published_head(fd):
+            here=os.fstat(fd)
+            if (here.st_dev,here.st_ino)==(db_stat.st_dev,db_stat.st_ino) and head_path.read_bytes()!=old_head:
+                raise OSError('injected post-rename directory fsync failure')
+            real_fsync(fd)
+        with patch.object(c.os,'fsync',side_effect=fail_published_head):
+            with self.assertRaisesRegex(OSError,'injected post-rename'):
+                self.apply(permit)
+            published=head_path.read_bytes()
+            self.assertNotEqual(published,old_head)
+            self.assertEqual(json.loads(published)['sequence'],1)
+            with self.assertRaisesRegex(OSError,'injected post-rename'):
+                self.apply(permit)
+            self.assertEqual(head_path.read_bytes(),published)
+        expired=lambda:(self.marker+timedelta(hours=1)).isoformat(timespec='microseconds')
+        with patch.object(c.os,'fsync',wraps=real_fsync) as barrier:
+            r=self.apply(permit,now=expired)
+            barrier.assert_called_once()
+        self.assertEqual((r['status'],r['sequence'],r['head']),('ALREADY_COMMITTED',1,c.sha(published)))
+        self.assertEqual(head_path.read_bytes(),published)
+        self.assertEqual(len(list(self.db.glob('*.event'))),1)
 
     def test_unused_expired_permit_and_forged_signature(self):
         before=(self.db/'HEAD.json').read_bytes()

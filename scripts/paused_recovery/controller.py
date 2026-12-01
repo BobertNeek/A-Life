@@ -269,6 +269,8 @@ def commit(d,policy_digest,permit,proof,private,evidence,expected_head,now=utc,i
         ev,receipt=seen[v['permit_id']]
         require(canon(ev['permit'])==canon(permit) and canon(ev['proof'])==canon(proof),'permit ID already used by different operation')
         require(expected_head in (v['expected_head'],head),'unrelated retry head')
+        # A previous rename can be visible even if its directory sync failed.
+        os.fsync(d)
         return dict(status='ALREADY_COMMITTED',**receipt,**FLAGS)
     require(v['candidate'] not in current['dispositions'],'candidate disposition already recorded')
     require(v['expected_head']==head and expected_head==head,'stale expected head')
