@@ -663,6 +663,12 @@ impl GpuLiveBrainRuntime {
                 .logical_neural_heap_budget_bytes,
         }
     }
+
+    pub(crate) fn set_stage_gpu_time(&mut self, time_ns: u64) {
+        let pressure = self.workbench_pressure(time_ns);
+        self.backend
+            .set_controlled_pressure_for_workbench_parity(Some(pressure));
+    }
 }
 
 impl WorkbenchRoom {
