@@ -912,7 +912,7 @@ fn prepare_production_runtime(
             crate::CanonicalNewGameLaunchRequest {
                 world_seed: seed,
                 population: launch.effective_population(),
-                disable_age_death: launch.disable_age_death.unwrap_or(true),
+                disable_age_death: launch.organ_aging_disabled_for_new_game(),
                 save_path,
                 asset_root: launch.app_launch.asset_root.clone(),
                 config,

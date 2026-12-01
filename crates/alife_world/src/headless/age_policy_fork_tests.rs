@@ -138,7 +138,7 @@ fn age_disabled_still_ages_and_health_energy_death_remain_native() {
     let original = raw(&source);
     source.try_advance_tick().unwrap();
     fork.try_advance_tick().unwrap();
-    assert!(!source
+    assert!(source
         .organism_registry
         .get(OBSERVER)
         .unwrap()
@@ -160,7 +160,23 @@ fn age_disabled_still_ages_and_health_energy_death_remain_native() {
         maximum
     );
     assert_ne!(raw(&source), original);
-    assert!(source.fork_without_age_death_for_research().is_err());
+    assert!(
+        source
+            .organism_registry
+            .get(OBSERVER)
+            .unwrap()
+            .biochemistry()
+            .body
+            .health
+            < fork
+                .organism_registry
+                .get(OBSERVER)
+                .unwrap()
+                .biochemistry()
+                .body
+                .health
+    );
+    assert!(source.fork_without_age_death_for_research().is_ok());
     for energy in [false, true] {
         let mut terminal = fork.clone();
         terminal
@@ -185,7 +201,7 @@ fn age_disabled_still_ages_and_health_energy_death_remain_native() {
 }
 
 #[test]
-fn alive_at_age_cutoff_is_terminal_even_before_native_retirement() {
+fn healthy_old_body_can_enter_research_fork() {
     let (mut world, _) = fixture(false);
     let p = world
         .organism_registry
@@ -209,7 +225,7 @@ fn alive_at_age_cutoff_is_terminal_even_before_native_retirement() {
         .lifecycle()
         .is_alive());
     let before = raw(&world);
-    assert!(world.fork_without_age_death_for_research().is_err());
+    assert!(world.fork_without_age_death_for_research().is_ok());
     assert_eq!(raw(&world), before);
 }
 #[test]

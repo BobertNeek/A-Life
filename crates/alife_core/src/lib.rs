@@ -1,5 +1,8 @@
 //! Engine-independent A-Life cognition and biology.
 
+/// Fixed simulation clock used by world motion, physiology and lifespan.
+pub const WORLD_TICKS_PER_SECOND: u32 = 20;
+
 pub mod action;
 pub mod activity;
 pub mod archive;
