@@ -247,6 +247,9 @@ def continuation(binary, root, folder, seed, actor, shared, opening, phases):
         if population and not focal_present(endpoint, actor):
             terminal = "focal_absent_from_population_save"
             break
+        if row["alive"] is False:
+            terminal = "focal_dead"
+            break
     save(
         folder.with_suffix(".json"),
         {

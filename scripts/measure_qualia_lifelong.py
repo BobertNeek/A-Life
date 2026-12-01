@@ -8,7 +8,6 @@ import json
 import math
 import struct
 from collections import Counter
-from itertools import chain, zip_longest
 from pathlib import Path
 
 from run_qualia_lifelong import digest, read, save
@@ -365,8 +364,8 @@ def compare_traces(root, left, right):
     first = {}
     counts = Counter()
     total = 0
-    for a, b in zip_longest(intervals(left), intervals(right)):
-        if a is None or b is None or a["before"]["tick"] != b["before"]["tick"]:
+    for a, b in zip(intervals(left), intervals(right), strict=False):
+        if a["before"]["tick"] != b["before"]["tick"]:
             raise ValueError("mismatched comparison clock")
 
         def signature(r):
@@ -394,6 +393,14 @@ def compare_traces(root, left, right):
 
 
 def matched(root, rows, actor):
+    def terminal_history(keys):
+        manifest = (root / keys[0]).parent.with_suffix(".json")
+        if manifest.is_file():
+            history = read(manifest)
+            if history["terminal"] != "horizon":
+                return {"status": history["terminal"], "end_tick": history["end"]}
+        return None
+
     pairs = {}
     for seed in (11, 29):
         for name, a, b in [
@@ -414,24 +421,62 @@ def matched(root, rows, actor):
         ]:
             left = [f"{seed}/{p}" for p in a]
             right = [f"{seed}/{p}" for p in b]
-            if any(k not in rows for k in chain(left, right)):
+            terminal = [terminal_history(left), terminal_history(right)]
+            available_left = [k for k in left if k in rows]
+            available_right = [k for k in right if k in rows]
+            if any(
+                len(actual) < len(plan) and outcome is None
+                for actual, plan, outcome in (
+                    (available_left, left, terminal[0]),
+                    (available_right, right, terminal[1]),
+                )
+            ):
+                continue  # At least one required phase is still pending.
+            pair_key = f"{seed}/{name}"
+            result = {
+                "left": left,
+                "right": right,
+                "terminal_histories": terminal,
+                "endpoint_state": None,
+            }
+            pairs[pair_key] = result
+            if not available_left or not available_right:
+                result.update(status="ended_before_probe", ticks=0)
                 continue
 
             def last(keys):
                 folder = root / keys[-1]
                 return brain(folder / read(folder / "sealed.json")["endpoint"], actor)
 
-            l, r = last(left), last(right)
-            if l["tick"] != r["tick"]:
-                raise ValueError("unmatched endpoint")
-            result = compare_traces(root, left, right)
+            l, r = last(available_left), last(available_right)
+            starts = [
+                read(root / keys[0] / "sealed.json")["start"]
+                for keys in (available_left, available_right)
+            ]
             result.update(
-                left=left,
-                right=right,
-                end_tick=l["tick"],
-                endpoint_state=compare_brains(l, r),
+                end_ticks=[l["tick"], r["tick"]],
+                focal_present=[not l.get("absent"), not r.get("absent")],
             )
-            pairs[f"{seed}/{name}"] = result
+            result["ending_alive"] = [
+                read(root / keys[-1] / "sealed.json")["alive"]
+                for keys in (available_left, available_right)
+            ]
+            if starts[0] != starts[1]:
+                result.update(status="different_opening_clocks", ticks=0)
+                continue
+            result.update(compare_traces(root, available_left, available_right))
+            if l.get("absent") or r.get("absent"):
+                result["status"] = "focal_absent_at_close"
+            elif l["tick"] != r["tick"]:
+                result["status"] = "unequal_horizons"
+            else:
+                result.update(
+                    status="matched",
+                    end_tick=l["tick"],
+                    endpoint_state=compare_brains(l, r),
+                )
+                if False in result["ending_alive"]:
+                    result["status"] = "focal_dead_at_close"
     return pairs
 
 
