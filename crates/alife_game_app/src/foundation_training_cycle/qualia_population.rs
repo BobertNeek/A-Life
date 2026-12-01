@@ -29,6 +29,8 @@ use std::{
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Recipe {
+    #[serde(default)]
+    controlled_gpu_time_ns: Option<u64>,
     actor: OrganismId,
     world_ticks: u16,
     #[serde(default)]
@@ -759,6 +761,9 @@ pub fn run_qualia_population(source: &Path, output: &Path, bytes: &[u8]) -> Resu
         }
         let before = bodies(runtime.world())?;
         let props_before = objects(runtime.world(), &observed);
+        if let Some(ns) = recipe.controlled_gpu_time_ns {
+            runtime.set_stage_gpu_time(ns);
+        }
         runtime
             .tick()
             .map_err(|error| format!("native population tick {tick}: {error}"))?;

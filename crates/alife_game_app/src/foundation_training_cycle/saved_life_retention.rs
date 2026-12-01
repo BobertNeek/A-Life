@@ -321,6 +321,10 @@ pub fn evaluate_saved_life_retention(
 }
 
 pub(crate) trait StageObserver {
+    #[cfg(feature = "hot-weight-workbench")]
+    fn controlled_gpu_time_ns(&self) -> Option<u64> {
+        None
+    }
     fn semantic_prior_backend(&self) -> Option<&'static str>;
     fn real_time_cadence(&self) -> bool;
     fn observe_recall_sources(&self) -> bool;
@@ -629,6 +633,13 @@ pub(crate) fn evaluate_with_observer(
             return Err("retention food observation bound exceeded".into());
         }
         calls += 1;
+        #[cfg(feature = "hot-weight-workbench")]
+        if let Some(ns) = observer
+            .as_deref()
+            .and_then(StageObserver::controlled_gpu_time_ns)
+        {
+            runtime.set_stage_gpu_time(ns);
+        }
         let tick_error = runtime.tick_outcome().err().map(|e| e.to_string());
         let after_tick = runtime.world().tick();
         let after_pose = runtime

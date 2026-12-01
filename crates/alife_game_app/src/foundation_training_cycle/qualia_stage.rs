@@ -24,6 +24,8 @@ use std::{
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Stage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    controlled_gpu_time_ns: Option<u64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     actor_relative_scene: bool,
     #[serde(default)]
@@ -180,6 +182,10 @@ fn frame(
 }
 
 impl StageObserver for Recorder {
+    fn controlled_gpu_time_ns(&self) -> Option<u64> {
+        self.stage.controlled_gpu_time_ns
+    }
+
     fn semantic_prior_backend(&self) -> Option<&'static str> {
         if self.stage.recorded_semantic_prior {
             Some("recorded")
