@@ -800,7 +800,18 @@ pub fn prepare_canonical_frame(
     predictor: &GroundedSuccessorPredictor,
     measure: bool,
 ) -> CanonicalPreparationOutcome {
-    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 0)
+    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 0, false)
+}
+
+/// Authoritative gameplay preparation, with scoped recall of executed locomotion.
+pub fn prepare_canonical_game_frame(
+    input: &CanonicalPreparationInput,
+    memory: &MemorySidecarState,
+    topology: &TopologySidecar,
+    predictor: &GroundedSuccessorPredictor,
+    measure: bool,
+) -> CanonicalPreparationOutcome {
+    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 0, true)
 }
 
 /// Research annotation of the existing routed recall, without another query or
@@ -812,7 +823,7 @@ pub fn prepare_canonical_frame_with_family_sources(
     predictor: &GroundedSuccessorPredictor,
     measure: bool,
 ) -> CanonicalPreparationOutcome {
-    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, true, 0)
+    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, true, 0, false)
 }
 
 /// Explicit CPU research preparation. First-pass attention remains ordinary;
@@ -825,7 +836,7 @@ pub fn prepare_canonical_frame_with_joint_membership(
     predictor: &GroundedSuccessorPredictor,
     measure: bool,
 ) -> CanonicalPreparationOutcome {
-    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 1)
+    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 1, false)
 }
 
 /// Equal-work CPU research comparison, applied family route.
@@ -836,7 +847,7 @@ pub fn prepare_canonical_frame_joint_applied(
     predictor: &GroundedSuccessorPredictor,
     measure: bool,
 ) -> CanonicalPreparationOutcome {
-    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 2)
+    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 2, false)
 }
 
 /// Equal-work CPU research comparison, withheld family route.
@@ -847,7 +858,7 @@ pub fn prepare_canonical_frame_joint_withheld(
     predictor: &GroundedSuccessorPredictor,
     measure: bool,
 ) -> CanonicalPreparationOutcome {
-    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 3)
+    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 3, false)
 }
 
 /// Fresh Contact-only CPU candidate, same all-family query and comparison tariff.
@@ -858,7 +869,7 @@ pub fn prepare_canonical_frame_joint_contact_applied2266(
     predictor: &GroundedSuccessorPredictor,
     measure: bool,
 ) -> CanonicalPreparationOutcome {
-    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 4)
+    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 4, false)
 }
 
 /// Cost-matched Contact-only candidate control, all readout replacement withheld.
@@ -869,7 +880,7 @@ pub fn prepare_canonical_frame_joint_contact_withheld2266(
     predictor: &GroundedSuccessorPredictor,
     measure: bool,
 ) -> CanonicalPreparationOutcome {
-    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 5)
+    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 5, false)
 }
 
 /// Fresh Contact-only CPU candidate, Contact-only membership queries.
@@ -880,7 +891,7 @@ pub fn prepare_canonical_frame_joint_contact_query_applied2273(
     predictor: &GroundedSuccessorPredictor,
     measure: bool,
 ) -> CanonicalPreparationOutcome {
-    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 6)
+    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 6, false)
 }
 
 /// Cost-matched Contact-only candidate control, Contact queries with replacement withheld.
@@ -891,7 +902,7 @@ pub fn prepare_canonical_frame_joint_contact_query_withheld2273(
     predictor: &GroundedSuccessorPredictor,
     measure: bool,
 ) -> CanonicalPreparationOutcome {
-    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 7)
+    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 7, false)
 }
 
 /// Full-query Contact application with an independent ordinary success basis.
@@ -903,7 +914,7 @@ pub fn prepare_canonical_frame_joint_contact_success2275(
     predictor: &GroundedSuccessorPredictor,
     measure: bool,
 ) -> CanonicalPreparationOutcome {
-    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 8)
+    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 8, false)
 }
 
 /// Full-query all-but-Ingest applied/withheld route, without success projection.
@@ -914,7 +925,7 @@ pub fn prepare_canonical_frame_joint_non_ingest_applied2278(
     predictor: &GroundedSuccessorPredictor,
     measure: bool,
 ) -> CanonicalPreparationOutcome {
-    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 10)
+    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 10, false)
 }
 pub fn prepare_canonical_frame_joint_non_ingest_withheld2278(
     input: &CanonicalPreparationInput,
@@ -923,7 +934,7 @@ pub fn prepare_canonical_frame_joint_non_ingest_withheld2278(
     predictor: &GroundedSuccessorPredictor,
     measure: bool,
 ) -> CanonicalPreparationOutcome {
-    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 11)
+    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 11, false)
 }
 
 /// Full global joint context with bounded ordinary Ingest outcome evidence.
@@ -934,7 +945,7 @@ pub fn prepare_canonical_frame_joint_ingest_outcome2286(
     predictor: &GroundedSuccessorPredictor,
     measure: bool,
 ) -> CanonicalPreparationOutcome {
-    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 12)
+    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 12, false)
 }
 
 /// Direct global lookup with fresh work identity.
@@ -945,9 +956,10 @@ pub fn prepare_canonical_frame_joint_ingest_direct2295(
     predictor: &GroundedSuccessorPredictor,
     measure: bool,
 ) -> CanonicalPreparationOutcome {
-    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 14)
+    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 14, false)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_canonical_frame_impl(
     input: &CanonicalPreparationInput,
     memory: &MemorySidecarState,
@@ -956,6 +968,7 @@ fn prepare_canonical_frame_impl(
     measure: bool,
     family_sources: bool,
     joint_membership: u8,
+    game_choice: bool,
 ) -> CanonicalPreparationOutcome {
     let draft = &input.draft;
     let receptor_effects = input.receptor_effects;
@@ -1146,7 +1159,10 @@ fn prepare_canonical_frame_impl(
         let cognitive_projection_ns = leaf_started.map_or(0, elapsed_ns);
         preparation_stage = "routed finalization";
         let leaf_started = measure.then(std::time::Instant::now);
-        let prepared_recall = routed_recall.with_cognitive_context(cognitive_context)?;
+        let mut prepared_recall = routed_recall.with_cognitive_context(cognitive_context)?;
+        if game_choice {
+            memory.bank().populate_blockage_support(&mut prepared_recall)?;
+        }
         let (frame, memory_recall) = prepared_recall.finalize(routed_draft)?;
         let routed_finalize_ns = leaf_started.map_or(0, elapsed_ns);
         let leaf_started = measure.then(std::time::Instant::now);

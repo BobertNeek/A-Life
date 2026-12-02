@@ -445,6 +445,233 @@ fn learned_checkpoint_roundtrip_preserves_logits_and_replay_guard() {
 }
 
 #[test]
+fn resolved_locomotion_block_recall_survives_reopening_with_the_gpu_checkpoint() {
+    use alife_core::{
+        ActionId, ActionKind, ActionTarget, CandidateActionFamily, ExecutedChannelEvidenceV1,
+        FinalizedMemoryRecall, MemoryBank, MemoryBankConfig, MotorChannel, OrganismId,
+        PerceptionFrame, PerceptionFrameDraft, WorldEntityId,
+    };
+    use alife_gpu_backend::{GpuClosedLoopMemoryBatchInput, GpuClosedLoopMemoryTickInput};
+
+    let organism = OrganismId(71_006);
+    let profile = SensorProfile::GroundedObjectSlotsV1;
+    let capacity = BrainCapacityClass::n512();
+    let parameters =
+        PlasticityGenomeParameters::try_new_v1(0.95, 1.0, 0.0, 0.25, 1.0, -2.0, 2.0, 0.5, 4.0, 0.5)
+            .unwrap();
+    let mut genome = BrainGenome::scaffold(42, capacity.id())
+        .with_plasticity_parameters(parameters)
+        .unwrap();
+    genome.alpha_mask = AlphaMask::default_for_projection(NormalizedScalar::new(1.0).unwrap());
+    let development =
+        DevelopmentState::new(genome.id, Tick::ZERO, NormalizedScalar::new(0.35).unwrap());
+    let phenotype = PhenotypeCompiler::compile(&genome, &capacity, &development, profile).unwrap();
+    let physiology = support::test_physiology(71_006, &phenotype).unwrap();
+    let draft = |tick, count| {
+        let base = support::perception_frame_for_profile_at_tick(
+            organism.raw(),
+            tick,
+            profile,
+            true,
+            count,
+        );
+        let mut candidates = base.candidates().to_vec();
+        for (index, candidate) in candidates.iter_mut().enumerate() {
+            candidate.kind = ActionKind::Move;
+            candidate.family = CandidateActionFamily::Approach;
+            candidate.action_id = ActionId(101);
+            candidate.target = ActionTarget::new(
+                Some(WorldEntityId(11 + index as u64)),
+                Some(Vec3f::new((index + 1) as f32, 0.0, 0.0)),
+            );
+        }
+        PerceptionFrameDraft::new(
+            organism,
+            base.tick(),
+            profile,
+            base.sensory().clone(),
+            base.body(),
+            *base.homeostasis(),
+            candidates,
+            base.profile_provenance(),
+            base.grounded_object_slots().to_vec(),
+        )
+        .unwrap()
+    };
+    let finalize = |bank: &MemoryBank, draft: PerceptionFrameDraft| {
+        let mut recall = bank.recall_frame(&draft).unwrap();
+        bank.populate_blockage_support(&mut recall).unwrap();
+        recall.finalize(draft).unwrap()
+    };
+    let tick_gpu = |backend: &mut GpuClosedLoopBackend,
+                    handle,
+                    frame: &PerceptionFrame,
+                    recall: &FinalizedMemoryRecall| {
+        let upload = backend
+            .prepare_memory_context_upload(handle, frame, recall)
+            .unwrap();
+        let upload =
+            support::bind_chemistry_receptor_effects(upload, &phenotype, &physiology, frame.tick())
+                .unwrap();
+        let input = GpuClosedLoopMemoryTickInput::try_new(handle, frame, &upload).unwrap();
+        let batch = GpuClosedLoopMemoryBatchInput::try_new(vec![input]).unwrap();
+        backend.tick_memory_batch(&batch).unwrap().remove(0)
+    };
+
+    let mut source =
+        GpuClosedLoopBackend::new_required(alife_gpu_backend::GpuRuntimeProfile::production_v1())
+            .unwrap();
+    let handle = source.insert_brain(organism, phenotype.clone()).unwrap();
+    let mut bank =
+        MemoryBank::new(MemoryBankConfig::new(8, 64, 4, 0.72, Confidence::ZERO).unwrap()).unwrap();
+    let mut last = None;
+    for sequence in 1..=3 {
+        let (frame, recall) = finalize(&bank, draft(5000 + 2 * sequence, 1));
+        let tick = tick_gpu(&mut source, handle, &frame, &recall);
+        let (basis, receptors) = sealed_reward(
+            handle,
+            &phenotype,
+            &physiology,
+            &frame,
+            &tick,
+            sequence,
+            BodyEventDelta {
+                nutrition: 1.0,
+                ..BodyEventDelta::zero()
+            },
+        );
+        let bundle = basis.selected_bundle().unwrap().clone();
+        let command = &bundle.channels[0];
+        assert_eq!(command.channel, MotorChannel::Locomotion);
+        let physical = PhysicalActionOutcome {
+            contact: PhysicalContactKind::Blocked,
+            target_entity: Some(WorldEntityId(7)),
+            displacement: Vec3f::ZERO,
+            collision_normal: None,
+            energy_cost: NormalizedScalar::new(0.01).unwrap(),
+        };
+        let body = BodyEventDelta {
+            perceived_novelty: 0.1,
+            ..BodyEventDelta::zero()
+        };
+        let channel =
+            alife_core::experience::ChannelPhysicalOutcome::new(command.channel, physical)
+                .unwrap()
+                .with_execution_evidence(
+                    ExecutedChannelEvidenceV1::new(
+                        command.primitive,
+                        command.target.and_then(|target| target.entity),
+                        false,
+                        body,
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+        let joint = JointPhysicalOutcome::new(physical, Vec::new())
+            .unwrap()
+            .with_channel_outcomes(vec![channel])
+            .unwrap();
+        let before = BiochemistryState::new(&physiology, frame.tick()).unwrap();
+        let after = before
+            .advance(Tick(frame.tick().raw() + 1), body, &physiology)
+            .unwrap();
+        let work = alife_core::CognitiveWorkReceipt::zero();
+        let mut outcome = basis.outcome().clone();
+        outcome.success = false;
+        outcome.frustration_delta = NormalizedScalar::new(0.1).unwrap();
+        let outcome = outcome
+            .with_measured_physiology(MeasuredPhysiologyTransition::new(before, after).unwrap())
+            .unwrap()
+            .with_v12_joint(joint, work)
+            .unwrap();
+        let decision = basis
+            .decision()
+            .clone()
+            .with_finalized_memory_recall(&frame, &recall, 0)
+            .unwrap();
+        let patch = ExperiencePatch::new_v12_with_decision(
+            basis.pre_action().clone(),
+            decision,
+            bundle,
+            outcome,
+            basis.prediction_target().unwrap().clone(),
+            work,
+            alife_core::CognitiveContextFrame::empty(
+                organism,
+                ExperienceSequenceId(sequence),
+                frame.tick(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let update = source
+            .apply_sealed_outcome(handle, &patch, &receptors)
+            .unwrap();
+        eprintln!(
+            "blocked route fast-weight changes: {}",
+            update.fast_weights_changed
+        );
+        assert!(source
+            .apply_sealed_outcome(handle, &patch, &receptors)
+            .is_err());
+        bank.observe_sealed_patch(&patch).unwrap();
+        last = Some(tick);
+    }
+
+    let saved = source.snapshot_brain(handle, Tick(5007)).unwrap();
+    let checksum = saved.canonical_digest();
+    let mem_bytes = serde_json::to_vec(&bank).unwrap();
+    let cold_bank: MemoryBank = serde_json::from_slice(&mem_bytes).unwrap();
+    let mut reopened =
+        GpuClosedLoopBackend::new_required(alife_gpu_backend::GpuRuntimeProfile::production_v1())
+            .unwrap();
+    let restore = reopened
+        .restore_brain(
+            organism,
+            phenotype.clone(),
+            GpuBrainRestoreRequest::try_new(saved).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(restore.checkpoint_digest, checksum);
+    assert!(restore.pending_eligibility.is_none());
+
+    let (before, evidence) = finalize(&bank, draft(5008, 2));
+    let (after, cold_evidence) = finalize(&cold_bank, draft(5008, 2));
+    assert_eq!(before, after);
+    assert_eq!(
+        evidence.blockage_support(),
+        cold_evidence.blockage_support()
+    );
+    let support = evidence.blockage_support().unwrap();
+    assert!(support[0] > 0.5, "{support:?}");
+    assert_eq!(support[1], 0.0);
+    assert_eq!(serde_json::to_vec(&cold_bank).unwrap(), mem_bytes);
+    install_full_recorded_pressure(&mut source, handle, &before, Tick(5007), last.as_ref());
+    install_full_recorded_pressure(&mut reopened, restore.handle, &after, Tick(5007), None);
+    let control = tick_gpu(&mut source, handle, &before, &evidence);
+    let restored = tick_gpu(&mut reopened, restore.handle, &after, &cold_evidence);
+    assert_eq!(control.selection, restored.selection);
+    assert_eq!(
+        control.factorized_motor_candidates,
+        restored.factorized_motor_candidates
+    );
+    let a = source
+        .candidate_logits_for_evidence(handle, &before, control.pending_eligibility.identity())
+        .unwrap();
+    let b = reopened
+        .candidate_logits_for_evidence(
+            restore.handle,
+            &after,
+            restored.pending_eligibility.identity(),
+        )
+        .unwrap();
+    assert_eq!(
+        a.logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        b.logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
+}
+
+#[test]
 fn completed_sleep_staging_restores_and_commits_one_physical_swap() {
     let organism = alife_core::OrganismId(71_003);
     let phenotype = support::controlled_learning_n512_phenotype(1.0);

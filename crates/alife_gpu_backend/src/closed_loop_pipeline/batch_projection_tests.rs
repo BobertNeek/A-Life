@@ -205,13 +205,21 @@ impl Fixture {
         with_memory: bool,
         payload_capacity: usize,
     ) -> Result<GpuActiveBatchUpload, GpuClosedLoopError> {
+        self.build_for_rows(|_| with_memory, payload_capacity)
+    }
+
+    fn build_for_rows(
+        &self,
+        with_memory: impl Fn(usize) -> bool,
+        payload_capacity: usize,
+    ) -> Result<GpuActiveBatchUpload, GpuClosedLoopError> {
         let entries = (0..self.frames.len())
             .map(|row| GpuActiveBatchEntry {
                 frame: &self.frames[row],
                 slot: &self.slots[row],
                 phenotype: &self.phenotype,
                 activity: &self.decisions[row],
-                memory_upload: with_memory.then_some(&self.memories[row]),
+                memory_upload: with_memory(row).then_some(&self.memories[row]),
                 active_eligibility_generation: 3 + row as u64,
             })
             .collect::<Vec<_>>();
@@ -242,12 +250,18 @@ fn fixed_arena_packs_full_candidate_context_for_every_resident() {
     let slots = u32::from(crate::GpuRuntimeProfile::production_v1().growth_chunk_slots);
     let arena =
         crate::GpuFixedClassArenaPlan::new(capacity, slots, 2 * 1024 * 1024 * 1024).unwrap();
-    let fixture = Fixture::with_rows(
+    let mut fixture = Fixture::with_rows(
         capacity,
         SensorProfile::GroundedTerrainObjectPortsV2,
         slots,
         MAX_ACTION_CANDIDATES,
     );
+    fixture
+        .memories
+        .last_mut()
+        .unwrap()
+        .blockage_support
+        .fill(0.75);
     let batch = fixture
         .build_with_capacity(
             true,
@@ -256,6 +270,11 @@ fn fixed_arena_packs_full_candidate_context_for_every_resident() {
         .unwrap();
     assert_eq!(batch.memory_context_bindings.len(), slots as usize);
     assert!(batch.memory_context_bindings.iter().all(Option::is_some));
+    let end = *batch.frame_payload_row_ends.last().unwrap();
+    assert_eq!(
+        &batch.frame_payload_words[end - MAX_ACTION_CANDIDATES..end],
+        &[0.75_f32.to_bits(); MAX_ACTION_CANDIDATES]
+    );
     validate_dispatch(fixture.phenotype.neuron_count(), &batch).unwrap();
 }
 
@@ -496,6 +515,12 @@ fn batch_projection_keeps_exploration_memory_cognitive_and_receptor_payloads_adj
                     [cursor..cursor + crate::GPU_NEURAL_RECEPTOR_EFFECTS_WORDS],
                 receptor.words(),
             );
+            let tail = cursor + crate::GPU_NEURAL_RECEPTOR_EFFECTS_WORDS;
+            assert_eq!(batch.frame_payload_row_ends[row], tail + count);
+            assert_eq!(
+                &batch.frame_payload_words[tail..tail + count],
+                vec![0; count]
+            );
         }
     }
 }
@@ -583,4 +608,42 @@ fn sealed_memory_upload_matches_its_real_recall_and_rejects_finite_cognitive_tam
     assert!(upload
         .validate_against(&fixture.frames[1], &fixture.recalls[1], &fixture.slots[1])
         .is_err());
+}
+
+#[test]
+fn blockage_tail_is_candidate_aligned_and_rejects_corrupt_dispatch_rows() {
+    let mut fixture = Fixture::new(BrainCapacityClass::n512());
+    fixture.memories[1].blockage_support = vec![0.75, 0.49];
+    let good = fixture.build(true).unwrap();
+    let row_end = good.frame_payload_row_ends[1];
+    assert_eq!(
+        &good.frame_payload_words[row_end - 2..row_end],
+        &[0.75_f32.to_bits(), 0.49_f32.to_bits()]
+    );
+    let check =
+        |batch: &GpuActiveBatchUpload| validate_dispatch(fixture.phenotype.neuron_count(), batch);
+    check(&good).unwrap();
+
+    for p in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.01, 1.01] {
+        let mut bad = good.clone();
+        bad.frame_payload_words[row_end - 2] = p.to_bits();
+        assert_eq!(check(&bad), Err(GpuClosedLoopError::NonFinitePayload));
+    }
+    let mut truncated = good.clone();
+    truncated.frame_payload_words.truncate(row_end - 1);
+    assert_eq!(check(&truncated), Err(GpuClosedLoopError::MalformedUpload));
+
+    let first_header = GPU_PERCEPTION_DISPATCH_ROW_WORDS + GPU_LEARNING_HEADER_WORDS;
+    for receptor_offset in [1, good.frame_payload_row_ends[0] as u32] {
+        let mut foreign = good.clone();
+        foreign.dispatch_header_words[first_header + 15] = receptor_offset;
+        assert_eq!(check(&foreign), Err(GpuClosedLoopError::MalformedUpload));
+    }
+    check(&fixture.build(false).unwrap()).unwrap();
+    let mixed = fixture
+        .build_for_rows(|row| row == 1, GPU_REQUIRED_MAX_BUFFER_WORDS)
+        .unwrap();
+    assert!(mixed.memory_context_bindings[0].is_none());
+    assert!(mixed.memory_context_bindings[1].is_some());
+    check(&mixed).unwrap();
 }

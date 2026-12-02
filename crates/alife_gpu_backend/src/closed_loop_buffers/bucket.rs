@@ -2241,7 +2241,7 @@ impl GpuFixedClassArenaPlan {
                     u64::from(candidates)
                         * (crate::GAME_EXPLORATION_IDENTITY_WORDS
                             + crate::GPU_CANDIDATE_MEMORY_RECORD_WORDS
-                            + crate::GPU_COGNITIVE_PROJECTION_RECORD_WORDS) as u64,
+                            + crate::GPU_COGNITIVE_PROJECTION_RECORD_WORDS + 1) as u64,
                 )
             })
             .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;

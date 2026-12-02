@@ -1127,6 +1127,161 @@ mod hardware {
             )
         }
 
+        /// Test the two production choice passes with fixed decoder outputs.
+        /// The candidate and slot spectra still come from the normal batch packer.
+        pub async fn fixed_logit_choice(
+            &mut self,
+            frame: &PerceptionFrame,
+            recall: &FinalizedMemoryRecall,
+            logits: &[u32],
+            support: &[f32],
+        ) -> (Option<u32>, Option<u32>, Vec<u32>) {
+            assert_eq!(logits.len(), frame.candidates().len());
+            assert_eq!(support.len(), logits.len());
+            let slot = &self.slots[0];
+            let phenotype = &self.phenotypes[0];
+            let perception = GpuPerceptionUpload::try_from_frame(frame, slot, 0).unwrap();
+            let memory = GpuMemoryContextUpload::try_from_finalized(
+                frame,
+                recall,
+                perception.frame_binding,
+                slot,
+            )
+            .unwrap();
+            let physiology = super::test_physiology(frame.organism_id().raw(), phenotype).unwrap();
+            let memory = super::bind_chemistry_receptor_effects(
+                memory,
+                phenotype,
+                &physiology,
+                frame.tick(),
+            )
+            .unwrap();
+            let decision = activity_decision_for(
+                phenotype,
+                slot,
+                frame,
+                self.pipelines.next_dispatch_generation(),
+                0,
+                0,
+                0,
+                65_535,
+            );
+            let batch = self
+                .pipelines
+                .build_active_batch(
+                    &self.plan,
+                    &[GpuActiveBatchEntry::with_memory(
+                        frame, slot, phenotype, &decision, &memory,
+                    )],
+                    FRAME_BASE_WORDS,
+                )
+                .unwrap();
+            let mut payload = batch.frame_payload_words().to_vec();
+            let tail = payload.len() - support.len();
+            for (word, value) in payload[tail..].iter_mut().zip(support) {
+                *word = value.to_bits();
+            }
+            let buffers = self.buffers.neural_buffers();
+            let flags = GpuClassBucketBuffers::neural_binding_manifest().map(|binding| {
+                wgpu::BindGroupLayoutEntry {
+                    binding: binding.binding,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage {
+                            read_only: matches!(
+                                binding.access,
+                                alife_gpu_backend::GpuBufferAccess::ReadOnly
+                            ),
+                        },
+                        has_dynamic_offset: false,
+                        min_binding_size: std::num::NonZeroU64::new(
+                            binding.minimum_binding_size_bytes,
+                        ),
+                    },
+                    count: None,
+                }
+            });
+            let layout = self
+                .device
+                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: None,
+                    entries: &flags,
+                });
+            let entries = buffers
+                .iter()
+                .enumerate()
+                .map(|(binding, buffer)| wgpu::BindGroupEntry {
+                    binding: binding as u32,
+                    resource: buffer.as_entire_binding(),
+                })
+                .collect::<Vec<_>>();
+            let binding = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &layout,
+                entries: &entries,
+            });
+            let pipeline_layout =
+                self.device
+                    .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                        label: None,
+                        bind_group_layouts: &[Some(&layout)],
+                        immediate_size: 0,
+                    });
+            let shader = self
+                .device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: None,
+                    source: wgpu::ShaderSource::Wgsl(
+                        alife_gpu_backend::CLOSED_LOOP_DECODE_WGSL.into(),
+                    ),
+                });
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+            for name in ["select_candidate", "decode_speech_payload"] {
+                let pipeline =
+                    self.device
+                        .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                            label: Some(name),
+                            layout: Some(&pipeline_layout),
+                            module: &shader,
+                            entry_point: Some(name),
+                            compilation_options: Default::default(),
+                            cache: None,
+                        });
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &binding, &[]);
+                pass.dispatch_workgroups(1, 1, 1);
+            }
+            let record = slot.record();
+            self.queue.write_buffer(
+                buffers[4],
+                0,
+                bytemuck::cast_slice(batch.dispatch_header_words()),
+            );
+            self.queue
+                .write_buffer(buffers[5], 0, bytemuck::cast_slice(&payload));
+            self.queue.write_buffer(
+                buffers[6],
+                u64::from(record.candidate_logit_offset) * 4,
+                bytemuck::cast_slice(logits),
+            );
+            self.queue.submit(Some(encoder.finish()));
+            let data = self.read_all_mutable_words().await;
+            let selection = record.selection_offset as usize;
+            let speech = slot.word_ranges().speech_payload_words.start as usize;
+            let decoded = data[speech + 2] & 0xff;
+            let raw = record.candidate_logit_offset as usize;
+            assert_eq!(data[record.diagnostic_offset as usize + 2], 0);
+            self.pipelines.abandon_unsubmitted_batch(batch).unwrap();
+            (
+                (data[selection + 5] == 1).then_some(data[selection + 2]),
+                decoded.checked_sub(1),
+                data[raw..raw + logits.len()].to_vec(),
+            )
+        }
+
         pub async fn run_slot_keep_pending(
             &mut self,
             slot_index: usize,

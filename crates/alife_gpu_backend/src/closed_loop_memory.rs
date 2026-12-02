@@ -58,6 +58,7 @@ pub struct GpuMemoryContextUpload {
     pub(crate) header: GpuMemoryContextHeader,
     pub(crate) records: Vec<GpuCandidateMemoryRecord>,
     pub(crate) cognitive_records: Vec<GpuCognitiveProjectionRecord>,
+    pub(crate) blockage_support: Vec<f32>,
     pub(crate) base_frame_digest: PerceptionBaseDigest,
     pub(crate) context_digest: PerceptionContextDigest,
     pub(crate) final_frame_digest: PerceptionFrameDigest,
@@ -243,6 +244,7 @@ impl GpuMemoryContextUpload {
             || self.perception_binding.final_frame_digest != self.final_frame_digest
             || self.records.len() != frame.candidates().len()
             || self.cognitive_records.len() != frame.candidates().len()
+            || self.blockage_support.len() != frame.candidates().len()
             || self.neural_receptor_effects.is_none()
             || self.neural_receptor_effects.is_some_and(|effects| {
                 effects.source_tick != frame.tick() || effects.validate_contract().is_err()
@@ -270,6 +272,9 @@ impl GpuMemoryContextUpload {
             {
                 return Err(GpuClosedLoopError::NonFinitePayload);
             }
+        }
+        if self.blockage_support.iter().any(|p| !(0.0..=1.0).contains(p)) {
+            return Err(GpuClosedLoopError::NonFinitePayload);
         }
         // Finish every record check before comparing context, preserving the
         // error priority for malformed caller-owned uploads.
@@ -461,6 +466,10 @@ impl GpuMemoryContextUpload {
             },
             records,
             cognitive_records,
+            blockage_support: recall.blockage_support().map_or_else(
+                || vec![0.0; usize::from(candidate_count)],
+                <[f32]>::to_vec,
+            ),
             base_frame_digest: frame.base_digest(),
             context_digest: frame.context().canonical_digest(),
             final_frame_digest: frame.frame_digest(),

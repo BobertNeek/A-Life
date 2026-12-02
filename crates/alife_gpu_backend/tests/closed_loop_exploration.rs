@@ -345,3 +345,96 @@ fn equal_logit_32_candidate_sweep_covers_every_index_without_cap_pileup_bias() {
         );
     }
 }
+
+#[cfg(feature = "gpu-tests")]
+mod support;
+
+#[cfg(feature = "gpu-tests")]
+#[test]
+fn remembered_block_changes_choice_without_changing_raw_logits() {
+    use alife_core::{
+        ActionId, ActionKind, ActionTarget, CandidateActionFamily, PerceptionFrame, Vec3f,
+        WorldEntityId,
+    };
+
+    pollster::block_on(async {
+        let phenotype = support::controlled_n512_phenotype_at_maturation(0.5);
+        let mut gpu = support::GpuPipelineFixture::new(&phenotype).await;
+        eprintln!("adapter={}", gpu.adapter_identity());
+        let source = support::perception_frame(1, false, 2);
+        let frame = |third: bool| {
+            let mut candidates = source.candidates().to_vec();
+            for (index, candidate) in candidates.iter_mut().enumerate() {
+                candidate.kind = ActionKind::Move;
+                candidate.family = CandidateActionFamily::Approach;
+                candidate.action_id = ActionId(101);
+                candidate.target = ActionTarget::new(
+                    Some(WorldEntityId(index as u64 + 5)),
+                    Some(Vec3f::new(index as f32 + 1.0, 0.0, 0.0)),
+                );
+            }
+            if third {
+                let mut inspect = source.candidates()[0].clone();
+                inspect.candidate_index = 2;
+                candidates.push(inspect);
+            }
+            support::empty_recall(
+                &PerceptionFrame::new(
+                    source.organism_id(),
+                    source.tick(),
+                    source.sensor_profile(),
+                    source.sensory().clone(),
+                    source.body(),
+                    *source.homeostasis(),
+                    candidates,
+                    source.profile_provenance(),
+                    Vec::new(),
+                )
+                .unwrap(),
+            )
+        };
+        let (pair, pair_recall) = frame(false);
+        let (trio, trio_recall) = frame(true);
+        for (best, second) in [(140.0_f32, 50.0_f32), (50.0, 49.0), (-50.0, -51.0)] {
+            let raw = [best.to_bits(), second.to_bits()];
+            for (p, winner) in [(0.0, 0), (0.49, 0), (0.75, 1)] {
+                let (choice, movement, logits) = gpu
+                    .fixed_logit_choice(&pair, &pair_recall, &raw, &[p, 0.0])
+                    .await;
+                assert_eq!(choice, Some(winner));
+                assert_eq!(movement, Some(winner));
+                assert_eq!(logits, raw);
+            }
+            let raw = [best.to_bits(), second.to_bits(), (best + 200.0).to_bits()];
+            let (choice, movement, logits) = gpu
+                .fixed_logit_choice(&trio, &trio_recall, &raw, &[0.75, 0.0, 0.0])
+                .await;
+            assert_eq!((choice, movement), (Some(2), Some(1)));
+            assert_eq!(logits, raw);
+        }
+        let invalid = 0x7fc00001;
+        let score = 50.0_f32.to_bits();
+        for (raw, support, expected) in [
+            ([score, score], [0.75, 0.0], Some(1)),
+            ([score, invalid], [0.75, 0.0], Some(0)),
+            ([invalid, invalid], [0.75, 0.0], None),
+            (
+                [50.0_f32.to_bits(), 140.0_f32.to_bits()],
+                [0.0, 0.75],
+                Some(0),
+            ),
+        ] {
+            let (choice, movement, logits) = gpu
+                .fixed_logit_choice(&pair, &pair_recall, &raw, &support)
+                .await;
+            assert_eq!((choice, movement), (expected, expected));
+            assert_eq!(logits, raw);
+        }
+        let raw = [140.0_f32.to_bits(), score, (-100.0_f32).to_bits()];
+        let (choice, movement, logits) = gpu
+            .fixed_logit_choice(&trio, &trio_recall, &raw, &[0.75, 0.0, 0.0])
+            .await;
+        assert_eq!((choice, movement), (Some(1), Some(1)));
+        assert_eq!(logits, raw);
+    });
+}

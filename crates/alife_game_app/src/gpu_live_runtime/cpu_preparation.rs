@@ -121,7 +121,7 @@ fn prepare_cpu_row(job: &CpuPreparationJob<'_>, measure: bool) -> CpuPreparation
             timing: Default::default(),
         };
     };
-    let outcome = alife_runtime::canonical_preparation::prepare_canonical_frame(
+    let outcome = alife_runtime::canonical_preparation::prepare_canonical_game_frame(
         &shared, memory, topology, predictor, measure,
     );
     let mut timing = outcome.timing;

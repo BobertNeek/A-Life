@@ -299,6 +299,7 @@ impl MemoryBank {
         };
         Ok((
             PreparedMemoryRecall {
+                blockage_support: None,
                 executed_actions,
                 family_sources: None,
                 context,

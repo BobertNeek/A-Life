@@ -201,6 +201,7 @@ impl MemoryRecallReceipt {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PreparedMemoryRecall {
+    blockage_support: Option<Vec<f32>>,
     executed_actions: Vec<Option<ExecutedActionRecallV1>>,
     family_sources: Option<Vec<MemoryFamilySourcesV1>>,
     context: EpisodicRetrievalContextV1,
@@ -256,6 +257,7 @@ impl PreparedMemoryRecall {
             .map(|query| EpisodicDecisionKeyV2::try_new(query, context_digest, final_frame_digest))
             .collect::<Result<Vec<_>, _>>()?;
         let finalized = FinalizedMemoryRecall {
+            blockage_support: self.blockage_support,
             executed_actions: self.executed_actions,
             family_sources: self.family_sources,
             context: self.context,
@@ -281,6 +283,10 @@ impl PreparedMemoryRecall {
         executed_action::validate_projection(
             &self.executed_actions,
             &self.candidate_queries.iter().collect::<Vec<_>>(),
+        )?;
+        executed_action::validate_blockage_support(
+            self.blockage_support.as_deref(),
+            self.candidate_queries.len(),
         )?;
         if self.receipt.runtime_approximate {
             return self.validate_runtime_binding(draft);
@@ -404,6 +410,7 @@ impl PreparedMemoryRecall {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct FinalizedMemoryRecall {
+    blockage_support: Option<Vec<f32>>,
     executed_actions: Vec<Option<ExecutedActionRecallV1>>,
     family_sources: Option<Vec<MemoryFamilySourcesV1>>,
     context: EpisodicRetrievalContextV1,
@@ -417,6 +424,11 @@ pub struct FinalizedMemoryRecall {
 }
 
 impl FinalizedMemoryRecall {
+    /// Transient choice support aligned to this frame's candidate order.
+    pub fn blockage_support(&self) -> Option<&[f32]> {
+        self.blockage_support.as_deref()
+    }
+
     /// Measured per-channel facts from an explicitly requested cognitive lookup.
     /// Ordinary scalar recall returns aligned None entries without factual work.
     pub fn executed_actions(&self) -> &[Option<ExecutedActionRecallV1>] {
@@ -457,6 +469,10 @@ impl FinalizedMemoryRecall {
                 .iter()
                 .map(|k| k.query())
                 .collect::<Vec<_>>(),
+        )?;
+        executed_action::validate_blockage_support(
+            self.blockage_support(),
+            self.candidate_keys.len(),
         )?;
         if self.receipt.runtime_approximate {
             if self.receipt.organism_id_raw != frame.organism_id().raw()
@@ -1074,6 +1090,25 @@ impl MemoryBank {
         Ok(prepared)
     }
 
+    /// Append the native game choice readout to an already routed recall.
+    pub fn populate_blockage_support(
+        &self,
+        prepared: &mut PreparedMemoryRecall,
+    ) -> Result<(), ScaffoldContractError> {
+        if prepared.blockage_support.is_some() {
+            return Err(ScaffoldContractError::InvalidMemoryQuery);
+        }
+        let (support, work) =
+            executed_action::blockage_support(&self.candidate_store, &prepared.candidate_queries);
+        executed_action::validate_blockage_support(Some(&support), prepared.candidate_queries.len())?;
+        prepared.blockage_support = Some(support);
+        prepared.receipt.execution_evidence_work = prepared
+            .receipt
+            .execution_evidence_work
+            .saturating_add(work);
+        Ok(())
+    }
+
     fn populate_execution_evidence(
         &self,
         prepared: &mut PreparedMemoryRecall,
@@ -1399,6 +1434,7 @@ impl MemoryBank {
         };
         receipt.validate_contract()?;
         let prepared = PreparedMemoryRecall {
+            blockage_support: None,
             executed_actions,
             family_sources,
             context,
@@ -1515,6 +1551,7 @@ impl MemoryBank {
             .filter(|_| joint_membership)
             .map_or(0, |e| e.admission_work());
         let (target_key, family_key) = keys_for_query(query);
+        let reversed_block = executed_action::reversed_block(&self.candidate_store, &candidate_record);
 
         let mut merge_id: Option<MemoryId> = None;
         let mut contradiction_id: Option<MemoryId> = None;
@@ -1596,7 +1633,9 @@ impl MemoryBank {
         }
 
         let (kind, plan) =
-            if !meaningful_memory_event(patch, &candidate_record, first_matching_event) {
+            if reversed_block.is_none()
+                && !meaningful_memory_event(patch, &candidate_record, first_matching_event)
+            {
                 (
                     MemoryUpdateKind::IgnoredLowInformation,
                     MutationPlan::Ignore,
@@ -1636,6 +1675,7 @@ impl MemoryBank {
                     // A direct reversal at capacity replaces its own earlier
                     // conflicting episode; unrelated strong memories keep their
                     // protection. Below capacity both exceptions remain stored.
+                    let contradiction_id = reversed_block.or(contradiction_id);
                     let removed = contradiction_id
                         .and_then(|id| self.candidate_store.records.get(&id.raw()))
                         .or_else(|| {
