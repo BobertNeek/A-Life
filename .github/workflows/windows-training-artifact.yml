@@ -25,6 +25,8 @@ on:
       - "scripts/current_checkpoint_store.py"
       - "scripts/run_current_care.py"
       - "crates/alife_game_app/Cargo.toml"
+      - "crates/alife_game_app/build.rs"
+      - "crates/alife_game_app/tests/native_build_info.rs"
       - "crates/alife_world/src/headless.rs"
       - "crates/alife_world/src/organism.rs"
       - "crates/alife_world/tests/*signature.rs"
@@ -57,6 +59,8 @@ on:
       - "scripts/current_checkpoint_store.py"
       - "scripts/run_current_care.py"
       - "crates/alife_game_app/Cargo.toml"
+      - "crates/alife_game_app/build.rs"
+      - "crates/alife_game_app/tests/native_build_info.rs"
       - "crates/alife_world/src/headless.rs"
       - "crates/alife_world/src/organism.rs"
       - "crates/alife_world/tests/*signature.rs"
@@ -87,28 +91,39 @@ jobs:
       RUST_TEST_THREADS: '1'
       RUST_MIN_STACK: '33554432'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master; stable toolchain
+        with:
+          toolchain: stable
       - name: Comparison admission across Windows path aliases
         run: python -B -m unittest discover -s scripts -p test_compare_cpu_care_rounds.py -v
       - name: Rooted and canonical output admission before filesystem mutation
         run: cargo test --locked -p alife_training --features cpu-backend --lib output_resolution_tests
       - name: Serial real-care continuation and matched assessment without a live prior
         run: cargo test --locked -p alife_game_app --features cpu-training --test cpu_care_round -- --nocapture
-  build:
-    name: Build and check Windows training CLI
+  training-contracts:
+    name: Windows training CPU contracts
     runs-on: windows-latest
     timeout-minutes: 50
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      RUST_TEST_THREADS: '1'
+      RUST_MIN_STACK: '33554432'
     defaults:
       run:
         shell: pwsh
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master; stable toolchain
+        with:
+          toolchain: stable
       - name: Training shader composition across line endings
         run: cargo test --locked -p alife_gpu_backend --features training-rollout --lib training_rollout::tests
       - name: Collect-only durable publication CPU contracts
@@ -119,12 +134,35 @@ jobs:
         env:
           RUST_MIN_STACK: '33554432'
         run: cargo test --locked -p alife_training --features cpu-backend --test cpu_cooperative_round -- --test-threads=1
+  foundation-contracts:
+    name: Windows foundation CPU contracts
+    runs-on: windows-latest
+    timeout-minutes: 50
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      RUST_TEST_THREADS: '1'
+      RUST_MIN_STACK: '33554432'
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master; stable toolchain
+        with:
+          toolchain: stable
       - name: Acquisition rehearsal CPU tests
         run: cargo test --locked -p alife_game_app --features foundation-training --lib foundation_acquisition_rehearsal::tests
       - name: Next-cohort archive run ID CPU boundary regressions
         run: cargo test --locked -p alife_game_app --features foundation-training --lib foundation_training_cycle::founder_refresh_tests::next_cohort_run_id -- --test-threads=1
       - name: Actor-centering CLI CPU admission tests
         run: cargo test --locked -p alife_game_app --features foundation-training --test actor_advantage_centering_cli -- --test-threads=1
+      - name: Read-only native build identity CLI
+        run: cargo test --locked -p alife_game_app --features foundation-training --test native_build_info -- --test-threads=1
       - name: Native comparison identity CPU provenance binding
         run: cargo test --locked -p alife_game_app --features foundation-training --lib foundation_training::comparison_identity::tests -- --test-threads=1
       - name: Fresh foundation checkpoint metadata inertness CPU regression
@@ -161,6 +199,35 @@ jobs:
         run: |
           cargo test --locked -p alife_game_app --features foundation-training --lib final_private_life -- --test-threads=1
           cargo test --locked -p alife_game_app --features foundation-training --bin train_n2048_care final_private_life -- --test-threads=1
+  build:
+    name: Build and check Windows training CLI
+    runs-on: windows-latest
+    timeout-minutes: 50
+    needs: [training-contracts, foundation-contracts]
+    if: ${{ !cancelled() }}
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      RUST_TEST_THREADS: '1'
+      RUST_MIN_STACK: '33554432'
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Require successful Windows CPU contract jobs
+        run: |
+          if ('${{ needs.training-contracts.result }}' -ne 'success' -or
+              '${{ needs.foundation-contracts.result }}' -ne 'success') {
+            throw 'Windows CPU contract jobs must pass before artifact validation or publication'
+          }
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master; stable toolchain
+        with:
+          toolchain: stable
       - name: Canonical and policy-weight comparison world identity CPU regressions
         run: cargo test --locked -p alife_world --test headless_world_signature --test policy_weight_comparison_signature --test fresh_foundation_checkpoint_comparison -- --test-threads=1
       - name: Build matching training and checkpoint inspection executables
@@ -223,10 +290,18 @@ jobs:
             founder_promoted = $false
             workflow_run = "https://github.com/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
           } | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath (Join-Path $taskArtifact.FullName 'build-receipt.json') -Encoding utf8
+      # Keep provenance after disposable binaries expire; preserve the bundled receipt.
+      - name: Upload Windows build receipt
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-training-receipt-${{ github.sha }}
+          path: target/windows-training-artifact/build-receipt.json
+          if-no-files-found: error
+          retention-days: 7
       - name: Upload executable and receipt
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: windows-training-${{ github.sha }}
           path: target/windows-training-artifact
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 2

@@ -362,6 +362,14 @@ mod hardware {
         );
     }
 
+    #[cfg(feature = "training-rollout")]
+    #[test]
+    fn visible_object_ports_match_cpu_encoding_on_gpu() {
+        super::support::visible_object_parity::assert_visible_object_ports_match_cpu_encoding(
+            &mut required_backend(),
+        );
+    }
+
     fn assert_tick_identity(
         tick: &GpuClosedLoopTick,
         handle: GpuBrainHandle,
@@ -475,12 +483,18 @@ mod hardware {
     }
 
     #[test]
-    fn hardware_receipt_is_one_bounded_required_vulkan_contract() {
+    fn hardware_receipt_is_one_bounded_required_backend_contract() {
         let backend = required_backend();
         let receipt = backend.hardware_receipt();
         assert_ne!(receipt.schema_version, 0);
         assert_ne!(receipt.generation, 0);
-        assert_eq!(receipt.backend_api, "vulkan");
+        assert_eq!(
+            receipt.backend_api,
+            match std::env::var("ALIFE_GPU_BACKEND").as_deref() {
+                Ok("dx12") => "dx12",
+                _ => "vulkan",
+            }
+        );
         assert!(!receipt.adapter_name.is_empty());
         assert!(receipt.adapter_name.len() <= 256);
         assert!(!receipt.backend_version.is_empty());

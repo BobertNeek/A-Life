@@ -8,7 +8,7 @@ fn key(key_code: KeyCode, state: ButtonState, text: Option<&str>, repeat: bool) 
     KeyboardInput {
         key_code,
         logical_key: match key_code {
-            KeyCode::Enter => Key::Enter,
+            KeyCode::Enter | KeyCode::NumpadEnter => Key::Enter,
             KeyCode::Backspace => Key::Backspace,
             _ => Key::Character(text.unwrap_or_default().into()),
         },
@@ -378,4 +378,230 @@ fn ordered_backspace_and_text_keep_the_character_limit_without_replaying_rejecte
     );
     assert_eq!(input.chars().count(), MAX_TYPED_CHARS);
     assert!(input.ends_with("é猫"));
+}
+
+#[test]
+fn both_enter_locations_share_opening_order_and_submission_edges() {
+    for code in [KeyCode::Enter, KeyCode::NumpadEnter] {
+        let mut app = App::new();
+        app.add_plugins(InputPlugin);
+        let events = [
+            character("before"),
+            key(code, ButtonState::Pressed, Some("\r"), false),
+            character("hello"),
+        ];
+        write_keys(&mut app, events.clone());
+        app.update();
+        assert!(speech_enter_just_pressed(
+            app.world().resource::<ButtonInput<KeyCode>>()
+        ));
+        let mut input = String::new();
+        assert!(!append_player_speech_key_text(
+            &mut input,
+            events.iter(),
+            true
+        ));
+        assert_eq!(input, "hello");
+        write_keys(&mut app, [key(code, ButtonState::Released, None, false)]);
+        app.update();
+        let events = [key(code, ButtonState::Pressed, Some("\r"), false)];
+        write_keys(&mut app, events.clone());
+        app.update();
+        assert!(append_player_speech_key_text(
+            &mut input,
+            events.iter(),
+            false
+        ));
+        assert!(speech_enter_just_pressed(
+            app.world().resource::<ButtonInput<KeyCode>>()
+        ));
+        assert_eq!(input, "hello");
+    }
+}
+
+#[test]
+fn mixed_enter_keys_do_not_duplicate_submission_or_promote_repeats() {
+    let mut app = App::new();
+    app.add_plugins(InputPlugin);
+    let mut input = "hello".to_string();
+    let mut submissions = 0;
+    for repeat in [false, true, true] {
+        if repeat {
+            // Reset-like aggregate edges must still reject raw key repeats.
+            app.world_mut()
+                .resource_mut::<ButtonInput<KeyCode>>()
+                .reset_all();
+        }
+        let events = [
+            key(
+                KeyCode::NumpadEnter,
+                ButtonState::Pressed,
+                Some("\r"),
+                repeat,
+            ),
+            key(KeyCode::Enter, ButtonState::Pressed, Some("\r"), repeat),
+        ];
+        write_keys(&mut app, events.clone());
+        app.update();
+        let submit = append_player_speech_key_text(&mut input, events.iter(), false)
+            && speech_enter_just_pressed(app.world().resource::<ButtonInput<KeyCode>>());
+        assert_eq!(submit, !repeat);
+        submissions += usize::from(submit);
+    }
+    assert_eq!(submissions, 1);
+    assert_eq!(input, "hello");
+
+    for first in [KeyCode::Enter, KeyCode::NumpadEnter] {
+        let other = if first == KeyCode::Enter {
+            KeyCode::NumpadEnter
+        } else {
+            KeyCode::Enter
+        };
+        let events = [
+            character("before"),
+            key(other, ButtonState::Pressed, None, true),
+            key(first, ButtonState::Pressed, None, false),
+            character("after"),
+            key(other, ButtonState::Pressed, None, false),
+        ];
+        let mut input = String::new();
+        assert!(!append_player_speech_key_text(
+            &mut input,
+            events.iter(),
+            true
+        ));
+        assert_eq!(input, "after");
+    }
+}
+
+#[test]
+fn submission_freezes_the_draft_at_the_first_fresh_enter_and_drains_later_edits() {
+    for code in [KeyCode::Enter, KeyCode::NumpadEnter] {
+        for later in [
+            vec![character("not spoken")],
+            vec![backspace(false), backspace(true)],
+            vec![backspace(false), character("different"), enter(false)],
+        ] {
+            let mut messages = Messages::default();
+            let mut reader = MessageCursor::default();
+            let mut events = vec![
+                character("猫"),
+                key(code, ButtonState::Pressed, Some("\r"), false),
+            ];
+            events.extend(later);
+            messages.write_batch(events);
+            let mut input = "hello ".to_string();
+            assert!(append_player_speech_key_text(
+                &mut input,
+                reader.read(&messages),
+                false
+            ));
+            assert_eq!(
+                input, "hello 猫",
+                "only edits before submission belong to this utterance"
+            );
+            assert!(
+                reader.is_empty(&messages),
+                "post-submit edits must be drained"
+            );
+            messages.update();
+            input.clear();
+            assert!(!append_player_speech_key_text(
+                &mut input,
+                reader.read(&messages),
+                false
+            ));
+            assert!(
+                input.is_empty(),
+                "discarded edits cannot become a later draft"
+            );
+        }
+    }
+}
+
+#[test]
+fn empty_submission_cannot_send_text_typed_after_enter_in_the_same_frame() {
+    for code in [KeyCode::Enter, KeyCode::NumpadEnter] {
+        let mut app = App::new();
+        app.add_plugins(InputPlugin);
+        let events = [
+            key(code, ButtonState::Pressed, Some("\r"), false),
+            character("later"),
+        ];
+        write_keys(&mut app, events.clone());
+        app.update();
+        let mut input = String::new();
+        let submit = append_player_speech_key_text(&mut input, events.iter(), false)
+            && speech_enter_just_pressed(app.world().resource::<ButtonInput<KeyCode>>())
+            && !input.trim().is_empty();
+        assert!(!submit, "a blank Enter cannot submit later text");
+        assert!(input.is_empty());
+    }
+}
+
+#[test]
+fn enter_repeats_do_not_freeze_active_typing() {
+    for code in [KeyCode::Enter, KeyCode::NumpadEnter] {
+        let events = [
+            key(code, ButtonState::Pressed, Some("\r"), true),
+            character("猫"),
+            backspace(false),
+            character("later"),
+        ];
+        let mut input = "hello ".to_string();
+        assert!(!append_player_speech_key_text(
+            &mut input,
+            events.iter(),
+            false
+        ));
+        assert_eq!(input, "hello later");
+    }
+}
+
+#[test]
+fn bevy_submission_uses_preenter_text_once_and_cannot_replay_a_later_edit() {
+    for code in [KeyCode::Enter, KeyCode::NumpadEnter] {
+        let mut app = App::new();
+        app.add_plugins(InputPlugin);
+        let mut reader = MessageCursor::<KeyboardInput>::default();
+        let mut input = "hello ".to_string();
+        let mut utterances = Vec::new();
+        write_keys(
+            &mut app,
+            [
+                character("é猫"),
+                key(code, ButtonState::Pressed, Some("\r"), false),
+                backspace(false),
+                character("not spoken"),
+                enter(false),
+            ],
+        );
+        app.update();
+        let submit = append_player_speech_key_text(
+            &mut input,
+            reader.read(app.world().resource::<Messages<KeyboardInput>>()),
+            false,
+        ) && speech_enter_just_pressed(app.world().resource::<ButtonInput<KeyCode>>())
+            && !input.trim().is_empty();
+        if submit {
+            utterances.push(std::mem::take(&mut input));
+        }
+        assert_eq!(utterances, ["hello é猫"]);
+        assert!(reader.is_empty(app.world().resource::<Messages<KeyboardInput>>()));
+        app.update();
+        assert!(!append_player_speech_key_text(
+            &mut input,
+            reader.read(app.world().resource::<Messages<KeyboardInput>>()),
+            false,
+        ));
+        assert!(input.is_empty());
+        write_keys(&mut app, [character("next draft")]);
+        app.update();
+        assert!(!append_player_speech_key_text(
+            &mut input,
+            reader.read(app.world().resource::<Messages<KeyboardInput>>()),
+            false,
+        ));
+        assert_eq!(input, "next draft");
+    }
 }

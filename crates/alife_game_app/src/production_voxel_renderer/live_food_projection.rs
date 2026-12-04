@@ -1,14 +1,82 @@
 //! Care objects follow canonical physical appearance, placement and carrying.
 use super::*;
-use bevy::prelude::{Cuboid, Meshable, Query, Sphere};
+use bevy::{
+    gltf::GltfAssetLabel,
+    prelude::{AssetServer, Query},
+};
 
 #[derive(Component)]
 pub(super) struct LiveCareObject(pub(super) WorldEntityId);
+
+/// One canonical body, tinted by its own physical color. The shared art only
+/// changes the silhouette; it cannot move the item or decide what it does.
+pub(super) struct Keepsakes([Handle<Mesh>; 3]);
+
+impl Keepsakes {
+    fn load(assets: &AssetServer) -> Self {
+        Self(
+            [
+                "care/orchard-fruit.glb",
+                "care/orbital-rattle.glb",
+                "care/chime-table.glb",
+            ]
+            .map(|path| {
+                assets.load(
+                    GltfAssetLabel::Primitive {
+                        mesh: 0,
+                        primitive: 0,
+                    }
+                    .from_asset(path),
+                )
+            }),
+        )
+    }
+
+    fn mesh(&self, kind: WorldObjectKind) -> Option<Handle<Mesh>> {
+        let i = match kind {
+            WorldObjectKind::Food => 0,
+            WorldObjectKind::Ball => 1,
+            WorldObjectKind::ActivityToy => 2,
+            _ => return None,
+        };
+        Some(self.0[i].clone())
+    }
+}
 
 /// Care-object geometry, picking and hand contact share this presentation center.
 /// Terrain-bound world positions already include elevation; unbound positions
 /// retain their canonical Y above the rendered surface (or the existing fallback).
 pub(super) fn care_object_center(
+    object: &alife_world::WorldObject,
+    terrain_bound: bool,
+    surface: &creature_grounding::RenderedTerrainSurface,
+) -> Vec3 {
+    grounded_object_origin(object.position, terrain_bound, surface)
+        + Vec3::Y * keepsake_lift(object)
+}
+
+/// Depth beneath the authored origin, in mesh units, times the body's actual
+/// visual scale. A grasp owns its own existing optical offset; do not lower it
+/// onto a surface a creature is holding it above.
+pub(super) fn keepsake_lift(object: &alife_world::WorldObject) -> f32 {
+    if object.carried_by.is_some() {
+        return 0.30;
+    }
+    let sole = match object.kind {
+        WorldObjectKind::Food => 0.79,
+        WorldObjectKind::Ball => 0.8212,
+        WorldObjectKind::ActivityToy => 0.69,
+        _ => return 0.30,
+    };
+    sole * keepsake_scale(object).y
+}
+
+fn keepsake_scale(object: &alife_world::WorldObject) -> Vec3 {
+    Vec3::from_array(object.grounded_physical.shape) * 0.3 + Vec3::splat(0.1)
+}
+
+/// Ground contact shared by handheld care items and fixed physical scenery.
+pub(super) fn grounded_object_origin(
     position: Vec3f,
     terrain_bound: bool,
     surface: &creature_grounding::RenderedTerrainSurface,
@@ -20,7 +88,7 @@ pub(super) fn care_object_center(
     } else {
         surface.height(ground).unwrap_or(0.44) + rendered.y
     };
-    ground + Vec3::Y * (height + 0.30)
+    ground + Vec3::Y * height
 }
 
 #[allow(
@@ -32,9 +100,9 @@ pub(super) fn sync_care_objects(
     highlands: Option<Res<creature_grounding::SelectedTerrain>>,
     frame: Option<Res<LiveBrainPresentationFrameResource>>,
     surface: Res<creature_grounding::RenderedTerrainSurface>,
-    mut meshes: ResMut<Assets<Mesh>>,
+    server: Option<Res<AssetServer>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
-    mut assets: Local<Option<(Handle<Mesh>, Handle<Mesh>)>>,
+    mut assets: Local<Option<Keepsakes>>,
     mut object_entities: Query<(Entity, &LiveCareObject, &mut Transform)>,
 ) {
     let Some(frame) = frame else {
@@ -55,10 +123,33 @@ pub(super) fn sync_care_objects(
         })
         .map(|object| (object.id.raw(), object))
         .collect();
-    let translation = |position| care_object_center(position, highlands.is_some(), &surface);
+    let translation = |object: &alife_world::WorldObject| {
+        care_object_center(object, highlands.is_some(), &surface)
+    };
     for (entity, marker, mut transform) in &mut object_entities {
         if let Some(object) = objects.remove(&marker.0.raw()) {
-            transform.translation = translation(object.position);
+            let next = translation(object);
+            let travel = Vec3::new(
+                next.x - transform.translation.x,
+                0.,
+                next.z - transform.translation.z,
+            );
+            let distance = travel.length();
+            if object.kind == WorldObjectKind::Ball
+                && object.carried_by.is_none()
+                && (0.0001..=0.72).contains(&distance)
+            {
+                // Roll from observed travel, never elapsed time: a paused ball cannot spin.
+                transform.rotate(Quat::from_axis_angle(
+                    Vec3::Y.cross(travel) / distance,
+                    distance / object.radius,
+                ));
+            }
+            if transform.translation.to_array().map(f32::to_bits)
+                != next.to_array().map(f32::to_bits)
+            {
+                transform.translation = next;
+            }
         } else {
             commands.entity(entity).despawn();
         }
@@ -66,36 +157,41 @@ pub(super) fn sync_care_objects(
     if objects.is_empty() {
         return;
     }
-    let (sphere, station) = assets.get_or_insert_with(|| {
-        (
-            meshes.add(Sphere::new(1.0).mesh().uv(16, 12)),
-            meshes.add(Cuboid::new(2.0, 2.0, 2.0)),
-        )
-    });
+    let art = server
+        .as_ref()
+        .map(|server| assets.get_or_insert_with(|| Keepsakes::load(server)));
     for (id, object) in objects {
         let physical = object.grounded_physical;
-        let material = materials.add(StandardMaterial {
-            base_color: Color::srgb(physical.color[0], physical.color[1], physical.color[2]),
-            perceptual_roughness: physical.material[0].clamp(0.05, 1.0),
-            ..default()
-        });
-        let shape = Vec3::new(physical.shape[0], physical.shape[1], physical.shape[2]) * 0.3
-            + Vec3::splat(0.1);
+        let shape = keepsake_scale(object);
         commands
             .spawn((
                 Name::new(object.label.clone()),
                 LiveCareObject(WorldEntityId(id)),
+                groundlight::ContactArea::new(0.99 * shape.x.max(shape.z)),
                 Fvr04ProductionRuntimeSceneRoot,
-                Transform::from_translation(translation(object.position)),
+                Transform::from_translation(translation(object)),
                 Visibility::default(),
             ))
             .with_children(|parent| {
+                let Some(mesh) = art.as_deref().and_then(|art| art.mesh(object.kind)) else {
+                    return; // A headless projection has transforms, not drawable assets.
+                };
+                let material = materials.add(StandardMaterial {
+                    // A thin colored glaze lets the rattle's brass spindle and the
+                    // table's three porcelain pads read through their shared body hue.
+                    base_color: {
+                        let [r, g, b] = if object.kind == WorldObjectKind::Food {
+                            physical.color
+                        } else {
+                            physical.color.map(|channel| 0.53 + 0.47 * channel)
+                        };
+                        Color::srgb(r, g, b)
+                    },
+                    perceptual_roughness: physical.material[0].clamp(0.05, 1.0),
+                    ..default()
+                });
                 parent.spawn((
-                    Mesh3d(if object.kind == WorldObjectKind::ActivityToy {
-                        station.clone()
-                    } else {
-                        sphere.clone()
-                    }),
+                    Mesh3d(mesh),
                     MeshMaterial3d(material),
                     Transform::from_scale(shape),
                 ));
@@ -159,14 +255,255 @@ pub(super) fn align_carried_care_objects(
         // Hearthling heading follows world yaw directly; retain the world's grip
         // offset and existing object height, correcting only the smoothed X/Z.
         let position = world_position_for_render(object.position, false) + offset;
-        transform.translation.x = position.x;
-        transform.translation.z = position.z;
+        if transform.translation.x.to_bits() != position.x.to_bits()
+            || transform.translation.z.to_bits() != position.z.to_bits()
+        {
+            transform.translation.x = position.x;
+            transform.translation.z = position.z;
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picking_prefers_the_first_sphere_surface_over_the_nearest_center() {
+        for mode in [
+            None,
+            Some(Fvr03ProductionVoxelCameraMode::OrthographicIsometric),
+            Some(Fvr03ProductionVoxelCameraMode::Orbit),
+        ] {
+            let (ray, grazed_position, front_position) = if let Some(mode) = mode {
+                let camera = production_camera_transform(mode, 32.0);
+                let direction = camera.forward();
+                let center = *direction * (0.30 / direction.y);
+                let horizontal = Vec3::new(direction.x, 0.0, direction.z).normalize();
+                let right = Vec3::new(-horizontal.z, 0.0, horizontal.x);
+                let grazed = center - horizontal * 0.1 + right * 0.4;
+                (
+                    bevy::math::Ray3d::new(-*direction * camera.translation.length(), direction),
+                    Vec3f::new(grazed.x, grazed.z, 0.0),
+                    Vec3f::new(center.x, center.z, 0.0),
+                )
+            } else {
+                (
+                    bevy::math::Ray3d::new(
+                        Vec3::new(0.0, 2.0, -2.0),
+                        bevy::math::Dir3::new(Vec3::new(0.0, -1.0, 1.0)).unwrap(),
+                    ),
+                    Vec3f::new(0.4, -0.3, 0.0),
+                    Vec3f::new(0.0, -0.2, 0.0),
+                )
+            };
+            for reverse in [false, true] {
+                let mut foods = [("grazed", grazed_position), ("front", front_position)];
+                if reverse {
+                    foods.reverse();
+                }
+                let mut builder = alife_world::HeadlessScenarioBuilder::new(4281);
+                for (label, position) in foods {
+                    builder = builder.food(label, position, 0.25);
+                }
+                let mut world = builder.build().unwrap();
+                world
+                    .enable_terrain_for_new_game(
+                        alife_world::WorldTerrain::new(
+                            alife_world::TerrainData {
+                                width: 17,
+                                depth: 17,
+                                origin_x: -2.0,
+                                origin_z: -2.0,
+                                spacing: 0.25,
+                                heights: vec![0.0; 289],
+                                obstacles: vec![],
+                                water_level: None,
+                            },
+                            alife_world::LocomotionLimits::default(),
+                        )
+                        .unwrap(),
+                        Vec3f::ZERO,
+                    )
+                    .unwrap();
+                let front = world.entity_id("front").unwrap();
+                assert_eq!(
+                    world.entity(front).unwrap().position,
+                    Vec3f::new(front_position.x, 0.0, front_position.y)
+                );
+                let frame = LiveBrainPresentationFrame::try_new(
+                    Vec::new(),
+                    world.tick(),
+                    world.object_snapshots(),
+                )
+                .unwrap();
+                let surface = creature_grounding::RenderedTerrainSurface::from_meshes(
+                    std::iter::empty(),
+                    1.0,
+                );
+                let ground = ray.get_point(
+                    ray.intersect_plane(Vec3::ZERO, InfinitePlane3d::default())
+                        .unwrap(),
+                );
+                assert_eq!(
+                    pick_live_object_body(&frame, true, &surface, &ray, ground)
+                        .unwrap()
+                        .1,
+                    front
+                );
+                assert_eq!(
+                    pick_live_food(&frame, true, &surface, &ray, ground)
+                        .unwrap()
+                        .1,
+                    front
+                );
+            }
+        }
+    }
+    #[test]
+    fn picking_compares_creature_and_food_surfaces_with_their_existing_radii() {
+        for terrain_bound in [false, true] {
+            for reverse in [false, true] {
+                let builder = alife_world::HeadlessScenarioBuilder::new(4285);
+                let world = if reverse {
+                    builder.food("food", Vec3f::new(0.0, 0.6, 0.5), 0.25).agent(
+                        "walker",
+                        OrganismId(11),
+                        Vec3f::new(0.03, 0.0, 0.5),
+                    )
+                } else {
+                    builder
+                        .agent("walker", OrganismId(11), Vec3f::new(0.03, 0.0, 0.5))
+                        .food("food", Vec3f::new(0.0, 0.6, 0.5), 0.25)
+                }
+                .build()
+                .unwrap();
+                let frame = LiveBrainPresentationFrame::try_new(
+                    Vec::new(),
+                    world.tick(),
+                    world.object_snapshots(),
+                )
+                .unwrap();
+                let surface = surface_with_height(Some(0.0));
+                let ray = bevy::math::Ray3d::new(Vec3::new(-2.0, 0.9, 0.5), bevy::math::Dir3::X);
+                let hit = pick_live_object_body(
+                    &frame,
+                    terrain_bound,
+                    &surface,
+                    &ray,
+                    Vec3::new(4.0, 0.0, 0.5),
+                )
+                .unwrap();
+                assert_eq!(hit.1, world.entity_id("walker").unwrap());
+                assert_eq!(hit.2, WorldObjectKind::Agent);
+                assert_eq!(
+                    pick_live_food(
+                        &frame,
+                        terrain_bound,
+                        &surface,
+                        &ray,
+                        Vec3::new(4.0, 0.0, 0.5)
+                    )
+                    .unwrap()
+                    .1,
+                    world.entity_id("food").unwrap()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn picking_surface_ties_use_stable_ids_and_inside_hits_start_at_zero() {
+        let world = alife_world::HeadlessScenarioBuilder::new(4282)
+            .food("first", Vec3f::ZERO, 0.25)
+            .food("second", Vec3f::ZERO, 0.25)
+            .build()
+            .unwrap();
+        let expected = world.entity_id("first").unwrap();
+        let surface =
+            creature_grounding::RenderedTerrainSurface::from_meshes(std::iter::empty(), 1.0);
+        for reverse in [false, true] {
+            let mut objects = world.object_snapshots();
+            for object in &mut objects {
+                object.grounded_physical.shape[1] = 0.50;
+            }
+            if reverse {
+                objects.reverse();
+            }
+            let frame =
+                LiveBrainPresentationFrame::try_new(Vec::new(), world.tick(), objects).unwrap();
+            for origin_x in [-2.0, 0.0] {
+                let ray = bevy::math::Ray3d::new(
+                    Vec3::new(
+                        origin_x,
+                        keepsake_lift(frame.object(expected).unwrap()),
+                        0.0,
+                    ),
+                    bevy::math::Dir3::X,
+                );
+                let ground = Vec3::new(4.0, 0.0, 0.0);
+                let body = pick_live_object_body(&frame, true, &surface, &ray, ground).unwrap();
+                let food = pick_live_food(&frame, true, &surface, &ray, ground).unwrap();
+                assert_eq!(body.1, expected);
+                assert_eq!(food.1, expected);
+                assert_eq!(body.0, food.0);
+                let depth = if origin_x == 0.0 {
+                    0.0
+                } else {
+                    2.0 - f64::from(0.42_f32)
+                };
+                assert!((food.0 - depth).abs() < 1e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn picking_retains_rounding_only_tangencies_at_the_closest_point() {
+        let world = alife_world::HeadlessScenarioBuilder::new(4283)
+            .food("tangent", Vec3f::new(0.00042, 0.0, 0.41999978), 0.25)
+            .build()
+            .unwrap();
+        let frame =
+            LiveBrainPresentationFrame::try_new(Vec::new(), world.tick(), world.object_snapshots())
+                .unwrap();
+        let surface =
+            creature_grounding::RenderedTerrainSurface::from_meshes(std::iter::empty(), 1.0);
+        let center = care_object_center(frame.objects().next().unwrap(), true, &surface);
+        let ray = bevy::math::Ray3d::new(Vec3::new(0.0, 2.0, 0.0), bevy::math::Dir3::NEG_Y);
+        let along = (center - ray.origin).dot(*ray.direction);
+        assert!(ray.get_point(along).distance_squared(center) <= 0.42_f32.powi(2));
+        assert!(
+            f64::from(center.x).powi(2) + f64::from(center.z).powi(2) > f64::from(0.42_f32).powi(2)
+        );
+        let body = pick_live_object_body(&frame, true, &surface, &ray, Vec3::ZERO).unwrap();
+        let food = pick_live_food(&frame, true, &surface, &ray, Vec3::ZERO).unwrap();
+        assert_eq!(body.1, world.entity_id("tangent").unwrap());
+        assert_eq!(food.1, body.1);
+        assert!((food.0 - (2.0 - f64::from(center.y))).abs() < 1e-12);
+        assert_eq!(body.0, food.0);
+    }
+
+    #[test]
+    fn picking_keeps_existing_miss_behind_and_ground_range_admission() {
+        let world = alife_world::HeadlessScenarioBuilder::new(4284)
+            .food("food", Vec3f::ZERO, 0.25)
+            .build()
+            .unwrap();
+        let frame =
+            LiveBrainPresentationFrame::try_new(Vec::new(), world.tick(), world.object_snapshots())
+                .unwrap();
+        let surface =
+            creature_grounding::RenderedTerrainSurface::from_meshes(std::iter::empty(), 1.0);
+        for (origin, ground) in [
+            (Vec3::new(-2.0, 2.0, 0.0), Vec3::new(4.0, 0.0, 0.0)),
+            (Vec3::new(1.0, 0.3, 0.0), Vec3::new(4.0, 0.0, 0.0)),
+            (Vec3::new(-2.0, 0.3, 0.0), Vec3::new(-1.9, 0.3, 0.0)),
+        ] {
+            let ray = bevy::math::Ray3d::new(origin, bevy::math::Dir3::X);
+            assert!(pick_live_object_body(&frame, true, &surface, &ray, ground).is_none());
+            assert!(pick_live_food(&frame, true, &surface, &ray, ground).is_none());
+        }
+    }
 
     #[test]
     fn care_feedback_projection_tracks_placement_and_consumption_without_advancing_time() {
@@ -194,15 +531,24 @@ mod tests {
                 ));
             }
             app.update();
-            let mut query = app
-                .world_mut()
-                .query_filtered::<&Transform, With<LiveCareObject>>();
+            let mut query = app.world_mut().query::<(&LiveCareObject, &Transform)>();
             assert_eq!(query.iter(app.world()).count(), 2);
-            let fruit = query.iter(app.world()).next().unwrap();
+            let mut objects = world.object_snapshots();
+            let apple = objects
+                .iter()
+                .find(|o| o.kind == WorldObjectKind::Food)
+                .unwrap();
+            let (_, fruit) = query
+                .iter(app.world())
+                .find(|(mark, _)| mark.0 == apple.id)
+                .unwrap();
             assert_eq!(fruit.translation.x, 2.5);
             assert_eq!(fruit.translation.z, -3.5);
-            assert!((fruit.translation.y - if highlands { 4.30 } else { 4.74 }).abs() < 1e-5);
-            let mut objects = world.object_snapshots();
+            assert!(
+                (fruit.translation.y - keepsake_lift(apple) - if highlands { 4.0 } else { 4.44 })
+                    .abs()
+                    < 1e-5
+            );
             let toy = objects
                 .iter_mut()
                 .find(|object| object.kind == WorldObjectKind::Ball)
@@ -217,7 +563,7 @@ mod tests {
             app.update();
             assert!(query
                 .iter(app.world())
-                .any(|transform| transform.translation.x == 4.5));
+                .any(|(_, transform)| transform.translation.x == 4.5));
             objects.iter_mut().for_each(|object| object.consumed = true);
             let consumed =
                 LiveBrainPresentationFrame::try_new(Vec::new(), world.tick(), objects).unwrap();
@@ -256,16 +602,47 @@ mod tests {
     }
 
     #[test]
-    fn care_object_center_preserves_canonical_height_and_uses_only_unbound_surface_lift() {
+    fn loose_keepsakes_sit_on_their_real_authored_sole_and_carried_ones_keep_the_grip() {
+        let world = alife_world::HeadlessScenarioBuilder::new(11)
+            .food("pear", Vec3f::ZERO, 0.25)
+            .toy("rattle", Vec3f::ZERO, true)
+            .toy("table", Vec3f::ZERO, false)
+            .build()
+            .unwrap();
+        for mut body in world.object_snapshots() {
+            let bytes: &[u8] = match body.kind {
+                WorldObjectKind::Food => include_bytes!("../../assets/care/orchard-fruit.glb"),
+                WorldObjectKind::Ball => include_bytes!("../../assets/care/orbital-rattle.glb"),
+                WorldObjectKind::ActivityToy => include_bytes!("../../assets/care/chime-table.glb"),
+                _ => unreachable!(),
+            };
+            let end = 20 + u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+            let json: serde_json::Value = serde_json::from_slice(&bytes[20..end]).unwrap();
+            let position = json["meshes"][0]["primitives"][0]["attributes"]["POSITION"]
+                .as_u64()
+                .unwrap() as usize;
+            let sole = -json["accessors"][position]["min"][1].as_f64().unwrap() as f32;
+            for height_channel in [0.0, 0.45, 1.0] {
+                body.grounded_physical.shape[1] = height_channel;
+                let lift = keepsake_lift(&body);
+                assert!((lift - sole * (0.10 + 0.30 * height_channel)).abs() < 0.00001);
+            }
+            body.carried_by = Some(OrganismId(7));
+            assert_eq!(keepsake_lift(&body), 0.30);
+        }
+    }
+
+    #[test]
+    fn object_origin_preserves_canonical_height_and_uses_only_unbound_surface_lift() {
         let position = Vec3f::new(0.5, 2.0, 0.5);
         for (terrain_bound, surface_height, expected_y) in [
-            (false, Some(0.9), 3.2),
-            (false, None, 2.74),
-            (true, Some(0.9), 2.3),
-            (true, None, 2.3),
+            (false, Some(0.9), 2.9),
+            (false, None, 2.44),
+            (true, Some(0.9), 2.0),
+            (true, None, 2.0),
         ] {
             let surface = surface_with_height(surface_height);
-            let center = care_object_center(position, terrain_bound, &surface);
+            let center = grounded_object_origin(position, terrain_bound, &surface);
             assert_eq!(center.x, position.x);
             assert_eq!(center.z, position.z);
             assert!((center.y - expected_y).abs() < 1e-5);
@@ -318,11 +695,7 @@ mod tests {
                         .resource::<creature_grounding::RenderedTerrainSurface>();
                     assert_eq!(
                         center,
-                        care_object_center(
-                            frame.object(id).unwrap().position,
-                            terrain_bound,
-                            surface
-                        )
+                        care_object_center(frame.object(id).unwrap(), terrain_bound, surface)
                     );
                     let ray = bevy::math::Ray3d::new(center - Vec3::X * 2.0, bevy::math::Dir3::X);
                     let ground_hit = Vec3::new(4.0, 0.0, 0.5);
@@ -340,7 +713,8 @@ mod tests {
                     );
                     if !terrain_bound {
                         // The former primary/contact center was below the visible food.
-                        let wrong = Vec3::new(0.5, y + 0.30, 0.5);
+                        let wrong =
+                            Vec3::new(0.5, y + keepsake_lift(frame.object(id).unwrap()), 0.5);
                         let wrong_ray =
                             bevy::math::Ray3d::new(wrong - Vec3::X * 2.0, bevy::math::Dir3::X);
                         assert!(pick_live_object_body(
@@ -378,7 +752,7 @@ mod tests {
         let id = original[0].id;
         for terrain_bound in [false, true] {
             let surface = surface_with_height(Some(0.9));
-            let center = care_object_center(original[0].position, terrain_bound, &surface);
+            let center = care_object_center(&original[0], terrain_bound, &surface);
             let ray = bevy::math::Ray3d::new(center - Vec3::X * 2.0, bevy::math::Dir3::X);
             let ground_hit = Vec3::new(4.0, 0.0, 0.5);
             for (carried_by, consumed) in [
@@ -421,7 +795,7 @@ mod tests {
         for terrain_bound in [false, true] {
             for height in [Some(0.9), None] {
                 let surface = surface_with_height(height);
-                let center = care_object_center(original[0].position, terrain_bound, &surface);
+                let center = care_object_center(&original[0], terrain_bound, &surface);
                 let ray = bevy::math::Ray3d::new(center - Vec3::X * 2.0, bevy::math::Dir3::X);
                 let ground_hit = Vec3::new(4.0, 0.0, 0.5);
                 for (carried_by, consumed) in
@@ -840,7 +1214,7 @@ mod tests {
             );
             assert_eq!(
                 care_position(&mut apps[1], objects[6].id),
-                Vec3::new(12.0, 2.30, 13.0)
+                Vec3::new(12.0, 2.0 + keepsake_lift(&objects[2]), 13.0)
             );
         }
     }
@@ -924,6 +1298,7 @@ mod tests {
                 .world()
                 .resource::<LiveBrainPresentationFrameResource>()
                 .clone();
+            let mut last_projection = None;
             for x in [3.0, 3.25, 3.5, 3.75, 3.75, 4.0, 4.0] {
                 app.world_mut()
                     .resource_mut::<DisplayedCarrierPositions>()
@@ -940,6 +1315,13 @@ mod tests {
                     app.world().resource::<LiveBrainPresentationFrameResource>(),
                     &authoritative,
                 );
+                let entity = care_entity(&mut app, objects[2].id).unwrap();
+                let transform = app.world().entity(entity).get_ref::<Transform>().unwrap();
+                let changed_at = transform.last_changed();
+                if let Some((last_x, last_changed_at)) = last_projection {
+                    assert_eq!(changed_at != last_changed_at, x != last_x);
+                }
+                last_projection = Some((x, changed_at));
             }
         }
     }
@@ -966,7 +1348,7 @@ mod tests {
         app.update();
         assert_eq!(
             care_position(&mut app, objects[2].id),
-            Vec3::new(7.0, 2.30, 8.0)
+            Vec3::new(7.0, 2.0 + keepsake_lift(&objects[2]), 8.0)
         );
         objects[2].carried_by = Some(OrganismId(22));
         objects[2].position = Vec3f::new(-7.5, 2.0, -9.0);
@@ -1030,7 +1412,7 @@ mod tests {
         assert_ne!(care_entity(&mut app, objects[2].id).unwrap(), old_entity);
         assert_eq!(
             care_position(&mut app, objects[2].id),
-            Vec3::new(12.0, 2.30, 13.0)
+            Vec3::new(12.0, 2.0 + keepsake_lift(&objects[2]), 13.0)
         );
         let removed_id = objects.remove(2).id;
         replace_objects(&mut app, &objects);

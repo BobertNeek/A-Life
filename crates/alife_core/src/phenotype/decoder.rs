@@ -38,6 +38,15 @@ const FACTORIZED_MOTOR_CHANNELS: [MotorChannel; FACTORIZED_MOTOR_CHANNEL_COUNT] 
     MotorChannel::Posture,
 ];
 
+/// Explicit schema2 layout; never reinterpret the legacy two-head L+Manipulation ABI.
+const ORIENTATION_MOTOR_CHANNELS_V2: [MotorChannel; 5] = [
+    MotorChannel::Locomotion,
+    MotorChannel::Orientation,
+    MotorChannel::Manipulation,
+    MotorChannel::Vocal,
+    MotorChannel::Posture,
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct CandidateDecoderFamilyPlan {
     family: CandidateActionFamily,
@@ -222,14 +231,19 @@ impl CandidateDecoderPlan {
         let architecture = phenotype.cognitive_architecture();
         let head_count = usize::from(architecture.motor_head_count());
         let width = architecture.motor_head_width();
+        let channels: &[MotorChannel] = match architecture.motor_layout_schema_version() {
+            1 => &FACTORIZED_MOTOR_CHANNELS,
+            2 | 3 => &ORIENTATION_MOTOR_CHANNELS_V2,
+            _ => return Err(ScaffoldContractError::PhenotypeCompile),
+        };
         if head_count == 0
-            || head_count > FACTORIZED_MOTOR_CHANNEL_COUNT
+            || head_count > channels.len()
             || width == 0
             || u32::from(width) * head_count as u32 > u32::from(self.motor_width)
         {
             return Err(ScaffoldContractError::PhenotypeCompile);
         }
-        Ok(FACTORIZED_MOTOR_CHANNELS[..head_count].to_vec())
+        Ok(channels[..head_count].to_vec())
     }
 
     pub(super) fn try_new(
@@ -261,6 +275,17 @@ impl CandidateDecoderPlan {
     ) -> Result<(), ScaffoldContractError> {
         self.validate_local()?;
         self.factorized_motor_channels(phenotype)?;
+        if let Some(plan) = self.memory_channel {
+            let architecture = phenotype.cognitive_architecture();
+            if plan.max_candidate_gain().to_bits()
+                != architecture.memory_candidate_bound().to_bits()
+                || (plan.schema_version() == 2) != (matches!(architecture.schema_version(), 4 | 5))
+            {
+                return Err(ScaffoldContractError::PhenotypeCompile);
+            }
+        } else if matches!(phenotype.cognitive_architecture().schema_version(), 4 | 5) {
+            return Err(ScaffoldContractError::PhenotypeCompile);
+        }
         let capacity = crate::BrainCapacityClass::supported_for_id(phenotype.brain_class_id())?;
         let execution = capacity.execution();
         let expected_stride = self

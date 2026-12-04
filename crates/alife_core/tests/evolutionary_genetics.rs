@@ -165,6 +165,7 @@ fn seeded_reproduction_is_byte_deterministic_bounded_and_records_both_parents() 
             ..
         } => (lower..=upper).contains(&after),
         MutationRecord::Discrete { before, after, .. } => before != after,
+        MutationRecord::GeneticWeight { before, after, .. } => before != after,
     }));
     one.validate_contract().unwrap();
 }
@@ -196,7 +197,7 @@ fn seeded_discrete_mutation_changes_only_declared_domains_and_records_provenance
         .iter()
         .filter_map(|record| match record {
             MutationRecord::Discrete { chromosome, .. } => Some(*chromosome),
-            MutationRecord::Continuous { .. } => None,
+            MutationRecord::Continuous { .. } | MutationRecord::GeneticWeight { .. } => None,
         })
         .collect::<Vec<_>>();
     for expected in [
@@ -470,10 +471,14 @@ fn homologous_chemistry_and_brain_settings_recombine_and_survive_extreme_mutatio
     use alife_core::{AlleleSide, BiologicalValueProfile};
     let mut mother = early_mammal(0xE10_6101);
     let mut father = early_mammal(0xE10_6102);
-    let legacy_json = serde_json::to_value(&mother).unwrap();
+    // New founders opt into the revised distance birth prior. Exercise the
+    // actual legacy omitted-construction shape separately from those parents.
+    let mut legacy = mother.clone();
+    legacy.brain.construction = Default::default();
+    let legacy_json = serde_json::to_value(&legacy).unwrap();
     assert!(legacy_json["brain"].get("construction").is_none());
     let restored: CreatureGenome = serde_json::from_value(legacy_json).unwrap();
-    assert_eq!(restored.express().unwrap(), mother.express().unwrap());
+    assert_eq!(restored.express().unwrap(), legacy.express().unwrap());
     let profile = BiologicalValueProfile {
         energy: 0.8,
         ..BiologicalValueProfile::default()

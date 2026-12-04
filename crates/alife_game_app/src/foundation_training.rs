@@ -21,10 +21,12 @@ use crate::{FoundationTrainingStep, GpuLiveBrainRuntime};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 mod cohort_replay;
 pub(crate) use cohort_replay::CohortReplayWriter;
+mod replay_worker;
 pub use cohort_replay::{
     inspect_foundation_cohort_replay, FoundationCohortReplayCommit, FoundationCohortReplayLocation,
     FoundationCohortReplayRecovery,
 };
+pub(crate) use replay_worker::FoundationReplayWorker;
 mod comparison_identity;
 pub(crate) mod diagnostics;
 pub use comparison_identity::{
@@ -494,6 +496,7 @@ fn foundation_replay_sequence_with_invariants(
             let mut decoder_inputs = [0.0; 54];
             decoder_inputs[..inputs.len()].copy_from_slice(inputs);
             candidates.push(TrainingReplayCandidate {
+                memory_readout: None,
                 family: candidate.family,
                 decoder_inputs,
                 innate_bias: phenotype
@@ -5343,6 +5346,7 @@ mod held_food_lesson_tests {
                 let mut decoder_inputs = [0.0; 54];
                 decoder_inputs[..24].copy_from_slice(&choice.features.0);
                 let replay = alife_training::TrainingReplayCandidate {
+                    memory_readout: None,
                     family: choice.family,
                     decoder_inputs,
                     innate_bias: 0.0,
@@ -6711,6 +6715,7 @@ mod compact_replay_codec_tests {
             .enumerate()
             .map(
                 |(index, innate_bias)| alife_training::TrainingReplayCandidate {
+                    memory_readout: None,
                     family: alife_core::CandidateActionFamily::Idle,
                     decoder_inputs: std::array::from_fn(|lane| (index * 54 + lane) as f32 / 64.0),
                     innate_bias: *innate_bias,

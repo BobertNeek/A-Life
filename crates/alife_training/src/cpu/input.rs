@@ -17,6 +17,10 @@ pub fn encode_cpu_frame(
     effects.validate_contract()?;
     if effects.source_tick != frame.tick()
         || frame.sensor_profile() != p.sensor_profile()
+        || (!frame.maze_heading2346()
+            && frame.grounded_orientation_repertoire()
+                != (p.sensor_profile() == SensorProfile::GroundedObjectSlotsV1
+                    && p.cognitive_architecture().grounded_orientation_repertoire()))
         || enabled_routes.len() != p.projections().len()
     {
         return Err(invalid());
@@ -38,6 +42,17 @@ pub fn encode_cpu_frame(
         .chain(homeostasis.hormones.to_array())
         .collect::<Vec<_>>();
     let language = frame.sensory().language_prior_neural_lanes();
+    let visible_objects = if frame.sensor_profile() == SensorProfile::GroundedTerrainObjectPortsV2 {
+        Some(
+            alife_core::visible_object_neural::visible_object_neural_lanes(
+                frame.sensor_profile(),
+                frame.grounded_object_slots(),
+            )
+            .map_err(|_| invalid())?,
+        )
+    } else {
+        None
+    };
     let mut encoded = vec![0.; p.neuron_count() as usize];
     for assignment in p.sensor_encoder().assignments() {
         let index = assignment.source_index() as usize;
@@ -51,6 +66,10 @@ pub fn encode_cpu_frame(
             }
             SensorEncoderSourceGroup::HeardLanguage => language.get(index).copied(),
             SensorEncoderSourceGroup::SemanticPrior => language.get(128 + index).copied(),
+            SensorEncoderSourceGroup::VisibleObject => visible_objects
+                .as_ref()
+                .and_then(|v| v.get(index))
+                .map(|v| v * effects.attention_gain),
         }
         .ok_or_else(invalid)?;
         let (min, max) = assignment.clamp_range();
@@ -110,6 +129,7 @@ pub fn encode_cpu_frame(
                 .find(|f| f.family() == c.family)
                 .ok_or_else(invalid)?;
             Ok(TrainingReplayCandidate {
+                memory_readout: None,
                 family: c.family,
                 decoder_inputs: inputs,
                 innate_bias: family.innate_contribution(homeostasis.drives, c.features),
@@ -272,6 +292,16 @@ pub fn decode_cpu_speech(
     let source = p.candidate_decoder().motor_start() as usize + 128;
     let target = source + 32;
     let ids=p.synapses().iter().enumerate().filter(|(_,s)|matches!(s.kind(),CompiledSynapseKind::Decoder(c) if c.head()==DecoderHeadKind::SpeechPayload)).collect::<Vec<_>>();
+    if p.speech_decoder().is_none() {
+        // Nano has no speech-payload head. Match the native decoder's empty
+        // receipt, preserving the selected vocal action so the world records
+        // its ordinary missing-payload failure instead of inventing tokens.
+        return if ids.is_empty() {
+            Ok(None)
+        } else {
+            Err(invalid())
+        };
+    }
     if ids.len() != 1024 {
         return Err(invalid());
     }

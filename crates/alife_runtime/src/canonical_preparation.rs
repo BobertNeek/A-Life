@@ -2,7 +2,7 @@
 //! Processor placement never changes organism, memory or biochemical ownership.
 use alife_core::predictive::GroundedSuccessorPredictor;
 use alife_core::*;
-use alife_world::{grounded_peripheral_summaries, HeadlessWorld};
+use alife_world::{grounded_peripheral_summaries, GroundedCandidateBinding, HeadlessWorld};
 use std::collections::BTreeMap;
 pub fn cognitive_memory_context_for_recall(
     organism_id: OrganismId,
@@ -154,6 +154,106 @@ pub fn apply_predecision_attention_evidence(
     Ok(())
 }
 
+/// Integrate world-bound opportunities before the existing deterministic routing.
+/// Synthetic/unbound drafts retain the original routing-only behavior.
+/// Explicit active-opportunity overlay; legacy routing remains byte-equivalent.
+fn route_observed_focal_candidates_with_active(
+    draft: &PerceptionFrameDraft,
+    attention: &AttentionFrame,
+    binding: Option<&GroundedCandidateBinding>,
+) -> Result<
+    (
+        PerceptionFrameDraft,
+        Option<alife_world::ActiveApproachOpportunityReceipt>,
+    ),
+    ScaffoldContractError,
+> {
+    if let Some(binding) = binding.filter(|b| b.active_approach_enabled()) {
+        attention.validate_contract()?;
+        if attention.organism_id != draft.organism_id() || attention.world_tick != draft.tick() {
+            return Err(ScaffoldContractError::InvalidPerceptionFrame);
+        }
+        let focal = attention.focal_targets.first().and_then(|i| {
+            if let StableFocusIdentity::TrackedObject(id) = i {
+                Some(*id)
+            } else {
+                None
+            }
+        });
+        let charged = draft
+            .candidate_opportunity_coverage()
+            .map_or(0, |r| r.work_units());
+        let (candidates, coverage, proof) =
+            binding.candidates_for_focus_with_active_opportunity(draft, focal, charged)?;
+        let observed = match coverage {
+            Some(receipt) => draft
+                .clone()
+                .with_candidates_and_opportunity_coverage(candidates, receipt)?,
+            None => draft.clone().with_candidates(candidates)?,
+        };
+        return Ok((route_focal_candidates(&observed, attention)?, Some(proof)));
+    }
+    Ok((
+        route_observed_focal_candidates(draft, attention, binding)?,
+        None,
+    ))
+}
+
+pub fn route_observed_focal_candidates(
+    draft: &PerceptionFrameDraft,
+    attention: &AttentionFrame,
+    binding: Option<&GroundedCandidateBinding>,
+) -> Result<PerceptionFrameDraft, ScaffoldContractError> {
+    attention.validate_contract()?;
+    if attention.organism_id != draft.organism_id() || attention.world_tick != draft.tick() {
+        return Err(ScaffoldContractError::InvalidDecisionEvidence);
+    }
+    if let Some(binding) = binding.filter(|binding| binding.coverage_plan().is_some()) {
+        let focal = attention.focal_targets.first().and_then(|identity| {
+            if let StableFocusIdentity::TrackedObject(id) = identity {
+                Some(*id)
+            } else {
+                None
+            }
+        });
+        let initial_work = draft
+            .candidate_opportunity_coverage()
+            .map_or(0, |r| r.work_units());
+        let (candidates, receipt) =
+            binding.candidates_for_focus_with_coverage(draft, focal, initial_work)?;
+        let observed = match receipt {
+            Some(receipt) => draft
+                .clone()
+                .with_candidates_and_opportunity_coverage(candidates, receipt)?,
+            None => draft.clone().with_candidates(candidates)?,
+        };
+        return route_focal_candidates(&observed, attention);
+    }
+    let Some(StableFocusIdentity::TrackedObject(focal_object)) = attention.focal_targets.first()
+    else {
+        return route_focal_candidates(draft, attention);
+    };
+    let Some(slot) = draft
+        .grounded_object_slots()
+        .iter()
+        .find(|slot| slot.tracked_object_id == *focal_object)
+    else {
+        return route_focal_candidates(draft, attention);
+    };
+    // The usual admitted-focus path keeps its original candidates and cost.
+    if draft.candidates().iter().any(|candidate| {
+        candidate.observation == CandidateObservationRef::ObjectSlot(slot.slot_index)
+    }) {
+        return route_focal_candidates(draft, attention);
+    }
+    let Some(binding) = binding else {
+        return route_focal_candidates(draft, attention);
+    };
+    let candidates = binding.candidates_for_focus(draft, Some(*focal_object))?;
+    let observed = draft.clone().with_candidates(candidates)?;
+    route_focal_candidates(&observed, attention)
+}
+
 pub fn route_focal_candidates(
     draft: &PerceptionFrameDraft,
     attention: &AttentionFrame,
@@ -188,17 +288,7 @@ pub fn route_focal_candidates(
             u16::try_from(index).map_err(|_| ScaffoldContractError::InvalidActionCandidate)?;
     }
 
-    PerceptionFrameDraft::new(
-        draft.organism_id(),
-        draft.tick(),
-        draft.sensor_profile(),
-        draft.sensory().clone(),
-        draft.body(),
-        *draft.homeostasis(),
-        candidates,
-        draft.profile_provenance(),
-        draft.grounded_object_slots().to_vec(),
-    )
+    draft.clone().with_candidates(candidates)
 }
 
 pub fn cognitive_context_with_attention(
@@ -492,12 +582,12 @@ pub fn grounded_successor_state(
         .entity(world_entity_id)
         .ok_or(ScaffoldContractError::InvalidId)?;
     let velocity = match profile {
-        SensorProfile::GroundedObjectSlotsV1 | SensorProfile::GroundedTerrainVisionV1 => {
-            object.grounded_physical.velocity
-        }
+        SensorProfile::GroundedObjectSlotsV1
+        | SensorProfile::GroundedTerrainVisionV1
+        | SensorProfile::GroundedTerrainObjectPortsV2 => object.grounded_physical.velocity,
         SensorProfile::PrivilegedAffordanceV1 => Vec3f::ZERO,
     };
-    let position = if profile == SensorProfile::GroundedTerrainVisionV1 {
+    let position = if profile.has_terrain_vision() {
         Vec3f::ZERO
     } else {
         object.position
@@ -569,6 +659,7 @@ pub fn sleep_consolidation_config_for(
 #[derive(Debug, Clone)]
 pub struct CanonicalPreparationInput {
     pub draft: PerceptionFrameDraft,
+    pub candidate_binding: Option<GroundedCandidateBinding>,
     pub sequence_id: ExperienceSequenceId,
     pub homeostasis: HomeostaticSnapshot,
     pub hysteresis: HysteresisState,
@@ -578,8 +669,13 @@ pub struct CanonicalPreparationInput {
 }
 #[derive(Debug, PartialEq)]
 pub struct CanonicalPreparedFrame {
+    pub active_approach_opportunity: Option<alife_world::ActiveApproachOpportunityReceipt>,
     pub frame: PerceptionFrame,
     pub memory_recall: FinalizedMemoryRecall,
+    pub joint_comparison_sources: Option<Vec<alife_core::memory::JointMembershipSourceV1>>,
+    /// Ordinary component basis finalized against its own context, not the joint frame.
+    pub joint_ordinary_success2275: Option<(PerceptionFrame, FinalizedMemoryRecall)>,
+    pub joint_ingest_outcome_basis2286: Option<OrdinaryIngestOutcomeBasis2286>,
 }
 pub struct CanonicalPreparationOutcome {
     pub result: Result<CanonicalPreparedFrame, ScaffoldContractError>,
@@ -647,6 +743,163 @@ pub fn prepare_canonical_frame(
     topology: &TopologySidecar,
     predictor: &GroundedSuccessorPredictor,
     measure: bool,
+) -> CanonicalPreparationOutcome {
+    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 0)
+}
+
+/// Research annotation of the existing routed recall, without another query or
+/// a bank export. This does not enable a GPU readout or change encoded lanes.
+pub fn prepare_canonical_frame_with_family_sources(
+    input: &CanonicalPreparationInput,
+    memory: &MemorySidecarState,
+    topology: &TopologySidecar,
+    predictor: &GroundedSuccessorPredictor,
+    measure: bool,
+) -> CanonicalPreparationOutcome {
+    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, true, 0)
+}
+
+/// Explicit CPU research preparation. First-pass attention remains ordinary;
+/// routed candidate family recall uses joint-observed membership, not isolated
+/// action effects. The caller must admit and charge the additional work.
+pub fn prepare_canonical_frame_with_joint_membership(
+    input: &CanonicalPreparationInput,
+    memory: &MemorySidecarState,
+    topology: &TopologySidecar,
+    predictor: &GroundedSuccessorPredictor,
+    measure: bool,
+) -> CanonicalPreparationOutcome {
+    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 1)
+}
+
+/// Equal-work CPU research comparison, applied family route.
+pub fn prepare_canonical_frame_joint_applied(
+    input: &CanonicalPreparationInput,
+    memory: &MemorySidecarState,
+    topology: &TopologySidecar,
+    predictor: &GroundedSuccessorPredictor,
+    measure: bool,
+) -> CanonicalPreparationOutcome {
+    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 2)
+}
+
+/// Equal-work CPU research comparison, withheld family route.
+pub fn prepare_canonical_frame_joint_withheld(
+    input: &CanonicalPreparationInput,
+    memory: &MemorySidecarState,
+    topology: &TopologySidecar,
+    predictor: &GroundedSuccessorPredictor,
+    measure: bool,
+) -> CanonicalPreparationOutcome {
+    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 3)
+}
+
+/// Fresh Contact-only CPU candidate, same all-family query and comparison tariff.
+pub fn prepare_canonical_frame_joint_contact_applied2266(
+    input: &CanonicalPreparationInput,
+    memory: &MemorySidecarState,
+    topology: &TopologySidecar,
+    predictor: &GroundedSuccessorPredictor,
+    measure: bool,
+) -> CanonicalPreparationOutcome {
+    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 4)
+}
+
+/// Cost-matched Contact-only candidate control, all readout replacement withheld.
+pub fn prepare_canonical_frame_joint_contact_withheld2266(
+    input: &CanonicalPreparationInput,
+    memory: &MemorySidecarState,
+    topology: &TopologySidecar,
+    predictor: &GroundedSuccessorPredictor,
+    measure: bool,
+) -> CanonicalPreparationOutcome {
+    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 5)
+}
+
+/// Fresh Contact-only CPU candidate, Contact-only membership queries.
+pub fn prepare_canonical_frame_joint_contact_query_applied2273(
+    input: &CanonicalPreparationInput,
+    memory: &MemorySidecarState,
+    topology: &TopologySidecar,
+    predictor: &GroundedSuccessorPredictor,
+    measure: bool,
+) -> CanonicalPreparationOutcome {
+    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 6)
+}
+
+/// Cost-matched Contact-only candidate control, Contact queries with replacement withheld.
+pub fn prepare_canonical_frame_joint_contact_query_withheld2273(
+    input: &CanonicalPreparationInput,
+    memory: &MemorySidecarState,
+    topology: &TopologySidecar,
+    predictor: &GroundedSuccessorPredictor,
+    measure: bool,
+) -> CanonicalPreparationOutcome {
+    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 7)
+}
+
+/// Full-query Contact application with an independent ordinary success basis.
+/// Applied/withheld CPU projection consumes precisely the same preparation.
+pub fn prepare_canonical_frame_joint_contact_success2275(
+    input: &CanonicalPreparationInput,
+    memory: &MemorySidecarState,
+    topology: &TopologySidecar,
+    predictor: &GroundedSuccessorPredictor,
+    measure: bool,
+) -> CanonicalPreparationOutcome {
+    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 8)
+}
+
+/// Full-query all-but-Ingest applied/withheld route, without success projection.
+pub fn prepare_canonical_frame_joint_non_ingest_applied2278(
+    input: &CanonicalPreparationInput,
+    memory: &MemorySidecarState,
+    topology: &TopologySidecar,
+    predictor: &GroundedSuccessorPredictor,
+    measure: bool,
+) -> CanonicalPreparationOutcome {
+    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 10)
+}
+pub fn prepare_canonical_frame_joint_non_ingest_withheld2278(
+    input: &CanonicalPreparationInput,
+    memory: &MemorySidecarState,
+    topology: &TopologySidecar,
+    predictor: &GroundedSuccessorPredictor,
+    measure: bool,
+) -> CanonicalPreparationOutcome {
+    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 11)
+}
+
+/// Full global joint context with bounded ordinary Ingest outcome evidence.
+pub fn prepare_canonical_frame_joint_ingest_outcome2286(
+    input: &CanonicalPreparationInput,
+    memory: &MemorySidecarState,
+    topology: &TopologySidecar,
+    predictor: &GroundedSuccessorPredictor,
+    measure: bool,
+) -> CanonicalPreparationOutcome {
+    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 12)
+}
+
+/// Direct global lookup with fresh work identity.
+pub fn prepare_canonical_frame_joint_ingest_direct2295(
+    input: &CanonicalPreparationInput,
+    memory: &MemorySidecarState,
+    topology: &TopologySidecar,
+    predictor: &GroundedSuccessorPredictor,
+    measure: bool,
+) -> CanonicalPreparationOutcome {
+    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 14)
+}
+
+fn prepare_canonical_frame_impl(
+    input: &CanonicalPreparationInput,
+    memory: &MemorySidecarState,
+    topology: &TopologySidecar,
+    predictor: &GroundedSuccessorPredictor,
+    measure: bool,
+    family_sources: bool,
+    joint_membership: u8,
 ) -> CanonicalPreparationOutcome {
     let draft = &input.draft;
     let receptor_effects = input.receptor_effects;
@@ -732,7 +985,12 @@ pub fn prepare_canonical_frame(
         )?;
         hysteresis = Some(attention.hysteresis);
         preparation_stage = "focal routing";
-        let routed_draft = route_focal_candidates(draft, &attention)?;
+        let (routed_draft, active_approach_opportunity) =
+            route_observed_focal_candidates_with_active(
+                draft,
+                &attention,
+                input.candidate_binding.as_ref(),
+            )?;
         let novelty = selected_focal_novelty(&attention);
         let routed_draft = routed_draft.with_remembered_novelty(novelty)?;
         timing.attention_context_wall_ns = timing
@@ -741,7 +999,60 @@ pub fn prepare_canonical_frame(
         let topology_concept_started = measure.then(std::time::Instant::now);
         preparation_stage = "routed recall";
         let leaf_started = measure.then(std::time::Instant::now);
-        let routed_recall = memory.recall_frame(&routed_draft)?;
+        let mut joint_comparison_sources = None;
+        let mut joint_ordinary_success2275 = None;
+        let mut joint_ingest_outcome_basis2286 = None;
+        let routed_recall = if joint_membership == 14 {
+            let (joint, sources, basis) =
+                memory.recall_frame_joint_ingest_direct2295(&routed_draft)?;
+            joint_ingest_outcome_basis2286 = Some(basis);
+            joint_comparison_sources = Some(sources);
+            joint
+        } else if joint_membership == 12 {
+            let (joint, sources, basis) =
+                memory.recall_frame_joint_ingest_outcome_basis2286(&routed_draft)?;
+            joint_ingest_outcome_basis2286 = Some(basis);
+            joint_comparison_sources = Some(sources);
+            joint
+        } else if matches!(joint_membership, 10 | 11) {
+            let (p, sources) = memory.recall_frame_joint_non_ingest_comparison2278(
+                &routed_draft,
+                joint_membership == 10,
+            )?;
+            joint_comparison_sources = Some(sources);
+            p
+        } else if joint_membership == 8 {
+            let (joint, sources, ordinary) =
+                memory.recall_frame_joint_contact_success_basis2275(&routed_draft)?;
+            let (ordinary_frame, ordinary) = ordinary.finalize(routed_draft.clone())?;
+            ordinary.validate_for_frame(&ordinary_frame)?;
+            joint_ordinary_success2275 = Some((ordinary_frame, ordinary));
+            joint_comparison_sources = Some(sources);
+            joint
+        } else if matches!(joint_membership, 6 | 7) {
+            let (p, sources) = memory.recall_frame_joint_contact_query_comparison2273(
+                &routed_draft,
+                joint_membership == 6,
+            )?;
+            joint_comparison_sources = Some(sources);
+            p
+        } else if matches!(joint_membership, 4 | 5) {
+            let (p, sources) = memory
+                .recall_frame_joint_contact_comparison2266(&routed_draft, joint_membership == 4)?;
+            joint_comparison_sources = Some(sources);
+            p
+        } else if joint_membership >= 2 {
+            let (recall, sources) =
+                memory.recall_frame_joint_comparison(&routed_draft, joint_membership == 2)?;
+            joint_comparison_sources = Some(sources);
+            recall
+        } else if joint_membership == 1 {
+            memory.recall_frame_with_joint_membership(&routed_draft)?
+        } else if family_sources {
+            memory.recall_frame_with_family_sources(&routed_draft)?
+        } else {
+            memory.recall_frame(&routed_draft)?
+        };
         let routed_recall_ns = leaf_started.map_or(0, elapsed_ns);
         let leaf_started = measure.then(std::time::Instant::now);
         let mut cognitive_context = cognitive_memory_context_for_recall(
@@ -786,8 +1097,12 @@ pub fn prepare_canonical_frame(
             .saturating_add(topology_concept_started.map_or(0, elapsed_ns));
 
         Ok(CanonicalPreparedFrame {
+            active_approach_opportunity,
             frame,
             memory_recall,
+            joint_comparison_sources,
+            joint_ordinary_success2275,
+            joint_ingest_outcome_basis2286,
         })
     })();
     CanonicalPreparationOutcome {

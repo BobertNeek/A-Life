@@ -111,6 +111,28 @@ impl Validate for OrganPhysiology {
 }
 
 impl BodyState {
+    fn inherited_repair_capacity(phenotype: &CreaturePhenotype) -> f32 {
+        clamp01(0.35 + 0.55 * phenotype.body.injury_resistance)
+    }
+
+    fn age_organs(&mut self, wear: f32) {
+        if wear <= 0.0 {
+            return;
+        }
+        for organ in &mut self.organs {
+            let load = 0.75
+                + 2.0 * organ.energetic_cost
+                + 0.35 * (1.0 - organ.energy)
+                + 0.4 * organ.temperature_stress
+                + 0.3 * organ.damage;
+            let loss = wear * load;
+            organ.integrity = clamp01(organ.integrity - loss);
+            organ.damage = clamp01(organ.damage + loss);
+            organ.repair_capacity = clamp01(organ.repair_capacity - 0.65 * loss);
+        }
+        self.refresh_compatibility_projections();
+    }
+
     fn baseline(phenotype: &CreaturePhenotype) -> Self {
         let energy = clamp01(0.50 + 0.50 * phenotype.body.metabolic_efficiency);
         let organs = OrganKind::ALL.map(|kind| OrganPhysiology {
@@ -119,7 +141,7 @@ impl BodyState {
             integrity: 1.0,
             damage: 0.0,
             temperature_stress: 0.0,
-            repair_capacity: clamp01(0.35 + 0.55 * phenotype.body.injury_resistance),
+            repair_capacity: Self::inherited_repair_capacity(phenotype),
             cadence_ticks: match kind {
                 OrganKind::NeuralSupport | OrganKind::Circulatory => 1,
                 OrganKind::Locomotor | OrganKind::Thermoregulatory => 6,
@@ -159,15 +181,38 @@ impl BodyState {
         energy_use: Option<f32>,
         repair_signal: Option<f32>,
         sleep_metabolic_rate: f32,
+        thermal_balance: ThermalBalanceCandidate,
     ) -> Self {
         let injury_gain = event.damage * (1.0 - phenotype.body.injury_resistance);
         let turnover = phenotype.body.metabolic_turnover;
+        let digestion = self.organ(OrganKind::Digestive).integrity;
         let recovery = event.sleep_recovery * turnover;
-        let temperature_stress = clamp01(
-            self.temperature_stress
-                + event.temperature_stress * (1.0 - phenotype.body.temperature_tolerance)
-                - recovery * 0.20,
-        );
+        let temperature_stress = if !thermal_balance.suppress_sleep_thermal_relief
+            && thermal_balance.passive_relief == 0.0
+        {
+            // Keep the literal legacy arithmetic path, including signed zero.
+            clamp01(
+                self.temperature_stress
+                    + event.temperature_stress * (1.0 - phenotype.body.temperature_tolerance)
+                    - recovery * 0.20,
+            )
+        } else if thermal_balance.suppress_sleep_thermal_relief {
+            // Candidate V2: continued measured external exposure is not erased
+            // by the inherited sleep-cooling shortcut. Every other sleep effect
+            // still uses `recovery` and the unmodified event below.
+            clamp01(
+                self.temperature_stress
+                    + event.temperature_stress * (1.0 - phenotype.body.temperature_tolerance)
+                    - thermal_balance.passive_relief,
+            )
+        } else {
+            clamp01(
+                self.temperature_stress
+                    + event.temperature_stress * (1.0 - phenotype.body.temperature_tolerance)
+                    - recovery * 0.20
+                    - thermal_balance.passive_relief,
+            )
+        };
         let mut organs = self.organs;
         for organ in &mut organs {
             let local_damage = match organ.kind {
@@ -220,7 +265,8 @@ impl BodyState {
                 * turnover
                 * sleep_metabolic_rate;
             // Sleep is not nutrition, including for genomes without repair receptors.
-            organ.energy = clamp01(organ.energy + event_share + nutrition_gain - periodic_upkeep);
+            organ.energy =
+                clamp01(organ.energy + event_share + nutrition_gain * digestion - periodic_upkeep);
             if can_repair {
                 // Both chemical and legacy repair pay from local reserve.
                 let repair = repair_signal.map_or(recovery * organ.repair_capacity, |signal| {
@@ -390,6 +436,54 @@ impl Validate for BodyState {
     }
 }
 
+/// Nonpersistent research input to one biological interval. Amounts are already
+/// integrated over the actual interval, never multiplied by command duration.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ThermalBalanceCandidate {
+    pub passive_relief: f32,
+    /// Set only for positive explicitly configured external contact exposure.
+    /// Does not suppress sleep's fatigue, ATP, repair, or metabolic effects.
+    pub suppress_sleep_thermal_relief: bool,
+}
+
+/// Ephemeral V1 research body event, deliberately outside the legacy wire ABI.
+/// It carries no energy, food, reward or sleep dose. The inherited emitter owns
+/// its biochemical effect; ordinary biology entry points always supply NONE.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AwakeRestEventV1 {
+    dose: f32,
+}
+
+impl AwakeRestEventV1 {
+    pub const NONE: Self = Self { dose: 0.0 };
+
+    /// World-measured, integrated dose for one authorized biological interval.
+    pub fn new(dose: f32) -> Result<Self, ScaffoldContractError> {
+        validate_unit_values(&[dose])?;
+        Ok(Self { dose })
+    }
+
+    pub fn dose(self) -> f32 {
+        self.dose
+    }
+
+    pub(crate) fn validate_for(
+        self,
+        event: BodyEventDelta,
+        phenotype: &crate::BiochemicalPhenotype,
+    ) -> Result<(), ScaffoldContractError> {
+        validate_unit_values(&[self.dose])?;
+        if self.dose > 0.0
+            && (event.sleep_recovery != 0.0
+                || event.damage != 0.0
+                || !phenotype.supports_awake_rest_recovery_v1())
+        {
+            return Err(ScaffoldContractError::InvalidDecisionEvidence);
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct BodyEventDelta {
     pub energy: f32,
@@ -399,6 +493,9 @@ pub struct BodyEventDelta {
     pub social_contact: f32,
     #[serde(default, skip_serializing_if = "is_zero_player_reward")]
     pub player_reward: f32,
+    /// One-shot social disapproval, not injury or absence of reward.
+    #[serde(default, skip_serializing_if = "is_zero_player_reward")]
+    pub social_disapproval_v1: f32,
     #[serde(default, skip_serializing_if = "is_zero_player_reward")]
     pub play_stimulation: f32,
     #[serde(default, skip_serializing_if = "is_zero_player_reward")]
@@ -418,6 +515,7 @@ impl BodyEventDelta {
             nutrition: 0.0,
             social_contact: 0.0,
             player_reward: 0.0,
+            social_disapproval_v1: 0.0,
             play_stimulation: 0.0,
             perceived_novelty: 0.0,
             investigation: 0.0,
@@ -436,6 +534,7 @@ impl Validate for BodyEventDelta {
             self.nutrition,
             self.social_contact,
             self.player_reward,
+            self.social_disapproval_v1,
             self.play_stimulation,
             self.perceived_novelty,
             self.investigation,
@@ -462,27 +561,44 @@ impl PassiveBodyUpkeepPolicy {
     pub const EFFICIENCY_LOAD_BASE: f32 = 1.10;
     pub const EFFICIENCY_LOAD_SPAN: f32 = 0.20;
 
+    pub fn reference_lifespan_ticks(phenotype: &CreaturePhenotype) -> u64 {
+        let minutes = 10.0 + 50.0 * f64::from(phenotype.body.lifespan_scale.clamp(0.0, 1.0));
+        rounded_ticks(minutes * 60.0 * f64::from(crate::WORLD_TICKS_PER_SECOND))
+    }
+
+    /// Integral of an increasing adult wear rate over the elapsed biological age.
+    /// A saved old creature accumulates only the wear experienced since that save.
+    fn senescence_dose(previous: Tick, next: Tick, phenotype: &CreaturePhenotype) -> f32 {
+        let reference = Self::reference_lifespan_ticks(phenotype) as f64;
+        let onset = reference * 0.25;
+        if next.raw() as f64 <= onset {
+            return 0.0;
+        }
+        let start = (previous.raw() as f64 - onset).max(0.0);
+        let end = (next.raw() as f64 - onset).max(0.0);
+        ((end - start) * (end + start) / (reference - onset).powi(2)) as f32
+    }
+
+    pub fn body_has_failed(body: &BodyState) -> bool {
+        body.health <= 0.0 || body.energy <= 0.0
+    }
+
+    /// Compatibility for callers that previously queried a hard maximum.
     pub fn maximum_lifespan_ticks(phenotype: &CreaturePhenotype) -> u64 {
-        rounded_ticks(
-            f64::from(Self::REFERENCE_LIFETIME_TICKS)
-                * f64::from(Self::ADULT_LIFETIME_BASE_MULTIPLIER + phenotype.body.lifespan_scale),
-        )
+        Self::reference_lifespan_ticks(phenotype)
     }
 
-    pub fn is_terminal(body: &BodyState, age_ticks: u64, phenotype: &CreaturePhenotype) -> bool {
-        Self::is_terminal_with_age_death(body, age_ticks, phenotype, true)
+    pub fn is_terminal(body: &BodyState, _age_ticks: u64, _phenotype: &CreaturePhenotype) -> bool {
+        Self::body_has_failed(body)
     }
 
-    /// The development override affects only the age threshold, never physiology.
     pub fn is_terminal_with_age_death(
         body: &BodyState,
-        age_ticks: u64,
-        phenotype: &CreaturePhenotype,
-        age_death_enabled: bool,
+        _age_ticks: u64,
+        _phenotype: &CreaturePhenotype,
+        _enabled: bool,
     ) -> bool {
-        body.health <= 0.0
-            || body.energy <= 0.0
-            || (age_death_enabled && age_ticks >= Self::maximum_lifespan_ticks(phenotype))
+        Self::body_has_failed(body)
     }
 
     pub fn body_load(phenotype: &CreaturePhenotype) -> f32 {
@@ -493,12 +609,15 @@ impl PassiveBodyUpkeepPolicy {
 
     pub fn reserve_horizon_ticks(phenotype: &CreaturePhenotype) -> u64 {
         let reference_ticks = f64::from(Self::REFERENCE_LIFETIME_TICKS);
-        let maximum_lifespan_ticks = Self::maximum_lifespan_ticks(phenotype) as f64;
+        // Food reserve and maturation use their own metabolic timescale.
+        let reserve_reference = rounded_ticks(
+            reference_ticks
+                * f64::from(Self::ADULT_LIFETIME_BASE_MULTIPLIER + phenotype.body.lifespan_scale),
+        ) as f64;
         let body_load = f64::from(Self::body_load(phenotype).max(f32::EPSILON));
         rounded_ticks(
-            (f64::from(Self::MATURATION_RESERVE_BUFFER) * reference_ticks).max(
-                f64::from(Self::NO_FOOD_RESERVE_FRACTION) * maximum_lifespan_ticks / body_load,
-            ),
+            (f64::from(Self::MATURATION_RESERVE_BUFFER) * reference_ticks)
+                .max(f64::from(Self::NO_FOOD_RESERVE_FRACTION) * reserve_reference / body_load),
         )
     }
 
@@ -792,6 +911,95 @@ impl BiochemistryState {
         neural: Option<&NeuralEmissionFrame>,
         phenotype: &CreaturePhenotype,
     ) -> Result<Self, ScaffoldContractError> {
+        self.advance_with_thermal_relief_candidate(
+            next_tick, next_age, event, neural, phenotype, 0.0,
+        )
+    }
+
+    /// Explicit research input: measured passive thermal-load relief, not sleep,
+    /// nutrition or reward. The ordinary entry points always supply zero.
+    pub fn advance_with_thermal_relief_candidate(
+        &self,
+        next_tick: Tick,
+        next_age: Tick,
+        event: BodyEventDelta,
+        neural: Option<&NeuralEmissionFrame>,
+        phenotype: &CreaturePhenotype,
+        thermal_relief: f32,
+    ) -> Result<Self, ScaffoldContractError> {
+        self.advance_with_thermal_balance_candidate(
+            next_tick,
+            next_age,
+            event,
+            neural,
+            phenotype,
+            ThermalBalanceCandidate {
+                passive_relief: thermal_relief,
+                suppress_sleep_thermal_relief: false,
+            },
+        )
+    }
+
+    /// Candidate V2 explicit thermal balance. Ordinary and V1 entry points keep
+    /// the inherited sleep-cooling term through the wrapper above.
+    pub fn advance_with_thermal_balance_candidate(
+        &self,
+        next_tick: Tick,
+        next_age: Tick,
+        event: BodyEventDelta,
+        neural: Option<&NeuralEmissionFrame>,
+        phenotype: &CreaturePhenotype,
+        thermal_balance: ThermalBalanceCandidate,
+    ) -> Result<Self, ScaffoldContractError> {
+        self.advance_with_body_research_events_v1(
+            next_tick,
+            next_age,
+            event,
+            neural,
+            phenotype,
+            thermal_balance,
+            AwakeRestEventV1::NONE,
+        )
+    }
+
+    /// Additive explicit research input. No persistent switch or phase rewrite.
+    #[allow(clippy::too_many_arguments)]
+    pub fn advance_with_body_research_events_v1(
+        &self,
+        next_tick: Tick,
+        next_age: Tick,
+        event: BodyEventDelta,
+        neural: Option<&NeuralEmissionFrame>,
+        phenotype: &CreaturePhenotype,
+        thermal_balance: ThermalBalanceCandidate,
+        awake_rest: AwakeRestEventV1,
+    ) -> Result<Self, ScaffoldContractError> {
+        self.advance_with_organ_aging(
+            next_tick,
+            next_age,
+            event,
+            neural,
+            phenotype,
+            thermal_balance,
+            awake_rest,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn advance_with_organ_aging(
+        &self,
+        next_tick: Tick,
+        next_age: Tick,
+        event: BodyEventDelta,
+        neural: Option<&NeuralEmissionFrame>,
+        phenotype: &CreaturePhenotype,
+        thermal_balance: ThermalBalanceCandidate,
+        awake_rest: AwakeRestEventV1,
+        age_organs: bool,
+    ) -> Result<Self, ScaffoldContractError> {
+        awake_rest.validate_for(event, &phenotype.chemistry.biochemical)?;
+        validate_unit_values(&[thermal_balance.passive_relief])?;
         self.validate_against(phenotype)?;
         event.validate_contract()?;
         phenotype.brain_genome.validate_contract()?;
@@ -848,7 +1056,7 @@ impl BiochemistryState {
             ),
             ..event
         };
-        let body = self.body.apply_event(
+        let mut body = self.body.apply_event(
             self.tick,
             next_tick,
             event,
@@ -857,7 +1065,15 @@ impl BiochemistryState {
             energy_use,
             repair_signal,
             sleep_metabolic_rate,
+            thermal_balance,
         );
+        if age_organs {
+            body.age_organs(PassiveBodyUpkeepPolicy::senescence_dose(
+                self.development.age_ticks,
+                next_age,
+                phenotype,
+            ));
+        }
         body.validate_contract()?;
         let development = if development_steps > 0 {
             DevelopmentReadiness::derive(
@@ -891,13 +1107,14 @@ impl BiochemistryState {
                 )
             })
             .transpose()?;
-        let (graph_state, biochemical_work) = self.graph_state.advance(
+        let (graph_state, biochemical_work) = self.graph_state.advance_with_awake_rest_event_v1(
             next_tick,
             body,
             event,
             pending_frame.as_ref().or(neural),
             &phenotype.chemistry.biochemical,
             biochemical_expression,
+            awake_rest,
         )?;
         let homeostasis = graph_state.derive_homeostasis(&phenotype.chemistry.biochemical)?;
         let reproduction = if reproduction_steps > 0 {
@@ -1194,6 +1411,7 @@ mod tests {
                 Some(energy),
                 Some(repair),
                 1.0,
+                ThermalBalanceCandidate::default(),
             )
         };
         assert!(run(0.25, 0.0).energy > run(1.0, 0.0).energy);
@@ -1208,6 +1426,7 @@ mod tests {
             Some(1.0),
             Some(1.0),
             1.0,
+            ThermalBalanceCandidate::default(),
         );
         assert_eq!(after.health, exhausted.health);
         assert_eq!(after.energy, 0.0);
@@ -1226,6 +1445,7 @@ mod tests {
                 Some(0.0),
                 None,
                 1.0,
+                ThermalBalanceCandidate::default(),
             )
         };
         let recovered = sleeping(body);
@@ -1263,6 +1483,7 @@ mod tests {
                 Some(0.0),
                 repair,
                 1.0,
+                ThermalBalanceCandidate::default(),
             )
         };
         let without_repair = run(body, event, Some(0.0));
@@ -1315,6 +1536,7 @@ mod tests {
                 Some(0.0),
                 repair,
                 1.0,
+                ThermalBalanceCandidate::default(),
             );
             let before_organ = body.organ(OrganKind::Circulatory);
             let after_organ = after.organ(OrganKind::Circulatory);

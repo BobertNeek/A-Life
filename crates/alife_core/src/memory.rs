@@ -26,6 +26,24 @@ pub const MEMORY_MERGE_SIMILARITY: f32 = 0.98;
 
 const CANDIDATE_MEMORY_BANK_DOMAIN: &[u8] = b"ALIFE-CANDIDATE-MEMORY-BANK-V2";
 
+mod joint_membership;
+pub use joint_membership::JointMembershipSourceV1;
+mod executed_action;
+pub use executed_action::{
+    ExecutedActionMemoryV1, ExecutedActionRecallV1, ExecutionEvidenceInspectionV1,
+};
+
+mod ingest_outcome_basis2286;
+pub use ingest_outcome_basis2286::{
+    IngestOutcomeWork2286, OrdinaryIngestOutcomeBasis2286, OrdinaryIngestOutcomeEvidence2286,
+    OrdinaryIngestOutcomeRow2286,
+};
+mod family_provenance;
+pub use family_provenance::{MemoryFamilySourceV1, MemoryFamilySourcesV1};
+
+mod channel_terminal;
+pub use channel_terminal::ChannelTerminalObservationV1;
+
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MemoryRecallChannel {
@@ -102,12 +120,45 @@ pub struct MemoryRecallReceipt {
     pub exact_bucket_reads: u32,
     pub neighbor_bucket_reads: u32,
     pub similarity_evaluations: u32,
+    /// Explicit cognitive factual lookup/decode/projection work; not scalar similarity.
+    /// Zero on ordinary recall. Offboard diagnostic work is never charged here.
+    #[serde(default, skip_serializing_if = "execution_work_is_zero")]
+    pub execution_evidence_work: u64,
+    /// Explicit V3 alternative joint-observed family sources; scalar counters describe baseline retrieval.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub joint_membership_sources: Vec<JointMembershipSourceV1>,
     pub candidates: Vec<CandidateMemoryRecallReceipt>,
     pub degradations: Vec<MemoryRecallDegradation>,
 }
 
+fn execution_work_is_zero(work: &u64) -> bool {
+    *work == 0
+}
+
 impl MemoryRecallReceipt {
     fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+        if !matches!(
+            self.schema_version,
+            MEMORY_RECALL_SCHEMA_VERSION | joint_membership::RECORD_SCHEMA
+        ) || (self.schema_version == MEMORY_RECALL_SCHEMA_VERSION
+            && !self.joint_membership_sources.is_empty())
+            || (self.schema_version == joint_membership::RECORD_SCHEMA && self.runtime_approximate)
+            || self.joint_membership_sources.len()
+                > usize::from(self.candidate_count) * MEMORY_RECALL_TOP_K
+        {
+            return Err(ScaffoldContractError::InvalidMemoryQuery);
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for source in &self.joint_membership_sources {
+            source.memory_id.validate()?;
+            source.source_sequence_id.validate()?;
+            if source.candidate_index >= self.candidate_count
+                || source.bundle_digest == [0; 4]
+                || !seen.insert((source.candidate_index, source.source_sequence_id.raw()))
+            {
+                return Err(ScaffoldContractError::InvalidMemoryQuery);
+            }
+        }
         if self.runtime_approximate {
             return if self.organism_id_raw != 0
                 && usize::from(self.candidate_count) <= MAX_ACTION_CANDIDATES
@@ -118,7 +169,11 @@ impl MemoryRecallReceipt {
                 Err(ScaffoldContractError::InvalidMemoryQuery)
             };
         }
-        if self.schema_version != MEMORY_RECALL_SCHEMA_VERSION
+        if !matches!(
+            self.schema_version,
+            MEMORY_RECALL_SCHEMA_VERSION | joint_membership::RECORD_SCHEMA
+        ) || (self.schema_version == MEMORY_RECALL_SCHEMA_VERSION
+            && !self.joint_membership_sources.is_empty())
             || self.organism_id_raw == 0
             || usize::from(self.candidate_count) != self.candidates.len()
             || self.candidates.is_empty()
@@ -146,6 +201,8 @@ impl MemoryRecallReceipt {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PreparedMemoryRecall {
+    executed_actions: Vec<Option<ExecutedActionRecallV1>>,
+    family_sources: Option<Vec<MemoryFamilySourcesV1>>,
     context: EpisodicRetrievalContextV1,
     // The episodic rows are private and immutable after either constructor.
     // Keep their exact encoding within this one preparation, then move it into
@@ -159,6 +216,11 @@ pub struct PreparedMemoryRecall {
 }
 
 impl PreparedMemoryRecall {
+    /// Measured per-channel facts from an explicitly requested cognitive lookup.
+    /// Ordinary scalar recall returns aligned None entries without factual work.
+    pub fn executed_actions(&self) -> &[Option<ExecutedActionRecallV1>] {
+        &self.executed_actions
+    }
     /// Derive predecision attention evidence from this exact validated draft.
     /// The routed neural frame must still be finalized before GPU dispatch.
     pub fn attention_evidence_for_draft(
@@ -194,6 +256,8 @@ impl PreparedMemoryRecall {
             .map(|query| EpisodicDecisionKeyV2::try_new(query, context_digest, final_frame_digest))
             .collect::<Result<Vec<_>, _>>()?;
         let finalized = FinalizedMemoryRecall {
+            executed_actions: self.executed_actions,
+            family_sources: self.family_sources,
             context: self.context,
             base_frame_digest: self.base_frame_digest,
             context_digest,
@@ -214,6 +278,10 @@ impl PreparedMemoryRecall {
         &self,
         draft: &PerceptionFrameDraft,
     ) -> Result<(), ScaffoldContractError> {
+        executed_action::validate_projection(
+            &self.executed_actions,
+            &self.candidate_queries.iter().collect::<Vec<_>>(),
+        )?;
         if self.receipt.runtime_approximate {
             return self.validate_runtime_binding(draft);
         }
@@ -336,6 +404,8 @@ impl PreparedMemoryRecall {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct FinalizedMemoryRecall {
+    executed_actions: Vec<Option<ExecutedActionRecallV1>>,
+    family_sources: Option<Vec<MemoryFamilySourcesV1>>,
     context: EpisodicRetrievalContextV1,
     base_frame_digest: PerceptionBaseDigest,
     context_digest: PerceptionContextDigest,
@@ -347,6 +417,16 @@ pub struct FinalizedMemoryRecall {
 }
 
 impl FinalizedMemoryRecall {
+    /// Measured per-channel facts from an explicitly requested cognitive lookup.
+    /// Ordinary scalar recall returns aligned None entries without factual work.
+    pub fn executed_actions(&self) -> &[Option<ExecutedActionRecallV1>] {
+        &self.executed_actions
+    }
+    /// Present only when explicitly requested during existing audited recall.
+    /// Age is already reflected by native retention in family_confidence.
+    pub fn family_sources(&self) -> Option<&[MemoryFamilySourcesV1]> {
+        self.family_sources.as_deref()
+    }
     /// Learned positive social expectancy for a currently observed, attended
     /// individual. Derived from the frozen recall, never from the action winner.
     /// This is transient evidence; only its ordinary chemical consequence persists.
@@ -370,6 +450,14 @@ impl FinalizedMemoryRecall {
     }
 
     pub fn validate_for_frame(&self, frame: &PerceptionFrame) -> Result<(), ScaffoldContractError> {
+        executed_action::validate_projection(
+            &self.executed_actions,
+            &self
+                .candidate_keys
+                .iter()
+                .map(|k| k.query())
+                .collect::<Vec<_>>(),
+        )?;
         if self.receipt.runtime_approximate {
             if self.receipt.organism_id_raw != frame.organism_id().raw()
                 || self.context.tick != frame.tick()
@@ -972,6 +1060,96 @@ impl MemoryBank {
         &self,
         draft: &PerceptionFrameDraft,
     ) -> Result<PreparedMemoryRecall, ScaffoldContractError> {
+        self.recall_frame_impl(draft, false)
+    }
+
+    /// Explicit cognitive consumer request. Unlike ordinary scalar recall, this
+    /// bounded factual lookup is charged once in the returned work receipt.
+    pub fn recall_frame_with_execution_evidence(
+        &self,
+        draft: &PerceptionFrameDraft,
+    ) -> Result<PreparedMemoryRecall, ScaffoldContractError> {
+        let mut prepared = self.recall_frame(draft)?;
+        self.populate_execution_evidence(&mut prepared)?;
+        Ok(prepared)
+    }
+
+    fn populate_execution_evidence(
+        &self,
+        prepared: &mut PreparedMemoryRecall,
+    ) -> Result<(), ScaffoldContractError> {
+        let (rows, work) =
+            executed_action::recall(&self.candidate_store, &prepared.candidate_queries)?;
+        executed_action::validate_projection(
+            &rows,
+            &prepared.candidate_queries.iter().collect::<Vec<_>>(),
+        )?;
+        prepared.executed_actions = rows;
+        prepared.receipt.execution_evidence_work = work;
+        Ok(())
+    }
+
+    /// Offboard inspection only. Does not change a bank, recall receipt, neural
+    /// state or biology. diagnostic_work_units is NOT a cognitive work debit.
+    /// Looks up the current bank using the supplied historical query, not the
+    /// original decision's bank snapshot. Later admissions may change results.
+    pub fn inspect_execution_evidence(
+        &self,
+        recall: &FinalizedMemoryRecall,
+    ) -> Result<ExecutionEvidenceInspectionV1, ScaffoldContractError> {
+        let mut queries = Vec::with_capacity(recall.candidate_keys.len());
+        for (index, key) in recall.candidate_keys.iter().enumerate() {
+            key.validate_contract()?;
+            let query = key.query();
+            if query.organism_id().raw() != recall.receipt.organism_id_raw
+                || query.profile() != recall.context.profile
+                || query.tick() != recall.context.tick
+                || usize::from(query.candidate_index()) != index
+                || key.final_frame_digest() != recall.final_frame_digest
+                || key.retrieval_context_digest() != recall.context_digest
+                || query.base_frame_digest() != recall.base_frame_digest
+            {
+                return Err(ScaffoldContractError::InvalidMemoryQuery);
+            }
+            queries.push(query.clone());
+        }
+        if queries.len() != usize::from(recall.receipt.candidate_count) || queries.is_empty() {
+            return Err(ScaffoldContractError::InvalidMemoryQuery);
+        }
+        let (rows, diagnostic_work_units) =
+            executed_action::recall(&self.candidate_store, &queries)?;
+        executed_action::validate_projection(&rows, &queries.iter().collect::<Vec<_>>())?;
+        Ok(ExecutionEvidenceInspectionV1 {
+            rows,
+            diagnostic_work_units,
+        })
+    }
+
+    /// Capture source identity/phase while the same selected records are already
+    /// read for ordinary family aggregation. Rankings and encoded lanes agree.
+    pub fn recall_frame_with_family_sources(
+        &self,
+        draft: &PerceptionFrameDraft,
+    ) -> Result<PreparedMemoryRecall, ScaffoldContractError> {
+        self.recall_frame_impl(draft, true)
+    }
+
+    fn recall_frame_impl(
+        &self,
+        draft: &PerceptionFrameDraft,
+        collect_sources: bool,
+    ) -> Result<PreparedMemoryRecall, ScaffoldContractError> {
+        self.recall_frame_impl_with_ingest_basis2286(draft, collect_sources, false)
+            .map(|(p, _)| p)
+    }
+
+    fn recall_frame_impl_with_ingest_basis2286(
+        &self,
+        draft: &PerceptionFrameDraft,
+        collect_sources: bool,
+        ingest_basis: bool,
+    ) -> Result<(PreparedMemoryRecall, Option<OrdinaryIngestOutcomeBasis2286>), ScaffoldContractError>
+    {
         self.config.validate_contract()?;
         if self.len != 0 {
             return Err(ScaffoldContractError::MemoryModeConflict);
@@ -994,7 +1172,19 @@ impl MemoryBank {
             family_counts[slot][usize::from(candidate.family.raw())] += 1;
         }
         let mut target_cache = std::collections::BTreeMap::new();
-        let mut family_cache = std::collections::BTreeMap::new();
+        let mut family_cache =
+            std::collections::BTreeMap::<_, (u16, candidate_recall::FamilyRecallResult)>::new();
+        let mut basis_rows = Vec::new();
+        let mut basis_work = IngestOutcomeWork2286 {
+            selection: 0,
+            provenance_capture: 0,
+            provenance_cache_copy: 0,
+            basis_construction: 16,
+            support_validation: 0,
+            cpu_transform: 16,
+        };
+        let mut family_sources =
+            collect_sources.then(|| Vec::with_capacity(draft.candidates().len()));
         let mut candidate_queries = Vec::with_capacity(draft.candidates().len());
         let mut candidate_contexts = Vec::with_capacity(draft.candidates().len());
         let mut candidate_receipts = Vec::with_capacity(draft.candidates().len());
@@ -1005,6 +1195,10 @@ impl MemoryBank {
         let mut social_recognition = std::collections::BTreeMap::new();
 
         for candidate in draft.candidates() {
+            let capture_ingest = ingest_basis && candidate.family == CandidateActionFamily::Ingest;
+            if ingest_basis {
+                basis_work.selection += 1;
+            }
             let query = MemoryQueryEncoderV2::encode_validated_candidate(draft, candidate)?;
             let (target_bucket, family_bucket) = keys_for_query(&query);
             let has_target = query.tracked_object_id().is_some();
@@ -1035,14 +1229,43 @@ impl MemoryBank {
                     (result, None)
                 }
             };
-            let (family, family_reused_from) = match family_cache_key
+            let (mut family, family_reused_from) = match family_cache_key
                 .as_ref()
                 .and_then(|key| family_cache.get(key))
             {
-                Some((index, result)) => (Clone::clone(result), Some(*index)),
+                Some((index, result)) => {
+                    if capture_ingest {
+                        basis_work.provenance_cache_copy +=
+                            ingest_outcome_basis2286::provenance_tariff(
+                                result
+                                    .provenance
+                                    .as_ref()
+                                    .ok_or(ScaffoldContractError::InvalidMemoryQuery)?,
+                            );
+                    }
+                    (Clone::clone(result), Some(*index))
+                }
                 None => {
-                    let result =
-                        recall_family_channel(&self.candidate_store, &query, &family_bucket)?;
+                    let result = if collect_sources || capture_ingest {
+                        candidate_recall::recall_family_channel_with_provenance(
+                            &self.candidate_store,
+                            &query,
+                            &family_bucket,
+                            MEMORY_FAMILY_SEARCH_CAP,
+                            true,
+                        )?
+                    } else {
+                        recall_family_channel(&self.candidate_store, &query, &family_bucket)?
+                    };
+                    if capture_ingest {
+                        basis_work.provenance_capture +=
+                            ingest_outcome_basis2286::provenance_tariff(
+                                result
+                                    .provenance
+                                    .as_ref()
+                                    .ok_or(ScaffoldContractError::InvalidMemoryQuery)?,
+                            );
+                    }
                     exact_bucket_reads = exact_bucket_reads.saturating_add(1);
                     neighbor_bucket_reads = neighbor_bucket_reads.saturating_add(
                         neighbor_family_keys(&family_bucket).len().saturating_sub(1) as u32
@@ -1050,6 +1273,15 @@ impl MemoryBank {
                     );
                     similarity_evaluations = similarity_evaluations.saturating_add(result.searched);
                     if let Some(key) = family_cache_key {
+                        if capture_ingest {
+                            basis_work.provenance_cache_copy +=
+                                ingest_outcome_basis2286::provenance_tariff(
+                                    result
+                                        .provenance
+                                        .as_ref()
+                                        .ok_or(ScaffoldContractError::InvalidMemoryQuery)?,
+                                );
+                        }
                         family_cache.insert(key, (candidate.candidate_index, result.clone()));
                     }
                     (result, None)
@@ -1078,6 +1310,42 @@ impl MemoryBank {
                 target.social_emission,
                 &mut social_recognition,
             )?;
+            if let Some(sources) = &mut family_sources {
+                sources.push(
+                    *family
+                        .provenance
+                        .clone()
+                        .ok_or(ScaffoldContractError::InvalidMemoryQuery)?,
+                );
+            }
+            if capture_ingest {
+                let sources = *family
+                    .provenance
+                    .take()
+                    .ok_or(ScaffoldContractError::InvalidMemoryQuery)?;
+                basis_work.basis_construction +=
+                    12 + ingest_outcome_basis2286::provenance_tariff(&sources);
+                let (support_eligible, support_work) = ingest_outcome_basis2286::validate_support(
+                    &sources,
+                    family.source_count,
+                    family.best_source,
+                    family.confidence.raw(),
+                    draft.organism_id(),
+                    profile,
+                )?;
+                basis_work.support_validation += support_work;
+                basis_rows.push(OrdinaryIngestOutcomeRow2286 {
+                    candidate_index: candidate.candidate_index,
+                    query_digest: query.canonical_digest(),
+                    values: [family.values[0], family.values[3]],
+                    confidence: family.confidence.raw(),
+                    source_count: family.source_count,
+                    best_source: family.best_source,
+                    sources,
+                    provenance_valid: true,
+                    support_eligible,
+                });
+            }
             candidate_contexts.push(CandidateMemoryContextV1 {
                 candidate_index: candidate.candidate_index,
                 target_latent: target.values,
@@ -1109,6 +1377,8 @@ impl MemoryBank {
         let context = EpisodicRetrievalContextV1::new(draft.tick(), profile, candidate_contexts)?;
         let encoded_context = context.to_perception_context_block()?;
         let context_digest = encoded_context.canonical_digest();
+        let executed_actions = vec![None; candidate_queries.len()];
+        let execution_evidence_work = 0;
         let receipt = MemoryRecallReceipt {
             runtime_approximate: false,
             schema_version: MEMORY_RECALL_SCHEMA_VERSION,
@@ -1122,11 +1392,15 @@ impl MemoryBank {
             exact_bucket_reads,
             neighbor_bucket_reads,
             similarity_evaluations,
+            execution_evidence_work,
+            joint_membership_sources: Vec::new(),
             candidates: candidate_receipts,
             degradations,
         };
         receipt.validate_contract()?;
         let prepared = PreparedMemoryRecall {
+            executed_actions,
+            family_sources,
             context,
             encoded_context,
             candidate_queries,
@@ -1139,27 +1413,47 @@ impl MemoryBank {
         // Re-encoding this freshly derived private result is a debug diagnostic.
         #[cfg(debug_assertions)]
         prepared.validate_for_draft(draft)?;
-        Ok(prepared)
+        let basis = if ingest_basis {
+            basis_work.cpu_transform +=
+                draft.candidates().len() as u64 + 17 * basis_rows.len() as u64;
+            Some(OrdinaryIngestOutcomeBasis2286 {
+                evidence: OrdinaryIngestOutcomeEvidence2286 {
+                    organism_id: draft.organism_id(),
+                    tick: draft.tick(),
+                    profile,
+                    base_frame_digest: draft.base_digest(),
+                    bank_digest: prepared.receipt.bank_digest,
+                    input_generation: prepared.receipt.input_generation,
+                    candidate_count: prepared.receipt.candidate_count,
+                    rows: basis_rows,
+                    work: basis_work,
+                },
+            })
+        } else {
+            None
+        };
+        Ok((prepared, basis))
     }
 
     pub fn observe_sealed_patch(
         &mut self,
         patch: &ExperiencePatch,
     ) -> Result<MemoryUpdateReceipt, ScaffoldContractError> {
-        self.observe_sealed_patch_impl(patch, false)
+        self.observe_sealed_patch_impl(patch, false, false)
     }
 
     pub fn observe_sealed_patch_runtime(
         &mut self,
         patch: &ExperiencePatch,
     ) -> Result<MemoryUpdateReceipt, ScaffoldContractError> {
-        self.observe_sealed_patch_impl(patch, true)
+        self.observe_sealed_patch_impl(patch, true, false)
     }
 
     fn observe_sealed_patch_impl(
         &mut self,
         patch: &ExperiencePatch,
         runtime: bool,
+        joint_membership: bool,
     ) -> Result<MemoryUpdateReceipt, ScaffoldContractError> {
         if !runtime {
             patch.validate_contract()?;
@@ -1202,11 +1496,24 @@ impl MemoryBank {
             .map_err(|_| ScaffoldContractError::ScalarOutOfRange)?;
         let candidate_memory_id = MemoryId(self.candidate_store.next_memory_id);
         candidate_memory_id.validate()?;
-        let candidate_record = if runtime {
+        let mut candidate_record = if runtime {
             candidate_recall::candidate_record_from_patch_runtime(candidate_memory_id, patch)?
         } else {
             candidate_record_from_patch(candidate_memory_id, patch)?
         };
+        if joint_membership {
+            candidate_record.joint_event =
+                joint_membership::CheckedJointEvent::capture(&candidate_record, patch)?;
+            if candidate_record.joint_event.is_some() {
+                candidate_record.schema_version = joint_membership::RECORD_SCHEMA;
+            }
+            candidate_record.validate_contract()?;
+        }
+        let mut joint_membership_admission_work = candidate_record
+            .joint_event
+            .as_ref()
+            .filter(|_| joint_membership)
+            .map_or(0, |e| e.admission_work());
         let (target_key, family_key) = keys_for_query(query);
 
         let mut merge_id: Option<MemoryId> = None;
@@ -1214,13 +1521,14 @@ impl MemoryBank {
         for id in self
             .candidate_store
             .family_index
-            .get(&family_key)
+            .get(&(family_key.clone(), candidate_record.outcome_scope_key()))
             .into_iter()
             .flatten()
             .take(MEMORY_FAMILY_SEARCH_CAP)
         {
             let record = &self.candidate_store.records[&id.raw()];
             if record.identity() != candidate_record.identity()
+                || !record.same_outcome_scope(&candidate_record)
                 || family_similarity(&candidate_record.query_features, &record.query_features)
                     < MEMORY_MERGE_SIMILARITY
             {
@@ -1235,13 +1543,36 @@ impl MemoryBank {
                 *selected = Some(*id);
             }
         }
+        // Restored legacy records stay Unknown, but a later essentially same-context
+        // consumed outcome must still be able to teach at full capacity.
+        // Search its own bounded bucket; preparation density cannot hide it.
+        if candidate_record.outcome_contact == Some(PhysicalContactKind::Consumed) {
+            for id in self
+                .candidate_store
+                .family_index
+                .get(&(family_key.clone(), 0))
+                .into_iter()
+                .flatten()
+                .take(MEMORY_FAMILY_SEARCH_CAP)
+            {
+                let record = &self.candidate_store.records[&id.raw()];
+                if candidate_record.consumption_supersedes_unknown(record)
+                    && contradiction_id.is_none_or(|previous| id.raw() < previous.raw())
+                {
+                    contradiction_id = Some(*id);
+                }
+            }
+        }
         let first_matching_event = if query.tracked_object_id().is_some() {
             !self
                 .candidate_store
                 .family_namespace_index
                 .contains_key(&family_key.namespace_key())
         } else {
-            !self.candidate_store.family_index.contains_key(&family_key)
+            !self
+                .candidate_store
+                .family_index
+                .contains_key(&(family_key.clone(), candidate_record.outcome_scope_key()))
         };
 
         enum MutationPlan {
@@ -1388,11 +1719,13 @@ impl MemoryBank {
                 merged,
                 merge_count,
             } => {
-                self.candidate_store.remove_record_from_indices(old);
+                joint_membership_admission_work +=
+                    self.candidate_store.remove_record_from_indices(old);
                 self.candidate_store
                     .records
                     .insert(memory_id.raw(), merged.clone());
-                self.candidate_store.insert_record_into_indices(*memory_id);
+                joint_membership_admission_work +=
+                    self.candidate_store.insert_record_into_indices(*memory_id);
                 self.candidate_store.merge_count = *merge_count;
             }
             MutationPlan::Insert {
@@ -1402,7 +1735,8 @@ impl MemoryBank {
                 self.candidate_store
                     .records
                     .insert(record.memory_id.raw(), record.clone());
-                self.candidate_store
+                joint_membership_admission_work += self
+                    .candidate_store
                     .insert_record_into_indices(record.memory_id);
                 self.candidate_store.next_memory_id = *next_memory_id;
             }
@@ -1415,11 +1749,13 @@ impl MemoryBank {
                 self.candidate_store
                     .records
                     .remove(&removed.memory_id.raw());
-                self.candidate_store.remove_record_from_indices(removed);
+                joint_membership_admission_work +=
+                    self.candidate_store.remove_record_from_indices(removed);
                 self.candidate_store
                     .records
                     .insert(record.memory_id.raw(), record.clone());
-                self.candidate_store
+                joint_membership_admission_work += self
+                    .candidate_store
                     .insert_record_into_indices(record.memory_id);
                 self.candidate_store.next_memory_id = *next_memory_id;
                 self.candidate_store.eviction_count = *eviction_count;
@@ -1480,6 +1816,7 @@ impl MemoryBank {
 
         Ok(MemoryUpdateReceipt {
             runtime_approximate: runtime,
+            joint_membership_admission_work,
             sealed_sequence_id: patch.header().sequence_id,
             organism_id_raw,
             bucket: family_key.receipt(),
@@ -1568,19 +1905,33 @@ impl MemoryBank {
                 record.memory_id.raw(),
             ))
         });
-        let mut newer_by_identity =
-            std::collections::BTreeMap::<candidate_index::MemoryRecordIdentity, Vec<usize>>::new();
+        let mut newer_by_identity = std::collections::BTreeMap::<
+            (candidate_index::MemoryRecordIdentity, u8),
+            Vec<usize>,
+        >::new();
         let mut superseded = std::collections::BTreeSet::new();
         for (index, record) in folded.iter().enumerate() {
-            let newer = newer_by_identity.entry(record.identity()).or_default();
-            if newer.iter().any(|newer_index| {
-                let other = &folded[*newer_index];
-                !compatible_memory_outcomes(record, other)
-                    && family_similarity(&record.query_features, &other.query_features)
-                        >= MEMORY_MERGE_SIMILARITY
-            }) {
+            let key = (record.identity(), record.outcome_scope_key());
+            let same_scope_reversal = newer_by_identity.get(&key).is_some_and(|newer| {
+                newer.iter().any(|newer_index| {
+                    let other = &folded[*newer_index];
+                    !compatible_memory_outcomes(record, other)
+                        && family_similarity(&record.query_features, &other.query_features)
+                            >= MEMORY_MERGE_SIMILARITY
+                })
+            });
+            let grounded_legacy_reversal = record.outcome_contact.is_none()
+                && newer_by_identity
+                    .get(&(record.identity(), 5))
+                    .is_some_and(|newer| {
+                        newer.iter().any(|newer_index| {
+                            folded[*newer_index].consumption_supersedes_unknown(record)
+                        })
+                    });
+            if same_scope_reversal || grounded_legacy_reversal {
                 superseded.insert(record.memory_id.raw());
             }
+            let newer = newer_by_identity.entry(key).or_default();
             if newer.len() < MEMORY_FAMILY_SEARCH_CAP {
                 newer.push(index);
             }

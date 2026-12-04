@@ -68,6 +68,7 @@ fn sequence(p: &BrainPhenotype, ticks: usize, burn_in: usize) -> TrainingSequenc
     ]
     .into_iter()
     .map(|family| TrainingReplayCandidate {
+        memory_readout: None,
         family,
         decoder_inputs: inputs,
         innate_bias: 0.04,
@@ -299,6 +300,37 @@ fn imitation_marginalizes_representative_overrides() {
             0.005,
         );
     }
+}
+
+#[test]
+fn sparse_eat_label_increases_rare_representative_with_empty_manipulation_mask() {
+    let example = ImitationExample {
+        candidate_count: 2,
+        representative_mask: 3,
+        motor_masks: [0; 6],
+        forced_slots: vec![Some(0), Some(2)],
+        target: ImitationTarget {
+            representative: None,
+            motors: [None, None, Some(2), None, None, None],
+        },
+    };
+    // Same 18-logit gap observed between movement and the real food Eat.
+    let before = [18.0, 0.0];
+    let objective = cpu_imitation_objective(&before, &example, 1.0, 0.1).unwrap();
+    assert!(objective.logit_gradients[0] > 0.0);
+    assert!(objective.logit_gradients[1] < 0.0);
+    let after = [
+        before[0] - objective.logit_gradients[0],
+        before[1] - objective.logit_gradients[1],
+    ];
+    let probability = |logits: [f32; 2]| 1.0 / (1.0 + (logits[0] - logits[1]).exp());
+    let after_loss = cpu_imitation_objective(&after, &example, 1.0, 0.1)
+        .unwrap()
+        .loss;
+    assert!(probability(after) > probability(before));
+    assert!(after_loss < objective.loss);
+    println!("CPU sparse Eat: p_before={:.10e} p_after={:.10e} gradients={:?} loss_before={} loss_after={}",
+        probability(before), probability(after), objective.logit_gradients, objective.loss, after_loss);
 }
 
 #[test]
@@ -697,7 +729,9 @@ fn cpu_cohort_updates_both_native_optimizers_and_rejects_stale_policy() {
     let mut value = CpuValueHead::from_checkpoint(PpoValueHeadCheckpoint {
         feature_count: p.neuron_count(),
         optimizer_step: 19_800,
-        parameters: vec![0.; (p.neuron_count() as usize + 1) * 3],
+        parameters: (0..(p.neuron_count() as usize + 1) * 3)
+            .map(|i| (i % 7) as f32 * 1e-5)
+            .collect(),
         last_updated_policy_version: Some(7399),
     })
     .unwrap();
@@ -843,4 +877,611 @@ fn native_signed_decoder_adam_keeps_negative_coefficients() {
     let development =
         DevelopmentState::new(genome.id, Tick::ZERO, NormalizedScalar::new(0.8).unwrap());
     PhenotypeCompiler::compile_n2048_foundation_candidate(genome, development, exported).unwrap();
+}
+
+#[test]
+fn cohort_tapes_follow_each_optimizer_step_with_auxiliary_and_speech_loss() {
+    check_cohort_auxiliary(0);
+}
+
+#[test]
+fn sparse_auxiliary_preserves_full_adam_and_matches_labeled_only_reference() {
+    check_cohort_auxiliary(1);
+}
+
+#[test]
+fn zero_sparse_labels_preserve_ppo_full_adam_without_auxiliary_gradients() {
+    check_cohort_auxiliary(2);
+}
+
+#[test]
+fn sparse_auxiliary_ignores_wholly_unlabeled_windows_in_effective_batch() {
+    check_cohort_auxiliary(3);
+}
+
+fn check_cohort_auxiliary(mode: u8) {
+    use alife_training::{PpoBatch, PpoBoundary, PpoTrainingWindow, PpoTransition};
+    let (p, source) = fixture();
+    let mut actual = trainer(&p, &source);
+    let mut initial = actual.checkpoint();
+    initial.optimizer_step = 16_777_220;
+    initial.stage_mask = StageTrainableMask::from_synapse_indices(
+        &p,
+        &(0..p.synapses().len() as u32)
+            .filter(|i| i % 3 != 0)
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    for i in 0..initial.weights.len() {
+        initial.first_moment[i] = (i % 7) as f32 * 1e-6;
+        initial.second_moment[i] = (i % 11) as f32 * 1e-8;
+        initial.update_ages[i] = [321, 19_800, 16_777_217][i % 3];
+    }
+    actual.restore_checkpoint(initial.clone()).unwrap();
+    let mut expected =
+        CpuFoundationTrainer::from_checkpoint(p.clone(), source, initial.clone()).unwrap();
+    let config = PpoConfig {
+        epochs: 2,
+        target_kl: 100.,
+        value_coefficient: 0.,
+        temperature: 0.7,
+        ..Default::default()
+    };
+    let windows = [3, 4].map(|ticks| {
+        let mut q = sequence(&p, ticks, 1);
+        q.ticks[1].microstep_count = 1;
+        let replay = actual.evaluate_replay(&q).unwrap();
+        let transitions = (1..ticks)
+            .map(|tick| {
+                let mut action = PpoJointAction {
+                    candidate_count: 3,
+                    representative_mask: 7,
+                    motor_masks: [0; 6],
+                    representative: (tick % 3) as u16,
+                    forced_slots: vec![None; 3],
+                    motor_candidates: [None; 6],
+                    old_joint_log_probability: -1.,
+                    temperature: config.temperature,
+                };
+                action.old_joint_log_probability =
+                    cpu_ppo_objective(&replay.candidate_logits[tick], &action, 0., config)
+                        .unwrap()
+                        .joint_log_probability;
+                PpoTransition {
+                    policy_version: 7400,
+                    trajectory_id: 1,
+                    step: (tick - 1) as u64,
+                    action,
+                    reward: if tick % 2 == 0 { -0.2 } else { 0.3 },
+                    old_value: 0.,
+                    next_value: 0.,
+                    elapsed_seconds: 0.05,
+                    boundary: if tick + 1 == ticks {
+                        PpoBoundary::Terminated
+                    } else {
+                        PpoBoundary::Continuing
+                    },
+                }
+            })
+            .collect();
+        let mut speech_targets = vec![None; ticks];
+        speech_targets[1] = Some(ReplaySpeechTarget {
+            token: Some(8),
+            continuation: [1, 0, 0, 0, 0],
+            act: alife_core::SpeechActKind::Declare,
+            weight: 1.,
+        });
+        speech_targets[2] = Some(ReplaySpeechTarget {
+            token: None,
+            continuation: [0; 5],
+            act: alife_core::SpeechActKind::Declare,
+            weight: 1.,
+        });
+        PpoTrainingWindow {
+            sequence: q,
+            batch: PpoBatch::from_rollout(7400, transitions, config).unwrap(),
+            auxiliary: Some((
+                (0..ticks - 1)
+                    .map(|i| {
+                        if mode == 2 || (mode == 3 && ticks == 3) || (mode != 0 && i % 2 == 0) {
+                            ImitationTarget::unlabeled()
+                        } else {
+                            ImitationTarget {
+                                representative: Some(2),
+                                motors: [None; 6],
+                            }
+                        }
+                    })
+                    .collect(),
+                0.2,
+            )),
+            speech_targets,
+        }
+    });
+    // Independent public forward/BPTT reference, retaining full Adam state.
+    let effective_batch_size = if mode == 3 { 2 } else { 1 };
+    for _ in 0..config.epochs {
+        for group in windows.chunks(effective_batch_size) {
+            let total = group.iter().map(|w| w.batch.len()).sum::<usize>();
+            let labels = group
+                .iter()
+                .map(|w| {
+                    w.auxiliary
+                        .as_ref()
+                        .unwrap()
+                        .0
+                        .iter()
+                        .filter(|target| target.is_labeled())
+                        .count()
+                })
+                .sum::<usize>();
+            let mut gradient = vec![0.; expected.weights().len()];
+            for w in group {
+                let (targets, coefficient) = w.auxiliary.as_ref().unwrap();
+                let labeled = targets.iter().filter(|target| target.is_labeled()).count();
+                let auxiliary_scale = if labeled == 0 {
+                    0.
+                } else {
+                    (labeled as f64 * total as f64 / (labels as f64 * w.batch.len() as f64)) as f32
+                };
+                let replay = expected.evaluate_replay(&w.sequence).unwrap();
+                let mut adjoints = Vec::new();
+                for (row, transition) in w.batch.transitions().iter().enumerate() {
+                    let logits = &replay.candidate_logits[row + w.sequence.burn_in_ticks];
+                    let objective = cpu_ppo_objective(
+                        logits,
+                        &transition.action,
+                        w.batch.actor_advantage(row).unwrap(),
+                        config,
+                    )
+                    .unwrap();
+                    let extra = if targets[row].is_labeled() {
+                        cpu_imitation_objective(
+                            logits,
+                            &ImitationExample {
+                                candidate_count: transition.action.candidate_count,
+                                representative_mask: transition.action.representative_mask,
+                                motor_masks: transition.action.motor_masks,
+                                forced_slots: transition.action.forced_slots.clone(),
+                                target: targets[row].clone(),
+                            },
+                            config.temperature,
+                            *coefficient * auxiliary_scale,
+                        )
+                        .unwrap()
+                        .logit_gradients
+                    } else {
+                        vec![0.; logits.len()]
+                    };
+                    adjoints.push(
+                        objective
+                            .logit_gradients
+                            .iter()
+                            .zip(extra)
+                            .map(|(g, extra)| {
+                                g / w.batch.len() as f32 + extra / labeled.max(1) as f32
+                            })
+                            .collect(),
+                    );
+                }
+                let probe = expected
+                    .probe_replay_gradients_with_speech(&w.sequence, &adjoints, &w.speech_targets)
+                    .unwrap();
+                let scale = w.batch.len() as f32 / total as f32;
+                for (g, part) in gradient.iter_mut().zip(probe.gradients) {
+                    *g += part * scale;
+                }
+            }
+            expected.apply_gradients(&gradient).unwrap();
+        }
+    }
+    let mut value = CpuValueHead::from_checkpoint(PpoValueHeadCheckpoint {
+        feature_count: p.neuron_count(),
+        optimizer_step: 19_800,
+        parameters: vec![0.; (p.neuron_count() as usize + 1) * 3],
+        last_updated_policy_version: Some(7399),
+    })
+    .unwrap();
+    let initial_value = value.checkpoint();
+    let receipt = train_cpu_ppo_cohort(
+        &mut actual,
+        &mut value,
+        2,
+        effective_batch_size,
+        |i| Ok(windows[i].clone()),
+        config,
+        7400,
+    )
+    .unwrap();
+    assert_eq!(receipt.completed_epochs, 2);
+    assert_eq!(
+        receipt.actor_optimizer_step,
+        initial.optimizer_step
+            + config.epochs * windows.len().div_ceil(effective_batch_size) as u32
+    );
+    assert_eq!(
+        serde_json::to_vec(&actual.checkpoint()).unwrap(),
+        serde_json::to_vec(&expected.checkpoint()).unwrap()
+    );
+    assert_eq!(
+        value.checkpoint().optimizer_step,
+        initial_value.optimizer_step
+    );
+    assert_eq!(value.checkpoint().parameters, initial_value.parameters);
+    assert_eq!(value.checkpoint().last_updated_policy_version, Some(7400));
+    let after = actual.checkpoint();
+    for i in 0..initial.weights.len() {
+        if !initial.stage_mask.is_trainable(i) {
+            assert_eq!(after.weights[i].to_bits(), initial.weights[i].to_bits());
+            assert_eq!(
+                after.first_moment[i].to_bits(),
+                initial.first_moment[i].to_bits()
+            );
+            assert_eq!(
+                after.second_moment[i].to_bits(),
+                initial.second_moment[i].to_bits()
+            );
+            assert_eq!(after.update_ages[i], initial.update_ages[i]);
+        }
+    }
+}
+
+fn motor_policy_fixture(v3: bool) -> (BrainPhenotype, FoundationWeightAsset, usize) {
+    let g = BrainGenome::scaffold(0x2048_2026, BrainCapacityClass::N2048_ID);
+    let d = DevelopmentState::new(g.id, Tick::ZERO, NormalizedScalar::new(1.0).unwrap());
+    let compile = if v3 {
+        PhenotypeCompiler::compile_n2048_signed_motor_v3_graph
+    } else {
+        PhenotypeCompiler::compile_n2048_anchored_v2_graph
+    };
+    let (p, _) = compile(g.clone(), d.clone(), SensorProfile::GroundedObjectSlotsV1).unwrap();
+    let i = p
+        .synapses()
+        .iter()
+        .position(|s| {
+            s.kind() == CompiledSynapseKind::Recurrent
+                && p.projections()[s.route_index() as usize].projection_type()
+                    == alife_core::ProjectionType::MotorProposal
+        })
+        .unwrap();
+    let mut weights = p
+        .synapses()
+        .iter()
+        .map(|s| s.genetic_weight())
+        .collect::<Vec<_>>();
+    weights[i] = 0.00001;
+    let a = FoundationWeightAsset::from_trained_weights(
+        &p,
+        weights,
+        alife_core::TrainingStageManifest::bootstrap(),
+    )
+    .unwrap();
+    let (p, _) =
+        PhenotypeCompiler::compile_n2048_experimental_foundation_candidate(g, d, a.clone())
+            .unwrap();
+    (p, a, i)
+}
+
+#[test]
+fn signed_motor_v3_adam_crosses_zero_preserving_moments_integer_ages_and_frozen_state() {
+    let mut results = Vec::new();
+    for v3 in [false, true] {
+        let (p, a, i) = motor_policy_fixture(v3);
+        let mask = StageTrainableMask::from_synapse_indices(&p, &[i as u32]).unwrap();
+        let mut t =
+            CpuFoundationTrainer::new(p.clone(), a.clone(), mask, AdamWConfig::default()).unwrap();
+        let mut c = t.checkpoint();
+        c.optimizer_step = 16_777_219;
+        for j in 0..c.weights.len() {
+            c.update_ages[j] = if j == i { 16_777_217 } else { 7 };
+            c.first_moment[j] = 0.05;
+            c.second_moment[j] = 0.1;
+        }
+        t.restore_checkpoint(c.clone()).unwrap();
+        let mut gradients = vec![0.; p.synapses().len()];
+        gradients[i] = 1.;
+        t.apply_gradients(&gradients).unwrap();
+        let next = t.checkpoint();
+        assert_eq!(next.update_ages[i], 16_777_218);
+        assert_eq!(next.optimizer_step, 16_777_220);
+        assert_eq!(next.weights[i] < 0., v3);
+        for j in 0..c.weights.len() {
+            if j != i {
+                assert_eq!(next.weights[j].to_bits(), c.weights[j].to_bits());
+                assert_eq!(next.first_moment[j].to_bits(), c.first_moment[j].to_bits());
+                assert_eq!(
+                    next.second_moment[j].to_bits(),
+                    c.second_moment[j].to_bits()
+                );
+                assert_eq!(next.update_ages[j], c.update_ages[j]);
+            }
+        }
+        let bytes = serde_json::to_vec(&next).unwrap();
+        let restored = serde_json::from_slice(&bytes).unwrap();
+        let mut resumed = CpuFoundationTrainer::from_checkpoint(p, a, restored).unwrap();
+        t.apply_gradients(&gradients).unwrap();
+        resumed.apply_gradients(&gradients).unwrap();
+        assert_eq!(t.checkpoint(), resumed.checkpoint());
+        if v3 {
+            let exported = t
+                .export_candidate(alife_core::TrainingStageManifest::bootstrap())
+                .unwrap();
+            assert!(exported.is_n2048_signed_motor_v3());
+            let g = BrainGenome::scaffold(0x2048_2026, BrainCapacityClass::N2048_ID);
+            let d = DevelopmentState::new(g.id, Tick::ZERO, NormalizedScalar::new(1.).unwrap());
+            let (bound, _) =
+                PhenotypeCompiler::compile_n2048_experimental_foundation_candidate(g, d, exported)
+                    .unwrap();
+            assert_eq!(
+                bound.synapses()[i].genetic_weight().to_bits(),
+                t.weights()[i].to_bits()
+            );
+        }
+        results.push((
+            next.first_moment[i].to_bits(),
+            next.second_moment[i].to_bits(),
+            next.update_ages[i],
+        ));
+        let mut overflow = t.checkpoint();
+        overflow.optimizer_step = u32::MAX;
+        overflow.update_ages[i] = u32::MAX;
+        t.restore_checkpoint(overflow.clone()).unwrap();
+        assert!(t.apply_gradients(&gradients).is_err());
+        assert_eq!(t.checkpoint(), overflow);
+    }
+    assert_eq!(results[0], results[1]);
+}
+
+#[test]
+fn signed_motor_v3_checkpoint_rejects_cross_policy_restore_both_ways() {
+    let (p2, a2, _) = motor_policy_fixture(false);
+    let (p3, a3, _) = motor_policy_fixture(true);
+    let t2 = trainer(&p2, &a2);
+    let t3 = trainer(&p3, &a3);
+    assert!(
+        CpuFoundationTrainer::from_checkpoint(p3.clone(), a3.clone(), t2.checkpoint()).is_err()
+    );
+    assert!(CpuFoundationTrainer::from_checkpoint(p2, a2, t3.checkpoint()).is_err());
+    assert!(t2.checkpoint().validate_for(&p3, a3.digest()).is_err());
+}
+
+#[test]
+fn signed_motor_v3_negative_gene_reverses_cpu_recurrent_contribution() {
+    let (p, a, i) = motor_policy_fixture(true);
+    let mut weights = a.weights().to_vec();
+    let synapse = &p.synapses()[i];
+    let route = synapse.route_index() as usize;
+    let source = synapse.source() as usize;
+    let target = synapse.target() as usize;
+    let mut q = sequence(&p, 1, 0);
+    q.initial.activations.fill(0.);
+    q.initial.activations[source] = 1.;
+    q.initial.activity_ema.fill(0.);
+    q.initial.metabolic_load.fill(0.);
+    q.initial.dendrites = DendriticBranchSet::new(vec![]).unwrap();
+    let tick = &mut q.ticks[0];
+    tick.encoded_inputs.fill(0.);
+    tick.effective_weight_offsets.fill(0.);
+    tick.enabled_routes.fill(false);
+    tick.enabled_routes[route] = true;
+    tick.projection_gain = 1.;
+    tick.local_threshold_shift = 0.;
+    tick.microstep_count = 1;
+    for (j, s) in p.synapses().iter().enumerate() {
+        if s.route_index() as usize == route {
+            weights[j] = 0.;
+        }
+    }
+    let mut outputs = Vec::new();
+    for w in [-0.3, 0., 0.3] {
+        weights[i] = w;
+        let asset = FoundationWeightAsset::from_trained_weights(
+            &p,
+            weights.clone(),
+            a.manifest().training_stage(),
+        )
+        .unwrap();
+        let g = BrainGenome::scaffold(0x2048_2026, BrainCapacityClass::N2048_ID);
+        let d = DevelopmentState::new(g.id, Tick::ZERO, NormalizedScalar::new(1.).unwrap());
+        let (admitted, _) =
+            PhenotypeCompiler::compile_n2048_experimental_foundation_candidate(g, d, asset.clone())
+                .unwrap();
+        assert_eq!(
+            admitted.synapses()[i].genetic_weight().to_bits(),
+            w.to_bits()
+        );
+        q.phenotype_hash = admitted.phenotype_hash();
+        let t = trainer(&admitted, &asset);
+        outputs.push(t.evaluate_replay(&q).unwrap().final_activations[0][target]);
+    }
+    assert!(
+        outputs[0] < outputs[1] && outputs[1] < outputs[2],
+        "{outputs:?}"
+    );
+}
+
+#[test]
+fn signed_motor_v3_founder_merge_keeps_motor_sign_and_rejects_other_routes_and_families() {
+    use alife_training::{merge_founder_branches, FounderMergeBranch};
+    for v3 in [false, true] {
+        let (p, parent, motor) = motor_policy_fixture(v3);
+        for (i, value, allowed) in [
+            (motor, -0.2, v3),
+            (
+                p.synapses()
+                    .iter()
+                    .position(|s| {
+                        s.kind() == CompiledSynapseKind::Recurrent
+                            && p.projections()[s.route_index() as usize].projection_type()
+                                == alife_core::ProjectionType::Homeostatic
+                    })
+                    .unwrap(),
+                -0.2,
+                false,
+            ),
+            (
+                p.synapses()
+                    .iter()
+                    .position(|s| {
+                        s.kind() == CompiledSynapseKind::Recurrent
+                            && p.projections()[s.route_index() as usize].projection_type()
+                                == alife_core::ProjectionType::LateralInhibition
+                    })
+                    .unwrap(),
+                0.2,
+                false,
+            ),
+        ] {
+            let mut weights = parent.weights().to_vec();
+            weights[i] = value;
+            let changed = FoundationWeightAsset::from_trained_weights(
+                &p,
+                weights,
+                parent.manifest().training_stage(),
+            )
+            .unwrap();
+            let branch = |asset| FounderMergeBranch {
+                asset,
+                parent_asset_digest: parent.digest(),
+                parent_phenotype_hash: p.phenotype_hash(),
+                parent_compiler_inputs_digest: p.compiler_inputs_digest(),
+            };
+            let mask = StageTrainableMask::from_synapse_indices(&p, &[i as u32]).unwrap();
+            let result = merge_founder_branches(
+                &p,
+                &parent,
+                &branch(changed),
+                &branch(parent.clone()),
+                &mask,
+            );
+            if allowed {
+                assert_eq!(result.unwrap().0.weights()[i].to_bits(), value.to_bits());
+            } else {
+                assert!(result.is_err());
+            }
+            let (_, foreign, _) = motor_policy_fixture(!v3);
+            assert!(merge_founder_branches(
+                &p,
+                &parent,
+                &branch(foreign),
+                &branch(parent.clone()),
+                &mask
+            )
+            .is_err());
+        }
+    }
+}
+
+#[test]
+fn inherited_memory_bound_controls_forward_adjoint_and_replay_identity() {
+    let capacity = BrainCapacityClass::n2048();
+    let source =
+        FoundationWeightAsset::builtin_n2048_v1(SensorProfile::GroundedObjectSlotsV1).unwrap();
+    for bound in [0.0_f32, 0.5, 1.0] {
+        let genome = BrainGenome::scaffold(2242, capacity.id());
+        let architecture = genome
+            .cognitive_architecture()
+            .with_memory_candidate_bound_v4(bound)
+            .unwrap();
+        let genome = genome.with_cognitive_architecture(architecture).unwrap();
+        let development =
+            DevelopmentState::new(genome.id, Tick::ZERO, NormalizedScalar::new(0.8).unwrap());
+        let p = PhenotypeCompiler::compile_from_foundation_asset(
+            &genome,
+            &capacity,
+            &development,
+            SensorProfile::GroundedObjectSlotsV1,
+            &source,
+        )
+        .unwrap();
+        let t = trainer(&p, &source);
+        let mut q = sequence(&p, 1, 0);
+        q.ticks[0].candidates.truncate(1);
+        q.ticks[0].candidates[0].decoder_inputs.fill(0.0);
+        let family = q.ticks[0].candidates[0].family;
+        let (id, lane) = p
+            .synapses()
+            .iter()
+            .enumerate()
+            .find_map(|(id, s)| match s.kind() {
+                CompiledSynapseKind::Decoder(c)
+                    if c.head() == DecoderHeadKind::MemoryContext && c.family() == family =>
+                {
+                    Some((id, c.input_lane() as usize))
+                }
+                _ => None,
+            })
+            .unwrap();
+        let weights = t.checkpoint().weights;
+        for (i, s) in p.synapses().iter().enumerate() {
+            if matches!(s.kind(), CompiledSynapseKind::Decoder(_)) {
+                q.ticks[0].effective_weight_offsets[i] = -weights[i];
+            }
+        }
+        q.ticks[0].candidates[0].decoder_inputs[lane] = 1.0;
+        let zero = t.evaluate_replay(&q).unwrap().candidate_logits[0][0];
+        q.ticks[0].effective_weight_offsets[id] = 0.75 - weights[id];
+        let actual = t.evaluate_replay(&q).unwrap().candidate_logits[0][0] - zero;
+        near(actual, 0.75_f32.min(bound), 1e-6, 1e-6);
+        let derivative = t
+            .probe_replay_gradients(&q, &[vec![1.0]])
+            .unwrap()
+            .gradients[id];
+        assert_eq!(derivative, if bound <= 0.5 { 0.0 } else { 1.0 });
+        q.memory_candidate_gain = if bound == 0.5 { 1.0 } else { 0.5 };
+        assert!(t.evaluate_replay(&q).is_err());
+    }
+}
+
+#[test]
+fn plan2_extreme_finite_bound_rejects_raw_and_final_overflow() {
+    let capacity = BrainCapacityClass::n2048();
+    let genome = BrainGenome::scaffold(2242, capacity.id());
+    let architecture = genome
+        .cognitive_architecture()
+        .with_memory_candidate_bound_v4(f32::MAX)
+        .unwrap();
+    let genome = genome.with_cognitive_architecture(architecture).unwrap();
+    let development =
+        DevelopmentState::new(genome.id, Tick::ZERO, NormalizedScalar::new(0.8).unwrap());
+    let source =
+        FoundationWeightAsset::builtin_n2048_v1(SensorProfile::GroundedObjectSlotsV1).unwrap();
+    let p = PhenotypeCompiler::compile_from_foundation_asset(
+        &genome,
+        &capacity,
+        &development,
+        SensorProfile::GroundedObjectSlotsV1,
+        &source,
+    )
+    .unwrap();
+    let t = trainer(&p, &source);
+    let mut q = sequence(&p, 1, 0);
+    q.ticks[0].candidates.truncate(1);
+    q.ticks[0].candidates[0].decoder_inputs.fill(0.0);
+    let family = q.ticks[0].candidates[0].family;
+    let weights = t.checkpoint().weights;
+    let mut memory_terms = Vec::new();
+    for (i, s) in p.synapses().iter().enumerate() {
+        if let CompiledSynapseKind::Decoder(c) = s.kind() {
+            q.ticks[0].effective_weight_offsets[i] = -weights[i];
+            if c.head() == DecoderHeadKind::MemoryContext && c.family() == family {
+                memory_terms.push((i, c.input_lane() as usize));
+            }
+        }
+    }
+    let (first, lane) = memory_terms[0];
+    q.ticks[0].effective_weight_offsets[first] = f32::MAX;
+    q.ticks[0].candidates[0].decoder_inputs[lane] = 1.0;
+    assert!(q.validate_for(&p).is_ok());
+    assert!(t.evaluate_replay(&q).is_ok()); // finite maximum is not banned
+    let mut raw_overflow = q.clone();
+    let (second, lane) = memory_terms[1];
+    raw_overflow.ticks[0].effective_weight_offsets[second] = f32::MAX;
+    raw_overflow.ticks[0].candidates[0].decoder_inputs[lane] = 1.0;
+    assert!(raw_overflow.validate_for(&p).is_ok());
+    assert!(t.evaluate_replay(&raw_overflow).is_err());
+    let mut final_overflow = q;
+    final_overflow.ticks[0].candidates[0].innate_bias = f32::MAX;
+    assert!(final_overflow.validate_for(&p).is_ok());
+    assert!(t.evaluate_replay(&final_overflow).is_err());
 }

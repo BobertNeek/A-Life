@@ -43,6 +43,18 @@ impl CognitiveArchitecturePlan {
     pub const fn schema_version(&self) -> u16 {
         self.parameters.schema_version()
     }
+    pub const fn motor_layout_schema_version(&self) -> u16 {
+        self.parameters.motor_layout_schema_version()
+    }
+    pub const fn grip_proprioception(&self) -> bool {
+        self.parameters.grip_proprioception()
+    }
+    pub const fn memory_candidate_bound(&self) -> f32 {
+        self.parameters.memory_candidate_bound()
+    }
+    pub const fn grounded_orientation_repertoire(&self) -> bool {
+        self.parameters.grounded_orientation_repertoire()
+    }
     pub const fn attention_capacity(&self) -> u8 {
         self.parameters.attention_capacity()
     }
@@ -254,6 +266,7 @@ impl BrainPhenotype {
             PersistentAddressMap::compile(&self.lobe_layout, &self.projections, &self.synapses)?;
         (self.route_abi_digest, self.plasticity_abi_digest) = compute_abi_digests(
             &BrainCapacityClass::n512(),
+            &self.foundation_abi_selection,
             &self.projections,
             &self.synapses,
         );
@@ -491,7 +504,7 @@ impl BrainPhenotype {
         let persistent_address_map =
             PersistentAddressMap::compile(&lobe_layout, &projections, &synapses)?;
         let (route_abi_digest, plasticity_abi_digest) =
-            compute_abi_digests(capacity, &projections, &synapses);
+            compute_abi_digests(capacity, inputs.foundation_abi(), &projections, &synapses);
         let foundation_abi_selection = inputs.foundation_abi_selection().clone();
         let cognitive_channel_plan = inputs
             .cognitive_channel_extension()
@@ -684,6 +697,13 @@ impl BrainPhenotype {
         capacity.validate_contract()?;
         self.foundation_abi_selection
             .validate_against(capacity, self.sensor_profile)?;
+        if self
+            .foundation_abi_selection
+            .n2048_experimental_graph()
+            .is_some()
+        {
+            super::topology_compile::validate_n2048_experimental_coordinates(self, capacity)?;
+        }
         self.language_codebook.validate_contract()?;
         let execution = capacity.execution();
         if self.schema_version != PHENOTYPE_SCHEMA_VERSION
@@ -765,28 +785,28 @@ impl BrainPhenotype {
                             projection.target_lobe().raw(),
                         )) =>
                 {
-                    return Err(ScaffoldContractError::PhenotypeCompile)
+                    return Err(ScaffoldContractError::PhenotypeCompile);
                 }
                 ProjectionKind::ActionAndSpeechDecoder
                     if projection.source_lobe() != crate::LobeKind::ActionPlanning
                         || projection.target_lobe() != crate::LobeKind::ActionPlanning
                         || projection.projection_type() != crate::ProjectionType::MotorProposal =>
                 {
-                    return Err(ScaffoldContractError::PhenotypeCompile)
+                    return Err(ScaffoldContractError::PhenotypeCompile);
                 }
                 ProjectionKind::MemoryDecoder
                     if projection.source_lobe() != crate::LobeKind::MemoryInterface
                         || projection.target_lobe() != crate::LobeKind::TemporalPredictive
                         || projection.projection_type() != crate::ProjectionType::Feedback =>
                 {
-                    return Err(ScaffoldContractError::PhenotypeCompile)
+                    return Err(ScaffoldContractError::PhenotypeCompile);
                 }
                 ProjectionKind::CognitiveDecoder
                     if projection.source_lobe() != crate::LobeKind::MemoryInterface
                         || projection.target_lobe() != crate::LobeKind::TemporalPredictive
                         || projection.projection_type() != crate::ProjectionType::Feedback =>
                 {
-                    return Err(ScaffoldContractError::PhenotypeCompile)
+                    return Err(ScaffoldContractError::PhenotypeCompile);
                 }
                 _ => {}
             }
@@ -802,17 +822,11 @@ impl BrainPhenotype {
                 {
                     return Err(ScaffoldContractError::PhenotypeCompile);
                 }
-                match projection.projection_type() {
-                    crate::ProjectionType::LateralInhibition if synapse.genetic_weight() >= 0.0 => {
-                        return Err(ScaffoldContractError::PhenotypeCompile)
-                    }
-                    crate::ProjectionType::Homeostatic | crate::ProjectionType::MotorProposal
-                        if synapse.kind() == CompiledSynapseKind::Recurrent
-                            && synapse.genetic_weight() < 0.0 =>
-                    {
-                        return Err(ScaffoldContractError::PhenotypeCompile)
-                    }
-                    _ => {}
+                if !self
+                    .genetic_weight_sign_policy(synapse.kind(), projection.projection_type())
+                    .accepts(synapse.genetic_weight())
+                {
+                    return Err(ScaffoldContractError::PhenotypeCompile);
                 }
                 match synapse.kind() {
                     CompiledSynapseKind::Recurrent => {
@@ -935,8 +949,12 @@ impl BrainPhenotype {
             }
             _ => false,
         };
-        let (route_abi_digest, plasticity_abi_digest) =
-            compute_abi_digests(capacity, &self.projections, &self.synapses);
+        let (route_abi_digest, plasticity_abi_digest) = compute_abi_digests(
+            capacity,
+            &self.foundation_abi_selection,
+            &self.projections,
+            &self.synapses,
+        );
         let plasticity_plan_digest = super::learning::compute_plasticity_plan_digest(
             &self.plasticity_receptors,
             &self.replay_capture_plan,
@@ -1149,6 +1167,63 @@ fn encode_budgets(d: &mut CanonicalDigestBuilder, budgets: &CompiledBudgets) {
 mod tests {
     use super::*;
     use crate::{BrainGenome, DevelopmentState, NormalizedScalar, PhenotypeCompiler, Tick};
+
+    #[test]
+    fn grounded_orientation_v3_keeps_v2_motor_prefix_and_graph_coordinates() {
+        let capacity = BrainCapacityClass::n2048();
+        let base = BrainGenome::scaffold(47_503, capacity.id());
+        for heads in 1..=5 {
+            let v2 = base
+                .clone()
+                .with_cognitive_architecture(
+                    base.cognitive_architecture()
+                        .with_independent_orientation_v2(heads)
+                        .unwrap(),
+                )
+                .unwrap();
+            let v3 = base
+                .clone()
+                .with_cognitive_architecture(
+                    base.cognitive_architecture()
+                        .with_grounded_orientation_v3(heads)
+                        .unwrap(),
+                )
+                .unwrap();
+            let development =
+                DevelopmentState::new(base.id, Tick::ZERO, NormalizedScalar::new(0.35).unwrap());
+            let old = PhenotypeCompiler::compile(
+                &v2,
+                &capacity,
+                &development,
+                SensorProfile::GroundedObjectSlotsV1,
+            )
+            .unwrap();
+            let new = PhenotypeCompiler::compile(
+                &v3,
+                &capacity,
+                &development,
+                SensorProfile::GroundedObjectSlotsV1,
+            )
+            .unwrap();
+            assert_eq!(
+                old.candidate_decoder()
+                    .factorized_motor_channels(&old)
+                    .unwrap(),
+                new.candidate_decoder()
+                    .factorized_motor_channels(&new)
+                    .unwrap()
+            );
+            assert_eq!(old.synapses(), new.synapses());
+            assert_eq!(old.candidate_decoder(), new.candidate_decoder());
+            assert_ne!(old.phenotype_hash(), new.phenotype_hash());
+            assert!(new
+                .cognitive_architecture()
+                .grounded_orientation_repertoire());
+            let restored: BrainPhenotype =
+                serde_json::from_slice(&serde_json::to_vec(&new).unwrap()).unwrap();
+            assert_eq!(restored.phenotype_hash(), new.phenotype_hash());
+        }
+    }
 
     #[test]
     fn deserialization_rejects_reordered_route_receipts() {

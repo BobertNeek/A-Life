@@ -248,8 +248,15 @@ fn assert_layout(world: &mut World, size: Vec2) {
         .unwrap();
     let dock = Box2::of(world, root);
     assert!(viewport.contains(dock), "dock outside {size:?}: {dock:?}");
-    assert!((dock.size().x - WIDTH).abs() < EPSILON && (dock.size().y - HEIGHT).abs() < EPSILON);
-    assert!((dock.min.x - (size.x - WIDTH) * 0.5).abs() < EPSILON);
+    let expected = if size.x < 432.0 && size.y < 320.0 {
+        Vec2::new(308.0, 56.0)
+    } else if size.x < 432.0 {
+        Vec2::new(240.0, 128.0)
+    } else {
+        Vec2::new(408.0, 72.0)
+    };
+    assert!((dock.size() - expected).abs().max_element() < EPSILON);
+    assert!((dock.min.x - (size.x - expected.x) * 0.5).abs() < EPSILON);
     assert!((dock.max.y - (size.y - BOTTOM)).abs() < EPSILON);
     let buttons = world
         .query::<(Entity, &Action)>()
@@ -266,9 +273,9 @@ fn assert_layout(world: &mut World, size: Vec2) {
         .iter(world)
         .map(|(e, m)| (e, m.0))
         .collect::<Vec<_>>();
-    assert_eq!(buttons.len(), 5);
-    assert_eq!(glyphs.len(), 5);
-    assert_eq!(markers.len(), 5);
+    assert_eq!(buttons.len(), ACTIONS.len());
+    assert_eq!(glyphs.len(), ACTIONS.len());
+    assert_eq!(markers.len(), ACTIONS.len());
     assert_eq!(
         world
             .get::<Children>(root)
@@ -280,18 +287,39 @@ fn assert_layout(world: &mut World, size: Vec2) {
     );
     for (index, &(button, action)) in buttons.iter().enumerate() {
         let bounds = Box2::of(world, button);
-        assert_size(bounds, 48.0);
+        assert_size(
+            bounds,
+            if size.x < 432.0 && size.y < 320.0 {
+                40.0
+            } else {
+                48.0
+            },
+        );
         assert!(dock.contains(bounds));
         for &(other, _) in &buttons[index + 1..] {
             assert!(!bounds.overlaps(Box2::of(world, other)), "buttons overlap");
         }
         let glyph = glyphs.iter().find(|(_, a)| *a == action).unwrap().0;
         let glyph_box = Box2::of(world, glyph);
-        assert_size(glyph_box, 32.0);
+        assert_size(
+            glyph_box,
+            if size.x < 432.0 && size.y < 320.0 {
+                24.0
+            } else {
+                32.0
+            },
+        );
         assert!(bounds.contains(glyph_box));
         let marker = markers.iter().find(|(_, a)| *a == action).unwrap().0;
         let marker_box = Box2::of(world, marker);
-        assert_size(marker_box, 16.0);
+        assert_size(
+            marker_box,
+            if size.x < 432.0 && size.y < 320.0 {
+                8.0
+            } else {
+                16.0
+            },
+        );
         assert!(
             dock.contains(marker_box),
             "{action:?} marker outside dock at {size:?}: {marker_box:?}"
@@ -337,7 +365,10 @@ fn assert_layout(world: &mut World, size: Vec2) {
         0,
         "care dock must be wordless"
     );
-    assert_eq!(world.query::<&Text2d>().iter(world).count(), 0);
+    assert_eq!(
+        world.query::<&bevy::prelude::Text2d>().iter(world).count(),
+        0
+    );
 }
 fn rgba(color: Color) -> [f32; 4] {
     let c = color.to_srgba();
@@ -378,9 +409,10 @@ pub(crate) fn export_nodes(world: &mut World) -> Vec<Value> {
             json!({"top":rgba(b.top),"right":rgba(b.right),"bottom":rgba(b.bottom),"left":rgba(b.left)})});
         let image=world.get::<ImageNode>(e).map(|image|{
             let name=image_name(world,e);
-            let source_path = name.map(|n| format!("assets/ui/care_dock/{n}.png"));
+            let source_path = name.map(|n| format!("assets/ui/care_dock/{n}.png"))
+                .or_else(|| super::orchard::image_path(world, &image.image));
             #[cfg(feature = "gpu-runtime")]
-            let source_path = source_path.or_else(|| crate::production_conversation_lineage_ui::composer::image_path(world, &image.image));
+            let source_path = source_path.or_else(|| super::field_signs::glass::image_path(world, &image.image)).or_else(|| crate::production_conversation_lineage_ui::composer::image_path(world, &image.image));
             let source_path = source_path.expect("embedded UI icon");
             let asset=world.resource::<Assets<Image>>().get(&image.image).unwrap();
             json!({"name":name,"source_path":source_path,
@@ -403,19 +435,42 @@ pub(crate) fn export_nodes(world: &mut World) -> Vec<Value> {
     }).collect()
 }
 #[test]
+fn first_gesture_waits_for_a_real_target_retires_and_can_be_recalled() {
+    let mut hint = FirstGesture::default();
+    assert!(!hint.visible(false, true, 40.));
+    assert!(!hint.visible(true, false, 1.));
+    assert!(hint.visible(true, true, 1.));
+    for _ in 0..16 {
+        hint.visible(true, true, 1.);
+    }
+    assert!(!hint.visible(true, true, 0.));
+    hint.recall();
+    assert!(hint.visible(true, false, 0.));
+    let mut dock = State {
+        invitation: hint,
+        ..default()
+    };
+    dock.record(Action::Pet, Evidence::Queued);
+    assert!(
+        !dock.invitation.visible(true, true, 0.),
+        "queueing dismisses the teaching prompt, not a claim the creature felt it"
+    );
+}
+
+#[test]
 fn cpu_layout_fits_four_viewports_and_exports_actual_wordless_feedback_nodes() {
-    let mut queued = [Evidence::None; 5];
-    queued[Action::Touch.index()] = Evidence::Queued;
+    let mut queued = [Evidence::None; 7];
+    queued[Action::Pet.index()] = Evidence::Queued;
     queued[Action::Praise.index()] = Evidence::Queued;
-    let mut placed = [Evidence::None; 5];
+    let mut placed = [Evidence::None; 7];
     placed[Action::Food.index()] = Evidence::Placed(WorldEntityId(41));
     placed[Action::Toy.index()] = Evidence::Placed(WorldEntityId(42));
     let cases = [
-        ("ready", [true; 5], [Evidence::None; 5], false),
-        ("queued", [true; 5], queued, false),
-        ("placed", [true; 5], placed, false),
-        ("rejected", [true; 5], [Evidence::Rejected; 5], true),
-        ("unavailable", [false; 5], [Evidence::Unavailable; 5], true),
+        ("ready", [true; 7], [Evidence::None; 7], false),
+        ("queued", [true; 7], queued, false),
+        ("placed", [true; 7], placed, false),
+        ("rejected", [true; 7], [Evidence::Rejected; 7], true),
+        ("unavailable", [false; 7], [Evidence::Unavailable; 7], true),
     ];
     let mut fixtures = Vec::new();
     let mut embedded_assets = Vec::new();
@@ -472,12 +527,14 @@ fn embedded_cues_are_distinct_nonempty_images() {
     let mut digests = BTreeSet::new();
     for (name, bytes) in EMBEDDED {
         let icon = image::load_from_memory(bytes).unwrap().to_rgba8();
-        let edge = if ACTIONS.iter().any(|action| action.icon() == name) {
-            64
-        } else {
-            16
+        let edge = match name {
+            "select" => 96, // Shared with the selected-creature HUD.
+            "toward" => 48,
+            "roll" => 64,
+            action if ACTIONS.iter().any(|a| a.icon() == action) => 64,
+            _ => 16, // Compact evidence markers.
         };
-        assert_eq!(icon.dimensions(), (edge, edge));
+        assert_eq!(icon.dimensions(), (edge, edge), "{name}");
         assert!(icon.pixels().any(|p| p[3] > 0));
         assert!(icon.pixels().any(|p| p[3] == 0));
         assert!(digests.insert(blake3::hash(bytes).to_hex().to_string()));
@@ -525,6 +582,47 @@ fn food_tile_preserves_valid_object_reference_with_tile_and_rejects_invalid_refs
     assert!(chunk.is_stable());
     assert_eq!(food_tile(Some(chunk)), None);
 }
+#[test]
+fn offerings_follow_live_gaze_but_explicit_ground_never_moves() {
+    let mut world = authoritative_world();
+    let id = world.entity_id("agent").unwrap();
+    let selected = reference(StableVoxelRefKind::Creature, Some(id));
+    let ahead = contextual_target(Action::Food, Some(selected), None, None, &world)
+        .unwrap()
+        .tile
+        .unwrap();
+    assert_eq!(ahead, VoxelTileCoord::new(1, 0));
+    world
+        .editor_spawn_object(alife_world::WorldEditorSpawnSpec {
+            label: "closed-stone".into(),
+            kind: WorldObjectKind::Obstacle,
+            organism_id: None,
+            position: Vec3f::new(1.5, 0.5, 0.0),
+            radius: 0.35,
+            nutrition: 0.0,
+            hazard_pain: 0.0,
+            token_id: None,
+        })
+        .unwrap();
+    let alternate = contextual_target(Action::Food, Some(selected), None, None, &world).unwrap();
+    assert_ne!(alternate.tile, Some(ahead));
+    let ground = StableVoxelObjectRef {
+        kind: StableVoxelRefKind::Tile,
+        stable_id: None,
+        tile: Some(ahead),
+        ..selected
+    };
+    assert!(contextual_target(Action::Food, Some(selected), Some(ground), None, &world).is_none());
+    assert_eq!(
+        contextual_target(Action::Pet, None, None, Some(id), &world)
+            .unwrap()
+            .stable_id,
+        Some(id)
+    );
+    let stale = reference(StableVoxelRefKind::Creature, Some(WorldEntityId(12345)));
+    assert!(contextual_target(Action::Scold, Some(stale), None, Some(id), &world).is_none());
+}
+
 #[test]
 fn care_target_uses_current_living_canonical_world_object_position() {
     let mut world = authoritative_world();
@@ -582,30 +680,31 @@ fn queued_evidence_never_advances_itself_and_selection_changes_clear_it() {
         Some(WorldEntityId(1)),
     ));
     state.observe_selection(selected);
-    state.record(Action::Touch, Evidence::Queued);
+    state.record(Action::Pet, Evidence::Queued);
     for _ in 0..100 {
         state.observe_selection(selected);
-        assert_eq!(state.evidence[Action::Touch.index()], Evidence::Queued);
+        assert_eq!(state.evidence[Action::Pet.index()], Evidence::Queued);
     }
     state.observe_selection(Some(reference(
         StableVoxelRefKind::Creature,
         Some(WorldEntityId(2)),
     )));
-    assert_eq!(state.evidence, [Evidence::None; 5]);
+    assert_eq!(state.evidence, [Evidence::None; 7]);
     state.record(Action::Food, Evidence::Placed(WorldEntityId(41)));
     state.observe_selection(None);
-    assert_eq!(state.evidence, [Evidence::None; 5]);
+    assert_eq!(state.evidence, [Evidence::None; 7]);
 }
 #[derive(Debug, PartialEq)]
 enum Call {
     Food(Vec3f),
     Toy(OrganismId),
-    Care(OrganismId, Vec3f, bool),
+    Care(OrganismId, Vec3f, alife_world::PlayerInteractionV1),
 }
 struct TestPort {
     world: HeadlessWorld,
     calls: Vec<Call>,
     reject: bool,
+    next_outcome: alife_world::PlayerInteractionQueueOutcomeV1,
 }
 impl TestPort {
     fn new() -> Self {
@@ -613,6 +712,7 @@ impl TestPort {
             world: authoritative_world(),
             calls: vec![],
             reject: false,
+            next_outcome: alife_world::PlayerInteractionQueueOutcomeV1::Queued,
         }
     }
     fn result(&self) -> Result<WorldEntityId, GameAppShellError> {
@@ -626,6 +726,9 @@ impl TestPort {
     }
 }
 impl CarePort for TestPort {
+    fn roll(&mut self, id: WorldEntityId, offset: [f32; 2]) -> Result<(), GameAppShellError> {
+        Ok(self.world.roll_player_toy(id, offset)?)
+    }
     fn world(&self) -> &HeadlessWorld {
         &self.world
     }
@@ -637,9 +740,14 @@ impl CarePort for TestPort {
         self.calls.push(Call::Toy(o));
         self.result()
     }
-    fn care(&mut self, o: OrganismId, p: Vec3f, praise: bool) -> Result<(), GameAppShellError> {
-        self.calls.push(Call::Care(o, p, praise));
-        self.result().map(|_| ())
+    fn care(
+        &mut self,
+        o: OrganismId,
+        p: Vec3f,
+        kind: alife_world::PlayerInteractionV1,
+    ) -> Result<alife_world::PlayerInteractionQueueOutcomeV1, GameAppShellError> {
+        self.calls.push(Call::Care(o, p, kind));
+        self.result().map(|_| self.next_outcome)
     }
 }
 #[test]
@@ -656,9 +764,9 @@ fn dispatcher_preserves_canonical_sources_physical_ids_and_world_rejections() {
             Call::Food(Vec3f::new(4.5, 7.5, 0.0)),
         ),
         (
-            Action::Touch,
+            Action::Pet,
             Evidence::Queued,
-            Call::Care(OrganismId(1), source, false),
+            Call::Care(OrganismId(1), source, alife_world::PlayerInteractionV1::Pet),
         ),
         (
             Action::Toy,
@@ -668,7 +776,29 @@ fn dispatcher_preserves_canonical_sources_physical_ids_and_world_rejections() {
         (
             Action::Praise,
             Evidence::Queued,
-            Call::Care(OrganismId(1), source, true),
+            Call::Care(
+                OrganismId(1),
+                source,
+                alife_world::PlayerInteractionV1::Praise,
+            ),
+        ),
+        (
+            Action::Scold,
+            Evidence::Queued,
+            Call::Care(
+                OrganismId(1),
+                source,
+                alife_world::PlayerInteractionV1::Scold,
+            ),
+        ),
+        (
+            Action::Slap,
+            Evidence::Queued,
+            Call::Care(
+                OrganismId(1),
+                source,
+                alife_world::PlayerInteractionV1::Slap,
+            ),
         ),
     ] {
         assert_eq!(
@@ -689,6 +819,27 @@ fn dispatcher_preserves_canonical_sources_physical_ids_and_world_rejections() {
     }
     assert!(dispatch_core(&mut port, Action::Speech, selected).is_err());
     assert_eq!(port.calls.len(), before);
+}
+#[test]
+fn dispatcher_reports_no_received_dose_without_a_marker_or_a_queued_claim() {
+    let mut port = TestPort::new();
+    port.next_outcome = alife_world::PlayerInteractionQueueOutcomeV1::NoReceivedDose;
+    let stable = port.world.entity_id("agent").unwrap();
+    let selected = Some(reference(StableVoxelRefKind::Creature, Some(stable)));
+    // The world accepted the input and delivered no dose: dispatch reports
+    // no evidence, so no pending marker appears and no "queued" status is
+    // ever emitted for it. The call itself still reached the runtime.
+    assert_eq!(
+        dispatch_core(&mut port, Action::Scold, selected).unwrap(),
+        Evidence::None
+    );
+    assert_eq!(port.calls.len(), 1);
+    // The other care actions still queue through the same dispatcher.
+    port.next_outcome = alife_world::PlayerInteractionQueueOutcomeV1::Queued;
+    assert_eq!(
+        dispatch_core(&mut port, Action::Slap, selected).unwrap(),
+        Evidence::Queued
+    );
 }
 #[test]
 fn same_frame_pointer_and_keyboard_request_one_action_with_preserved_debug_shortcuts() {
@@ -762,7 +913,14 @@ fn collected_pointer_care_resolves_dispatch_selection_and_rejects_retired_snapsh
         Die,
         Retire,
     }
-    for action in [Action::Food, Action::Touch, Action::Toy, Action::Praise] {
+    for action in [
+        Action::Food,
+        Action::Pet,
+        Action::Toy,
+        Action::Praise,
+        Action::Scold,
+        Action::Slap,
+    ] {
         for change in [
             Change::SelectOther,
             Change::ClearSelection,
@@ -893,7 +1051,7 @@ fn collected_pointer_care_resolves_dispatch_selection_and_rejects_retired_snapsh
             let mut state = app.world_mut().resource_mut::<State>();
             state.observe_selection(selected);
             if matches!(change, Change::SelectOther | Change::ClearSelection) {
-                assert_eq!(state.evidence, [Evidence::None; 5]);
+                assert_eq!(state.evidence, [Evidence::None; 7]);
             }
             let pointer = state.take_pending();
             assert_eq!(
@@ -928,9 +1086,19 @@ fn collected_pointer_care_resolves_dispatch_selection_and_rejects_retired_snapsh
                         Evidence::Placed(WorldEntityId(41)),
                         Call::Toy(other_organism),
                     ),
-                    Action::Touch | Action::Praise => (
+                    Action::Pet | Action::Praise | Action::Scold | Action::Slap => (
                         Evidence::Queued,
-                        Call::Care(other_organism, moved, action == Action::Praise),
+                        Call::Care(
+                            other_organism,
+                            moved,
+                            match action {
+                                Action::Pet => alife_world::PlayerInteractionV1::Pet,
+                                Action::Praise => alife_world::PlayerInteractionV1::Praise,
+                                Action::Scold => alife_world::PlayerInteractionV1::Scold,
+                                Action::Slap => alife_world::PlayerInteractionV1::Slap,
+                                _ => unreachable!(),
+                            },
+                        ),
                     ),
                     Action::Speech => unreachable!(),
                 };
@@ -940,11 +1108,64 @@ fn collected_pointer_care_resolves_dispatch_selection_and_rejects_retired_snapsh
         }
     }
 }
+#[cfg(feature = "gpu-runtime")]
+#[test]
+fn garden_and_fieldglass_fit_without_covering_care_and_looking_never_dispatches_care() {
+    for size in VIEWPORTS {
+        let mut app = layout_app(size);
+        let world = app.world_mut();
+        let tools: Vec<_> = world
+            .query::<(Entity, &Accessory)>()
+            .iter(world)
+            .map(|(e, a)| (e, *a))
+            .collect();
+        assert_eq!(tools.len(), 2);
+        for (e, _) in &tools {
+            world.entity_mut(*e).insert(Visibility::Inherited);
+        }
+        app.update();
+        let world = app.world_mut();
+        let area = Box2 {
+            min: Vec2::ZERO,
+            max: size,
+        };
+        let a = Box2::of(world, tools[0].0);
+        let b = Box2::of(world, tools[1].0);
+        assert!(area.contains(a) && area.contains(b) && !a.overlaps(b));
+        for (e, _) in world.query::<(Entity, &Action)>().iter(world) {
+            let button = Box2::of(world, e);
+            assert!(!a.overlaps(button) && !b.overlaps(button));
+        }
+    }
+    let mut app = input_app();
+    app.init_resource::<Messages<ActionRequest>>();
+    let world = app.world_mut();
+    let lens = world
+        .query::<(Entity, &Accessory)>()
+        .iter(world)
+        .find(|(_, a)| **a == Accessory::Fieldglass)
+        .unwrap()
+        .0;
+    world.entity_mut(lens).insert(Visibility::Inherited);
+    world
+        .resource_mut::<Messages<ActionRequest>>()
+        .write(ActionRequest(accesskit::ActionRequest {
+            action: accesskit::Action::Click,
+            target: accesskit::NodeId(lens.to_bits()),
+            data: None,
+        }));
+    app.update();
+    let dock = app.world().resource::<State>();
+    assert!(dock.fieldglass_pending && dock.captured);
+    assert!(dock.pending.is_none() && !dock.garden_pending);
+    assert_eq!(app.world().resource::<WorldReaderRuns>().0, 0);
+}
+
 #[test]
 fn actual_collect_input_captures_hover_press_wheel_and_release_without_repeat_dispatch() {
     let mut app = input_app();
     app.update();
-    let entity = action_entity(app.world_mut(), Action::Touch);
+    let entity = action_entity(app.world_mut(), Action::Pet);
     app.world_mut()
         .entity_mut(entity)
         .insert(Interaction::Hovered);
@@ -974,7 +1195,7 @@ fn actual_collect_input_captures_hover_press_wheel_and_release_without_repeat_di
     app.update();
     assert_eq!(
         app.world_mut().resource_mut::<State>().take_pending(),
-        Some(Action::Touch)
+        Some(Action::Pet)
     );
     assert_eq!(
         app.world().resource::<god_hand::HandInteraction>().held,
@@ -1122,10 +1343,8 @@ fn escape_cancels_food_move_and_menu_captures_dismissal_until_all_inputs_release
 
         // A dock press while modal never queues care. Keep it and the arrow held
         // across Escape dismissal, including after the pointer leaves the dock.
-        let touch = action_entity(app.world_mut(), Action::Touch);
-        app.world_mut()
-            .entity_mut(touch)
-            .insert(Interaction::Pressed);
+        let pet = action_entity(app.world_mut(), Action::Pet);
+        app.world_mut().entity_mut(pet).insert(Interaction::Pressed);
         app.world_mut()
             .resource_mut::<ButtonInput<MouseButton>>()
             .press(MouseButton::Left);
@@ -1151,7 +1370,7 @@ fn escape_cancels_food_move_and_menu_captures_dismissal_until_all_inputs_release
                 .paused,
             paused
         );
-        app.world_mut().entity_mut(touch).insert(Interaction::None);
+        app.world_mut().entity_mut(pet).insert(Interaction::None);
         app.world_mut()
             .resource_mut::<ButtonInput<KeyCode>>()
             .clear();
@@ -1179,16 +1398,14 @@ fn escape_cancels_food_move_and_menu_captures_dismissal_until_all_inputs_release
             selected
         );
 
-        app.world_mut()
-            .entity_mut(touch)
-            .insert(Interaction::Pressed);
+        app.world_mut().entity_mut(pet).insert(Interaction::Pressed);
         app.world_mut()
             .resource_mut::<ButtonInput<MouseButton>>()
             .press(MouseButton::Left);
         app.update();
         assert_eq!(
             app.world_mut().resource_mut::<State>().take_pending(),
-            Some(Action::Touch),
+            Some(Action::Pet),
             "a fresh deliberate press works after complete release"
         );
     }
@@ -1373,7 +1590,7 @@ fn composer_fixtures() -> Vec<Value> {
             assert_eq!(node.overflow.y, bevy::ui::OverflowAxis::Scroll);
             assert_eq!(
                 app.world().get::<Node>(bounds).unwrap().bottom,
-                Val::Px(if error { 108.0 } else { 92.0 })
+                Val::Px(dock.size().y + if error { 36.0 } else { 20.0 })
             );
             assert!(occupied_top(app.world_mut(), size) <= composer.min.y + EPSILON);
             fixtures.push(json!({"case":case, "viewport":[size.x,size.y], "error":error,
@@ -1408,10 +1625,8 @@ fn actual_composer_bounds_fit_supported_viewports_and_capture_preserves_entered_
     state.prepare_recorded_speech_capture();
     let before = crate::production_conversation_lineage_ui::speech_entry_text(&state);
     app.insert_resource(state);
-    let touch = action_entity(app.world_mut(), Action::Touch);
-    app.world_mut()
-        .entity_mut(touch)
-        .insert(Interaction::Pressed);
+    let pet = action_entity(app.world_mut(), Action::Pet);
+    app.world_mut().entity_mut(pet).insert(Interaction::Pressed);
     app.world_mut()
         .resource_mut::<ButtonInput<MouseButton>>()
         .press(MouseButton::Left);
@@ -1464,6 +1679,24 @@ struct CpuFocusModal;
 // hit-test, cursor conversion, clipping, Interaction updates and input capture
 // themselves use Bevy's production ui_focus_system and collect_input.
 pub(crate) fn cpu_focus_fixture_stack(world: &mut World) {
+    let root = world
+        .query_filtered::<Entity, With<DockRoot>>()
+        .single(world)
+        .unwrap();
+    let mut roots = vec![root];
+    #[cfg(feature = "gpu-runtime")]
+    {
+        let composers = world.query_filtered::<Entity, With<crate::production_conversation_lineage_ui::ProductionSpeechComposerBounds>>().iter(world).collect::<Vec<_>>();
+        roots.extend(composers);
+    }
+    let modals = world
+        .query_filtered::<Entity, With<CpuFocusModal>>()
+        .iter(world)
+        .collect::<Vec<_>>();
+    roots.extend(modals);
+    cpu_focus_stack_for(world, &roots);
+}
+pub(crate) fn cpu_focus_stack_for(world: &mut World, roots: &[Entity]) {
     fn walk(world: &World, entity: Entity, nodes: &mut Vec<Entity>) {
         nodes.push(entity);
         if let Some(children) = world.get::<Children>(entity) {
@@ -1472,25 +1705,9 @@ pub(crate) fn cpu_focus_fixture_stack(world: &mut World) {
             }
         }
     }
-    let root = world
-        .query_filtered::<Entity, With<DockRoot>>()
-        .single(world)
-        .unwrap();
     let mut nodes = Vec::new();
-    walk(world, root, &mut nodes);
-    #[cfg(feature = "gpu-runtime")]
-    {
-        let composers = world.query_filtered::<Entity, With<crate::production_conversation_lineage_ui::ProductionSpeechComposerBounds>>().iter(world).collect::<Vec<_>>();
-        for composer in composers {
-            walk(world, composer, &mut nodes);
-        }
-    }
-    let modals = world
-        .query_filtered::<Entity, With<CpuFocusModal>>()
-        .iter(world)
-        .collect::<Vec<_>>();
-    for modal in modals {
-        walk(world, modal, &mut nodes);
+    for &root in roots {
+        walk(world, root, &mut nodes);
     }
     for &entity in &nodes {
         let inherited = if visible(world, entity) {
@@ -1710,4 +1927,550 @@ fn actual_cpu_ui_focus_hit_tests_buttons_gutter_and_modal_before_world_reader() 
     );
     assert_eq!(app.world_mut().resource_mut::<State>().take_pending(), None);
     assert_eq!(app.world().resource::<WorldReaderRuns>().0, before);
+}
+
+mod help_feedback {
+    use super::*;
+
+    fn app() -> (App, Entity) {
+        let mut app = App::new();
+        app.insert_resource(ux())
+            .add_systems(Update, sync_v0_player_control_strip);
+        let strip = app
+            .world_mut()
+            .spawn((
+                Text::default(),
+                Visibility::Hidden,
+                Node::default(),
+                V0PlayerControlStrip,
+            ))
+            .id();
+        (app, strip)
+    }
+
+    fn check_queued_care(action: Action) {
+        let (mut app, strip) = app();
+        for paused in [true, false, true] {
+            {
+                let mut ux = app
+                    .world_mut()
+                    .resource_mut::<Fvr05ProductionUxStateResource>();
+                ux.debug_mode = true;
+                ux.show_help = true;
+                ux.settings.paused = paused;
+                // Use the status emitted by the real successful care dispatcher.
+                ux.last_action = action.queued_status();
+            }
+            app.update();
+            let text = &app.world().get::<Text>(strip).unwrap().0;
+            assert!(text.contains("queued"));
+            assert_eq!(text.contains("Resume with Space"), paused);
+            assert_eq!(
+                app.world().get::<Visibility>(strip),
+                Some(&Visibility::Inherited)
+            );
+        }
+    }
+
+    #[test]
+    fn pet_help_distinguishes_queued_care_from_paused_delivery() {
+        check_queued_care(Action::Pet);
+    }
+
+    #[test]
+    fn praise_help_distinguishes_queued_care_from_paused_delivery() {
+        check_queued_care(Action::Praise);
+    }
+
+    #[test]
+    fn scold_help_distinguishes_queued_care_from_paused_delivery() {
+        check_queued_care(Action::Scold);
+    }
+
+    #[test]
+    fn slap_help_distinguishes_queued_care_from_paused_delivery() {
+        check_queued_care(Action::Slap);
+    }
+
+    fn check_selection_independent_feedback(status: String, feedback: &str, queued: bool) {
+        let original = Some(reference(
+            StableVoxelRefKind::Creature,
+            Some(WorldEntityId(1)),
+        ));
+        let other = Some(reference(
+            StableVoxelRefKind::Creature,
+            Some(WorldEntityId(2)),
+        ));
+        for paused in [false, true] {
+            let (mut app, strip) = app();
+            {
+                let mut ux = app
+                    .world_mut()
+                    .resource_mut::<Fvr05ProductionUxStateResource>();
+                ux.debug_mode = true;
+                ux.show_help = true;
+                ux.settings.paused = paused;
+                ux.update_selection_snapshot(original, false);
+                ux.last_action = status.clone();
+            }
+            app.update();
+            for selected in [other, None, original] {
+                {
+                    let mut ux = app
+                        .world_mut()
+                        .resource_mut::<Fvr05ProductionUxStateResource>();
+                    // The real input system uses this snapshot update when a
+                    // click or PgUp/PgDn changes the stable selection identity.
+                    ux.update_selection_snapshot(selected, false);
+                    assert_eq!(
+                        ux.settings.selected_stable_id,
+                        selected.and_then(|s| s.stable_id.map(WorldEntityId::raw))
+                    );
+                    assert_eq!(ux.last_action, status, "selection retains action history");
+                }
+                app.update();
+                let text = &app.world().get::<Text>(strip).unwrap().0;
+                assert!(
+                    text.contains(feedback),
+                    "last action must remain visible: {text}"
+                );
+                assert!(
+                    !text.contains("selected creature") && !text.contains("selected ground"),
+                    "last action must not be attributed to a newer selection: {text}"
+                );
+                assert_eq!(text.contains("Resume with Space"), queued && paused);
+            }
+        }
+    }
+
+    #[test]
+    fn pet_help_does_not_retarget_queued_care_when_selection_changes() {
+        check_selection_independent_feedback(Action::Pet.queued_status(), "Pet queued", true);
+    }
+
+    #[test]
+    fn praise_help_does_not_retarget_queued_care_when_selection_changes() {
+        check_selection_independent_feedback(Action::Praise.queued_status(), "Praise queued", true);
+    }
+
+    #[test]
+    fn scold_help_does_not_retarget_queued_care_when_selection_changes() {
+        check_selection_independent_feedback(Action::Scold.queued_status(), "Scold queued", true);
+    }
+
+    #[test]
+    fn slap_help_does_not_retarget_queued_care_when_selection_changes() {
+        check_selection_independent_feedback(Action::Slap.queued_status(), "Slap queued", true);
+    }
+
+    #[test]
+    fn food_help_does_not_retarget_placement_when_selection_changes() {
+        check_selection_independent_feedback("Food placed".into(), "Food placed", false);
+        check_selection_independent_feedback("Food moved".into(), "Food moved", false);
+    }
+
+    fn check_rejected_selection_guidance(action: Action) {
+        let selections: &[_] = if action == Action::Food {
+            &[None]
+        } else {
+            &[None, Some(reference(StableVoxelRefKind::Tile, None))]
+        };
+        for &selected in selections {
+            for paused in [false, true] {
+                let mut port = TestPort::new();
+                let error = dispatch_core(&mut port, action, selected).unwrap_err();
+                assert!(
+                    port.calls.is_empty(),
+                    "invalid targets must not receive care"
+                );
+                let (mut app, strip) = app();
+                {
+                    let mut ux = app
+                        .world_mut()
+                        .resource_mut::<Fvr05ProductionUxStateResource>();
+                    ux.debug_mode = true;
+                    ux.show_help = true;
+                    ux.settings.paused = paused;
+                    // Preserve the error and status conversion used by dispatch.
+                    ux.last_error = Some(error.to_string());
+                    ux.last_action = format!(
+                        "{} rejected; world authority declined the request",
+                        action.label()
+                    );
+                }
+                app.update();
+                let text = &app.world().get::<Text>(strip).unwrap().0;
+                let guidance = if action == Action::Food {
+                    "Click a ground tile, then press E"
+                } else {
+                    "before giving care"
+                };
+                assert!(text.contains(guidance), "{action:?}: {text}");
+                assert!(!text.contains("The last action couldn't finish"));
+                assert!(!text.contains("Food wasn't placed"));
+                assert!(!text.contains("Food placed"));
+                assert!(!text.contains("queued"));
+                assert!(!text.contains("Plaything offered"));
+                assert!(!text.contains("Resume with Space"));
+            }
+        }
+    }
+
+    #[test]
+    fn rejected_food_selection_shows_recovery_guidance_while_paused_or_running() {
+        check_rejected_selection_guidance(Action::Food);
+    }
+
+    #[test]
+    fn rejected_pet_selection_shows_recovery_guidance_while_paused_or_running() {
+        check_rejected_selection_guidance(Action::Pet);
+    }
+
+    #[test]
+    fn rejected_toy_selection_shows_recovery_guidance_while_paused_or_running() {
+        check_rejected_selection_guidance(Action::Toy);
+    }
+
+    #[test]
+    fn rejected_praise_selection_shows_recovery_guidance_while_paused_or_running() {
+        check_rejected_selection_guidance(Action::Praise);
+        check_rejected_selection_guidance(Action::Scold);
+        check_rejected_selection_guidance(Action::Slap);
+    }
+
+    #[test]
+    fn unrelated_care_errors_keep_generic_help_despite_stale_queued_status() {
+        let errors = [
+            GameAppShellError::InvalidProductionFrontend {
+                message: "world declined fixture".into(),
+            },
+            GameAppShellError::Io(std::io::Error::other("select a living creature first")),
+            GameAppShellError::Io(std::io::Error::other("select a visible terrain tile first")),
+        ];
+        for error in errors {
+            let (mut app, strip) = app();
+            {
+                let mut ux = app
+                    .world_mut()
+                    .resource_mut::<Fvr05ProductionUxStateResource>();
+                ux.debug_mode = true;
+                ux.show_help = true;
+                ux.settings.paused = true;
+                ux.last_error = Some(error.to_string());
+                ux.last_action = Action::Praise.queued_status();
+            }
+            app.update();
+            let text = &app.world().get::<Text>(strip).unwrap().0;
+            assert!(text.contains("The last action couldn't finish"));
+            assert!(!text.contains("before giving care"));
+            assert!(!text.contains("Click a ground tile, then press E"));
+            assert!(!text.contains("queued"));
+            assert!(!text.contains("Resume with Space"));
+        }
+    }
+
+    #[test]
+    fn failed_care_has_no_delivery_hint_and_closed_help_stays_hidden() {
+        let (mut app, strip) = app();
+        {
+            let mut ux = app
+                .world_mut()
+                .resource_mut::<Fvr05ProductionUxStateResource>();
+            ux.debug_mode = true;
+            ux.show_help = true;
+            ux.settings.paused = true;
+            ux.last_action = Action::Praise.queued_status();
+            ux.last_error = Some("select a living creature first".into());
+        }
+        app.update();
+        let text = &app.world().get::<Text>(strip).unwrap().0;
+        assert!(!text.contains("queued"));
+        assert!(!text.contains("Resume with Space"));
+        {
+            let mut ux = app
+                .world_mut()
+                .resource_mut::<Fvr05ProductionUxStateResource>();
+            ux.last_error = None;
+            ux.show_help = false;
+            ux.debug_mode = false;
+        }
+        app.update();
+        assert_eq!(
+            app.world().get::<Visibility>(strip),
+            Some(&Visibility::Hidden)
+        );
+    }
+}
+
+mod accessible_input {
+    use super::*;
+    use accesskit::{Action as AccessibleAction, ActionRequest as KitActionRequest, NodeId, Role};
+    use bevy::a11y::{AccessibilityNode, ActionRequest};
+
+    fn request(app: &mut App, target: Entity, action: AccessibleAction) {
+        app.world_mut()
+            .resource_mut::<Messages<ActionRequest>>()
+            .write(ActionRequest(KitActionRequest {
+                action,
+                target: NodeId(target.to_bits()),
+                data: None,
+            }));
+    }
+
+    fn app() -> App {
+        let mut app = input_app();
+        app.init_resource::<Messages<ActionRequest>>();
+        app.world_mut().spawn((Window::default(), PrimaryWindow));
+        app
+    }
+
+    #[test]
+    fn wordless_care_controls_have_distinct_accessible_names_and_click_actions() {
+        let mut app = app();
+        app.add_plugins((
+            bevy::app::TaskPoolPlugin::default(),
+            bevy::asset::AssetPlugin::default(),
+            bevy::text::TextPlugin,
+            bevy::ui::UiPlugin,
+        ))
+        .init_resource::<Assets<bevy::image::TextureAtlasLayout>>()
+        .init_resource::<bevy::input::touch::Touches>()
+        .init_resource::<bevy::picking::hover::HoverMap>()
+        .init_resource::<bevy::picking::events::PointerState>()
+        .init_resource::<Messages<bevy::picking::pointer::PointerInput>>()
+        .init_resource::<Messages<bevy::picking::backend::PointerHits>>();
+        // Run Bevy's actual automatic accessibility pass, not just spawn-time
+        // metadata: icon controls must retain their names after UI updates.
+        app.update();
+        app.update();
+        let mut labels = std::collections::BTreeSet::new();
+        for action in ACTIONS {
+            let entity = action_entity(app.world_mut(), action);
+            let node = app.world().get::<AccessibilityNode>(entity).unwrap();
+            assert_eq!(node.role(), Role::Button);
+            assert!(node.label().is_some_and(|label| !label.is_empty()));
+            assert!(labels.insert(node.label().unwrap().to_owned()));
+            assert!(node.supports_action(AccessibleAction::Click));
+            assert!(
+                app.world().get::<Button>(entity).is_none(),
+                "Bevy's text-only Button label pass must not erase the icon label"
+            );
+        }
+        for entity in app
+            .world_mut()
+            .query_filtered::<Entity, Or<(With<Glyph>, With<Marker>, With<ErrorMarker>)>>()
+            .iter(app.world())
+        {
+            assert!(app
+                .world()
+                .get::<AccessibilityNode>(entity)
+                .unwrap()
+                .is_hidden());
+        }
+    }
+
+    #[test]
+    fn accessible_care_click_uses_existing_queue_once_and_captures_the_frame() {
+        for action in [
+            Action::Food,
+            Action::Pet,
+            Action::Toy,
+            Action::Praise,
+            Action::Scold,
+            Action::Slap,
+        ] {
+            let mut app = app();
+            let entity = action_entity(app.world_mut(), action);
+            request(&mut app, entity, AccessibleAction::Click);
+            app.update();
+            assert_eq!(
+                app.world_mut().resource_mut::<State>().take_pending(),
+                Some(action)
+            );
+            assert!(app.world().resource::<State>().captured);
+            assert_eq!(app.world().resource::<WorldReaderRuns>().0, 0);
+            assert!(
+                !app.world().resource::<State>().release_gate,
+                "an accessible click must not synthesize a held mouse gesture"
+            );
+            app.update();
+            assert_eq!(app.world_mut().resource_mut::<State>().take_pending(), None);
+            assert!(!app.world().resource::<State>().captured);
+            assert_eq!(app.world().resource::<WorldReaderRuns>().0, 1);
+        }
+    }
+
+    #[test]
+    fn same_frame_accessible_pointer_and_keyboard_care_still_requests_one_dispatch() {
+        let mut app = app();
+        let entity = action_entity(app.world_mut(), Action::Pet);
+        request(&mut app, entity, AccessibleAction::Click);
+        request(&mut app, entity, AccessibleAction::Click);
+        app.world_mut()
+            .entity_mut(entity)
+            .insert(Interaction::Pressed);
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(Action::Pet.key());
+        app.update();
+        let pointer = app.world_mut().resource_mut::<State>().take_pending();
+        let keyboard = app.world().resource::<ButtonInput<KeyCode>>();
+        assert_eq!(
+            ACTIONS
+                .into_iter()
+                .filter(|action| requested(*action, pointer, keyboard, false))
+                .count(),
+            1
+        );
+        assert_eq!(app.world_mut().resource_mut::<State>().take_pending(), None);
+    }
+
+    #[cfg(feature = "gpu-runtime")]
+    #[test]
+    fn composer_capture_discards_accessible_care_until_the_composer_closes() {
+        let mut app = app();
+        let mut conversation = conversation_state();
+        conversation.prepare_recorded_speech_capture();
+        app.insert_resource(conversation);
+        let entity = action_entity(app.world_mut(), Action::Praise);
+        request(&mut app, entity, AccessibleAction::Click);
+        app.update();
+        assert_eq!(app.world_mut().resource_mut::<State>().take_pending(), None);
+        app.world_mut()
+            .resource_mut::<ProductionConversationLineageUiState>()
+            .clear_recorded_capture();
+        app.update();
+        assert_eq!(app.world_mut().resource_mut::<State>().take_pending(), None);
+        request(&mut app, entity, AccessibleAction::Click);
+        app.update();
+        assert_eq!(
+            app.world_mut().resource_mut::<State>().take_pending(),
+            Some(Action::Praise)
+        );
+    }
+
+    #[test]
+    fn accessible_speech_click_uses_the_existing_composer_opening_path() {
+        let mut app = app();
+        #[cfg(feature = "gpu-runtime")]
+        app.insert_resource(conversation_state());
+        let entity = action_entity(app.world_mut(), Action::Speech);
+        request(&mut app, entity, AccessibleAction::Click);
+        app.update();
+        assert_eq!(app.world_mut().resource_mut::<State>().take_pending(), None);
+        assert!(app.world().resource::<State>().captured);
+        #[cfg(feature = "gpu-runtime")]
+        {
+            assert!(app.world().resource::<State>().speech_opened);
+            assert!(app
+                .world()
+                .resource::<ProductionConversationLineageUiState>()
+                .blocks_world_shortcuts());
+        }
+        #[cfg(not(feature = "gpu-runtime"))]
+        assert_eq!(
+            app.world().resource::<State>().evidence[Action::Speech.index()],
+            Evidence::Unavailable
+        );
+    }
+
+    #[test]
+    fn blocked_accessible_clicks_are_drained_and_unknown_targets_never_queue_care() {
+        for blocked in ["debug", "menu", "focus"] {
+            let mut app = app();
+            let entity = action_entity(app.world_mut(), Action::Pet);
+            match blocked {
+                "debug" => {
+                    app.world_mut()
+                        .resource_mut::<Fvr05ProductionUxStateResource>()
+                        .debug_mode = true
+                }
+                "menu" => {
+                    app.world_mut()
+                        .resource_mut::<ButtonInput<KeyCode>>()
+                        .press(KeyCode::Escape);
+                    menu::handle_input(app.world_mut());
+                    app.world_mut()
+                        .resource_mut::<ButtonInput<KeyCode>>()
+                        .reset_all();
+                }
+                _ => {
+                    app.world_mut()
+                        .query_filtered::<&mut Window, With<PrimaryWindow>>()
+                        .single_mut(app.world_mut())
+                        .unwrap()
+                        .focused = false;
+                }
+            }
+            request(&mut app, entity, AccessibleAction::Click);
+            app.update();
+            assert_eq!(
+                app.world_mut().resource_mut::<State>().take_pending(),
+                None,
+                "{blocked}"
+            );
+            app.world_mut()
+                .resource_mut::<Fvr05ProductionUxStateResource>()
+                .debug_mode = false;
+            app.insert_resource(menu::MenuState::default());
+            app.world_mut()
+                .query_filtered::<&mut Window, With<PrimaryWindow>>()
+                .single_mut(app.world_mut())
+                .unwrap()
+                .focused = true;
+            app.update();
+            assert_eq!(
+                app.world_mut().resource_mut::<State>().take_pending(),
+                None,
+                "blocked requests must not be replayed after {blocked}"
+            );
+            let unknown = app.world_mut().spawn_empty().id();
+            request(&mut app, unknown, AccessibleAction::Click);
+            request(&mut app, entity, AccessibleAction::Focus);
+            app.update();
+            assert_eq!(app.world_mut().resource_mut::<State>().take_pending(), None);
+            request(&mut app, entity, AccessibleAction::Click);
+            app.update();
+            assert_eq!(
+                app.world_mut().resource_mut::<State>().take_pending(),
+                Some(Action::Pet)
+            );
+        }
+    }
+}
+
+#[test]
+fn selected_ball_reuses_the_toy_control_without_reoffering_to_the_followed_resident() {
+    let mut port = TestPort::new();
+    let ball = port
+        .world
+        .spawn_toy("rattle", Vec3f::new(8., 0., 0.), true)
+        .unwrap();
+    let station = port
+        .world
+        .spawn_toy("player-activity-toy", Vec3f::new(8., 0., 3.), false)
+        .unwrap();
+    let selected = Some(reference(StableVoxelRefKind::Resource, Some(ball)));
+    let followed = port.world.entity_id("agent");
+    let target = contextual_target(Action::Toy, selected, None, followed, &port.world);
+    assert_eq!(target, selected);
+    assert_eq!(
+        dispatch_core(&mut port, Action::Toy, target).unwrap(),
+        Evidence::Rolled(ball)
+    );
+    assert!(port.calls.is_empty());
+    for _ in 0..60 {
+        port.world.try_advance_tick().unwrap();
+    }
+    assert_eq!(port.world.last_chime_strike().map(|x| x.1), Some(station));
+    port.world.begin_player_hold(ball).unwrap();
+    assert_eq!(
+        contextual_target(Action::Toy, selected, None, followed, &port.world),
+        selected
+    );
+    assert!(dispatch_core(&mut port, Action::Toy, selected).is_err());
+    assert!(port.calls.is_empty());
 }

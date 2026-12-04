@@ -28,6 +28,9 @@ pub fn cpu_training_windows(
     burn_in: usize,
 ) -> Result<Vec<CpuResidualTrainingWindow>, TrainingError> {
     config.validate()?;
+    for row in decisions {
+        row.validate_memory_plan2242(founder.phenotype())?;
+    }
     if let Some(record) = terminal_record {
         record.validate_contract()?;
         if record.lifecycle().is_alive()
@@ -38,6 +41,14 @@ pub fn cpu_training_windows(
         }
     }
     let terminal = terminal_record.map(|r| *r.biochemistry());
+    if decisions.iter().any(|d| {
+        d.joint_membership2177.is_some()
+            || d.terminal_context2135.is_some()
+            || d.memory_readout_research.is_some()
+            || has_research_memory_readout(&d.replay_tick)
+    }) {
+        return Err(super::invalid());
+    }
     if decisions.is_empty()
         || (terminal.is_none() && decisions.len() < 2)
         || window_ticks == 0
@@ -199,6 +210,22 @@ pub fn cpu_training_windows(
     }
     Ok(windows)
 }
+
+fn has_research_memory_readout(tick: &crate::TrainingReplayTick) -> bool {
+    tick.candidates.iter().any(|c| c.memory_readout.is_some())
+}
+
+/// Both ordinary CPU cohort trainers preflight every window before mutation and
+/// repeat this check on reloaded windows. Research replay remains available via
+/// evaluate_replay/probe_replay_gradients, outside ordinary optimizer admission.
+pub(super) fn validate_ordinary_training_sequence(
+    sequence: &TrainingSequence,
+) -> Result<(), TrainingError> {
+    if sequence.ticks.iter().any(has_research_memory_readout) {
+        return Err(super::invalid());
+    }
+    Ok(())
+}
 /// One actor update and one full residual critic Adam update per effective batch.
 /// Every window's frozen probabilities and actual features are checked before
 /// the first mutation. Tape memory is bounded by one window.
@@ -228,10 +255,12 @@ where
         return Err(super::invalid());
     }
     let mut counts = Vec::new();
+    let mut label_counts = Vec::new();
     for i in 0..window_count {
         let w = load(i)?;
         validate_frozen_residual_window(trainer, value, &w, config, version)?;
         counts.push(w.actor.batch.len());
+        label_counts.push(crate::ppo::auxiliary_label_count(&w.actor));
     }
     let mut receipt = PpoUpdateReceipt {
         collection_policy_version: version,
@@ -245,21 +274,31 @@ where
         for start in (0..window_count).step_by(effective_batch_size) {
             let end = (start + effective_batch_size).min(window_count);
             let total = counts[start..end].iter().sum::<usize>();
+            let labels = label_counts[start..end].iter().sum::<usize>();
             let mut gradient = vec![0.; trainer.weights().len()];
             let mut vg = vec![0.; value.checkpoint().feature_count as usize + 1];
             let mut kl = 0.;
             for (i, &count) in counts.iter().enumerate().take(end).skip(start) {
                 let w = load(i)?;
-                if w.actor.batch.len() != count {
+                if w.actor.batch.len() != count
+                    || crate::ppo::auxiliary_label_count(&w.actor) != label_counts[i]
+                {
                     return Err(super::invalid());
                 }
-                let (adjoints, objectives, _replayed) =
-                    super::objective::evaluate_window(trainer, &w.actor, config, version)?;
+                let (adjoints, objectives, _replayed, tape) =
+                    super::objective::evaluate_window_scaled(
+                        trainer,
+                        &w.actor,
+                        config,
+                        version,
+                        crate::ppo::auxiliary_batch_scale(count, total, label_counts[i], labels),
+                    )?;
                 validate_residual_window(&w, None, config)?;
-                let probe = trainer.probe_replay_gradients_with_speech(
+                let probe = trainer.replay_gradients_from_tape(
                     &w.actor.sequence,
                     &adjoints,
                     &w.actor.speech_targets,
+                    &tape,
                 )?;
                 let scale = count as f32 / total as f32;
                 for (g, part) in gradient.iter_mut().zip(probe.gradients) {
@@ -302,7 +341,7 @@ pub(super) fn validate_frozen_residual_window(
     config: PpoConfig,
     version: u64,
 ) -> Result<(), TrainingError> {
-    let (_, objectives, replayed) =
+    let (_, objectives, replayed, _) =
         super::objective::evaluate_window(trainer, &window.actor, config, version)?;
     validate_residual_window(window, Some(&replayed), config)?;
     value.residual_gradients(
@@ -360,4 +399,105 @@ fn validate_residual_window(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod equivalence_tests {
+    use super::*;
+    use crate::cpu::hotpath_bench;
+
+    #[test]
+    fn residual_tape_reuse_matches_recomputed_forward_for_unequal_windows() {
+        let (phenotype, source) = hotpath_bench::fixture();
+        let mut actual_actor = hotpath_bench::learner(&phenotype, &source);
+        let mut expected_actor = hotpath_bench::learner(&phenotype, &source);
+        let mut actual_value = hotpath_bench::value(&phenotype);
+        let mut expected_value = hotpath_bench::value(&phenotype);
+        let config = hotpath_bench::configuration();
+        let windows = [
+            hotpath_bench::window(&actual_actor, 3, 0),
+            hotpath_bench::window(&actual_actor, 7, 2),
+        ];
+        let counts = windows.each_ref().map(|w| w.actor.batch.len());
+        assert_eq!(counts, [3, 5]);
+        let total = counts.iter().sum::<usize>();
+        let mut expected_kl = Vec::new();
+        // Reference deliberately discards loss evaluation's tape and uses the
+        // public standalone probe, which computes forward again. Keep the
+        // established residual derivative and full Adam proposal in both paths.
+        for _ in 0..config.epochs {
+            let mut actor_gradient = vec![0.; expected_actor.weights().len()];
+            let mut value_gradient = vec![0.; phenotype.neuron_count() as usize + 1];
+            let mut kl = 0.;
+            for (window, count) in windows.iter().zip(counts) {
+                let (adjoints, objectives, _, _) = super::super::objective::evaluate_window(
+                    &expected_actor,
+                    &window.actor,
+                    config,
+                    7400,
+                )
+                .unwrap();
+                let probe = expected_actor
+                    .probe_replay_gradients_with_speech(
+                        &window.actor.sequence,
+                        &adjoints,
+                        &window.actor.speech_targets,
+                    )
+                    .unwrap();
+                let scale = count as f32 / total as f32;
+                for (g, part) in actor_gradient.iter_mut().zip(probe.gradients) {
+                    *g += part * scale;
+                }
+                let (_, parts) = expected_value
+                    .residual_gradients(
+                        &window.critic_features,
+                        &window.critic_rows,
+                        config.value_coefficient,
+                    )
+                    .unwrap();
+                for (g, part) in value_gradient.iter_mut().zip(parts) {
+                    *g += part * scale;
+                }
+                for objective in objectives {
+                    kl += objective.approximate_kl / total as f32;
+                }
+            }
+            assert!(kl <= config.target_kl);
+            expected_kl.push(kl);
+            let next_value = expected_value
+                .proposal(&value_gradient, config.value_optimizer, 7400)
+                .unwrap();
+            expected_actor.apply_gradients(&actor_gradient).unwrap();
+            expected_value = next_value;
+        }
+        let receipt = train_cpu_residual_cohort(
+            &mut actual_actor,
+            &mut actual_value,
+            windows.len(),
+            2,
+            |i| Ok(windows[i].clone()),
+            config,
+            7400,
+        )
+        .unwrap();
+        assert_eq!(receipt.completed_epochs, config.epochs);
+        assert!(!receipt.stopped_for_kl);
+        assert_eq!(receipt.mean_kl_before_updates, expected_kl);
+        assert_eq!(
+            receipt.actor_optimizer_step,
+            expected_actor.optimizer_step()
+        );
+        assert_eq!(
+            receipt.value_optimizer_step,
+            expected_value.checkpoint().optimizer_step
+        );
+        assert_eq!(
+            serde_json::to_vec(&actual_actor.checkpoint()).unwrap(),
+            serde_json::to_vec(&expected_actor.checkpoint()).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_vec(&actual_value.checkpoint()).unwrap(),
+            serde_json::to_vec(&expected_value.checkpoint()).unwrap()
+        );
+    }
 }

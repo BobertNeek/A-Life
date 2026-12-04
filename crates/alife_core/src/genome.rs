@@ -20,6 +20,13 @@ pub struct BrainGenome {
     pub genetic_prior_seed: u64,
     #[serde(default, skip_serializing_if = "InnatePriorityGenes::is_default")]
     pub innate_priority: InnatePriorityGenes,
+    /// Birth-only gain for procedural distance readouts. Missing legacy values
+    /// retain the original compiler output; acquired/foundation weights are separate.
+    #[serde(
+        default = "legacy_distance_gain",
+        skip_serializing_if = "is_legacy_distance_gain"
+    )]
+    pub procedural_distance_gain: f32,
     pub seeds: GenomeSeedSet,
     pub lobe_ratios: LobeRatioPlan,
     pub macro_connectome_masks: Vec<MacroConnectomeMask>,
@@ -35,6 +42,22 @@ pub struct BrainGenome {
     pub crossover: CrossoverPolicy,
     pub developmental_schedule: DevelopmentalSchedule,
     pub inheritance: InheritancePolicy,
+}
+
+pub(crate) fn legacy_distance_gain() -> f32 {
+    1.0
+}
+
+pub(crate) fn is_legacy_distance_gain(value: &f32) -> bool {
+    *value == 1.0
+}
+
+pub(crate) fn validate_distance_gain(value: f32) -> Result<(), ScaffoldContractError> {
+    if value.is_finite() && (1.0..=16.0).contains(&value) {
+        Ok(())
+    } else {
+        Err(ScaffoldContractError::ScalarOutOfRange)
+    }
 }
 
 /// Expressed diploid predispositions used by the neural action decoder at birth.
@@ -95,6 +118,12 @@ impl Validate for InnatePriorityGenes {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct CognitiveArchitectureGenomeParameters {
     schema_version: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    memory_candidate_bound: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inherited_motor_layout: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    grip_proprioception: Option<bool>,
     attention_capacity: u8,
     active_concept_limit: u16,
     active_gap_limit: u8,
@@ -114,9 +143,109 @@ pub struct CognitiveArchitectureGenomeParameters {
     structural_learning_rate: f32,
 }
 
+/// Legacy constructors and serialized genomes retain their exact v1 behavior.
 pub const COGNITIVE_ARCHITECTURE_SCHEMA_VERSION: u16 = 1;
+pub const COGNITIVE_ARCHITECTURE_ORIENTATION_SCHEMA_VERSION: u16 = 2;
+pub const COGNITIVE_ARCHITECTURE_GROUNDED_ORIENTATION_SCHEMA_VERSION: u16 = 3;
+/// Explicit inherited memory-bound extension. Old readers reject schema four.
+pub const COGNITIVE_ARCHITECTURE_MEMORY_BOUND_SCHEMA_VERSION: u16 = 4;
+/// Fresh inherited access to calibrated self-grip sensing; never a save migration.
+pub const COGNITIVE_ARCHITECTURE_GRIP_SCHEMA_VERSION: u16 = 5;
 
 impl CognitiveArchitectureGenomeParameters {
+    /// Enable existing tactile lane two as truthful self-grip proprioception.
+    /// This changes inherited identity, not sensory width or action policy.
+    pub fn with_grip_proprioception_v5(mut self) -> Result<Self, ScaffoldContractError> {
+        let layout = self.motor_layout_schema_version();
+        let bound = self.memory_candidate_bound();
+        self.schema_version = COGNITIVE_ARCHITECTURE_GRIP_SCHEMA_VERSION;
+        self.inherited_motor_layout = Some(layout);
+        self.memory_candidate_bound = Some(bound);
+        self.grip_proprioception = Some(true);
+        self.validate_contract()?;
+        Ok(self)
+    }
+    pub const fn grip_proprioception(&self) -> bool {
+        matches!(self.grip_proprioception, Some(true))
+    }
+
+    /// Fresh genetic construction only; changing this changes phenotype identity.
+    /// The cognitive-context bound remains 0.5. Existing motor layout is retained.
+    pub fn with_memory_candidate_bound_v4(
+        mut self,
+        bound: f32,
+    ) -> Result<Self, ScaffoldContractError> {
+        let layout = self.motor_layout_schema_version();
+        if !self.grip_proprioception() {
+            self.schema_version = COGNITIVE_ARCHITECTURE_MEMORY_BOUND_SCHEMA_VERSION;
+        }
+        self.memory_candidate_bound = Some(bound);
+        self.inherited_motor_layout = Some(layout);
+        self.validate_contract()?;
+        Ok(self)
+    }
+    pub const fn memory_candidate_bound(&self) -> f32 {
+        match self.memory_candidate_bound {
+            Some(bound) => bound,
+            None => 0.5,
+        }
+    }
+    pub const fn motor_layout_schema_version(&self) -> u16 {
+        match self.inherited_motor_layout {
+            Some(layout) => layout,
+            None => self.schema_version,
+        }
+    }
+    fn set_motor_layout(&mut self, layout: u16) {
+        if matches!(self.schema_version, 4 | 5) {
+            self.inherited_motor_layout = Some(layout);
+        } else {
+            self.schema_version = layout;
+        }
+    }
+
+    /// Opt in a fresh genome to independent orientation. This is not a save migration.
+    /// V2 heads select the prefix Locomotion, Orientation, Manipulation, Vocal, Posture.
+    /// Two heads enable gaze; one still enables only independent locomotion.
+    pub fn with_independent_orientation_v2(
+        mut self,
+        motor_head_count: u8,
+    ) -> Result<Self, ScaffoldContractError> {
+        self.set_motor_layout(COGNITIVE_ARCHITECTURE_ORIENTATION_SCHEMA_VERSION);
+        self.motor_head_count = motor_head_count;
+        self.validate_contract()?;
+        Ok(self)
+    }
+
+    /// Fresh-genome opt-in to grounded orientation candidates. This changes no
+    /// senses or learned state and retains the V2 five-channel motor layout.
+    pub fn with_grounded_orientation_v3(
+        mut self,
+        motor_head_count: u8,
+    ) -> Result<Self, ScaffoldContractError> {
+        self.set_motor_layout(COGNITIVE_ARCHITECTURE_GROUNDED_ORIENTATION_SCHEMA_VERSION);
+        self.motor_head_count = motor_head_count;
+        self.validate_contract()?;
+        Ok(self)
+    }
+
+    pub const fn grounded_orientation_repertoire(&self) -> bool {
+        self.motor_layout_schema_version()
+            == COGNITIVE_ARCHITECTURE_GROUNDED_ORIENTATION_SCHEMA_VERSION
+    }
+
+    fn motor_head_bound(&self) -> usize {
+        if matches!(
+            self.motor_layout_schema_version(),
+            COGNITIVE_ARCHITECTURE_ORIENTATION_SCHEMA_VERSION
+                | COGNITIVE_ARCHITECTURE_GROUNDED_ORIENTATION_SCHEMA_VERSION
+        ) {
+            5
+        } else {
+            crate::motor::MAX_MOTOR_CHANNELS
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn try_new_v1(
         attention_capacity: u8,
@@ -139,6 +268,9 @@ impl CognitiveArchitectureGenomeParameters {
     ) -> Result<Self, ScaffoldContractError> {
         let value = Self {
             schema_version: COGNITIVE_ARCHITECTURE_SCHEMA_VERSION,
+            memory_candidate_bound: None,
+            inherited_motor_layout: None,
+            grip_proprioception: None,
             attention_capacity,
             active_concept_limit,
             active_gap_limit,
@@ -164,6 +296,9 @@ impl CognitiveArchitectureGenomeParameters {
     pub(crate) const fn canonical_default() -> Self {
         Self {
             schema_version: COGNITIVE_ARCHITECTURE_SCHEMA_VERSION,
+            memory_candidate_bound: None,
+            inherited_motor_layout: None,
+            grip_proprioception: None,
             attention_capacity: 1,
             active_concept_limit: 16,
             active_gap_limit: 4,
@@ -284,7 +419,8 @@ impl CognitiveArchitectureGenomeParameters {
             capacity.min(crate::predictive::MAX_SUCCESSOR_FEATURES as u32),
             u16
         );
-        count!(motor_head_count, 1, crate::motor::MAX_MOTOR_CHANNELS, u8);
+        // The receiving parent determines the persisted channel layout.
+        count!(motor_head_count, 1, self.motor_head_bound(), u8);
         count!(motor_head_width, 1, 256, u16);
         count!(
             dendritic_branch_capacity,
@@ -317,6 +453,32 @@ impl CognitiveArchitectureGenomeParameters {
         rate!(concept_learning_rate);
         rate!(motor_learning_rate);
         rate!(structural_learning_rate);
+        if self.memory_candidate_bound.is_some() || other.memory_candidate_bound.is_some() {
+            // A legacy allele contributes the legacy .5 value. Either parent's
+            // explicit extension is inherited, without changing motor-layout
+            // inheritance or adding a mapping draw to two legacy parents.
+            let left = self.memory_candidate_bound();
+            let right = other.memory_candidate_bound();
+            let left_log = left.ln_1p();
+            let right_log = right.ln_1p();
+            let mapped = map(left_log, right_log, 0.0, f32::MAX.ln_1p())?;
+            if !mapped.is_finite() || mapped < 0.0 || mapped > f32::MAX.ln_1p() {
+                return Err(ScaffoldContractError::ScalarOutOfRange);
+            }
+            // Preserve exact alleles under identity/selection. In particular,
+            // ln1p(.5) -> expm1 in f32 otherwise rounds down by one ULP.
+            let bound = if mapped.to_bits() == left_log.to_bits() {
+                left
+            } else if mapped.to_bits() == right_log.to_bits() {
+                right
+            } else {
+                (f64::from(mapped).exp_m1()).min(f64::from(f32::MAX)) as f32
+            };
+            child = child.with_memory_candidate_bound_v4(bound)?;
+        }
+        if self.grip_proprioception() || other.grip_proprioception() {
+            child = child.with_grip_proprioception_v5()?;
+        }
         child.validate_for_brain_class(class)?;
         Ok(child)
     }
@@ -356,6 +518,13 @@ impl CognitiveArchitectureGenomeParameters {
             self.structural_learning_rate,
         ] {
             digest.write_f32(value)?;
+        }
+        if let Some(bound) = self.memory_candidate_bound {
+            digest.write_u16(self.motor_layout_schema_version());
+            digest.write_f32(bound)?;
+        }
+        if let Some(grip) = self.grip_proprioception {
+            digest.write_u8(u8::from(grip));
         }
         Ok(())
     }
@@ -397,8 +566,33 @@ impl CognitiveArchitectureGenomeParameters {
     }
 
     fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        if self.schema_version != COGNITIVE_ARCHITECTURE_SCHEMA_VERSION
-            || self.attention_capacity == 0
+        let extended = matches!(self.schema_version, 4 | 5);
+        if (self.schema_version == COGNITIVE_ARCHITECTURE_GRIP_SCHEMA_VERSION
+            && self.grip_proprioception != Some(true))
+            || (self.schema_version != COGNITIVE_ARCHITECTURE_GRIP_SCHEMA_VERSION
+                && self.grip_proprioception.is_some())
+        {
+            return Err(ScaffoldContractError::ScalarOutOfRange);
+        }
+        if extended {
+            if !matches!(self.inherited_motor_layout, Some(1..=3))
+                || !self
+                    .memory_candidate_bound
+                    .is_some_and(|v| v.is_finite() && v >= 0.0)
+            {
+                return Err(ScaffoldContractError::ScalarOutOfRange);
+            }
+        } else if self.memory_candidate_bound.is_some() || self.inherited_motor_layout.is_some() {
+            return Err(ScaffoldContractError::ScalarOutOfRange);
+        }
+        if !matches!(
+            self.schema_version,
+            COGNITIVE_ARCHITECTURE_SCHEMA_VERSION
+                | COGNITIVE_ARCHITECTURE_ORIENTATION_SCHEMA_VERSION
+                | COGNITIVE_ARCHITECTURE_GROUNDED_ORIENTATION_SCHEMA_VERSION
+                | COGNITIVE_ARCHITECTURE_MEMORY_BOUND_SCHEMA_VERSION
+                | COGNITIVE_ARCHITECTURE_GRIP_SCHEMA_VERSION
+        ) || self.attention_capacity == 0
             || usize::from(self.attention_capacity) > crate::attention::MAX_FOCAL_TARGETS
             || self.active_concept_limit == 0
             || usize::from(self.active_concept_limit)
@@ -408,7 +602,7 @@ impl CognitiveArchitectureGenomeParameters {
             || self.predictor_capacity < 8
             || usize::from(self.predictor_capacity) > crate::predictive::MAX_SUCCESSOR_FEATURES
             || self.motor_head_count == 0
-            || usize::from(self.motor_head_count) > crate::motor::MAX_MOTOR_CHANNELS
+            || usize::from(self.motor_head_count) > self.motor_head_bound()
             || self.motor_head_width == 0
             || self.motor_head_width > 256
             || self.dendritic_branch_capacity == 0
@@ -452,9 +646,78 @@ impl<'de> Deserialize<'de> for CognitiveArchitectureGenomeParameters {
     where
         D: Deserializer<'de>,
     {
+        // Positional codecs omit the optional extension entirely for legacy
+        // versions. Select its presence from the version before reading fields.
+        if !deserializer.is_human_readable() {
+            struct Positional;
+            impl<'de> serde::de::Visitor<'de> for Positional {
+                type Value = CognitiveArchitectureGenomeParameters;
+                fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    formatter.write_str("versioned cognitive architecture parameters")
+                }
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> Result<Self::Value, A::Error> {
+                    fn next<'de, T: Deserialize<'de>, A: serde::de::SeqAccess<'de>>(
+                        seq: &mut A,
+                    ) -> Result<T, A::Error> {
+                        seq.next_element()?.ok_or_else(|| {
+                            serde::de::Error::custom("missing cognitive architecture field")
+                        })
+                    }
+                    let schema_version: u16 = next(&mut seq)?;
+                    let (memory_candidate_bound, inherited_motor_layout) =
+                        if matches!(schema_version, 4 | 5) {
+                            (next(&mut seq)?, next(&mut seq)?)
+                        } else {
+                            (None, None)
+                        };
+                    let grip_proprioception = if schema_version == 5 {
+                        next(&mut seq)?
+                    } else {
+                        None
+                    };
+                    let value = CognitiveArchitectureGenomeParameters {
+                        schema_version,
+                        memory_candidate_bound,
+                        inherited_motor_layout,
+                        grip_proprioception,
+                        attention_capacity: next(&mut seq)?,
+                        active_concept_limit: next(&mut seq)?,
+                        active_gap_limit: next(&mut seq)?,
+                        predictor_capacity: next(&mut seq)?,
+                        predictor_learning_rate: next(&mut seq)?,
+                        motor_head_count: next(&mut seq)?,
+                        motor_head_width: next(&mut seq)?,
+                        dendritic_branch_capacity: next(&mut seq)?,
+                        structural_candidate_budget: next(&mut seq)?,
+                        structural_edit_budget: next(&mut seq)?,
+                        sleep_trigger_threshold: next(&mut seq)?,
+                        sleep_replay_rate: next(&mut seq)?,
+                        sleep_consolidation_rate: next(&mut seq)?,
+                        attention_learning_rate: next(&mut seq)?,
+                        concept_learning_rate: next(&mut seq)?,
+                        motor_learning_rate: next(&mut seq)?,
+                        structural_learning_rate: next(&mut seq)?,
+                    };
+                    value
+                        .validate_contract()
+                        .map_err(serde::de::Error::custom)?;
+                    Ok(value)
+                }
+            }
+            return deserializer.deserialize_tuple(21, Positional);
+        }
         #[derive(Deserialize)]
         struct Wire {
             schema_version: u16,
+            #[serde(default)]
+            memory_candidate_bound: Option<f32>,
+            #[serde(default)]
+            inherited_motor_layout: Option<u16>,
+            #[serde(default)]
+            grip_proprioception: Option<bool>,
             attention_capacity: u8,
             active_concept_limit: u16,
             active_gap_limit: u8,
@@ -476,6 +739,9 @@ impl<'de> Deserialize<'de> for CognitiveArchitectureGenomeParameters {
         let wire = Wire::deserialize(deserializer)?;
         let value = Self {
             schema_version: wire.schema_version,
+            memory_candidate_bound: wire.memory_candidate_bound,
+            inherited_motor_layout: wire.inherited_motor_layout,
+            grip_proprioception: wire.grip_proprioception,
             attention_capacity: wire.attention_capacity,
             active_concept_limit: wire.active_concept_limit,
             active_gap_limit: wire.active_gap_limit,
@@ -517,6 +783,7 @@ impl BrainGenome {
             brain_class_id,
             genetic_prior_seed: seeds.genetic_prior_seed,
             innate_priority: InnatePriorityGenes::canonical_founder(),
+            procedural_distance_gain: legacy_distance_gain(),
             seeds,
             lobe_ratios: LobeRatioPlan::ClassDefault,
             macro_connectome_masks: if brain_class_id == crate::BrainCapacityClass::N2048_ID {
@@ -590,6 +857,7 @@ impl Validate for BrainGenome {
         }
         self.seeds.validate_contract()?;
         self.innate_priority.validate_contract()?;
+        validate_distance_gain(self.procedural_distance_gain)?;
         if self.genetic_prior_seed == 0 || self.genetic_prior_seed != self.seeds.genetic_prior_seed
         {
             return Err(ScaffoldContractError::InvalidId);
@@ -2369,5 +2637,336 @@ fn derive_seed(species_seed: u64, brain_class_id: BrainClassId, salt: u64) -> u6
         1
     } else {
         value
+    }
+}
+
+#[cfg(test)]
+mod orientation_layout_inheritance_tests {
+    use super::*;
+    #[test]
+    fn grounded_orientation_v3_is_explicit_bounded_and_roundtrips() {
+        let legacy = CognitiveArchitectureGenomeParameters::canonical_default();
+        let v2 = legacy.with_independent_orientation_v2(2).unwrap();
+        let v3 = legacy.with_grounded_orientation_v3(2).unwrap();
+        assert!(!legacy.grounded_orientation_repertoire());
+        assert!(!v2.grounded_orientation_repertoire());
+        assert!(v3.grounded_orientation_repertoire());
+        let mut expected = serde_json::to_value(v2).unwrap();
+        expected["schema_version"] = 3.into();
+        assert_eq!(serde_json::to_value(v3).unwrap(), expected);
+        for parameters in [legacy, v2, v3] {
+            let bytes = serde_json::to_vec(&parameters).unwrap();
+            let restored: CognitiveArchitectureGenomeParameters =
+                serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(parameters, restored);
+            assert_eq!(bytes, serde_json::to_vec(&restored).unwrap());
+        }
+        for heads in 1..=5 {
+            assert!(legacy.with_grounded_orientation_v3(heads).is_ok());
+        }
+        for heads in [0, 6, 255] {
+            assert!(legacy.with_grounded_orientation_v3(heads).is_err());
+        }
+        let mut malformed = expected;
+        malformed["motor_head_count"] = 6.into();
+        assert!(
+            serde_json::from_value::<CognitiveArchitectureGenomeParameters>(malformed).is_err()
+        );
+        let class = crate::BrainCapacityClass::n2048().id();
+        for receiver in [legacy, v2, v3] {
+            let mut bounds = Vec::new();
+            let child = receiver
+                .map_inherited_parameters(&v3, class, |a, _, lo, hi| {
+                    bounds.push((lo, hi));
+                    Ok(a.clamp(lo, hi))
+                })
+                .unwrap();
+            assert_eq!(child, receiver);
+            assert_eq!(
+                bounds[4],
+                (
+                    1.,
+                    if receiver.schema_version() == 1 {
+                        6.
+                    } else {
+                        5.
+                    }
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn orientation_layout_mutation_bounds_and_parent_policy_are_explicit() {
+        let old = CognitiveArchitectureGenomeParameters::canonical_default();
+        let new = old.with_independent_orientation_v2(2).unwrap();
+        let class = crate::BrainCapacityClass::n2048().id();
+        let mut bounds = Vec::new();
+        let child = new
+            .map_inherited_parameters(&old, class, |a, _, lo, hi| {
+                bounds.push((lo, hi));
+                Ok(a.clamp(lo, hi))
+            })
+            .unwrap();
+        assert_eq!(child.schema_version(), 2);
+        assert_eq!(bounds[4], (1., 5.));
+        let mut bounds = Vec::new();
+        let child = old
+            .map_inherited_parameters(&new, class, |a, _, lo, hi| {
+                bounds.push((lo, hi));
+                Ok(a.clamp(lo, hi))
+            })
+            .unwrap();
+        assert_eq!(child.schema_version(), 1);
+        assert_eq!(bounds[4], (1., 6.));
+    }
+}
+
+#[cfg(test)]
+mod inherited_memory_bound_tests {
+    use super::*;
+    #[test]
+    fn opt_in_preserves_layout_and_legacy_wire() {
+        for layout in 1..=3 {
+            let base = match layout {
+                1 => CognitiveArchitectureGenomeParameters::canonical_default(),
+                2 => CognitiveArchitectureGenomeParameters::canonical_default()
+                    .with_independent_orientation_v2(2)
+                    .unwrap(),
+                _ => CognitiveArchitectureGenomeParameters::canonical_default()
+                    .with_grounded_orientation_v3(3)
+                    .unwrap(),
+            };
+            let old_binary =
+                bincode::serde::encode_to_vec(base, bincode::config::standard()).unwrap();
+            assert_eq!(
+                bincode::serde::decode_from_slice::<CognitiveArchitectureGenomeParameters, _>(
+                    &old_binary,
+                    bincode::config::standard()
+                )
+                .unwrap()
+                .0,
+                base
+            );
+            let old = serde_json::to_value(base).unwrap();
+            assert!(old.get("memory_candidate_bound").is_none());
+            let new = base.with_memory_candidate_bound_v4(1.0).unwrap();
+            let binary = bincode::serde::encode_to_vec(new, bincode::config::standard()).unwrap();
+            assert_eq!(
+                bincode::serde::decode_from_slice::<CognitiveArchitectureGenomeParameters, _>(
+                    &binary,
+                    bincode::config::standard()
+                )
+                .unwrap()
+                .0,
+                new
+            );
+            assert_eq!(new.motor_layout_schema_version(), layout);
+            assert_eq!(new.motor_head_count(), base.motor_head_count());
+            assert_eq!(
+                new.grounded_orientation_repertoire(),
+                base.grounded_orientation_repertoire()
+            );
+            assert_eq!(new.memory_candidate_bound(), 1.0);
+            assert_eq!(
+                serde_json::from_value::<CognitiveArchitectureGenomeParameters>(
+                    serde_json::to_value(new).unwrap()
+                )
+                .unwrap(),
+                new
+            );
+            assert_eq!(
+                serde_json::from_value::<CognitiveArchitectureGenomeParameters>(old.clone())
+                    .unwrap(),
+                base
+            );
+            // Stripping version while retaining the extension must fail.
+            let mut bad = serde_json::to_value(new).unwrap();
+            bad["schema_version"] = layout.into();
+            assert!(serde_json::from_value::<CognitiveArchitectureGenomeParameters>(bad).is_err());
+            let mut missing = old;
+            missing["schema_version"] = 4.into();
+            assert!(
+                serde_json::from_value::<CognitiveArchitectureGenomeParameters>(missing).is_err()
+            );
+        }
+    }
+    #[test]
+    fn memory_bound_and_motor_layout_builders_compose_both_orders() {
+        let base = CognitiveArchitectureGenomeParameters::canonical_default();
+        let first = base.with_memory_candidate_bound_v4(1.0).unwrap();
+        assert_eq!(
+            first.with_independent_orientation_v2(2).unwrap(),
+            base.with_independent_orientation_v2(2)
+                .unwrap()
+                .with_memory_candidate_bound_v4(1.0)
+                .unwrap()
+        );
+        assert_eq!(
+            first.with_grounded_orientation_v3(3).unwrap(),
+            base.with_grounded_orientation_v3(3)
+                .unwrap()
+                .with_memory_candidate_bound_v4(1.0)
+                .unwrap()
+        );
+        let changed = first
+            .with_grounded_orientation_v3(3)
+            .unwrap()
+            .with_memory_candidate_bound_v4(4.0)
+            .unwrap();
+        assert_eq!(changed.motor_layout_schema_version(), 3);
+        assert_eq!(changed.motor_head_count(), 3);
+        assert!(changed.grounded_orientation_repertoire());
+        assert_eq!(changed.memory_candidate_bound(), 4.0);
+    }
+    #[test]
+    fn grip_v5_roundtrip_strict_identity_and_builder_composition() {
+        let base = CognitiveArchitectureGenomeParameters::canonical_default();
+        for old in [
+            base,
+            base.with_independent_orientation_v2(2).unwrap(),
+            base.with_grounded_orientation_v3(3).unwrap(),
+            base.with_memory_candidate_bound_v4(1.0).unwrap(),
+        ] {
+            assert!(!old.grip_proprioception());
+            assert!(serde_json::to_value(old)
+                .unwrap()
+                .get("grip_proprioception")
+                .is_none());
+            let new = old.with_grip_proprioception_v5().unwrap();
+            assert!(new.grip_proprioception());
+            assert_eq!(new.schema_version(), 5);
+            assert_eq!(
+                new.motor_layout_schema_version(),
+                old.motor_layout_schema_version()
+            );
+            assert_eq!(new.memory_candidate_bound(), old.memory_candidate_bound());
+            let bytes = bincode::serde::encode_to_vec(new, bincode::config::standard()).unwrap();
+            let (restored, used) = bincode::serde::decode_from_slice::<
+                CognitiveArchitectureGenomeParameters,
+                _,
+            >(&bytes, bincode::config::standard())
+            .unwrap();
+            assert_eq!(restored, new);
+            assert_eq!(used, bytes.len());
+            let wire = serde_json::to_value(new).unwrap();
+            assert_eq!(
+                serde_json::from_value::<CognitiveArchitectureGenomeParameters>(wire.clone())
+                    .unwrap(),
+                new
+            );
+            for bad_value in [serde_json::Value::Null, serde_json::Value::Bool(false)] {
+                let mut bad = wire.clone();
+                bad["grip_proprioception"] = bad_value;
+                assert!(
+                    serde_json::from_value::<CognitiveArchitectureGenomeParameters>(bad).is_err()
+                );
+            }
+            for version in 1..=4 {
+                let mut bad = wire.clone();
+                bad["schema_version"] = version.into();
+                assert!(
+                    serde_json::from_value::<CognitiveArchitectureGenomeParameters>(bad).is_err()
+                );
+            }
+        }
+        let a = base
+            .with_grip_proprioception_v5()
+            .unwrap()
+            .with_memory_candidate_bound_v4(1.0)
+            .unwrap()
+            .with_grounded_orientation_v3(3)
+            .unwrap();
+        let b = base
+            .with_grounded_orientation_v3(3)
+            .unwrap()
+            .with_memory_candidate_bound_v4(1.0)
+            .unwrap()
+            .with_grip_proprioception_v5()
+            .unwrap();
+        assert_eq!(a, b);
+        assert_eq!(a.schema_version(), 5);
+    }
+
+    #[test]
+    fn grip_inheritance_retains_existing_mapping_draws() {
+        let base = CognitiveArchitectureGenomeParameters::canonical_default()
+            .with_memory_candidate_bound_v4(1.0)
+            .unwrap();
+        let grip = base.with_grip_proprioception_v5().unwrap();
+        let mut old_calls = 0;
+        base.map_inherited_parameters(&base, crate::BrainCapacityClass::N2048_ID, |a, _, _, _| {
+            old_calls += 1;
+            Ok(a)
+        })
+        .unwrap();
+        for (left, right) in [(base, grip), (grip, base), (grip, grip)] {
+            let mut calls = 0;
+            let child = left
+                .map_inherited_parameters(
+                    &right,
+                    crate::BrainCapacityClass::N2048_ID,
+                    |a, _, _, _| {
+                        calls += 1;
+                        Ok(a)
+                    },
+                )
+                .unwrap();
+            assert_eq!(calls, old_calls);
+            assert!(child.grip_proprioception());
+            assert_eq!(child.memory_candidate_bound(), 1.0);
+            assert_eq!(child.motor_layout_schema_version(), 1);
+        }
+    }
+
+    #[test]
+    fn reciprocal_extension_crosses_and_identity_are_preserved() {
+        let legacy = CognitiveArchitectureGenomeParameters::canonical_default();
+        let extended = legacy
+            .with_independent_orientation_v2(2)
+            .unwrap()
+            .with_memory_candidate_bound_v4(1.0)
+            .unwrap();
+        let mean = |a: f32, b: f32, _, _| Ok((a + b) * 0.5);
+        let maternal = extended
+            .map_inherited_parameters(&legacy, crate::BrainCapacityClass::N2048_ID, mean)
+            .unwrap();
+        let paternal = legacy
+            .map_inherited_parameters(&extended, crate::BrainCapacityClass::N2048_ID, mean)
+            .unwrap();
+        assert_eq!(maternal.schema_version(), 4);
+        assert_eq!(paternal.schema_version(), 4);
+        assert_eq!(
+            maternal.memory_candidate_bound().to_bits(),
+            paternal.memory_candidate_bound().to_bits()
+        );
+        assert!(maternal.memory_candidate_bound() > 0.5 && maternal.memory_candidate_bound() < 1.0);
+        assert_eq!(maternal.motor_layout_schema_version(), 2);
+        assert_eq!(paternal.motor_layout_schema_version(), 1);
+        for value in [0.0, 0.5, 1.0, 4.0, 1e-30, f32::MAX] {
+            let parent = legacy.with_memory_candidate_bound_v4(value).unwrap();
+            let child = parent
+                .map_inherited_parameters(&parent, crate::BrainCapacityClass::N2048_ID, mean)
+                .unwrap();
+            assert_eq!(child.memory_candidate_bound().to_bits(), value.to_bits());
+        }
+    }
+    #[test]
+    fn finite_nonnegative_bound_and_inheritance() {
+        let base = CognitiveArchitectureGenomeParameters::canonical_default();
+        for bound in [0., 0.5, 1., 4., f32::MAX] {
+            assert!(base.with_memory_candidate_bound_v4(bound).is_ok());
+        }
+        for bound in [-1., f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(base.with_memory_candidate_bound_v4(bound).is_err());
+        }
+        let a = base.with_memory_candidate_bound_v4(1.).unwrap();
+        let b = base.with_memory_candidate_bound_v4(4.).unwrap();
+        let child = a
+            .map_inherited_parameters(&b, crate::BrainCapacityClass::N2048_ID, |x, _, _, _| Ok(x))
+            .unwrap();
+        assert_eq!(child.memory_candidate_bound(), 1.);
+        let changed = a.with_memory_candidate_bound_v4(2.).unwrap();
+        assert_eq!(changed.motor_layout_schema_version(), 1);
     }
 }

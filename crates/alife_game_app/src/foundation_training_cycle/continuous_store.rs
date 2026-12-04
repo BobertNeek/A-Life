@@ -54,10 +54,24 @@ pub struct ResidentContinuousRequest {
     /// Opt-in training-only ordinary food placement and spatial language cues.
     #[serde(default, skip_serializing_if = "is_false")]
     pub care_assistance: bool,
+    /// Public near-food placement only. Never emits spatial language cues or follows the learner.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cue_free_food_placement: bool,
+    /// Keep validated inherited external-prior history suspended while future delivery is off.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub preserve_disabled_prior_history: bool,
+    /// Opt-in sparse supervised Eat loss on grounded, reachable safe food.
+    /// Zero keeps the production PPO objective and request identity unchanged.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub safe_food_imitation_coefficient: f32,
     pub sampling_temperature: f32,
     pub collection_cutoff_unix_seconds: u64,
     pub finalization_deadline_unix_seconds: u64,
     pub max_temporary_bytes: u64,
+}
+
+fn is_zero(value: &f32) -> bool {
+    *value == 0.0
 }
 
 fn is_false(value: &bool) -> bool {
@@ -66,12 +80,15 @@ fn is_false(value: &bool) -> bool {
 
 pub fn validate_resident_continuous_request(r: &ResidentContinuousRequest, now: u64) -> Result<()> {
     if r.schema != 1
+        || (r.care_assistance && r.cue_free_food_placement)
         || r.seed_range[0] == 0
         || r.seed_range[0] > r.seed_range[1]
         || !(1..=10_000_000).contains(&r.total_trained_decisions)
         || !(1..=36_000).contains(&r.decisions_per_update)
         || r.decisions_per_update > r.total_trained_decisions
         || r.snapshot_every_updates == 0
+        || !r.safe_food_imitation_coefficient.is_finite()
+        || !(0.0..=1.0).contains(&r.safe_food_imitation_coefficient)
         || !r.sampling_temperature.is_finite()
         || !(0.0001..=128.).contains(&r.sampling_temperature)
         || r.collection_cutoff_unix_seconds <= now
@@ -535,6 +552,15 @@ pub fn run_resident_continuous_care(
     fs::create_dir(&run)?;
     sync_directory(&store)?;
     let budget = alife_storage::OutputBudget::register(&run, request.max_temporary_bytes)?;
+    // Drop after recovery/validation guards, but while aggregate accounting and
+    // the store lease are still alive. Optional output uses released headroom
+    // only after the original producer result has been prepared.
+    const _: () =
+        assert!(super::super::continuous_world::MAX_PROFILE_BYTES as u64 <= RECOVERY_HEADROOM);
+    let mut runtime_profile = super::super::continuous_world::RuntimeProfile::from_environment(
+        &run.join("live"),
+        request.seed_range[0],
+    );
     let init_capacity = budget.reserve(init_bytes.len() as u64)?;
     let _validation = current::validation_scope(&run)?;
     write_new(&run.join("run.json"), &serde_json::to_vec(&o)?)?;
@@ -587,6 +613,7 @@ pub fn run_resident_continuous_care(
             emit(value);
             Ok(())
         },
+        &mut runtime_profile,
     )?;
     if hash_file(&current)? != o.baseline_sha256 {
         return Err("immutable Current changed during continuous producer".into());
@@ -613,15 +640,18 @@ fn commit_snapshot(
     life: &Path,
     progress: SameIndividualProgressV1,
 ) -> Result<()> {
-    if !wal.consumed
-        || progress.session_nonce != o.request.seed_range[0]
-        || progress.trained_rows > o.request.total_trained_decisions as u64
-        || progress.sampling_temperature.to_bits()
-            != sampling_temperature(base, &o.request)?.to_bits()
-        || now_seconds()? > o.request.finalization_deadline_unix_seconds
-    {
-        return Err("continuous snapshot exceeds request/session/finalization boundary".into());
-    }
+    let actual_temperature = sampling_temperature(base, &o.request)?;
+    let admission_time = now_seconds()?;
+    protocol::snapshot_boundary(
+        wal.consumed,
+        &o.request,
+        &progress,
+        actual_temperature,
+        admission_time,
+    )
+    .map_err(|reason| {
+        format!("continuous snapshot exceeds request/session/finalization boundary: {reason}")
+    })?;
     if let Some(old) = &frontier.snapshot {
         let p = &old.state.progress;
         if progress.trained_rows < p.trained_rows
@@ -1079,12 +1109,33 @@ mod tests {
             decisions_per_update: 10,
             snapshot_every_updates: 2,
             care_assistance: false,
+            cue_free_food_placement: false,
+            preserve_disabled_prior_history: false,
+            safe_food_imitation_coefficient: 0.0,
             sampling_temperature: 1.,
             collection_cutoff_unix_seconds: 200,
             finalization_deadline_unix_seconds: 300,
             max_temporary_bytes: RECOVERY_HEADROOM + STARTUP_METADATA_HEADROOM + 10_000_000,
         }
     }
+    #[test]
+    fn safe_food_imitation_is_explicit_and_coefficient_is_bounded() {
+        let mut original = request();
+        let old = serde_json::to_value(&original).unwrap();
+        assert!(old.get("safe_food_imitation_coefficient").is_none());
+        let roundtrip: ResidentContinuousRequest = serde_json::from_value(old).unwrap();
+        assert_eq!(roundtrip.safe_food_imitation_coefficient, 0.0);
+        for coefficient in [f32::NAN, f32::INFINITY, -0.1, 1.01] {
+            original.safe_food_imitation_coefficient = coefficient;
+            assert!(validate_resident_continuous_request(&original, 100).is_err());
+        }
+        original.safe_food_imitation_coefficient = 0.1;
+        validate_resident_continuous_request(&original, 100).unwrap();
+        let enabled = serde_json::to_value(&original).unwrap();
+        let restored: ResidentContinuousRequest = serde_json::from_value(enabled).unwrap();
+        assert_eq!(restored.safe_food_imitation_coefficient, 0.1);
+    }
+
     #[test]
     fn care_assistance_is_explicit_and_legacy_request_identity_is_unchanged() {
         let mut original = request();
@@ -1366,6 +1417,43 @@ mod tests {
     }
 
     #[test]
+    fn optional_profile_is_an_owned_live_artifact_not_checkpoint_authority() {
+        for contents in [b"{\"diagnostic\":true}".as_slice(), b"{partial".as_slice()] {
+            let f = Fixture::new();
+            let run = f.0.join(".run");
+            let live = run.join("live");
+            fs::create_dir_all(&live).unwrap();
+            let profile = live.join("runtime-profile.json");
+            fs::write(&profile, contents).unwrap();
+            fs::write(
+                f.0.join("current.alife-checkpoint"),
+                b"synthetic immutable Current",
+            )
+            .unwrap();
+            let mut files = BTreeMap::new();
+            let mut directories = BTreeSet::new();
+            inventory(&run, &run, &mut files, &mut directories).unwrap();
+            let record = ContinuousRetirement {
+                schema: 1,
+                kind: "same-individual-retirement-v1".into(),
+                store: f.0.clone(),
+                current_sha256: "synthetic".into(),
+                max_temporary_bytes: request().max_temporary_bytes,
+                files,
+                directories,
+            };
+            validate_retirement_tree(&run, &record).unwrap();
+            assert_eq!(fs::read(&profile).unwrap(), contents);
+            fs::write(&profile, b"changed after retirement commitment").unwrap();
+            assert!(validate_retirement_tree(&run, &record).is_err());
+            assert_eq!(
+                fs::read(f.0.join("current.alife-checkpoint")).unwrap(),
+                b"synthetic immutable Current"
+            );
+        }
+    }
+
+    #[test]
     fn uncommitted_terminal_record_is_never_equivalent_to_a_living_session() {
         let f = Fixture::new();
         let o = f.initialized();
@@ -1381,5 +1469,20 @@ mod tests {
             read_outcome(&run, &o, "continuous-terminal.bin").unwrap(),
             Some(event)
         );
+    }
+    #[test]
+    fn cue_free_placement_is_explicit_and_not_spatial_cue_assistance() {
+        let mut r = request();
+        let legacy = serde_json::to_value(&r).unwrap();
+        assert!(legacy.get("cue_free_food_placement").is_none());
+        assert!(legacy.get("preserve_disabled_prior_history").is_none());
+        r.cue_free_food_placement = true;
+        r.preserve_disabled_prior_history = true;
+        validate_resident_continuous_request(&r, 100).unwrap();
+        let roundtrip: ResidentContinuousRequest =
+            serde_json::from_value(serde_json::to_value(&r).unwrap()).unwrap();
+        assert_eq!(roundtrip, r);
+        r.care_assistance = true;
+        assert!(validate_resident_continuous_request(&r, 100).is_err());
     }
 }

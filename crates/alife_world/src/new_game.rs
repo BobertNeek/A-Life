@@ -77,9 +77,70 @@ pub fn create_canonical_new_game(
     create_new_game_inner(config, foundation, None, false)
 }
 
+/// Fresh opt-in physiology fixture. This does not admit a new neural action or
+/// alter any existing founder, saved phenotype, acquired state or default recipe.
+pub fn create_canonical_new_game_with_awake_rest_research_v1(
+    config: &CanonicalNewGameConfig,
+) -> Result<CanonicalNewGame, ScaffoldContractError> {
+    let foundation = FoundationWeightAsset::builtin_nano512_v1(config.sensor_profile)?;
+    validate_phase3_inputs(config, &foundation)?;
+    create_new_game_with_identity_and_research(
+        config,
+        &foundation,
+        None,
+        false,
+        1,
+        FreshRecoveryResearch::AwakeRestV1,
+    )
+}
+
+/// Fresh opt-in body-rate study with the existing awake-rest mechanism. Ordinary
+/// births and loaded creatures retain their exact inherited chemistry and clocks.
+pub fn create_canonical_new_game_with_recovery_timescale_research_v1(
+    config: &CanonicalNewGameConfig,
+) -> Result<CanonicalNewGame, ScaffoldContractError> {
+    let foundation = FoundationWeightAsset::builtin_nano512_v1(config.sensor_profile)?;
+    validate_phase3_inputs(config, &foundation)?;
+    create_new_game_with_identity_and_research(
+        config,
+        &foundation,
+        None,
+        false,
+        1,
+        FreshRecoveryResearch::TimescaleV1,
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FreshRecoveryResearch {
+    None,
+    AwakeRestV1,
+    TimescaleV1,
+}
+
 /// Explicit N2048 experiment using the same ecology and inherited physiology.
 /// The asset remains bound into each genome for archive and exact restore.
+pub fn create_canonical_new_game_with_n2048_experimental_candidate(
+    config: &CanonicalNewGameConfig,
+    foundation: &FoundationWeightAsset,
+) -> Result<CanonicalNewGame, ScaffoldContractError> {
+    if !foundation.is_n2048_experimental_graph() {
+        return Err(ScaffoldContractError::PhenotypeCompile);
+    }
+    create_n2048_candidate_inner(config, foundation)
+}
+
 pub fn create_canonical_new_game_with_n2048_candidate(
+    config: &CanonicalNewGameConfig,
+    foundation: &FoundationWeightAsset,
+) -> Result<CanonicalNewGame, ScaffoldContractError> {
+    if foundation.is_n2048_experimental_graph() {
+        return Err(ScaffoldContractError::PhenotypeCompile);
+    }
+    create_n2048_candidate_inner(config, foundation)
+}
+
+fn create_n2048_candidate_inner(
     config: &CanonicalNewGameConfig,
     foundation: &FoundationWeightAsset,
 ) -> Result<CanonicalNewGame, ScaffoldContractError> {
@@ -107,7 +168,8 @@ pub fn create_canonical_foundation_training_group(
     foundation: &FoundationWeightAsset,
 ) -> Result<CanonicalNewGame, ScaffoldContractError> {
     let mut config = CanonicalNewGameConfig::phase3(world_seed, 1)?;
-    if founder_seed_base == 0
+    if foundation.is_n2048_experimental_graph()
+        || founder_seed_base == 0
         || foundation.manifest().capacity_class_id() != BrainCapacityClass::N2048_ID
     {
         return Err(ScaffoldContractError::PhenotypeCompile);
@@ -140,6 +202,49 @@ fn create_new_game_inner(
     candidate: Option<&alife_core::Nano512ActionCreditCandidateV2>,
     training_group: bool,
 ) -> Result<CanonicalNewGame, ScaffoldContractError> {
+    create_new_game_with_identity(config, foundation, candidate, training_group, 1)
+}
+
+/// Explicit offline new individual, with the usual newborn biology/ecology.
+/// Identity is allocated by the training lineage owner, never reused from a save.
+pub fn create_canonical_training_new_life(
+    config: &CanonicalNewGameConfig,
+    foundation: &FoundationWeightAsset,
+    organism_id: OrganismId,
+) -> Result<CanonicalNewGame, ScaffoldContractError> {
+    if organism_id.raw() == 0 || config.founder_count != 1 {
+        return Err(ScaffoldContractError::InvalidId);
+    }
+    // Apply the ordinary candidate admission before allocating a new identity.
+    create_canonical_new_game_with_n2048_candidate(config, foundation)?;
+    create_new_game_with_identity(config, foundation, None, false, organism_id.raw())
+}
+
+fn create_new_game_with_identity(
+    config: &CanonicalNewGameConfig,
+    foundation: &FoundationWeightAsset,
+    candidate: Option<&alife_core::Nano512ActionCreditCandidateV2>,
+    training_group: bool,
+    first_organism_id: u64,
+) -> Result<CanonicalNewGame, ScaffoldContractError> {
+    create_new_game_with_identity_and_research(
+        config,
+        foundation,
+        candidate,
+        training_group,
+        first_organism_id,
+        FreshRecoveryResearch::None,
+    )
+}
+
+fn create_new_game_with_identity_and_research(
+    config: &CanonicalNewGameConfig,
+    foundation: &FoundationWeightAsset,
+    candidate: Option<&alife_core::Nano512ActionCreditCandidateV2>,
+    training_group: bool,
+    first_organism_id: u64,
+    recovery_research: FreshRecoveryResearch,
+) -> Result<CanonicalNewGame, ScaffoldContractError> {
     let manifest = foundation.manifest();
     let foundation_identity = FoundationGeneticIdentity::new(
         manifest.foundation_id().raw(),
@@ -155,7 +260,11 @@ fn create_new_game_inner(
 
     for slot in 0..config.founder_count {
         let ordinal = u64::from(slot) + 1;
-        let organism_id = OrganismId(ordinal);
+        let organism_id = OrganismId(
+            first_organism_id
+                .checked_add(u64::from(slot))
+                .ok_or(ScaffoldContractError::InvalidId)?,
+        );
         let founder_seed = config
             .founder_seed_base
             .checked_mul(16)
@@ -186,6 +295,20 @@ fn create_new_game_inner(
         )?;
         calibrate_inherited_founder_biochemistry(&mut genome)?;
         enable_inherited_newborn_nociception(&mut genome)?;
+        if recovery_research != FreshRecoveryResearch::None {
+            genome.chemistry.graph = genome
+                .chemistry
+                .graph
+                .with_awake_rest_recovery_v1(alife_core::AlleleSide::Maternal)?
+                .with_awake_rest_recovery_v1(alife_core::AlleleSide::Paternal)?;
+        }
+        if recovery_research == FreshRecoveryResearch::TimescaleV1 {
+            genome.chemistry.graph = genome
+                .chemistry
+                .graph
+                .with_recovery_timescale_v1(alife_core::AlleleSide::Maternal)?
+                .with_recovery_timescale_v1(alife_core::AlleleSide::Paternal)?;
+        }
         if let Some(candidate) = candidate {
             genome = genome.with_nano512_action_credit_candidate(candidate.clone())?;
         }
@@ -376,6 +499,7 @@ fn calibrate_inherited_founder_biochemistry(
             .with_waking_recovery(allele)?
             .with_health_distress(allele)?
             .with_player_reward(allele)?
+            .with_social_disapproval_v1(allele)?
             .with_play_stimulation(allele)?;
     }
     Ok(())
@@ -536,3 +660,6 @@ fn initial_creature_save(
         gpu_brain: None,
     })
 }
+
+#[cfg(test)]
+mod recovery_timescale_tests;

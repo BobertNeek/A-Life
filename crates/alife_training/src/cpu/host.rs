@@ -35,6 +35,19 @@ pub enum CpuHostError {
 }
 #[derive(Clone)]
 struct Resident {
+    navigation2349: Option<NavigationState2349>,
+    maze_blocked2346: Option<MazeBlockedHistory2346>,
+    active_approach_intent2327: Option<ActiveApproachIntent2327>,
+    joint_comparison_mode: Option<u16>,
+    memory_readout: Option<FrozenMemoryReadoutConstructionV1>,
+    memory_readout_digest: Option<[u64; 4]>,
+    #[cfg(test)]
+    last_terminal_capture: Option<(FinalizedMemoryRecall, ExperiencePatch)>,
+    terminal_channel2135: Option<TerminalChannelState2135>,
+    // Process-local proof of the last completed boundary. Private state is
+    // invalidated before mutation and resealed before a staged host is committed.
+    // Never restored from serialized data; cold admission recomputes the digest.
+    sealed_authority: Option<ResidentAuthority>,
     neural: CpuOrganismState,
     activity: CpuActivityState,
     v11: GpuV11CausalState,
@@ -47,6 +60,32 @@ struct Resident {
     replay: Vec<CpuReplayEvent>,
     language_grounding: LanguageGroundingLedger,
 }
+#[derive(Clone, Copy)]
+struct ResidentAuthority {
+    brain: [u64; 4],
+    memory: [u64; 4],
+    sampling_seed: u32,
+    sampling_counter: u32,
+}
+impl ResidentAuthority {
+    fn validate(
+        self,
+        record: &alife_world::WorldOrganismRecord,
+        sampling_seed: u32,
+        sampling_counter: u32,
+    ) -> Result<(), CpuHostError> {
+        if self.sampling_seed != sampling_seed
+            || self.sampling_counter != sampling_counter
+            || record.state_graph().brain.content_digest != self.brain
+            || record.state_graph().memory.content_digest != self.memory
+        {
+            return Err(CpuHostError::State(
+                "canonical organism authority differs from private CPU state",
+            ));
+        }
+        Ok(())
+    }
+}
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct CpuReplayEvent {
     event: SleepReplayEvent,
@@ -55,6 +94,16 @@ struct CpuReplayEvent {
 }
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CpuResidentCheckpoint {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub navigation2349: Option<NavigationState2349>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maze_blocked2346: Option<MazeBlockedHistory2346>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_approach_intent2327: Option<ActiveApproachIntent2327>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_readout: Option<FrozenMemoryReadoutConstructionV1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_channel2135: Option<TerminalChannelState2135>,
     pub neural: CpuOrganismCheckpoint,
     pub activity: CpuActivityState,
     pub neural_topology: GpuV11Checkpoint,
@@ -71,6 +120,16 @@ pub struct CpuResidentCheckpoint {
 }
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CpuCanonicalCheckpoint {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub experienced_navigation2349: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maze_program2346: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_opportunity_coverage2313: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joint_membership2177: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_context2135: Option<TerminalContextConfig2135>,
     pub schema_version: u16,
     pub phenotype_hash: PhenotypeHash,
     pub founder_weight_digest: [u64; 4],
@@ -87,6 +146,15 @@ pub struct CpuCanonicalCheckpoint {
 /// chemistry, memories, predictor, neural traces, sleep, sequence and RNG counter.
 #[derive(Clone)]
 pub struct CpuCanonicalHost {
+    experienced_navigation2349: Option<u16>,
+    maze_program2346: Option<u16>,
+    candidate_opportunity_coverage2313: Option<u16>,
+    #[cfg(test)]
+    fail_joint_membership_after_admission: bool,
+    #[cfg(test)]
+    fail_ingest_outcome_binding2286: bool,
+    joint_membership2177: Option<u16>,
+    terminal_context2135: Option<TerminalContextConfig2135>,
     world: HeadlessWorld,
     creatures: Vec<CreatureSaveState>,
     phenotype_hash: PhenotypeHash,
@@ -95,8 +163,239 @@ pub struct CpuCanonicalHost {
     sampling_seed: u32,
     sampling_counter: u32,
 }
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone)]
 pub struct CpuCollectedDecision {
+    pub navigation2349: Option<NavigationReceipt2349>,
+    pub active_approach_opportunity2327: Option<ActiveApproachOpportunityRow2327>,
+    pub approach_attention_feedback2325: Option<ApproachAttentionFeedback2325>,
+    /// Present only for the versioned plan-2 JSON wire; not an auxiliary reward.
+    pub memory_plan2242: Option<MemoryPlanRow2242>,
+    pub joint_membership2177: Option<JointMembershipLiveReceipt2177>,
+    // Test-only capture from the exact call which charges this real native step.
+    // Not persisted, imported, reported as component-specific physiology, or
+    // included in diagnostic serialization.
+    #[cfg(test)]
+    pub(super) cognitive_cost_capture: Option<(CognitiveWorkCostPolicy, f32, f32, f32)>,
+    #[cfg(test)]
+    pub(super) cognitive_body_cost_capture: Option<(BodyState, BodyState)>,
+    /// Explicitly requested cognitive action-phase/input facts, candidate aligned.
+    /// Ordinary preparation does not request these for reporting. Offboard viewers
+    /// use MemorySidecarState::inspect_execution_evidence instead. These are not
+    /// isolated physiological effects or a policy override.
+    pub executed_action_recall: Option<Vec<Option<alife_core::ExecutedActionRecallV1>>>,
+    /// Already included once in patch cognitive memory_ops, not an extra debit.
+    pub executed_action_recall_work: u64,
+    pub memory_readout_research: Option<CpuMemoryReadoutReceiptV1>,
+    pub terminal_context2135: Option<TerminalContextReceipt2135>,
+    pub organism_id: OrganismId,
+    /// Exact native sampling counter. Older diagnostic rows lack this evidence;
+    /// they remain readable but cannot be admitted as cooperative shards.
+    pub sampling_counter: Option<u32>,
+    pub initial: crate::TrainingInitialState,
+    pub replay_tick: crate::TrainingReplayTick,
+    pub action: crate::PpoJointAction,
+    pub final_features: Vec<f32>,
+    pub brain_work: BrainWorkCounters,
+    pub biological_reward: f32,
+    pub patch: ExperiencePatch,
+}
+
+/// Final opportunity proof plus authenticated intent transition. No inferred reward.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActiveApproachOpportunityRow2327 {
+    pub frame_digest: PerceptionFrameDigest,
+    pub before: Option<ActiveApproachIntent2327>,
+    pub after: Option<ActiveApproachIntent2327>,
+    pub selection: alife_world::ActiveApproachOpportunityReceipt,
+    /// Actual intent reads/copies/update, separately from selection work.
+    pub intent_work_units: u64,
+}
+
+/// Authenticated memory of one actual successful selected Approach, not a goal.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActiveApproachIntent2327 {
+    pub source_frame_digest: PerceptionFrameDigest,
+    pub source_tick: Tick,
+    pub organism_id: OrganismId,
+    pub selected_candidate: u16,
+    pub executed: ExecutedChannelEvidenceV1,
+    pub tracked_object_id: TrackedObjectId,
+    pub target_entity: WorldEntityId,
+}
+impl ActiveApproachIntent2327 {
+    fn validate(&self) -> Result<(), CpuHostError> {
+        self.organism_id.validate()?;
+        self.tracked_object_id.validate()?;
+        self.target_entity.validate()?;
+        self.executed.validate_contract()?;
+        if self.selected_candidate as usize >= MAX_ACTION_CANDIDATES
+            || self.executed.primitive.raw() != 101
+            || !self.executed.succeeded
+            || self.executed.command_target != Some(self.target_entity)
+        {
+            return Err(CpuHostError::State("invalid active Approach source"));
+        }
+        Ok(())
+    }
+}
+
+/// Native post-execution attention feedback, never a forced action or reward.
+/// Work is a logical operation tariff: twelve fixed receipt field copies, plus
+/// each actual option/index lookup, predicate, visited channel/slot and state write.
+/// It is included once in focal-target work, not an additional energy debit.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApproachAttentionFeedback2325 {
+    pub schema_version: u16,
+    pub frame_digest: PerceptionFrameDigest,
+    pub organism_id: OrganismId,
+    pub source_tick: Tick,
+    pub selected_candidate: Option<u16>,
+    pub executed: Option<ExecutedChannelEvidenceV1>,
+    pub tracked_object_id: Option<TrackedObjectId>,
+    pub target_entity: Option<WorldEntityId>,
+    pub before: HysteresisState,
+    pub after: HysteresisState,
+    pub nominated: bool,
+    pub work_units: u64,
+}
+fn approach_attention_feedback(
+    frame: &PerceptionFrame,
+    action: &crate::PpoJointAction,
+    joint: &JointPhysicalOutcome,
+    world: &HeadlessWorld,
+    before: HysteresisState,
+) -> Result<ApproachAttentionFeedback2325, CpuHostError> {
+    let mut r = ApproachAttentionFeedback2325 {
+        schema_version: 1,
+        frame_digest: frame.frame_digest(),
+        organism_id: frame.organism_id(),
+        source_tick: frame.tick(),
+        selected_candidate: None,
+        executed: None,
+        tracked_object_id: None,
+        target_entity: None,
+        before,
+        after: before,
+        nominated: false,
+        work_units: 12,
+    };
+    r.work_units += 1; // selected locomotion option
+    let Some(index) = action.motor_candidates[0] else {
+        return Ok(r);
+    };
+    r.selected_candidate = Some(index);
+    r.work_units += 2; // receipt write and candidate lookup
+    let candidate = frame
+        .candidates()
+        .get(index as usize)
+        .ok_or(CpuHostError::State("feedback candidate missing"))?;
+    r.work_units += 1;
+    if candidate.family != CandidateActionFamily::Approach {
+        return Ok(r);
+    }
+    r.work_units += 1;
+    if candidate.action_id.raw() != 101 {
+        return Ok(r);
+    }
+    for channel in &joint.channel_outcomes {
+        r.work_units += 2; // channel visit and identity comparison
+        if channel.channel != MotorChannel::Locomotion {
+            continue;
+        }
+        r.work_units += 1;
+        let Some(executed) = channel.execution_evidence else {
+            return Ok(r);
+        };
+        r.executed = Some(executed);
+        r.work_units += 2; // receipt copy and success test
+        if !executed.succeeded {
+            return Ok(r);
+        }
+        r.work_units += 1;
+        if executed.primitive != candidate.action_id {
+            return Err(CpuHostError::State("feedback executed primitive mismatch"));
+        }
+        r.work_units += 1;
+        let Some(target) = candidate.target.entity else {
+            return Ok(r);
+        };
+        r.target_entity = Some(target);
+        r.work_units += 2; // receipt write and identity check
+        if executed.command_target != Some(target) {
+            return Err(CpuHostError::State("feedback executed target mismatch"));
+        }
+        r.work_units += 1;
+        let CandidateObservationRef::ObjectSlot(slot_index) = candidate.observation else {
+            return Ok(r);
+        };
+        for slot in frame.grounded_object_slots() {
+            r.work_units += 2;
+            if slot.slot_index != slot_index {
+                continue;
+            }
+            r.work_units += 1;
+            let Some(object) = world.entity(target) else {
+                return Ok(r);
+            };
+            r.work_units += 1;
+            if object.consumed {
+                return Ok(r);
+            }
+            r.tracked_object_id = Some(slot.tracked_object_id);
+            r.work_units += 2; // receipt write and incumbent compare
+            let identity = Some(StableFocusIdentity::TrackedObject(slot.tracked_object_id));
+            if r.after.previous_identity != identity {
+                r.after.previous_identity = identity;
+                r.after.retained_ticks = 1;
+                r.work_units += 2;
+            }
+            r.nominated = true;
+            r.work_units += 2; // nominated receipt and resident-state assignment
+            return Ok(r);
+        }
+        return Ok(r);
+    }
+    Ok(r)
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryPlanRow2242 {
+    pub phenotype_hash: PhenotypeHash,
+    pub memory_bound: f32,
+}
+#[derive(Clone, serde::Deserialize)]
+struct CollectedDecisionFlat2242 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    navigation2349: Option<NavigationReceipt2349>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    active_approach_opportunity2327: Option<ActiveApproachOpportunityRow2327>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    approach_attention_feedback2325: Option<ApproachAttentionFeedback2325>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joint_membership2177: Option<JointMembershipLiveReceipt2177>,
+    // Test-only capture from the exact call which charges this real native step.
+    // Not persisted, imported, reported as component-specific physiology, or
+    // included in diagnostic serialization.
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(super) cognitive_cost_capture: Option<(CognitiveWorkCostPolicy, f32, f32, f32)>,
+    /// Explicitly requested cognitive action-phase/input facts, candidate aligned.
+    /// Ordinary preparation does not request these for reporting. Offboard viewers
+    /// use MemorySidecarState::inspect_execution_evidence instead. These are not
+    /// isolated physiological effects or a policy override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executed_action_recall: Option<Vec<Option<alife_core::ExecutedActionRecallV1>>>,
+    /// Already included once in patch cognitive memory_ops, not an extra debit.
+    #[serde(default, skip_serializing_if = "execution_work_is_zero")]
+    pub executed_action_recall_work: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_readout_research: Option<CpuMemoryReadoutReceiptV1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_context2135: Option<TerminalContextReceipt2135>,
     pub organism_id: OrganismId,
     /// Exact native sampling counter. Older diagnostic rows lack this evidence;
     /// they remain readable but cannot be admitted as cooperative shards.
@@ -110,6 +409,533 @@ pub struct CpuCollectedDecision {
     pub biological_reward: f32,
     pub patch: ExperiencePatch,
 }
+impl From<CollectedDecisionFlat2242> for CpuCollectedDecision {
+    fn from(flat: CollectedDecisionFlat2242) -> Self {
+        Self {
+            memory_plan2242: None,
+            navigation2349: flat.navigation2349,
+            active_approach_opportunity2327: flat.active_approach_opportunity2327,
+            approach_attention_feedback2325: flat.approach_attention_feedback2325,
+            joint_membership2177: flat.joint_membership2177,
+            #[cfg(test)]
+            cognitive_cost_capture: flat.cognitive_cost_capture,
+            #[cfg(test)]
+            cognitive_body_cost_capture: None,
+            executed_action_recall: flat.executed_action_recall,
+            executed_action_recall_work: flat.executed_action_recall_work,
+            memory_readout_research: flat.memory_readout_research,
+            terminal_context2135: flat.terminal_context2135,
+            organism_id: flat.organism_id,
+            sampling_counter: flat.sampling_counter,
+            initial: flat.initial,
+            replay_tick: flat.replay_tick,
+            action: flat.action,
+            final_features: flat.final_features,
+            brain_work: flat.brain_work,
+            biological_reward: flat.biological_reward,
+            patch: flat.patch,
+        }
+    }
+}
+impl CpuCollectedDecision {
+    fn validate_navigation2349(&self) -> Result<(), CpuHostError> {
+        if let Some(r) = &self.navigation2349 {
+            r.validate_row(
+                self.patch.pre_action().perception(),
+                self.patch.header().sequence_id,
+                &self.replay_tick,
+            )?;
+        }
+        Ok(())
+    }
+    pub(super) fn validate_memory_plan2242(
+        &self,
+        phenotype: &alife_core::BrainPhenotype,
+    ) -> Result<(), crate::TrainingError> {
+        self.validate_navigation2349()
+            .map_err(|_| super::invalid())?;
+        if let Some(nav) = &self.navigation2349 {
+            for (c, bits) in self
+                .patch
+                .pre_action()
+                .perception()
+                .candidates()
+                .iter()
+                .zip(&nav.base_bits)
+            {
+                let family = phenotype
+                    .candidate_decoder()
+                    .families()
+                    .iter()
+                    .find(|f| f.family() == c.family)
+                    .ok_or_else(super::invalid)?;
+                if family
+                    .innate_contribution(
+                        self.patch.pre_action().perception().homeostasis().drives,
+                        c.features,
+                    )
+                    .to_bits()
+                    != *bits
+                {
+                    return Err(super::invalid());
+                }
+            }
+        }
+        self.patch.validate_contract()?;
+        if self.patch.decision().neural_evidence()?.phenotype_hash != phenotype.phenotype_hash() {
+            return Err(super::invalid());
+        }
+        match (
+            phenotype
+                .candidate_decoder()
+                .memory_channel()
+                .filter(|p| p.schema_version() == 2),
+            &self.memory_plan2242,
+        ) {
+            (Some(plan), Some(record))
+                if record.phenotype_hash == phenotype.phenotype_hash()
+                    && record.memory_bound.to_bits() == plan.max_candidate_gain().to_bits() =>
+            {
+                Ok(())
+            }
+            (None, None) => Ok(()),
+            _ => Err(super::invalid()),
+        }
+    }
+}
+impl<'de> serde::Deserialize<'de> for CpuCollectedDecision {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        if !d.is_human_readable() {
+            let row: Self = CollectedDecisionFlat2242::deserialize(d)?.into();
+            row.validate_navigation2349()
+                .map_err(serde::de::Error::custom)?;
+            return Ok(row);
+        }
+        let value = serde_json::Value::deserialize(d)?;
+        if value.get("memory_plan2_record_v1").is_some() {
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Envelope {
+                memory_plan2_record_v1: Payload,
+            }
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Payload {
+                plan: MemoryPlanRow2242,
+                row: CollectedDecisionFlat2242,
+            }
+            let envelope: Envelope =
+                serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+            let payload = envelope.memory_plan2_record_v1;
+            let mut row: Self = payload.row.into();
+            let neural = row
+                .patch
+                .decision()
+                .neural_evidence()
+                .map_err(serde::de::Error::custom)?;
+            if !payload.plan.memory_bound.is_finite()
+                || payload.plan.memory_bound < 0.0
+                || neural.phenotype_hash != payload.plan.phenotype_hash
+            {
+                return Err(serde::de::Error::custom(
+                    "invalid plan-2 collected row identity",
+                ));
+            }
+            row.memory_plan2242 = Some(payload.plan);
+            row.validate_navigation2349()
+                .map_err(serde::de::Error::custom)?;
+            Ok(row)
+        } else {
+            let row: Self = serde_json::from_value::<CollectedDecisionFlat2242>(value)
+                .map_err(serde::de::Error::custom)?
+                .into();
+            row.validate_navigation2349()
+                .map_err(serde::de::Error::custom)?;
+            Ok(row)
+        }
+    }
+}
+
+/// Shared-event research context and actual/reserved work, not isolated credit.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JointMembershipLiveReceipt2177 {
+    pub schema_version: u16,
+    pub sources: Vec<alife_core::memory::JointMembershipSourceV1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comparison: Option<JointMembershipComparison2182>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub success_projection2275: Option<JointContactSuccessProjection2275>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ingest_outcome_projection2286: Option<JointIngestOutcomeProjection2286>,
+    pub query_work: u64,
+    pub admission_planning_work: u64,
+    pub admission_reserved_work: u64,
+    pub admission_actual_work: u64,
+}
+
+/// Queried evidence is not necessarily applied to the decision context.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JointMembershipComparison2182 {
+    pub apply: bool,
+    /// Absent on historical all-family comparison rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied_family2266: Option<CandidateActionFamily>,
+    /// Explicit all-but-Ingest mask; absent on modes 0–9.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied_family_mask2278: Option<u8>,
+    pub queried_sources: Vec<alife_core::memory::JointMembershipSourceV1>,
+}
+
+/// Explicit CPU decoder policy. Raw joint recall and cognitive context are not
+/// rewritten: only the ordinary success component is projected to Contact 33.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JointContactSuccessProjection2275 {
+    pub apply: bool,
+    pub ordinary_query: MemoryRecallReceipt,
+    pub work: u64,
+    pub candidates: Vec<JointContactSuccessCandidate2275>,
+}
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JointContactSuccessCandidate2275 {
+    pub candidate_index: u16,
+    pub ordinary_success: f32,
+    pub ordinary_confidence: f32,
+    pub ordinary_source_count: u16,
+    pub ordinary_best_source: Option<MemoryId>,
+    pub ordinary_sources: MemoryFamilySourcesV1,
+    pub joint_weighted_success: f32,
+    pub projected_weighted_success: f32,
+    pub output_weighted_success: f32,
+}
+
+fn project_joint_contact_success2275(
+    frame: &PerceptionFrame,
+    joint: &FinalizedMemoryRecall,
+    ordinary_frame: &PerceptionFrame,
+    ordinary: &FinalizedMemoryRecall,
+    tick: &mut crate::TrainingReplayTick,
+    apply: bool,
+) -> Result<JointContactSuccessProjection2275, CpuHostError> {
+    // Each recall validates against its OWN finalized context. Cross-binding
+    // never accepts an arbitrary scalar or a basis from another private bank.
+    joint.validate_for_frame(frame)?;
+    ordinary.validate_for_frame(ordinary_frame)?;
+    let a = joint.receipt();
+    let b = ordinary.receipt();
+    let sources = ordinary
+        .family_sources()
+        .ok_or(CpuHostError::State("projection lacks ordinary provenance"))?;
+    if frame.base_digest() != ordinary_frame.base_digest()
+        || frame.organism_id() != ordinary_frame.organism_id()
+        || frame.tick() != ordinary_frame.tick()
+        || a.bank_digest != b.bank_digest
+        || a.input_generation != b.input_generation
+        || a.organism_id_raw != b.organism_id_raw
+        || joint.candidate_keys().len() != ordinary.candidate_keys().len()
+        || joint
+            .candidate_keys()
+            .iter()
+            .zip(ordinary.candidate_keys())
+            .any(|(a, b)| a.query() != b.query())
+        || frame.candidates().len() != tick.candidates.len()
+        || sources.len() != tick.candidates.len()
+        || joint.context().candidates.len() != tick.candidates.len()
+        || ordinary.context().candidates.len() != tick.candidates.len()
+    {
+        return Err(CpuHostError::State(
+            "projection ordinary/joint binding mismatch",
+        ));
+    }
+    let mut candidates = Vec::new();
+    // Logical tariff: binding checks, two immutable recall validations/context
+    // reads, one candidate family check, component selection/copy, and complete
+    // source provenance copying. Both apply/withhold perform the same assignment.
+    let mut work = 16 + 4 * joint.context().candidates.len() as u64 * 16;
+    for (i, (native, encoded)) in frame
+        .candidates()
+        .iter()
+        .zip(&mut tick.candidates)
+        .enumerate()
+    {
+        if native.family != encoded.family {
+            return Err(CpuHostError::State("projection candidate family mismatch"));
+        }
+        work += 1;
+        if native.family != CandidateActionFamily::Contact {
+            continue;
+        }
+        let c = &ordinary.context().candidates[i];
+        let j = &joint.context().candidates[i];
+        let joint_value = j.family_value[1] * j.family_confidence.raw().clamp(0.0, 1.0);
+        if c.candidate_index as usize != i
+            || j.candidate_index as usize != i
+            || encoded.decoder_inputs[33].to_bits() != joint_value.to_bits()
+        {
+            return Err(CpuHostError::State(
+                "projection candidate component mismatch",
+            ));
+        }
+        let value = c.family_value[1] * c.family_confidence.raw().clamp(0.0, 1.0);
+        let output = if apply { value } else { joint_value };
+        work += 12 + 16 * sources[i].sources.iter().flatten().count() as u64;
+        candidates.push(JointContactSuccessCandidate2275 {
+            candidate_index: c.candidate_index,
+            ordinary_success: c.family_value[1],
+            ordinary_confidence: c.family_confidence.raw(),
+            ordinary_source_count: c.family_source_count,
+            ordinary_best_source: c.best_family_source,
+            ordinary_sources: sources[i].clone(),
+            joint_weighted_success: joint_value,
+            projected_weighted_success: value,
+            output_weighted_success: output,
+        });
+        encoded.decoder_inputs[33] = output;
+    }
+    Ok(JointContactSuccessProjection2275 {
+        apply,
+        ordinary_query: b.clone(),
+        work,
+        candidates,
+    })
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JointIngestOutcomeProjection2286 {
+    pub apply: bool,
+    pub component_mask: u8,
+    pub cost_revision: u16,
+    pub requires_positive_ordinary_support: bool,
+    pub ordinary: OrdinaryIngestOutcomeEvidence2286,
+    pub actual_cpu_ops: u64,
+    pub candidates: Vec<JointIngestOutcomeCandidate2286>,
+}
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JointIngestOutcomeCandidate2286 {
+    pub candidate_index: u16,
+    pub support_eligible: bool,
+    pub applied: bool,
+    pub joint_values: [f32; 2],
+    pub joint_confidence: f32,
+    pub joint_source_count: u16,
+    pub joint_best_source: Option<MemoryId>,
+    pub joint_weighted: [f32; 2],
+    pub ordinary_weighted: [f32; 2],
+    pub output_weighted: [f32; 2],
+}
+fn project_joint_ingest_outcome2286(
+    frame: &PerceptionFrame,
+    joint: &FinalizedMemoryRecall,
+    basis: OrdinaryIngestOutcomeBasis2286,
+    tick: &mut crate::TrainingReplayTick,
+    apply: bool,
+) -> Result<JointIngestOutcomeProjection2286, CpuHostError> {
+    if tick.candidates.len() != frame.candidates().len() {
+        return Err(CpuHostError::State(
+            "Ingest projection candidate count mismatch",
+        ));
+    }
+    let mut actual = basis.validate_for_recall(frame, joint)?;
+    let ordinary = basis.into_evidence();
+    let mut candidates = Vec::with_capacity(ordinary.rows.len());
+    for row in &ordinary.rows {
+        let i = usize::from(row.candidate_index);
+        let encoded = &mut tick.candidates[i];
+        actual += 1; // Executed destination-family binding event.
+        if encoded.family != CandidateActionFamily::Ingest {
+            return Err(CpuHostError::State(
+                "Ingest projection destination mismatch",
+            ));
+        }
+        let eligible = row.source_count > 0 && row.confidence > 0.0 && row.provenance_valid;
+        let apply_row = apply && eligible;
+        actual += 1; // Actual fixed support-gate event in both arms.
+        if eligible != row.support_eligible {
+            return Err(CpuHostError::State("Ingest support eligibility mismatch"));
+        }
+        let raw = &joint.context().candidates[i];
+        let mut old = [0.; 2];
+        let mut weighted = [0.; 2];
+        let mut output = [0.; 2];
+        for (component, lane) in [32, 35].into_iter().enumerate() {
+            old[component] = encoded.decoder_inputs[lane];
+            actual += 1; // component read
+            weighted[component] = row.values[component] * row.confidence;
+            actual += 1; // product
+            output[component] = if apply_row {
+                weighted[component]
+            } else {
+                old[component]
+            };
+            actual += 1;
+            encoded.decoder_inputs[lane] = output[component];
+            actual += 1; // assignment even withheld
+            actual += 1; // emitted component receipt event below
+        }
+        candidates.push(JointIngestOutcomeCandidate2286 {
+            candidate_index: row.candidate_index,
+            support_eligible: eligible,
+            applied: apply_row,
+            joint_values: [raw.family_value[0], raw.family_value[3]],
+            joint_confidence: raw.family_confidence.raw(),
+            joint_source_count: raw.family_source_count,
+            joint_best_source: raw.best_family_source,
+            joint_weighted: old,
+            ordinary_weighted: weighted,
+            output_weighted: output,
+        });
+    }
+    if actual != ordinary.work.cpu_transform {
+        return Err(CpuHostError::State(
+            "Ingest projection actual/precharged work mismatch",
+        ));
+    }
+    Ok(JointIngestOutcomeProjection2286 {
+        apply,
+        component_mask: 9,
+        cost_revision: 1,
+        requires_positive_ordinary_support: true,
+        ordinary,
+        actual_cpu_ops: actual,
+        candidates,
+    })
+}
+
+fn charge_joint_membership_work(
+    activity: &mut CpuActivityBudget,
+    work: u64,
+) -> Result<(), CpuHostError> {
+    activity.work.memory_context_ops = activity
+        .work
+        .memory_context_ops
+        .checked_add(work)
+        .ok_or(CpuHostError::State("joint membership work overflow"))?;
+    let policy = BrainActivityPolicyV1::production_v1();
+    activity.debit_atp_q16 = policy
+        .cost
+        .q24_to_atp_q16_round_half_up(policy.cost.neural_cost_q24(&activity.work)?)?;
+    activity.affordable = activity.debit_atp_q16 <= activity.available_atp_q16;
+    if !activity.affordable {
+        return Err(CpuHostError::State("joint membership work exceeds ATP"));
+    }
+    Ok(())
+}
+
+fn execution_work_is_zero(work: &u64) -> bool {
+    *work == 0
+}
+
+#[path = "terminal_row_wire.rs"]
+mod terminal_row_wire;
+
+impl serde::Serialize for CpuCollectedDecision {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // Preserve the original flat field order and omissions without cloning
+        // resident-derived arrays. Plan-2 envelopes support matching-reader training;
+        // the existing auxiliary research modes remain diagnostic-only.
+        #[derive(serde::Serialize)]
+        struct Flat<'a> {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            navigation2349: &'a Option<NavigationReceipt2349>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            active_approach_opportunity2327: &'a Option<ActiveApproachOpportunityRow2327>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            approach_attention_feedback2325: &'a Option<ApproachAttentionFeedback2325>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            joint_membership2177: &'a Option<JointMembershipLiveReceipt2177>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            executed_action_recall: &'a Option<Vec<Option<alife_core::ExecutedActionRecallV1>>>,
+            #[serde(skip_serializing_if = "execution_work_is_zero")]
+            executed_action_recall_work: u64,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            memory_readout_research: &'a Option<CpuMemoryReadoutReceiptV1>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            terminal_context2135: &'a Option<TerminalContextReceipt2135>,
+            organism_id: &'a OrganismId,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            sampling_counter: &'a Option<u32>,
+            initial: &'a crate::TrainingInitialState,
+            replay_tick: &'a crate::TrainingReplayTick,
+            action: &'a crate::PpoJointAction,
+            final_features: &'a Vec<f32>,
+            brain_work: &'a BrainWorkCounters,
+            biological_reward: &'a f32,
+            patch: &'a ExperiencePatch,
+        }
+        let flat = Flat {
+            navigation2349: &self.navigation2349,
+            active_approach_opportunity2327: &self.active_approach_opportunity2327,
+            approach_attention_feedback2325: &self.approach_attention_feedback2325,
+            joint_membership2177: &self.joint_membership2177,
+            executed_action_recall: &self.executed_action_recall,
+            executed_action_recall_work: self.executed_action_recall_work,
+            memory_readout_research: &self.memory_readout_research,
+            terminal_context2135: &self.terminal_context2135,
+            organism_id: &self.organism_id,
+            sampling_counter: &self.sampling_counter,
+            initial: &self.initial,
+            replay_tick: &self.replay_tick,
+            action: &self.action,
+            final_features: &self.final_features,
+            brain_work: &self.brain_work,
+            biological_reward: &self.biological_reward,
+            patch: &self.patch,
+        };
+        if let Some(plan) = &self.memory_plan2242 {
+            if !serializer.is_human_readable() {
+                return Err(serde::ser::Error::custom(
+                    "plan-2 collected rows require the versioned JSON envelope",
+                ));
+            }
+            #[derive(serde::Serialize)]
+            struct Payload<'a, T> {
+                plan: &'a MemoryPlanRow2242,
+                row: &'a T,
+            }
+            #[derive(serde::Serialize)]
+            struct Envelope<'a, T> {
+                memory_plan2_record_v1: Payload<'a, T>,
+            }
+            return Envelope {
+                memory_plan2_record_v1: Payload { plan, row: &flat },
+            }
+            .serialize(serializer);
+        }
+        if self
+            .joint_membership2177
+            .as_ref()
+            .is_some_and(|r| r.comparison.is_some())
+        {
+            #[derive(serde::Serialize)]
+            struct ComparisonEnvelope<'a, T> {
+                joint_membership2182_comparison_record_v1: &'a T,
+            }
+            ComparisonEnvelope {
+                joint_membership2182_comparison_record_v1: &flat,
+            }
+            .serialize(serializer)
+        } else if self.joint_membership2177.is_some() {
+            #[derive(serde::Serialize)]
+            struct Envelope<'a, T> {
+                joint_membership2177_research_record_v1: &'a T,
+            }
+            Envelope {
+                joint_membership2177_research_record_v1: &flat,
+            }
+            .serialize(serializer)
+        } else if self.memory_readout_research.is_some() {
+            super::memory_binding::serialize_research_row(&flat, serializer)
+        } else {
+            terminal_row_wire::serialize(&flat, self.terminal_context2135.is_some(), serializer)
+        }
+    }
+}
+
 pub struct CpuCanonicalStep {
     pub tick_before: Tick,
     pub tick_after: Tick,
@@ -159,7 +985,9 @@ impl CpuCanonicalHost {
                 || record.sleep_cycle_id() != 0
                 || record.birth_tick() != world.tick()
             {
-                return Err(CpuHostError::State("fresh cohort requires newborn canonical organism records; use exact restore for existing individuals"));
+                return Err(CpuHostError::State(
+                    "fresh cohort requires newborn canonical organism records; use exact restore for existing individuals",
+                ));
             }
             validate_record_founder(record, founder)?;
             let id = record.organism_id();
@@ -179,6 +1007,16 @@ impl CpuCanonicalHost {
             residents.insert(
                 id.raw(),
                 Resident {
+                    navigation2349: None,
+                    maze_blocked2346: None,
+                    active_approach_intent2327: None,
+                    joint_comparison_mode: None,
+                    memory_readout: None,
+                    memory_readout_digest: None,
+                    #[cfg(test)]
+                    last_terminal_capture: None,
+                    terminal_channel2135: None,
+                    sealed_authority: None,
                     neural,
                     activity: CpuActivityState::default(),
                     v11,
@@ -211,6 +1049,15 @@ impl CpuCanonicalHost {
             ));
         }
         let mut host = Self {
+            #[cfg(test)]
+            fail_joint_membership_after_admission: false,
+            #[cfg(test)]
+            fail_ingest_outcome_binding2286: false,
+            experienced_navigation2349: None,
+            maze_program2346: None,
+            candidate_opportunity_coverage2313: None,
+            joint_membership2177: None,
+            terminal_context2135: None,
             world,
             creatures,
             phenotype_hash: p.phenotype_hash(),
@@ -307,6 +1154,792 @@ impl CpuCanonicalHost {
         }
         Ok(result)
     }
+    /// Fresh CPU research opt-in. It does not migrate an acquired life.
+    pub fn enable_joint_membership2177(
+        &mut self,
+        founder: &CpuFoundationTrainer,
+    ) -> Result<(), CpuHostError> {
+        self.validate_joint_membership_enable(founder)?;
+        let mut next = self.clone();
+        next.joint_membership2177 = Some(1);
+        for resident in next.residents.values_mut() {
+            resident.joint_comparison_mode = Some(1);
+        }
+        next.seal_all_residents()?;
+        *self = next;
+        Ok(())
+    }
+
+    fn validate_joint_membership_enable(
+        &self,
+        founder: &CpuFoundationTrainer,
+    ) -> Result<(), CpuHostError> {
+        self.validate_founder(founder)?;
+        if self.sampling_counter != 0
+            || self.joint_membership2177.is_some()
+            || self.terminal_context2135.is_some()
+            || self
+                .residents
+                .values()
+                .any(|r| r.next_sequence != 1 || r.memory_readout.is_some())
+        {
+            return Err(CpuHostError::State(
+                "joint membership requires fresh exclusive construction",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Fresh equal-work route control; mode 2 applies and mode 3 withholds.
+    pub fn enable_joint_membership_comparison2182(
+        &mut self,
+        founder: &CpuFoundationTrainer,
+        apply: bool,
+    ) -> Result<(), CpuHostError> {
+        let mut next = self.clone();
+        next.validate_joint_membership_enable(founder)?;
+        next.joint_membership2177 = Some(if apply { 2 } else { 3 });
+        for resident in next.residents.values_mut() {
+            resident.joint_comparison_mode = next.joint_membership2177;
+        }
+        next.seal_all_residents()?;
+        *self = next;
+        Ok(())
+    }
+
+    /// Fresh-only Contact route candidate. Modes 4/5 are sealed into resident
+    /// authority and schema 9; existing acquired checkpoints are never migrated.
+    pub fn enable_joint_membership_contact_comparison2266(
+        &mut self,
+        founder: &CpuFoundationTrainer,
+        apply: bool,
+    ) -> Result<(), CpuHostError> {
+        let mut next = self.clone();
+        next.validate_joint_membership_enable(founder)?;
+        next.joint_membership2177 = Some(if apply { 4 } else { 5 });
+        for resident in next.residents.values_mut() {
+            resident.joint_comparison_mode = next.joint_membership2177;
+        }
+        next.seal_all_residents()?;
+        *self = next;
+        Ok(())
+    }
+
+    /// Fresh-only Contact route candidate. Modes 6/7 are sealed into resident
+    /// authority and schema 10; existing acquired checkpoints are never migrated.
+    pub fn enable_joint_membership_contact_query_comparison2273(
+        &mut self,
+        founder: &CpuFoundationTrainer,
+        apply: bool,
+    ) -> Result<(), CpuHostError> {
+        let mut next = self.clone();
+        next.validate_joint_membership_enable(founder)?;
+        next.joint_membership2177 = Some(if apply { 6 } else { 7 });
+        for resident in next.residents.values_mut() {
+            resident.joint_comparison_mode = next.joint_membership2177;
+        }
+        next.seal_all_residents()?;
+        *self = next;
+        Ok(())
+    }
+
+    /// Fresh-only full-query Contact success-component projection (schema 12, cost revision 2).
+    /// Both modes apply joint Contact recall; mode 9 withholds only lane 33 projection.
+    pub fn enable_joint_contact_success_projection2275(
+        &mut self,
+        founder: &CpuFoundationTrainer,
+        apply_projection: bool,
+    ) -> Result<(), CpuHostError> {
+        let mut next = self.clone();
+        next.validate_joint_membership_enable(founder)?;
+        next.joint_membership2177 = Some(if apply_projection { 8 } else { 9 });
+        for resident in next.residents.values_mut() {
+            resident.joint_comparison_mode = next.joint_membership2177;
+        }
+        next.seal_all_residents()?;
+        *self = next;
+        Ok(())
+    }
+
+    /// Fresh-only full-query non-Ingest mask (191), checkpoint schema 13.
+    pub fn enable_joint_membership_non_ingest_comparison2278(
+        &mut self,
+        founder: &CpuFoundationTrainer,
+        apply: bool,
+    ) -> Result<(), CpuHostError> {
+        let mut next = self.clone();
+        next.validate_joint_membership_enable(founder)?;
+        next.joint_membership2177 = Some(if apply { 10 } else { 11 });
+        for resident in next.residents.values_mut() {
+            resident.joint_comparison_mode = next.joint_membership2177;
+        }
+        next.seal_all_residents()?;
+        *self = next;
+        Ok(())
+    }
+
+    /// Fresh global-joint Ingest valence/energy projection, component mask 9.
+    pub fn enable_joint_ingest_outcome_projection2286(
+        &mut self,
+        founder: &CpuFoundationTrainer,
+        apply_projection: bool,
+    ) -> Result<(), CpuHostError> {
+        let mut next = self.clone();
+        next.validate_joint_membership_enable(founder)?;
+        next.joint_membership2177 = Some(if apply_projection { 12 } else { 13 });
+        for resident in next.residents.values_mut() {
+            resident.joint_comparison_mode = next.joint_membership2177;
+        }
+        next.seal_all_residents()?;
+        *self = next;
+        Ok(())
+    }
+
+    /// Fresh direct global query, preserving supported projection semantics.
+    pub fn enable_joint_ingest_direct2295(
+        &mut self,
+        founder: &CpuFoundationTrainer,
+        apply_projection: bool,
+    ) -> Result<(), CpuHostError> {
+        let mut next = self.clone();
+        next.validate_joint_membership_enable(founder)?;
+        next.joint_membership2177 = Some(if apply_projection { 14 } else { 15 });
+        for resident in next.residents.values_mut() {
+            resident.joint_comparison_mode = next.joint_membership2177;
+        }
+        next.seal_all_residents()?;
+        *self = next;
+        Ok(())
+    }
+
+    /// Explicit research sensing/repertoire capability, never a genome migration.
+    /// Explicit innate graph comparator, not acquired neural learning. Original remains immutable.
+    pub fn fork_with_experienced_navigation_for_research2349(
+        &self,
+        founder: &CpuFoundationTrainer,
+    ) -> Result<Self, CpuHostError> {
+        self.fork_navigation_mode2349(founder, 1)
+    }
+    /// Separate innate known-route comparator, never a state migration or learned skill.
+    pub fn fork_with_graph_goal_route_for_research2349(
+        &self,
+        founder: &CpuFoundationTrainer,
+    ) -> Result<Self, CpuHostError> {
+        self.fork_navigation_mode2349(founder, 2)
+    }
+    fn fork_navigation_mode2349(
+        &self,
+        founder: &CpuFoundationTrainer,
+        mode: u16,
+    ) -> Result<Self, CpuHostError> {
+        let before = self.checkpoint(founder)?;
+        if before.schema_version != 19
+            || self.maze_program2346 != Some(1)
+            || self.experienced_navigation2349.is_some()
+            || self.residents.is_empty()
+            || self
+                .world
+                .organism_registry()
+                .iter()
+                .any(|r| !r.lifecycle().is_alive())
+        {
+            return Err(CpuHostError::State(
+                "navigation requires living CP19 retained source",
+            ));
+        }
+        let mut next = self.clone();
+        next.experienced_navigation2349 = Some(mode);
+        for (&raw, r) in &mut next.residents {
+            let mut navigation = NavigationState2349::empty(OrganismId(raw))?;
+            navigation.version = mode;
+            r.navigation2349 = Some(navigation);
+            r.sealed_authority = None;
+        }
+        next.seal_all_residents()?;
+        let after = next.checkpoint(founder)?;
+        let mut norm = after.clone();
+        norm.schema_version = 19;
+        norm.experienced_navigation2349 = None;
+        for r in &mut norm.residents {
+            r.navigation2349 = None;
+        }
+        // Verify each world record differs ONLY by the correctly derived new brain seal.
+        let old = before
+            .world
+            .world
+            .organism_records
+            .as_ref()
+            .ok_or(CpuHostError::State("missing original records"))?;
+        let new = norm
+            .world
+            .world
+            .organism_records
+            .as_mut()
+            .ok_or(CpuHostError::State("missing new records"))?;
+        if old.len() != new.len() {
+            return Err(CpuHostError::State("navigation changed record population"));
+        }
+        for (a, b) in old.iter().zip(new.iter_mut()) {
+            let mut expected = a.clone();
+            expected.seal_cognitive_subsystems(
+                a.biochemistry().tick,
+                b.state_graph().brain.content_digest,
+                a.state_graph().memory.content_digest,
+            )?;
+            if serde_json::to_vec(&expected)? != serde_json::to_vec(b)? {
+                return Err(CpuHostError::State("navigation changed old private record"));
+            }
+            *b = a.clone();
+        }
+        if serde_json::to_vec(&norm)? != serde_json::to_vec(&before)? {
+            return Err(CpuHostError::State(
+                "navigation altered retained state outside identity",
+            ));
+        }
+        let cold = Self::from_checkpoint(after.clone(), founder)?;
+        if serde_json::to_vec(&after)? != serde_json::to_vec(&cold.checkpoint(founder)?)? {
+            return Err(CpuHostError::State("navigation cold mismatch"));
+        }
+        Ok(next)
+    }
+    /// Preserve an acquired map and every historical receipt; change only its future controller.
+    /// Explicit retained legacy-frame migration. Never rotate or reconstruct old landmarks:
+    /// they remain UNKNOWN until genuine native reobservation. Visited topology is unchanged.
+    pub fn fork_acquired_graph_with_world_slot_frame_for_research2367(
+        &self,
+        founder: &CpuFoundationTrainer,
+    ) -> Result<Self, CpuHostError> {
+        let before = self.checkpoint(founder)?;
+        if founder.phenotype().sensor_profile() != SensorProfile::GroundedObjectSlotsV1
+            || before.schema_version != 20
+            || self.maze_program2346 != Some(1)
+            || !matches!(self.experienced_navigation2349, Some(1..=3))
+            || self.residents.is_empty()
+            || self
+                .world
+                .organism_registry()
+                .iter()
+                .any(|r| !r.lifecycle().is_alive())
+        {
+            return Err(CpuHostError::State(
+                "slot frame upgrade requires living CP20 acquired map",
+            ));
+        }
+        let mut next = self.clone();
+        for r in next.residents.values_mut() {
+            let navigation = r
+                .navigation2349
+                .as_mut()
+                .ok_or(CpuHostError::State("missing acquired map"))?;
+            navigation.map = navigation
+                .map
+                .with_world_slot_frame2367()
+                .map_err(CpuHostError::Preparation)?;
+            r.sealed_authority = None;
+        }
+        next.seal_all_residents()?;
+        let after = next.checkpoint(founder)?;
+        let mut norm = after.clone();
+        for r in &mut norm.residents {
+            r.navigation2349
+                .as_mut()
+                .ok_or(CpuHostError::State("missing upgraded map"))?
+                .map
+                .restore_frame_identity_for_check2367();
+        }
+        // Verify each world record differs ONLY by the correctly derived new brain seal.
+        let old = before
+            .world
+            .world
+            .organism_records
+            .as_ref()
+            .ok_or(CpuHostError::State("missing original records"))?;
+        let new = norm
+            .world
+            .world
+            .organism_records
+            .as_mut()
+            .ok_or(CpuHostError::State("missing new records"))?;
+        if old.len() != new.len() {
+            return Err(CpuHostError::State("navigation changed record population"));
+        }
+        for (a, b) in old.iter().zip(new.iter_mut()) {
+            let mut expected = a.clone();
+            expected.seal_cognitive_subsystems(
+                a.biochemistry().tick,
+                b.state_graph().brain.content_digest,
+                a.state_graph().memory.content_digest,
+            )?;
+            if serde_json::to_vec(&expected)? != serde_json::to_vec(b)? {
+                return Err(CpuHostError::State("navigation changed old private record"));
+            }
+            *b = a.clone();
+        }
+        if serde_json::to_vec(&norm)? != serde_json::to_vec(&before)? {
+            return Err(CpuHostError::State(
+                "navigation altered retained state outside identity",
+            ));
+        }
+        let cold = Self::from_checkpoint(after.clone(), founder)?;
+        if serde_json::to_vec(&after)? != serde_json::to_vec(&cold.checkpoint(founder)?)? {
+            return Err(CpuHostError::State("navigation cold mismatch"));
+        }
+        Ok(next)
+    }
+    pub fn fork_acquired_graph_with_goal_route_for_research2353(
+        &self,
+        founder: &CpuFoundationTrainer,
+    ) -> Result<Self, CpuHostError> {
+        let before = self.checkpoint(founder)?;
+        if before.schema_version != 20
+            || self.maze_program2346 != Some(1)
+            || self.experienced_navigation2349 != Some(1)
+            || self.residents.is_empty()
+            || self
+                .world
+                .organism_registry()
+                .iter()
+                .any(|r| !r.lifecycle().is_alive())
+        {
+            return Err(CpuHostError::State(
+                "goal route upgrade requires living CP20 mode1 retained source",
+            ));
+        }
+        let mut next = self.clone();
+        next.experienced_navigation2349 = Some(2);
+        for r in next.residents.values_mut() {
+            let navigation = r
+                .navigation2349
+                .as_mut()
+                .ok_or(CpuHostError::State("missing acquired map"))?;
+            if navigation.version != 1 {
+                return Err(CpuHostError::State("acquired map controller mismatch"));
+            }
+            navigation.version = 2;
+            r.sealed_authority = None;
+        }
+        next.seal_all_residents()?;
+        let after = next.checkpoint(founder)?;
+        let mut norm = after.clone();
+        norm.experienced_navigation2349 = Some(1);
+        for r in &mut norm.residents {
+            r.navigation2349
+                .as_mut()
+                .ok_or(CpuHostError::State("missing upgraded map"))?
+                .version = 1;
+        }
+        // Verify each world record differs ONLY by the correctly derived new brain seal.
+        let old = before
+            .world
+            .world
+            .organism_records
+            .as_ref()
+            .ok_or(CpuHostError::State("missing original records"))?;
+        let new = norm
+            .world
+            .world
+            .organism_records
+            .as_mut()
+            .ok_or(CpuHostError::State("missing new records"))?;
+        if old.len() != new.len() {
+            return Err(CpuHostError::State("navigation changed record population"));
+        }
+        for (a, b) in old.iter().zip(new.iter_mut()) {
+            let mut expected = a.clone();
+            expected.seal_cognitive_subsystems(
+                a.biochemistry().tick,
+                b.state_graph().brain.content_digest,
+                a.state_graph().memory.content_digest,
+            )?;
+            if serde_json::to_vec(&expected)? != serde_json::to_vec(b)? {
+                return Err(CpuHostError::State("navigation changed old private record"));
+            }
+            *b = a.clone();
+        }
+        if serde_json::to_vec(&norm)? != serde_json::to_vec(&before)? {
+            return Err(CpuHostError::State(
+                "navigation altered retained state outside identity",
+            ));
+        }
+        let cold = Self::from_checkpoint(after.clone(), founder)?;
+        if serde_json::to_vec(&after)? != serde_json::to_vec(&cold.checkpoint(founder)?)? {
+            return Err(CpuHostError::State("navigation cold mismatch"));
+        }
+        Ok(next)
+    }
+    /// Preserve an acquired map and every historical receipt; change only its future controller.
+    pub fn fork_acquired_graph_with_validated_map_for_research2356(
+        &self,
+        founder: &CpuFoundationTrainer,
+    ) -> Result<Self, CpuHostError> {
+        let before = self.checkpoint(founder)?;
+        if before.schema_version != 20
+            || self.maze_program2346 != Some(1)
+            || self.experienced_navigation2349 != Some(1)
+            || self.residents.is_empty()
+            || self
+                .world
+                .organism_registry()
+                .iter()
+                .any(|r| !r.lifecycle().is_alive())
+        {
+            return Err(CpuHostError::State(
+                "validated map upgrade requires living CP20 mode1 retained source",
+            ));
+        }
+        let mut next = self.clone();
+        next.experienced_navigation2349 = Some(3);
+        for r in next.residents.values_mut() {
+            let navigation = r
+                .navigation2349
+                .as_mut()
+                .ok_or(CpuHostError::State("missing acquired map"))?;
+            if navigation.version != 1 {
+                return Err(CpuHostError::State("acquired map controller mismatch"));
+            }
+            navigation.version = 3;
+            r.sealed_authority = None;
+        }
+        next.seal_all_residents()?;
+        let after = next.checkpoint(founder)?;
+        let mut norm = after.clone();
+        norm.experienced_navigation2349 = Some(1);
+        for r in &mut norm.residents {
+            r.navigation2349
+                .as_mut()
+                .ok_or(CpuHostError::State("missing upgraded map"))?
+                .version = 1;
+        }
+        // Verify each world record differs ONLY by the correctly derived new brain seal.
+        let old = before
+            .world
+            .world
+            .organism_records
+            .as_ref()
+            .ok_or(CpuHostError::State("missing original records"))?;
+        let new = norm
+            .world
+            .world
+            .organism_records
+            .as_mut()
+            .ok_or(CpuHostError::State("missing new records"))?;
+        if old.len() != new.len() {
+            return Err(CpuHostError::State("navigation changed record population"));
+        }
+        for (a, b) in old.iter().zip(new.iter_mut()) {
+            let mut expected = a.clone();
+            expected.seal_cognitive_subsystems(
+                a.biochemistry().tick,
+                b.state_graph().brain.content_digest,
+                a.state_graph().memory.content_digest,
+            )?;
+            if serde_json::to_vec(&expected)? != serde_json::to_vec(b)? {
+                return Err(CpuHostError::State("navigation changed old private record"));
+            }
+            *b = a.clone();
+        }
+        if serde_json::to_vec(&norm)? != serde_json::to_vec(&before)? {
+            return Err(CpuHostError::State(
+                "navigation altered retained state outside identity",
+            ));
+        }
+        let cold = Self::from_checkpoint(after.clone(), founder)?;
+        if serde_json::to_vec(&after)? != serde_json::to_vec(&cold.checkpoint(founder)?)? {
+            return Err(CpuHostError::State("navigation cold mismatch"));
+        }
+        Ok(next)
+    }
+    pub fn fork_with_maze_program_for_research2346(
+        &self,
+        founder: &CpuFoundationTrainer,
+    ) -> Result<Self, CpuHostError> {
+        self.validate_founder(founder)?;
+        let before = self.checkpoint(founder)?;
+        if before.schema_version != 18
+            || self.maze_program2346.is_some()
+            || self.candidate_opportunity_coverage2313 != Some(3)
+            || self
+                .residents
+                .values()
+                .any(|r| r.maze_blocked2346.is_some())
+        {
+            return Err(CpuHostError::State(
+                "maze program requires original CP18 cap3",
+            ));
+        }
+        let mut next = self.clone();
+        next.maze_program2346 = Some(1);
+        let after = next.checkpoint(founder)?;
+        let mut norm = after.clone();
+        norm.schema_version = before.schema_version;
+        norm.maze_program2346 = None;
+        if serde_json::to_vec(&norm)? != serde_json::to_vec(&before)? {
+            return Err(CpuHostError::State(
+                "maze attachment changed retained state",
+            ));
+        }
+        let cold = Self::from_checkpoint(after.clone(), founder)?;
+        if serde_json::to_vec(&after)? != serde_json::to_vec(&cold.checkpoint(founder)?)? {
+            return Err(CpuHostError::State("maze cold attachment mismatch"));
+        }
+        Ok(next)
+    }
+
+    /// Explicit additive active-opportunity continuity, initially without intent.
+    pub fn fork_with_active_approach_opportunity_for_research(
+        &self,
+        founder: &CpuFoundationTrainer,
+    ) -> Result<Self, CpuHostError> {
+        self.validate_founder(founder)?;
+        if self.candidate_opportunity_coverage2313 != Some(2)
+            || self
+                .residents
+                .values()
+                .any(|r| r.active_approach_intent2327.is_some())
+        {
+            return Err(CpuHostError::State(
+                "active opportunity requires CP17 coverage2 without intent",
+            ));
+        }
+        let before = self.checkpoint(founder)?;
+        let mut next = self.clone();
+        next.candidate_opportunity_coverage2313 = Some(3);
+        let after = next.checkpoint(founder)?;
+        let mut normalized = after.clone();
+        normalized.schema_version = before.schema_version;
+        normalized.candidate_opportunity_coverage2313 = before.candidate_opportunity_coverage2313;
+        if serde_json::to_vec(&normalized)? != serde_json::to_vec(&before)? {
+            return Err(CpuHostError::State(
+                "active opportunity attachment changed state",
+            ));
+        }
+        let cold = Self::from_checkpoint(after.clone(), founder)?;
+        if serde_json::to_vec(&cold.checkpoint(founder)?)? != serde_json::to_vec(&after)? {
+            return Err(CpuHostError::State(
+                "active opportunity cold attachment changed state",
+            ));
+        }
+        Ok(next)
+    }
+
+    /// Explicit experimental action-to-attention feedback on an immutable copy.
+    /// No intent is seeded at attachment; only the existing adapter identity changes.
+    pub fn fork_with_approach_attention_feedback_for_research(
+        &self,
+        founder: &CpuFoundationTrainer,
+    ) -> Result<Self, CpuHostError> {
+        self.validate_founder(founder)?;
+        if self.candidate_opportunity_coverage2313 != Some(1)
+            || !matches!(self.joint_membership2177, Some(14 | 15))
+            || founder.phenotype().sensor_profile() != SensorProfile::GroundedObjectSlotsV1
+        {
+            return Err(CpuHostError::State(
+                "Approach feedback requires CP16 coverage1 mode14/15 Slots",
+            ));
+        }
+        let before = self.checkpoint(founder)?;
+        let mut next = self.clone();
+        next.candidate_opportunity_coverage2313 = Some(2);
+        let after = next.checkpoint(founder)?;
+        let mut normalized = after.clone();
+        normalized.schema_version = before.schema_version;
+        normalized.candidate_opportunity_coverage2313 = before.candidate_opportunity_coverage2313;
+        if serde_json::to_vec(&normalized)? != serde_json::to_vec(&before)? {
+            return Err(CpuHostError::State(
+                "Approach feedback fork changed acquired state",
+            ));
+        }
+        let cold = Self::from_checkpoint(after.clone(), founder)?;
+        if serde_json::to_vec(&cold.checkpoint(founder)?)? != serde_json::to_vec(&after)? {
+            return Err(CpuHostError::State(
+                "Approach feedback fork cold validation changed state",
+            ));
+        }
+        Ok(next)
+    }
+
+    /// Explicit retained-life experimental opportunity adapter. No genotype,
+    /// phenotype, neural, memory, world, sampling or founder mutation occurs.
+    /// Saved identity becomes CP16; disabling or hand-editing is not a migration.
+    pub fn enable_candidate_opportunity_coverage2313(
+        &mut self,
+        founder: &CpuFoundationTrainer,
+    ) -> Result<(), CpuHostError> {
+        self.validate_founder(founder)?;
+        if self.candidate_opportunity_coverage2313.is_some()
+            || !matches!(self.joint_membership2177, Some(14 | 15))
+            || founder.phenotype().sensor_profile() != SensorProfile::GroundedObjectSlotsV1
+        {
+            return Err(CpuHostError::State(
+                "candidate adapter requires unchanged mode14/15 Slots policy",
+            ));
+        }
+        let before = serde_json::to_value(self.checkpoint(founder)?)?;
+        self.candidate_opportunity_coverage2313 = Some(1);
+        let result = (|| {
+            let mut old = before;
+            let mut new = serde_json::to_value(self.checkpoint(founder)?)?;
+            old.as_object_mut().unwrap().remove("schema_version");
+            new.as_object_mut().unwrap().remove("schema_version");
+            new.as_object_mut()
+                .unwrap()
+                .remove("candidate_opportunity_coverage2313");
+            if serde_json::to_vec(&old)? != serde_json::to_vec(&new)? {
+                return Err(CpuHostError::State(
+                    "candidate adapter attachment changed retained state",
+                ));
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            self.candidate_opportunity_coverage2313 = None;
+        }
+        result
+    }
+
+    /// Explicit manual calibration of this simulator branch's readout policy.
+    /// This does not claim learning and never migrates genes or retained biology.
+    /// Stage on a clone; commit only after exact-state and native cold validation.
+    pub fn rebase_readout_policy(
+        &mut self,
+        previous: &CpuFoundationTrainer,
+        next: &CpuFoundationTrainer,
+    ) -> Result<(), CpuHostError> {
+        self.rebase_policy_checked2346(previous, next, false)
+    }
+    pub fn rebase_maze_program_policy2346(
+        &mut self,
+        previous: &CpuFoundationTrainer,
+        next: &CpuFoundationTrainer,
+    ) -> Result<(), CpuHostError> {
+        if self.maze_program2346 != Some(1) {
+            return Err(CpuHostError::State("maze rebase requires explicit CP19"));
+        }
+        self.rebase_policy_checked2346(previous, next, true)
+    }
+    fn rebase_policy_checked2346(
+        &mut self,
+        previous: &CpuFoundationTrainer,
+        next: &CpuFoundationTrainer,
+        maze: bool,
+    ) -> Result<(), CpuHostError> {
+        self.validate_founder(previous)?;
+        if serde_json::to_vec(previous.phenotype())? != serde_json::to_vec(next.phenotype())?
+            || previous.source_foundation.encode_canonical()?
+                != next.source_foundation.encode_canonical()?
+            || previous.replay_execution() != next.replay_execution()
+        {
+            return Err(CpuHostError::State(
+                "readout calibration changed source, phenotype or execution",
+            ));
+        }
+        let old = previous.checkpoint();
+        let mut normalized = next.checkpoint();
+        if old.weights.len() != normalized.weights.len() {
+            return Err(CpuHostError::State(
+                "readout calibration weight length changed",
+            ));
+        }
+        let mut changed = false;
+        for (index, (a, b)) in old.weights.iter().zip(&normalized.weights).enumerate() {
+            if a.to_bits() != b.to_bits() {
+                if !b.is_finite()
+                    || !(if maze {
+                        super::maze_program::program_coordinate(previous.phenotype(), index)
+                            && b.abs() <= 16.
+                    } else {
+                        super::readout_calibration_coordinate(previous.phenotype(), index)
+                    })
+                {
+                    return Err(CpuHostError::State(
+                        "readout calibration changed forbidden coordinate",
+                    ));
+                }
+                changed = true;
+            }
+        }
+        if !changed {
+            return Err(CpuHostError::State(
+                "readout calibration requires changed weight bits",
+            ));
+        }
+        normalized.weights.clone_from(&old.weights);
+        if serde_json::to_vec(&old)? != serde_json::to_vec(&normalized)? {
+            return Err(CpuHostError::State(
+                "readout calibration changed optimizer or checkpoint metadata",
+            ));
+        }
+        let before = self.checkpoint(previous)?;
+        let mut staged = self.clone();
+        staged.founder_weight_digest = weight_digest(next)?;
+        if staged.founder_weight_digest == self.founder_weight_digest {
+            return Err(CpuHostError::State(
+                "readout calibration requires distinct policy digest",
+            ));
+        }
+        let after = staged.checkpoint(next)?;
+        let mut normalized_after = after.clone();
+        normalized_after.founder_weight_digest = before.founder_weight_digest;
+        if serde_json::to_vec(&before)? != serde_json::to_vec(&normalized_after)? {
+            return Err(CpuHostError::State(
+                "readout calibration changed retained state",
+            ));
+        }
+        let cold = Self::from_checkpoint(after.clone(), next)?;
+        if serde_json::to_vec(&cold.checkpoint(next)?)? != serde_json::to_vec(&after)? {
+            return Err(CpuHostError::State(
+                "readout calibration cold restore changed retained state",
+            ));
+        }
+        *self = staged;
+        Ok(())
+    }
+
+    /// Alive-only age-policy counterfactual copy, not learning or resurrection.
+    /// Authentication and cold validation preserve the exact acquired branch;
+    /// only the pre-existing persisted world age-death flag may differ.
+    pub fn fork_without_age_death_for_research(
+        &self,
+        founder: &CpuFoundationTrainer,
+    ) -> Result<Self, CpuHostError> {
+        self.validate_founder(founder)?;
+        if self.residents.is_empty() {
+            return Err(CpuHostError::State(
+                "age-policy fork requires living residents",
+            ));
+        }
+        for raw in self.residents.keys() {
+            let record = self
+                .world
+                .organism_registry()
+                .get(OrganismId(*raw))
+                .ok_or(CpuHostError::State("age-policy fork resident missing"))?;
+            if !record.lifecycle().is_alive() {
+                return Err(CpuHostError::State(
+                    "age-policy fork cannot revive dead residents",
+                ));
+            }
+        }
+        let before = self.checkpoint(founder)?;
+        let mut fork = self.clone();
+        fork.world = self.world.fork_without_age_death_for_research()?;
+        let after = fork.checkpoint(founder)?;
+        let mut normalized = after.clone();
+        normalized.world.world.disable_age_death = before.world.world.disable_age_death;
+        if serde_json::to_vec(&before)? != serde_json::to_vec(&normalized)? {
+            return Err(CpuHostError::State(
+                "age-policy fork changed retained state beyond flag",
+            ));
+        }
+        let cold = Self::from_checkpoint(after.clone(), founder)?;
+        if serde_json::to_vec(&after)? != serde_json::to_vec(&cold.checkpoint(founder)?)? {
+            return Err(CpuHostError::State(
+                "age-policy fork cold restore changed state",
+            ));
+        }
+        Ok(fork)
+    }
+
     pub fn world(&self) -> &HeadlessWorld {
         &self.world
     }
@@ -326,11 +1959,110 @@ impl CpuCanonicalHost {
         *self = snapshot;
         Ok(())
     }
+    /// Fresh construction extension, separately versioned and frozen. It cannot
+    /// be attached to an acquired life or silently exported as a legacy genome.
+    pub fn enable_frozen_memory_readout(
+        &mut self,
+        config: FrozenMemoryReadoutConstructionV1,
+        founder: &CpuFoundationTrainer,
+    ) -> Result<(), CpuHostError> {
+        if self.sampling_counter != 0
+            || self.joint_membership2177.is_some()
+            || self.terminal_context2135.is_some()
+            || self.residents.values().any(|r| {
+                r.memory_readout.is_some()
+                    || r.neural
+                        .checkpoint()
+                        .is_ok_and(|c| c.last_decision_tick.is_some())
+            })
+        {
+            return Err(CpuHostError::State(
+                "memory readout requires a fresh exclusive construction",
+            ));
+        }
+        config.validate()?;
+        config.validate_parent(founder)?;
+        for record in self.world.organism_registry().iter() {
+            if record.genome() != &config.parent_genome {
+                return Err(CpuHostError::State("memory readout full parent mismatch"));
+            }
+        }
+        let digest = config.digest()?;
+        for resident in self.residents.values_mut() {
+            resident.memory_readout = Some(config.clone());
+            resident.memory_readout_digest = Some(digest);
+        }
+        self.seal_all_residents()?;
+        Ok(())
+    }
+    /// Opt-in only before the first decision. The complete candidate is the
+    /// exact parent foundation plus this separately persisted research recipe.
+    pub fn enable_terminal_context2135(
+        &mut self,
+        config: TerminalContextConfig2135,
+        founder: &CpuFoundationTrainer,
+    ) -> Result<(), CpuHostError> {
+        if self.sampling_counter != 0
+            || self.joint_membership2177.is_some()
+            || self.terminal_context2135.is_some()
+            || self.residents.values().any(|r| r.memory_readout.is_some())
+        {
+            return Err(CpuHostError::State(
+                "terminal recipe can only be set before first decision",
+            ));
+        }
+        config.validate().map_err(CpuHostError::Preparation)?;
+        config
+            .validate_parent(&founder.source_foundation, founder.phenotype())
+            .map_err(CpuHostError::Preparation)?;
+        for record in self.world.organism_registry().iter() {
+            config
+                .validate_genome(record.genome())
+                .map_err(CpuHostError::Preparation)?;
+        }
+        let channel_policy = config.schema_version == 3;
+        if channel_policy {
+            for (&id, resident) in &mut self.residents {
+                resident.terminal_channel2135 = Some(TerminalChannelState2135::new(OrganismId(id)));
+            }
+        }
+        self.terminal_context2135 = Some(config);
+        if channel_policy {
+            self.seal_all_residents()?;
+        }
+        Ok(())
+    }
     fn validate_founder(&self, founder: &CpuFoundationTrainer) -> Result<(), CpuHostError> {
+        if self.maze_program2346 != Some(1)
+            && founder
+                .weights()
+                .iter()
+                .zip(founder.phenotype().synapses())
+                .enumerate()
+                .any(|(i, (w, s))| {
+                    super::maze_program::recurrent_coordinate(founder.phenotype(), i)
+                        && w.to_bits() != s.genetic_weight().to_bits()
+                })
+        {
+            return Err(CpuHostError::State("recurrent maze policy requires CP19"));
+        }
+        for resident in self.residents.values() {
+            if let Some(config) = &resident.memory_readout {
+                config.validate_parent(founder)?;
+            }
+        }
+        if let Some(config) = &self.terminal_context2135 {
+            config.validate().map_err(CpuHostError::Preparation)?;
+            config
+                .validate_parent(&founder.source_foundation, founder.phenotype())
+                .map_err(CpuHostError::Preparation)?;
+        }
         if self.phenotype_hash != founder.phenotype().phenotype_hash()
             || self.founder_weight_digest != weight_digest(founder)?
         {
-            return Err(CpuHostError::State("living collector policy changed: export/recompile a fresh cohort or explicitly rebase a simulator branch"));
+            return Err(CpuHostError::State(
+                "living collector policy changed: export/recompile a fresh cohort or explicitly rebase a simulator branch",
+            ));
         }
         Ok(())
     }
@@ -343,6 +2075,7 @@ impl CpuCanonicalHost {
             .residents
             .get_mut(&id.raw())
             .ok_or(CpuHostError::State("unknown recovery organism"))?;
+        r.sealed_authority = None;
         r.sleep
             .force_sleep(tick, alife_core::SleepTrigger::RecoveryProtocol)?;
         let state = r.sleep.state();
@@ -395,6 +2128,11 @@ impl CpuCanonicalHost {
             .values()
             .map(|r| {
                 Ok(CpuResidentCheckpoint {
+                    navigation2349: r.navigation2349.clone(),
+                    maze_blocked2346: r.maze_blocked2346.clone(),
+                    active_approach_intent2327: r.active_approach_intent2327.clone(),
+                    memory_readout: r.memory_readout.clone(),
+                    terminal_channel2135: r.terminal_channel2135.clone(),
                     neural: r.neural.checkpoint()?,
                     activity: r.activity.clone(),
                     neural_topology: r.v11.checkpoint(),
@@ -412,7 +2150,37 @@ impl CpuCanonicalHost {
             })
             .collect::<Result<_, CpuHostError>>()?;
         Ok(CpuCanonicalCheckpoint {
-            schema_version: 2,
+            experienced_navigation2349: self.experienced_navigation2349,
+            maze_program2346: self.maze_program2346,
+            candidate_opportunity_coverage2313: self.candidate_opportunity_coverage2313,
+            joint_membership2177: self.joint_membership2177,
+            terminal_context2135: self.terminal_context2135.clone(),
+            schema_version: if matches!(self.experienced_navigation2349, Some(1..=3)) {
+                20
+            } else if self.maze_program2346 == Some(1) {
+                19
+            } else if self.candidate_opportunity_coverage2313 == Some(3) {
+                18
+            } else if self.candidate_opportunity_coverage2313 == Some(2) {
+                17
+            } else if self.candidate_opportunity_coverage2313.is_some() {
+                16
+            } else if self.joint_membership2177.is_some() {
+                match self.joint_membership2177 {
+                    Some(1) => 8,
+                    Some(4 | 5) => 9,
+                    Some(6 | 7) => 10,
+                    Some(8 | 9) => 12,
+                    Some(10 | 11) => 13,
+                    Some(12 | 13) => 14,
+                    Some(14 | 15) => 15,
+                    _ => 7,
+                }
+            } else if self.residents.values().any(|r| r.memory_readout.is_some()) {
+                5
+            } else {
+                terminal_host_checkpoint_schema2135(self.terminal_context2135.is_some())
+            },
             phenotype_hash: self.phenotype_hash,
             founder_weight_digest: self.founder_weight_digest,
             sampling_seed: self.sampling_seed,
@@ -431,11 +2199,145 @@ impl CpuCanonicalHost {
         founder: &CpuFoundationTrainer,
     ) -> Result<Self, CpuHostError> {
         if checkpoint.schema_version == 1 {
-            return Err(CpuHostError::State("version1 CPU checkpoint lacks tracked-object identity; exact private-life restore requires version2"));
+            return Err(CpuHostError::State(
+                "version1 CPU checkpoint lacks tracked-object identity; exact private-life restore requires version2",
+            ));
         }
-        if checkpoint.schema_version != 2
-            || checkpoint.world.config.brain_policy.policy != PolicyBackend::NeuralClosedLoopCpu
+        if let Some(version) = checkpoint.candidate_opportunity_coverage2313 {
+            if !matches!(version, 1..=3)
+                || checkpoint.schema_version
+                    != if matches!(checkpoint.experienced_navigation2349, Some(1..=3)) {
+                        20
+                    } else if checkpoint.maze_program2346 == Some(1) {
+                        19
+                    } else {
+                        match version {
+                            3 => 18,
+                            2 => 17,
+                            _ => 16,
+                        }
+                    }
+                || !matches!(checkpoint.joint_membership2177, Some(14 | 15))
+                || founder.phenotype().sensor_profile() != SensorProfile::GroundedObjectSlotsV1
+            {
+                return Err(CpuHostError::State(
+                    "invalid candidate opportunity adapter identity",
+                ));
+            }
+        } else if matches!(checkpoint.schema_version, 16..=18) {
+            return Err(CpuHostError::State(
+                "CP16 requires explicit candidate opportunity adapter",
+            ));
+        }
+        if checkpoint.maze_program2346.is_some()
+            && (checkpoint.maze_program2346 != Some(1)
+                || !matches!(checkpoint.schema_version, 19 | 20)
+                || checkpoint.candidate_opportunity_coverage2313 != Some(3))
         {
+            return Err(CpuHostError::State("invalid maze program identity"));
+        }
+        if checkpoint.schema_version == 19 && checkpoint.maze_program2346 != Some(1) {
+            return Err(CpuHostError::State("CP19 requires maze program"));
+        }
+        if checkpoint.experienced_navigation2349.is_some()
+            && (!matches!(checkpoint.experienced_navigation2349, Some(1..=3))
+                || checkpoint.schema_version != 20
+                || checkpoint.maze_program2346 != Some(1))
+        {
+            return Err(CpuHostError::State("invalid CP20 navigation identity"));
+        }
+        if checkpoint.schema_version == 20
+            && !matches!(checkpoint.experienced_navigation2349, Some(1..=3))
+        {
+            return Err(CpuHostError::State("CP20 requires navigation"));
+        }
+        if checkpoint.residents.iter().any(|r| {
+            r.navigation2349.is_some()
+                != (matches!(checkpoint.experienced_navigation2349, Some(1..=3)))
+        }) {
+            return Err(CpuHostError::State(
+                "navigation resident capability mismatch",
+            ));
+        }
+        for resident in &checkpoint.residents {
+            if let Some(n) = &resident.navigation2349 {
+                if Some(n.version) != checkpoint.experienced_navigation2349 {
+                    return Err(CpuHostError::State(
+                        "navigation controller identity mismatch",
+                    ));
+                }
+            }
+            if let Some(h) = &resident.maze_blocked2346 {
+                h.validate()?;
+                if checkpoint.maze_program2346 != Some(1)
+                    || h.source_sequence.raw() >= resident.next_sequence
+                {
+                    return Err(CpuHostError::State("invalid blocked history identity"));
+                }
+            }
+            if let Some(intent) = &resident.active_approach_intent2327 {
+                if checkpoint.candidate_opportunity_coverage2313 != Some(3) {
+                    return Err(CpuHostError::State("active intent requires CP18 coverage3"));
+                }
+                intent.validate()?;
+            }
+        }
+        let has_readout = checkpoint
+            .residents
+            .iter()
+            .any(|r| r.memory_readout.is_some());
+        if let Some(version) = checkpoint.joint_membership2177 {
+            if !matches!(version, 1..=15)
+                || checkpoint.schema_version
+                    != match version {
+                        1 => 8,
+                        4 | 5 => 9,
+                        6 | 7 => 10,
+                        8 | 9 => 12,
+                        10 | 11 => 13,
+                        12 | 13 => 14,
+                        14 | 15 => {
+                            if matches!(checkpoint.experienced_navigation2349, Some(1..=3)) {
+                                20
+                            } else if checkpoint.maze_program2346 == Some(1) {
+                                19
+                            } else if checkpoint.candidate_opportunity_coverage2313 == Some(3) {
+                                18
+                            } else if checkpoint.candidate_opportunity_coverage2313 == Some(2) {
+                                17
+                            } else if checkpoint.candidate_opportunity_coverage2313.is_some() {
+                                16
+                            } else {
+                                15
+                            }
+                        }
+                        _ => 7,
+                    }
+                || has_readout
+                || checkpoint.terminal_context2135.is_some()
+            {
+                return Err(CpuHostError::State(
+                    "invalid joint membership research checkpoint",
+                ));
+            }
+        } else if has_readout {
+            if checkpoint.schema_version != 5 || checkpoint.terminal_context2135.is_some() {
+                return Err(CpuHostError::State(
+                    "unsupported combined/legacy memory readout checkpoint",
+                ));
+            }
+        } else {
+            validate_terminal_host_checkpoint_schema2135(
+                checkpoint.schema_version,
+                checkpoint.terminal_context2135.is_some(),
+            )
+            .map_err(CpuHostError::State)?;
+        }
+        let channel_policy = checkpoint
+            .terminal_context2135
+            .as_ref()
+            .is_some_and(|c| c.schema_version == 3);
+        if checkpoint.world.config.brain_policy.policy != PolicyBackend::NeuralClosedLoopCpu {
             return Err(CpuHostError::State(
                 "not a versioned offline CPU checkpoint",
             ));
@@ -490,6 +2392,24 @@ impl CpuCanonicalHost {
             {
                 return Err(CpuHostError::State("checkpoint causal boundary mismatch"));
             }
+            if let Some(nav) = &r.navigation2349 {
+                nav.validate(id, r.next_sequence)?;
+            }
+            if let Some(h) = &r.maze_blocked2346 {
+                h.validate()?;
+                if h.organism_id != id || h.source_tick >= world.tick() {
+                    return Err(CpuHostError::State(
+                        "blocked history causal boundary mismatch",
+                    ));
+                }
+            }
+            if let Some(intent) = &r.active_approach_intent2327 {
+                if intent.organism_id != id || intent.source_tick >= world.tick() {
+                    return Err(CpuHostError::State(
+                        "active intent causal boundary mismatch",
+                    ));
+                }
+            }
             validate_record_founder(record, founder)?;
             r.language_grounding.validate_contract()?;
             if r.memory.last_observed_sequence_id_raw != r.next_sequence - 1
@@ -522,16 +2442,52 @@ impl CpuCanonicalHost {
             {
                 return Err(CpuHostError::State("neural topology checkpoint mismatch"));
             }
-            let resident = Resident {
+            if r.terminal_channel2135.is_some() != channel_policy {
+                return Err(CpuHostError::State(
+                    "terminal observation recipe/state mismatch",
+                ));
+            }
+            if let Some(channels) = &r.terminal_channel2135 {
+                channels
+                    .validate(r.next_sequence)
+                    .map_err(CpuHostError::Preparation)?;
+                if channels.organism_id != id
+                    || channels
+                        .observations
+                        .iter()
+                        .any(|o| o.query().profile() != profile || o.outcome_tick() > world.tick())
+                {
+                    return Err(CpuHostError::State(
+                        "terminal observation owner/profile/clock mismatch",
+                    ));
+                }
+            }
+            if let Some(config) = &r.memory_readout {
+                config.validate()?;
+                config.validate_parent(founder)?;
+                if &config.parent_genome != record.genome() {
+                    return Err(CpuHostError::State("memory readout parent genome differs"));
+                }
+            }
+            let mut resident = Resident {
+                navigation2349: r.navigation2349,
+                maze_blocked2346: r.maze_blocked2346,
+                active_approach_intent2327: r.active_approach_intent2327,
+                joint_comparison_mode: checkpoint.joint_membership2177,
+                memory_readout_digest: r.memory_readout.as_ref().map(|c| c.digest()).transpose()?,
+                memory_readout: r.memory_readout,
+                #[cfg(test)]
+                last_terminal_capture: None,
+                terminal_channel2135: r.terminal_channel2135,
+                sealed_authority: None,
                 v11: GpuV11CausalState::restore(r.neural_topology)?,
                 neural: CpuOrganismState::from_checkpoint(p, r.neural)?,
                 activity: r.activity,
-                memory: MemorySidecarState::restore_portable(
-                    profile,
-                    r.memory_compaction,
-                    r.memory,
-                    r.staged_memory,
-                )?,
+                memory: (if checkpoint.joint_membership2177.is_some() {
+                    MemorySidecarState::restore_portable_with_joint_membership
+                } else {
+                    MemorySidecarState::restore_portable
+                })(profile, r.memory_compaction, r.memory, r.staged_memory)?,
                 topology: TopologySidecar::restore_portable(r.topology)?,
                 predictor: r.predictor,
                 sleep,
@@ -540,12 +2496,12 @@ impl CpuCanonicalHost {
                 replay: r.replay,
                 language_grounding: r.language_grounding,
             };
-            validate_resident_authority(
+            resident.sealed_authority = Some(validate_resident_authority(
                 record,
                 &resident,
                 checkpoint.sampling_seed,
                 checkpoint.sampling_counter,
-            )?;
+            )?);
             if residents.insert(id.raw(), resident).is_some() {
                 return Err(CpuHostError::State("duplicate checkpoint organism"));
             }
@@ -560,6 +2516,15 @@ impl CpuCanonicalHost {
             }
         }
         let host = Self {
+            #[cfg(test)]
+            fail_joint_membership_after_admission: false,
+            #[cfg(test)]
+            fail_ingest_outcome_binding2286: false,
+            experienced_navigation2349: checkpoint.experienced_navigation2349,
+            maze_program2346: checkpoint.maze_program2346,
+            candidate_opportunity_coverage2313: checkpoint.candidate_opportunity_coverage2313,
+            joint_membership2177: checkpoint.joint_membership2177,
+            terminal_context2135: checkpoint.terminal_context2135.clone(),
             world,
             creatures,
             phenotype_hash: checkpoint.phenotype_hash,
@@ -569,10 +2534,17 @@ impl CpuCanonicalHost {
             sampling_counter: checkpoint.sampling_counter,
         };
         host.validate_founder(founder)?;
+        if let Some(config) = &host.terminal_context2135 {
+            for record in host.world.organism_registry().iter() {
+                config
+                    .validate_genome(record.genome())
+                    .map_err(CpuHostError::Preparation)?;
+            }
+        }
         Ok(host)
     }
     fn seal_all_residents(&mut self) -> Result<(), CpuHostError> {
-        for (&raw, r) in &self.residents {
+        for (&raw, r) in &mut self.residents {
             let mut record = self
                 .world
                 .organism_registry()
@@ -581,12 +2553,14 @@ impl CpuCanonicalHost {
                 .ok_or(CpuHostError::State(
                     "missing organism at CPU sealed boundary",
                 ))?;
+            let authority = resident_authority(r, self.sampling_seed, self.sampling_counter)?;
             record.seal_cognitive_subsystems(
                 record.biochemistry().tick,
-                resident_digest(r, self.sampling_seed, self.sampling_counter)?,
-                r.memory.export_active_bank()?.active_bank_digest,
+                authority.brain,
+                authority.memory,
             )?;
             self.world.replace_organism_record_exact(record)?;
+            r.sealed_authority = Some(authority);
         }
         Ok(())
     }
@@ -619,9 +2593,18 @@ impl CpuCanonicalHost {
                 .organism_registry()
                 .get(OrganismId(raw))
                 .ok_or(CpuHostError::State("missing canonical organism"))?;
-            validate_resident_authority(record, r, self.sampling_seed, self.sampling_counter)?;
+            r.sealed_authority
+                .ok_or(CpuHostError::State(
+                    "CPU resident has no completed private seal",
+                ))?
+                .validate(record, self.sampling_seed, self.sampling_counter)?;
         }
         let mut next = self.clone();
+        // The global sampling counter is part of every resident digest, even
+        // when a particular resident sleeps or makes no decision this tick.
+        for resident in next.residents.values_mut() {
+            resident.sealed_authority = None;
+        }
         let result = next.step_inner(founder, temperature, &mut prepare)?;
         *self = next;
         Ok(result)
@@ -808,12 +2791,69 @@ impl CpuCanonicalHost {
                 &receptors,
                 &NeuralReceptorPhenotype::compile(p)?,
             )?;
-            let draft = perception_world.perception_frame_draft(
-                id,
-                tick,
-                p.sensor_profile(),
-                record.biochemistry().homeostasis,
-            )?;
+            let (draft, candidate_binding) = if self.maze_program2346 == Some(1) {
+                perception_world.perception_frame_draft_with_maze_heading2346(
+                    id,
+                    tick,
+                    p.sensor_profile(),
+                    record.biochemistry().homeostasis,
+                    sequence.raw(),
+                )?
+            } else if self.candidate_opportunity_coverage2313.is_some() {
+                perception_world.perception_frame_draft_with_candidate_coverage2313(
+                    id,
+                    tick,
+                    p.sensor_profile(),
+                    record.biochemistry().homeostasis,
+                    sequence.raw(),
+                )?
+            } else {
+                perception_world.perception_frame_draft_with_bindings(
+                    id,
+                    tick,
+                    p.sensor_profile(),
+                    record.biochemistry().homeostasis,
+                )?
+            };
+            let mut maze_sense_work2346 = 0u64;
+            let draft = if self.maze_program2346 == Some(1) {
+                maze_sense_work2346 = 1; // pending option read, once at this awake frame
+                if let Some(history) = r.maze_blocked2346.take() {
+                    history.validate()?;
+                    if history.organism_id != id || history.source_tick.raw() >= tick.raw() {
+                        return Err(CpuHostError::State("blocked history source mismatch"));
+                    }
+                    maze_sense_work2346 += 8; // seven source fields read, pending slot clear
+                    let sense = alife_core::perception::MazeBlockedSense2346::new(
+                        id,
+                        history.source_tick,
+                        history.source_sequence,
+                        history.source_frame,
+                        history.primitive,
+                        history.blocked,
+                        record.embodiment().sensor_gain(SensorCapability::Touch),
+                    )?;
+                    draft.with_maze_blocked_sense2346(sense)?
+                } else {
+                    draft
+                }
+            } else {
+                draft
+            };
+            let mut active_intent_read_work2327 = 0;
+            let candidate_binding = if self.candidate_opportunity_coverage2313 == Some(3) {
+                active_intent_read_work2327 =
+                    1 + r.active_approach_intent2327.as_ref().map_or(0, |_| 1);
+                candidate_binding.map(|b| {
+                    b.with_active_approach(
+                        r.active_approach_intent2327
+                            .as_ref()
+                            .map(|i| i.tracked_object_id),
+                    )
+                })
+            } else {
+                candidate_binding
+            };
             let ordinary = draft.clone().with_semantic_context(None)?;
             let draft = prepare(draft, sequence)?;
             if draft.clone().with_semantic_context(None)? != ordinary {
@@ -821,9 +2861,39 @@ impl CpuCanonicalHost {
                     "semantic preparation changed ordinary perception",
                 ));
             }
-            let preparation = prepare_canonical_frame(
+            let prepare_frame = if matches!(self.joint_membership2177, Some(14 | 15)) {
+                prepare_canonical_frame_joint_ingest_direct2295
+            } else if matches!(self.joint_membership2177, Some(12 | 13)) {
+                prepare_canonical_frame_joint_ingest_outcome2286
+            } else if self.joint_membership2177 == Some(10) {
+                prepare_canonical_frame_joint_non_ingest_applied2278
+            } else if self.joint_membership2177 == Some(11) {
+                prepare_canonical_frame_joint_non_ingest_withheld2278
+            } else if matches!(self.joint_membership2177, Some(8 | 9)) {
+                prepare_canonical_frame_joint_contact_success2275
+            } else if self.joint_membership2177 == Some(6) {
+                prepare_canonical_frame_joint_contact_query_applied2273
+            } else if self.joint_membership2177 == Some(7) {
+                prepare_canonical_frame_joint_contact_query_withheld2273
+            } else if self.joint_membership2177 == Some(4) {
+                prepare_canonical_frame_joint_contact_applied2266
+            } else if self.joint_membership2177 == Some(5) {
+                prepare_canonical_frame_joint_contact_withheld2266
+            } else if self.joint_membership2177 == Some(2) {
+                prepare_canonical_frame_joint_applied
+            } else if self.joint_membership2177 == Some(3) {
+                prepare_canonical_frame_joint_withheld
+            } else if self.joint_membership2177.is_some() {
+                prepare_canonical_frame_with_joint_membership
+            } else if r.memory_readout.is_some() {
+                prepare_canonical_frame_with_family_sources
+            } else {
+                prepare_canonical_frame
+            };
+            let preparation = prepare_frame(
                 &CanonicalPreparationInput {
                     draft,
+                    candidate_binding,
                     sequence_id: sequence,
                     homeostasis: record.biochemistry().homeostasis,
                     hysteresis: r.hysteresis,
@@ -840,9 +2910,10 @@ impl CpuCanonicalHost {
             if let Some(h) = preparation.hysteresis {
                 r.hysteresis = h;
             }
+            let active_selection2327 = prepared.active_approach_opportunity;
             let frame = prepared.frame;
             let recall = prepared.memory_recall;
-            let activity = cpu_activity_budget(
+            let mut activity = cpu_activity_budget(
                 p,
                 CpuActivityAnchor {
                     frame_digest: frame.frame_digest().0,
@@ -857,6 +2928,78 @@ impl CpuCanonicalHost {
                     "CPU neural work exceeds canonical ATP availability",
                 ));
             }
+            let mut joint_membership2177 =
+                self.joint_membership2177
+                    .map(|_| JointMembershipLiveReceipt2177 {
+                        schema_version: match self.joint_membership2177 {
+                            Some(1) => 1,
+                            Some(4 | 5) => 3,
+                            Some(6 | 7) => 4,
+                            Some(8 | 9) => 6,
+                            Some(10 | 11) => 7,
+                            Some(12 | 13) => 8,
+                            Some(14 | 15) => 9,
+                            _ => 2,
+                        },
+                        sources: recall.receipt().joint_membership_sources.clone(),
+                        comparison: prepared.joint_comparison_sources.map(|queried_sources| {
+                            JointMembershipComparison2182 {
+                                apply: matches!(
+                                    self.joint_membership2177,
+                                    Some(2 | 4 | 6 | 8 | 9 | 10 | 12 | 13 | 14 | 15)
+                                ),
+                                applied_family2266: matches!(
+                                    self.joint_membership2177,
+                                    Some(4..=9)
+                                )
+                                .then_some(CandidateActionFamily::Contact),
+                                applied_family_mask2278: matches!(
+                                    self.joint_membership2177,
+                                    Some(10 | 11)
+                                )
+                                .then_some(191),
+                                queried_sources,
+                            }
+                        }),
+                        success_projection2275: None,
+                        ingest_outcome_projection2286: None,
+                        query_work: recall.receipt().execution_evidence_work,
+                        admission_planning_work: 0,
+                        admission_reserved_work: 0,
+                        admission_actual_work: 0,
+                    });
+            if let Some(receipt) = &joint_membership2177 {
+                charge_joint_membership_work(&mut activity, receipt.query_work)?;
+            }
+            // Reserve the versioned worst-case research work before exporting
+            // the bank or running any additional query. Default-off does none.
+            let mut terminal_context2135 = if let Some(config) = &self.terminal_context2135 {
+                Some(
+                    if let Some(channels) = &r.terminal_channel2135 {
+                        prepare_terminal_channels2135(
+                            config,
+                            &r.memory,
+                            channels,
+                            &recall,
+                            activity
+                                .available_atp_q16
+                                .saturating_sub(activity.debit_atp_q16),
+                        )
+                    } else {
+                        prepare_terminal2135(
+                            config,
+                            &r.memory,
+                            &recall,
+                            activity
+                                .available_atp_q16
+                                .saturating_sub(activity.debit_atp_q16),
+                        )
+                    }
+                    .map_err(CpuHostError::Preparation)?,
+                )
+            } else {
+                None
+            };
             let mut context = encode_cpu_frame(
                 p,
                 &frame,
@@ -879,9 +3022,75 @@ impl CpuCanonicalHost {
                     })
                     .collect(),
             )?;
+            if let Some((ordinary_frame, ordinary)) = prepared.joint_ordinary_success2275 {
+                let projection = project_joint_contact_success2275(
+                    &frame,
+                    &recall,
+                    &ordinary_frame,
+                    &ordinary,
+                    &mut context,
+                    self.joint_membership2177 == Some(8),
+                )?;
+                charge_joint_membership_work(&mut activity, projection.work)?;
+                let receipt = joint_membership2177
+                    .as_mut()
+                    .ok_or(CpuHostError::State("projection without joint mode"))?;
+                receipt.query_work = receipt
+                    .query_work
+                    .checked_add(projection.work)
+                    .ok_or(CpuHostError::State("projection work overflow"))?;
+                receipt.success_projection2275 = Some(projection);
+            }
+            if let Some(basis) = prepared.joint_ingest_outcome_basis2286 {
+                #[cfg(test)]
+                if self.fail_ingest_outcome_binding2286 {
+                    context.candidates.pop();
+                }
+                let mut projection = project_joint_ingest_outcome2286(
+                    &frame,
+                    &recall,
+                    basis,
+                    &mut context,
+                    matches!(self.joint_membership2177, Some(12 | 14)),
+                )?;
+                if matches!(self.joint_membership2177, Some(14 | 15)) {
+                    projection.cost_revision = 2;
+                }
+                // Complete deterministic transform work was precharged exactly
+                // once by Core, in the same receipt used by actual physiology.
+                joint_membership2177
+                    .as_mut()
+                    .ok_or(CpuHostError::State("Ingest projection without mode"))?
+                    .ingest_outcome_projection2286 = Some(projection);
+            }
             context.microstep_count = u32::from(activity.microsteps);
-            let output = r.neural.advance(founder, context, &effects)?;
-            r.activity.remaining_atp_q16 = activity.available_atp_q16 - activity.debit_atp_q16;
+            let readout_work = if let Some(config) = &r.memory_readout {
+                let work = super::memory_binding::bind_prepared_memory_readout(
+                    config,
+                    &frame,
+                    &recall,
+                    &mut context,
+                )?;
+                super::memory_binding::charge_memory_readout_work(&mut activity, work)?;
+                work.total_ops
+            } else {
+                0
+            };
+            let mut navigation2349 = if let Some(nav) = &mut r.navigation2349 {
+                Some(nav.prepare(&perception_world, &frame, sequence, p, &mut context)?)
+            } else {
+                None
+            };
+            let mut output = r.neural.advance(founder, context, &effects)?;
+            if let Some(receipt) = &terminal_context2135 {
+                apply_terminal2135(receipt, &mut output.candidate_logits)
+                    .map_err(CpuHostError::Preparation)?;
+            }
+            r.activity.remaining_atp_q16 = activity.available_atp_q16
+                - activity.debit_atp_q16
+                - terminal_context2135
+                    .as_ref()
+                    .map_or(0, |r| r.reserved_atp_q16);
             r.activity.source_frame_digest = frame.frame_digest().0;
             let sampling_counter = self.sampling_counter;
             let action = sample_cpu_joint_action(
@@ -1035,6 +3244,19 @@ impl CpuCanonicalHost {
                     &object_novelty,
                 )
                 .map_err(|_| CpuHostError::State("canonical motor transaction rejected"))?;
+            if let Some(evidence) = &mut joint_membership2177 {
+                let (planning, reserved) = r.memory.reserve_joint_membership_admission_work(
+                    &frame,
+                    &bundle,
+                    &receipt.joint,
+                    sequence,
+                    receipt.outcome_tick,
+                )?;
+                charge_joint_membership_work(&mut activity, planning + reserved)?;
+                evidence.admission_planning_work = planning;
+                evidence.admission_reserved_work = reserved;
+                r.activity.remaining_atp_q16 = activity.available_atp_q16 - activity.debit_atp_q16;
+            }
             let successor = grounded_successor_state(
                 &self.world,
                 record.world_entity_id(),
@@ -1086,14 +3308,122 @@ impl CpuCanonicalHost {
                         .count() as u64
                 })
                 .sum::<u64>();
+            let approach_attention_feedback2325 =
+                if matches!(self.candidate_opportunity_coverage2313, Some(2 | 3)) {
+                    let feedback = approach_attention_feedback(
+                        &frame,
+                        &action,
+                        &receipt.joint,
+                        &self.world,
+                        r.hysteresis,
+                    )?;
+                    if feedback.nominated {
+                        r.hysteresis = feedback.after;
+                    }
+                    Some(feedback)
+                } else {
+                    None
+                };
+            let active_approach_opportunity2327 =
+                if self.candidate_opportunity_coverage2313 == Some(3) {
+                    let before = r.active_approach_intent2327.clone();
+                    // Intent presence/identity read, seven-field snapshot copy when present,
+                    // checked feedback/proof presence, nominated predicate, five row writes
+                    // and one resident assignment.
+                    let mut intent_work_units =
+                        active_intent_read_work2327 + 9 + before.as_ref().map_or(0, |_| 7);
+                    let feedback = approach_attention_feedback2325
+                        .as_ref()
+                        .ok_or(CpuHostError::State("active mode lacks Approach feedback"))?;
+                    let after = if feedback.nominated {
+                        // Seven source-field writes, four checked option extractions,
+                        // and seven-field clone into resident state.
+                        intent_work_units += 18;
+                        Some(ActiveApproachIntent2327 {
+                            source_frame_digest: feedback.frame_digest,
+                            source_tick: feedback.source_tick,
+                            organism_id: feedback.organism_id,
+                            selected_candidate: feedback
+                                .selected_candidate
+                                .ok_or(CpuHostError::State("active source candidate missing"))?,
+                            executed: feedback
+                                .executed
+                                .ok_or(CpuHostError::State("active source execution missing"))?,
+                            tracked_object_id: feedback
+                                .tracked_object_id
+                                .ok_or(CpuHostError::State("active source identity missing"))?,
+                            target_entity: feedback
+                                .target_entity
+                                .ok_or(CpuHostError::State("active source target missing"))?,
+                        })
+                    } else {
+                        None
+                    };
+                    r.active_approach_intent2327 = after.clone();
+                    Some(ActiveApproachOpportunityRow2327 {
+                        frame_digest: frame.frame_digest(),
+                        before,
+                        after,
+                        selection: active_selection2327
+                            .ok_or(CpuHostError::State("active mode lacks selector proof"))?,
+                        intent_work_units,
+                    })
+                } else {
+                    None
+                };
+            let navigation_outcome_work2349 = if let Some(nav) = &mut r.navigation2349 {
+                let work = nav.after_actual(&frame, sequence, &action, &receipt.joint)?;
+                let proof = navigation2349
+                    .as_mut()
+                    .ok_or(CpuHostError::State("missing navigation input receipt"))?;
+                proof.seal_outcome_work(work)?;
+                nav.last_receipt = Some(proof.clone());
+                proof.outcome_work_units
+            } else {
+                0
+            };
+            let maze_outcome_work2346 = if self.maze_program2346 == Some(1) {
+                let (history, work) =
+                    MazeBlockedHistory2346::from_outcome(&frame, sequence, &receipt.joint)?;
+                r.maze_blocked2346 = history;
+                work + 1 // pending state assignment
+            } else {
+                0
+            };
             let work = CognitiveWorkCounters::new(
                 work_neurons,
                 work_synapses,
                 dendritic_work,
-                cognitive.attention.budget_receipt.work_units,
+                cognitive.attention.budget_receipt.work_units
+                    + navigation2349.as_ref().map_or(0, |r| r.work_units)
+                    + navigation_outcome_work2349
+                    + maze_sense_work2346
+                    + maze_outcome_work2346
+                    + frame.maze_heading_work_units()
+                    + frame.maze_blocked_sense2346().map_or(0, |s| s.work_units())
+                    + active_approach_opportunity2327
+                        .as_ref()
+                        .map_or(0, |r| r.intent_work_units + r.selection.work_units)
+                    + approach_attention_feedback2325
+                        .as_ref()
+                        .map_or(0, |r| r.work_units)
+                    + frame.grip_proprioception().map_or(0, |r| r.work_units())
+                    + frame
+                        .candidate_opportunity_coverage()
+                        .map_or(0, |r| r.work_units()),
                 u64::from(memory.exact_bucket_reads)
                     + u64::from(memory.neighbor_bucket_reads)
-                    + u64::from(memory.similarity_evaluations),
+                    + u64::from(memory.similarity_evaluations)
+                    + memory.execution_evidence_work
+                    + terminal_context2135
+                        .as_ref()
+                        .map_or(0, |r| r.reserved_work_units)
+                    + readout_work
+                    + joint_membership2177.as_ref().map_or(0, |r| {
+                        r.admission_planning_work
+                            + r.admission_reserved_work
+                            + r.success_projection2275.as_ref().map_or(0, |p| p.work)
+                    }),
                 cognitive.concept.active_concepts.len() as u64,
                 cognitive.gap.active_gaps.len() as u64,
                 prediction.error.len() as u64,
@@ -1109,7 +3439,21 @@ impl CpuCanonicalHost {
                 .get(id)
                 .cloned()
                 .ok_or(CpuHostError::State("missing post-action organism"))?;
-            after.account_cognitive_work(work, CognitiveWorkCostPolicy::enabled(1.0e-6)?)?;
+            let cost_policy = CognitiveWorkCostPolicy::enabled(1.0e-6)?;
+            #[cfg(test)]
+            let energy_before_cost = after.biochemistry().body.energy;
+            #[cfg(test)]
+            let body_before_cost = after.biochemistry().body;
+            let _applied_cognitive_debit = after.account_cognitive_work(work, cost_policy)?;
+            #[cfg(test)]
+            let after_body_cost = after.biochemistry().body;
+            #[cfg(test)]
+            let cognitive_cost_capture = Some((
+                cost_policy,
+                _applied_cognitive_debit,
+                energy_before_cost,
+                after.biochemistry().body.energy,
+            ));
             after.stage_prediction_residual_pulse(
                 sequence,
                 output.dispatch_generation,
@@ -1153,7 +3497,40 @@ impl CpuCanonicalHost {
                 after.phenotype().brain_genome.plasticity_parameters(),
             )?;
             r.language_grounding.observe_sealed(&patch)?;
-            r.memory.observe_sealed_patch(&patch)?;
+            if let Some(evidence) = &mut joint_membership2177 {
+                let admission = r
+                    .memory
+                    .observe_sealed_patch_with_joint_membership(&patch)?;
+                evidence.admission_actual_work = admission.joint_membership_admission_work;
+                #[cfg(test)]
+                if self.fail_joint_membership_after_admission {
+                    return Err(CpuHostError::State(
+                        "test failure after actual membership admission",
+                    ));
+                }
+                if evidence.admission_actual_work > evidence.admission_reserved_work {
+                    return Err(CpuHostError::State(
+                        "joint membership admission exceeded reservation",
+                    ));
+                }
+            } else {
+                r.memory.observe_sealed_patch(&patch)?;
+            }
+            if let Some(channels) = &mut r.terminal_channel2135 {
+                let observation = terminal_context2135
+                    .as_mut()
+                    .and_then(|r| r.observation.as_mut())
+                    .ok_or(CpuHostError::State(
+                        "missing terminal observation admission",
+                    ))?;
+                channels
+                    .observe(&patch, &recall, observation)
+                    .map_err(CpuHostError::Preparation)?;
+                #[cfg(test)]
+                {
+                    r.last_terminal_capture = Some((recall.clone(), patch.clone()));
+                }
+            }
             let topology_receipt = r.topology.observe_sealed_patch(&patch);
             if topology_receipt.rejected_invalid || topology_receipt.replay_rejected {
                 return Err(CpuHostError::State("sealed topology observation rejected"));
@@ -1209,7 +3586,47 @@ impl CpuCanonicalHost {
                 .next_sequence
                 .checked_add(1)
                 .ok_or(CpuHostError::State("sequence overflow"))?;
+            let memory_readout_research =
+                r.memory_readout
+                    .as_ref()
+                    .map(|config| CpuMemoryReadoutReceiptV1 {
+                        schema_version: 1,
+                        readout_abi_version: config.readout_abi_version,
+                        work_policy_version: config.work_policy_version,
+                        construction_digest: r
+                            .memory_readout_digest
+                            .expect("configured readout was sealed"),
+                        source_family: config.source_family,
+                        destination_family: config.destination_family,
+                        coefficient: config.coefficient,
+                        additional_work_ops: readout_work,
+                    });
             decisions.push(CpuCollectedDecision {
+                navigation2349,
+                active_approach_opportunity2327,
+                approach_attention_feedback2325,
+                memory_plan2242: founder
+                    .phenotype()
+                    .candidate_decoder()
+                    .memory_channel()
+                    .filter(|p| p.schema_version() == 2)
+                    .map(|p| MemoryPlanRow2242 {
+                        phenotype_hash: founder.phenotype().phenotype_hash(),
+                        memory_bound: p.max_candidate_gain(),
+                    }),
+                joint_membership2177,
+                #[cfg(test)]
+                cognitive_cost_capture,
+                #[cfg(test)]
+                cognitive_body_cost_capture: Some((body_before_cost, after_body_cost)),
+                executed_action_recall_work: memory.execution_evidence_work,
+                executed_action_recall: recall
+                    .executed_actions()
+                    .iter()
+                    .any(Option::is_some)
+                    .then(|| recall.executed_actions().to_vec()),
+                memory_readout_research,
+                terminal_context2135,
                 organism_id: id,
                 sampling_counter: Some(sampling_counter),
                 initial: output.initial,
@@ -1246,6 +3663,10 @@ impl CpuCanonicalHost {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "terminal_native_tests.rs"]
+mod terminal_native_tests;
 fn replay_evidence(
     p: &BrainPhenotype,
     events: &[CpuReplayEvent],
@@ -1305,13 +3726,23 @@ pub(super) fn validate_record_founder(
             .phenotype()
             .development_state_at(record.biochemistry().tick)?,
     )?;
-    let (compiled, _) = PhenotypeCompiler::compile_n2048_foundation_candidate(
-        genome.clone(),
-        development,
-        founder.source_foundation.clone(),
-    )?;
+    let (compiled, _) = if p.foundation_abi().n2048_experimental_graph().is_some() {
+        PhenotypeCompiler::compile_n2048_experimental_foundation_candidate(
+            genome.clone(),
+            development,
+            founder.source_foundation.clone(),
+        )?
+    } else {
+        PhenotypeCompiler::compile_n2048_foundation_candidate(
+            genome.clone(),
+            development,
+            founder.source_foundation.clone(),
+        )?
+    };
     if compiled.phenotype_hash() != p.phenotype_hash() {
-        return Err(CpuHostError::State("organism compiler identity differs from CPU founder; heterogeneous graphs require per-row compilation"));
+        return Err(CpuHostError::State(
+            "organism compiler identity differs from CPU founder; heterogeneous graphs require per-row compilation",
+        ));
     }
     let inherited =
         record
@@ -1334,7 +3765,7 @@ fn resident_digest(
     sampling_seed: u32,
     sampling_counter: u32,
 ) -> Result<[u64; 4], CpuHostError> {
-    json_digest(
+    let ordinary = json_digest(
         b"ALIFE-CPU-CANONICAL-PRIVATE-STATE-V1",
         &(
             r.neural.checkpoint()?,
@@ -1353,24 +3784,88 @@ fn resident_digest(
             sampling_seed,
             sampling_counter,
         ),
-    )
+    )?;
+    let ordinary = match &r.navigation2349 {
+        Some(nav) => json_digest(b"ALIFE-CPU-OBSERVED-MAP-2349", &(ordinary, nav))?,
+        None => ordinary,
+    };
+    let ordinary = match &r.maze_blocked2346 {
+        Some(history) => json_digest(b"ALIFE-CPU-MAZE-BLOCKED-V1", &(ordinary, history))?,
+        None => ordinary,
+    };
+    let ordinary = match &r.active_approach_intent2327 {
+        Some(intent) => json_digest(b"ALIFE-CPU-ACTIVE-APPROACH-INTENT-V1", &(ordinary, intent))?,
+        None => ordinary,
+    };
+    let ordinary = match r.joint_comparison_mode {
+        None => ordinary,
+        // Cost revision 2 cannot resume a research life whose projection work
+        // was absent from its biological intervals, even after header editing.
+        Some(mode @ (8 | 9)) => json_digest(b"ALIFE-CPU-JOINT-SUCCESS-COST-V2", &(ordinary, mode))?,
+        Some(mode @ (10 | 11)) => json_digest(
+            b"ALIFE-CPU-JOINT-NON-INGEST-2278-V1",
+            &(ordinary, mode, 191_u8),
+        )?,
+        Some(mode @ (12 | 13)) => json_digest(
+            b"ALIFE-CPU-JOINT-INGEST-SUPPORTED-OUTCOME-2286-V1",
+            &(
+                ordinary,
+                mode,
+                CandidateActionFamily::Ingest,
+                9_u8,
+                1_u16,
+                true,
+            ),
+        )?,
+        Some(mode @ (14 | 15)) => json_digest(
+            b"ALIFE-CPU-JOINT-INGEST-DIRECT-2295-V1",
+            &(
+                ordinary,
+                mode,
+                CandidateActionFamily::Ingest,
+                9_u8,
+                2_u16,
+                true,
+            ),
+        )?,
+        Some(mode) => json_digest(b"ALIFE-CPU-JOINT-COMPARISON-PRIVATE-V1", &(ordinary, mode))?,
+    };
+    let ordinary = match r.memory_readout_digest {
+        None => ordinary,
+        Some(digest) => json_digest(
+            b"ALIFE-CPU-FROZEN-MEMORY-READOUT-PRIVATE-V1",
+            &(ordinary, digest),
+        )?,
+    };
+    match &r.terminal_channel2135 {
+        None => Ok(ordinary),
+        Some(channels) => json_digest(
+            b"ALIFE-CPU-CHANNEL-TERMINAL-PRIVATE-V1",
+            &(ordinary, channels),
+        ),
+    }
 }
 fn validate_resident_authority(
     record: &alife_world::WorldOrganismRecord,
     r: &Resident,
     sampling_seed: u32,
     sampling_counter: u32,
-) -> Result<(), CpuHostError> {
-    if record.state_graph().brain.content_digest
-        != resident_digest(r, sampling_seed, sampling_counter)?
-        || record.state_graph().memory.content_digest
-            != r.memory.export_active_bank()?.active_bank_digest
-    {
-        return Err(CpuHostError::State(
-            "canonical organism authority differs from private CPU state",
-        ));
-    }
-    Ok(())
+) -> Result<ResidentAuthority, CpuHostError> {
+    let authority = resident_authority(r, sampling_seed, sampling_counter)?;
+    authority.validate(record, sampling_seed, sampling_counter)?;
+    Ok(authority)
+}
+fn resident_authority(
+    r: &Resident,
+    sampling_seed: u32,
+    sampling_counter: u32,
+) -> Result<ResidentAuthority, CpuHostError> {
+    Ok(ResidentAuthority {
+        brain: resident_digest(r, sampling_seed, sampling_counter)?,
+        memory: r.memory.export_active_bank()?.active_bank_digest,
+        sampling_seed,
+        sampling_counter,
+    })
 }
 
 fn structural_sleep_evidence(
@@ -1446,3 +3941,19 @@ fn structural_sleep_evidence(
     }
     structural_evidence
 }
+
+#[cfg(test)]
+#[path = "joint_membership_native_tests.rs"]
+mod joint_membership_native_tests;
+
+#[cfg(test)]
+#[path = "grip_proprioception_tests.rs"]
+mod grip_proprioception_tests;
+
+#[cfg(test)]
+#[path = "approach_attention_feedback_tests.rs"]
+mod approach_attention_feedback_tests;
+
+#[cfg(test)]
+#[path = "active_approach_opportunity_tests.rs"]
+mod active_approach_opportunity_tests;

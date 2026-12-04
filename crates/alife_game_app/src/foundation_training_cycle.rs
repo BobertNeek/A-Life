@@ -8,8 +8,9 @@ use alife_core::{
 };
 use alife_gpu_backend::{GpuClosedLoopBackend, GpuRuntimeProfile, GpuTrainingSamplingConfig};
 use alife_training::{
-    train_recurrent_ppo_cohort, AdamWConfig, FoundationTrainer, PpoBatch, PpoBoundary, PpoConfig,
-    PpoJointAction, PpoTrainingState, PpoTrainingWindow, PpoTransition, StageTrainableMask,
+    train_recurrent_ppo_cohort, train_recurrent_ppo_cohort_with_windows, AdamWConfig,
+    FoundationTrainer, PpoBatch, PpoBoundary, PpoConfig, PpoJointAction, PpoTrainingState,
+    PpoTrainingWindow, PpoTransition, StageTrainableMask,
 };
 
 use crate::foundation_training::teacher_step_consumed as consumed;
@@ -21,7 +22,7 @@ use crate::{
 
 mod ppo_diagnostics;
 mod replay_window_cache;
-use replay_window_cache::PpoWindowSnapshotCache;
+use replay_window_cache::{PpoWindowHandle, PpoWindowSnapshotCache};
 mod stage_timing;
 use stage_timing::CycleStageTiming;
 mod causal_collection;
@@ -36,6 +37,15 @@ fn legacy_objective_version() -> u16 {
 fn default_sampling_temperature() -> f32 {
     1.0
 }
+
+mod retained_direct_weights;
+pub use retained_direct_weights::DirectWeightEditRequest;
+mod retained_navigation_tasks;
+pub use retained_navigation_tasks::{
+    TaskKind as RetainedNavigationTaskKind, TaskSpec as RetainedNavigationTaskSpec,
+};
+mod saved_life_retention;
+pub use saved_life_retention::{evaluate_saved_life_retention, SavedLifeRetentionRequest};
 
 mod critic_residual;
 mod group;
@@ -4491,7 +4501,7 @@ fn run_foundation_training_cycle_in_owned_output(
     // policy/cohort. Later PPO passes reuse those bytes without disk round trips;
     // a new external replay load still verifies its actual storage before hits.
     let mut cached_windows = PpoWindowSnapshotCache::new(spans.len());
-    let mut update = train_recurrent_ppo_cohort(
+    let mut update = train_recurrent_ppo_cohort_with_windows(
         &mut trainer,
         &mut value,
         spans.len(),
@@ -4523,7 +4533,7 @@ fn run_foundation_training_cycle_in_owned_output(
                 auxiliary: None,
             };
             cached_windows.retain(index, &window, budget);
-            Ok(window)
+            Ok(PpoWindowHandle::Owned(window))
         },
         actor_only_ppo,
         policy_version,

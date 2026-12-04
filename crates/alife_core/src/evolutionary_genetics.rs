@@ -223,6 +223,8 @@ pub enum MutationRecord {
         before: u16,
         after: u16,
     },
+    /// Mutation to an inherited V2 genetic synapse weight, not lifetime learning.
+    GeneticWeight { index: u16, before: f32, after: f32 },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -298,6 +300,17 @@ impl Validate for GeneticLineageProvenance {
                     return Err(ScaffoldContractError::MutationOverflow);
                 }
                 MutationRecord::Discrete { .. } => {}
+                MutationRecord::GeneticWeight {
+                    index,
+                    before,
+                    after,
+                } => {
+                    validate_finite(before)?;
+                    validate_finite(after)?;
+                    if usize::from(index) >= 32_768 || before.to_bits() == after.to_bits() {
+                        return Err(ScaffoldContractError::MutationOverflow);
+                    }
+                }
             }
         }
         Ok(())
@@ -367,6 +380,18 @@ fn is_legacy_turnover_rate(value: &f32) -> bool {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BrainConstructionChromosome {
+    /// Whole, linked birth-prior alleles; absent legacy values are identity gain.
+    /// They never contain or rewrite acquired neural weights.
+    #[serde(
+        default = "crate::genome::legacy_distance_gain",
+        skip_serializing_if = "crate::genome::is_legacy_distance_gain"
+    )]
+    pub maternal_distance_gain: f32,
+    #[serde(
+        default = "crate::genome::legacy_distance_gain",
+        skip_serializing_if = "crate::genome::is_legacy_distance_gain"
+    )]
+    pub paternal_distance_gain: f32,
     pub maternal_architecture: crate::genome::CognitiveArchitectureGenomeParameters,
     pub paternal_architecture: crate::genome::CognitiveArchitectureGenomeParameters,
     pub maternal_learning: crate::PlasticityGenomeParameters,
@@ -376,6 +401,8 @@ pub struct BrainConstructionChromosome {
 impl Default for BrainConstructionChromosome {
     fn default() -> Self {
         Self {
+            maternal_distance_gain: 1.0,
+            paternal_distance_gain: 1.0,
             maternal_architecture:
                 crate::genome::CognitiveArchitectureGenomeParameters::canonical_default(),
             paternal_architecture:
@@ -390,6 +417,8 @@ impl BrainConstructionChromosome {
         self == &Self::default()
     }
     fn validate(&self) -> Result<(), ScaffoldContractError> {
+        crate::genome::validate_distance_gain(self.maternal_distance_gain)?;
+        crate::genome::validate_distance_gain(self.paternal_distance_gain)?;
         self.maternal_architecture.validate_contract()?;
         self.paternal_architecture.validate_contract()?;
         self.maternal_learning.validate_contract()?;
@@ -513,6 +542,19 @@ impl BiochemicalGraphChromosome {
         self.validate_contract()?;
         Ok(self)
     }
+    /// Opt in a fresh inherited graph to social disapproval, distinct from injury.
+    pub fn with_social_disapproval_v1(
+        mut self,
+        side: AlleleSide,
+    ) -> Result<Self, ScaffoldContractError> {
+        let homolog = match side {
+            AlleleSide::Maternal => &mut self.maternal,
+            AlleleSide::Paternal => &mut self.paternal,
+        };
+        *homolog = homolog.clone().with_social_disapproval_v1()?;
+        self.validate_contract()?;
+        Ok(self)
+    }
     pub fn with_player_reward(mut self, side: AlleleSide) -> Result<Self, ScaffoldContractError> {
         let homolog = match side {
             AlleleSide::Maternal => &mut self.maternal,
@@ -532,6 +574,35 @@ impl BiochemicalGraphChromosome {
         self.validate_contract()?;
         Ok(self)
     }
+    /// Explicit fresh-genotype rate calibration. Recombination and mutation use
+    /// the resulting ordinary graph genes; no runtime admission switch is added.
+    pub fn with_recovery_timescale_v1(
+        mut self,
+        side: AlleleSide,
+    ) -> Result<Self, ScaffoldContractError> {
+        let homolog = match side {
+            AlleleSide::Maternal => &mut self.maternal,
+            AlleleSide::Paternal => &mut self.paternal,
+        };
+        *homolog = homolog.clone().with_recovery_timescale_v1()?;
+        self.validate_contract()?;
+        Ok(self)
+    }
+
+    /// Explicit fresh research construction; never rewrites acquired chemistry.
+    pub fn with_awake_rest_recovery_v1(
+        mut self,
+        side: AlleleSide,
+    ) -> Result<Self, ScaffoldContractError> {
+        let homolog = match side {
+            AlleleSide::Maternal => &mut self.maternal,
+            AlleleSide::Paternal => &mut self.paternal,
+        };
+        *homolog = homolog.clone().with_awake_rest_recovery_v1()?;
+        self.validate_contract()?;
+        Ok(self)
+    }
+
     /// Inherit valuation alongside the chemistry graph, never lifetime rewards.
     pub fn with_value_profile(
         mut self,
@@ -971,7 +1042,11 @@ impl CreatureGenome {
                 ),
             },
             brain: BrainChromosome {
-                construction: BrainConstructionChromosome::default(),
+                construction: BrainConstructionChromosome {
+                    maternal_distance_gain: 6.0,
+                    paternal_distance_gain: 6.0,
+                    ..BrainConstructionChromosome::default()
+                },
                 brain_class: DiscreteLocus::new(
                     DiscreteAllele::new(class, dominant),
                     DiscreteAllele::new(class, recessive),
@@ -1046,6 +1121,34 @@ impl CreatureGenome {
         Ok(genome)
     }
 
+    /// Anchored V2 or signed-motor V3 founders may carry different inherited
+    /// weights within the same immutable policy/family and structural identity.
+    /// V1 and ordinary candidate assets retain the existing exact-match rule.
+    pub fn compatible_n2048_foundation_assets(&self, other: &Self) -> bool {
+        match (
+            &self.n2048_foundation_candidate,
+            &other.n2048_foundation_candidate,
+        ) {
+            (Some(a), Some(b))
+                if a.uses_n2048_anchored_sensor_layout()
+                    && b.uses_n2048_anchored_sensor_layout()
+                    && a.manifest().foundation_id() == b.manifest().foundation_id()
+                    && a.manifest().compatibility_family_id()
+                        == b.manifest().compatibility_family_id() =>
+            {
+                let x = a.manifest();
+                let y = b.manifest();
+                x.sensor_profile() == y.sensor_profile()
+                    && x.layout_digest() == y.layout_digest()
+                    && x.route_abi_digest() == y.route_abi_digest()
+                    && x.address_map_digest() == y.address_map_digest()
+                    && x.training_stage() == y.training_stage()
+                    && a.weights().len() == b.weights().len()
+            }
+            (a, b) => a == b,
+        }
+    }
+
     pub fn reproduce(
         maternal: &Self,
         paternal: &Self,
@@ -1054,7 +1157,7 @@ impl CreatureGenome {
         maternal.validate_contract()?;
         paternal.validate_contract()?;
         if conception_seed == 0
-            || maternal.n2048_foundation_candidate != paternal.n2048_foundation_candidate
+            || !maternal.compatible_n2048_foundation_assets(paternal)
             || maternal.nano512_readout_candidate != paternal.nano512_readout_candidate
             || maternal.nano512_action_credit_candidate_v2
                 != paternal.nano512_action_credit_candidate_v2
@@ -1112,7 +1215,7 @@ impl CreatureGenome {
                 maternal.lineage_id.0 ^ paternal.lineage_id.0.rotate_left(29) ^ conception_seed,
             ))
         };
-        let genome = Self {
+        let mut genome = Self {
             schema_version: CREATURE_GENOME_SCHEMA_VERSION,
             id,
             parent_genome_ids: vec![maternal.id, paternal.id],
@@ -1136,6 +1239,153 @@ impl CreatureGenome {
             predisposition,
         };
         genome.validate_contract()?;
+        if let Some(asset) = maternal
+            .n2048_foundation_candidate
+            .as_ref()
+            .filter(|a| a.uses_n2048_anchored_sensor_layout())
+        {
+            let profile = asset.manifest().sensor_profile();
+            let compile_child = if asset.is_n2048_signed_motor_v3() {
+                crate::PhenotypeCompiler::compile_n2048_signed_motor_v3_graph
+            } else {
+                crate::PhenotypeCompiler::compile_n2048_anchored_v2_graph
+            };
+            let compile_parent =
+                |parent: &Self| -> Result<crate::BrainPhenotype, ScaffoldContractError> {
+                    let expressed = parent.express()?;
+                    let age = Tick::new(u64::from(expressed.development.maturation_duration_ticks));
+                    let development = expressed.development_state_at(age)?;
+                    let inherited = parent
+                        .n2048_foundation_candidate
+                        .as_ref()
+                        .ok_or(ScaffoldContractError::PhenotypeCompile)?;
+                    Ok(
+                        crate::PhenotypeCompiler::compile_n2048_experimental_foundation_candidate(
+                            expressed.brain_genome,
+                            development,
+                            inherited.clone(),
+                        )?
+                        .0,
+                    )
+                };
+            let left = compile_parent(maternal)?;
+            let right = compile_parent(paternal)?;
+            let expressed = genome.express()?;
+            let age = Tick::new(u64::from(expressed.development.maturation_duration_ticks));
+            let development = expressed.development_state_at(age)?;
+            let (child, _) = compile_child(expressed.brain_genome, development, profile)?;
+            let same_coordinates = |parent: &crate::BrainPhenotype| {
+                parent.route_abi_digest() == child.route_abi_digest()
+                    && parent.persistent_address_map().digest()
+                        == child.persistent_address_map().digest()
+                    && parent.synapses().len() == child.synapses().len()
+                    && parent
+                        .synapses()
+                        .iter()
+                        .zip(child.synapses())
+                        .all(|(a, b)| {
+                            a.source() == b.source()
+                                && a.target() == b.target()
+                                && a.route_index() == b.route_index()
+                                && a.kind() == b.kind()
+                        })
+            };
+            if !same_coordinates(&left) || !same_coordinates(&right) {
+                return Err(ScaffoldContractError::IncompatibleGeneticClass);
+            }
+            let paternal_asset = paternal
+                .n2048_foundation_candidate
+                .as_ref()
+                .ok_or(ScaffoldContractError::PhenotypeCompile)?;
+            // Inherit one genetic value per verified matching coordinate. These
+            // are founder-genome values, never learned lifetime or fast state.
+            let mut inherited_weights: Vec<f32> = asset
+                .weights()
+                .iter()
+                .zip(paternal_asset.weights())
+                .map(|(a, b)| {
+                    if a.to_bits() == b.to_bits() || context.rng.next_u64() & 1 == 0 {
+                        *a
+                    } else {
+                        *b
+                    }
+                })
+                .collect();
+            // Randomize the examination order: when the bounded provenance
+            // budget is exhausted, every coordinate still has a fair chance.
+            let mut mutation_order: Vec<usize> = (0..inherited_weights.len()).collect();
+            if context.settings.mutation_rate > 0.0
+                && genome.provenance.mutations.len() < MAX_MUTATION_RECORDS
+            {
+                for i in (1..mutation_order.len()).rev() {
+                    let bound = (i as u64) + 1;
+                    let threshold = bound.wrapping_neg() % bound;
+                    let pick = loop {
+                        let r = context.rng.next_u64();
+                        if r >= threshold {
+                            break (r % bound) as usize;
+                        }
+                    };
+                    mutation_order.swap(i, pick);
+                }
+            }
+            for index in mutation_order {
+                let before = inherited_weights[index];
+                let mut after = before;
+                if genome.provenance.mutations.len() < MAX_MUTATION_RECORDS
+                    && context.rng.next_unit() < context.settings.mutation_rate
+                {
+                    let signed = context.rng.next_unit().mul_add(2.0, -1.0);
+                    after = before + signed * context.settings.max_mutation_delta;
+                    validate_finite(after)?;
+                    let synapse = &child.synapses()[index];
+                    let projection = child
+                        .projections()
+                        .iter()
+                        .find(|p| p.route_index() == synapse.route_index())
+                        .ok_or(ScaffoldContractError::PhenotypeCompile)?;
+                    after = match child
+                        .genetic_weight_sign_policy(synapse.kind(), projection.projection_type())
+                    {
+                        crate::GeneticWeightSignPolicy::StrictNegative => {
+                            -after.abs().max(f32::MIN_POSITIVE)
+                        }
+                        crate::GeneticWeightSignPolicy::Nonnegative => after.abs(),
+                        _ => after,
+                    };
+                    if before.to_bits() != after.to_bits() {
+                        genome
+                            .provenance
+                            .mutations
+                            .push(MutationRecord::GeneticWeight {
+                                index: u16::try_from(index)
+                                    .map_err(|_| ScaffoldContractError::MutationOverflow)?,
+                                before,
+                                after,
+                            });
+                    }
+                }
+                inherited_weights[index] = after;
+            }
+            // Mutation provenance participates in the child's compiled ABI.
+            // Recompile after recording it, and never bind weights if those
+            // records changed the structural coordinates.
+            let expressed = genome.express()?;
+            let age = Tick::new(u64::from(expressed.development.maturation_duration_ticks));
+            let development = expressed.development_state_at(age)?;
+            let (child_with_mutations, _) =
+                compile_child(expressed.brain_genome, development, profile)?;
+            if !same_coordinates(&child_with_mutations) {
+                return Err(ScaffoldContractError::IncompatibleGeneticClass);
+            }
+            genome.n2048_foundation_candidate =
+                Some(crate::FoundationWeightAsset::from_trained_weights(
+                    &child_with_mutations,
+                    inherited_weights,
+                    asset.manifest().training_stage(),
+                )?);
+            genome.validate_contract()?;
+        }
         Ok(genome)
     }
 
@@ -1411,6 +1661,8 @@ fn express_brain_genome(
     let brain_class_id = source.expressed_brain_class()?;
     let mut genome = BrainGenome::scaffold(source.conception_seed, brain_class_id);
     let construction = &source.brain.construction;
+    genome.procedural_distance_gain =
+        (construction.maternal_distance_gain + construction.paternal_distance_gain) * 0.5;
     let architecture = construction
         .maternal_architecture
         .map_inherited_parameters(
@@ -2263,14 +2515,14 @@ fn recombine_brain(
         &mut context.rng,
     );
     let class = maternal.expressed_brain_class()?;
-    let (maternal_architecture, maternal_learning) = construction_gamete(
+    let (maternal_architecture, maternal_learning, maternal_distance_gain) = construction_gamete(
         &maternal.construction,
         &mut maternal_selector,
         context,
         AlleleSide::Maternal,
         class,
     )?;
-    let (paternal_architecture, paternal_learning) = construction_gamete(
+    let (paternal_architecture, paternal_learning, paternal_distance_gain) = construction_gamete(
         &paternal.construction,
         &mut paternal_selector,
         context,
@@ -2279,6 +2531,8 @@ fn recombine_brain(
     )?;
     let result = BrainChromosome {
         construction: BrainConstructionChromosome {
+            maternal_distance_gain,
+            paternal_distance_gain,
             maternal_architecture,
             paternal_architecture,
             maternal_learning,
@@ -2457,6 +2711,7 @@ fn construction_gamete(
     (
         crate::genome::CognitiveArchitectureGenomeParameters,
         crate::PlasticityGenomeParameters,
+        f32,
     ),
     ScaffoldContractError,
 > {
@@ -2491,7 +2746,14 @@ fn construction_gamete(
         &chromosome.paternal_learning
     };
     let learning = learning.with_inherited_decoder_policies_from(credit_source);
-    Ok((architecture, learning))
+    // This whole birth-prior allele is linked to the existing decoder-policy
+    // homolog. No new RNG draws: legacy reproduction keeps its exact stream.
+    let distance_gain = if selector.select_maternal_homolog {
+        chromosome.maternal_distance_gain
+    } else {
+        chromosome.paternal_distance_gain
+    };
+    Ok((architecture, learning, distance_gain))
 }
 
 fn recombine_chemistry(

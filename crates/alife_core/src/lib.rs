@@ -1,5 +1,8 @@
 //! Engine-independent A-Life cognition and biology.
 
+/// Fixed simulation clock used by world motion, physiology and lifespan.
+pub const WORLD_TICKS_PER_SECOND: u32 = 20;
+
 pub mod action;
 pub mod activity;
 pub mod archive;
@@ -31,6 +34,7 @@ pub mod ids;
 pub mod language;
 pub mod learning;
 mod legacy_nano512_compatibility;
+mod n2048_experimental_graph;
 mod nano512_readout_candidate;
 pub use cognitive_channel::{
     CognitiveChannelExtensionV1, CognitiveChannelPlanV1,
@@ -45,6 +49,7 @@ pub use factorized_selection::{
     normalized_motor_bundle_digest, JointActionSelectionV1, VOCAL_CHANNEL_PAYLOAD_MAGIC_V1,
 };
 pub use genome::ActionCandidateCreditProfileV1;
+pub use n2048_experimental_graph::N2048ExperimentalGraphV1;
 pub use nano512_readout_candidate::{Nano512ActionCreditCandidateV2, Nano512ReadoutCandidateV1};
 pub mod lobe;
 pub mod math;
@@ -68,6 +73,7 @@ pub mod traits;
 pub mod units;
 pub mod validation;
 pub mod version;
+pub mod visible_object_neural;
 
 pub use action::{
     heuristic_baseline_arbitrate, ActionArbitrationConfig, ActionArbitrationTrace,
@@ -108,9 +114,10 @@ pub use biochemical_graph::{
     MAX_NEURAL_RECEPTOR_ACTIVATIONS,
 };
 pub use biochemistry::{
-    BiochemistryCadence, BiochemistryState, BodyEventDelta, BodyState, DevelopmentReadiness,
-    OrganKind, OrganPhysiology, PassiveBodyUpkeepPolicy, ReproductionReadiness,
-    MAX_BIOCHEMISTRY_CATCH_UP_STEPS, ORGAN_KIND_COUNT,
+    AwakeRestEventV1, BiochemistryCadence, BiochemistryState, BodyEventDelta, BodyState,
+    DevelopmentReadiness, OrganKind, OrganPhysiology, PassiveBodyUpkeepPolicy,
+    ReproductionReadiness, ThermalBalanceCandidate, MAX_BIOCHEMISTRY_CATCH_UP_STEPS,
+    ORGAN_KIND_COUNT,
 };
 pub use blake3_digest::Blake3Digest;
 pub use brain_class::{BrainClassSpec, BrainComputeBudget, BrainScaleTier};
@@ -169,12 +176,12 @@ pub use evolutionary_genetics::{
     MAX_MUTATION_RECORDS,
 };
 pub use experience::{
-    ConceptHint, DecisionEvidence, DecisionSnapshot, EvidenceKind, ExperiencePatch,
-    ExperiencePatchBuilder, ExperiencePatchHeader, ExperiencePatchPhase, HeuristicDecisionEvidence,
-    HeuristicPreActionEvidence, JointPhysicalOutcome, MeasuredPhysiologyTransition,
-    MemoryExpectancySnapshot, MemoryHint, NeuralDecisionEvidence, PhysicalActionOutcome,
-    PhysicalContactKind, PostActionOutcome, PreActionBrainEvidence, PreActionSnapshot,
-    TeacherFeedbackObservation, V11_EXPERIENCE_ABI_VERSION,
+    ConceptHint, DecisionEvidence, DecisionSnapshot, EvidenceKind, ExecutedChannelEvidenceV1,
+    ExperiencePatch, ExperiencePatchBuilder, ExperiencePatchHeader, ExperiencePatchPhase,
+    HeuristicDecisionEvidence, HeuristicPreActionEvidence, JointPhysicalOutcome,
+    MeasuredPhysiologyTransition, MemoryExpectancySnapshot, MemoryHint, NeuralDecisionEvidence,
+    PhysicalActionOutcome, PhysicalContactKind, PostActionOutcome, PreActionBrainEvidence,
+    PreActionSnapshot, TeacherFeedbackObservation, V11_EXPERIENCE_ABI_VERSION,
 };
 pub use foundation::{
     FoundationAbiBinding, FoundationCompatibilityFamilyId, FoundationId, FoundationLayoutId,
@@ -229,17 +236,19 @@ pub use lobe::{
 };
 pub use math::{validate_finite, validate_finite_slice, Aabb, Pose, Quatf, Vec2f, Vec3f, Velocity};
 pub use memory::{
-    CandidateMemoryRecallReceipt, FinalizedMemoryRecall, MemoryBank, MemoryBankConfig,
-    MemoryBucketReceiptKey, MemoryCompactionCheckpoint, MemoryCompactionIdentity,
-    MemoryCompactionPhase, MemoryCompactionReceipt, MemoryConsolidationBatch, MemoryConsolidator,
-    MemoryExpectancy, MemoryMatch, MemoryOutcomeSummary, MemoryQuery, MemoryRecallChannel,
-    MemoryRecallDegradation, MemoryRecallReceipt, MemoryRecord, MemorySidecarState,
-    MemoryUpdateKind, MemoryUpdateReceipt, PortableMemoryBankAssetV2, PortableMemoryRecordV2,
-    PreparedMemoryCompaction, PreparedMemoryRecall, RuntimeMemoryRecallCache,
-    TargetMemoryBucketReceiptKey, MEMORY_BANK_MAX_CAPACITY, MEMORY_FAMILY_SEARCH_CAP,
-    MEMORY_FEATURE_VECTOR_MAX_LEN, MEMORY_MERGE_SIMILARITY, MEMORY_MIN_SIMILARITY,
-    MEMORY_RECALL_SCHEMA_VERSION, MEMORY_RECALL_TOP_K, MEMORY_TARGET_SEARCH_CAP,
-    MEMORY_TOTAL_SEARCH_CAP, RUNTIME_MEMORY_SEARCH_CAP,
+    CandidateMemoryRecallReceipt, ChannelTerminalObservationV1, FinalizedMemoryRecall,
+    IngestOutcomeWork2286, MemoryBank, MemoryBankConfig, MemoryBucketReceiptKey,
+    MemoryCompactionCheckpoint, MemoryCompactionIdentity, MemoryCompactionPhase,
+    MemoryCompactionReceipt, MemoryConsolidationBatch, MemoryConsolidator, MemoryExpectancy,
+    MemoryFamilySourceV1, MemoryFamilySourcesV1, MemoryMatch, MemoryOutcomeSummary, MemoryQuery,
+    MemoryRecallChannel, MemoryRecallDegradation, MemoryRecallReceipt, MemoryRecord,
+    MemorySidecarState, MemoryUpdateKind, MemoryUpdateReceipt, OrdinaryIngestOutcomeBasis2286,
+    OrdinaryIngestOutcomeEvidence2286, OrdinaryIngestOutcomeRow2286, PortableMemoryBankAssetV2,
+    PortableMemoryRecordV2, PreparedMemoryCompaction, PreparedMemoryRecall,
+    RuntimeMemoryRecallCache, TargetMemoryBucketReceiptKey, MEMORY_BANK_MAX_CAPACITY,
+    MEMORY_FAMILY_SEARCH_CAP, MEMORY_FEATURE_VECTOR_MAX_LEN, MEMORY_MERGE_SIMILARITY,
+    MEMORY_MIN_SIMILARITY, MEMORY_RECALL_SCHEMA_VERSION, MEMORY_RECALL_TOP_K,
+    MEMORY_TARGET_SEARCH_CAP, MEMORY_TOTAL_SEARCH_CAP, RUNTIME_MEMORY_SEARCH_CAP,
 };
 pub use memory_query::{
     finalized_memory_attention_evidence, CandidateMemoryContextV1, CandidateMemoryQueryV2,
@@ -296,16 +305,16 @@ pub use phenotype::{
     validate_weight_only_policy_successor, AuxiliaryDecoderPlan, BrainCapacityClass,
     BrainExecutionBudget, BrainPhenotype, CandidateDecoderFamilyPlan, CandidateDecoderPlan,
     CompiledBudgets, CompiledProjection, CompiledSynapse, CompiledSynapseKind, DecoderHeadKind,
-    DecoderSynapseCoordinate, FoundationWeightApplication, GlobalPhenotypeBudgetReceipt,
-    MemoryChannelPlan, N2048LivePolicyProvenanceV1, N2048LivePolicyTransition,
-    N4096ResearchLayoutV1, N512FounderFoundationProjection, N512FounderProjectionReceipt,
-    N512FrozenAbiRecipe, NeuronDynamics, PersistentAddressMap, PersistentDecoderAddress,
-    PersistentDecoderAddressEntry, PersistentNeuronAddress, PersistentNeuronAddressEntry,
-    PersistentProjectionAddress, PersistentProjectionAddressEntry, PersistentProjectionRole,
-    PersistentSynapseAddress, PersistentSynapseAddressEntry, PhenotypeCompiler,
-    PhenotypeCompilerInputs, PhenotypeGrowthMigration, PhenotypeGrowthReceipt, PhenotypeHash,
-    PlasticityReceptorPlan, ReplayCapturePlan, RouteBudgetReceipt, SensorEncoderAssignment,
-    SensorEncoderPlan, SensorEncoderSourceGroup, SleepConsolidationPlan,
+    DecoderSynapseCoordinate, FoundationWeightApplication, GeneticWeightSignPolicy,
+    GlobalPhenotypeBudgetReceipt, MemoryChannelPlan, N2048LivePolicyProvenanceV1,
+    N2048LivePolicyTransition, N4096ResearchLayoutV1, N512FounderFoundationProjection,
+    N512FounderProjectionReceipt, N512FrozenAbiRecipe, NeuronDynamics, PersistentAddressMap,
+    PersistentDecoderAddress, PersistentDecoderAddressEntry, PersistentNeuronAddress,
+    PersistentNeuronAddressEntry, PersistentProjectionAddress, PersistentProjectionAddressEntry,
+    PersistentProjectionRole, PersistentSynapseAddress, PersistentSynapseAddressEntry,
+    PhenotypeCompiler, PhenotypeCompilerInputs, PhenotypeGrowthMigration, PhenotypeGrowthReceipt,
+    PhenotypeHash, PlasticityReceptorPlan, ReplayCapturePlan, RouteBudgetReceipt,
+    SensorEncoderAssignment, SensorEncoderPlan, SensorEncoderSourceGroup, SleepConsolidationPlan,
     MAX_REPLAY_CAPTURE_SYNAPSES, REQUIRED_GPU_FEATURE_MASK,
 };
 pub use predictive::{
@@ -378,4 +387,12 @@ pub use units::{
 pub use validation::{ensure_current_version, Validate};
 pub use version::{
     require_current_version, require_version, ContractVersion, SchemaKind, SchemaVersions,
+};
+
+pub use memory::{ExecutedActionMemoryV1, ExecutedActionRecallV1};
+
+pub use memory::ExecutionEvidenceInspectionV1;
+
+pub use perception::{
+    CandidateOpportunityCoverageV1, GripProprioceptionV1, OrientationRepertoireProvenance,
 };

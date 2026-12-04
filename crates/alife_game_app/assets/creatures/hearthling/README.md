@@ -5,6 +5,12 @@ skinned mesh with idle, walk and sleep clips. Runtime appearance and animation
 project organism state. Walk phase follows ground distance, with a 1.44 model-unit
 left/right cycle scaled to the creature.
 
+During ordinary idle, the existing Hungry expression adds a small forward ear
+lean with a short fade. Pain, fear, sleep, movement, and player holding take
+priority; returning to Neutral fades the cue out. Pause freezes its blend.
+This is transient presentation state reconstructed after loading, not a change
+to biology, learned behavior, saved creature identity, or the shipping model.
+
 Export with Blender 5.2.1 using `scripts/export_hearthling.py`, then refresh
 registrations with `python scripts/register_approved_art.py`. The exporter uses
 the retained sculpt, face, eye, fur and runtime optimization scripts.
@@ -54,9 +60,10 @@ blender --background --python-exit-code 1 --python scripts/refine_hearthling_ext
 
 The full `export_hearthling.py` pipeline includes the same pass after the fur
 bake. Bridge tessellation is explicitly nondegenerate, and the entry point checks
-3D and UV area for every new hand/foot triangle before saving. Source and runtime
-asset inspection covers all 657 authored clip/profile samples, grounding and eye
-occlusion; CPU Cycles previews are not a native gameplay/FPS benchmark.
+3D and UV area for every new hand/foot triangle before saving. The re-import
+review covers 1,305 clip/profile samples, including quarter-frame sleep poses,
+plus grounding and eye occlusion; CPU Cycles previews are not a native
+gameplay/FPS benchmark.
 
 | Shipping cost | Before | This pass |
 | --- | ---: | ---: |
@@ -74,11 +81,31 @@ An animated audit found the existing left hand crossing the folded knee/thigh
 in the seated sleep pose, including before the raccoon-shaped extremity pass.
 The sleep clip now lifts the existing left upper-arm joint by 0.18 radians;
 the approved hand/foot geometry, rig, materials and all idle/walk channel values
-are unchanged. The shipping GLB is 3,122,928 bytes with the same geometry cost.
+are unchanged. At that revision the GLB was 3,122,928 bytes with the same
+geometry cost.
 
 `refine_hearthling_sleep_pose.py --source /path/to/pre-clearance/hearthling.blend
 --output-dir /path/to/review` applies this once to the accepted native checkpoint;
 the full exporter includes the same correction. The re-import review now also
-rejects hand-versus-thigh/shin surface intersections on both sides through all
-73 sleep frames at compact, neutral and broad paw scales. This is asset-level
-pose validation, not native locomotion, contact physics or FPS qualification.
+rejects hand-versus-thigh/shin surface intersections on both sides at 289
+quarter-frame samples across the 73-frame sleep clip, at compact, neutral and
+broad paw scales. This discrete sampling is not a continuous-time guarantee.
+This is asset-level pose validation, not native locomotion, contact physics
+or FPS qualification.
+
+### Tail tuft tunnel repair
+
+A small see-through tunnel in the tuft is closed with a local surface repair.
+The repair reuses existing vertices and skin weights; the selected shape, rig,
+materials and animation channels are preserved. The resulting GLB has 32,714
+triangles, 33,956 exported vertices and 3,123,144 bytes, with six material
+primitives. These are asset counts, not a native frame-time measurement.
+
+`scripts/repair_hearthling_tail.py` applies the guarded repair to an isolated
+native checkpoint, and the full source exporter includes it. The re-import
+review checks a 121-ray grid from each side of the neutral idle tail aperture,
+in addition to the pose, grounding and eye checks above.
+`scripts/test_hearthling_tail_deformation.py` reimports the shipping GLB and
+checks cap intersections at quarter-frame samples across all three clips and
+three inherited tail scales. These discrete asset checks are not a
+continuous-time or native-gameplay guarantee.

@@ -2,15 +2,24 @@
 
 mod checkpoint_readback;
 
+#[cfg(all(test, feature = "cpu-backend"))]
+mod replay_packing_assay;
+
 #[cfg(all(test, feature = "gpu-tests"))]
 #[path = "trainer/packed_checkpoint_gpu_tests.rs"]
 mod packed_checkpoint_gpu_tests;
 
+#[cfg(all(test, feature = "gpu-tests"))]
+#[path = "trainer/dynamic_dispatch_tests.rs"]
+mod dynamic_dispatch_tests;
+
+#[cfg(test)]
+use alife_core::ProjectionType;
 use std::{num::NonZeroU64, sync::mpsc};
 
 use alife_core::{
-    BrainPhenotype, CompiledSynapseKind, FoundationWeightAsset, ProjectionType,
-    ScaffoldContractError, SpeechDecoderLayoutV1, TrainingStageManifest, CANDIDATE_FEATURE_COUNT,
+    BrainPhenotype, CompiledSynapseKind, FoundationWeightAsset, ScaffoldContractError,
+    SpeechDecoderLayoutV1, TrainingStageManifest, CANDIDATE_FEATURE_COUNT,
 };
 use alife_gpu_backend::{GpuClosedLoopBackend, GpuRuntimeProfile};
 use alife_runtime::{GpuAuthoritativeSession, GpuSessionConsumerKind};
@@ -142,7 +151,6 @@ struct TrainerGpuState {
     mask: wgpu::Buffer,
     readback: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
-    step_bind_groups: Vec<wgpu::BindGroup>,
     pipelines: TrainerPipelines,
     layout: PackedLayout,
 }
@@ -380,6 +388,14 @@ impl FoundationTrainer {
     /// Replaces only replay scratch storage; genetic weights and both AdamW
     /// moments remain on GPU. Existing objective bindings must be recreated.
     pub fn prepare_replay(&mut self, sequence: &TrainingSequence) -> Result<(), TrainingError> {
+        if sequence
+            .ticks
+            .iter()
+            .flat_map(|t| &t.candidates)
+            .any(|c| c.memory_readout.is_some())
+        {
+            return Err(ScaffoldContractError::InvalidDecisionEvidence.into());
+        }
         sequence.validate_for(&self.phenotype)?;
         self.replay_speech_active = false;
         let shape = (sequence.ticks.len(), sequence.initial.dendrites.clone());
@@ -494,6 +510,15 @@ impl FoundationTrainer {
     }
     pub fn replay_state_buffer(&self) -> &wgpu::Buffer {
         &self.gpu.state
+    }
+
+    /// Current logical output/state extents in 32-bit words. Backing buffers
+    /// may retain larger capacity. Stale or unprepared replay is rejected.
+    pub fn replay_buffer_word_lengths(&self) -> Result<(u64, u64), TrainingError> {
+        if !self.gpu.layout.replay || self.replay_shape.is_none() {
+            return Err(ScaffoldContractError::PhenotypeCompile.into());
+        }
+        Ok((self.gpu.layout.output_words, self.gpu.layout.state_words))
     }
 
     /// Diagnostic readback of the last replay, padded to the production
@@ -1700,15 +1725,35 @@ impl FoundationTrainer {
         total_steps: u32,
         neuron_groups: u32,
     ) {
+        self.gpu.record_forward(encoder, total_steps, neuron_groups);
+    }
+
+    fn record_backward(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        total_steps: u32,
+        neuron_groups: u32,
+    ) {
+        self.gpu
+            .record_backward(encoder, total_steps, neuron_groups);
+    }
+}
+
+impl TrainerGpuState {
+    fn record_forward(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        total_steps: u32,
+        neuron_groups: u32,
+    ) {
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("foundation-trainer-forward-microsteps"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&self.pipelines.forward);
         for step in 0..total_steps {
-            dispatch(
-                encoder,
-                &self.gpu.pipelines.forward,
-                &self.gpu.step_bind_groups[step as usize],
-                neuron_groups,
-                1,
-                "foundation-trainer-forward-microstep",
-            );
+            pass.set_bind_group(0, &self.bind_group, &[step * HEADER_BYTES as u32]);
+            pass.dispatch_workgroups(neuron_groups.max(1), 1, 1);
         }
     }
 
@@ -1718,23 +1763,19 @@ impl FoundationTrainer {
         total_steps: u32,
         neuron_groups: u32,
     ) {
-        for step in (self.gpu.layout.burn_in_steps..total_steps).rev() {
-            dispatch(
-                encoder,
-                &self.gpu.pipelines.backward_local,
-                &self.gpu.step_bind_groups[step as usize],
-                neuron_groups,
-                1,
-                "foundation-trainer-backward-local",
-            );
-            dispatch(
-                encoder,
-                &self.gpu.pipelines.backward_sources,
-                &self.gpu.step_bind_groups[step as usize],
-                neuron_groups,
-                1,
-                "foundation-trainer-backward-sources",
-            );
+        // Each compute dispatch is a separate WebGPU usage scope. wgpu emits
+        // the required storage barriers between dispatches within this pass,
+        // preserving the local -> sources -> preceding-step dependency order.
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("foundation-trainer-backward-microsteps"),
+            timestamp_writes: None,
+        });
+        for step in (self.layout.burn_in_steps..total_steps).rev() {
+            pass.set_bind_group(0, &self.bind_group, &[step * HEADER_BYTES as u32]);
+            pass.set_pipeline(&self.pipelines.backward_local);
+            pass.dispatch_workgroups(neuron_groups.max(1), 1, 1);
+            pass.set_pipeline(&self.pipelines.backward_sources);
+            pass.dispatch_workgroups(neuron_groups.max(1), 1, 1);
         }
     }
 }
@@ -1773,6 +1814,14 @@ impl TrainerGpuState {
             }
         }
         let total_steps = u32::from(phenotype.microstep_count()) * layout.ticks;
+        // Uniform offsets are u32 even when buffer sizes are u64. Every header
+        // is also one complete, independently aligned uniform binding.
+        if !HEADER_BYTES.is_multiple_of(u64::from(limits.min_uniform_buffer_offset_alignment))
+            || u64::from(total_steps.saturating_sub(1)) * HEADER_BYTES > u64::from(u32::MAX)
+            || u64::from(total_steps) * HEADER_BYTES > limits.max_buffer_size
+        {
+            return Err(ScaffoldContractError::PhenotypeCompile.into());
+        }
         let header_capacity_words = usize::try_from(total_steps)
             .ok()
             .and_then(|steps| steps.checked_mul(HEADER_WORDS))
@@ -1855,32 +1904,28 @@ impl TrainerGpuState {
             || create_bind_group_layout(device),
             |pipelines| pipelines.bind_group_layout.clone(),
         );
-        let make_bind_group = |step: u32| {
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("foundation-trainer-bind-group"),
-                layout: &bind_group_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: &step_headers,
-                            offset: u64::from(step) * HEADER_BYTES,
-                            size: NonZeroU64::new(HEADER_BYTES),
-                        }),
-                    },
-                    entry(1, &meta_buffer),
-                    entry(2, &weights),
-                    entry(3, &optimizer),
-                    entry(4, &training),
-                    entry(5, &state),
-                    entry(6, &gradients),
-                    entry(7, &outputs),
-                    entry(8, &mask_buffer),
-                ],
-            })
-        };
-        let bind_group = make_bind_group(0);
-        let step_bind_groups = (0..total_steps).map(make_bind_group).collect();
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("foundation-trainer-bind-group"),
+            layout: &bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &step_headers,
+                        offset: 0,
+                        size: NonZeroU64::new(HEADER_BYTES),
+                    }),
+                },
+                entry(1, &meta_buffer),
+                entry(2, &weights),
+                entry(3, &optimizer),
+                entry(4, &training),
+                entry(5, &state),
+                entry(6, &gradients),
+                entry(7, &outputs),
+                entry(8, &mask_buffer),
+            ],
+        });
         let pipelines = if let Some(pipelines) = cached_pipelines {
             pipelines.clone()
         } else {
@@ -1976,7 +2021,6 @@ impl TrainerGpuState {
             mask: mask_buffer,
             readback,
             bind_group,
-            step_bind_groups,
             pipelines,
             layout,
         })
@@ -2091,16 +2135,12 @@ fn cached_phenotype_metadata(
                 u32::from(coordinate.input_lane()),
             ),
         };
-        // Decoder coefficients are signed mathematical readouts. Only recurrent
-        // pathways obey the inherited excitatory/inhibitory route contract.
-        let sign_policy = match (synapse.kind(), projection.projection_type()) {
-            (CompiledSynapseKind::Recurrent, ProjectionType::LateralInhibition) => 1,
-            (
-                CompiledSynapseKind::Recurrent,
-                ProjectionType::Homeostatic | ProjectionType::MotorProposal,
-            ) => 2,
-            _ => 0,
-        };
+        // The validated foundation identity owns the genetic sign contract.
+        // V3 motor genes and all decoder coefficients are signed; legacy recurrent
+        // motor/homeostatic and inhibitory routes retain their existing policies.
+        let sign_policy = phenotype
+            .genetic_weight_sign_policy(synapse.kind(), projection.projection_type())
+            as u32;
         prefix_meta.extend_from_slice(&[
             synapse.source(),
             synapse.target(),
@@ -2435,10 +2475,10 @@ fn pack_replay_sequence(
         for (index, enabled) in tick.enabled_routes.iter().enumerate() {
             words[base + 4 + index] = u32::from(*enabled);
         }
-        for (index, value) in tick.effective_weight_offsets.iter().enumerate() {
-            words[base + 4 + tick.enabled_routes.len() + index] = value.to_bits();
-        }
-        let edge_base = base + 4 + tick.enabled_routes.len() + tick.effective_weight_offsets.len();
+        let weight_start = base + 4 + tick.enabled_routes.len();
+        let edge_base = weight_start + tick.effective_weight_offsets.len();
+        words[weight_start..edge_base]
+            .copy_from_slice(bytemuck::cast_slice(&tick.effective_weight_offsets));
         for (index, edge) in tick.structural_synapses.iter().enumerate() {
             let at = edge_base + index * 5;
             words[at..at + 5].copy_from_slice(&[
@@ -2524,6 +2564,14 @@ fn pack_training_sequence(
     Ok(words)
 }
 
+fn packed_trainer_schema(memory_plan_version: Option<u16>) -> u32 {
+    if memory_plan_version == Some(2) {
+        2
+    } else {
+        TRAINER_SCHEMA_VERSION
+    }
+}
+
 fn build_step_headers(
     phenotype: &BrainPhenotype,
     layout: PackedLayout,
@@ -2541,7 +2589,14 @@ fn build_step_headers(
     let mut headers = Vec::with_capacity(total_steps as usize * HEADER_WORDS);
     for step in 0..total_steps {
         let mut header = [0_u32; HEADER_WORDS];
-        header[0] = TRAINER_SCHEMA_VERSION;
+        // Version two separates cognition from the genetic memory-only bound.
+        // Legacy/no-channel headers retain their original bytes and semantics.
+        header[0] = packed_trainer_schema(
+            phenotype
+                .candidate_decoder()
+                .memory_channel()
+                .map(|p| p.schema_version()),
+        );
         header[1] = phenotype.neuron_count();
         header[2] = phenotype.synapses().len() as u32;
         header[3] = recurrent_count;
@@ -2617,7 +2672,7 @@ fn create_bind_group_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
         visibility: wgpu::ShaderStages::COMPUTE,
         ty: wgpu::BindingType::Buffer {
             ty: wgpu::BufferBindingType::Uniform,
-            has_dynamic_offset: false,
+            has_dynamic_offset: true,
             min_binding_size: NonZeroU64::new(HEADER_BYTES),
         },
         count: None,
@@ -2671,7 +2726,7 @@ fn dispatch(
         timestamp_writes: None,
     });
     pass.set_pipeline(pipeline);
-    pass.set_bind_group(0, bind_group, &[]);
+    pass.set_bind_group(0, bind_group, &[0]);
     pass.dispatch_workgroups(x.max(1), y.max(1), 1);
 }
 
@@ -2924,6 +2979,7 @@ mod tests {
             effective_weight_offsets: vec![0.0; phenotype.synapses().len()],
             structural_synapses: Vec::new(),
             candidates: vec![TrainingReplayCandidate {
+                memory_readout: None,
                 family: alife_core::CandidateActionFamily::Approach,
                 decoder_inputs: [0.0; 54],
                 innate_bias: 0.0,
@@ -2989,6 +3045,126 @@ mod tests {
                 pack_replay_sequence(&replay, reused, phenotype.neuron_count()),
                 pack_replay_sequence(&replay, fresh, phenotype.neuron_count())
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod signed_motor_policy_tests {
+    use super::*;
+    use alife_core::*;
+    #[test]
+    fn v3_gpu_metadata_relaxes_only_recurrent_motor() {
+        for signed in [false, true] {
+            let g = BrainGenome::scaffold(0x2048_2026, BrainCapacityClass::N2048_ID);
+            let d = DevelopmentState::new(g.id, Tick::ZERO, NormalizedScalar::new(1.).unwrap());
+            let compile = if signed {
+                PhenotypeCompiler::compile_n2048_signed_motor_v3_graph
+            } else {
+                PhenotypeCompiler::compile_n2048_anchored_v2_graph
+            };
+            let (p, _) = compile(g, d, SensorProfile::GroundedObjectSlotsV1).unwrap();
+            let (meta, layout) = pack_metadata_and_layout(&p, None).unwrap();
+            let mut motors = 0;
+            for (i, s) in p.synapses().iter().enumerate() {
+                let projection = p.projections()[s.route_index() as usize].projection_type();
+                let expected = match (s.kind(), projection) {
+                    (CompiledSynapseKind::Recurrent, ProjectionType::MotorProposal) => {
+                        motors += 1;
+                        if signed {
+                            0
+                        } else {
+                            2
+                        }
+                    }
+                    (CompiledSynapseKind::Recurrent, ProjectionType::Homeostatic) => 2,
+                    (_, ProjectionType::LateralInhibition) => 1,
+                    _ => 0,
+                };
+                assert_eq!(meta[layout.synapse_records as usize + i * 8 + 7], expected);
+            }
+            assert!(motors > 0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod memory_bound_header_tests {
+    #[test]
+    fn versioned_bound_training_shader_parses_and_validates() {
+        let source = super::TRAINER_WGSL;
+        assert!(source.contains("select(bitcast<f32>(h(56u)), 0.5, h(0u) == 2u)"));
+        assert!(source.contains("select(bitcast<f32>(h(56u)), cognitive_limit(), head == 4u)"));
+        let module = naga::front::wgsl::parse_str(source).expect("training WGSL parses");
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .expect("training WGSL validates");
+        // Nonzero cognitive signal is explicit, not inferred from g1024's
+        // absent CognitiveContext edges. This is a scalar contract check.
+        for (schema, memory_bound, expected) in [
+            (1, 0.0_f32, 0.0),
+            (1, 0.5, 1.0),
+            (2, 0.0, 0.5),
+            (2, 1.0, 1.25),
+        ] {
+            let cognitive_bound = if schema == 2 { 0.5 } else { memory_bound };
+            assert_eq!(
+                0.75_f32.clamp(-memory_bound, memory_bound)
+                    + 0.75_f32.clamp(-cognitive_bound, cognitive_bound),
+                expected
+            );
+        }
+    }
+    #[test]
+    fn plan_two_overflow_guards_precede_optimizer_writes() {
+        let source = super::TRAINER_WGSL;
+        assert!(source.contains("!finite(logit) || !finite(memory) || !finite(cognitive) || !finite(with_memory) || !finite(composed)"));
+        assert!(source.contains("let with_memory = logit + clamp(memory, -limit, limit);"));
+        assert!(source.contains(
+            "let composed = with_memory + clamp(cognitive, -cognitive_limit(), cognitive_limit());"
+        ));
+        assert_eq!(
+            source
+                .matches("var invalid = select(0u, 1u, plan_two_forward_invalid(lane));")
+                .count(),
+            2
+        );
+        for function in ["accumulate_weight_gradients", "apply_adamw"] {
+            let body = source
+                .split(&format!("fn {function}("))
+                .nth(1)
+                .unwrap()
+                .split("\n}")
+                .next()
+                .unwrap();
+            assert!(body.contains("load_output_f32(h(29u) + 3u) != 1.0"));
+        }
+        assert!(source.contains("if (h(0u) != 2u) { return false; }"));
+        // Finite inputs may overflow before clamping or at final composition.
+        let raw = f32::MAX + f32::MAX;
+        assert!(!raw.is_finite());
+        assert!(raw.clamp(-1.0, 1.0).is_finite());
+        let with_memory = f32::MAX + f32::MAX;
+        assert!(!with_memory.is_finite());
+        // No biological upper ceiling: representable results at MAX remain valid.
+        assert!((0.0_f32 + f32::MAX).is_finite());
+    }
+    #[test]
+    fn legacy_and_opt_in_header_semantics() {
+        for (plan, gain, expected_schema, expected_cognition) in [
+            (None, 0.0_f32, 1, 0.0_f32),
+            (Some(1), 0.5, 1, 0.5),
+            (Some(2), 0.0, 2, 0.5),
+            (Some(2), 0.5, 2, 0.5),
+            (Some(2), 1.0, 2, 0.5),
+        ] {
+            let schema = super::packed_trainer_schema(plan);
+            assert_eq!(schema, expected_schema);
+            let cognitive = if schema == 2 { 0.5 } else { gain };
+            assert_eq!(cognitive, expected_cognition);
         }
     }
 }

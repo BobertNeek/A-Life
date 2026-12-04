@@ -136,7 +136,7 @@ pub(super) fn compile_encoder(
     }
     // Private language/prior ports share the ordinary learned association region.
     // Token IDs are encoded as bits, never treated as neuron addresses.
-    if profile == SensorProfile::GroundedTerrainVisionV1
+    if profile.has_terrain_vision()
         && genome.sensor_layout.channels.iter().any(|gene| {
             gene.kind == SensorChannelKind::Hearing
                 && gene.receptor_count > 0
@@ -174,6 +174,49 @@ pub(super) fn compile_encoder(
             }
         }
     }
+    // Explicit new profile only: preserve all existing visual/hearing lanes,
+    // while delivering independently observed object features to stable cells.
+    // Old profiles and their exact encoder digests remain untouched.
+    if profile == SensorProfile::GroundedTerrainObjectPortsV2
+        && genome.sensor_layout.channels.iter().any(|gene| {
+            gene.kind == SensorChannelKind::Vision
+                && gene.receptor_count > 0
+                && gene.enabled_at_maturation as f32 <= development.maturation.raw() * 100.0
+                && (development.active_sensor_channels.is_empty()
+                    || development.active_sensor_channels.contains(&gene.kind))
+                && layout.region(gene.target_lobe).is_some_and(|r| r.enabled)
+        })
+    {
+        let region = layout
+            .region(LobeKind::TemporalPredictive)
+            .filter(|r| r.enabled && r.len >= 80)
+            .ok_or_else(compile_error)?;
+        for lane in 0..crate::visible_object_neural::NEURAL_VISIBLE_OBJECT_LANES as u16 {
+            let slot =
+                u32::from(lane) / crate::visible_object_neural::NEURAL_VISIBLE_OBJECT_WIDTH as u32;
+            let feature =
+                u32::from(lane) % crate::visible_object_neural::NEURAL_VISIBLE_OBJECT_WIDTH as u32;
+            // Give each observed slot independent signed-direction cells.
+            let offset = match feature {
+                1 => 12 + slot * 2,
+                2 => 13 + slot * 2,
+                _ => 32 + u32::from(lane),
+            };
+            assignments.push(SensorEncoderAssignment::new(
+                SensorEncoderSourceGroup::VisibleObject,
+                lane,
+                region.start + offset,
+                if feature == 1 || feature == 2 {
+                    8.0
+                } else {
+                    1.0
+                },
+                0.0,
+                -1.0,
+                1.0,
+            ));
+        }
+    }
     assignments.sort_by_key(|assignment| {
         (
             assignment.target_neuron(),
@@ -182,6 +225,56 @@ pub(super) fn compile_encoder(
         )
     });
     SensorEncoderPlan::try_new(profile, assignments)
+}
+
+/// Experimental V2: keep reference source-to-neuron meanings stable while
+/// allowing a child's existing genes to remove or add receptors. New ports are
+/// placed outside all reserved reference targets in the same lobe.
+pub(super) fn compile_anchored_encoder_v2(
+    genome: &BrainGenome,
+    development: &DevelopmentState,
+    layout: &LobeLayout,
+    profile: SensorProfile,
+) -> Result<SensorEncoderPlan, ScaffoldContractError> {
+    if !crate::N2048ExperimentalGraphV1::supports_anchored_profile(profile) {
+        return Err(compile_error());
+    }
+    let mut anchored_genome = genome.clone();
+    anchored_genome.seeds.sensor_layout_seed = super::experimental_sensor_anchor::SENSOR_SEED;
+    let raw = compile_encoder(&anchored_genome, development, layout, profile)?;
+    let anchors = super::experimental_sensor_anchor::PORTS
+        .iter()
+        .copied()
+        .collect::<BTreeSet<_>>();
+    let mut used = anchors.iter().map(|(_, _, n)| *n).collect::<BTreeSet<_>>();
+    let mut result = Vec::with_capacity(raw.assignments().len());
+    for a in raw.assignments() {
+        let key = (a.source_group().raw(), a.source_index(), a.target_neuron());
+        let mut target = a.target_neuron();
+        if !anchors.contains(&key) {
+            if used.contains(&target) {
+                let region = layout
+                    .lobe_by_neuron_index(target)
+                    .ok_or_else(compile_error)?;
+                target = (region.start..region.start + region.len)
+                    .find(|n| !used.contains(n))
+                    .ok_or_else(compile_error)?;
+            }
+            used.insert(target);
+        }
+        let (lo, hi) = a.clamp_range();
+        result.push(SensorEncoderAssignment::new(
+            a.source_group(),
+            a.source_index(),
+            target,
+            a.scale(),
+            a.bias(),
+            lo,
+            hi,
+        ));
+    }
+    result.sort_by_key(|a| (a.target_neuron(), a.source_group().raw(), a.source_index()));
+    SensorEncoderPlan::try_new(profile, result)
 }
 
 #[allow(clippy::type_complexity)]
@@ -270,6 +363,7 @@ pub(super) fn compile_decoders(
                     motor_index,
                 );
                 let weight = candidate_decoder_weight(
+                    genome.procedural_distance_gain,
                     genome.genetic_prior_seed,
                     route_index,
                     neuron,
@@ -299,7 +393,7 @@ pub(super) fn compile_decoders(
         return Err(compile_error());
     }
     let memory_channel =
-        super::MemoryChannelPlan::try_new_v1(super::MemoryChannelPlan::MINIMUM_SYNAPSE_COUNT)?;
+        memory_channel_for_genome(genome, super::MemoryChannelPlan::MINIMUM_SYNAPSE_COUNT)?;
     let decoder = CandidateDecoderPlan::try_new(
         motor.start,
         motor_width,
@@ -448,6 +542,7 @@ fn compile_n2048_decoders(
                     neuron,
                     neuron,
                     candidate_decoder_weight(
+                        genome.procedural_distance_gain,
                         genome.genetic_prior_seed,
                         action_route_index,
                         neuron,
@@ -471,7 +566,8 @@ fn compile_n2048_decoders(
     if candidate_count != crate::N2048FoundationLayoutV1::CANDIDATE_DECODER_SYNAPSE_COUNT {
         return Err(compile_error());
     }
-    let memory_channel = super::MemoryChannelPlan::try_new_v1(
+    let memory_channel = memory_channel_for_genome(
+        genome,
         crate::N2048FoundationLayoutV1::MEMORY_DECODER_SYNAPSE_COUNT,
     )?;
     let candidate = CandidateDecoderPlan::try_new(
@@ -713,10 +809,19 @@ fn innate_priority_for_family(
 // Candidate distance keeps its physical V1 meaning. Fresh readouts penalize
 // distance instead of rewarding it through positive motor activations. These
 // are mathematical readouts, not sign-constrained recurrent excitation.
-fn candidate_decoder_weight(seed: u64, route: u16, source: u32, lane: u32) -> f32 {
+// The persisted birth gain strengthens the initial proximity disposition when
+// broader depth observations also change recurrent activation. Legacy inputs
+// retain gain 1; exact foundation assets overwrite these procedural defaults.
+fn candidate_decoder_weight(
+    distance_gain: f32,
+    seed: u64,
+    route: u16,
+    source: u32,
+    lane: u32,
+) -> f32 {
     let magnitude = genetic_weight(seed, route, source, lane);
     if lane == 2 {
-        -magnitude
+        -magnitude * distance_gain
     } else {
         magnitude
     }
@@ -773,6 +878,18 @@ const fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
 
 const fn compile_error() -> ScaffoldContractError {
     ScaffoldContractError::PhenotypeCompile
+}
+
+fn memory_channel_for_genome(
+    genome: &crate::BrainGenome,
+    count: u32,
+) -> Result<super::MemoryChannelPlan, ScaffoldContractError> {
+    let architecture = genome.cognitive_architecture();
+    if matches!(architecture.schema_version(), 4 | 5) {
+        super::MemoryChannelPlan::try_new_v2(count, architecture.memory_candidate_bound())
+    } else {
+        super::MemoryChannelPlan::try_new_v1(count)
+    }
 }
 
 #[cfg(test)]

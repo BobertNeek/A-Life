@@ -13,6 +13,12 @@ use thiserror::Error;
 
 const ORGANISM_REGISTRY_SIGNATURE_ENCODING_VERSION: u16 = 1;
 
+mod registered_record;
+use registered_record::RegisteredRecord;
+
+#[cfg(test)]
+mod registered_record_tests;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FoundationComparisonProjection {
     PolicyWeights,
@@ -776,6 +782,62 @@ impl WorldOrganismRecord {
         Ok(())
     }
 
+    pub(crate) fn advance_biology_thermal_candidate(
+        &mut self,
+        next_tick: Tick,
+        event: BodyEventDelta,
+        neural: Option<&NeuralEmissionFrame>,
+        thermal_balance: alife_core::ThermalBalanceCandidate,
+    ) -> Result<(), OrganismRegistryError> {
+        self.advance_biology_body_research_v1(
+            next_tick,
+            event,
+            neural,
+            thermal_balance,
+            alife_core::AwakeRestEventV1::NONE,
+            true,
+        )
+    }
+
+    pub(crate) fn advance_biology_body_research_v1(
+        &mut self,
+        next_tick: Tick,
+        event: BodyEventDelta,
+        neural: Option<&NeuralEmissionFrame>,
+        thermal_balance: alife_core::ThermalBalanceCandidate,
+        awake_rest: alife_core::AwakeRestEventV1,
+        age_organs: bool,
+    ) -> Result<(), OrganismRegistryError> {
+        if !self.lifecycle.is_alive() {
+            return Err(OrganismRegistryError::DeadOrganism(self.organism_id));
+        }
+        self.validate_contract()?;
+        let original_biochemistry = self.biochemistry;
+        let original_state_graph = self.state_graph.clone();
+        let next_age = self.age_at(next_tick)?;
+        let result = (|| -> Result<(), ScaffoldContractError> {
+            self.biochemistry = self.biochemistry.advance_with_organ_aging(
+                next_tick,
+                next_age,
+                event,
+                neural,
+                &self.phenotype,
+                thermal_balance,
+                awake_rest,
+                age_organs,
+            )?;
+            self.advance_body_state_ref()?;
+            self.validate_contract()
+        })();
+        if let Err(error) = result {
+            self.biochemistry = original_biochemistry;
+            self.genetic_validation.biochemistry = OnceLock::new();
+            self.state_graph = original_state_graph;
+            return Err(error.into());
+        }
+        Ok(())
+    }
+
     /// Preserve a staged, measured prediction pulse with organism-owned biology.
     /// This updates its exact state reference without advancing biological time.
     pub fn stage_prediction_residual_pulse(
@@ -1173,7 +1235,10 @@ impl Validate for WorldOrganismRecord {
 
 #[derive(Debug, Clone, Default)]
 pub struct WorldOrganismRegistry {
-    records_by_organism: HashMap<u64, WorldOrganismRecord>,
+    // Only the per-record proof is reusable. Both registry indices and every
+    // world-object binding are still checked on each full population scan.
+    // The opaque child type invalidates its proof before yielding any &mut.
+    records_by_organism: HashMap<u64, RegisteredRecord>,
     organism_by_world_entity: HashMap<u64, OrganismId>,
 }
 
@@ -1203,7 +1268,8 @@ impl WorldOrganismRegistry {
         {
             return Err(OrganismRegistryError::DuplicateWorldEntity(world_entity_id));
         }
-        self.records_by_organism.insert(organism_id.raw(), record);
+        self.records_by_organism
+            .insert(organism_id.raw(), RegisteredRecord::new(record));
         self.organism_by_world_entity
             .insert(world_entity_id.raw(), organism_id);
         Ok(())
@@ -1227,12 +1293,14 @@ impl WorldOrganismRegistry {
         }
 
         self.records_by_organism
-            .insert(organism_id.raw(), replacement);
+            .insert(organism_id.raw(), RegisteredRecord::new(replacement));
         Ok(())
     }
 
     pub fn get(&self, organism_id: OrganismId) -> Option<&WorldOrganismRecord> {
-        self.records_by_organism.get(&organism_id.raw())
+        self.records_by_organism
+            .get(&organism_id.raw())
+            .map(|record| &**record)
     }
 
     pub fn get_by_world_entity_id(
@@ -1245,7 +1313,7 @@ impl WorldOrganismRegistry {
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &WorldOrganismRecord> {
-        self.records_by_organism.values()
+        self.records_by_organism.values().map(|record| &**record)
     }
 
     pub fn with_biology_mut<R>(
@@ -1304,6 +1372,21 @@ impl WorldOrganismRegistry {
         self.records_by_organism.is_empty()
     }
 
+    #[cfg(test)]
+    pub(crate) fn edit_biology_unchecked_for_test(
+        &mut self,
+        organism_id: OrganismId,
+        mutate: impl FnOnce(&mut BiochemistryState),
+    ) {
+        mutate(
+            &mut self
+                .records_by_organism
+                .get_mut(&organism_id.raw())
+                .unwrap()
+                .biochemistry,
+        );
+    }
+
     pub fn advance_biology(
         &mut self,
         organism_id: OrganismId,
@@ -1327,6 +1410,44 @@ impl WorldOrganismRegistry {
             .get_mut(&organism_id.raw())
             .ok_or(OrganismRegistryError::UnknownOrganism(organism_id))?
             .advance_biology_with_neural_emission(next_tick, event, neural)
+    }
+
+    pub(crate) fn advance_biology_thermal_candidate(
+        &mut self,
+        organism_id: OrganismId,
+        next_tick: Tick,
+        event: BodyEventDelta,
+        neural: Option<&NeuralEmissionFrame>,
+        thermal_balance: alife_core::ThermalBalanceCandidate,
+    ) -> Result<(), OrganismRegistryError> {
+        self.records_by_organism
+            .get_mut(&organism_id.raw())
+            .ok_or(OrganismRegistryError::UnknownOrganism(organism_id))?
+            .advance_biology_thermal_candidate(next_tick, event, neural, thermal_balance)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn advance_biology_body_research_v1(
+        &mut self,
+        organism_id: OrganismId,
+        next_tick: Tick,
+        event: BodyEventDelta,
+        neural: Option<&NeuralEmissionFrame>,
+        thermal_balance: alife_core::ThermalBalanceCandidate,
+        awake_rest: alife_core::AwakeRestEventV1,
+        age_organs: bool,
+    ) -> Result<(), OrganismRegistryError> {
+        self.records_by_organism
+            .get_mut(&organism_id.raw())
+            .ok_or(OrganismRegistryError::UnknownOrganism(organism_id))?
+            .advance_biology_body_research_v1(
+                next_tick,
+                event,
+                neural,
+                thermal_balance,
+                awake_rest,
+                age_organs,
+            )
     }
 
     pub fn account_cognitive_work(
@@ -1417,7 +1538,7 @@ impl WorldOrganismRegistry {
                 .insert(record.world_entity_id().raw(), removed_index);
             return Err(error);
         }
-        Ok(removed_record)
+        Ok(removed_record.into_inner())
     }
 
     pub(crate) fn write_canonical_signature(
@@ -1480,7 +1601,7 @@ impl WorldOrganismRegistry {
         // The registry map is deliberately excluded from the payload. The
         // record graph is composed of serde structs, enums, arrays, and
         // sequences with no map fields, so serde_json preserves field order.
-        let mut records: Vec<_> = self.records_by_organism.values().collect();
+        let mut records: Vec<_> = self.iter().collect();
         records.sort_unstable_by_key(|record| record.organism_id().raw());
         digest.write_u16(ORGANISM_REGISTRY_SIGNATURE_ENCODING_VERSION);
         digest.write_sequence_len(records.len());
@@ -1920,7 +2041,7 @@ mod tests {
         let mut registry = WorldOrganismRegistry::default();
         registry
             .records_by_organism
-            .insert(organism_id.raw(), malformed);
+            .insert(organism_id.raw(), RegisteredRecord::new(malformed));
         registry
             .organism_by_world_entity
             .insert(world_entity_id.raw(), organism_id);

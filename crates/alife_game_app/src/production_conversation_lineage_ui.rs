@@ -49,12 +49,12 @@ use crate::{
     gpu_live_runtime::{
         CuratedFounderGpuResidencyState, CuratedFounderResetDispatchResult, LiveAgentResetIntent,
     },
-    Fvr03ProductionVoxelSceneResource, Fvr03ProductionVoxelSelectionResource,
-    Fvr04ProductionCreatureSceneResource, Fvr05ProductionUxStateResource, GameAppShellError,
-    ProductionVoxelLaunchSummary,
+    Fvr03ProductionVoxelSelectionResource, Fvr04ProductionCreatureSceneResource,
+    Fvr05ProductionUxStateResource, GameAppShellError, ProductionVoxelLaunchSummary,
 };
 
 pub(crate) mod composer;
+pub(crate) mod kinship;
 mod naming;
 
 const MAX_TYPED_CHARS: usize = 512;
@@ -824,6 +824,8 @@ pub struct ProductionConversationLineageUiState {
     status: String,
     lineage_root: PathBuf,
     lineage_open: bool,
+    family_open: bool,
+    family_capture: bool,
     lineage_source_filter: LineageSourceFilter,
     lineage_data_filter: LineageDataFilter,
     lineage_sort: LineageSort,
@@ -863,6 +865,8 @@ impl ProductionConversationLineageUiState {
             status: "Lineage Library loads when opened".to_string(),
             lineage_root,
             lineage_open: false,
+            family_open: false,
+            family_capture: false,
             lineage_source_filter: LineageSourceFilter::All,
             lineage_data_filter: LineageDataFilter::All,
             lineage_sort: LineageSort::Overall,
@@ -880,7 +884,11 @@ impl ProductionConversationLineageUiState {
     }
 
     pub(crate) const fn captures_menu_input(&self) -> bool {
-        self.input_open || self.lineage_open || self.input_capture_held
+        self.input_open
+            || self.lineage_open
+            || self.input_capture_held
+            || self.family_open
+            || self.family_capture
     }
 
     pub(crate) fn speech_input_cue(&self) -> SpeechInputCue {
@@ -1109,6 +1117,7 @@ pub fn install_production_conversation_lineage_ui(
     let layout = LineageLabLayout::for_resolution(summary.resolution.0, summary.resolution.1);
     app.insert_resource(layout);
     spawn_ui(app, layout);
+    kinship::install(app);
     app.add_systems(
         Update,
         composer::collect_input
@@ -1970,6 +1979,10 @@ pub(crate) fn handle_production_conversation_lineage_input(
     mut state: ResMut<ProductionConversationLineageUiState>,
 ) {
     let pointer = composer_input.pending.take();
+    if state.family_open || state.family_capture {
+        key_messages.clear();
+        return;
+    }
     if crate::production_voxel_renderer::menu::captures_input(menu) {
         key_messages.clear();
         return;
@@ -2019,11 +2032,11 @@ pub(crate) fn handle_production_conversation_lineage_input(
         return;
     }
     if !state.input_open {
-        if keyboard.just_pressed(KeyCode::Enter) {
+        if speech_enter_just_pressed(&keyboard) {
             state.open_player_speech_input();
             // Only raw text after this frame's opening Enter belongs to the composer.
             append_player_speech_key_text(&mut state.input, key_messages.read(), true);
-        } else if keyboard.just_pressed(KeyCode::KeyY) {
+        } else if state.developer_overlay && keyboard.just_pressed(KeyCode::KeyY) {
             state.ensure_lineage_loaded();
             state.lineage_open = true;
             state.input_open = false;
@@ -2035,28 +2048,7 @@ pub(crate) fn handle_production_conversation_lineage_input(
         return;
     }
 
-    if composer::apply_controls(&mut state, &keyboard, pointer) {
-        key_messages.clear();
-        return;
-    }
-    let previous_input = state.input.clone();
-    let mut backspace_pressed = false;
-    let submit_enter = append_player_speech_key_text(
-        &mut state.input,
-        key_messages.read().inspect(|message| {
-            backspace_pressed |=
-                message.state == ButtonState::Pressed && message.key_code == KeyCode::Backspace;
-        }),
-        false,
-    );
-    if state.input != previous_input || backspace_pressed {
-        state.input_help_open = false;
-        state.input_error = None;
-    }
-    if (pointer == Some(composer::Control::Send)
-        || (submit_enter && keyboard.just_pressed(KeyCode::Enter)))
-        && !state.input.trim().is_empty()
-    {
+    if edit_player_speech_input(&mut state, &keyboard, key_messages.read(), pointer) {
         if let Err(error) = send_player_speech(
             &selection,
             &creatures,
@@ -2070,10 +2062,57 @@ pub(crate) fn handle_production_conversation_lineage_input(
     }
 }
 
+/// Resolve one open speech-composer batch before the runtime dispatch boundary.
+/// Pointer/AccessKit collection precedes the separately ordered keyboard stream;
+/// a captured Send freezes the collected draft and drains those raw key copies.
+/// Cancel/Escape wins even over Send. Blank Send also drains, without dispatch.
+fn edit_player_speech_input<'a>(
+    state: &mut ProductionConversationLineageUiState,
+    keyboard: &ButtonInput<KeyCode>,
+    messages: impl Iterator<Item = &'a KeyboardInput>,
+    control: Option<composer::Control>,
+) -> bool {
+    if keyboard.just_pressed(KeyCode::Escape) || control == Some(composer::Control::Cancel) {
+        composer::apply_controls(state, keyboard, control);
+        messages.for_each(drop);
+        return false;
+    }
+    if control == Some(composer::Control::Send) {
+        messages.for_each(drop);
+        return !state.input.trim().is_empty();
+    }
+    composer::apply_controls(state, keyboard, control);
+    let previous_input = state.input.clone();
+    let mut backspace_pressed = false;
+    let submit_enter = append_player_speech_key_text(
+        &mut state.input,
+        messages.inspect(|message| {
+            backspace_pressed |=
+                message.state == ButtonState::Pressed && message.key_code == KeyCode::Backspace;
+        }),
+        false,
+    );
+    if state.input != previous_input || backspace_pressed {
+        state.input_help_open = false;
+        state.input_error = None;
+    }
+    submit_enter && speech_enter_just_pressed(keyboard) && !state.input.trim().is_empty()
+}
+
+fn is_enter_key(key: KeyCode) -> bool {
+    matches!(key, KeyCode::Enter | KeyCode::NumpadEnter)
+}
+
+fn speech_enter_just_pressed(keyboard: &ButtonInput<KeyCode>) -> bool {
+    keyboard.get_just_pressed().copied().any(is_enter_key)
+}
+
 // KeyboardInput retains order; ButtonInput's per-frame edge set does not.
 // Consume the entire opening frame so pre-Enter shortcuts cannot leak into typing.
 // Text and Backspace edits follow raw order, including repeated Backspace.
 // Only a fresh raw Enter in an already-open composer requests submission.
+// Freeze the submitted draft at that boundary, while draining the rest of the
+// batch so later edits cannot change this utterance or replay into another one.
 fn append_player_speech_key_text<'a>(
     input: &mut String,
     messages: impl Iterator<Item = &'a KeyboardInput>,
@@ -2082,19 +2121,20 @@ fn append_player_speech_key_text<'a>(
     let mut after_opening_enter = !opened_this_frame;
     let mut submit_enter = false;
     for message in messages {
-        if message.state != ButtonState::Pressed {
+        if message.state != ButtonState::Pressed || submit_enter {
             continue;
         }
         if !after_opening_enter {
-            after_opening_enter = message.key_code == KeyCode::Enter && !message.repeat;
+            after_opening_enter = is_enter_key(message.key_code) && !message.repeat;
             continue;
         }
         if message.key_code == KeyCode::Backspace {
             input.pop();
             continue;
         }
-        if !opened_this_frame && message.key_code == KeyCode::Enter && !message.repeat {
+        if !opened_this_frame && is_enter_key(message.key_code) && !message.repeat {
             submit_enter = true;
+            continue;
         }
         if let Some(text) = &message.text {
             for character in text.chars().filter(|character| !character.is_control()) {
@@ -2897,14 +2937,18 @@ pub(crate) fn speech_composer_height(
     composer::composer_height(world, size)
 }
 
-pub(crate) fn speech_composer_bottom(world: &bevy::prelude::World) -> f32 {
+pub(crate) fn speech_composer_bottom(
+    world: &bevy::prelude::World,
+    size: bevy::prelude::Vec2,
+) -> f32 {
+    let dock_height = crate::production_voxel_renderer::care_dock::dock_size(size).y;
     if world
         .get_resource::<Fvr05ProductionUxStateResource>()
         .is_some_and(|u| u.last_error.is_some())
     {
-        108.0
+        dock_height + 36.0
     } else {
-        92.0
+        dock_height + 20.0
     }
 }
 /// Keep controls fixed while the clipped draft follows its end caret.
@@ -2915,7 +2959,14 @@ pub(crate) fn adapt_speech_composer(world: &mut bevy::prelude::World) {
 #[allow(clippy::type_complexity)]
 fn sync_production_conversation_lineage_ui(
     state: Res<ProductionConversationLineageUiState>,
-    scene: Res<Fvr03ProductionVoxelSceneResource>,
+    map: Option<Res<crate::BevyEntityMap>>,
+    roots: bevy::prelude::Query<
+        (
+            &crate::production_voxel_renderer::ProductionCreatureAssemblyRoot,
+            &Transform,
+        ),
+        bevy::prelude::Without<ProductionCreatureSpeechBubble>,
+    >,
     creatures: Res<Fvr04ProductionCreatureSceneResource>,
     mut panels: ParamSet<(
         bevy::prelude::Query<(&mut Text, &mut Visibility), With<ProductionSpeechEntryPanel>>,
@@ -2927,9 +2978,7 @@ fn sync_production_conversation_lineage_ui(
         >,
     )>,
 ) {
-    if !state.is_changed()
-        && !(state.creature_utterance_active && (scene.is_changed() || creatures.is_changed()))
-    {
+    if !state.is_changed() && !state.creature_utterance_active {
         return;
     }
     for (mut text, mut visibility) in &mut panels.p0() {
@@ -3031,6 +3080,10 @@ fn sync_production_conversation_lineage_ui(
                 .find(|sample| sample.organism_id == speaker)
                 .map(|sample| sample.stable_id)
         });
+        let position = stable_id.and_then(|id| {
+            let (root, pose) = roots.get(map.as_ref()?.bevy_entity(id)?).ok()?;
+            (root.stable_id == id).then_some(pose.translation)
+        });
         let show_for_frequency =
             state
                 .last_creature_utterance_id
@@ -3045,7 +3098,7 @@ fn sync_production_conversation_lineage_ui(
             state.creature_utterance_active,
             show_for_frequency,
             receipt.is_some(),
-            stable_id.is_some(),
+            position.is_some(),
         ) {
             if *visibility != Visibility::Hidden {
                 *visibility = Visibility::Hidden;
@@ -3073,8 +3126,8 @@ fn sync_production_conversation_lineage_ui(
         if text.0 != next_text {
             text.0 = next_text;
         }
-        if let Some(position) = scene.selection_position(stable_id.expect("checked above")) {
-            let next_translation = position + bevy::prelude::Vec3::Y * 1.55;
+        if let Some(position) = position {
+            let next_translation = position + bevy::prelude::Vec3::Y * 1.95;
             if transform.translation != next_translation {
                 transform.translation = next_translation;
             }

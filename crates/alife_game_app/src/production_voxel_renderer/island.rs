@@ -1,4 +1,5 @@
 //! Island chunk and prop rendering for the playable world.
+mod nursery;
 use super::*;
 use bevy::{
     gltf::{Gltf, GltfMesh},
@@ -8,9 +9,12 @@ use bevy::{
 
 #[derive(Resource)]
 pub(super) struct IslandActive;
-fn placements() -> Vec<Prop> {
-    serde_json::from_str(include_str!("../../assets/landscape/island/props.json"))
-        .expect("validated island prop placements")
+fn placements() -> &'static [Prop] {
+    static PLACEMENTS: std::sync::OnceLock<Vec<Prop>> = std::sync::OnceLock::new();
+    PLACEMENTS.get_or_init(|| {
+        serde_json::from_str(include_str!("../../assets/landscape/island/props.json"))
+            .expect("validated island prop placements")
+    })
 }
 pub(super) fn has_baked_art(terrain: Option<&alife_world::WorldTerrain>) -> bool {
     terrain.is_some_and(|terrain| terrain.binding() == alife_world::island_terrain().binding())
@@ -22,10 +26,12 @@ pub(super) struct IslandAssets {
     props: BTreeMap<String, Handle<Gltf>>,
     surface: std::sync::Arc<alife_world::TerrainSurface>,
     spawned: bool,
+    bootstrap_ground: Option<Entity>,
     next_update: f64,
 }
 #[derive(Component)]
 pub(super) struct TerrainLod {
+    materials: [Handle<StandardMaterial>; 3],
     meshes: [Handle<Mesh>; 3],
     center: Vec3,
     current: usize,
@@ -199,13 +205,35 @@ pub(super) fn start(world: &mut World) {
         0.0,
         surface.origin_z + (surface.depth - 1) as f32 * surface.spacing * 0.5,
     );
+    let bootstrap_mesh = world
+        .resource_mut::<Assets<Mesh>>()
+        .add(bootstrap_surface(&surface));
+    let bootstrap_material =
+        world
+            .resource_mut::<Assets<StandardMaterial>>()
+            .add(StandardMaterial {
+                perceptual_roughness: 1.0,
+                ..default()
+            });
+    let bootstrap_ground = world
+        .spawn((
+            Name::new("Island while detailed terrain streams"),
+            Mesh3d(bootstrap_mesh),
+            MeshMaterial3d(bootstrap_material),
+            NotShadowCaster,
+            bevy::picking::Pickable::IGNORE,
+            Fvr04ProductionRuntimeSceneRoot,
+        ))
+        .id();
     world.insert_resource(IslandAssets {
         terrain,
         props: handles,
         surface: surface.clone(),
         spawned: false,
+        bootstrap_ground: Some(bootstrap_ground),
         next_update: 0.0,
     });
+    nursery::plant(world, &surface);
     let (mesh, mut material, images) = terrain_water::island_water(&surface, size, center);
     let [shore, ripple] = images.map(|image| world.resource_mut::<Assets<Image>>().add(image));
     material.base_color_texture = Some(shore);
@@ -223,6 +251,53 @@ pub(super) fn start(world: &mut World) {
         Fvr04ProductionRuntimeSceneRoot,
     ));
 }
+/// The real island is immediately visible, even while the authored glTF is
+/// streaming. The coarse mesh samples the same immutable heightfield and never
+/// participates in picking, collision, or the simulation.
+fn bootstrap_surface(surface: &alife_world::TerrainSurface) -> Mesh {
+    let samples = |count| {
+        (0..count - 1)
+            .step_by(4)
+            .chain(std::iter::once(count - 1))
+            .collect::<Vec<usize>>()
+    };
+    let xs = samples(surface.width);
+    let zs = samples(surface.depth);
+    let mut positions = Vec::with_capacity(xs.len() * zs.len());
+    let mut colors = Vec::with_capacity(positions.capacity());
+    let mut indices = Vec::with_capacity((xs.len() - 1) * (zs.len() - 1) * 6);
+    for (j, &z) in zs.iter().enumerate() {
+        for (i, &x) in xs.iter().enumerate() {
+            let wx = surface.origin_x + x as f32 * surface.spacing;
+            let wz = surface.origin_z + z as f32 * surface.spacing;
+            let h = surface.height(wx, wz).unwrap_or(0.0);
+            positions.push([wx, h, wz]);
+            let grass = ((h - 1.0) / 2.5).clamp(0., 1.);
+            let grain = (wx * 0.23 + wz * 0.41).sin() * 0.014;
+            colors.push([
+                0.46 - 0.23 * grass + grain,
+                0.40 - 0.085 * grass + grain,
+                0.26 - 0.12 * grass + grain,
+                1.0,
+            ]);
+            if i + 1 < xs.len() && j + 1 < zs.len() {
+                let a = positions.len() as u32 - 1;
+                let b = a + xs.len() as u32;
+                indices.extend_from_slice(&[a, b, a + 1, a + 1, b, b + 1]);
+            }
+        }
+    }
+    let mut mesh = Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::default(),
+    );
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
+    mesh.insert_indices(Indices::U32(indices));
+    mesh.compute_smooth_normals();
+    mesh
+}
+
 pub(super) fn view_height(projection: &Projection) -> f32 {
     match projection {
         Projection::Orthographic(p) => match p.scaling_mode {
@@ -251,7 +326,8 @@ pub(super) fn focus_on_surface(camera: &Transform, surface: &alife_world::Terrai
 }
 #[allow(
     clippy::too_many_arguments,
-    reason = "Bevy injects independent ECS system parameters."
+    clippy::type_complexity,
+    reason = "Bevy injects independent ECS system parameters and disjoint component queries."
 )]
 pub(super) fn update(
     mut commands: Commands,
@@ -259,7 +335,14 @@ pub(super) fn update(
     assets: Option<ResMut<IslandAssets>>,
     gltfs: Option<Res<Assets<Gltf>>>,
     gltf_meshes: Option<Res<Assets<GltfMesh>>>,
-    mut chunks: Query<(&mut Mesh3d, &mut TerrainLod), Without<PropRange>>,
+    mut chunks: Query<
+        (
+            &mut Mesh3d,
+            &mut MeshMaterial3d<StandardMaterial>,
+            &mut TerrainLod,
+        ),
+        Without<PropRange>,
+    >,
     mut props: Query<(&mut Mesh3d, &mut Visibility, &mut PropRange), Without<TerrainLod>>,
     cameras: Query<(&Transform, &Projection), With<Fvr03ProductionVoxelCamera>>,
     creatures: Query<&Transform, With<ProductionCreatureAssemblyRoot>>,
@@ -299,6 +382,12 @@ pub(super) fn update(
                 };
                 let levels =
                     std::array::from_fn(|level| mesh_for(level).primitives[0].mesh.clone());
+                let materials = std::array::from_fn(|level| {
+                    mesh_for(level).primitives[0]
+                        .material
+                        .clone()
+                        .expect("approved terrain material")
+                });
                 let cx = surface.origin_x
                     + (x * 32 + 16).min(surface.width - 1) as f32 * surface.spacing;
                 let cz = surface.origin_z
@@ -307,10 +396,11 @@ pub(super) fn update(
                 commands.spawn((
                     Name::new(format!("Island chunk {x}/{z}")),
                     Mesh3d(levels[0].clone()),
-                    MeshMaterial3d(mesh_for(0).primitives[0].material.clone().unwrap()),
+                    MeshMaterial3d(materials[0].clone()),
                     Transform::default(),
                     TerrainLod {
                         meshes: levels,
+                        materials,
                         center,
                         current: 0,
                     },
@@ -368,6 +458,9 @@ pub(super) fn update(
             }
         }
         info!("Island loaded: {nx}x{nz} terrain chunks, shared prop meshes, 3 LODs");
+        if let Some(ground) = assets.bootstrap_ground.take() {
+            commands.entity(ground).despawn();
+        }
         assets.spawned = true;
     }
     if time.elapsed_secs_f64() < assets.next_update {
@@ -398,7 +491,7 @@ pub(super) fn update(
             }
         }
     }
-    for (mut mesh, mut lod) in &mut chunks {
+    for (mut mesh, mut material, mut lod) in &mut chunks {
         let distance = Vec2::new(lod.center.x - focus.x, lod.center.z - focus.z).length();
         let occupied = creatures.iter().any(|c| {
             (c.translation.x - lod.center.x).abs() < assets.surface.spacing * 16.5
@@ -413,6 +506,9 @@ pub(super) fn update(
         };
         if target != lod.current {
             mesh.0 = lod.meshes[target].clone();
+            if material.0 != lod.materials[target] {
+                material.0 = lod.materials[target].clone();
+            }
             lod.current = target;
         }
     }
@@ -489,6 +585,29 @@ fn constrain_to_surface(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bootstrap_ground_spans_the_real_island_and_uses_its_elevation() {
+        let terrain = alife_world::island_terrain();
+        let surface = terrain.surface();
+        let mesh = bootstrap_surface(surface);
+        let bevy::mesh::VertexAttributeValues::Float32x3(points) =
+            mesh.attribute(Mesh::ATTRIBUTE_POSITION).unwrap()
+        else {
+            panic!("positions");
+        };
+        assert!(points.len() < surface.width * surface.depth / 8);
+        assert!(mesh.attribute(Mesh::ATTRIBUTE_NORMAL).is_some());
+        assert_eq!(points[0][0], surface.origin_x);
+        assert_eq!(
+            points.last().unwrap()[2],
+            surface.origin_z + (surface.depth - 1) as f32 * surface.spacing
+        );
+        assert!(points
+            .iter()
+            .all(|&[x, y, z]| (surface.height(x, z).unwrap() - y).abs() < 1e-5));
+        assert_eq!(mesh.indices().unwrap().len() % 3, 0);
+    }
 
     #[test]
     fn corrected_boulder_placements_load_without_regrounding() {

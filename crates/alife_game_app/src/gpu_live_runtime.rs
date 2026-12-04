@@ -44,9 +44,12 @@ mod persistence_response_comparison;
 mod recovery_sleep_tests;
 #[cfg(test)]
 mod resident_sync_tests;
+mod restore_reconciliation;
 pub(crate) mod semantic_prior;
 #[cfg(all(test, feature = "gpu-tests"))]
 mod sleep_atomicity_tests;
+#[cfg(test)]
+mod sleeping_body_contact_tests;
 mod staged_tick;
 use cpu_preparation::{
     preparation_worker_count, prepare_cpu_rows, CapturedCpuPreparation, CapturedLivePreparation,
@@ -58,7 +61,8 @@ pub use semantic_prior::SemanticPriorMetrics;
 
 use appearance::CreatureAppearanceCache;
 use durability_hold::{
-    brain_atp_world_tick_mode, motor_eligible, sleep_recovery_body_event_due, BrainAtpWorldTickMode,
+    brain_atp_world_tick_mode, motor_eligible, sleep_recovery_body_event_due,
+    sleeping_body_contact_due, BrainAtpWorldTickMode,
 };
 use neural_receptor_cache::ResidentNeuralReceptors;
 
@@ -621,6 +625,75 @@ fn captured_sleep_covers_queued_target(queued: SleepState, captured: SleepState)
         )
 }
 
+#[cfg(test)]
+pub(crate) fn experimental_resident_plan_smoke(
+    record: &WorldOrganismRecord,
+    tick: Tick,
+    profile: SensorProfile,
+) -> Result<(), GameAppShellError> {
+    let plan = resident_authority_plan_from_record(
+        record,
+        record.organism_id(),
+        record.world_entity_id(),
+        tick,
+        BrainScaleTier::Standard2048,
+        profile,
+    )?;
+    let resident = plan.into_fresh_resident()?;
+    let stored = archive_foundation_asset_bytes(&resident)?
+        .ok_or(ScaffoldContractError::PhenotypeCompile)?;
+    let expected = record
+        .genome()
+        .n2048_foundation_candidate
+        .as_ref()
+        .ok_or(ScaffoldContractError::PhenotypeCompile)?
+        .encode_canonical()?;
+    if stored != expected {
+        return Err(ScaffoldContractError::PhenotypeCompile.into());
+    }
+    Ok(())
+}
+
+#[cfg(all(test, feature = "gpu-tests"))]
+pub(crate) fn experimental_software_roundtrip_smoke(
+    runtime: &mut GpuLiveBrainRuntime,
+    root: &std::path::Path,
+    seed: u64,
+) -> Result<(), GameAppShellError> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    while !runtime.persistence_idle_for_shutdown() {
+        if std::time::Instant::now() >= deadline {
+            return Err(GameAppShellError::InvalidProductionFrontend {
+                message: "experimental fixture persistence timeout".into(),
+            });
+        }
+        runtime.poll_persistence_for_shutdown()?;
+        if runtime.persistence_failed_for_shutdown() {
+            return Err(GameAppShellError::InvalidProductionFrontend {
+                message: "experimental fixture persistence failed".into(),
+            });
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let expected = runtime.world.canonical_signature_digest()?;
+    let save = runtime.capture_portable_checkpoint()?;
+    let path = root.join("experimental-roundtrip.json");
+    GpuDurableSaveManifest::publish_snapshot(&path, root, &save)?;
+    let (manifest, loaded) = GpuDurableSaveManifest::open_loaded(path, root.to_path_buf())?;
+    let mut restored = GpuLiveBrainRuntime::restore_loaded_save(
+        runtime.new_staging_like_live()?,
+        manifest,
+        loaded,
+        seed,
+        BrainScaleTier::Standard2048,
+    )?;
+    assert_eq!(restored.world.canonical_signature_digest()?, expected);
+    assert_eq!(restored.world.tick(), Tick(1));
+    restored.tick()?;
+    assert_eq!(restored.world.tick(), Tick(2));
+    Ok(())
+}
+
 fn resident_authority_plan_from_record(
     record: &WorldOrganismRecord,
     organism_id: OrganismId,
@@ -674,12 +747,19 @@ fn resident_authority_plan_from_record(
             let capacity = BrainCapacityClass::n2048();
             let construction =
                 foundation_construction_development(&genome, &capacity, &development)?;
-            let (phenotype, compiler_inputs) =
+            let (phenotype, compiler_inputs) = if asset.is_n2048_experimental_graph() {
+                PhenotypeCompiler::compile_n2048_experimental_foundation_candidate(
+                    genome.clone(),
+                    construction,
+                    asset.clone(),
+                )?
+            } else {
                 PhenotypeCompiler::compile_n2048_foundation_candidate(
                     genome.clone(),
                     construction,
                     asset.clone(),
-                )?;
+                )?
+            };
             (phenotype, compiler_inputs, None)
         } else if selects_legacy_nano512_compatibility_from_record(&admission)? {
             let foundation = FoundationWeightAsset::builtin_nano512_v1(sensor_profile)?;
@@ -826,9 +906,15 @@ fn advance_and_synchronize_authority(
     residents: &mut BTreeMap<u64, ResidentCognition>,
     tick_after: Tick,
     body_events: &BTreeMap<u64, BodyEventDelta>,
+    sleeping_body_contacts: &BTreeSet<u64>,
 ) -> Result<AuthorityAdvanceTiming, ScaffoldContractError> {
     let world_advance_started = Instant::now();
-    let advanced_tick = world.try_advance_tick_with_body_events_in_staged_tick(body_events)?;
+    let advanced_tick = world
+        .try_advance_tick_with_selected_body_contacts_in_staged_tick(
+            body_events,
+            sleeping_body_contacts,
+        )?
+        .outcome_tick;
     let world_advance_ns = elapsed_ns(world_advance_started);
     if advanced_tick != tick_after {
         return Err(ScaffoldContractError::NonMonotonicTick);
@@ -1978,6 +2064,7 @@ fn run_exact_population_checkpoint_finalize_worker(
 
 #[derive(Debug, Clone, Copy)]
 struct GpuLiveRuntimeConstructionOptions {
+    preserve_disabled_prior_resume: bool,
     audited_cognition: bool,
     #[cfg(feature = "foundation-training")]
     training_sampling: Option<alife_gpu_backend::GpuTrainingSamplingConfig>,
@@ -1991,6 +2078,7 @@ struct GpuLiveRuntimeConstructionOptions {
 impl GpuLiveRuntimeConstructionOptions {
     const fn production() -> Self {
         Self {
+            preserve_disabled_prior_resume: false,
             audited_cognition: false,
             #[cfg(feature = "foundation-training")]
             training_sampling: None,
@@ -2009,6 +2097,7 @@ impl GpuLiveRuntimeConstructionOptions {
 
     const fn benchmark(homeostatic_parameters: HomeostaticParameters) -> Self {
         Self {
+            preserve_disabled_prior_resume: false,
             audited_cognition: false,
             #[cfg(feature = "foundation-training")]
             training_sampling: None,
@@ -2022,6 +2111,7 @@ impl GpuLiveRuntimeConstructionOptions {
 
     const fn causal_acceptance() -> Self {
         Self {
+            preserve_disabled_prior_resume: false,
             audited_cognition: true,
             #[cfg(feature = "foundation-training")]
             training_sampling: None,
@@ -2039,6 +2129,7 @@ impl GpuLiveRuntimeConstructionOptions {
     #[cfg(feature = "gpu-tests")]
     const fn soak() -> Self {
         Self {
+            preserve_disabled_prior_resume: false,
             audited_cognition: true,
             #[cfg(feature = "foundation-training")]
             training_sampling: None,
@@ -3777,7 +3868,6 @@ pub struct GpuLiveBrainRuntime {
 }
 
 pub const PLAYER_RESOURCE_PLACEMENT_SCHEMA_VERSION: u16 = 1;
-const PLAYER_FOOD_RADIUS: f32 = 0.5;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PlayerResourcePlacementRequest {
@@ -4261,6 +4351,17 @@ fn archive_foundation_asset_bytes(
         asset.validate_against(&resident.phenotype)?;
         return Ok(Some(asset.encode_canonical()?));
     }
+    if let Some(recipe) = resident
+        .phenotype
+        .foundation_abi()
+        .n2048_experimental_graph()
+    {
+        let asset = recipe
+            .asset()?
+            .ok_or(ScaffoldContractError::PhenotypeCompile)?;
+        asset.validate_against(&resident.phenotype)?;
+        return Ok(Some(asset.encode_canonical()?));
+    }
     if let alife_core::FoundationAbiSelection::Nano512ActionCreditCandidateV2(candidate) =
         resident.phenotype.foundation_abi()
     {
@@ -4331,14 +4432,21 @@ fn cognitive_work_receipt(
     neural_work: &BrainWorkCounters,
     v11_work: &GpuV11WorkReceipt,
     prediction_ops: u64,
+    grip_sensing_work: u64,
 ) -> Result<CognitiveWorkReceipt, ScaffoldContractError> {
     let memory_ops = u64::from(memory.exact_bucket_reads)
         .saturating_add(u64::from(memory.neighbor_bucket_reads))
-        .saturating_add(u64::from(memory.similarity_evaluations));
+        .saturating_add(u64::from(memory.similarity_evaluations))
+        .saturating_add(memory.execution_evidence_work);
     cognitive_work_receipt_from_subsystems(
         neural_work,
         v11_work,
-        context.attention.budget_receipt.work_units,
+        context
+            .attention
+            .budget_receipt
+            .work_units
+            .checked_add(grip_sensing_work)
+            .ok_or(ScaffoldContractError::ScalarOutOfRange)?,
         memory_ops,
         context.concept.active_concepts.len() as u64,
         context.gap.active_gaps.len() as u64,
@@ -4580,6 +4688,7 @@ fn seal_prepared_selection_core(
         &work.counters,
         &v11_work,
         prediction_update.error.len() as u64,
+        frame.grip_proprioception().map_or(0, |r| r.work_units()),
     )?;
     resident.last_cognitive_context = Some(cognitive_context.clone());
     resident.last_selected_motor_bundle = Some(motor_bundle.clone());
@@ -4728,6 +4837,16 @@ impl GpuLiveBrainRuntime {
         launch: &AppShellLaunchConfig,
     ) -> Result<Self, GameAppShellError> {
         let config = RuntimeConfig::from_json_file(&launch.config_path)?;
+        Self::from_validated_launch_config(backend, launch, &config)
+    }
+
+    /// A resumed world supplies its own configuration, not the scenario template's
+    /// seed. The same durable manifest, asset, policy and seed checks apply.
+    pub(crate) fn from_validated_launch_config(
+        backend: GpuClosedLoopBackend,
+        launch: &AppShellLaunchConfig,
+        config: &RuntimeConfig,
+    ) -> Result<Self, GameAppShellError> {
         config.validate()?;
         let manifest = AssetManifest::from_json_file(&launch.asset_manifest_path)?;
         manifest.validate_with_root(&launch.asset_root)?;
@@ -4782,11 +4901,17 @@ impl GpuLiveBrainRuntime {
             .iter()
             .filter_map(|creature| creature.gpu_brain.clone())
             .collect::<Vec<_>>();
-        let requires_checkpoint_reconciliation = checkpoints.len() != save.creatures.len()
-            || checkpoints.iter().any(|state| {
-                state.pending_eligibility.is_some()
-                    || state.pending_experience_transaction.is_some()
-            });
+        let requires_checkpoint_reconciliation =
+            restore_reconciliation::population_requires_reconciliation(
+                save.creatures.len(),
+                checkpoints
+                    .iter()
+                    .map(|state| restore_reconciliation::CheckpointShape {
+                        pending_eligibility: state.pending_eligibility.is_some(),
+                        pending_transaction: state.pending_experience_transaction.is_some(),
+                        retained_credit: state.memory.retained_learning.is_some(),
+                    }),
+            );
         let mut runtime = Self::restore_with_checkpoints(
             backend,
             world,
@@ -6120,6 +6245,43 @@ impl GpuLiveBrainRuntime {
         )
     }
 
+    /// Frozen-head observation preserves disabled provider history without delivering it.
+    #[cfg(feature = "foundation-training")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn restore_foundation_observation(
+        backend: GpuClosedLoopBackend,
+        world: HeadlessWorld,
+        deterministic_seed: u64,
+        brain_class: BrainScaleTier,
+        store: &GpuCheckpointAssetStore,
+        manifest: &AssetManifest,
+        checkpoints: &[GpuBrainSaveState],
+        sampling: alife_gpu_backend::GpuTrainingSamplingConfig,
+    ) -> Result<Self, GameAppShellError> {
+        sampling.validate()?;
+        if sampling.demonstrator.is_some()
+            || checkpoints
+                .iter()
+                .any(|state| state.pending_eligibility.is_some())
+        {
+            return Err(ScaffoldContractError::InvalidDecisionEvidence.into());
+        }
+        let mut options = GpuLiveRuntimeConstructionOptions::production();
+        options.training_sampling = Some(sampling);
+        options.audited_cognition = true;
+        options.preserve_disabled_prior_resume = true;
+        Self::restore_with_checkpoint_options(
+            backend,
+            world,
+            deterministic_seed,
+            brain_class,
+            store,
+            manifest,
+            checkpoints,
+            options,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn restore_with_checkpoint_options(
         backend: GpuClosedLoopBackend,
@@ -6299,7 +6461,15 @@ impl GpuLiveBrainRuntime {
                         &mut runtime.semantic_prior,
                         &exact_cognitive_state.private_semantic_prior,
                     ) {
-                        prior.restore_life(organism_id.raw(), world_tick.raw(), bytes)?;
+                        if options.preserve_disabled_prior_resume {
+                            prior.restore_life_preserving_disabled(
+                                organism_id.raw(),
+                                world_tick.raw(),
+                                bytes,
+                            )?;
+                        } else {
+                            prior.restore_life(organism_id.raw(), world_tick.raw(), bytes)?;
+                        }
                     }
                     runtime.restore_private_training_sampling(
                         organism_id,
@@ -8000,6 +8170,30 @@ impl GpuLiveBrainRuntime {
         place_food_in_world(&mut self.world, position)
     }
 
+    /// The Hand acts on a world-owned garden bed; no organism is instructed to eat.
+    pub fn tend_player_orchard(
+        &mut self,
+        tile: alife_world::VoxelTileCoord,
+    ) -> Result<alife_world::orchard::OrchardReceipt, GameAppShellError> {
+        Ok(self.world.tend_orchard(tile)?)
+    }
+
+    pub fn reseat_player_orchard_planter(
+        &mut self,
+        source: alife_world::orchard::OrchardBed,
+        to: alife_world::VoxelTileCoord,
+    ) -> Result<alife_world::orchard::OrchardBed, GameAppShellError> {
+        Ok(self.world.reseat_orchard_planter(source, to)?)
+    }
+
+    pub fn offer_orchard_fruit(
+        &mut self,
+        recipient: WorldEntityId,
+        tile: alife_world::VoxelTileCoord,
+    ) -> Result<WorldEntityId, GameAppShellError> {
+        Ok(self.world.offer_orchard_fruit(recipient, tile)?)
+    }
+
     /// Reposition loose food without changing its identity or creature state.
     pub fn move_player_food(
         &mut self,
@@ -8007,6 +8201,14 @@ impl GpuLiveBrainRuntime {
         position: Vec3f,
     ) -> Result<Vec3f, GameAppShellError> {
         move_food_in_world(&mut self.world, source, position)
+    }
+
+    pub fn roll_player_toy(
+        &mut self,
+        id: WorldEntityId,
+        offset: [f32; 2],
+    ) -> Result<(), GameAppShellError> {
+        Ok(self.world.roll_player_toy(id, offset)?)
     }
 
     pub fn begin_player_hold(&mut self, source: WorldEntityId) -> Result<Vec3f, GameAppShellError> {
@@ -8031,6 +8233,21 @@ impl GpuLiveBrainRuntime {
         Ok(())
     }
 
+    /// Queue one of the four player interactions (praise, scold, pet, slap)
+    /// through canonical world authority. Returns the queue outcome: a
+    /// zero-hearing scold is accepted but receives no dose, and the caller
+    /// must not present it as queued.
+    pub fn provide_player_interaction_v1(
+        &mut self,
+        organism: OrganismId,
+        source: Vec3f,
+        kind: alife_world::PlayerInteractionV1,
+    ) -> Result<alife_world::PlayerInteractionQueueOutcomeV1, GameAppShellError> {
+        Ok(self
+            .world
+            .queue_player_interaction_v1(organism, source, kind)?)
+    }
+
     /// A reusable physical plaything. This offers inspection and contact without
     /// setting a creature's intent, chemical reward, or social relationship.
     pub fn offer_player_play(
@@ -8044,9 +8261,28 @@ impl GpuLiveBrainRuntime {
             .filter(|record| record.lifecycle().is_alive())
             .and_then(|record| self.world.entity(record.world_entity_id()))
             .ok_or(ScaffoldContractError::InvalidId)?;
-        let mut position = object.position;
-        position.x += 1.5 * object.body_yaw.cos();
-        position.z += 1.5 * object.body_yaw.sin();
+        let ground = |mut p: Vec3f, radius: f32| -> Result<Vec3f, ScaffoldContractError> {
+            if let Some(terrain) = self.world.terrain() {
+                let mut limits = terrain.limits();
+                limits.body_radius = radius;
+                let surface = terrain.surface();
+                if !surface.walkable_with(p.x, p.z, limits) {
+                    return Err(ScaffoldContractError::InvalidActionDecision);
+                }
+                p.y = surface
+                    .height(p.x, p.z)
+                    .ok_or(ScaffoldContractError::InvalidId)?;
+            }
+            Ok(p)
+        };
+        let position = ground(
+            Vec3f::new(
+                object.position.x + 1.5 * object.body_yaw.cos(),
+                object.position.y,
+                object.position.z + 1.5 * object.body_yaw.sin(),
+            ),
+            0.3,
+        )?;
         let mut staged = self.world.clone();
         let toy = if let Some(id) = staged.entity_id("player-plaything") {
             let toy = staged.entity(id).ok_or(ScaffoldContractError::InvalidId)?;
@@ -8069,7 +8305,10 @@ impl GpuLiveBrainRuntime {
         };
         // The activity toy has a persistent fixed location after placement.
         if staged.entity_id("player-activity-toy").is_none() {
-            let station_position = Vec3f::new(position.x + 1.5, position.y, position.z + 1.5);
+            let station_position = ground(
+                Vec3f::new(position.x + 1.5, position.y, position.z + 1.5),
+                0.5,
+            )?;
             staged.spawn_toy("player-activity-toy", station_position, false)?;
         }
         self.world = staged;
@@ -10107,32 +10346,16 @@ fn place_food_in_world(
 ) -> Result<PlayerResourcePlacementReceipt, GameAppShellError> {
     validate_player_resource_position(world, position)?;
 
-    // Repeated placement at the same tick and tile must still have a fresh identity.
-    let label = (0..=world.object_count())
-        .map(|suffix| format!("player-food-t{}-{suffix}", world.tick().raw()))
-        .find(|label| world.entity_id(label).is_none())
-        .ok_or(ScaffoldContractError::InvalidId)?;
+    let mut candidate = world.clone();
     let variety =
         alife_world::FoodVariety::from_seed(world.seed().wrapping_add(world.object_count() as u64));
-    let nutrition = variety.nutrition();
-
-    let mut candidate = world.clone();
-    let world_entity_id = candidate.editor_spawn_object(WorldEditorSpawnSpec {
-        label: label.clone(),
-        kind: WorldObjectKind::Food,
-        organism_id: None,
-        position,
-        nutrition,
-        hazard_pain: 0.0,
-        radius: PLAYER_FOOD_RADIUS,
-        token_id: None,
-    })?;
-    candidate.set_food_variety(world_entity_id, variety)?;
-    candidate.validate_organism_bindings()?;
-    let placed_position = candidate
+    let world_entity_id = candidate.spawn_player_food(position, variety)?;
+    let placed = candidate
         .entity(world_entity_id)
-        .ok_or(ScaffoldContractError::InvalidId)?
-        .position;
+        .ok_or(ScaffoldContractError::InvalidId)?;
+    let label = placed.label.clone();
+    let (nutrition, radius, placed_position) = (placed.nutrition, placed.radius, placed.position);
+    candidate.validate_organism_bindings()?;
     let world_signature = candidate.canonical_signature_digest()?;
     *world = candidate;
 
@@ -10142,7 +10365,7 @@ fn place_food_in_world(
         label,
         position: placed_position,
         nutrition,
-        radius: PLAYER_FOOD_RADIUS,
+        radius,
         world_signature,
     })
 }
@@ -10553,6 +10776,53 @@ mod tests {
         assert_eq!(merged.replay_ops, 8);
         assert_eq!(merged.structural_ops, 7);
         assert_eq!(merged.weighted_total, 88);
+    }
+
+    #[test]
+    fn factual_execution_recall_is_charged_once_in_game_work_receipt() {
+        let context =
+            CognitiveContextFrame::empty(OrganismId(1), ExperienceSequenceId(1), Tick::ZERO)
+                .unwrap();
+        let mut memory = MemoryRecallReceipt {
+            runtime_approximate: false,
+            schema_version: 1,
+            organism_id_raw: 1,
+            input_generation: 1,
+            bank_digest: [0; 4],
+            base_frame_digest: alife_core::PerceptionBaseDigest([0; 4]),
+            context_digest: alife_core::PerceptionContextDigest([0; 4]),
+            candidate_count: 0,
+            exact_bucket_reads: 3,
+            neighbor_bucket_reads: 5,
+            similarity_evaluations: 7,
+            execution_evidence_work: 0,
+            joint_membership_sources: Vec::new(),
+            candidates: Vec::new(),
+            degradations: Vec::new(),
+        };
+        let neural = BrainWorkCounters::default();
+        let v11 = GpuV11WorkReceipt::default();
+        let legacy = cognitive_work_receipt(&context, &memory, &neural, &v11, 0, 0).unwrap();
+        assert_eq!(legacy.memory_ops, 3 + 5 + 7);
+        memory.execution_evidence_work = 11;
+        for runtime_approximate in [false, true] {
+            memory.runtime_approximate = runtime_approximate;
+            let charged = cognitive_work_receipt(&context, &memory, &neural, &v11, 0, 0).unwrap();
+            assert_eq!(charged.memory_ops, legacy.memory_ops + 11);
+            assert_eq!(charged.weighted_total, legacy.weighted_total + 11);
+        }
+        let without_grip = cognitive_work_receipt(&context, &memory, &neural, &v11, 0, 0).unwrap();
+        let with_grip = cognitive_work_receipt(&context, &memory, &neural, &v11, 0, 13).unwrap();
+        assert_eq!(
+            with_grip.focal_target_ops,
+            without_grip.focal_target_ops + 13
+        );
+        assert_eq!(with_grip.memory_ops, without_grip.memory_ops);
+        assert_eq!(with_grip.weighted_total, without_grip.weighted_total + 13);
+        assert!(cognitive_work_receipt(&context, &memory, &neural, &v11, 0, u64::MAX).is_err());
+        // Saturation must not wrap factual work into an artificially cheap receipt.
+        memory.execution_evidence_work = u64::MAX;
+        assert!(cognitive_work_receipt(&context, &memory, &neural, &v11, 0, 0).is_err());
     }
 
     #[test]
@@ -13492,6 +13762,8 @@ mod tests {
             exact_bucket_reads: 0,
             neighbor_bucket_reads: 0,
             similarity_evaluations: 0,
+            execution_evidence_work: 0,
+            joint_membership_sources: Vec::new(),
             candidates: Vec::new(),
             degradations: Vec::new(),
         };

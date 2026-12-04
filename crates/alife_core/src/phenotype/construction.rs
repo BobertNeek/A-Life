@@ -55,10 +55,26 @@ fn compile_inner(
             capacity.execution().max_neurons(),
         )?
     };
-    let encoder =
-        super::io_compile::compile_encoder(genome, development, &layout, inputs.sensor_profile())?;
+    let encoder = if inputs
+        .foundation_abi()
+        .n2048_experimental_graph()
+        .is_some_and(|r| r.uses_anchored_sensor_layout())
+    {
+        super::io_compile::compile_anchored_encoder_v2(
+            genome,
+            development,
+            &layout,
+            inputs.sensor_profile(),
+        )?
+    } else {
+        super::io_compile::compile_encoder(genome, development, &layout, inputs.sensor_profile())?
+    };
     let (mut projections, mut synapses, mut receipts) =
-        super::topology_compile::compile_recurrent(genome, &layout, capacity)?;
+        if inputs.foundation_abi().n2048_experimental_graph().is_some() {
+            super::topology_compile::compile_n2048_experimental(genome, &layout, capacity)?
+        } else {
+            super::topology_compile::compile_recurrent(genome, &layout, capacity)?
+        };
     let decoders = super::io_compile::compile_decoders(
         genome,
         development,
@@ -236,14 +252,14 @@ fn compile_inner(
                     .ok_or(ScaffoldContractError::PhenotypeCompile)?;
                 let delta = genome_weight_delta(overlay_seed, global_index as u32);
                 let mut composed = *weight + delta;
-                match projection.projection_type() {
-                    crate::ProjectionType::LateralInhibition if composed >= 0.0 => {
+                match inputs
+                    .foundation_abi()
+                    .genetic_weight_sign_policy(synapse.kind(), projection.projection_type())
+                {
+                    super::GeneticWeightSignPolicy::StrictNegative if composed >= 0.0 => {
                         composed = -0.000_1;
                     }
-                    crate::ProjectionType::Homeostatic | crate::ProjectionType::MotorProposal
-                        if synapse.kind() == super::CompiledSynapseKind::Recurrent
-                            && composed < 0.0 =>
-                    {
+                    super::GeneticWeightSignPolicy::Nonnegative if composed < 0.0 => {
                         composed = 0.000_1;
                     }
                     _ => {}
@@ -284,7 +300,9 @@ fn compile_inner(
                 let projection = projections
                     .get(usize::from(synapse.route_index()))
                     .ok_or(ScaffoldContractError::PhenotypeCompile)?;
-                let delta = if inputs.n2048_candidate_asset().is_some() {
+                let delta = if inputs.n2048_candidate_asset().is_some()
+                    || inputs.foundation_abi().n2048_experimental_graph().is_some()
+                {
                     0.0
                 } else {
                     genome_weight_delta(
@@ -292,20 +310,21 @@ fn compile_inner(
                         global_index as u32,
                     )
                 };
-                let exact_candidate = inputs.n2048_candidate_asset().is_some();
+                let exact_candidate = inputs.n2048_candidate_asset().is_some()
+                    || inputs.foundation_abi().n2048_experimental_graph().is_some();
                 let mut composed = if exact_candidate {
                     *weight
                 } else {
                     *weight + delta
                 };
-                match projection.projection_type() {
-                    crate::ProjectionType::LateralInhibition if composed >= 0.0 => {
+                match inputs
+                    .foundation_abi()
+                    .genetic_weight_sign_policy(synapse.kind(), projection.projection_type())
+                {
+                    super::GeneticWeightSignPolicy::StrictNegative if composed >= 0.0 => {
                         composed = -0.000_1;
                     }
-                    crate::ProjectionType::Homeostatic | crate::ProjectionType::MotorProposal
-                        if synapse.kind() == super::CompiledSynapseKind::Recurrent
-                            && composed < 0.0 =>
-                    {
+                    super::GeneticWeightSignPolicy::Nonnegative if composed < 0.0 => {
                         composed = 0.000_1;
                     }
                     _ => {}

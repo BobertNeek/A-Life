@@ -301,6 +301,7 @@ pub fn admit_cpu_collector_shards(
             for decision in &trajectory.decisions {
                 let counter = decision.sampling_counter.ok_or_else(invalid)?;
                 decision.patch.validate_contract()?;
+                decision.validate_memory_plan2242(trainer.phenotype())?;
                 let neural = decision.patch.decision().neural_evidence()?;
                 if decision.organism_id != id
                     || decision.patch.header().organism_id != id
@@ -366,6 +367,11 @@ fn validate_decision(
     assignment: &CpuCollectorAssignmentV1,
     config: PpoConfig,
 ) -> Result<(), TrainingError> {
+    // The optional research head is not part of the legacy PPO replay ABI.
+    // Never admit such a row as if its ordinary replay logits selected the action.
+    if decision.joint_membership2177.is_some() || decision.terminal_context2135.is_some() {
+        return Err(invalid());
+    }
     let sequence = TrainingSequence {
         phenotype_hash: trainer.phenotype().phenotype_hash(),
         initial: decision.initial.clone(),

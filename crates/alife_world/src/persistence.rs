@@ -40,6 +40,7 @@ mod gpu_brain;
 pub use gpu_brain::*;
 mod gpu_brain_vnext;
 pub use gpu_brain_vnext::*;
+mod atomic_save;
 
 pub const P34_SAVE_FILE_SCHEMA: &str = "alife.p34.save_file.v1";
 pub const P34_SAVE_FILE_SCHEMA_VERSION: u16 = SchemaVersions::CURRENT.save.0;
@@ -1048,11 +1049,22 @@ pub struct WorldSaveState {
     pub last_creature_utterance_ticks: Vec<(OrganismId, Tick)>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pending_player_care: BTreeMap<u64, BodyEventDelta>,
+    /// Last applied player-care receipt per organism. History, not a pending
+    /// obligation: older saves predate it and load with an empty map.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub last_player_care: BTreeMap<u64, crate::PlayerCareReceipt>,
+    /// Last familiarity record per organism. History, not a pending
+    /// obligation: older saves predate it and load with an empty map,
+    /// which reads as unknown, never as hostile or trusting.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub last_familiarity: BTreeMap<u64, crate::PlayerFamiliarity>,
     /// Older saves predate post-ingestion sensory continuity and have no sample.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub ingestion_observations: BTreeMap<u64, crate::IngestionObservation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub player_hold: Option<crate::headless::player_hand::PlayerHold>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub toy_rolls: BTreeMap<u64, [f32; 2]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub organism_records: Option<Vec<WorldOrganismRecord>>,
     /// Exact saves distinguish external actors from lives whose biology must
@@ -1251,9 +1263,15 @@ impl<'de> Deserialize<'de> for WorldSaveState {
             #[serde(default)]
             pending_player_care: BTreeMap<u64, BodyEventDelta>,
             #[serde(default)]
+            last_player_care: BTreeMap<u64, crate::PlayerCareReceipt>,
+            #[serde(default)]
+            last_familiarity: BTreeMap<u64, crate::PlayerFamiliarity>,
+            #[serde(default)]
             ingestion_observations: BTreeMap<u64, crate::IngestionObservation>,
             #[serde(default)]
             player_hold: Option<crate::headless::player_hand::PlayerHold>,
+            #[serde(default)]
+            toy_rolls: BTreeMap<u64, [f32; 2]>,
             #[serde(default, deserialize_with = "deserialize_present_organism_records")]
             organism_records: Option<Vec<WorldOrganismRecord>>,
             #[serde(default)]
@@ -1343,8 +1361,11 @@ impl<'de> Deserialize<'de> for WorldSaveState {
             audible_utterances: wire.audible_utterances,
             last_creature_utterance_ticks: wire.last_creature_utterance_ticks,
             pending_player_care: wire.pending_player_care,
+            last_player_care: wire.last_player_care,
+            last_familiarity: wire.last_familiarity,
             ingestion_observations: wire.ingestion_observations,
             player_hold: wire.player_hold,
+            toy_rolls: wire.toy_rolls,
             organism_records: wire.organism_records,
             external_actor_ids: wire.external_actor_ids,
             ecology: wire.ecology,
@@ -1470,8 +1491,10 @@ impl PortableSaveFile {
         Ok(serde_json::to_string_pretty(self)?)
     }
 
+    /// Publish a complete sibling file so failures before replacement preserve
+    /// the previous save. Staging also counts against any shared output budget.
     pub fn to_json_file(&self, path: impl AsRef<Path>) -> Result<(), PersistenceError> {
-        alife_storage::write(path, serde_json::to_string_pretty(self)?)?;
+        atomic_save::write(path.as_ref(), &serde_json::to_vec_pretty(self)?)?;
         Ok(())
     }
 
@@ -1646,13 +1669,29 @@ impl PortableSaveFile {
         let development = expressed.development_state_at(Tick::new(u64::from(
             expressed.development.maturation_duration_ticks,
         )))?;
-        let phenotype = PhenotypeCompiler::compile_from_foundation_asset(
-            &expressed.brain_genome,
-            &BrainCapacityClass::production_for_id(creature_genome.foundation.brain_class_id)?,
-            &development,
-            SensorProfile::GroundedObjectSlotsV1,
-            &foundation,
-        )?;
+        let capacity =
+            BrainCapacityClass::production_for_id(creature_genome.foundation.brain_class_id)?;
+        let phenotype = if foundation.is_n2048_experimental_graph() {
+            if capacity.id() != BrainCapacityClass::N2048_ID
+                || foundation.manifest().sensor_profile() != SensorProfile::GroundedObjectSlotsV1
+            {
+                return Err(ScaffoldContractError::PhenotypeCompile.into());
+            }
+            PhenotypeCompiler::compile_n2048_experimental_foundation_candidate(
+                expressed.brain_genome.clone(),
+                development.clone(),
+                foundation.clone(),
+            )?
+            .0
+        } else {
+            PhenotypeCompiler::compile_from_foundation_asset(
+                &expressed.brain_genome,
+                &capacity,
+                &development,
+                SensorProfile::GroundedObjectSlotsV1,
+                &foundation,
+            )?
+        };
         if phenotype.phenotype_hash() != reference.phenotype_hash {
             return Err(PersistenceError::InvalidConfig {
                 field: "creature.composite_genetics.phenotype_hash",
@@ -2169,6 +2208,7 @@ impl WorldSaveState {
             });
         }
         crate::WorldTerrain::restore(self.terrain, self.terrain_state.as_ref())?;
+        self.validate_toy_rolls()?;
         let mut ids = BTreeSet::new();
         let mut labels = BTreeSet::new();
         let mut max_id = 0_u64;
@@ -2226,6 +2266,17 @@ impl WorldSaveState {
             }
         }
         self.ecology.validate()?;
+        for c in &self.ecology.autonomous_critters {
+            if c.last_tick.raw() > self.tick.raw()
+                || !self.objects.iter().any(|o| {
+                    o.id == c.object_id
+                        && o.kind == WorldObjectKind::Food
+                        && o.organism_id.is_none()
+                })
+            {
+                return Err(PersistenceError::Contract(ScaffoldContractError::InvalidId));
+            }
+        }
         if let Some(voxel_backend) = &self.voxel_backend {
             if voxel_backend.world_seed != self.seed {
                 return Err(PersistenceError::InvalidConfig {
@@ -2262,7 +2313,7 @@ impl WorldSaveState {
                     record.organism_id().raw() == *id && record.lifecycle().is_alive()
                 })
             }) || event.energy != 0.0
-                || event.damage != 0.0
+                || (event.damage != 0.0 && event.damage != 0.02)
                 || event.temperature_stress != 0.0
                 || event.nutrition != 0.0
                 || event.play_stimulation != 0.0

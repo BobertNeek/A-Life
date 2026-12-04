@@ -15,7 +15,7 @@
         "tool": "terrain_atlas_builder"
       },
       "license": "A-Life-Generated-Source",
-      "license_ref": "LICENSE",
+      "license_ref": "README.md",
       "local_path": "crates/alife_game_app/assets/production_voxel_v1/terrain/terrain_albedo_atlas.png",
       "placeholder": false,
       "replacement_policy": "regenerate-from-committed-config-and-a-permissively-licensed-source-sheet",
@@ -37,7 +37,7 @@
         "tool": "terrain_atlas_builder"
       },
       "license": "A-Life-Generated-Source",
-      "license_ref": "LICENSE",
+      "license_ref": "README.md",
       "local_path": "crates/alife_game_app/assets/production_voxel_v1/terrain/terrain_normal_atlas.png",
       "placeholder": false,
       "replacement_policy": "regenerate-from-committed-config-and-a-permissively-licensed-source-sheet",
@@ -59,7 +59,7 @@
         "tool": "terrain_atlas_builder"
       },
       "license": "A-Life-Generated-Source",
-      "license_ref": "LICENSE",
+      "license_ref": "README.md",
       "local_path": "crates/alife_game_app/assets/production_voxel_v1/terrain/terrain_orm_atlas.png",
       "placeholder": false,
       "replacement_policy": "regenerate-from-committed-config-and-a-permissively-licensed-source-sheet",
@@ -70,7 +70,7 @@
     {
       "asset_id": "approved-hearthling",
       "author": "A-Life approved Blender art",
-      "digest": "fnv1a64:12df221a9ee02e52",
+      "digest": "fnv1a64:ace77f685baa47ee",
       "external": false,
       "final_art": false,
       "generated": true,
@@ -81,11 +81,11 @@
         "tool": "Blender-5.2.1-LTS"
       },
       "license": "A-Life-Generated-Source",
-      "license_ref": "LICENSE",
+      "license_ref": "README.md",
       "local_path": "crates/alife_game_app/assets/creatures/hearthling/hearthling.glb",
       "placeholder": false,
       "replacement_policy": "edit-blender-source-and-refresh-manifest",
-      "size_bytes": 3122928,
+      "size_bytes": 3123144,
       "source": "generated:approved-blender-model",
       "usage_category": "creatures"
     },
@@ -103,7 +103,7 @@
         "tool": "Blender-5.2.1-LTS"
       },
       "license": "A-Life-Generated-Source",
-      "license_ref": "LICENSE",
+      "license_ref": "README.md",
       "local_path": "crates/alife_game_app/assets/landscape/Berry_shrub.glb",
       "placeholder": false,
       "replacement_policy": "edit-blender-source-and-refresh-manifest",
@@ -125,7 +125,7 @@
         "tool": "Blender-5.2.1-LTS"
       },
       "license": "A-Life-Generated-Source",
-      "license_ref": "LICENSE",
+      "license_ref": "README.md",
       "local_path": "crates/alife_game_app/assets/landscape/Boulder_variant_1.glb",
       "placeholder": false,
       "replacement_policy": "edit-blender-source-and-refresh-manifest",
@@ -147,7 +147,7 @@
         "tool": "Blender-5.2.1-LTS"
       },
       "license": "A-Life-Generated-Source",
-      "license_ref": "LICENSE",
+      "license_ref": "README.md",
       "local_path": "crates/alife_game_app/assets/landscape/Boulder_variant_2.glb",
       "placeholder": false,
       "replacement_policy": "edit-blender-source-and-refresh-manifest",
@@ -169,7 +169,7 @@
         "tool": "Blender-5.2.1-LTS"
       },
       "license": "A-Life-Generated-Source",
-      "license_ref": "LICENSE",
+      "license_ref": "README.md",
       "local_path": "crates/alife_game_app/assets/landscape/Boulder_variant_3.glb",
       "placeholder": false,
       "replacement_policy": "edit-blender-source-and-refresh-manifest",
@@ -191,7 +191,7 @@
         "tool": "Blender-5.2.1-LTS"
       },
       "license": "A-Life-Generated-Source",
-      "license_ref": "LICENSE",
+      "license_ref": "README.md",
       "local_path": "crates/alife_game_app/assets/landscape/Cliff_outcrop.glb",
       "placeholder": false,
       "replacement_policy": "edit-blender-source-and-refresh-manifest",
@@ -213,7 +213,7 @@
         "tool": "Blender-5.2.1-LTS"
       },
       "license": "A-Life-Generated-Source",
-      "license_ref": "LICENSE",
+      "license_ref": "README.md",
       "local_path": "crates/alife_game_app/assets/landscape/Fern_patch.glb",
       "placeholder": false,
       "replacement_policy": "edit-blender-source-and-refresh-manifest",
@@ -235,7 +235,7 @@
         "tool": "Blender-5.2.1-LTS"
       },
       "license": "A-Life-Generated-Source",
-      "license_ref": "LICENSE",
+      "license_ref": "README.md",
       "local_path": "crates/alife_game_app/assets/landscape/Grass_clump.glb",
       "placeholder": false,
       "replacement_policy": "edit-blender-source-and-refresh-manifest",
@@ -257,7 +257,7 @@
         "tool": "Blender-5.2.1-LTS"
       },
       "license": "A-Life-Generated-Source",
-      "license_ref": "LICENSE",
+      "license_ref": "README.md",
       "local_path": "crates/alife_game_app/assets/landscape/Oak_variant_1.glb",
       "placeholder": false,
       "replacement_policy": "edit-blender-source-and-refresh-manifest",
@@ -279,7 +279,7 @@
         "tool": "Blender-5.2.1-LTS"
       },
       "license": "A-Life-Generated-Source",
-      "license_ref": "LICENSE",
+      "license_ref": "README.md",
       "local_path": "crates/alife_game_app/assets/landscape/Oak_variant_2.glb",
       "placeholder": false,
       "replacement_policy": "edit-blender-source-and-refresh-manifest",
@@ -301,7 +301,7 @@
         "tool": "Blender-5.2.1-LTS"
       },
       "license": "A-Life-Generated-Source",
-      "license_ref": "LICENSE",
+      "license_ref": "README.md",
       "local_path": "crates/alife_game_app/assets/landscape/Oak_variant_3.glb",
       "placeholder": false,
       "replacement_policy": "edit-blender-source-and-refresh-manifest",
@@ -323,7 +323,7 @@
         "tool": "Blender-5.2.1-LTS"
       },
       "license": "A-Life-Generated-Source",
-      "license_ref": "LICENSE",
+      "license_ref": "README.md",
       "local_path": "crates/alife_game_app/assets/landscape/Wildflower_patch.glb",
       "placeholder": false,
       "replacement_policy": "edit-blender-source-and-refresh-manifest",
@@ -345,7 +345,7 @@
         "tool": "OpenAI-image-generation"
       },
       "license": "A-Life-Generated-Source",
-      "license_ref": "LICENSE",
+      "license_ref": "README.md",
       "local_path": "crates/alife_game_app/assets/landscape/ground-detail.png",
       "placeholder": false,
       "replacement_policy": "edit-blender-source-and-refresh-manifest",
@@ -367,7 +367,7 @@
         "tool": "Blender-4.3.2"
       },
       "license": "A-Life-Generated-Source",
-      "license_ref": "LICENSE",
+      "license_ref": "README.md",
       "local_path": "crates/alife_game_app/assets/landscape/island/BerryBush.glb",
       "placeholder": false,
       "replacement_policy": "edit-blender-source-and-refresh-manifest",
@@ -389,7 +389,7 @@
         "tool": "Blender-4.3.2"
       },
       "license": "A-Life-Generated-Source",
-      "license_ref": "LICENSE",
+      "license_ref": "README.md",
       "local_path": "crates/alife_game_app/assets/landscape/island/BoulderA.glb",
       "placeholder": false,
       "replacement_policy": "edit-blender-source-and-refresh-manifest",
@@ -411,7 +411,7 @@
         "tool": "Blender-4.3.2"
       },
       "license": "A-Life-Generated-Source",
-      "license_ref": "LICENSE",
+      "license_ref": "README.md",
       "local_path": "crates/alife_game_app/assets/landscape/island/BoulderB.glb",
       "placeholder": false,
       "replacement_policy": "edit-blender-source-and-refresh-manifest",
@@ -433,7 +433,7 @@
         "tool": "Blender-4.3.2"
       },
       "license": "A-Life-Generated-Source",
-      "license_ref": "LICENSE",
+      "license_ref": "README.md",
       "local_path": "crates/alife_game_app/assets/landscape/island/BoulderC.glb",
       "placeholder": false,
       "replacement_policy": "edit-blender-source-and-refresh-manifest",
@@ -455,7 +455,7 @@
         "tool": "Blender-4.3.2"
       },
       "license": "A-Life-Generated-Source",
-      "license_ref": "LICENSE",
+      "license_ref": "README.md",
       "local_path": "crates/alife_game_app/assets/landscape/island/Broadleaf.glb",
       "placeholder": false,
       "replacement_policy": "edit-blender-source-and-refresh-manifest",
@@ -477,7 +477,7 @@
         "tool": "Blender-4.3.2"
       },
       "license": "A-Life-Generated-Source",
-      "license_ref": "LICENSE",
+      "license_ref": "README.md",
       "local_path": "crates/alife_game_app/assets/landscape/island/Cliff.glb",
       "placeholder": false,
       "replacement_policy": "edit-blender-source-and-refresh-manifest",
@@ -499,7 +499,7 @@
         "tool": "Blender-4.3.2"
       },
       "license": "A-Life-Generated-Source",
-      "license_ref": "LICENSE",
+      "license_ref": "README.md",
       "local_path": "crates/alife_game_app/assets/landscape/island/CoastalShrub.glb",
       "placeholder": false,
       "replacement_policy": "edit-blender-source-and-refresh-manifest",
@@ -521,7 +521,7 @@
         "tool": "Blender-4.3.2"
       },
       "license": "A-Life-Generated-Source",
-      "license_ref": "LICENSE",
+      "license_ref": "README.md",
       "local_path": "crates/alife_game_app/assets/landscape/island/Conifer.glb",
       "placeholder": false,
       "replacement_policy": "edit-blender-source-and-refresh-manifest",
@@ -543,7 +543,7 @@
         "tool": "Blender-4.3.2"
       },
       "license": "A-Life-Generated-Source",
-      "license_ref": "LICENSE",
+      "license_ref": "README.md",
       "local_path": "crates/alife_game_app/assets/landscape/island/Fern.glb",
       "placeholder": false,
       "replacement_policy": "edit-blender-source-and-refresh-manifest",
@@ -565,7 +565,7 @@
         "tool": "Blender-4.3.2"
       },
       "license": "A-Life-Generated-Source",
-      "license_ref": "LICENSE",
+      "license_ref": "README.md",
       "local_path": "crates/alife_game_app/assets/landscape/island/Flowers.glb",
       "placeholder": false,
       "replacement_policy": "edit-blender-source-and-refresh-manifest",
@@ -587,7 +587,7 @@
         "tool": "Blender-4.3.2"
       },
       "license": "A-Life-Generated-Source",
-      "license_ref": "LICENSE",
+      "license_ref": "README.md",
       "local_path": "crates/alife_game_app/assets/landscape/island/Grass.glb",
       "placeholder": false,
       "replacement_policy": "edit-blender-source-and-refresh-manifest",
@@ -609,7 +609,7 @@
         "tool": "Blender-4.3.2"
       },
       "license": "A-Life-Generated-Source",
-      "license_ref": "LICENSE",
+      "license_ref": "README.md",
       "local_path": "crates/alife_game_app/assets/landscape/island/Sapling.glb",
       "placeholder": false,
       "replacement_policy": "edit-blender-source-and-refresh-manifest",
@@ -631,7 +631,7 @@
         "tool": "Blender-5.2.1-LTS"
       },
       "license": "A-Life-Generated-Source",
-      "license_ref": "LICENSE",
+      "license_ref": "README.md",
       "local_path": "crates/alife_game_app/assets/landscape/island/Scree.glb",
       "placeholder": false,
       "replacement_policy": "edit-blender-source-and-refresh-manifest",
@@ -642,23 +642,133 @@
     {
       "asset_id": "approved-island-terrain-chunks",
       "author": "A-Life approved Blender art",
-      "digest": "fnv1a64:5b3923a3525a8025",
+      "digest": "fnv1a64:aae5a5a3833d073c",
       "external": false,
       "final_art": false,
       "generated": true,
       "generator": {
-        "config_path": "scripts/build_island_terrain.py",
-        "date": "2026-09-30",
+        "config_path": "scripts/build_island_geology.py",
+        "date": "2026-11-19",
         "seed": "approved-island-blueprints",
-        "tool": "Blender-5.2.1-LTS"
+        "tool": "Blender-5.2.1-LTS + offline geology finish"
       },
       "license": "A-Life-Generated-Source",
-      "license_ref": "LICENSE",
+      "license_ref": "README.md",
       "local_path": "crates/alife_game_app/assets/landscape/island/terrain-chunks.glb",
       "placeholder": false,
       "replacement_policy": "edit-blender-source-and-refresh-manifest",
-      "size_bytes": 7679740,
+      "size_bytes": 9871440,
       "source": "generated:approved-blender-model",
+      "usage_category": "environment-dressing"
+    },
+    {
+      "asset_id": "approved-island-geology-relief",
+      "author": "A-Life approved Blender art",
+      "digest": "fnv1a64:6cbdebcbfef0576b",
+      "external": false,
+      "final_art": false,
+      "generated": true,
+      "generator": {
+        "config_path": "scripts/build_island_geology.py",
+        "date": "2026-11-19",
+        "seed": "approved-island-blueprints",
+        "tool": "Blender-5.2.1-LTS + offline geology finish"
+      },
+      "license": "A-Life-Generated-Source",
+      "license_ref": "README.md",
+      "local_path": "crates/alife_game_app/assets/landscape/island/geology/relief.png",
+      "placeholder": false,
+      "replacement_policy": "edit-blender-source-and-refresh-manifest",
+      "size_bytes": 2784627,
+      "source": "generated:island-geology",
+      "usage_category": "environment-dressing"
+    },
+    {
+      "asset_id": "approved-island-geology-pigment",
+      "author": "A-Life approved Blender art",
+      "digest": "fnv1a64:b21ce2e2111dcd7c",
+      "external": false,
+      "final_art": false,
+      "generated": true,
+      "generator": {
+        "config_path": "scripts/build_island_geology.py",
+        "date": "2026-11-19",
+        "seed": "approved-island-blueprints",
+        "tool": "Blender-5.2.1-LTS + offline geology finish"
+      },
+      "license": "A-Life-Generated-Source",
+      "license_ref": "README.md",
+      "local_path": "crates/alife_game_app/assets/landscape/island/geology/pigment.png",
+      "placeholder": false,
+      "replacement_policy": "edit-blender-source-and-refresh-manifest",
+      "size_bytes": 2553401,
+      "source": "generated:island-geology",
+      "usage_category": "environment-dressing"
+    },
+    {
+      "asset_id": "approved-island-geology-close-pigment",
+      "author": "A-Life approved Blender art",
+      "digest": "fnv1a64:352cdc96c8c1732e",
+      "external": false,
+      "final_art": false,
+      "generated": true,
+      "generator": {
+        "config_path": "scripts/island_ground_finish.py",
+        "date": "2026-11-19",
+        "seed": "83247",
+        "tool": "Qualia offline material painter"
+      },
+      "license": "A-Life-Generated-Source",
+      "license_ref": "README.md",
+      "local_path": "crates/alife_game_app/assets/landscape/island/geology/close-pigment.png",
+      "placeholder": false,
+      "replacement_policy": "edit-blender-source-and-refresh-manifest",
+      "size_bytes": 526457,
+      "source": "generated:island-geology",
+      "usage_category": "environment-dressing"
+    },
+    {
+      "asset_id": "approved-island-geology-close-normal",
+      "author": "A-Life approved Blender art",
+      "digest": "fnv1a64:09e7540765ab813d",
+      "external": false,
+      "final_art": false,
+      "generated": true,
+      "generator": {
+        "config_path": "scripts/island_ground_finish.py",
+        "date": "2026-11-19",
+        "seed": "83247",
+        "tool": "Qualia offline material painter"
+      },
+      "license": "A-Life-Generated-Source",
+      "license_ref": "README.md",
+      "local_path": "crates/alife_game_app/assets/landscape/island/geology/close-normal.png",
+      "placeholder": false,
+      "replacement_policy": "edit-blender-source-and-refresh-manifest",
+      "size_bytes": 966640,
+      "source": "generated:island-geology",
+      "usage_category": "environment-dressing"
+    },
+    {
+      "asset_id": "approved-island-geology-close-roughness",
+      "author": "A-Life approved Blender art",
+      "digest": "fnv1a64:8de3a9f9b5a8d20c",
+      "external": false,
+      "final_art": false,
+      "generated": true,
+      "generator": {
+        "config_path": "scripts/island_ground_finish.py",
+        "date": "2026-11-19",
+        "seed": "83247",
+        "tool": "Qualia offline material painter"
+      },
+      "license": "A-Life-Generated-Source",
+      "license_ref": "README.md",
+      "local_path": "crates/alife_game_app/assets/landscape/island/geology/close-roughness.png",
+      "placeholder": false,
+      "replacement_policy": "edit-blender-source-and-refresh-manifest",
+      "size_bytes": 527713,
+      "source": "generated:island-geology",
       "usage_category": "environment-dressing"
     },
     {
@@ -675,7 +785,7 @@
         "tool": "Blender-5.2.1-LTS"
       },
       "license": "A-Life-Generated-Source",
-      "license_ref": "LICENSE",
+      "license_ref": "README.md",
       "local_path": "crates/alife_game_app/assets/landscape/island/props.json",
       "placeholder": false,
       "replacement_policy": "edit-blender-source-and-refresh-manifest",
@@ -697,12 +807,276 @@
         "tool": "Blender-5.2.1 LTS"
       },
       "license": "A-Life-Generated-Source",
-      "license_ref": "LICENSE",
+      "license_ref": "README.md",
       "local_path": "crates/alife_game_app/assets/hand/wizard-god-hand.glb",
       "placeholder": false,
       "replacement_policy": "edit-blender-source-and-refresh-manifest",
       "size_bytes": 409064,
       "source": "generated:approved-blender-model",
+      "usage_category": "environment-dressing"
+    },
+    {
+      "asset_id": "care-chime-table",
+      "author": "Qualia art",
+      "digest": "fnv1a64:e87b1fcbda26aa62",
+      "external": false,
+      "final_art": false,
+      "generated": true,
+      "generator": {
+        "config_path": "scripts/build_care_keepsakes.py",
+        "date": "2026-11-18",
+        "seed": "chime-table",
+        "tool": "Blender-5.2.1 LTS"
+      },
+      "license": "A-Life-Generated-Source",
+      "license_ref": "README.md",
+      "local_path": "crates/alife_game_app/assets/care/chime-table.glb",
+      "placeholder": false,
+      "replacement_policy": "edit-blender-source-and-refresh-manifest",
+      "size_bytes": 179736,
+      "source": "generated:care-keepsakes",
+      "usage_category": "environment-dressing"
+    },
+    {
+      "asset_id": "care-orbital-rattle",
+      "author": "Qualia art",
+      "digest": "fnv1a64:d0d6eeac05c332c7",
+      "external": false,
+      "final_art": false,
+      "generated": true,
+      "generator": {
+        "config_path": "scripts/build_care_keepsakes.py",
+        "date": "2026-11-18",
+        "seed": "orbital-rattle",
+        "tool": "Blender-5.2.1 LTS"
+      },
+      "license": "A-Life-Generated-Source",
+      "license_ref": "README.md",
+      "local_path": "crates/alife_game_app/assets/care/orbital-rattle.glb",
+      "placeholder": false,
+      "replacement_policy": "edit-blender-source-and-refresh-manifest",
+      "size_bytes": 135068,
+      "source": "generated:care-keepsakes",
+      "usage_category": "environment-dressing"
+    },
+    {
+      "asset_id": "care-orchard-fruit",
+      "author": "Qualia art",
+      "digest": "fnv1a64:9bdb5547536fd073",
+      "external": false,
+      "final_art": false,
+      "generated": true,
+      "generator": {
+        "config_path": "scripts/build_care_keepsakes.py",
+        "date": "2026-11-18",
+        "seed": "orchard-fruit",
+        "tool": "Blender-5.2.1 LTS"
+      },
+      "license": "A-Life-Generated-Source",
+      "license_ref": "README.md",
+      "local_path": "crates/alife_game_app/assets/care/orchard-fruit.glb",
+      "placeholder": false,
+      "replacement_policy": "edit-blender-source-and-refresh-manifest",
+      "size_bytes": 119644,
+      "source": "generated:care-keepsakes",
+      "usage_category": "environment-dressing"
+    },
+    {
+      "asset_id": "care-ceramic-waystone",
+      "author": "Qualia art",
+      "digest": "fnv1a64:61376a0d05de3e47",
+      "external": false,
+      "final_art": false,
+      "generated": true,
+      "generator": {
+        "config_path": "scripts/build_care_keepsakes.py",
+        "date": "2026-11-18",
+        "seed": "ceramic-waystone",
+        "tool": "Blender-5.2.1 LTS"
+      },
+      "license": "A-Life-Generated-Source",
+      "license_ref": "README.md",
+      "local_path": "crates/alife_game_app/assets/care/ceramic-waystone.glb",
+      "placeholder": false,
+      "replacement_policy": "edit-blender-source-and-refresh-manifest",
+      "size_bytes": 34964,
+      "source": "generated:care-keepsakes",
+      "usage_category": "environment-dressing"
+    },
+    {
+      "asset_id": "care-silverbell",
+      "author": "Qualia art",
+      "digest": "fnv1a64:f9d644fbbfdaaff8",
+      "external": false,
+      "final_art": false,
+      "generated": true,
+      "generator": {
+        "config_path": "scripts/build_care_keepsakes.py",
+        "date": "2026-11-18",
+        "seed": "silverbell",
+        "tool": "Blender-5.2.1 LTS"
+      },
+      "license": "A-Life-Generated-Source",
+      "license_ref": "README.md",
+      "local_path": "crates/alife_game_app/assets/care/silverbell.glb",
+      "placeholder": false,
+      "replacement_policy": "edit-blender-source-and-refresh-manifest",
+      "size_bytes": 71876,
+      "source": "generated:care-keepsakes",
+      "usage_category": "environment-dressing"
+    },
+    {
+      "asset_id": "lantern-pear-seed",
+      "author": "Qualia art",
+      "digest": "fnv1a64:473831a3477ffa69",
+      "external": false,
+      "final_art": false,
+      "generated": true,
+      "generator": {
+        "config_path": "scripts/build_lantern_orchard.py",
+        "date": "2026-11-18",
+        "seed": "seed",
+        "tool": "Blender-5.2.1 LTS"
+      },
+      "license": "A-Life-Generated-Source",
+      "license_ref": "README.md",
+      "local_path": "crates/alife_game_app/assets/care/orchard/seed.glb",
+      "placeholder": false,
+      "replacement_policy": "edit-blender-source-and-refresh-manifest",
+      "size_bytes": 27620,
+      "source": "generated:lantern-orchard",
+      "usage_category": "environment-dressing"
+    },
+    {
+      "asset_id": "lantern-pear-bud",
+      "author": "Qualia art",
+      "digest": "fnv1a64:8a3e8cdace6e6617",
+      "external": false,
+      "final_art": false,
+      "generated": true,
+      "generator": {
+        "config_path": "scripts/build_lantern_orchard.py",
+        "date": "2026-11-18",
+        "seed": "bud",
+        "tool": "Blender-5.2.1 LTS"
+      },
+      "license": "A-Life-Generated-Source",
+      "license_ref": "README.md",
+      "local_path": "crates/alife_game_app/assets/care/orchard/bud.glb",
+      "placeholder": false,
+      "replacement_policy": "edit-blender-source-and-refresh-manifest",
+      "size_bytes": 29064,
+      "source": "generated:lantern-orchard",
+      "usage_category": "environment-dressing"
+    },
+    {
+      "asset_id": "lantern-pear-bloom",
+      "author": "Qualia art",
+      "digest": "fnv1a64:b9312d6a6fd32bfc",
+      "external": false,
+      "final_art": false,
+      "generated": true,
+      "generator": {
+        "config_path": "scripts/build_lantern_orchard.py",
+        "date": "2026-11-18",
+        "seed": "bloom",
+        "tool": "Blender-5.2.1 LTS"
+      },
+      "license": "A-Life-Generated-Source",
+      "license_ref": "README.md",
+      "local_path": "crates/alife_game_app/assets/care/orchard/bloom.glb",
+      "placeholder": false,
+      "replacement_policy": "edit-blender-source-and-refresh-manifest",
+      "size_bytes": 67268,
+      "source": "generated:lantern-orchard",
+      "usage_category": "environment-dressing"
+    },
+    {
+      "asset_id": "lantern-pear-ripe",
+      "author": "Qualia art",
+      "digest": "fnv1a64:59003c08ce0ed7f2",
+      "external": false,
+      "final_art": false,
+      "generated": true,
+      "generator": {
+        "config_path": "scripts/build_lantern_orchard.py",
+        "date": "2026-11-18",
+        "seed": "ripe",
+        "tool": "Blender-5.2.1 LTS"
+      },
+      "license": "A-Life-Generated-Source",
+      "license_ref": "README.md",
+      "local_path": "crates/alife_game_app/assets/care/orchard/ripe.glb",
+      "placeholder": false,
+      "replacement_policy": "edit-blender-source-and-refresh-manifest",
+      "size_bytes": 69572,
+      "source": "generated:lantern-orchard",
+      "usage_category": "environment-dressing"
+    },
+    {
+      "asset_id": "nursery-understory",
+      "author": "Qualia art",
+      "digest": "fnv1a64:fd615c88b8c56578",
+      "external": false,
+      "final_art": false,
+      "generated": true,
+      "generator": {
+        "config_path": "scripts/build_nursery_understory.py",
+        "date": "2026-11-18",
+        "seed": "85403",
+        "tool": "Blender-5.2.1 LTS"
+      },
+      "license": "A-Life-Generated-Source",
+      "license_ref": "README.md",
+      "local_path": "crates/alife_game_app/assets/care/nursery/understory.glb",
+      "placeholder": false,
+      "replacement_policy": "edit-blender-source-and-refresh-manifest",
+      "size_bytes": 3233004,
+      "source": "generated:nursery-understory",
+      "usage_category": "environment-dressing"
+    },
+    {
+      "asset_id": "landmark-waykeeper",
+      "author": "Qualia art",
+      "digest": "fnv1a64:1ec1181f025848f8",
+      "external": false,
+      "final_art": false,
+      "generated": true,
+      "generator": {
+        "config_path": "scripts/build_sanctuary_landmarks.py",
+        "date": "2026-11-18",
+        "seed": "waykeeper",
+        "tool": "Blender-5.2.1 LTS"
+      },
+      "license": "A-Life-Generated-Source",
+      "license_ref": "README.md",
+      "local_path": "crates/alife_game_app/assets/care/landmarks/waykeeper.glb",
+      "placeholder": false,
+      "replacement_policy": "edit-blender-source-and-refresh-manifest",
+      "size_bytes": 65728,
+      "source": "generated:sanctuary-landmarks",
+      "usage_category": "environment-dressing"
+    },
+    {
+      "asset_id": "landmark-emberstone",
+      "author": "Qualia art",
+      "digest": "fnv1a64:2fcc7a3cf5b073e4",
+      "external": false,
+      "final_art": false,
+      "generated": true,
+      "generator": {
+        "config_path": "scripts/build_sanctuary_landmarks.py",
+        "date": "2026-11-18",
+        "seed": "emberstone",
+        "tool": "Blender-5.2.1 LTS"
+      },
+      "license": "A-Life-Generated-Source",
+      "license_ref": "README.md",
+      "local_path": "crates/alife_game_app/assets/care/landmarks/emberstone.glb",
+      "placeholder": false,
+      "replacement_policy": "edit-blender-source-and-refresh-manifest",
+      "size_bytes": 69400,
+      "source": "generated:sanctuary-landmarks",
       "usage_category": "environment-dressing"
     }
   ],

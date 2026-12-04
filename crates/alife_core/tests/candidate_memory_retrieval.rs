@@ -19,6 +19,9 @@ const TICK: Tick = Tick::new(40);
 #[path = "candidate_memory_retrieval/social_recognition.rs"]
 mod social_recognition;
 
+#[path = "candidate_memory_retrieval/outcome_phase.rs"]
+mod outcome_phase;
+
 fn slot(slot_index: u16, tracked: u64, distance: f32, color: [f32; 3]) -> GroundedObjectSlotV1 {
     GroundedObjectSlotV1 {
         slot_index,
@@ -2593,3 +2596,9 @@ fn retained_context_encoding_preserves_populated_audited_and_cached_runtime_fram
         assert_eq!(serde_json::to_value(&bank).unwrap(), bank_before);
     }
 }
+
+#[path = "candidate_memory_retrieval/executed_actions.rs"]
+mod executed_actions;
+
+#[path = "candidate_memory_retrieval/orientation_repertoire.rs"]
+mod orientation_repertoire;

@@ -6,7 +6,63 @@ on:
   pull_request:
     branches: ["main"]
 
+permissions:
+  contents: read
+
 jobs:
+  gpu-diagnostic-pipes:
+    name: GPU diagnostic pipe contracts (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master; stable toolchain
+        with:
+          toolchain: stable
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.13'
+      - name: Preserve typed device failures and bounded diagnostic records
+        run: cargo test --locked -p alife_gpu_backend --lib startup_diagnostics -- --test-threads=1 --color=never
+      - name: Return and exit with a full unread stderr pipe
+        run: python scripts/check_gpu_startup_diagnostic_pipes.py
+
+  portable-save:
+    name: Atomic portable save (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master; stable toolchain
+        with:
+          toolchain: stable
+      - name: Preserve prior saves through write and publication failures
+        run: cargo test --locked -p alife_world --test atomic_portable_save
+      - name: Keep births supported without stalling world ticks
+        run: 'cargo test --locked -p alife_world --lib task_4_3a2_tests:: -- --test-threads=1 --color=never'
+
   native-texture-decode:
     name: Native texture decode (${{ matrix.os }})
     strategy:
@@ -20,12 +76,14 @@ jobs:
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
       CARGO_PROFILE_DEV_DEBUG: '0'
+      RUST_MIN_STACK: '33554432'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master; stable toolchain
         with:
+          toolchain: stable
           components: clippy
       - name: Install Linux controller build dependency
         if: runner.os == 'Linux'
@@ -34,8 +92,18 @@ jobs:
         run: cargo test --locked -p alife_game_app --features production-voxel-frontend --test bevy_texture_decode
       - name: Check native production targets
         run: cargo check --locked -p alife_game_app --features production-voxel-frontend --all-targets
-      - name: Strict texture regression Clippy
-        run: cargo clippy --locked -p alife_game_app --features production-voxel-frontend --test bevy_texture_decode -- -D warnings
+      - name: Run exact-head speech and naming CPU regressions
+        run: 'cargo test --locked -p alife_game_app --features production-voxel-frontend --lib production_conversation_lineage_ui:: -- --test-threads=1 --color=never'
+      - name: Run exact-head menu opening-key and modal CPU regressions
+        run: 'cargo test --locked -p alife_game_app --features production-voxel-frontend --lib production_voxel_renderer::menu:: -- --test-threads=1 --color=never'
+      - name: Run exact-head queued-care help CPU regressions
+        run: 'cargo test --locked -p alife_game_app --features production-voxel-frontend --lib production_voxel_renderer::care_dock::tests::help_feedback:: -- --test-threads=1 --color=never'
+      - name: Run exact-head care accessibility CPU regressions
+        run: 'cargo test --locked -p alife_game_app --features production-voxel-frontend --lib production_voxel_renderer::care_dock::tests::accessible_input:: -- --test-threads=1 --color=never'
+      - name: Run exact-head playback focus and key-repeat CPU regressions
+        run: 'cargo test --locked -p alife_game_app --features production-voxel-frontend --lib production_voxel_renderer::ux_input::tests:: -- --test-threads=1 --color=never'
+      - name: Strict production frontend library and test Clippy
+        run: cargo clippy --locked -p alife_game_app --features production-voxel-frontend --lib --tests -- -D warnings
 
   island-output-changes:
     name: Island output-change frontend CPU regression
@@ -50,15 +118,21 @@ jobs:
       RUST_TEST_THREADS: '1'
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master; stable toolchain
+        with:
+          toolchain: stable
       - name: Install Linux controller build dependency
         run: sudo apt-get update && sudo apt-get install -y libudev-dev
       - name: Run island output change-tick and invalidation CPU tests
         run: 'cargo test --locked -p alife_game_app --features production-voxel-frontend --lib production_voxel_renderer::island::update_tests:: -- --test-threads=1 --color=never'
       - name: Run camera clamp and change-tick CPU tests
         run: 'cargo test --locked -p alife_game_app --features production-voxel-frontend --lib production_voxel_renderer::island::camera_tests:: -- --test-threads=1 --color=never'
+      - name: Run camera scroll units and display-scale CPU regressions
+        run: 'cargo test --locked -p alife_game_app --features production-voxel-frontend --lib production_voxel_renderer::camera_navigation::tests:: -- --test-threads=1 --color=never'
+      - name: Run creature navigation and urgent-care handler CPU regressions
+        run: 'cargo test --locked -p alife_game_app --features production-voxel-frontend --lib production_voxel_renderer::tests:: -- --test-threads=1 --color=never'
       - name: Run selection highlight parity and neighboring pointer CPU tests
         run: 'cargo test --locked -p alife_game_app --features production-voxel-frontend --lib production_voxel_renderer::god_hand:: -- --test-threads=1 --color=never'
       - name: Run live food projection and carried-object CPU tests
@@ -69,8 +143,12 @@ jobs:
         run: 'cargo test --locked -p alife_game_app --features production-voxel-frontend --lib production_voxel_renderer::status_hud:: -- --test-threads=1 --color=never'
       - name: Run individual naming and shared speech input CPU regressions
         run: 'cargo test --locked -p alife_game_app --features production-voxel-frontend --lib production_conversation_lineage_ui:: -- --test-threads=1 --color=never'
+      - name: Run menu opening-key and modal CPU regressions
+        run: 'cargo test --locked -p alife_game_app --features production-voxel-frontend --lib production_voxel_renderer::menu:: -- --test-threads=1 --color=never'
       - name: Run Hearthling skin, shared-material and inherited-paw CPU regressions
         run: 'cargo test --locked -p alife_game_app --features production-voxel-frontend --lib hearthling -- --test-threads=1 --color=never'
+      - name: Bound shipping Hearthling skin across authored and inherited transforms
+        run: python3 scripts/test_hearthling_skin_bounds.py
       - name: Run saved-appearance identity and inheritance CPU regressions
         run: 'cargo test --locked -p alife_game_app --features production-voxel-frontend --lib appearance -- --test-threads=1 --color=never'
       - name: Run graphics-capture visibility and screenshot delivery CPU regressions
@@ -82,13 +160,16 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master; stable toolchain
         with:
+          toolchain: stable
           components: clippy
       - name: Check training CLI
         run: cargo check --locked -p alife_game_app --features foundation-training --bin train_n2048_care
+      - name: Read-only native build identity CLI
+        run: cargo test --locked -p alife_game_app --features foundation-training --test native_build_info -- --test-threads=1
       - name: Strict foundation-training Clippy
         run: cargo clippy --locked -p alife_game_app --features foundation-training --all-targets -- -D warnings
       - name: Adaptive game exploration shader and host CPU contracts
@@ -99,6 +180,12 @@ jobs:
         run: 'cargo test --locked -p alife_game_app --features foundation-training --lib foundation_training::'
       - name: Bounded headless observation CPU tests
         run: 'cargo test --locked -p alife_game_app --features foundation-training --lib gpu_live_runtime::headless_trace::tests'
+      - name: Continuous-session receipt supervisor contracts
+        run: python -B -m unittest discover -s scripts -p test_run_continuous_care.py -v
+      - name: Continuous-world runtime profile and store contracts
+        run: |
+          cargo test --locked -p alife_game_app --features foundation-training --lib continuous_world:: -- --test-threads=1
+          cargo test --locked -p alife_game_app --features foundation-training --lib resident::continuous_store -- --test-threads=1
       - name: Group-50 native admission and replay CPU contracts
         run: 'cargo test --locked -p alife_game_app --features foundation-training --lib foundation_training_cycle::group::'
       - name: Residual critic batching CPU regression
@@ -135,9 +222,11 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master; stable toolchain
+        with:
+          toolchain: stable
       - name: Check training CLI
         run: cargo check --locked -p alife_game_app --features foundation-training --bin train_n2048_care
       - name: Care targeting inspection CPU tests
@@ -148,21 +237,31 @@ jobs:
   rust:
     name: Rust workspace validation
     runs-on: ubuntu-latest
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      RUST_TEST_THREADS: '1'
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           # Source-bound evidence tests read their exact historical producer revision.
           fetch-depth: 0
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master; stable toolchain
         with:
+          toolchain: stable
           components: rustfmt, clippy
 
       - name: Format
         run: cargo fmt --all -- --check
+
+      - name: Stage timing observation admission
+        run: python3 -B -m unittest discover -s scripts -p test_stage_timing_observations.py -v
 
       - name: Check
         id: check

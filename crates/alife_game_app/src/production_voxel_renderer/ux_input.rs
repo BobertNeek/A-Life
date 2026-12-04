@@ -1,6 +1,48 @@
 //! Production keyboard and pointer input translation into runtime and presentation commands.
 
 use super::*;
+use bevy::input::{keyboard::KeyboardInput, ButtonState};
+
+/// Read every event before any modal return. A repeated key can become an
+/// aggregate edge after focus loss, but it is never a new playback request.
+fn playback_toggle_requested<'a>(
+    keyboard: &ButtonInput<KeyCode>,
+    messages: impl Iterator<Item = &'a KeyboardInput>,
+    focused_window: Option<Entity>,
+) -> bool {
+    let mut requested = false;
+    for message in messages {
+        requested |= Some(message.window) == focused_window
+            && matches!(message.key_code, KeyCode::Space | KeyCode::KeyP)
+            && keyboard.just_pressed(message.key_code)
+            && message.state == ButtonState::Pressed
+            && !message.repeat;
+    }
+    requested
+}
+
+fn requested_speed(keyboard: &ButtonInput<KeyCode>) -> Option<crate::ProductionRunMode> {
+    if fvr05_overlay_modifier_pressed(keyboard) {
+        return None;
+    }
+    // Brackets alias the numbered playback modes. Retain the former priority
+    // if multiple keys arrive together, but apply the winning mode only once.
+    [
+        (KeyCode::Digit1, crate::ProductionRunMode::OneX),
+        (KeyCode::Digit2, crate::ProductionRunMode::MaxSpeed),
+        (KeyCode::Digit3, crate::ProductionRunMode::HeadlessMaxSpeed),
+        (KeyCode::BracketLeft, crate::ProductionRunMode::OneX),
+        (KeyCode::BracketRight, crate::ProductionRunMode::MaxSpeed),
+    ]
+    .into_iter()
+    .rev()
+    .find_map(|(key, mode)| keyboard.just_pressed(key).then_some(mode))
+}
+
+#[cfg(feature = "gpu-runtime")]
+fn requested_fieldglass(keyboard: &ButtonInput<KeyCode>, clicked: bool) -> bool {
+    clicked || keyboard.just_pressed(KeyCode::KeyZ)
+}
 
 #[allow(
     clippy::too_many_arguments,
@@ -8,17 +50,20 @@ use super::*;
 )]
 pub(super) fn handle_fvr05_production_ux_input(
     keyboard: Res<ButtonInput<KeyCode>>,
-    mut windows: bevy::prelude::Query<&mut Window, With<PrimaryWindow>>,
+    mut key_events: MessageReader<KeyboardInput>,
+    mut windows: bevy::prelude::Query<(Entity, &mut Window), With<PrimaryWindow>>,
     frontend: Res<crate::bevy_shell::ProductionVoxelFrontendResource>,
     #[cfg(feature = "gpu-runtime")] conversation: Option<
         Res<crate::ProductionConversationLineageUiState>,
     >,
-    selection: Res<Fvr03ProductionVoxelSelectionResource>,
+    #[cfg(feature = "gpu-runtime")] mut selection: ResMut<Fvr03ProductionVoxelSelectionResource>,
+    #[cfg(not(feature = "gpu-runtime"))] selection: Res<Fvr03ProductionVoxelSelectionResource>,
     mut follow: ResMut<Fvr04ProductionCreatureFollowResource>,
     #[cfg(feature = "gpu-runtime")] mut frame: ResMut<LiveBrainPresentationFrameResource>,
     mut ux: ResMut<Fvr05ProductionUxStateResource>,
     mut menu_state: ResMut<menu::MenuState>,
     mut dock: ResMut<care_dock::State>,
+    #[cfg(feature = "gpu-runtime")] hand: Option<Res<god_hand::HandInteraction>>,
     #[cfg(feature = "gpu-runtime")] mut gpu_runtime: Option<
         bevy::prelude::NonSendMut<crate::bevy_shell::ProductionGpuBrainRuntimeResource>,
     >,
@@ -27,6 +72,15 @@ pub(super) fn handle_fvr05_production_ux_input(
     >,
     #[cfg(feature = "gpu-runtime")] mut load_request: ResMut<ProductionRuntimeLoadRequest>,
 ) {
+    let toggle_playback = playback_toggle_requested(
+        &keyboard,
+        key_events.read(),
+        windows
+            .single()
+            .ok()
+            .filter(|(_, window)| window.focused)
+            .map(|(entity, _)| entity),
+    );
     let selected_stable_id = selection
         .selected
         .and_then(|selected| selected.stable_id.map(|stable_id| stable_id.raw()));
@@ -40,7 +94,7 @@ pub(super) fn handle_fvr05_production_ux_input(
         let paused = schedule.is_paused();
         let mode = schedule.run_mode();
         ux.animation_speed = schedule.animation_speed();
-        for mut window in &mut windows {
+        for (_, mut window) in &mut windows {
             window.present_mode =
                 if mode == crate::ProductionRunMode::OneX && !frontend.summary.record_performance {
                     bevy::window::PresentMode::AutoVsync
@@ -153,13 +207,17 @@ pub(super) fn handle_fvr05_production_ux_input(
         ux.last_action = "Food move cancelled".to_string();
     }
     if keyboard.just_pressed(KeyCode::F1) {
-        ux.show_help = !ux.show_help;
+        if ux.debug_mode {
+            ux.show_help = !ux.show_help;
+        } else {
+            dock.recall_invitation();
+        }
     }
-    if keyboard.just_pressed(KeyCode::F3) {
+    if frontend.summary.developer_overlay && keyboard.just_pressed(KeyCode::F3) {
         ux.debug_mode = !ux.debug_mode;
         ux.settings.show_menu = ux.debug_mode;
     }
-    if keyboard.just_pressed(KeyCode::Space) || keyboard.just_pressed(KeyCode::KeyP) {
+    if toggle_playback {
         #[cfg(feature = "gpu-runtime")]
         if let Some(schedule) = schedule.as_deref_mut() {
             schedule.toggle_playback();
@@ -210,24 +268,40 @@ pub(super) fn handle_fvr05_production_ux_input(
         ux.settings.show_overlays = !ux.settings.show_overlays;
         ux.last_action = format!("Overlays visible: {}", ux.settings.show_overlays);
     }
-    // These are the only playback modes. Brackets are aliases, not multipliers.
-    for (key, mode) in [
-        (KeyCode::Digit1, crate::ProductionRunMode::OneX),
-        (KeyCode::Digit2, crate::ProductionRunMode::MaxSpeed),
-        (KeyCode::Digit3, crate::ProductionRunMode::HeadlessMaxSpeed),
-        (KeyCode::BracketLeft, crate::ProductionRunMode::OneX),
-        (KeyCode::BracketRight, crate::ProductionRunMode::MaxSpeed),
-    ] {
-        if keyboard.just_pressed(key) && !fvr05_overlay_modifier_pressed(&keyboard) {
-            menu::speed(
-                mode,
-                &mut ux,
-                #[cfg(feature = "gpu-runtime")]
-                schedule.as_deref_mut(),
-                frontend.summary.record_performance,
-                false,
-            );
+    if let Some(mode) = requested_speed(&keyboard) {
+        menu::speed(
+            mode,
+            &mut ux,
+            #[cfg(feature = "gpu-runtime")]
+            schedule.as_deref_mut(),
+            frontend.summary.record_performance,
+            false,
+        );
+    }
+    #[cfg(feature = "gpu-runtime")]
+    if !ux.debug_mode {
+        if requested_fieldglass(&keyboard, dock.fieldglass_pending) {
+            if let Some(runtime) = gpu_runtime.as_ref() {
+                field_signs::glass::look(
+                    runtime.runtime.world(),
+                    selection.selected,
+                    &mut dock,
+                    &mut follow,
+                );
+            }
         }
+        orchard::drive(
+            orchard::DriveInput {
+                keyboard: &keyboard,
+                hand_ground: hand.as_ref().and_then(|hand| hand.ground),
+            },
+            &mut selection,
+            &mut follow,
+            &mut dock,
+            gpu_runtime.as_deref_mut().map(|r| &mut r.runtime),
+            &mut frame,
+            &mut ux,
+        );
     }
     dock.observe_selection(selection.selected);
     let pointer_action = dock.take_pending();
@@ -236,9 +310,25 @@ pub(super) fn handle_fvr05_production_ux_input(
         .filter(|a| *a != care_dock::Action::Speech)
     {
         if care_dock::requested(action, pointer_action, &keyboard, ux.debug_mode) {
+            #[cfg(feature = "gpu-runtime")]
+            let target = gpu_runtime.as_ref().and_then(|r| {
+                care_dock::contextual_target(
+                    action,
+                    selection.selected,
+                    if pointer_action.is_some() {
+                        None
+                    } else {
+                        selection.hovered
+                    },
+                    follow.enabled.then_some(follow.target_stable_id).flatten(),
+                    r.runtime.world(),
+                )
+            });
+            #[cfg(not(feature = "gpu-runtime"))]
+            let target = selection.selected;
             let evidence = care_dock::dispatch(
                 action,
-                selection.selected,
+                target,
                 &mut ux,
                 #[cfg(feature = "gpu-runtime")]
                 gpu_runtime.as_deref_mut().map(|r| &mut r.runtime),
@@ -367,3 +457,6 @@ fn choose_or_move_food(
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

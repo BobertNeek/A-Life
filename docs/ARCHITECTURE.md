@@ -69,14 +69,108 @@ per-frame path with batched GPU mutable-state capture (`capture_training_states`
 Candidate memory admits consequences, surprises, manipulation, blocked attempts,
 and first novel inspection rather than routine movement ticks.
 
-Action arbitration uses signed `ActionCandidate` and `SpeechPayload` decoder projections
-and signed `TemporalPredictive -> ActionPlanning` (`MotorProposal`) tracts, with dedicated
+Action arbitration uses signed `ActionCandidate` and `SpeechPayload` decoder projections.
+Legacy and anchored V2 recurrent `MotorProposal` genetic weights remain nonnegative.
+The explicit fresh `N2048ExperimentalGraphV3` foundation permits signed recurrent
+`MotorProposal` genetic weights, including `TemporalPredictive -> ActionPlanning`
+tracts. V3 keeps V2 initial weights, coordinates and sensor anchors, but has a new
+recipe, foundation ID and compatibility family; it cannot resume V2 lives,
+checkpoints or optimizer histories. Compilation, mutation, CPU/GPU Adam metadata
+and founder merge use this immutable identity-bound sign policy. Homeostatic
+nonnegative and lateral-inhibition strictly negative genetic policies are unchanged.
+Runtime effective weights still combine genetic, lifetime and fast-plastic values
+without a new sign clamp. This opt-in does not change New Game defaults.
+
+Action arbitration has dedicated
 motor neuron populations per `CandidateActionFamily` (`Ingest`, `Contact` for `Grab`,
 `Other` for `Play`, `Manipulate`, `Locomote`, and `Avoid`). Innate `Approach` priors
 are valence-aware via chemical/recalled valence (`feature 15`), and `Avoid` includes a
 non-contact spatial retreat fallback.
 
 GPU unavailability is typed unavailability. CPU reference helpers do not take over the production neural policy.
+
+## Opt-in independent orientation
+
+Independent orientation is an explicit fresh-genome opt-in, not a change to
+existing creatures. `CognitiveArchitectureGenomeParameters::with_independent_orientation_v2`
+sets persisted architecture schema 2. With two heads its channel prefix is
+Locomotion/Orientation; further heads add Manipulation, Vocal and Posture.
+Schema 1 keeps the original Locomotion/Manipulation/Vocal/Posture prefix, default
+one head, serialized fields and canonical hash stream. A global Look winner can
+still issue orientation under either version. New schema 2 permits Look to be
+sampled independently when another channel owns the global representative.
+
+The receiving parent's architecture version determines inherited layout; v2
+mutation bounds cover its five implemented channels, and the existing compiled
+motor-width budget still applies. Species-specific mapping is not introduced.
+The version changes phenotype identity; old learned checkpoints are not migrated
+or reinterpreted. GPU brain configuration uses a distinct v2 mask marker, while
+the existing six-slot joint-selection/eligibility receipt format is unchanged.
+CPU sampling/probability and GPU upload/admission use the same channel policy.
+
+This capability is not a navigation policy. Existing gaze logits can repeatedly
+swivel toward a head limit. HOLD_GAZE, absent-look, physical head-limit, blank-scene,
+and feeding controls must be distinguished from useful learned search. Do not
+turn it on globally or infer better navigation from a plumbing test.
+
+## Rest and realized translation
+
+The world combines a factorized motor bundle into one body event and advances
+biology once. Selecting `Rest` does not grant sleep recovery when another
+part of that interval actually translates the organism. Before the
+biology advance, the world checks each realized displacement and clears only
+`sleep_recovery` if any segment is nonzero. Separate path segments matter:
+opposite movements still count as work even when their net displacement is zero.
+
+A blocked move with no displacement can coexist with successful stationary
+rest. Its existing attempt cost remains charged. Movement costs, nutrition,
+contact, damage, and other doses are not replaced or applied twice. This rule
+does not change inherited chemistry, neural action selection, or saved state.
+This check is translation-only. An in-place body turn changes body yaw and may
+move a carried object, but currently reports zero organism displacement, so
+`Turn` plus `Rest` can still receive recovery. Head/gaze orientation is distinct
+from body turning. A future yaw rule must use realized body rotation and preserve
+blocked-turn semantics, rather than rejecting a selected command.
+
+Scheduled sleeping/no-decision intervals admit a separate physical contact
+response for their explicit organism IDs. Fresh damaging contact suppresses
+physical recovery even when withdrawal is blocked. Localized sources determine
+an outward direction; fresh unlocalized damage uses bounded backwards translation
+without changing body yaw. Quiet sleep and chronic pain without fresh damage do
+not trigger this response. Awake residents with no selection are not included,
+and a Completed consolidation held for durability remains eligible even though
+it receives no recovery dose.
+
+This body response neither wakes cognition nor creates a voluntary episode or
+learning credit. The scheduler, consolidation payload and neural writes retain
+their ordinary progression and capture obligations. The enclosing staged tick
+owns rollback; each due body advances biology once, and bodies already advanced
+by a voluntary transaction are skipped. Current body state is available through
+normal later perception. The host regression fixtures use scalar driver identities
+and do not prove device execution. Separate `sleeping_body_software_runtime_`
+fixtures use an explicitly injected CPU Vulkan test backend to exercise runtime
+code and exact capture/restore. They do not qualify ordinary hardware admission,
+which continues rejecting software adapters.
+
+The `rest_motion_` world regressions cover moving rest with and without a held
+object, stationary and blocked rest, energy parity with movement alone, one
+biology advance, rollback, and cancelled-path normalization. Run them with
+`cargo test -p alife_world --lib rest_motion_ -- --test-threads=1`.
+
+A separate [awake-rest V1 research mechanism](experiments/awake-rest-recovery/RESULTS.md)
+uses a fresh inherited fatigue-only emitter and an explicit typed world request.
+It is outside ordinary neural action enumeration and preserves all existing
+Rest/NO_POSTURE behavior. The measured non-breeding fixture relieves fatigue
+without a sleep dose or added SleepPressure clearance. The event-gated successor
+retains otherwise-valid mutant inheritance while keeping inactive rows inert;
+seeded construction checks do not qualify a breeding population or neural use.
+
+A separate [fresh recovery-timescale calibration](experiments/recovery-timescale-v1/RESULTS.md)
+changes only inherited waking production rates before expression. It separates
+fatigue and sleep-pressure timers inside the unchanged founder lifespan, while
+ordinary constructors, saved chemistry, recovery mechanisms and value weights
+remain unchanged. Its natural buildup and scripted physical recovery fixtures
+do not establish work-based fatigue or autonomous neural recovery.
 
 ## Inherited biochemical learning signals
 
@@ -149,3 +243,46 @@ It cannot select actions, choose targets, inject reward, change weights, create 
 ## Failure semantics
 
 Neural dispatch failure makes that neural action unavailable. The Bevy shell currently records unavailable telemetry rather than necessarily closing the application. Documentation and UI must distinguish neural failure-stop from process termination.
+
+### Entity locomotion clearance
+
+Entity obstacles block body motion with a closed 3D swept sphere centered at the
+object's authored position, using authored obstacle radius plus the terrain's
+`LocomotionLimits.body_radius` (default 0.2 without terrain). The same expanded
+radius determines admission, initial overlap, tangency and earliest-surface
+contact, with entity-ID ties stable. Local steering uses authored obstacle radii
+plus the same body radius, or its existing larger conservative carrying envelope.
+This is an isotropic approximation: body radius changes vertical as well as
+horizontal clearance, including elevated obstacles and sloping trajectories.
+Terrain-AABB footprint validation remains separate and unchanged. Legacy
+hand/contact reach, tactile sensing, visual centers, hazard contact, and carried
+pose/sweep checks retain their own existing geometry; this does not introduce
+anatomical height or hand thickness. Save fields are unchanged, but restored
+worlds continue under the corrected motion clearance.
+
+Old saves and editor poses can already overlap an expanded entity sphere. A
+nonzero body move may escape a strict overlap only when squared center distance
+increases throughout the segment (initial radial dot product is nonnegative).
+At an exact boundary the move must point strictly outward; stationary, inward,
+and boundary-tangent moves remain blocked. Each obstacle is checked separately,
+including obstacles farther along the escape segment. Bounded local steering
+uses this same directional rule on each actual candidate displacement, including
+the exact original approach X/Z endpoint and terrain-projected endpoint height,
+without bypassing its view or detour limits,
+terrain checks, or conservative carrying envelope.
+
+Player placement uses a separate static rule for agents: new destinations may
+not create expanded body overlap with an entity obstacle. A preexisting overlap
+may be kept or improved, per obstacle, while air carrying stays endpoint-only.
+Initial pickup, unchanged projected ground, and release to the accepted ground
+remain available for recovery, including legacy held saves and editor geometry
+changes during a hold. Thus a released pose is not guaranteed overlap-free.
+Terrain support still uses the declared body limits, and item placement and
+carried-grip validation retain their existing geometry. No save migration or
+new persistent field is needed.
+
+Steering projects candidate endpoint heights with the immutable terrain height
+query before overlap escape classification. It does not run multiple terrain
+move validations: only the selected candidate receives the full authoritative
+support, slope, water and swept-path checks. Unsupported endpoints are not made
+legal by projection, and worlds without terrain retain their actual 3D candidate.

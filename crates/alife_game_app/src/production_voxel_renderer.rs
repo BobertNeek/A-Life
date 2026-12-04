@@ -17,10 +17,9 @@ use alife_core::{OrganismId, Tick, Vec3f, WorldEntityId};
 use alife_world::CreatureAppearanceGenome;
 use alife_world::{
     persistence::{CreatureSaveState, GpuRuntimeSaveState, PortableSaveFile},
-    CreatureWorldAnchor, PersistentVoxelWorldBackend, PersistentVoxelWorldSnapshot,
-    PresentationOutcomeSnapshot, ProceduralTerrainMaterial, ProceduralTileCoord,
-    ProceduralWorldConfig, StableVoxelObjectRef, StableVoxelRefKind, VoxelChunkCoord,
-    VoxelTileCoord, WorldObjectKind, WorldOrganismPresentationRow,
+    PersistentVoxelWorldSnapshot, PresentationOutcomeSnapshot, ProceduralTerrainMaterial,
+    ProceduralTileCoord, ProceduralWorldConfig, StableVoxelObjectRef, StableVoxelRefKind,
+    VoxelChunkCoord, VoxelTileCoord, WorldObjectKind, WorldOrganismPresentationRow,
     FVR02_PERSISTENT_VOXEL_WORLD_SCHEMA,
 };
 use bevy::{
@@ -32,11 +31,12 @@ use bevy::{
     mesh::Indices,
     prelude::{
         default, AlphaMode, App, Assets, BackgroundColor, ButtonInput, Camera, ChildOf, Children,
-        Color, Commands, Component, Cuboid, DetectChanges, DirectionalLight, Entity, EulerRot,
-        GlobalTransform, Handle, Image, KeyCode, Local, Mesh, Mesh3d, MeshMaterial3d,
-        MessageReader, MessageWriter, MouseButton, Name, Node, ParamSet, PositionType, Projection,
-        Quat, Res, ResMut, Resource, StandardMaterial, Text, Text2d, TextColor, TextFont, Time,
-        Torus, Transform, Update, Val, Vec3, Visibility, Window, With, Without, World,
+        Color, Commands, Component, Cuboid, DetectChanges, DetectChangesMut, DirectionalLight,
+        Entity, EulerRot, GlobalTransform, Handle, Image, KeyCode, Local, Mesh, Mesh3d,
+        MeshMaterial3d, MessageReader, MessageWriter, MouseButton, Name, Node, ParamSet,
+        PositionType, Projection, Quat, Res, ResMut, Resource, StandardMaterial, Text, TextColor,
+        TextFont, Time, Torus, Transform, Update, Val, Vec3, Visibility, Window, With, Without,
+        World,
     },
     render::{
         render_resource::PrimitiveTopology,
@@ -65,25 +65,34 @@ use crate::{creature_root_pose, grounded_root_height, CreatureVisualBounds};
 mod camera_navigation;
 pub(crate) mod care_dock;
 mod creature_grounding;
+#[cfg(feature = "gpu-runtime")]
+mod field_signs;
 mod god_hand;
 mod graphics_capture;
+mod groundlight;
 mod hearthling;
 #[cfg(test)]
 mod hearthling_asset_retirement_tests;
 mod island;
+mod landmarks;
 mod landscape;
+mod live_care_feedback;
 mod live_creature_projection;
 mod live_food_projection;
 mod live_sleep_feedback;
 pub(crate) mod menu;
+mod orchard;
 #[cfg(feature = "gpu-runtime")]
 mod performance_receipt;
 #[cfg(feature = "gpu-runtime")]
 mod phase31_performance_health;
 #[cfg(feature = "gpu-runtime")]
 mod phase31_slow_frame_ranking;
+pub(crate) mod sanctuary_ink;
 pub(crate) mod status_hud;
 mod terrain_water;
+#[cfg(any(feature = "gpu-runtime", test))]
+mod toy_play;
 mod ux_input;
 use crate::{
     creature_visual_snapshot_from_parts_with_appearance,
@@ -1678,17 +1687,23 @@ fn despawn_fvr04_runtime_scene(world: &mut World) {
         }
         despawn_production_entity_hierarchy(world, root);
     }
-    let mut labels = world
-        .query_filtered::<(&mut Text2d, &mut Visibility), With<Fvr04ProductionCreatureWorldLabel>>(
-        );
-    for (mut text, mut visibility) in labels.iter_mut(world) {
-        text.0 = "creature".to_string();
-        *visibility = Visibility::Hidden;
+    for mut visible in world
+        .query_filtered::<&mut Visibility, With<Fvr04ProductionCreatureWorldLabel>>()
+        .iter_mut(world)
+    {
+        *visible = Visibility::Hidden;
     }
 }
 
+const QUALIA_VILLAGE_REVIEW: bool = cfg!(feature = "qualia-village-review");
+const _: () = assert!(
+    QUALIA_VILLAGE_REVIEW == alife_world::orchard::ORCHARD_COURT_REVIEW,
+    "select qualia-village-review through alife_game_app so the safe input and World agree"
+);
+
 #[cfg(feature = "gpu-runtime")]
 fn clear_production_load_focus(world: &mut World) {
+    god_hand::clear_chime_hand_on_load(world);
     if let Some(mut selection) = world.get_resource_mut::<Fvr03ProductionVoxelSelectionResource>() {
         selection.hovered = None;
         selection.selected = None;
@@ -1865,6 +1880,9 @@ fn apply_production_runtime_load(world: &mut World) {
             menu.note_loaded_pause(candidate_settings.paused);
         }
         world.insert_resource(candidate_frame);
+        if let Some(mut trace) = world.get_resource_mut::<field_signs::Trail>() {
+            trace.clear();
+        }
         if let Some(mut dock) = world.get_resource_mut::<care_dock::State>() {
             dock.reset();
         }
@@ -2009,6 +2027,31 @@ pub fn spawn_fvr03_production_voxel_scene(
             .before(bevy::transform::TransformSystems::Propagate),
     );
     graphics_capture::install(app);
+    #[cfg(feature = "gpu-runtime")]
+    toy_play::install(app);
+    #[cfg(feature = "gpu-runtime")]
+    app.init_resource::<field_signs::Trail>();
+    #[cfg(feature = "gpu-runtime")]
+    app.add_systems(
+        Update,
+        orchard::fx::frame_hand_focus
+            .after(sync_fvr04_camera_follow)
+            .before(island::constrain_camera)
+            .in_set(ProductionVoxelPresentationSet::RootReaders),
+    );
+    #[cfg(feature = "gpu-runtime")]
+    app.add_systems(
+        Update,
+        (
+            (field_signs::sample, field_signs::draw).chain(),
+            orchard::sync_plants,
+            orchard::fx::project,
+            orchard::fx::drift,
+        )
+            .in_set(ProductionVoxelPresentationSet::AuthoritativeProjection),
+    );
+    landmarks::install(app);
+    groundlight::install(app);
     app.add_systems(
         Update,
         (
@@ -2027,23 +2070,20 @@ pub fn spawn_fvr03_production_voxel_scene(
                 .run_if(menu::world_input_allowed)
                 .run_if(care_dock::world_input_allowed),
             god_hand::input
+                .run_if(orchard::ordinary_hand)
                 .before(handle_fvr05_production_ux_input)
                 .after(menu::handle_input)
                 .run_if(menu::world_input_allowed)
                 .run_if(care_dock::world_input_allowed),
-            handle_fvr03_camera_mode_input
-                .after(menu::handle_input)
-                .run_if(menu::world_input_allowed)
-                .run_if(care_dock::world_input_allowed),
-            camera_navigation::zoom_camera
-                .after(menu::handle_input)
-                .run_if(menu::world_input_allowed)
-                .run_if(care_dock::world_input_allowed),
+            camera_view_input_systems(),
             handle_fvr04_camera_follow_input
+                .after(god_hand::input)
+                .before(handle_fvr05_production_ux_input)
                 .after(menu::handle_input)
                 .run_if(menu::world_input_allowed)
                 .run_if(care_dock::world_input_allowed),
             camera_navigation::pan_camera
+                .run_if(orchard::ordinary_hand)
                 .after(handle_fvr03_camera_mode_input)
                 .after(handle_fvr04_camera_follow_input)
                 .before(handle_fvr05_production_ux_input)
@@ -2075,6 +2115,7 @@ pub fn spawn_fvr03_production_voxel_scene(
             god_hand::highlight,
             god_hand::animate.after(island::constrain_camera),
             live_sleep_feedback::sync.after(god_hand::animate),
+            live_care_feedback::sync.after(god_hand::animate),
             sync_fvr11_creature_contact_shadows,
             sync_fvr04_camera_follow,
             island::constrain_camera.after(sync_fvr04_camera_follow),
@@ -2187,7 +2228,7 @@ pub fn spawn_fvr03_production_voxel_scene(
     menu::install(app, summary);
     spawn_fvr05_production_ux_ui(app);
     spawn_v0_player_experience_ui(app);
-    spawn_fvr04_creature_world_label(app, selected);
+    spawn_creature_focus_lantern(app);
     Ok(())
 }
 
@@ -2211,19 +2252,7 @@ fn load_fvr04_runtime_state_from_save(
 ) -> Result<Fvr04RuntimeSceneState, GameAppShellError> {
     let production_save =
         production_voxel_save_with_population(save, asset_root, profile_id, population)?;
-    let backend_state = production_save.require_voxel_backend()?.clone();
-    let backend = PersistentVoxelWorldBackend::from_save_state(backend_state.clone())?;
-    let anchors = backend_state
-        .creature_anchors
-        .iter()
-        .map(|anchor| {
-            CreatureWorldAnchor::new(
-                anchor.stable_id,
-                Vec3f::new(anchor.tile.x as f32, 0.0, anchor.tile.z as f32),
-            )
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let snapshot = backend.snapshot_for_anchors(&anchors)?;
+    let snapshot = crate::saved_terrain_view(&production_save)?;
     if snapshot.schema != FVR02_PERSISTENT_VOXEL_WORLD_SCHEMA {
         return Err(GameAppShellError::InvalidProductionFrontend {
             message: format!(
@@ -2691,6 +2720,7 @@ fn spawn_fvr04_prepared_lighting(world: &mut World, lighting: Fvr04PreparedLight
                 lighting.shadow_cascades
             )),
             light,
+            crate::terrain_lighting::player_view_layers(),
             bevy::light::CascadeShadowConfigBuilder {
                 num_cascades: lighting.shadow_cascades,
                 minimum_distance: PRODUCTION_SHADOW_MINIMUM_DISTANCE,
@@ -2707,6 +2737,7 @@ fn spawn_fvr04_prepared_lighting(world: &mut World, lighting: Fvr04PreparedLight
     world.spawn((
         Name::new("A-Life FVR11 minimum-profile warm directional sun"),
         light,
+        crate::terrain_lighting::player_view_layers(),
         transform,
         Fvr04ProductionRuntimeSceneRoot,
     ));
@@ -4280,8 +4311,17 @@ fn sync_fvr11_creature_contact_shadows(
             .map_or(position, |root| root.translation);
         transform.translation.x = position.x;
         transform.translation.z = position.z;
-        if let Some(summary) = scene.tile_summaries_by_tile.get(&tile) {
-            transform.translation.y = summary.height_units + 0.018;
+        let ground = highlands
+            .as_deref()
+            .and_then(|land| land.0.surface().height(position.x, position.z))
+            .or_else(|| {
+                scene
+                    .tile_summaries_by_tile
+                    .get(&tile)
+                    .map(|summary| summary.height_units)
+            });
+        if let Some(height) = ground {
+            transform.translation.y = height + 0.018;
         }
     }
 }
@@ -4512,27 +4552,38 @@ fn spawn_fvr03_selection_marker(
         Transform::from_xyz(tile.x as f32 + 0.5, 1.45, tile.z as f32 + 0.5),
         Visibility::Visible,
         Fvr03ProductionVoxelSelectionMarker,
+        crate::terrain_lighting::player_guide_layer(),
         Fvr04ProductionRuntimeSceneRoot,
     ));
 }
 
-fn spawn_fvr04_creature_world_label(app: &mut App, selected: Option<StableVoxelObjectRef>) {
-    let visible = selected.is_some_and(|selection| selection.kind == StableVoxelRefKind::Creature);
-    app.world_mut().spawn((
-        Name::new("A-Life FVR04 selected creature world label"),
-        Text2d::new("creature"),
-        TextFont {
-            font_size: 18.0,
+fn spawn_creature_focus_lantern(app: &mut App) {
+    use bevy::prelude::Meshable;
+    let world = app.world_mut();
+    // A small pendant, not a nameplate: it stays clear of the eyes and ears.
+    let mesh = world.resource_mut::<Assets<Mesh>>().add(
+        bevy::math::primitives::Sphere::new(1.0)
+            .mesh()
+            .ico(0)
+            .expect("valid icosahedron"),
+    );
+    let material = world
+        .resource_mut::<Assets<StandardMaterial>>()
+        .add(StandardMaterial {
+            base_color: Color::srgb(0.93, 0.78, 0.44),
+            emissive: bevy::color::LinearRgba::rgb(0.35, 0.19, 0.04),
+            perceptual_roughness: 0.4,
             ..default()
-        },
-        TextColor(Color::srgb(0.96, 0.93, 0.72)),
-        Transform::from_xyz(0.0, 2.35, 0.0),
-        if visible {
-            Visibility::Visible
-        } else {
-            Visibility::Hidden
-        },
+        });
+    world.spawn((
+        Name::new("Creature focus lantern"),
+        Mesh3d(mesh),
+        MeshMaterial3d(material),
+        Transform::from_scale(Vec3::new(0.085, 0.125, 0.085)),
+        Visibility::Hidden,
+        bevy::light::NotShadowCaster,
         Fvr04ProductionCreatureWorldLabel,
+        crate::terrain_lighting::player_guide_layer(),
     ));
 }
 
@@ -4645,7 +4696,7 @@ fn spawn_fvr05_production_ux_ui(app: &mut App) {
 }
 
 const V0_PLAYER_CONTROL_HINTS: &str =
-    "Click Select | Hold Carry | Wheel Zoom | Edges Pan | E Food | C Touch | J Play | K Praise | Enter Speak | Space Pause | F1 Help";
+    "Click Select | Hold Carry | Tab Next | N Urgent | Wheel Zoom | Edges Pan | E Food | C Pet | J Play | K Praise | V Scold | B Slap | Enter Speak | Space Pause | F1 Help";
 
 fn spawn_v0_player_experience_ui(app: &mut App) {
     status_hud::spawn(app.world_mut());
@@ -4687,7 +4738,7 @@ fn sync_v0_player_control_strip(
     if !ux.is_changed() && !authority_changed {
         return;
     }
-    if !ux.show_help && !ux.debug_mode {
+    if !ux.debug_mode {
         for (_, mut visibility, _) in &mut strips {
             if *visibility != Visibility::Hidden {
                 *visibility = Visibility::Hidden;
@@ -4696,7 +4747,7 @@ fn sync_v0_player_control_strip(
         return;
     }
     let mut text = if ux.show_help {
-        "F1 Close help | Space Pause | 1 1x | 2 Max | 3 Headless max (closes window) | S Save | L Load\nClick Select | E Food on ground | G Move food | C Gentle touch | J Offer play | K Praise reward\nEnter Speak | Y Lineage | Arrows/Edges Pan | Home Find creature | F Follow | PgUp/PgDn Next creature | R Reset view\nF6 Speech text | F7 Narration | F8 Translation | F3 Debug".to_string()
+        "F1 Close help | Space Pause | 1 1x | 2 Max | 3 Headless max (closes window) | S Save | L Load\nClick Select | E Food on ground | G Move food | C Pet | J Offer play | K Praise reward | V Scold | B Slap\nEnter Speak | Y Lineage | Arrows/Edges Pan | Home Find creature | F Follow | Tab/Shift+Tab or PgUp/PgDn Next creature | N Urgent | R Reset view\nF6 Speech text | F7 Narration | F8 Translation | F3 Debug".to_string()
     } else {
         V0_PLAYER_CONTROL_HINTS.to_string()
     };
@@ -4714,10 +4765,12 @@ fn sync_v0_player_control_strip(
     } else if let Some(error) = ux.last_error.as_deref() {
         // Keep detailed errors and file paths in the debug panel.
         let message = match error {
-            "select a visible terrain tile first" => {
+            "select a visible terrain tile first"
+            | "invalid production voxel frontend launch: select a visible terrain tile first" => {
                 "Click a ground tile, then press E to place food."
             }
-            "select a living creature first" => {
+            "select a living creature first"
+            | "invalid production voxel frontend launch: select a living creature first" => {
                 "Click a creature, or press PgUp/PgDn, before giving care."
             }
             "GPU runtime unavailable" => "Care tools are unavailable. F3 has details.",
@@ -4753,21 +4806,31 @@ fn sync_v0_player_control_strip(
         text.push_str(message);
     } else {
         if ux.last_action == "Food placed" {
-            text.push_str("\nFood placed on the selected ground.");
+            text.push_str("\nFood placed.");
         } else if ux.last_action == "Food moved" {
-            text.push_str("\nFood moved to the selected ground.");
+            text.push_str("\nFood moved.");
         } else if ux.last_action == "Food move cancelled" {
             text.push_str("\nFood move cancelled.");
-        } else if ux.last_action.starts_with("Gentle touch offered") {
-            text.push_str("\nGentle touch queued for the selected creature.");
-        } else if ux.last_action.starts_with("Praise reward offered") {
-            text.push_str("\nPraise queued for the selected creature.");
+        } else if ux.last_action == care_dock::Action::Pet.queued_status() {
+            text.push_str("\nPet queued.");
+        } else if ux.last_action == care_dock::Action::Praise.queued_status() {
+            text.push_str("\nPraise queued.");
+        } else if ux.last_action == care_dock::Action::Scold.queued_status() {
+            text.push_str("\nScold queued.");
+        } else if ux.last_action == care_dock::Action::Slap.queued_status() {
+            text.push_str("\nSlap queued.");
         } else if ux.last_action.starts_with("Plaything offered") {
             text.push_str("\nPlaything offered. The creature can investigate or ignore it.");
         }
         if ux.settings.paused
-            && (ux.last_action.starts_with("Gentle touch offered")
-                || ux.last_action.starts_with("Praise reward offered"))
+            && [
+                care_dock::Action::Pet,
+                care_dock::Action::Praise,
+                care_dock::Action::Scold,
+                care_dock::Action::Slap,
+            ]
+            .into_iter()
+            .any(|action| ux.last_action == action.queued_status())
         {
             text.push_str(" Resume with Space to deliver the stimulus.");
         }
@@ -4907,6 +4970,7 @@ fn handle_fvr03_mouse_selection(
     mut hand: ResMut<god_hand::HandInteraction>,
     interactions: bevy::prelude::Query<&bevy::prelude::Interaction>,
     #[cfg(feature = "gpu-runtime")] conversation: Option<Res<ProductionConversationLineageUiState>>,
+    #[cfg(feature = "gpu-runtime")] runtime: Option<NonSend<ProductionGpuBrainRuntimeResource>>,
 ) {
     let blocked = interactions
         .iter()
@@ -4916,53 +4980,97 @@ fn handle_fvr03_mouse_selection(
         || conversation
             .as_ref()
             .is_some_and(|s| s.blocks_world_shortcuts());
-    let hovered = (|| {
+    let sample = (|| {
         let window = windows.single().ok()?;
-        if !window.focused || blocked {
+        if blocked {
             return None;
         }
-        let cursor_position = window.cursor_position()?;
         let (camera, camera_transform) = cameras.single().ok()?;
-        let ray = camera
-            .viewport_to_world(camera_transform, cursor_position)
-            .ok()?;
-        let position = if let Some(terrain) = highland.as_ref() {
-            let p = terrain.0.surface().ray_hit(
-                Vec3f::new(ray.origin.x, ray.origin.y, ray.origin.z),
-                Vec3f::new(ray.direction.x, ray.direction.y, ray.direction.z),
-                10000.0,
-            )?;
-            Vec3::new(p.x, p.y, p.z)
-        } else {
-            let distance = ray.intersect_plane(Vec3::ZERO, InfinitePlane3d::default())?;
-            ray.get_point(distance)
+        #[cfg(feature = "gpu-runtime")]
+        let chime = || {
+            runtime
+                .as_ref()
+                .and_then(|live| god_hand::chime_body_pick_id(live.runtime.world()))
         };
-        hand.ground = Some(position);
-        let tile = if highland.is_some() {
-            VoxelTileCoord::new(position.x.floor() as i32, position.z.floor() as i32)
-        } else {
-            scene.tile_from_world_position(position)?
-        };
-        let selected = if frame.is_some() {
-            // Live bodies are picked below from their current world positions.
-            // Launch-time tile indexes must not select a creature after it moves.
+        #[cfg(not(feature = "gpu-runtime"))]
+        let chime = || None;
+        sample_fvr03_world_pointer(
+            window,
+            camera,
+            camera_transform,
+            Some(&*scene),
+            highland.as_ref().map(|terrain| &terrain.0),
+            frame.as_ref().map(|frame| &frame.current),
+            &surface,
+            chime,
+        )
+    })();
+    publish_fvr03_world_pointer(
+        &mut hand,
+        &mut selection,
+        sample,
+        mouse.just_pressed(MouseButton::Left),
+    );
+}
+
+/// Resolve the existing view sample before applying any input or cursor state.
+/// A signed terrain and live frame are the authoritative route; the legacy
+/// grid scene remains the fallback when either is absent.
+#[allow(clippy::too_many_arguments)]
+fn sample_fvr03_world_pointer(
+    window: &Window,
+    camera: &Camera,
+    camera_transform: &GlobalTransform,
+    scene: Option<&Fvr03ProductionVoxelSceneResource>,
+    terrain: Option<&alife_world::WorldTerrain>,
+    frame: Option<&LiveBrainPresentationFrame>,
+    surface: &creature_grounding::RenderedTerrainSurface,
+    chime: impl FnOnce() -> Option<WorldEntityId>,
+) -> Option<(Vec3, StableVoxelObjectRef)> {
+    if !window.focused {
+        return None;
+    }
+    let ray = camera
+        .viewport_to_world(camera_transform, window.cursor_position()?)
+        .ok()?;
+    let position = if let Some(terrain) = terrain {
+        let hit = terrain.surface().ray_hit(
+            Vec3f::new(ray.origin.x, ray.origin.y, ray.origin.z),
+            Vec3f::new(ray.direction.x, ray.direction.y, ray.direction.z),
+            10000.0,
+        )?;
+        Vec3::new(hit.x, hit.y, hit.z)
+    } else {
+        let distance = ray.intersect_plane(Vec3::ZERO, InfinitePlane3d::default())?;
+        ray.get_point(distance)
+    };
+    let tile = if terrain.is_some() {
+        VoxelTileCoord::new(position.x.floor() as i32, position.z.floor() as i32)
+    } else {
+        scene?.tile_from_world_position(position)?
+    };
+    let selected = if frame.is_some() {
+        // Live bodies are picked below from their current world positions.
+        // Launch-time tile indexes must not select a creature after it moves.
+        StableVoxelObjectRef {
+            kind: StableVoxelRefKind::Tile,
+            stable_id: None,
+            chunk: VoxelChunkCoord::for_tile(16, tile),
+            tile: Some(tile),
+        }
+    } else {
+        scene?.selectable_ref_at_tile(tile)
+    };
+    // As before, survey exact Chime authority only after admitting view and ground.
+    let chime = chime();
+    let body = frame.and_then(|frame| {
+        pick_live_object_body_with_chime(frame, terrain.is_some(), surface, &ray, position, chime)
+    });
+    if let Some((_, id, kind, p)) = body {
+        let tile = VoxelTileCoord::new(p.x.floor() as i32, p.z.floor() as i32);
+        return Some((
+            position,
             StableVoxelObjectRef {
-                kind: StableVoxelRefKind::Tile,
-                stable_id: None,
-                chunk: VoxelChunkCoord::for_tile(16, tile),
-                tile: Some(tile),
-            }
-        } else {
-            scene.selectable_ref_at_tile(tile)
-        };
-        // Pick the actual elevated creature body, not the terrain tile behind
-        // its face. The same ray and positions work at every orthographic zoom.
-        let body = frame.as_ref().and_then(|frame| {
-            pick_live_object_body(&frame.current, highland.is_some(), &surface, &ray, position)
-        });
-        if let Some((_, id, kind, p)) = body {
-            let tile = VoxelTileCoord::new(p.x.floor() as i32, p.z.floor() as i32);
-            return Some(StableVoxelObjectRef {
                 kind: if kind == WorldObjectKind::Agent {
                     StableVoxelRefKind::Creature
                 } else {
@@ -4971,67 +5079,96 @@ fn handle_fvr03_mouse_selection(
                 stable_id: Some(id),
                 chunk: VoxelChunkCoord::for_tile(16, tile),
                 tile: Some(tile),
-            });
-        }
-        // Creature selection keeps priority at its ground tile. Food picking
-        // follows current canonical objects, rather than launch-time resources.
-        if selected.kind == StableVoxelRefKind::Creature {
-            return Some(selected);
-        }
-        let food = frame.as_ref().and_then(|frame| {
-            pick_live_food(&frame.current, highland.is_some(), &surface, &ray, position)
-        });
-        Some(food.map_or(selected, |(_, stable_id, ground)| {
-            let tile = VoxelTileCoord::new(ground.x.floor() as i32, ground.z.floor() as i32);
-            StableVoxelObjectRef {
-                kind: StableVoxelRefKind::Resource,
-                stable_id: Some(stable_id),
-                chunk: VoxelChunkCoord::for_tile(16, tile),
-                tile: Some(tile),
-            }
-        }))
-    })();
-    if hovered.is_none() {
-        hand.ground = None;
+            },
+        ));
     }
-    apply_fvr03_pointer_sample(
-        &mut selection,
-        hovered,
-        mouse.just_pressed(MouseButton::Left),
-    );
+    // Creature selection keeps priority at its ground tile. Food picking
+    // follows current canonical objects, rather than launch-time resources.
+    if selected.kind == StableVoxelRefKind::Creature {
+        return Some((position, selected));
+    }
+    let food =
+        frame.and_then(|frame| pick_live_food(frame, terrain.is_some(), surface, &ray, position));
+    let target = food.map_or(selected, |(_, stable_id, ground)| {
+        let tile = VoxelTileCoord::new(ground.x.floor() as i32, ground.z.floor() as i32);
+        StableVoxelObjectRef {
+            kind: StableVoxelRefKind::Resource,
+            stable_id: Some(stable_id),
+            chunk: VoxelChunkCoord::for_tile(16, tile),
+            tile: Some(tile),
+        }
+    });
+    Some((position, target))
+}
+
+fn publish_fvr03_world_pointer(
+    hand: &mut god_hand::HandInteraction,
+    selection: &mut Fvr03ProductionVoxelSelectionResource,
+    sample: Option<(Vec3, StableVoxelObjectRef)>,
+    select: bool,
+) {
+    hand.ground = sample.map(|(position, _)| position);
+    apply_fvr03_pointer_sample(selection, sample.map(|(_, hovered)| hovered), select);
 }
 
 // Keep the ray paths independently testable without creating a window or GPU.
+// Called only after the existing f32 proxy hit test admits a sphere. Rank its
+// first surface in wider precision, avoiding discriminant cancellation near a
+// tangent. A rounding-only hit retains its closest point instead of disappearing.
+fn admitted_pick_sphere_entry(ray: &bevy::math::Ray3d, center: Vec3, radius: f32) -> f64 {
+    let direction = (*ray.direction).as_dvec3();
+    let offset = center.as_dvec3() - ray.origin.as_dvec3();
+    let length_squared = direction.length_squared();
+    let middle = offset.dot(direction) / length_squared;
+    let perpendicular_squared = (offset - direction * middle).length_squared();
+    let radius = f64::from(radius);
+    let half_span = ((radius * radius - perpendicular_squared).max(0.0) / length_squared).sqrt();
+    (middle - half_span).max(0.0)
+}
+
+#[cfg(test)]
 fn pick_live_object_body(
     frame: &LiveBrainPresentationFrame,
     terrain_bound: bool,
     surface: &creature_grounding::RenderedTerrainSurface,
     ray: &bevy::math::Ray3d,
     ground_hit: Vec3,
-) -> Option<(f32, WorldEntityId, WorldObjectKind, Vec3)> {
+) -> Option<(f64, WorldEntityId, WorldObjectKind, Vec3)> {
+    pick_live_object_body_with_chime(frame, terrain_bound, surface, ray, ground_hit, None)
+}
+
+fn pick_live_object_body_with_chime(
+    frame: &LiveBrainPresentationFrame,
+    terrain_bound: bool,
+    surface: &creature_grounding::RenderedTerrainSurface,
+    ray: &bevy::math::Ray3d,
+    ground_hit: Vec3,
+    chime: Option<WorldEntityId>,
+) -> Option<(f64, WorldEntityId, WorldObjectKind, Vec3)> {
     frame
         .objects()
         .filter(|object| {
             !object.consumed
                 && object.carried_by.is_none()
-                && matches!(
+                && (matches!(
                     object.kind,
                     WorldObjectKind::Agent
                         | WorldObjectKind::Food
                         | WorldObjectKind::Ball
                         | WorldObjectKind::Token
-                )
+                ) || (object.kind == WorldObjectKind::ActivityToy && chime == Some(object.id)))
         })
         .filter_map(|object| {
             let position = world_position_for_render(object.position, terrain_bound);
+            let chime_shape = [(0.0, object.radius)];
             let (base, samples): (Vec3, &[(f32, f32)]) = match object.kind {
+                WorldObjectKind::ActivityToy => (
+                    live_food_projection::care_object_center(object, terrain_bound, surface),
+                    &chime_shape,
+                ),
                 WorldObjectKind::Agent => (position, &[(0.35, 0.40), (0.90, 0.48), (1.35, 0.38)]),
                 WorldObjectKind::Food | WorldObjectKind::Ball => (
-                    live_food_projection::care_object_center(
-                        object.position,
-                        terrain_bound,
-                        surface,
-                    ),
+                    live_food_projection::care_object_center(object, terrain_bound, surface),
                     &[(0.0, 0.42)],
                 ),
                 _ => (position, &[(0.30, 0.42)]),
@@ -5045,12 +5182,12 @@ fn pick_live_object_body(
                     (along >= 0.0
                         && along <= (ground_hit - ray.origin).length() + 0.5
                         && closest.distance_squared(center) <= radius * radius)
-                        .then_some(along)
+                        .then(|| admitted_pick_sphere_entry(ray, center, *radius))
                 })
-                .min_by(f32::total_cmp)?;
+                .min_by(f64::total_cmp)?;
             Some((nearest, object.id, object.kind, position))
         })
-        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .min_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.raw().cmp(&b.1.raw())))
 }
 
 fn pick_live_food(
@@ -5059,22 +5196,27 @@ fn pick_live_food(
     surface: &creature_grounding::RenderedTerrainSurface,
     ray: &bevy::math::Ray3d,
     ground_hit: Vec3,
-) -> Option<(f32, WorldEntityId, Vec3)> {
+) -> Option<(f64, WorldEntityId, Vec3)> {
     frame
         .objects()
         .filter(|object| {
             object.kind == WorldObjectKind::Food && !object.consumed && object.carried_by.is_none()
         })
         .filter_map(|object| {
-            let center =
-                live_food_projection::care_object_center(object.position, terrain_bound, surface);
+            let center = live_food_projection::care_object_center(object, terrain_bound, surface);
             let ground = Vec3::new(center.x, 0.0, center.z);
             let along = (center - ray.origin).dot(*ray.direction);
             let closest = ray.origin + *ray.direction * along;
             (along >= 0.0
                 && along <= (ground_hit - ray.origin).length() + 0.42
                 && closest.distance_squared(center) <= 0.42_f32.powi(2))
-            .then_some((along, object.id, ground))
+            .then(|| {
+                (
+                    admitted_pick_sphere_entry(ray, center, 0.42),
+                    object.id,
+                    ground,
+                )
+            })
         })
         .min_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.raw().cmp(&b.1.raw())))
 }
@@ -5427,21 +5569,37 @@ fn sync_fvr05_right_inspector_panel(
             .then_some((tick, position))
     });
     let body = match ux.settings.active_inspector_tab {
-        Fvr05ProductionInspectorTab::Creature => format!(
-            "{}\n\nPRESENTATION DETAIL\n{}",
-            fvr04_live_creature_inspector_text(
-                selection.selected,
-                &creatures,
-                live_state,
-                frame.as_deref(),
-            ),
-            selection
-                .selected
-                .and_then(|r| r.stable_id)
-                .and_then(|id| creatures.sample_for_stable_id(id))
-                .map(v0_selected_creature_text)
-                .unwrap_or_else(|| "unavailable".to_string()),
-        ),
+        Fvr05ProductionInspectorTab::Creature => {
+            let row = live_state.and_then(|_| {
+                frame
+                    .as_ref()?
+                    .current
+                    .organism(selection.selected?.stable_id?)
+            });
+            let care = row
+                .map(|r| &r.last_player_care)
+                .unwrap_or(&alife_world::PresentationEvidence::Unknown);
+            let history = row
+                .map(|r| &r.familiarity)
+                .unwrap_or(&alife_world::PresentationEvidence::Unknown);
+            format!(
+                "{}\n\nPRESENTATION DETAIL\n{}\n{}\n{}",
+                fvr04_live_creature_inspector_text(
+                    selection.selected,
+                    &creatures,
+                    live_state,
+                    frame.as_deref(),
+                ),
+                selection
+                    .selected
+                    .and_then(|r| r.stable_id)
+                    .and_then(|id| creatures.sample_for_stable_id(id))
+                    .map(v0_selected_creature_text)
+                    .unwrap_or_else(|| "unavailable".to_string()),
+                status_hud::debug_care_line(care),
+                status_hud::debug_familiarity_line(history)
+            )
+        }
         Fvr05ProductionInspectorTab::Tile => {
             scene.tile_panel_text(selection.selected.or(selection.hovered))
         }
@@ -5518,6 +5676,23 @@ fn sync_fvr05_footer_status_bar(
     }
 }
 
+fn camera_view_input_systems(
+) -> bevy::ecs::schedule::ScheduleConfigs<bevy::ecs::system::ScheduleSystem> {
+    (
+        handle_fvr03_camera_mode_input
+            .after(menu::handle_input)
+            .run_if(menu::world_input_allowed)
+            .run_if(care_dock::world_input_allowed),
+        // Consume scrolling before the reset so R wins without deferring wheel input.
+        camera_navigation::zoom_camera
+            .before(handle_fvr03_camera_mode_input)
+            .after(menu::handle_input)
+            .run_if(menu::world_input_allowed)
+            .run_if(care_dock::world_input_allowed),
+    )
+        .into_configs()
+}
+
 fn handle_fvr03_camera_mode_input(
     keyboard: Res<ButtonInput<KeyCode>>,
     mut cameras: bevy::prelude::Query<(
@@ -5545,10 +5720,87 @@ fn handle_fvr03_camera_mode_input(
             orthographic.scaling_mode = ScalingMode::FixedVertical {
                 viewport_height: extent,
             };
+            if keyboard.just_pressed(KeyCode::KeyR) {
+                orthographic.scale = 1.0;
+            }
         }
     }
 }
 
+fn creature_care_urgency_score(row: &WorldOrganismPresentationRow) -> Option<f32> {
+    if row.object.consumed || !row.lifecycle.is_alive() {
+        return None;
+    }
+    let normalized = |v: f32| (v.is_finite() && (0.0..=1.0).contains(&v)).then_some(v);
+    let h = &row.biochemistry.homeostasis;
+    let needs = [
+        normalized(h.drives.hunger),
+        normalized(row.biochemistry.body.energy).map(|e| 1.0 - e),
+        normalized(h.drives.fatigue),
+        normalized(h.drives.fear),
+        normalized(h.hormones.sleep_pressure),
+    ];
+    let mut warning_bonus = 0.0f32;
+    let mut max_need = 0.0f32;
+    let mut any_valid = false;
+    for need in needs.into_iter().flatten() {
+        any_valid = true;
+        if need >= 0.65 {
+            warning_bonus += 1.0 + (need - 0.65) * 2.0;
+        }
+        max_need = max_need.max(need);
+    }
+    let score = warning_bonus + max_need * 0.25;
+    any_valid.then_some(score)
+}
+
+fn most_urgent_creature_index(
+    creatures: &[StableVoxelObjectRef],
+    frame: Option<&LiveBrainPresentationFrame>,
+    current: Option<WorldEntityId>,
+) -> Option<usize> {
+    let frame = frame?;
+    let mut scored = creatures
+        .iter()
+        .enumerate()
+        .filter_map(|(index, creature)| {
+            let id = creature.stable_id?;
+            let score = frame.organism(id).and_then(creature_care_urgency_score)?;
+            Some((index, id, score))
+        })
+        .collect::<Vec<_>>();
+    if scored.is_empty() {
+        return None;
+    }
+    let warnings = scored
+        .iter()
+        .copied()
+        .filter(|(_, _, score)| *score >= 1.0)
+        .collect::<Vec<_>>();
+    if warnings.len() >= 2 {
+        if let Some(pos) = current.and_then(|id| warnings.iter().position(|(_, wid, _)| *wid == id))
+        {
+            return Some(warnings[(pos + 1) % warnings.len()].0);
+        }
+    }
+    scored.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    let top_score = scored[0].2;
+    if let Some(current_id) = current {
+        if let Some((index, _, _)) = scored
+            .iter()
+            .copied()
+            .find(|(_, id, score)| *id != current_id && (top_score - *score) <= 1e-4)
+        {
+            return Some(index);
+        }
+    }
+    Some(scored[0].0)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Bevy injects independent ECS system parameters."
+)]
 fn handle_fvr04_camera_follow_input(
     keyboard: Res<ButtonInput<KeyCode>>,
     mut selection: ResMut<Fvr03ProductionVoxelSelectionResource>,
@@ -5557,6 +5809,8 @@ fn handle_fvr04_camera_follow_input(
         &ProductionCreatureAssemblyRoot,
         &Fvr03ProductionVoxelCreatureMarker,
     )>,
+    ux: Option<Res<Fvr05ProductionUxStateResource>>,
+    frame: Option<Res<LiveBrainPresentationFrameResource>>,
     #[cfg(feature = "gpu-runtime")] conversation: Option<
         Res<crate::ProductionConversationLineageUiState>,
     >,
@@ -5568,18 +5822,25 @@ fn handle_fvr04_camera_follow_input(
     {
         return;
     }
-    let previous = keyboard.just_pressed(KeyCode::PageUp);
-    let next = keyboard.just_pressed(KeyCode::PageDown);
+    let player_mode = ux.as_ref().is_none_or(|state| !state.debug_mode);
+    let shift = keyboard.pressed(KeyCode::ShiftLeft) || keyboard.pressed(KeyCode::ShiftRight);
+    let tab_cycle = player_mode && keyboard.just_pressed(KeyCode::Tab);
+    let previous = keyboard.just_pressed(KeyCode::PageUp) || (tab_cycle && shift);
+    let next = keyboard.just_pressed(KeyCode::PageDown) || (tab_cycle && !shift);
+    let urgent = player_mode && keyboard.just_pressed(KeyCode::KeyN);
     let recover = keyboard.just_pressed(KeyCode::Home);
-    if !previous && !next && !recover && !keyboard.just_pressed(KeyCode::KeyF) {
+    if !previous && !next && !urgent && !recover && !keyboard.just_pressed(KeyCode::KeyF) {
         return;
     }
-    let mut selected_creature = selection.selected.and_then(|selection| {
-        (selection.kind == StableVoxelRefKind::Creature)
-            .then_some(selection.stable_id)
-            .flatten()
-    });
-    if previous || next || recover || selected_creature.is_none() {
+    let mut selected_creature = selection
+        .selected
+        .and_then(|selection| {
+            (selection.kind == StableVoxelRefKind::Creature)
+                .then_some(selection.stable_id)
+                .flatten()
+        })
+        .or(follow.target_stable_id);
+    if previous || next || urgent || recover || selected_creature.is_none() {
         let mut creatures = roots
             .iter()
             .map(|(root, marker)| StableVoxelObjectRef {
@@ -5590,17 +5851,33 @@ fn handle_fvr04_camera_follow_input(
             })
             .collect::<Vec<_>>();
         creatures.sort_unstable_by_key(|creature| creature.stable_id.map(WorldEntityId::raw));
+        if urgent && creatures.is_empty() {
+            return;
+        }
         if !creatures.is_empty() {
             let current = creatures
                 .iter()
                 .position(|creature| creature.stable_id == selected_creature);
-            let index = match current {
+            let urgent_index = if urgent {
+                most_urgent_creature_index(
+                    &creatures,
+                    frame.as_deref().map(|frame| &frame.current),
+                    selected_creature,
+                )
+            } else {
+                None
+            };
+            // Urgency requires authoritative evidence; it is not a synonym for Home.
+            if urgent && urgent_index.is_none() {
+                return;
+            }
+            let index = urgent_index.unwrap_or_else(|| match current {
                 Some(index) if previous => (index + creatures.len() - 1) % creatures.len(),
                 Some(index) if next => (index + 1) % creatures.len(),
                 Some(index) => index,
                 None if previous => creatures.len() - 1,
                 None => 0,
-            };
+            });
             selection.selected = Some(creatures[index]);
             selected_creature = creatures[index].stable_id;
         }
@@ -5608,6 +5885,7 @@ fn handle_fvr04_camera_follow_input(
     if let Some(stable_id) = selected_creature {
         follow.enabled = previous
             || next
+            || urgent
             || recover
             || follow.target_stable_id != Some(stable_id)
             || !follow.enabled;
@@ -5618,46 +5896,81 @@ fn handle_fvr04_camera_follow_input(
     }
 }
 
+/// Approaching a followed individual moves from the field camera into an eye-level
+/// three-quarter portrait. The heading is latched on entry so a head turn is an
+/// expression, not a camera cut. Normal field framing is unchanged at all profiles.
+fn encounter_camera(field: Transform, body: Vec3, yaw: f32, amount: f32) -> Transform {
+    let t = amount.clamp(0.0, 1.0);
+    if t == 0.0 {
+        return field;
+    }
+    let t = t * t * (3.0 - 2.0 * t);
+    let focus = body + Vec3::Y * 0.70;
+    let angle = yaw + 0.43;
+    let portrait = Transform::from_translation(focus + Vec3::new(angle.cos(), 0.42, angle.sin()))
+        .looking_at(focus, Vec3::Y);
+    let rotation = field.rotation.slerp(portrait.rotation, t);
+    Transform {
+        translation: focus + rotation * Vec3::Z * field.translation.distance(focus),
+        rotation,
+        ..field
+    }
+}
+
 fn sync_fvr04_camera_follow(
     scene: Res<Fvr03ProductionVoxelSceneResource>,
     follow: Res<Fvr04ProductionCreatureFollowResource>,
+    frame: Option<Res<LiveBrainPresentationFrameResource>>,
     entity_map: Res<BevyEntityMap>,
     roots: bevy::prelude::Query<
         (&ProductionCreatureAssemblyRoot, &Transform),
         Without<Fvr03ProductionVoxelCamera>,
     >,
     mut cameras: bevy::prelude::Query<
-        (&mut Transform, &Fvr03ProductionVoxelCamera),
+        (
+            &mut Transform,
+            &Fvr03ProductionVoxelCamera,
+            Option<&Projection>,
+        ),
         Without<ProductionCreatureAssemblyRoot>,
     >,
+    mut portrait: Local<Option<(WorldEntityId, f32)>>,
 ) {
-    if !follow.enabled {
-        return;
-    }
-    let Some(target) = follow.target_stable_id else {
+    let Some(id) = follow.target_stable_id.filter(|_| follow.enabled) else {
+        *portrait = None;
         return;
     };
-    let Some(position) = entity_map
-        .bevy_entity(target)
-        .and_then(|entity| roots.get(entity).ok())
-        .filter(|(root, _)| root.stable_id == target)
-        .map(|(_, transform)| transform.translation)
+    let Some(body) = entity_map
+        .bevy_entity(id)
+        .and_then(|e| roots.get(e).ok())
+        .filter(|(root, _)| root.stable_id == id)
+        .map(|(_, pose)| pose.translation)
     else {
+        *portrait = None;
         return;
     };
-    let target = position;
     let extent = production_camera_extent(scene.profile_id);
-    for (mut transform, camera) in &mut cameras {
-        let next_transform = production_follow_camera_transform(camera.mode, extent, target);
-        if *transform != next_transform {
-            *transform = next_transform;
+    for (mut transform, camera, projection) in &mut cameras {
+        let height = projection.map_or(extent, island::view_height);
+        let amount = (camera_navigation::FIELD_HEIGHT - height)
+            / (camera_navigation::FIELD_HEIGHT - camera_navigation::ENCOUNTER_HEIGHT);
+        let field = production_follow_camera_transform(camera.mode, extent, body);
+        if amount <= 0.0 {
+            *portrait = None;
+        } else if portrait.is_none_or(|(shown, _)| shown != id) {
+            *portrait = frame
+                .as_deref()
+                .and_then(|f| f.current.object(id))
+                .filter(|o| o.kind == WorldObjectKind::Agent && !o.consumed)
+                .map(|o| (id, o.body_yaw));
         }
+        let next = portrait.map_or(field, |(_, yaw)| encounter_camera(field, body, yaw, amount));
+        transform.set_if_neq(next);
     }
 }
 
 fn sync_fvr04_creature_label(
     selection: Res<Fvr03ProductionVoxelSelectionResource>,
-    creatures: Res<Fvr04ProductionCreatureSceneResource>,
     frame: Option<Res<LiveBrainPresentationFrameResource>>,
     entity_map: Res<BevyEntityMap>,
     roots: bevy::prelude::Query<
@@ -5668,86 +5981,36 @@ fn sync_fvr04_creature_label(
         ),
         Without<Fvr04ProductionCreatureWorldLabel>,
     >,
-    mut labels: bevy::prelude::Query<
-        (&mut Text2d, &mut Transform, &mut Visibility),
+    mut lanterns: bevy::prelude::Query<
+        (&mut Transform, &mut Visibility),
         With<Fvr04ProductionCreatureWorldLabel>,
     >,
 ) {
-    let refresh_text = selection.is_changed() || creatures.is_changed();
-    let target = selection
+    let live_position = |target: StableVoxelObjectRef| {
+        let id = target
+            .stable_id
+            .filter(|_| target.kind == StableVoxelRefKind::Creature)?;
+        let object = frame.as_ref()?.current.object(id)?;
+        let (root, visual, pose) = roots.get(entity_map.bevy_entity(id)?).ok()?;
+        (object.kind == WorldObjectKind::Agent
+            && !object.consumed
+            && object.organism_id == Some(visual.organism_id)
+            && root.stable_id == id
+            && visual.stable_id == id)
+            .then_some(pose.translation + Vec3::Y * 1.55)
+    };
+    let position = selection
         .hovered
-        .filter(|hovered| hovered.kind == StableVoxelRefKind::Creature)
-        .or_else(|| {
-            selection
-                .selected
-                .filter(|selected| selected.kind == StableVoxelRefKind::Creature)
-        });
-    let Some(target) = target else {
-        for (_, _, mut visibility) in &mut labels {
-            if *visibility != Visibility::Hidden {
-                *visibility = Visibility::Hidden;
+        .and_then(live_position)
+        .or_else(|| selection.selected.and_then(live_position));
+    for (mut transform, mut visibility) in &mut lanterns {
+        if let Some(position) = position {
+            if transform.translation != position {
+                transform.translation = position;
             }
-        }
-        return;
-    };
-    let Some(stable_id) = target.stable_id else {
-        for (_, _, mut visibility) in &mut labels {
-            if *visibility != Visibility::Hidden {
-                *visibility = Visibility::Hidden;
-            }
-        }
-        return;
-    };
-    let Some(sample) = creatures.sample_for_stable_id(stable_id) else {
-        for (_, _, mut visibility) in &mut labels {
-            if *visibility != Visibility::Hidden {
-                *visibility = Visibility::Hidden;
-            }
-        }
-        return;
-    };
-    let Some((_, _, position)) = entity_map
-        .bevy_entity(stable_id)
-        .and_then(|entity| roots.get(entity).ok())
-        .filter(|(root, visual, _)| {
-            let Some(frame) = frame.as_deref() else {
-                return false;
-            };
-            let Some(object) = frame.current.object(stable_id) else {
-                return false;
-            };
-            object.kind == WorldObjectKind::Agent
-                && object.organism_id == Some(visual.organism_id)
-                && root.stable_id == stable_id
-                && visual.stable_id == stable_id
-                && root.stable_id == visual.stable_id
-        })
-    else {
-        for (_, _, mut visibility) in &mut labels {
-            if *visibility != Visibility::Hidden {
-                *visibility = Visibility::Hidden;
-            }
-        }
-        return;
-    };
-    let label_text = refresh_text.then(|| {
-        format!(
-            "{}\n{}  |  {}",
-            v0_player_creature_name(&sample.display_label, sample.stable_id.raw()),
-            sample.animation.label(),
-            sample.expression.label()
-        )
-    });
-    for (mut text, mut transform, mut visibility) in &mut labels {
-        if let Some(label_text) = &label_text {
-            text.0.clone_from(label_text);
-        }
-        let next_translation = position.translation + Vec3::Y * 1.55;
-        if transform.translation != next_translation {
-            transform.translation = next_translation;
-        }
-        if *visibility != Visibility::Visible {
-            *visibility = Visibility::Visible;
+            visibility.set_if_neq(Visibility::Visible);
+        } else {
+            visibility.set_if_neq(Visibility::Hidden);
         }
     }
 }
@@ -6444,6 +6707,28 @@ mod tests {
 
     #[cfg(feature = "gpu-runtime")]
     #[test]
+    fn encounter_zoom_preserves_the_field_pose_and_keeps_the_face_framed() {
+        let body = Vec3::new(83.0, 7.0, 250.0);
+        let field =
+            production_follow_camera_transform(Fvr03ProductionVoxelCameraMode::Orbit, 9.8, body);
+        assert_eq!(encounter_camera(field, body, 1.5, 0.), field);
+        for fraction in [0.1, 0.5, 1.] {
+            let camera = encounter_camera(field, body, 1.5, fraction);
+            let focus = body + Vec3::Y * 0.70;
+            assert!(camera.translation.y > focus.y);
+            assert!(
+                (camera.translation.distance(focus) - field.translation.distance(focus)).abs()
+                    < 1e-4
+            );
+            assert!(
+                camera
+                    .forward()
+                    .dot((focus - camera.translation).normalize())
+                    > 0.999
+            );
+        }
+    }
+    #[test]
     fn care_feedback_requires_confirmed_consequences() {
         use alife_core::{
             BrainCapacityClass, CreatureGenome, FoundationGeneticIdentity, PhysicalContactKind,
@@ -6790,6 +7075,25 @@ mod tests {
             ));
         }
         app.add_systems(Update, handle_fvr04_camera_follow_input);
+        // Rendered roots are not evidence of urgent needs. N must not choose
+        // an arbitrary first creature while the authoritative frame is absent.
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::KeyN);
+        app.world_mut().run_schedule(Update);
+        assert!(app
+            .world()
+            .resource::<Fvr03ProductionVoxelSelectionResource>()
+            .selected
+            .is_none());
+        let follow = app
+            .world()
+            .resource::<Fvr04ProductionCreatureFollowResource>();
+        assert!(!follow.enabled);
+        assert_eq!(follow.target_stable_id, None);
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .reset_all();
         for (key, expected) in [
             (KeyCode::Home, 1),
             (KeyCode::PageDown, 2),
@@ -7297,6 +7601,202 @@ mod tests {
             .expect("projection fixture frame must be valid")
     }
 
+    #[cfg(feature = "qualia-village-review")]
+    #[test]
+    fn opted_in_chime_body_uses_the_same_ranked_ray_as_foreground_bodies() {
+        // All controls below are one named test, preserving the six-case App gate.
+        signed_settled_chime_depth_control(ChimeRaySide::Near);
+        signed_settled_chime_depth_control(ChimeRaySide::Behind);
+        signed_settled_chime_depth_control(ChimeRaySide::NearButOutsideTheRay);
+        signed_raised_chime_rejects_ungrounded_fixture_intent();
+    }
+
+    #[cfg(feature = "qualia-village-review")]
+    #[derive(Clone, Copy)]
+    enum ChimeRaySide {
+        Near,
+        Behind,
+        NearButOutsideTheRay,
+    }
+
+    #[cfg(feature = "qualia-village-review")]
+    fn chime_ray_case_surface() -> (
+        alife_world::HeadlessWorld,
+        alife_world::WorldTerrain,
+        creature_grounding::RenderedTerrainSurface,
+        Vec3f,
+    ) {
+        let mut world = alife_world::HeadlessWorld::new(1643);
+        world.enable_island_for_new_game().unwrap();
+        let terrain = world.terrain().unwrap().clone();
+        let mut surface = creature_grounding::RenderedTerrainSurface::from_meshes(
+            std::iter::empty::<&Mesh>(),
+            1.0,
+        );
+        surface.set_surface(Some(terrain.surface().clone()));
+        let (x, z) = (80.0, 251.5);
+        let y = terrain.surface().height(x, z).unwrap();
+        (world, terrain, surface, Vec3f::new(x, y, z))
+    }
+
+    #[cfg(feature = "qualia-village-review")]
+    fn signed_settled_chime_depth_control(side: ChimeRaySide) {
+        let (mut world, terrain, surface, ground) = chime_ray_case_surface();
+        let chime = world
+            .spawn_toy("player-activity-toy", ground, false)
+            .unwrap();
+        let table =
+            live_food_projection::care_object_center(world.entity(chime).unwrap(), true, &surface);
+        let camera =
+            production_follow_camera_transform(Fvr03ProductionVoxelCameraMode::Orbit, 9.8, table);
+        let direction = bevy::math::Dir3::new(camera.rotation * Vec3::NEG_Z).unwrap();
+        let forward = *direction;
+        let toward_eye = Vec3::new(-forward.x, 0.0, -forward.z).normalize();
+        let eye_side = if matches!(side, ChimeRaySide::Behind) {
+            -1.0
+        } else {
+            1.0
+        };
+        let seat = table + toward_eye * (eye_side * 1.12);
+        let ball = world
+            .spawn_toy(
+                "signed-depth-control-ball",
+                Vec3f::new(seat.x, 0.0, seat.z),
+                true,
+            )
+            .unwrap();
+        let ball_position = world.entity(ball).unwrap().position;
+        assert_eq!(
+            ball_position.y,
+            terrain.surface().height(seat.x, seat.z).unwrap()
+        );
+        assert_ne!(ball, chime);
+        // Keep the stock eye orientation. Translating the ray along itself
+        // gives a local orthographic segment through both actual proxy volumes.
+        let peer =
+            live_food_projection::care_object_center(world.entity(ball).unwrap(), true, &surface);
+        let through = (table + peer) * 0.5 + Vec3::Y * 0.06;
+        let origin = through - forward * 6.0;
+        let ray = bevy::math::Ray3d::new(origin, direction);
+        let hit = terrain
+            .surface()
+            .ray_hit(
+                Vec3f::new(origin.x, origin.y, origin.z),
+                Vec3f::new(forward.x, forward.y, forward.z),
+                20.0,
+            )
+            .unwrap();
+        let aim = Vec3::new(hit.x, hit.y, hit.z);
+        let miss = matches!(side, ChimeRaySide::NearButOutsideTheRay);
+        if miss {
+            // Move the same legitimate grounded Ball across, not behind, this ray.
+            let across = Vec3::new(-toward_eye.z, 0.0, toward_eye.x);
+            let sideways = seat + across * 0.82;
+            world
+                .editor_move_object(ball, Vec3f::new(sideways.x, 0.0, sideways.z))
+                .unwrap();
+            let p = live_food_projection::care_object_center(
+                world.entity(ball).unwrap(),
+                true,
+                &surface,
+            );
+            assert!((p - origin).dot(forward) < (table - origin).dot(forward));
+        }
+        assert_eq!(
+            god_hand::chime_body_pick_id(&world),
+            Some(chime),
+            "settled Chime is genuinely pickable"
+        );
+        let pick = |only, cap| {
+            let mut originals = world.object_snapshots();
+            if let Some(id) = only {
+                originals.retain(|o| o.id == id);
+            }
+            let frame =
+                LiveBrainPresentationFrame::try_new(Vec::new(), world.tick(), originals).unwrap();
+            pick_live_object_body_with_chime(&frame, true, &surface, &ray, aim, cap)
+        };
+        let table_entry = pick(Some(chime), Some(chime)).unwrap().0;
+        if miss {
+            assert!(
+                pick(Some(ball), None).is_none(),
+                "nearer center alone is not a ray hit"
+            );
+            assert_eq!(pick(None, Some(chime)).unwrap().1, chime);
+            assert!(pick(None, None).is_none());
+        } else {
+            // Each body must independently hit the *same* ray before comparing
+            // them. Do not accidentally pass with a clipped or missing control.
+            let peer_entry = pick(Some(ball), None).unwrap().0;
+            if matches!(side, ChimeRaySide::Near) {
+                assert!(peer_entry + 0.45 < table_entry, "actual foreground entry");
+                assert_eq!(
+                    pick(None, Some(chime)).unwrap().1,
+                    ball,
+                    "normal first depth wins"
+                );
+            } else {
+                assert!(table_entry + 0.45 < peer_entry, "Ball is genuinely behind");
+                assert_eq!(pick(None, Some(chime)).unwrap().1, chime);
+            }
+            assert_eq!(
+                pick(None, None).unwrap().1,
+                ball,
+                "without exact capability only Ball participates"
+            );
+        }
+    }
+
+    #[cfg(feature = "qualia-village-review")]
+    fn signed_raised_chime_rejects_ungrounded_fixture_intent() {
+        let (mut world, terrain, surface, ground) = chime_ray_case_surface();
+        let chime = world
+            .spawn_toy("player-activity-toy", ground, false)
+            .unwrap();
+        world.begin_player_hold(chime).unwrap();
+        let (x, y, z) = (ground.x, ground.y, ground.z);
+        // The supplied Y is intentionally *not* a World placement. A terrain
+        // spawn grounds ordinary Ball; only the one authoritative Hand holds a body.
+        let ball = world
+            .spawn_toy("former-false-foreground", Vec3f::new(x, y + 2.8, z), true)
+            .unwrap();
+        assert_eq!(world.entity(ball).unwrap().position, ground);
+        let lifted = world.entity(chime).unwrap().position;
+        assert!((lifted.y - y - 1.3).abs() < 0.001);
+        let ray = bevy::math::Ray3d::new(Vec3::new(x, y + 5.0, z), bevy::math::Dir3::NEG_Y);
+        let hit = terrain
+            .surface()
+            .ray_hit(Vec3f::new(x, y + 5.0, z), Vec3f::new(0.0, -1.0, 0.0), 10.0)
+            .unwrap();
+        let aim = Vec3::new(hit.x, hit.y, hit.z);
+        let exact = god_hand::chime_body_pick_id(&world);
+        assert_eq!(exact, Some(chime));
+        let wrong = Some(WorldEntityId(ball.raw() + 33));
+        let mut chime_only = world.object_snapshots();
+        chime_only.retain(|o| o.id == chime);
+        let isolated =
+            LiveBrainPresentationFrame::try_new(Vec::new(), world.tick(), chime_only).unwrap();
+        assert!(
+            pick_live_object_body_with_chime(&isolated, true, &surface, &ray, aim, None).is_none()
+        );
+        assert!(
+            pick_live_object_body_with_chime(&isolated, true, &surface, &ray, aim, wrong).is_none()
+        );
+        let real =
+            LiveBrainPresentationFrame::try_new(Vec::new(), world.tick(), world.object_snapshots())
+                .unwrap();
+        let pick =
+            |cap| pick_live_object_body_with_chime(&real, true, &surface, &ray, aim, cap).unwrap();
+        let (chime_depth, raised_id, _, _) = pick(exact);
+        let (ball_depth, ground_id, _, _) = pick(None);
+        assert_eq!((raised_id, ground_id), (chime, ball));
+        assert_eq!(pick(wrong).1, ball);
+        assert!(
+            chime_depth + 1.0 < ball_depth,
+            "grounded Ball is actually behind the held Chime"
+        );
+    }
+
     #[test]
     fn authoritative_projection_preserves_fractional_xz_motion_and_root_state() {
         let stable_id = WorldEntityId(41);
@@ -7393,5 +7893,170 @@ mod tests {
             &non_agent_frame,
         ));
         assert_eq!(non_agent_transform, original);
+    }
+    #[test]
+    fn tab_and_shift_tab_cycle_creatures_and_key_n_jumps_to_urgent_needs() {
+        use alife_core::{
+            BiochemistryState, BrainCapacityClass, CreatureGenome, FoundationGeneticIdentity,
+        };
+        use alife_world::WorldOrganismRecord;
+
+        let mut world = HeadlessScenarioBuilder::new(33)
+            .agent("calm", OrganismId(1), Vec3f::ZERO)
+            .agent("hungry", OrganismId(2), Vec3f::new(4.0, 0.0, 0.0))
+            .agent("tired", OrganismId(3), Vec3f::new(8.0, 0.0, 0.0))
+            .build()
+            .unwrap();
+        let calm_id = world.entity_id("calm").unwrap();
+        let hungry_id = world.entity_id("hungry").unwrap();
+        let tired_id = world.entity_id("tired").unwrap();
+
+        let genome = CreatureGenome::early_mammal_founder(
+            33,
+            FoundationGeneticIdentity::new(10, 1, 7, BrainCapacityClass::N512_ID).unwrap(),
+        )
+        .unwrap();
+        let phenotype = genome.express().unwrap();
+
+        for (label, org_id, hunger, fatigue, energy) in [
+            ("calm", OrganismId(1), 0.1, 0.1, 0.9),
+            ("hungry", OrganismId(2), 0.92, 0.2, 0.25),
+            ("tired", OrganismId(3), 0.2, 0.80, 0.8),
+        ] {
+            let entity = world.entity_id(label).unwrap();
+            let mut chemistry =
+                BiochemistryState::new_with_age(&phenotype, Tick::ZERO, Tick::ZERO).unwrap();
+            chemistry.homeostasis.drives.hunger = hunger;
+            chemistry.homeostasis.drives.fatigue = fatigue;
+            chemistry.body.set_energy(energy).unwrap();
+            world
+                .register_organism_record(
+                    WorldOrganismRecord::new(
+                        org_id,
+                        entity,
+                        genome.clone(),
+                        phenotype.clone(),
+                        chemistry,
+                        Tick::ZERO,
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+        }
+
+        let frame = LiveBrainPresentationFrameResource::from_authoritative_world(&world).unwrap();
+        let refs: Vec<StableVoxelObjectRef> = [calm_id, hungry_id, tired_id]
+            .into_iter()
+            .map(|id| {
+                let tile = VoxelTileCoord::new(id.raw() as i32, 0);
+                StableVoxelObjectRef {
+                    kind: StableVoxelRefKind::Creature,
+                    stable_id: Some(id),
+                    chunk: VoxelChunkCoord::for_tile(16, tile),
+                    tile: Some(tile),
+                }
+            })
+            .collect();
+
+        assert_eq!(most_urgent_creature_index(&refs, None, Some(calm_id)), None);
+        assert_eq!(
+            most_urgent_creature_index(&[], Some(&frame.current), None),
+            None
+        );
+        let mut invalid = frame.current.organism(hungry_id).unwrap().clone();
+        invalid.object.consumed = true;
+        assert_eq!(creature_care_urgency_score(&invalid), None);
+        invalid.object.consumed = false;
+        invalid.biochemistry.homeostasis.drives.hunger = f32::NAN;
+        invalid.biochemistry.homeostasis.drives.fatigue = f32::NAN;
+        invalid.biochemistry.homeostasis.drives.fear = f32::NAN;
+        invalid.biochemistry.homeostasis.hormones.sleep_pressure = f32::NAN;
+        invalid.biochemistry.body.energy = f32::NAN;
+        assert_eq!(creature_care_urgency_score(&invalid), None);
+
+        // KeyN jumps from a comfortable creature to the most distressed one (`hungry`),
+        // then cycles across all warning-level creatures (`hungry` <-> `tired`).
+        assert_eq!(
+            most_urgent_creature_index(&refs, Some(&frame.current), Some(calm_id)),
+            Some(1)
+        );
+        assert_eq!(
+            most_urgent_creature_index(&refs, Some(&frame.current), Some(hungry_id)),
+            Some(2)
+        );
+        assert_eq!(
+            most_urgent_creature_index(&refs, Some(&frame.current), Some(tired_id)),
+            Some(1)
+        );
+
+        let mut app = App::new();
+        app.init_resource::<ButtonInput<KeyCode>>();
+        app.insert_resource(Fvr03ProductionVoxelSelectionResource {
+            selected: Some(refs[0]),
+            hovered: None,
+        });
+        app.insert_resource(Fvr04ProductionCreatureFollowResource {
+            enabled: false,
+            target_stable_id: Some(calm_id),
+        });
+        app.insert_resource(frame);
+        for (entity_id, org_id) in [(calm_id, 1), (hungry_id, 2), (tired_id, 3)] {
+            app.world_mut().spawn((
+                ProductionCreatureAssemblyRoot {
+                    stable_id: entity_id,
+                    organism_id: OrganismId(org_id),
+                    display_only: true,
+                },
+                Fvr03ProductionVoxelCreatureMarker {
+                    stable_id: entity_id,
+                    tile: VoxelTileCoord::new(entity_id.raw() as i32, 0),
+                },
+            ));
+        }
+        app.add_systems(Update, handle_fvr04_camera_follow_input);
+
+        // `KeyN` jumps to `hungry`.
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::KeyN);
+        app.world_mut().run_schedule(Update);
+        assert_eq!(
+            app.world()
+                .resource::<Fvr04ProductionCreatureFollowResource>()
+                .target_stable_id,
+            Some(hungry_id)
+        );
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .reset_all();
+
+        // `Tab` advances from `hungry` to `tired`.
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::Tab);
+        app.world_mut().run_schedule(Update);
+        assert_eq!(
+            app.world()
+                .resource::<Fvr04ProductionCreatureFollowResource>()
+                .target_stable_id,
+            Some(tired_id)
+        );
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .reset_all();
+
+        // `Shift+Tab` cycles back from `tired` to `hungry`.
+        {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.press(KeyCode::ShiftLeft);
+            keys.press(KeyCode::Tab);
+        }
+        app.world_mut().run_schedule(Update);
+        assert_eq!(
+            app.world()
+                .resource::<Fvr04ProductionCreatureFollowResource>()
+                .target_stable_id,
+            Some(hungry_id)
+        );
     }
 }

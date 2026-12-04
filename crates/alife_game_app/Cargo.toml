@@ -2,7 +2,7 @@
 name = "alife_game_app"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+publish.workspace = true
 repository.workspace = true
 
 [[bin]]
@@ -45,6 +45,11 @@ name = "qualify_critic_residual"
 path = "src/bin/qualify_critic_residual.rs"
 required-features = ["foundation-training"]
 
+[[bin]]
+name = "evaluate_saved_life_retention"
+path = "src/bin/evaluate_saved_life_retention.rs"
+required-features = ["foundation-training"]
+
 [[example]]
 name = "inspect_saved_policy"
 required-features = ["foundation-training"]
@@ -64,6 +69,7 @@ blake3.workspace = true
 bincode.workspace = true
 bytemuck = { workspace = true, optional = true }
 bevy = { workspace = true, optional = true }
+bevy_anti_alias = { version = "=0.18.1", default-features = false, optional = true }
 bevy_hanabi = { version = "=0.18.0", default-features = false, optional = true }
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 serde.workspace = true
@@ -83,12 +89,15 @@ windows-sys = { version = "0.61.2", features = [
 
 [features]
 default = []
+# Explicit engineering/review launch; not implied by production-voxel-frontend.
+qualia-village-review = ["alife_world/qualia-village-review"]
 bevy-app = [
     "dep:accesskit",
     "dep:bevy",
     "bevy/default_app",
     "bevy/default_platform",
     "bevy/bevy_core_pipeline",
+    "dep:bevy_anti_alias",
     "bevy/bevy_render",
     "bevy/bevy_pbr",
     "bevy/bevy_gltf",

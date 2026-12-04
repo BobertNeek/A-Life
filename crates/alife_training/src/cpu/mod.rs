@@ -2,14 +2,24 @@
 //! The collector owns organism biology and outcomes; the trainer owns genetic
 //! parameters, Adam state and detached replay. CPU execution is opt-in.
 
+#[cfg(feature = "experimental-decision-context")]
+pub mod decision_context;
+
 mod activity;
+#[cfg(test)]
+mod candidate_opportunity_coverage_tests;
 mod cohort;
 mod collector_output;
 mod collector_shard;
 mod continuation;
 mod cooperative_round;
 mod cooperative_source;
+mod fresh_founder;
 mod host;
+mod memory_binding;
+#[cfg(test)]
+mod memory_bound_row_tests;
+pub use memory_binding::{CpuMemoryReadoutReceiptV1, FrozenMemoryReadoutConstructionV1};
 mod input;
 mod objective;
 mod organism;
@@ -24,6 +34,7 @@ pub use collector_shard::*;
 pub use continuation::*;
 pub use cooperative_round::*;
 pub use cooperative_source::*;
+pub use fresh_founder::{initialize_cpu_untrained_founder, CPU_UNTRAINED_FOUNDER_MODE};
 pub use host::*;
 pub use input::*;
 pub use objective::*;
@@ -56,6 +67,16 @@ pub struct CpuHardwareReceipt {
     pub backend: &'static str,
     pub architecture: &'static str,
     pub logical_parallelism: usize,
+}
+
+/// Process-local CPU replay scheduling; never changes graph or checkpoint identity.
+/// New/from-checkpoint trainers use Reference until the caller opts in. In-place
+/// checkpoint restore retains the process-local choice; no mode enters the save.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum CpuReplayExecution {
+    #[default]
+    Reference,
+    CadenceCsr,
 }
 
 /// Offline founder policy/optimizer. Cloning an organism never clones this.
@@ -125,6 +146,58 @@ impl CpuFoundationTrainer {
         Ok(result)
     }
 
+    /// Manual experimenter readout calibration, not an optimizer/learning step or
+    /// genetic migration. Only requested decoder weight bits change; inherited
+    /// source identity, all Adam state and process-local replay execution remain.
+    pub fn calibrated_readout_copy(&self, edits: &[(u32, f32)]) -> Result<Self, TrainingError> {
+        if edits.is_empty() {
+            return Err(invalid());
+        }
+        let mut checkpoint = self.checkpoint();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut changed = false;
+        for &(coordinate, weight) in edits {
+            let index = coordinate as usize;
+            if !weight.is_finite()
+                || !seen.insert(coordinate)
+                || !readout_calibration_coordinate(&self.phenotype, index)
+            {
+                return Err(invalid());
+            }
+            changed |= checkpoint.weights[index].to_bits() != weight.to_bits();
+            checkpoint.weights[index] = weight;
+        }
+        if !changed {
+            return Err(invalid());
+        }
+        let mut calibrated = Self::from_checkpoint(
+            self.phenotype.clone(),
+            self.source_foundation.clone(),
+            checkpoint,
+        )?;
+        calibrated.set_replay_execution(self.replay_execution());
+        Ok(calibrated)
+    }
+
+    /// Live organism eligibility: manual calibration is restricted to the three
+    /// readout heads. Recurrent and every other coordinate stay genetic-bitexact.
+    /// The host separately binds the exact policy by founder_weight_digest.
+    fn live_readout_policy_is_valid(&self) -> bool {
+        self.weights().len() == self.phenotype.synapses().len()
+            && self
+                .weights()
+                .iter()
+                .zip(self.phenotype.synapses())
+                .enumerate()
+                .all(|(index, (weight, synapse))| {
+                    weight.is_finite()
+                        && (weight.to_bits() == synapse.genetic_weight().to_bits()
+                            || readout_calibration_coordinate(&self.phenotype, index)
+                            || (maze_program::recurrent_coordinate(&self.phenotype, index)
+                                && weight.abs() <= 16.))
+                })
+    }
+
     pub fn restore_checkpoint(
         &mut self,
         checkpoint: FoundationTrainerCheckpoint,
@@ -150,6 +223,19 @@ impl CpuFoundationTrainer {
             backend: "native-cpu",
             architecture: std::env::consts::ARCH,
             logical_parallelism: std::thread::available_parallelism().map_or(1, usize::from),
+        }
+    }
+    /// Opt in to cadence-filtered canonical index views, or release them and
+    /// restore reference traversal. Weights, private replay and Adam are untouched.
+    pub fn set_replay_execution(&mut self, execution: CpuReplayExecution) {
+        self.graph
+            .set_cadence_rows(&self.phenotype, execution == CpuReplayExecution::CadenceCsr);
+    }
+    pub fn replay_execution(&self) -> CpuReplayExecution {
+        if self.graph.cadence_enabled() {
+            CpuReplayExecution::CadenceCsr
+        } else {
+            CpuReplayExecution::Reference
         }
     }
     pub fn set_stage_mask(&mut self, mask: StageTrainableMask) -> Result<(), TrainingError> {
@@ -218,9 +304,12 @@ impl CpuFoundationTrainer {
         {
             return Err(invalid());
         }
+        let execution = self.replay_execution();
+        let mut graph = replay::SparseGraph::new(&next);
+        graph.set_cadence_rows(&next, execution == CpuReplayExecution::CadenceCsr);
         self.checkpoint.phenotype_hash = next.phenotype_hash();
         self.checkpoint.source_foundation_digest = asset.digest();
-        self.graph = replay::SparseGraph::new(&next);
+        self.graph = graph;
         self.phenotype = next;
         self.source_foundation = asset;
         Ok(())
@@ -277,6 +366,33 @@ impl CpuFoundationTrainer {
             targets,
         )
     }
+    // Both cohort callers keep this window's fresh tape local, without mutating
+    // the trainer between forward and backward. Never retain a tape across
+    // windows or optimizer commits.
+    fn replay_gradients_from_tape(
+        &self,
+        sequence: &TrainingSequence,
+        adjoints: &[Vec<f32>],
+        targets: &[Option<crate::ReplaySpeechTarget>],
+        tape: &replay::Tape,
+    ) -> Result<TrainingGradientProbe, TrainingError> {
+        if adjoints.len() != sequence.ticks.len() - sequence.burn_in_ticks {
+            return Err(invalid());
+        }
+        let mut full = sequence.ticks[..sequence.burn_in_ticks]
+            .iter()
+            .map(|tick| vec![0.; tick.candidates.len()])
+            .collect::<Vec<_>>();
+        full.extend_from_slice(adjoints);
+        self.graph.backward(
+            &self.phenotype,
+            self.weights(),
+            sequence,
+            tape,
+            &full,
+            targets,
+        )
+    }
     fn forward(&self, sequence: &TrainingSequence) -> Result<replay::Tape, TrainingError> {
         sequence.validate_for(&self.phenotype)?;
         self.graph
@@ -323,16 +439,12 @@ impl CpuFoundationTrainer {
             let projection = self.phenotype.projections()
                 [self.phenotype.synapses()[i].route_index() as usize]
                 .projection_type();
-            next.weights[i] = match (self.phenotype.synapses()[i].kind(), projection) {
-                (
-                    alife_core::CompiledSynapseKind::Recurrent,
-                    alife_core::ProjectionType::LateralInhibition,
-                ) if w >= 0. => -0.0001,
-                (
-                    alife_core::CompiledSynapseKind::Recurrent,
-                    alife_core::ProjectionType::Homeostatic
-                    | alife_core::ProjectionType::MotorProposal,
-                ) if w < 0. => 0.0001,
+            next.weights[i] = match self
+                .phenotype
+                .genetic_weight_sign_policy(self.phenotype.synapses()[i].kind(), projection)
+            {
+                alife_core::GeneticWeightSignPolicy::StrictNegative if w >= 0. => -0.0001,
+                alife_core::GeneticWeightSignPolicy::Nonnegative if w < 0. => 0.0001,
                 _ => w,
             };
             next.first_moment[i] = m;
@@ -364,3 +476,40 @@ fn adam_coordinate(
     finite(&[next, m, v])?;
     Ok((next, m, v))
 }
+
+#[cfg(test)]
+mod hotpath_bench;
+
+mod terminal_context;
+pub use terminal_context::*;
+mod terminal_observation;
+pub use terminal_observation::*;
+
+/// Bounded readout-only coordinate domain shared by calibration and host rebase.
+fn readout_calibration_coordinate(phenotype: &BrainPhenotype, index: usize) -> bool {
+    matches!(phenotype.synapses().get(index).map(|s| s.kind()),
+        Some(alife_core::CompiledSynapseKind::Decoder(c)) if matches!(c.head(),
+            alife_core::DecoderHeadKind::ActionCandidate |
+            alife_core::DecoderHeadKind::MemoryContext |
+            alife_core::DecoderHeadKind::CognitiveContext))
+}
+#[cfg(test)]
+mod readout_calibration_tests;
+
+#[cfg(test)]
+mod age_policy_fork_tests;
+
+mod maze_program;
+pub use maze_program::{MazeBlockedHistory2346, MAZE_RECURRENT_EDGES2346};
+
+#[cfg(test)]
+mod maze_program_tests;
+
+mod goal_route2349;
+mod navigation2349;
+mod observed_map2349;
+mod route_policy2349;
+pub use navigation2349::{NavigationReceipt2349, NavigationState2349};
+
+#[cfg(test)]
+mod navigation2349_tests;
