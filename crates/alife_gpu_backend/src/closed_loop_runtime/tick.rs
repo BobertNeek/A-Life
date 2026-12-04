@@ -185,11 +185,7 @@ impl GpuClosedLoopBackend {
                         .heard_tokens
                         .iter()
                         .any(Option::is_some);
-                    let blocked_move = input
-                        .frame
-                        .candidates()
-                        .iter()
-                        .any(|c| c.features.0.get(19).copied().is_some_and(|v| v == 0.0));
+                    let blocked_move = input.frame.sensory().channels.tactile_contact[7] > 0.05;
                     let high_fear = input.frame.homeostasis().drives.fear > 0.25;
                     if fresh_pain || heard_cue || blocked_move || high_fear {
                         Some(vnext_cfg.max_ponder_microsteps)
