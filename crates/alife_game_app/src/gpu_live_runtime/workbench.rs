@@ -101,6 +101,7 @@ impl GpuLiveBrainRuntime {
         Ok((room, gpu))
     }
 
+    #[allow(dead_code)]
     pub(crate) fn verify_workbench_export_topology(
         &self,
         actor: OrganismId,
@@ -108,25 +109,57 @@ impl GpuLiveBrainRuntime {
         source: &GpuTypedCutSnapshot,
         branches: &alife_core::DendriticBranchSet,
     ) -> Result<()> {
+        self.verify_workbench_export_topology_vnext(
+            actor,
+            phenotype,
+            source,
+            branches,
+            &source.topology.v11_checkpoint.vnext_config,
+            &source.topology.v11_checkpoint.vnext_sparse_edges,
+        )
+    }
+
+    pub(crate) fn verify_workbench_export_topology_vnext(
+        &self,
+        actor: OrganismId,
+        phenotype: &alife_core::BrainPhenotype,
+        source: &GpuTypedCutSnapshot,
+        branches: &alife_core::DendriticBranchSet,
+        vnext_config: &alife_core::VNextNeuralConfig,
+        vnext_sparse_edges: &[alife_gpu_backend::GpuV11SparseEdge],
+    ) -> Result<()> {
         let handle = *self.handles.get(&actor.raw()).ok_or("GPU handle missing")?;
         self.backend
-            .verify_resident_live_topology_against_expected(
+            .verify_resident_live_topology_against_expected_vnext(
                 handle,
                 phenotype,
                 &source.topology.v11_checkpoint,
                 branches,
+                vnext_config,
+                vnext_sparse_edges,
             )?;
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub(crate) fn set_workbench_export_branches(
         &mut self,
         actor: OrganismId,
         branches: &alife_core::DendriticBranchSet,
     ) -> Result<()> {
+        self.set_workbench_export_vnext(actor, branches, None, None)
+    }
+
+    pub(crate) fn set_workbench_export_vnext(
+        &mut self,
+        actor: OrganismId,
+        branches: &alife_core::DendriticBranchSet,
+        vnext_config: Option<&alife_core::VNextNeuralConfig>,
+        vnext_sparse_edges: Option<&[alife_gpu_backend::GpuV11SparseEdge]>,
+    ) -> Result<()> {
         let handle = *self.handles.get(&actor.raw()).ok_or("GPU handle missing")?;
         self.backend
-            .set_v11_dendritic_branches_for_workbench_export(handle, branches)?;
+            .set_v11_vnext_for_workbench_export(handle, branches, vnext_config, vnext_sparse_edges)?;
         Ok(())
     }
 

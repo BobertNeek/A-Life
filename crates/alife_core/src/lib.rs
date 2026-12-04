@@ -145,9 +145,10 @@ pub use cognitive_work::{
     MAX_COGNITIVE_WORK_COUNTER,
 };
 pub use dendritic::{
-    apply_dendritic_conjunctions, DendriticBranch, DendriticBranchSet, DendriticInputRef,
-    DendriticWorkReceipt, MAX_DENDRITIC_BRANCHES, MAX_DENDRITIC_BRANCHES_PER_NEURON,
-    MAX_DENDRITIC_INPUTS,
+    apply_dendritic_conjunctions, apply_dendritic_conjunctions_with_policy, DendriticBranch,
+    DendriticBranchSet, DendriticInputRef, DendriticWorkReceipt, VNextNeuralConfig,
+    MAX_DENDRITIC_BRANCHES, MAX_DENDRITIC_BRANCHES_PER_NEURON, MAX_DENDRITIC_INPUTS,
+    MAX_VNEXT_SPARSE_EDGES, VNEXT_KV_DIM, VNEXT_KV_LEN, VNEXT_MAX_MICROSTEPS,
 };
 pub use diagnostics::{ContractDiagnostic, DiagnosticCode};
 pub use embodiment::{

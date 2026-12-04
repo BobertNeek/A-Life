@@ -741,3 +741,80 @@ fn decode_speech_payload(@builtin(global_invocation_id) gid:vec3<u32>) {
   store_state_u32(output_base, word0);
   store_state_u32(output_base + 1u, word1);
 }
+
+@compute @workgroup_size(1)
+fn consequence_rollout_top2(@builtin(global_invocation_id) gid:vec3<u32>) {
+  let header = load_perception_header(gid.y * ACTIVE_DISPATCH_ROW_WORDS);
+  if (!activity_contract_prevalidated(header)) { return; }
+  let brain = brain_slots[header.brain_slot_index];
+  if (brain.reserved[1] == 0u || brain.reserved[2] == 0u) { return; }
+  let vnext_cfg = load_vnext_config(brain.reserved[1]);
+  let scratch_base = brain.reserved[2] + GPU_VNEXT_KV_WORDS;
+  if (!state_span_within(scratch_base, 16u)) { return; }
+
+  var top0 = 0xffffffffu;
+  var top1 = 0xffffffffu;
+  var best0 = -3.402823466e+38;
+  var best1 = -3.402823466e+38;
+  for (var cand = 0u; cand < header.candidate_count; cand++) {
+    let bits = load_state_u32(brain.candidate_logit_offset + cand);
+    if (bits == INVALID_LOGIT_BITS) { continue; }
+    let l = bitcast<f32>(bits);
+    if (!finite_decode(l)) { continue; }
+    if (top0 == 0xffffffffu || l > best0) {
+      top1 = top0;
+      best1 = best0;
+      top0 = cand;
+      best0 = l;
+    } else if (top1 == 0xffffffffu || l > best1) {
+      top1 = cand;
+      best1 = l;
+    }
+  }
+  let margin = select(999.0, best0 - best1, top1 != 0xffffffffu);
+  store_state_f32(scratch_base, margin);
+  store_state_u32(scratch_base + 1u, top0);
+  store_state_u32(scratch_base + 2u, top1);
+  store_state_f32(scratch_base + 3u, 0.0);
+  store_state_f32(scratch_base + 4u, 0.0);
+
+  if ((vnext_cfg.flags & VNEXT_FLAG_CONSEQUENCE_ROLLOUT) == 0u || brain.neuron_count < 968u) {
+    return;
+  }
+  let gain = bitcast<f32>(vnext_cfg.consequence_rollout_gain_bits);
+  if (gain == 0.0 || !finite_decode(gain)) { return; }
+  let final_side = atomicLoad(&mutable_state_words[brain.diagnostic_offset + 3u]);
+  if (final_side > 1u) { return; }
+  let act_base = select(brain.activation_a_offset, brain.activation_b_offset, final_side == 1u);
+  let frame_words = arrayLength(&frame_payload_words);
+
+  var probe_indices = array<u32, 2>(top0, top1);
+  for (var k = 0u; k < 2u; k++) {
+    let cand = probe_indices[k];
+    if (cand == 0xffffffffu) { continue; }
+    let rec = load_candidate(header.candidate_offset + cand * 8u);
+    if (!span_within(rec.feature_offset, 24u, frame_words)) { continue; }
+    var dot_blocked = 0.0;
+    var dot_pain = 0.0;
+    var dot_valence = 0.0;
+    for (var lane = 0u; lane < 24u; lane++) {
+      let f = bitcast<f32>(frame_payload_words[rec.feature_offset + lane]);
+      if (!finite_decode(f)) { continue; }
+      dot_blocked += load_state_f32(act_base + 896u + lane) * f;
+      dot_pain    += load_state_f32(act_base + 920u + lane) * f;
+      dot_valence += load_state_f32(act_base + 944u + lane) * f;
+    }
+    let pred_blocked = tanh(dot_blocked * 0.25);
+    let pred_pain = tanh(dot_pain * 0.25);
+    let pred_valence = tanh(dot_valence * 0.25);
+    let residual = gain * (pred_valence - pred_pain - pred_blocked);
+    if (finite_decode(residual)) {
+      let cur_logit = load_state_f32(brain.candidate_logit_offset + cand);
+      let next_logit = cur_logit + residual;
+      if (finite_decode(next_logit)) {
+        store_state_f32(brain.candidate_logit_offset + cand, next_logit);
+        store_state_f32(scratch_base + 3u + k, residual);
+      }
+    }
+  }
+}

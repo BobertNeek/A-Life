@@ -1,7 +1,10 @@
 //! Isolated duplicate-organism residency for research calibration.
 mod snapshots;
 use super::*;
-use crate::{GpuBrainCheckpointSnapshot, GpuBrainRestoreRequest, GpuTrainingSamplingConfig};
+use crate::{
+    GpuBrainCheckpointSnapshot, GpuBrainRestoreRequest, GpuTrainingSamplingConfig,
+    GpuV11SparseEdge,
+};
 use alife_core::{
     ExperienceSequenceId, N2048LivePolicyTransition, NeuralReceptorEffects,
     NeuralReceptorPhenotype, Tick, WorkbenchDecisionRowSeal,
@@ -510,6 +513,25 @@ impl GpuClosedLoopBackend {
         source: &crate::GpuV11Checkpoint,
         branches: &DendriticBranchSet,
     ) -> Result<(), WorkbenchGpuError> {
+        self.verify_resident_live_topology_against_expected_vnext(
+            handle,
+            phenotype,
+            source,
+            branches,
+            &source.vnext_config,
+            &source.vnext_sparse_edges,
+        )
+    }
+
+    pub fn verify_resident_live_topology_against_expected_vnext(
+        &self,
+        handle: GpuBrainHandle,
+        phenotype: &BrainPhenotype,
+        source: &crate::GpuV11Checkpoint,
+        branches: &DendriticBranchSet,
+        vnext_config: &alife_core::VNextNeuralConfig,
+        vnext_sparse_edges: &[GpuV11SparseEdge],
+    ) -> Result<(), WorkbenchGpuError> {
         if self.workbench.is_some() {
             self.checked_workbench_slots(&[handle], true)?;
         } else if self.device_lost.load(Ordering::Acquire)
@@ -529,6 +551,15 @@ impl GpuClosedLoopBackend {
         )?;
         let mut expected = source.clone();
         expected.dendritic_branches = branches.clone();
+        expected.vnext_config = *vnext_config;
+        let mut sorted_edges = vnext_sparse_edges.to_vec();
+        sorted_edges.sort_by_key(|edge| (edge.target, edge.source, edge.route));
+        expected.vnext_sparse_edges = sorted_edges;
+        if vnext_config.kv_scratchpad_enabled && expected.vnext_kv_scratchpad.is_empty() {
+            expected.vnext_kv_scratchpad = vec![0.0; alife_core::VNEXT_KV_LEN];
+        } else if !vnext_config.kv_scratchpad_enabled {
+            expected.vnext_kv_scratchpad.clear();
+        }
         let compiled = GpuLiveTopologyCheckpointV1::recompile_for_phenotype(phenotype, expected)?;
         let actual = self
             .checkpoint_live_topology_internal(handle)
@@ -729,11 +760,22 @@ impl GpuClosedLoopBackend {
         transition: Option<&N2048LivePolicyTransition>,
         branches: Option<&DendriticBranchSet>,
     ) -> Result<Vec<GpuBrainHandle>, WorkbenchGpuError> {
+        self.install_workbench_policy_and_vnext_batch(handles, transition, branches, None, None)
+    }
+
+    pub fn install_workbench_policy_and_vnext_batch(
+        &mut self,
+        handles: &[GpuBrainHandle],
+        transition: Option<&N2048LivePolicyTransition>,
+        branches: Option<&DendriticBranchSet>,
+        vnext_config: Option<&alife_core::VNextNeuralConfig>,
+        vnext_sparse_edges: Option<&[GpuV11SparseEdge]>,
+    ) -> Result<Vec<GpuBrainHandle>, WorkbenchGpuError> {
         self.checked_workbench_slots(handles, true)?;
         if handles.is_empty() {
             return Err(ScaffoldContractError::BrainOwnershipMismatch.into());
         }
-        self.install_calibration_batch(handles, transition, branches)
+        self.install_calibration_batch(handles, transition, branches, vnext_config, vnext_sparse_edges)
     }
 
     pub fn set_v11_dendritic_branches_for_workbench_export(
@@ -741,8 +783,18 @@ impl GpuClosedLoopBackend {
         handle: GpuBrainHandle,
         branches: &DendriticBranchSet,
     ) -> Result<(), WorkbenchGpuError> {
+        self.set_v11_vnext_for_workbench_export(handle, branches, None, None)
+    }
+
+    pub fn set_v11_vnext_for_workbench_export(
+        &mut self,
+        handle: GpuBrainHandle,
+        branches: &DendriticBranchSet,
+        vnext_config: Option<&alife_core::VNextNeuralConfig>,
+        vnext_sparse_edges: Option<&[GpuV11SparseEdge]>,
+    ) -> Result<(), WorkbenchGpuError> {
         self.require_production()?;
-        self.install_calibration_batch(&[handle], None, Some(branches))?;
+        self.install_calibration_batch(&[handle], None, Some(branches), vnext_config, vnext_sparse_edges)?;
         Ok(())
     }
 
@@ -751,6 +803,8 @@ impl GpuClosedLoopBackend {
         handles: &[GpuBrainHandle],
         transition: Option<&N2048LivePolicyTransition>,
         branches: Option<&DendriticBranchSet>,
+        vnext_config: Option<&alife_core::VNextNeuralConfig>,
+        vnext_sparse_edges: Option<&[GpuV11SparseEdge]>,
     ) -> Result<Vec<GpuBrainHandle>, WorkbenchGpuError> {
         self.ensure_ready()
             .map_err(WorkbenchGpuError::BackendLost)?;
@@ -774,8 +828,6 @@ impl GpuClosedLoopBackend {
             }
             let next_phenotype = transition.map_or(&slot.phenotype, |t| t.next_phenotype());
             let changed = transition.is_some();
-            let branch_changed =
-                branches.is_some_and(|branch| branch != slot.v11.dendritic_branches());
             let mut v11 = slot.v11.clone();
             if let Some(branches) = branches {
                 if branches.branches().len()
@@ -789,6 +841,15 @@ impl GpuClosedLoopBackend {
                 }
                 v11.set_dendritic_branches(branches.clone())?;
             }
+            if let Some(cfg) = vnext_config {
+                v11.set_vnext_config(*cfg)?;
+            }
+            if let Some(edges) = vnext_sparse_edges {
+                v11.set_vnext_sparse_edges(edges.to_vec())?;
+            }
+            let branch_changed = v11.dendritic_branches() != slot.v11.dendritic_branches()
+                || v11.vnext_config() != slot.v11.vnext_config()
+                || v11.vnext_sparse_edges() != slot.v11.vnext_sparse_edges();
             let before =
                 compile_v11_slot_upload(&bucket.plan, &slot.brain_slot, &slot.phenotype, &slot.v11)
                     .map_err(map_gpu_contract_error)?;

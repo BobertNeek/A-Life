@@ -51,6 +51,7 @@ fn capabilities() -> serde_json::Value {
         "protocol_schema": 1, "supported_ops": OPS, "brain_class": "n2048",
         "marked_same_individual_only": true, "awake_continuous_wake_only": true,
         "biochemical_atp_on_awake_cuts": true,
+        "vnext_neural_features": true,
         "dormant_prior_only": true, "default_controlled_gpu_time_ns": DecimalU64(DEFAULT_GPU_TIME_NS),
         "limits": {
             "max_line_bytes": MAX_LINE_BYTES, "max_response_bytes": MAX_RESPONSE_BYTES,

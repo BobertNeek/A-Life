@@ -254,10 +254,14 @@ fn two_slots_cover_pairwise_disjoint_ranges_in_each_shared_heap() {
                 .unwrap(),
             vec![alife_core::MotorChannel::Locomotion],
         );
-        // The first former reserved lane carries the tagged locomotion mask.
+        // Reserved lanes carry locomotion mask, vNext plan offset, and vNext state offset.
         assert_eq!(
             slot.record().reserved,
-            [GPU_JOINT_SELECTION_V1_MARKER | 1, 0, 0]
+            [
+                GPU_JOINT_SELECTION_V1_MARKER | 1,
+                slot.word_ranges().vnext_plan_words.start,
+                slot.word_ranges().vnext_state_words.start,
+            ]
         );
     }
     assert_eq!(
@@ -420,6 +424,7 @@ fn plan_ranges(ranges: &alife_gpu_backend::GpuSlotWordRanges) -> Vec<Range<u32>>
         ranges.replay_plan_identity_words.clone(),
         ranges.sleep_parameter_words.clone(),
         ranges.dendritic_branch_words.clone(),
+        ranges.vnext_plan_words.clone(),
     ]
 }
 
@@ -448,6 +453,7 @@ fn mutable_ranges(ranges: &alife_gpu_backend::GpuSlotWordRanges) -> Vec<Range<u3
         ranges.replay_event_words.clone(),
         ranges.replay_sample_words.clone(),
         ranges.replay_span_words.clone(),
+        ranges.vnext_state_words.clone(),
     ]
 }
 

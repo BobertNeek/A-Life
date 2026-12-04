@@ -1504,11 +1504,13 @@ impl GpuRecurrentDispatchReceipt {
 pub(crate) struct GpuClosedLoopKernelSet {
     bind_group_layout: wgpu::BindGroupLayout,
     encode_pipeline: wgpu::ComputePipeline,
-    recurrent_pipelines: [wgpu::ComputePipeline; 4],
+    recurrent_pipelines: [wgpu::ComputePipeline; 8],
+    update_kv_scratchpad_pipeline: wgpu::ComputePipeline,
     clear_v11_work_pipeline: wgpu::ComputePipeline,
     clear_diagnostics_pipeline: wgpu::ComputePipeline,
     decode_pipeline: wgpu::ComputePipeline,
     memory_context_pipeline: wgpu::ComputePipeline,
+    consequence_rollout_top2_pipeline: wgpu::ComputePipeline,
     select_pipeline: wgpu::ComputePipeline,
     speech_decode_pipeline: wgpu::ComputePipeline,
     prevalidate_eligibility_pipeline: wgpu::ComputePipeline,
@@ -1658,7 +1660,7 @@ impl GpuClosedLoopKernelSet {
             "encode_perception",
             &[],
         );
-        let recurrent_pipelines = [0_u32, 1, 2, 3].map(|step| {
+        let recurrent_pipelines = [0_u32, 1, 2, 3, 4, 5, 6, 7].map(|step| {
             create_compute_pipeline(
                 device,
                 &pipeline_layout,
@@ -1667,6 +1669,13 @@ impl GpuClosedLoopKernelSet {
                 &[("microstep_index", step as f64)],
             )
         });
+        let update_kv_scratchpad_pipeline = create_compute_pipeline(
+            device,
+            &pipeline_layout,
+            &recurrent_shader,
+            "update_kv_scratchpad",
+            &[],
+        );
         let clear_v11_work_pipeline = create_compute_pipeline(
             device,
             &pipeline_layout,
@@ -1693,6 +1702,13 @@ impl GpuClosedLoopKernelSet {
             &pipeline_layout,
             &memory_context_shader,
             "add_candidate_memory_context",
+            &[],
+        );
+        let consequence_rollout_top2_pipeline = create_compute_pipeline(
+            device,
+            &pipeline_layout,
+            &decode_shader,
+            "consequence_rollout_top2",
             &[],
         );
         let select_pipeline = create_compute_pipeline(
@@ -1832,10 +1848,12 @@ impl GpuClosedLoopKernelSet {
             bind_group_layout: layout,
             encode_pipeline,
             recurrent_pipelines,
+            update_kv_scratchpad_pipeline,
             clear_v11_work_pipeline,
             clear_diagnostics_pipeline,
             decode_pipeline,
             memory_context_pipeline,
+            consequence_rollout_top2_pipeline,
             select_pipeline,
             speech_decode_pipeline,
             prevalidate_eligibility_pipeline,
@@ -2133,7 +2151,7 @@ impl GpuClosedLoopPipelines {
             let record = entry.slot.record();
             if record.neuron_count != self.max_neurons
                 || record.microstep_count < 2
-                || record.microstep_count > 4
+                || record.microstep_count > 8
             {
                 return Err(GpuClosedLoopError::MalformedUpload);
             }
@@ -2164,7 +2182,7 @@ impl GpuClosedLoopPipelines {
         if entries.iter().any(|entry| {
             entry.slot.record().slot != entry.slot.brain_slot_index()
                 || entry.slot.record().neuron_count != self.max_neurons
-                || !(2..=4).contains(&entry.slot.record().microstep_count)
+                || !(2..=8).contains(&entry.slot.record().microstep_count)
         }) {
             return Err(GpuClosedLoopError::MalformedUpload);
         }
@@ -2306,7 +2324,7 @@ impl GpuClosedLoopPipelines {
     }
 
     pub fn validate_microstep_count(microsteps: u32) -> Result<(), GpuClosedLoopError> {
-        if (2..=4).contains(&microsteps) {
+        if (2..=8).contains(&microsteps) {
             Ok(())
         } else {
             Err(GpuClosedLoopError::MalformedUpload)
@@ -3938,6 +3956,9 @@ impl GpuClosedLoopPipelines {
         pass.set_pipeline(&self.kernels.memory_context_pipeline);
         pass.set_bind_group(0, &self.bind_group, &[]);
         pass.dispatch_workgroups(1, rows, 1);
+        pass.set_pipeline(&self.kernels.consequence_rollout_top2_pipeline);
+        pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.dispatch_workgroups(1, rows, 1);
         pass.set_pipeline(&self.kernels.select_pipeline);
         pass.set_bind_group(0, &self.bind_group, &[]);
         pass.dispatch_workgroups(1, rows, 1);
@@ -4286,6 +4307,13 @@ impl GpuClosedLoopPipelines {
                 1,
             );
         }
+        pass.set_pipeline(&self.kernels.update_kv_scratchpad_pipeline);
+        pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.dispatch_workgroups(
+            4,
+            u32::try_from(batch.row_count()).map_err(|_| GpuClosedLoopError::CapacityExceeded)?,
+            1,
+        );
         Ok(max_microsteps)
     }
 

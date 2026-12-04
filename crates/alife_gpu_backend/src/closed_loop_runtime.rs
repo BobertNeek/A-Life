@@ -2823,6 +2823,11 @@ fn compile_v11_slot_upload(
     let mut upload =
         plan.prepare_slot_upload(slot.record().slot, slot.record().slot_generation, phenotype)?;
     upload = upload.with_dendritic_branches(state.dendritic_branches())?;
+    upload = upload.with_vnext_state(
+        state.vnext_config(),
+        state.vnext_sparse_edges(),
+        state.vnext_kv_scratchpad(),
+    )?;
     for span in state.sparse_spans() {
         for edge in &span.edges {
             upload = upload.with_added_lifetime_synapse(&AddLifetimeSynapse {
@@ -3706,7 +3711,12 @@ impl GpuClosedLoopBackend {
             poll_wait_ns,
             map_receive_wait_ns,
         );
-        let v11_checkpoint = resident.v11.checkpoint();
+        let mut v11_checkpoint = resident.v11.checkpoint();
+        if resident.v11.vnext_config().kv_scratchpad_enabled {
+            v11_checkpoint.vnext_kv_scratchpad = actual_upload
+                .read_vnext_kv_scratchpad()
+                .map_err(map_gpu_contract_error)?;
+        }
         let expected = expected_upload
             .live_topology_checkpoint(resident.phenotype.phenotype_hash(), v11_checkpoint.clone())
             .map_err(map_gpu_contract_error)?;

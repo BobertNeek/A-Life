@@ -11,6 +11,10 @@ pub struct PatchWeightsArgs {
     pub guardrails: Option<WeightEditGuardrails>,
     pub edits: Vec<SynapseWeightEdit>,
     pub v11_dendritic_branches: Option<DendriticBranchSet>,
+    #[serde(default)]
+    pub v11_sparse_edges: Option<Vec<GpuV11SparseEdge>>,
+    #[serde(default)]
+    pub vnext_config: Option<VNextNeuralConfig>,
 }
 
 #[derive(Debug, Serialize)]
@@ -34,6 +38,10 @@ pub struct HotWeightRecipeV1 {
     pub guardrails: WeightEditGuardrails,
     pub edits: Vec<SynapseWeightEdit>,
     pub v11_dendritic_branches: DendriticBranchSet,
+    #[serde(default)]
+    pub v11_sparse_edges: Vec<GpuV11SparseEdge>,
+    #[serde(default)]
+    pub vnext_config: VNextNeuralConfig,
 }
 
 #[derive(Debug, Serialize)]
@@ -102,7 +110,29 @@ impl HotWeightWorkbench {
                 "dendritic branches exceed phenotype capacity",
             ));
         }
-        if args.edits == session.current.edits && branches == session.current.branches {
+        let vnext_config = args.vnext_config.unwrap_or(session.base.vnext_config);
+        vnext_config
+            .validate_for_neuron_count(session.base.phenotype.neuron_count())
+            .map_err(Error::request)?;
+        let mut vnext_sparse_edges = args
+            .v11_sparse_edges
+            .unwrap_or_else(|| session.base.vnext_sparse_edges.clone());
+        if vnext_sparse_edges.len() > alife_core::MAX_VNEXT_SPARSE_EDGES
+            || vnext_sparse_edges.iter().any(|e| {
+                e.source >= session.base.phenotype.neuron_count()
+                    || e.target >= session.base.phenotype.neuron_count()
+                    || e.route > u16::MAX as u32
+                    || !e.weight.is_finite()
+            })
+        {
+            return Err(Error::request("invalid v11_sparse_edges"));
+        }
+        vnext_sparse_edges.sort_by_key(|edge| (edge.target, edge.source, edge.route));
+        if args.edits == session.current.edits
+            && branches == session.current.branches
+            && vnext_config == session.current.vnext_config
+            && vnext_sparse_edges == session.current.vnext_sparse_edges
+        {
             return Err(Error::request(
                 "calibration leaves the current policy unchanged",
             ));
@@ -149,6 +179,8 @@ impl HotWeightWorkbench {
             inputs,
             phenotype,
             branches,
+            vnext_config,
+            vnext_sparse_edges,
             edits: args.edits,
             scope: args.scope,
             guardrails,
@@ -182,9 +214,13 @@ impl HotWeightWorkbench {
     ) -> Result<ExportCheckpointResult> {
         let session = self.session_mut()?;
         let policy = session.current.clone();
-        if policy.edits.is_empty() && policy.branches == session.base.branches {
+        if policy.edits.is_empty()
+            && policy.branches == session.base.branches
+            && policy.vnext_config == session.base.vnext_config
+            && policy.vnext_sparse_edges == session.base.vnext_sparse_edges
+        {
             return Err(Error::request(
-                "checkpoint export requires a weight or branch edit",
+                "checkpoint export requires a weight, branch, or vNext edit",
             ));
         }
         let name = args
@@ -309,6 +345,8 @@ impl Session {
             guardrails: self.current.guardrails,
             edits: self.current.edits.clone(),
             v11_dendritic_branches: self.current.branches.clone(),
+            v11_sparse_edges: self.current.vnext_sparse_edges.clone(),
+            vnext_config: self.current.vnext_config,
         }
     }
 
@@ -394,9 +432,17 @@ impl Session {
                 ));
             }
         }
-        if self.current.branches != self.base.branches {
+        if self.current.branches != self.base.branches
+            || self.current.vnext_config != self.base.vnext_config
+            || self.current.vnext_sparse_edges != self.base.vnext_sparse_edges
+        {
             writer
-                .set_workbench_export_branches(actor, &self.current.branches)
+                .set_workbench_export_vnext(
+                    actor,
+                    &self.current.branches,
+                    Some(&self.current.vnext_config),
+                    Some(&self.current.vnext_sparse_edges),
+                )
                 .map_err(Error::source)?;
         }
         writer
@@ -461,11 +507,13 @@ impl Session {
         }
         let mut verifier = self.open_writer_or_verifier(&dir)?;
         verifier
-            .verify_workbench_export_topology(
+            .verify_workbench_export_topology_vnext(
                 actor,
                 &self.current.phenotype,
                 &self.base_cut,
                 &self.current.branches,
+                &self.current.vnext_config,
+                &self.current.vnext_sparse_edges,
             )
             .map_err(Error::source)?;
         let (cold_room, cold_gpu) = verifier
@@ -473,6 +521,15 @@ impl Session {
             .map_err(Error::source)?;
         let mut expected_v11 = self.base_cut.topology.v11_checkpoint.clone();
         expected_v11.dendritic_branches = self.current.branches.clone();
+        expected_v11.vnext_config = self.current.vnext_config;
+        expected_v11.vnext_sparse_edges = self.current.vnext_sparse_edges.clone();
+        if self.current.vnext_config.kv_scratchpad_enabled
+            && expected_v11.vnext_kv_scratchpad.is_empty()
+        {
+            expected_v11.vnext_kv_scratchpad = vec![0.0; alife_core::VNEXT_KV_LEN];
+        } else if !self.current.vnext_config.kv_scratchpad_enabled {
+            expected_v11.vnext_kv_scratchpad.clear();
+        }
         if cold_gpu.phenotype.phenotype_hash() != self.current.phenotype.phenotype_hash()
             || cold_gpu.topology.v11_checkpoint != expected_v11
             || !banks_equal(&self.base_cut, &cold_gpu)

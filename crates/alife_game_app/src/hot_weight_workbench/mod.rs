@@ -16,13 +16,13 @@ use alife_core::{
     CandidateActionFamilyDto, DecoderHeadDto, DendriticBranchSet, FoundationWeightAsset,
     LobeKindDto, N2048LivePolicyTransition, PhenotypeCompiler, PhenotypeCompilerInputs,
     ProjectionTypeDto, SignPolicyDto, SynapseAddressInfo, SynapseKindDto, SynapseWeightEdit,
-    WeightEditGuardrails, WeightEditScope,
+    VNextNeuralConfig, WeightEditGuardrails, WeightEditScope,
 };
 use alife_gpu_backend::{
     GpuBrainHandle, GpuClosedLoopBackend, GpuHardwareReceipt, GpuRuntimeProfile,
-    GpuSameSlotHotSnapshot, GpuTypedCutSnapshot, PreselectedGpuAdapter, SnapshotCacheBacking,
-    WorkbenchAdapterSelector, WorkbenchGpuError, WorkbenchPlasticity, WorkbenchPressureControl,
-    WorkbenchSubmissionTelemetry,
+    GpuSameSlotHotSnapshot, GpuTypedCutSnapshot, GpuV11SparseEdge, PreselectedGpuAdapter,
+    SnapshotCacheBacking, WorkbenchAdapterSelector, WorkbenchGpuError, WorkbenchPlasticity,
+    WorkbenchPressureControl, WorkbenchSubmissionTelemetry,
 };
 use alife_runtime::{GpuCheckpointAssetStore, GpuDurableSaveManifest};
 use alife_training::CurrentTrainingCheckpointV1;
@@ -163,6 +163,8 @@ struct Policy {
     inputs: PhenotypeCompilerInputs,
     phenotype: BrainPhenotype,
     branches: DendriticBranchSet,
+    vnext_config: VNextNeuralConfig,
+    vnext_sparse_edges: Vec<GpuV11SparseEdge>,
     edits: Vec<SynapseWeightEdit>,
     scope: WeightEditScope,
     guardrails: WeightEditGuardrails,
@@ -564,6 +566,8 @@ impl HotWeightWorkbench {
                 inputs,
                 phenotype,
                 branches: base_cut.topology.v11_checkpoint.dendritic_branches.clone(),
+                vnext_config: base_cut.topology.v11_checkpoint.vnext_config,
+                vnext_sparse_edges: base_cut.topology.v11_checkpoint.vnext_sparse_edges.clone(),
                 edits: Vec::new(),
                 scope: WeightEditScope::RecurrentAndDecoder,
                 guardrails: Default::default(),
@@ -944,11 +948,17 @@ impl HotWeightWorkbench {
                     let snapshots: Vec<_> = pin.snapshots.iter().collect();
                     backend.restore_same_slot_hot_snapshots_batch(&pin.handles, &snapshots)?;
                     let transition = calibration_transition(&pin.policy, &current)?;
-                    if transition.is_some() || pin.policy.branches != current.branches {
-                        pin.handles = backend.install_workbench_policy_and_branches_batch(
+                    if transition.is_some()
+                        || pin.policy.branches != current.branches
+                        || pin.policy.vnext_config != current.vnext_config
+                        || pin.policy.vnext_sparse_edges != current.vnext_sparse_edges
+                    {
+                        pin.handles = backend.install_workbench_policy_and_vnext_batch(
                             &pin.handles,
                             transition.as_ref(),
                             Some(&current.branches),
+                            Some(&current.vnext_config),
+                            Some(&current.vnext_sparse_edges),
                         )?;
                         pin.snapshots.clear();
                         (pin.snapshots, pin.backing) =
@@ -1192,11 +1202,17 @@ fn admit_wave(
                 .map_err(Error::request)?;
             handles.push(backend.restore_workbench_clone_from_typed_cut(&room.gpu)?);
         }
-        if transition.is_some() || prior.branches != current.branches {
-            handles = backend.install_workbench_policy_and_branches_batch(
+        if transition.is_some()
+            || prior.branches != current.branches
+            || prior.vnext_config != current.vnext_config
+            || prior.vnext_sparse_edges != current.vnext_sparse_edges
+        {
+            handles = backend.install_workbench_policy_and_vnext_batch(
                 &handles,
                 transition.as_ref(),
                 Some(&current.branches),
+                Some(&current.vnext_config),
+                Some(&current.vnext_sparse_edges),
             )?;
         }
         Ok(())
