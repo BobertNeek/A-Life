@@ -111,6 +111,28 @@ impl Validate for OrganPhysiology {
 }
 
 impl BodyState {
+    fn inherited_repair_capacity(phenotype: &CreaturePhenotype) -> f32 {
+        clamp01(0.35 + 0.55 * phenotype.body.injury_resistance)
+    }
+
+    fn age_organs(&mut self, wear: f32) {
+        if wear <= 0.0 {
+            return;
+        }
+        for organ in &mut self.organs {
+            let load = 0.75
+                + 2.0 * organ.energetic_cost
+                + 0.35 * (1.0 - organ.energy)
+                + 0.4 * organ.temperature_stress
+                + 0.3 * organ.damage;
+            let loss = wear * load;
+            organ.integrity = clamp01(organ.integrity - loss);
+            organ.damage = clamp01(organ.damage + loss);
+            organ.repair_capacity = clamp01(organ.repair_capacity - 0.65 * loss);
+        }
+        self.refresh_compatibility_projections();
+    }
+
     fn baseline(phenotype: &CreaturePhenotype) -> Self {
         let energy = clamp01(0.50 + 0.50 * phenotype.body.metabolic_efficiency);
         let organs = OrganKind::ALL.map(|kind| OrganPhysiology {
@@ -119,7 +141,7 @@ impl BodyState {
             integrity: 1.0,
             damage: 0.0,
             temperature_stress: 0.0,
-            repair_capacity: clamp01(0.35 + 0.55 * phenotype.body.injury_resistance),
+            repair_capacity: Self::inherited_repair_capacity(phenotype),
             cadence_ticks: match kind {
                 OrganKind::NeuralSupport | OrganKind::Circulatory => 1,
                 OrganKind::Locomotor | OrganKind::Thermoregulatory => 6,
@@ -163,6 +185,7 @@ impl BodyState {
     ) -> Self {
         let injury_gain = event.damage * (1.0 - phenotype.body.injury_resistance);
         let turnover = phenotype.body.metabolic_turnover;
+        let digestion = self.organ(OrganKind::Digestive).integrity;
         let recovery = event.sleep_recovery * turnover;
         let temperature_stress = if !thermal_balance.suppress_sleep_thermal_relief
             && thermal_balance.passive_relief == 0.0
@@ -242,7 +265,8 @@ impl BodyState {
                 * turnover
                 * sleep_metabolic_rate;
             // Sleep is not nutrition, including for genomes without repair receptors.
-            organ.energy = clamp01(organ.energy + event_share + nutrition_gain - periodic_upkeep);
+            organ.energy =
+                clamp01(organ.energy + event_share + nutrition_gain * digestion - periodic_upkeep);
             if can_repair {
                 // Both chemical and legacy repair pay from local reserve.
                 let repair = repair_signal.map_or(recovery * organ.repair_capacity, |signal| {
@@ -548,27 +572,44 @@ impl PassiveBodyUpkeepPolicy {
     pub const EFFICIENCY_LOAD_BASE: f32 = 1.10;
     pub const EFFICIENCY_LOAD_SPAN: f32 = 0.20;
 
+    pub fn reference_lifespan_ticks(phenotype: &CreaturePhenotype) -> u64 {
+        let minutes = 10.0 + 50.0 * f64::from(phenotype.body.lifespan_scale.clamp(0.0, 1.0));
+        rounded_ticks(minutes * 60.0 * f64::from(crate::WORLD_TICKS_PER_SECOND))
+    }
+
+    /// Integral of an increasing adult wear rate over the elapsed biological age.
+    /// A saved old creature accumulates only the wear experienced since that save.
+    fn senescence_dose(previous: Tick, next: Tick, phenotype: &CreaturePhenotype) -> f32 {
+        let reference = Self::reference_lifespan_ticks(phenotype) as f64;
+        let onset = reference * 0.25;
+        if next.raw() as f64 <= onset {
+            return 0.0;
+        }
+        let start = (previous.raw() as f64 - onset).max(0.0);
+        let end = (next.raw() as f64 - onset).max(0.0);
+        ((end - start) * (end + start) / (reference - onset).powi(2)) as f32
+    }
+
+    pub fn body_has_failed(body: &BodyState) -> bool {
+        body.health <= 0.0 || body.energy <= 0.0
+    }
+
+    /// Compatibility for callers that previously queried a hard maximum.
     pub fn maximum_lifespan_ticks(phenotype: &CreaturePhenotype) -> u64 {
-        rounded_ticks(
-            f64::from(Self::REFERENCE_LIFETIME_TICKS)
-                * f64::from(Self::ADULT_LIFETIME_BASE_MULTIPLIER + phenotype.body.lifespan_scale),
-        )
+        Self::reference_lifespan_ticks(phenotype)
     }
 
-    pub fn is_terminal(body: &BodyState, age_ticks: u64, phenotype: &CreaturePhenotype) -> bool {
-        Self::is_terminal_with_age_death(body, age_ticks, phenotype, true)
+    pub fn is_terminal(body: &BodyState, _age_ticks: u64, _phenotype: &CreaturePhenotype) -> bool {
+        Self::body_has_failed(body)
     }
 
-    /// The development override affects only the age threshold, never physiology.
     pub fn is_terminal_with_age_death(
         body: &BodyState,
-        age_ticks: u64,
-        phenotype: &CreaturePhenotype,
-        age_death_enabled: bool,
+        _age_ticks: u64,
+        _phenotype: &CreaturePhenotype,
+        _enabled: bool,
     ) -> bool {
-        body.health <= 0.0
-            || body.energy <= 0.0
-            || (age_death_enabled && age_ticks >= Self::maximum_lifespan_ticks(phenotype))
+        Self::body_has_failed(body)
     }
 
     pub fn body_load(phenotype: &CreaturePhenotype) -> f32 {
@@ -579,12 +620,15 @@ impl PassiveBodyUpkeepPolicy {
 
     pub fn reserve_horizon_ticks(phenotype: &CreaturePhenotype) -> u64 {
         let reference_ticks = f64::from(Self::REFERENCE_LIFETIME_TICKS);
-        let maximum_lifespan_ticks = Self::maximum_lifespan_ticks(phenotype) as f64;
+        // Food reserve and maturation use their own metabolic timescale.
+        let reserve_reference = rounded_ticks(
+            reference_ticks
+                * f64::from(Self::ADULT_LIFETIME_BASE_MULTIPLIER + phenotype.body.lifespan_scale),
+        ) as f64;
         let body_load = f64::from(Self::body_load(phenotype).max(f32::EPSILON));
         rounded_ticks(
-            (f64::from(Self::MATURATION_RESERVE_BUFFER) * reference_ticks).max(
-                f64::from(Self::NO_FOOD_RESERVE_FRACTION) * maximum_lifespan_ticks / body_load,
-            ),
+            (f64::from(Self::MATURATION_RESERVE_BUFFER) * reference_ticks)
+                .max(f64::from(Self::NO_FOOD_RESERVE_FRACTION) * reserve_reference / body_load),
         )
     }
 
@@ -941,6 +985,30 @@ impl BiochemistryState {
         thermal_balance: ThermalBalanceCandidate,
         awake_rest: AwakeRestEventV1,
     ) -> Result<Self, ScaffoldContractError> {
+        self.advance_with_organ_aging(
+            next_tick,
+            next_age,
+            event,
+            neural,
+            phenotype,
+            thermal_balance,
+            awake_rest,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn advance_with_organ_aging(
+        &self,
+        next_tick: Tick,
+        next_age: Tick,
+        event: BodyEventDelta,
+        neural: Option<&NeuralEmissionFrame>,
+        phenotype: &CreaturePhenotype,
+        thermal_balance: ThermalBalanceCandidate,
+        awake_rest: AwakeRestEventV1,
+        age_organs: bool,
+    ) -> Result<Self, ScaffoldContractError> {
         awake_rest.validate_for(event, &phenotype.chemistry.biochemical)?;
         validate_unit_values(&[thermal_balance.passive_relief])?;
         self.validate_against(phenotype)?;
@@ -999,7 +1067,7 @@ impl BiochemistryState {
             ),
             ..event
         };
-        let body = self.body.apply_event(
+        let mut body = self.body.apply_event(
             self.tick,
             next_tick,
             event,
@@ -1010,6 +1078,13 @@ impl BiochemistryState {
             sleep_metabolic_rate,
             thermal_balance,
         );
+        if age_organs {
+            body.age_organs(PassiveBodyUpkeepPolicy::senescence_dose(
+                self.development.age_ticks,
+                next_age,
+                phenotype,
+            ));
+        }
         body.validate_contract()?;
         let development = if development_steps > 0 {
             DevelopmentReadiness::derive(

@@ -146,7 +146,17 @@ impl HeadlessWorld {
         neural: Option<&NeuralEmissionFrame>,
         relief: ThermalBalanceCandidate,
     ) -> Result<(), ScaffoldContractError> {
-        if self.thermal_contact_candidate.is_some() {
+        if self.disable_age_death {
+            self.organism_registry.advance_biology_body_research_v1(
+                organism,
+                tick,
+                event,
+                neural,
+                relief,
+                alife_core::AwakeRestEventV1::NONE,
+                false,
+            )
+        } else if self.thermal_contact_candidate.is_some() {
             self.organism_registry
                 .advance_biology_thermal_candidate(organism, tick, event, neural, relief)
         } else if let Some(neural) = neural {

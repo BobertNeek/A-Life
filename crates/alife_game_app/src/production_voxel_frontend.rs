@@ -568,7 +568,7 @@ pub struct ProductionVoxelLaunchConfig {
     pub profile_id: ProductionFrontendProfileId,
     pub world_source: ProductionWorldSource,
     pub new_game_founder: crate::NewGameFounderSelection,
-    /// New Game override; None uses the current no-age-cap product default.
+    /// New Game override. Ordinary founders experience progressive organ wear.
     /// Existing worlds always retain their saved setting.
     pub disable_age_death: Option<bool>,
     pub population: Option<u16>,
@@ -619,6 +619,10 @@ impl ProductionVoxelLaunchConfig {
             developer_overlay: false,
             ui_settings_path: None,
         })
+    }
+
+    pub fn organ_aging_disabled_for_new_game(&self) -> bool {
+        self.disable_age_death.unwrap_or_default()
     }
 
     pub fn effective_population(&self) -> u16 {

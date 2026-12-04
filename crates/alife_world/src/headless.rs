@@ -80,7 +80,7 @@ const EAT_RADIUS: f32 = 1.25;
 const CARRY_GRIP_DISTANCE: f32 = 0.5;
 /// Physical interval shared by graphical and unpaced hosts. Acceleration changes
 /// how quickly intervals execute, never the displacement within an interval.
-pub const WORLD_TICKS_PER_SECOND: u32 = 20;
+pub use alife_core::WORLD_TICKS_PER_SECOND;
 const WALK_SPEED_UNITS_PER_SECOND: f32 = 2.0;
 const MOVE_STEP: f32 = WALK_SPEED_UNITS_PER_SECOND / WORLD_TICKS_PER_SECOND as f32;
 // A second of peer touch supplies one small care-sized exposure. This is a
@@ -2172,7 +2172,7 @@ impl HeadlessWorld {
         self.disable_age_death
     }
 
-    /// Temporary New Game program option; biological aging still advances.
+    /// Configure future organ wear before the first tick. Development always advances.
     pub fn set_age_death_disabled_for_new_game(
         &mut self,
         disabled: bool,
@@ -2185,20 +2185,15 @@ impl HeadlessWorld {
     }
 
     /// Explicit experimenter counterfactual COPY of a still-living world.
-    /// Disables only the existing age-death cutoff, not biological aging, health
-    /// or energy death. Never revives a dead/terminal record or mutates the source.
+    /// Suspend further organ wear in the copy. Development, accrued damage
+    /// and death from physiological failure continue normally.
     pub fn fork_without_age_death_for_research(&self) -> Result<Self, ScaffoldContractError> {
         if self.disable_age_death || self.organism_registry.iter().next().is_none() {
             return Err(ScaffoldContractError::InvalidDecisionEvidence);
         }
         for record in self.organism_registry.iter() {
             if !record.lifecycle().is_alive()
-                || PassiveBodyUpkeepPolicy::is_terminal_with_age_death(
-                    &record.biochemistry().body,
-                    record.age_at(self.tick)?.raw(),
-                    record.phenotype(),
-                    true,
-                )
+                || PassiveBodyUpkeepPolicy::body_has_failed(&record.biochemistry().body)
             {
                 return Err(ScaffoldContractError::InvalidDecisionEvidence);
             }
@@ -2944,13 +2939,7 @@ impl HeadlessWorld {
                     .organism_registry
                     .get(organism_id)
                     .ok_or(ScaffoldContractError::InvalidId)?;
-                let age_ticks = record.age_at(next_tick)?.raw();
-                PassiveBodyUpkeepPolicy::is_terminal_with_age_death(
-                    &record.biochemistry().body,
-                    age_ticks,
-                    record.phenotype(),
-                    !candidate.disable_age_death,
-                )
+                PassiveBodyUpkeepPolicy::body_has_failed(&record.biochemistry().body)
             };
             if terminal {
                 candidate
@@ -6367,6 +6356,7 @@ impl HeadlessWorld {
                     neural,
                     relief,
                     *recovery,
+                    !self.disable_age_death,
                 )
                 .map_err(map_organism_registry_error)?;
         } else {
@@ -15132,7 +15122,7 @@ mod task_3_2a_tests {
     }
 
     #[test]
-    fn try_advance_tick_applies_maximum_lifespan_in_stable_order_and_rolls_back() {
+    fn try_advance_tick_applies_organ_aging_in_stable_order_and_rolls_back() {
         let mut forward = task_4_1_world_with_registration_order(&[
             TASK_4_1_LOW_ORGANISM,
             TASK_4_1_HIGH_ORGANISM,
@@ -15151,14 +15141,14 @@ mod task_3_2a_tests {
         let high_maximum =
             alife_core::PassiveBodyUpkeepPolicy::maximum_lifespan_ticks(before_high.phenotype());
         // Founder seed variation no longer changes the shared v2 body
-        // foundation's maximum lifespan.
+        // foundation's inherited aging reference.
         assert_eq!(low_maximum, high_maximum);
         assert!(low_maximum > 0);
         let next_tick = Tick::new(low_maximum);
         let current_tick = Tick::new(next_tick.raw().saturating_sub(1));
 
         for world in [&mut forward, &mut reverse] {
-            // Isolate age retirement from the now-physical peer contact source.
+            // Isolate organ wear from physical peer contact.
             let peer = world.entity_id("agent-high").unwrap();
             world
                 .editor_move_object(peer, Vec3f::new(2.0, 0.0, 0.0))
@@ -15223,10 +15213,10 @@ mod task_3_2a_tests {
             let record = task_4_1_record_state(&age_disabled, organism_id);
             assert!(record.lifecycle().is_alive());
             assert_eq!(record.age_at(next_tick).unwrap(), next_tick);
-            assert_eq!(record.biochemistry(), &expected_biology);
+            assert!(record.biochemistry().body.health > expected_biology.body.health);
         }
         // Already-sealed biology at the next tick still retires on depleted
-        // reserves or failed organs, independently of the disabled age cap.
+        // reserves or failed organs while further age-related wear is disabled.
         let terminal_tick = Tick::new(next_tick.raw() + 1);
         for organism_id in [TASK_4_1_LOW_ORGANISM, TASK_4_1_HIGH_ORGANISM] {
             let record = task_4_1_record_state(&age_disabled, organism_id);
@@ -15324,9 +15314,9 @@ mod task_3_2a_tests {
             });
         }
         for organism_id in [TASK_4_1_LOW_ORGANISM, TASK_4_1_HIGH_ORGANISM] {
-            let terminal_record = task_4_1_record_state(&forward, organism_id);
-            assert_eq!(terminal_record.lifecycle().death_tick(), Some(next_tick));
-            assert!(!terminal_record.lifecycle().is_alive());
+            let record = task_4_1_record_state(&forward, organism_id);
+            assert!(record.lifecycle().is_alive());
+            assert!(record.biochemistry().body.health < 1.0);
         }
         assert_eq!(
             forward.canonical_signature_digest().unwrap(),
