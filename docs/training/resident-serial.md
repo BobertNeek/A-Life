@@ -1,8 +1,8 @@
 # Experimental finite resident serial care
 
 For continued learning in the same living individual, use the
-[continuous-world host](training-continuous-world.md) and its
-[same-individual PPO contract](training-same-individual-ppo.md). Its default mode
+[continuous-world host](continuous-world.md) and its
+[same-individual PPO contract](same-individual-ppo.md). Its default mode
 restores the saved world and installs updated policies without replacing the life.
 Its explicit `--fresh-world` option retains the finite Feeding diagnostic.
 The `--resident-serial` producer documented below instead creates a fresh world

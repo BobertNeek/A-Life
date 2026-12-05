@@ -22,11 +22,11 @@ nonpolicy genome, physical phenotype, physiology, lifecycle, world, tracking,
 speech, other organisms and all brain/memory state-graph references remain bound.
 Nothing removes private state or topology from an arbitrary saved creature.
 
-This boundary follows [fresh world/body construction](../crates/alife_world/src/new_game.rs),
-[physical expression](../crates/alife_core/src/evolutionary_genetics.rs), and
-[exact candidate loading](../crates/alife_core/src/phenotype/construction.rs).
-The [pilot](../crates/alife_game_app/src/foundation_training.rs) emits the identity
-before runtime admission. The [runtime](../crates/alife_game_app/src/gpu_live_runtime.rs)
+This boundary follows [fresh world/body construction](../../crates/alife_world/src/new_game.rs),
+[physical expression](../../crates/alife_core/src/evolutionary_genetics.rs), and
+[exact candidate loading](../../crates/alife_core/src/phenotype/construction.rs).
+The [pilot](../../crates/alife_game_app/src/foundation_training.rs) emits the identity
+before runtime admission. The [runtime](../../crates/alife_game_app/src/gpu_live_runtime.rs)
 compiles the exact candidate without a restored checkpoint, creates a fresh
 resident, memory and topology, and inserts a new neural brain. Stage/promotion
 validate provenance but do not initialize behavioral parameters. A CPU-only

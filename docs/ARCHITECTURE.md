@@ -1,288 +1,86 @@
 # Current implementation map
 
-> This guide maps the current implementation. The [organism and gameplay design](architecture/ALife_Complete_Organism_and_Intelligence_Architecture_v2.0_CONTROLLING.md) describes the intended behavior; current layouts and constants remain replaceable.
+> Maps the current codebase. Intended organism/gameplay behavior lives in the [controlling architecture](architecture/ALife_Complete_Organism_and_Intelligence_Architecture_v2.0_CONTROLLING.md); current layouts and constants remain replaceable.
 
 ## Authority model
 
-A-Life separates cognition, world truth, and presentation.
-
 ```text
-world perception + unscored legal candidates
-                    |
-                    v
-       GPU neural selection and learning
-                    |
-                    v
- world validation -> execution -> sealed outcome
-                    |
-                    v
-      read-only presentation projection
+world perception + unscored legal candidates  (alife_world)
+                    │
+                    ▼
+   GPU neural selection & learning            (alife_gpu_backend / alife_runtime)
+                    │
+                    ▼
+ world validation → execution → sealed outcome (alife_world)
+                    │
+                    ▼
+    read-only presentation projection         (alife_game_app / Bevy)
 ```
 
-- `alife_world` owns perception facts, legality, candidate construction, action execution, outcomes, ecology, speech events, persistence, and world identity.
-- `alife_gpu_backend` owns gameplay neural state and WGSL execution.
-- The opt-in offline CPU trainer in `alife_training/cpu-backend` executes native
-  graph and learning semantics. Its results identify CPU execution separately
-  from the gameplay GPU path.
-  Native handoffs preserve weights, moments and exact integer ages; qualification
-  limits are recorded in the [CPU backend report](performance/20261019-native-cpu-training-backend.md).
-- `alife_game_app` schedules the live loop and translates authoritative state into player-facing surfaces.
-- Renderers and UI never own simulation truth.
+- `alife_world` owns perception facts, legality, candidates, execution, outcomes, ecology, speech events, persistence, and world identity.
+- `alife_gpu_backend` owns gameplay WGSL execution and GPU neural state. Unavailable hardware returns typed `Unavailable`; CPU helpers never take over production gameplay.
+- `alife_training` (`cpu-backend` feature) runs opt-in offline CPU training with identical compiled neural/learning semantics, preserving weights, moments, and integer optimizer ages (reported separately; see [CPU backend report](performance/20261019-native-cpu-training-backend.md)).
+- `alife_game_app` schedules the live loop and projects authoritative state into Bevy UI/rendering; renderers never mutate world truth.
 
 ## Workspace map
 
 | Crate | Responsibility |
 | --- | --- |
-| `alife_core` | Engine-neutral ABI, genomes, phenotypes, foundations, capacity, memory, language, and reference helpers |
-| `alife_world` | Authoritative world, ecology, perception, candidates, actions, outcomes, speech, persistence, and voxel snapshot data |
-| `alife_gpu_backend` | GPU buffers, WGSL neural execution, plasticity, sleep, and state capture |
-| `alife_runtime` | Shared GPU session and checkpoint authority |
-| `alife_archive` | Immutable birth/life manifests, content-addressed assets, lineage, and learned checkpoints |
-| `alife_storage` | Optional shared logical-byte budgets for exclusively owned temporary output trees |
-| `alife_school` | In-world language nursery and speech exposure |
+| `alife_core` | Engine-neutral ABI, genomes, phenotypes, foundations, brain classes, memory, language, chemistry |
+| `alife_world` | Authoritative world, ecology, perception, candidates, actions, outcomes, speech, persistence |
+| `alife_gpu_backend` | GPU buffers, WGSL neural execution, plasticity, sleep consolidation, state capture |
+| `alife_runtime` | Shared GPU session, lifecycle ordering, and durable checkpoint authority |
+| `alife_archive` | Immutable birth/life manifests, SQLite index, content-addressed assets, lineage, checkpoints |
+| `alife_storage` | Optional process-local logical-byte quotas for exclusively owned output trees |
+| `alife_school` | In-world language nursery and grounded speech exposure |
 | `alife_semantic` | Private local SLM prior and bounded speech translation |
-| `alife_training` | Offline neural training, replay, and CPU/GPU state handoff |
-| `alife_tools` | Developer asset tools, persistence validators, and GPU diagnostics |
-| `alife_game_app` | CLI, headless smokes, production Bevy shell, GPU live runtime, controls, stable render identity, and voxel presentation |
+| `alife_training` | Offline foundation training, replay, cooperative CPU shards, CPU/GPU handoff |
+| `alife_tools` | Asset builders, persistence validators, and GPU diagnostics (`benchmark_tiers`) |
+| `alife_game_app` | CLI, headless smokes, Bevy production shell, Lantern Garden UX, voxel presentation |
 
-## Neural tick
+## Neural tick & cadences
 
-For each admitted organism, the production live runtime:
+Per admitted organism, the live runtime:
+1. Reconciles stable organism IDs with GPU residents.
+2. Gathers grounded perception and unscored legal candidates from `alife_world`.
+3. Binds cached memory/topology context without host-authored action scores.
+4. Dispatches WGSL encoding, recurrent dynamics, candidate scoring, and winner selection.
+5. Maps the winning index back to the exact legal candidate for world validation/execution.
+6. Seals the physical/biological outcome, commits GPU learning/memory/topology updates, and advances the world.
 
-1. reconciles stable organism IDs with GPU residents;
-2. gathers the current grounded perception frame;
-3. asks the world for unscored legal candidates;
-4. binds memory and topology context without adding host-authored action scores;
-5. dispatches WGSL neural encoding, recurrent dynamics, candidate scoring, and winner selection;
-6. binds the selected index back to the exact candidate;
-7. asks the world to validate and execute the command;
-8. seals the outcome and applies GPU learning, memory, and topology updates;
-9. advances the world after the batch.
+- **Cadences:** Senses, selection, and outcome plasticity run every tick; focused episodic recall (≤16 records/channel) runs every 4 ticks or on major change; concept summaries and quiet topology updates run every 10 ticks. Each candidate gets a fresh decision key. Candidate memory admits consequences, surprises, manipulation, blocked attempts, and first novel inspection. Foundation training uses batched GPU mutable-state capture (`capture_training_states`).
+- **Action & sign policy:** `ActionCandidate` and `SpeechPayload` decoders are signed. Dedicated motor populations cover `Ingest`, `Contact` (`Grab`), `Other` (`Play`), `Manipulate`, `Locomote`, and `Avoid` (valence-aware `Approach` via feature 15; non-contact spatial retreat fallback for `Avoid`). Legacy/V2 recurrent `MotorProposal` genetic weights stay nonnegative; opt-in fresh `N2048ExperimentalGraphV3` permits signed recurrent `MotorProposal` weights (new compatibility family, incompatible with V2 saves/checkpoints).
 
-Ordinary play uses cached memory cues for attention and one focused episodic
-recall every four ticks or on significant changes, searching at most sixteen
-records per channel. Concept summaries and quiet topology observations run
-every ten ticks. Immediate senses, neural selection and GPU outcome learning
-remain at tick rate. Each candidate receives a fresh current-frame decision key,
-even when its expectancy is cached. Foundation training retains the audited
-per-frame path with batched GPU mutable-state capture (`capture_training_states`).
-Candidate memory admits consequences, surprises, manipulation, blocked attempts,
-and first novel inspection rather than routine movement ticks.
+## Opt-in independent orientation (schema 2)
 
-Action arbitration uses signed `ActionCandidate` and `SpeechPayload` decoder projections.
-Legacy and anchored V2 recurrent `MotorProposal` genetic weights remain nonnegative.
-The explicit fresh `N2048ExperimentalGraphV3` foundation permits signed recurrent
-`MotorProposal` genetic weights, including `TemporalPredictive -> ActionPlanning`
-tracts. V3 keeps V2 initial weights, coordinates and sensor anchors, but has a new
-recipe, foundation ID and compatibility family; it cannot resume V2 lives,
-checkpoints or optimizer histories. Compilation, mutation, CPU/GPU Adam metadata
-and founder merge use this immutable identity-bound sign policy. Homeostatic
-nonnegative and lateral-inhibition strictly negative genetic policies are unchanged.
-Runtime effective weights still combine genetic, lifetime and fast-plastic values
-without a new sign clamp. This opt-in does not change New Game defaults.
+Fresh-genome opt-in (`CognitiveArchitectureGenomeParameters::with_independent_orientation_v2`) changes phenotype identity (old checkpoints do not migrate):
+- Schema 1 prefixes `Locomotion/Manipulation/Vocal/Posture` (default 1 head). Schema 2 prefixes `Locomotion/Orientation` (plus further heads) so `Look` can sample independently when another channel owns the global representative.
+- Uses a distinct v2 GPU config mask with the unchanged 6-slot joint-selection receipt format. Not enabled globally and not a navigation policy.
 
-Action arbitration has dedicated
-motor neuron populations per `CandidateActionFamily` (`Ingest`, `Contact` for `Grab`,
-`Other` for `Play`, `Manipulate`, `Locomote`, and `Avoid`). Innate `Approach` priors
-are valence-aware via chemical/recalled valence (`feature 15`), and `Avoid` includes a
-non-contact spatial retreat fallback.
+## Biology, rest, aging & plasticity
 
-GPU unavailability is typed unavailability. CPU reference helpers do not take over the production neural policy.
+- **Inherited chemistry & 3-factor learning:** Sparse chemical graphs carry species baselines/reactions/emitters/receptors and a diploid `BiologicalValueProfile` sealed in biology snapshots. Baseline dopamine/cortisol modulate measured deltas rather than bare action existence. WGSL (`closed_loop_plasticity.wgsl`) and CPU training share `q = local_third_factor * credited_eligibility` and `delta_fast = lr * alpha * q - norm * abs(q) * post^2 * effective`, so zero local credit leaves genetic/lifetime weights intact.
+- **Progressive organ aging:** New Game enables gradual organ wear across an inherited 10–60 min reference lifespan (`--disable-age-death` opts into an age-protected world; loads preserve saved setting). Wear starts at 25% of lifespan, scales with workload/energy/damage/thermal stress, reduces digestive meal yield, and retires the organism on health/energy exhaustion.
+- **Rest & realized translation:** Biology advances once per motor bundle. `Rest` grants zero `sleep_recovery` if any path segment translates the organism (even opposite segments with zero net displacement). Blocked moves and in-place body turns (zero translation) can still coexist with stationary rest. Regressions: `cargo test -p alife_world --lib rest_motion_ -- --test-threads=1`.
+- **Sleeping contact withdrawal:** Scheduled sleeping/no-decision bodies with fresh damaging contact suppress recovery and withdraw outward (or bounded backward if unlocalized) without waking cognition, creating voluntary episodes, or granting learning credit.
+- **Separate research mechanisms:** [Awake-rest V1](experiments/awake-rest-recovery/RESULTS.md) (fatigue-only relief outside neural enumeration) and [recovery-timescale V1](experiments/recovery-timescale-v1/RESULTS.md) (separated fatigue/sleep-pressure buildup rates) remain opt-in research baselines.
 
-## Opt-in independent orientation
+## Entity locomotion clearance
 
-Independent orientation is an explicit fresh-genome opt-in, not a change to
-existing creatures. `CognitiveArchitectureGenomeParameters::with_independent_orientation_v2`
-sets persisted architecture schema 2. With two heads its channel prefix is
-Locomotion/Orientation; further heads add Manipulation, Vocal and Posture.
-Schema 1 keeps the original Locomotion/Manipulation/Vocal/Posture prefix, default
-one head, serialized fields and canonical hash stream. A global Look winner can
-still issue orientation under either version. New schema 2 permits Look to be
-sampled independently when another channel owns the global representative.
+- **Swept sphere:** Entity obstacles block body motion with a closed 3D swept sphere of `obstacle_radius + LocomotionLimits.body_radius` (default `0.2` without terrain), isotropic in 3D, with stable entity-ID tie-breaking. Local steering uses the same expanded radius (or the larger conservative carrying envelope) and projects candidate endpoint heights via terrain height queries before classifying overlap escape; only the winning candidate runs full terrain/slope/water/swept validation. Terrain-AABB footprints and legacy reach/contact/carry checks remain separate.
+- **Legacy overlap escape:** Moves starting inside an expanded obstacle sphere may escape only if squared center distance increases throughout the segment (strictly outward at exact boundary; stationary/inward/tangent blocked), checked per obstacle.
+- **Player placement:** New agent placements cannot create new expanded obstacle overlap (existing overlap may be kept or improved); air-carry stays endpoint-only and legacy pickup/release recovery stays available.
 
-The receiving parent's architecture version determines inherited layout; v2
-mutation bounds cover its five implemented channels, and the existing compiled
-motor-width budget still applies. Species-specific mapping is not introduced.
-The version changes phenotype identity; old learned checkpoints are not migrated
-or reinterpreted. GPU brain configuration uses a distinct v2 mask marker, while
-the existing six-slot joint-selection/eligibility receipt format is unchanged.
-CPU sampling/probability and GPU upload/admission use the same channel policy.
+## Production voxel startup & Lantern Garden presentation
 
-This capability is not a navigation policy. Existing gaze logits can repeatedly
-swivel toward a head limit. HOLD_GAZE, absent-look, physical head-limit, blank-scene,
-and feeding controls must be distinguished from useful learned search. Do not
-turn it on globally or infer better navigation from a plumbing test.
+Startup runs GPU/content preflight, restores a portable save and required GPU runtime, installs the GPU tick loop, and spawns the Bevy scene:
+- The GPU runtime owns `HeadlessWorld` and publishes immutable tick-bound presentation frames (skipping unchanged writes and reusing validated island geometry on warm save restore).
+- The renderer projects live transforms, spawns newborn roots, processes retirement queues, and layers local procedural animation + Lantern Garden UX (wordless 7-control care dock, kinship album, orchard, field signs, field camera, rattle play) strictly read-only.
+- Uses one layered-grid terrain path, one lighting path, batched terrain surfaces, lazy overlays, shared effect assets, and modular Hearthling parts. Dynamic overlays and some VFX triggers remain launch-snapshot derived.
 
-## Rest and realized translation
+## Persistence, archives & failure semantics
 
-The world combines a factorized motor bundle into one body event and advances
-biology once. Selecting `Rest` does not grant sleep recovery when another
-part of that interval actually translates the organism. Before the
-biology advance, the world checks each realized displacement and clears only
-`sleep_recovery` if any segment is nonzero. Separate path segments matter:
-opposite movements still count as work even when their net displacement is zero.
-
-A blocked move with no displacement can coexist with successful stationary
-rest. Its existing attempt cost remains charged. Movement costs, nutrition,
-contact, damage, and other doses are not replaced or applied twice. This rule
-does not change inherited chemistry, neural action selection, or saved state.
-This check is translation-only. An in-place body turn changes body yaw and may
-move a carried object, but currently reports zero organism displacement, so
-`Turn` plus `Rest` can still receive recovery. Head/gaze orientation is distinct
-from body turning. A future yaw rule must use realized body rotation and preserve
-blocked-turn semantics, rather than rejecting a selected command.
-
-Scheduled sleeping/no-decision intervals admit a separate physical contact
-response for their explicit organism IDs. Fresh damaging contact suppresses
-physical recovery even when withdrawal is blocked. Localized sources determine
-an outward direction; fresh unlocalized damage uses bounded backwards translation
-without changing body yaw. Quiet sleep and chronic pain without fresh damage do
-not trigger this response. Awake residents with no selection are not included,
-and a Completed consolidation held for durability remains eligible even though
-it receives no recovery dose.
-
-This body response neither wakes cognition nor creates a voluntary episode or
-learning credit. The scheduler, consolidation payload and neural writes retain
-their ordinary progression and capture obligations. The enclosing staged tick
-owns rollback; each due body advances biology once, and bodies already advanced
-by a voluntary transaction are skipped. Current body state is available through
-normal later perception. The host regression fixtures use scalar driver identities
-and do not prove device execution. Separate `sleeping_body_software_runtime_`
-fixtures use an explicitly injected CPU Vulkan test backend to exercise runtime
-code and exact capture/restore. They do not qualify ordinary hardware admission,
-which continues rejecting software adapters.
-
-The `rest_motion_` world regressions cover moving rest with and without a held
-object, stationary and blocked rest, energy parity with movement alone, one
-biology advance, rollback, and cancelled-path normalization. Run them with
-`cargo test -p alife_world --lib rest_motion_ -- --test-threads=1`.
-
-A separate [awake-rest V1 research mechanism](experiments/awake-rest-recovery/RESULTS.md)
-uses a fresh inherited fatigue-only emitter and an explicit typed world request.
-It is outside ordinary neural action enumeration and preserves all existing
-Rest/NO_POSTURE behavior. The measured non-breeding fixture relieves fatigue
-without a sleep dose or added SleepPressure clearance. The event-gated successor
-retains otherwise-valid mutant inheritance while keeping inactive rows inert;
-seeded construction checks do not qualify a breeding population or neural use.
-
-A separate [fresh recovery-timescale calibration](experiments/recovery-timescale-v1/RESULTS.md)
-changes only inherited waking production rates before expression. It separates
-fatigue and sleep-pressure timers inside the unchanged founder lifespan, while
-ordinary constructors, saved chemistry, recovery mechanisms and value weights
-remain unchanged. Its natural buildup and scripted physical recovery fixtures
-do not establish work-based fatigue or autonomous neural recovery.
-
-## Inherited biochemical learning signals
-
-Chemical dynamics remain in the inherited sparse graph: species baselines and
-decay, reactions, emitters, and receptors. The same graph carries a
-`BiologicalValueProfile` for measured drive/hormone changes, energy, injury, and
-failed-attempt disappointment. Its two homologs use the existing chemistry
-inheritance path. A sealed biology snapshot stores the expressed profile and
-validates it against its phenotype; the world cannot choose those weights.
-
-Baseline dopamine and cortisol modulate measured consequences rather than
-rewarding/punishing an action merely for existing. WGSL waking fast plasticity
-(`closed_loop_plasticity.wgsl`) and the opt-in native CPU backend use the same
-per-synapse credit `q = local_third_factor * credited_eligibility`, with
-`delta_fast = learning_rate * alpha * q - normalization_rate * abs(q) * post^2 * effective`.
-Thus zero local credit does not cancel expressed genetic/lifetime strength through
-fast weights; existing fast-weight bounds still apply. This corrects future CPU
-updates without rewriting acquired state, changing GPU arithmetic or migrating
-checkpoints. The founder PPO objective
-uses this same causal frame and the inherited action-credit receptor profile.
-
-## Production voxel startup
-
-The production frontend performs a GPU and content preflight, selects or materializes a portable save, restores a required GPU runtime, installs a GPU tick system, and spawns the voxel scene.
-
-The current split is important:
-
-- the GPU runtime owns a live `HeadlessWorld`;
-- the renderer loads its initial visual records from the source save;
-- the GPU runtime publishes immutable, tick-bound presentation frames;
-- the renderer projects matching live transforms and creates missing newborn presentation roots;
-- runtime retirement events remove the matching Bevy hierarchy and identity-map entry;
-- reconciliation clears stale selection, follow, and scene records;
-- procedural animation remains local presentation layered on the authoritative root position.
-
-The adapter is read-only with respect to world truth. Presentation loss cannot change the organism, action, or lifecycle result.
-
-The active graphics stack uses one layered-grid terrain path, one lighting path, batched terrain surfaces, lazily created overlay meshes, shared effect assets per effect kind, and modular creature parts. Dynamic overlay contents and VFX trigger selection remain launch-snapshot derived and are explicitly flagged in source.
-
-## Persistence
-
-Portable saves can carry optional GPU runtime state. Validation binds a sealed checkpoint to save identity and world tick, forbids bulk neural readback as gameplay authority, and stops on invalid state. Atomic replacement keeps voxel persistence and GPU checkpoint identity aligned.
-
-Checkpoint modes remain distinct:
-
-- `GeneticRebuild` reconstructs inherited cognition from foundation plus genome.
-- `DurableLearnedFounder` preserves selected consolidated learning and durable memories while clearing transient and world-local state.
-- `ExactResume` restores a sealed runtime boundary.
-
-## Archive and lifecycle
-
-The runtime supports two required transactions:
-
-- create the immutable genetic birth archive before GPU insertion;
-- seal final outcome and life statistics, optionally capture learned state, archive the life, then retire the GPU handle and remove the world entity.
-
-These methods and presentation retirement hooks are implemented. A fresh production run still needs to prove the complete autonomous birth, archive, retirement, and reload sequence.
-
-## Teacher and local SLM
-
-Teacher input is ordinary spatial perception: speech, glyphs, objects, gestures, demonstrations, and visible consequences. The teacher may privately grade and plan, but creature-facing feedback becomes a world event.
-
-The private local SLM has two bounded uses:
-
-- weak developmental prior requests;
-- surface translation between human text and already bounded token schemas.
-
-It cannot select actions, choose targets, inject reward, change weights, create hidden concepts, or bypass world perception. The active product uses optional SLM speech translation; it does not feed a local SLM prior into live GPU cognition.
-
-## Failure semantics
-
-Neural dispatch failure makes that neural action unavailable. The Bevy shell currently records unavailable telemetry rather than necessarily closing the application. Documentation and UI must distinguish neural failure-stop from process termination.
-
-### Entity locomotion clearance
-
-Entity obstacles block body motion with a closed 3D swept sphere centered at the
-object's authored position, using authored obstacle radius plus the terrain's
-`LocomotionLimits.body_radius` (default 0.2 without terrain). The same expanded
-radius determines admission, initial overlap, tangency and earliest-surface
-contact, with entity-ID ties stable. Local steering uses authored obstacle radii
-plus the same body radius, or its existing larger conservative carrying envelope.
-This is an isotropic approximation: body radius changes vertical as well as
-horizontal clearance, including elevated obstacles and sloping trajectories.
-Terrain-AABB footprint validation remains separate and unchanged. Legacy
-hand/contact reach, tactile sensing, visual centers, hazard contact, and carried
-pose/sweep checks retain their own existing geometry; this does not introduce
-anatomical height or hand thickness. Save fields are unchanged, but restored
-worlds continue under the corrected motion clearance.
-
-Old saves and editor poses can already overlap an expanded entity sphere. A
-nonzero body move may escape a strict overlap only when squared center distance
-increases throughout the segment (initial radial dot product is nonnegative).
-At an exact boundary the move must point strictly outward; stationary, inward,
-and boundary-tangent moves remain blocked. Each obstacle is checked separately,
-including obstacles farther along the escape segment. Bounded local steering
-uses this same directional rule on each actual candidate displacement, including
-the exact original approach X/Z endpoint and terrain-projected endpoint height,
-without bypassing its view or detour limits,
-terrain checks, or conservative carrying envelope.
-
-Player placement uses a separate static rule for agents: new destinations may
-not create expanded body overlap with an entity obstacle. A preexisting overlap
-may be kept or improved, per obstacle, while air carrying stays endpoint-only.
-Initial pickup, unchanged projected ground, and release to the accepted ground
-remain available for recovery, including legacy held saves and editor geometry
-changes during a hold. Thus a released pose is not guaranteed overlap-free.
-Terrain support still uses the declared body limits, and item placement and
-carried-grip validation retain their existing geometry. No save migration or
-new persistent field is needed.
-
-Steering projects candidate endpoint heights with the immutable terrain height
-query before overlap escape classification. It does not run multiple terrain
-move validations: only the selected candidate receives the full authoritative
-support, slope, water and swept-path checks. Unsupported endpoints are not made
-legal by projection, and worlds without terrain retain their actual 3D candidate.
+- **Checkpoint modes:** `GeneticRebuild` (foundation + genome only), `DurableLearnedFounder` (consolidated learning + durable memory, transient/world-local state cleared), `ExactResume` (digest- and tick-bound sealed GPU continuation; fail-stop on invalid state, atomic replacement).
+- **Archive ordering:** Birth writes the immutable genetic archive *before* GPU insertion; death seals final statistics, optionally captures learned state, and writes the immutable life archive *before* GPU scrub and world despawn.
+- **Teacher & local SLM:** Teachers enter via ordinary spatial perception. The private local SLM is restricted to optional surface speech translation (active) or offline weak developmental priors (not wired into live GPU cognition) and never selects actions, targets, rewards, or weights.
+- **Failure semantics:** Neural dispatch failure marks neural action `Unavailable` without silently substituting CPU; Bevy telemetry distinguishes neural failure-stop from process exit.

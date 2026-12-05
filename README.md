@@ -1,79 +1,55 @@
 # A-Life
 
-A-Life is a Rust, Bevy, wgpu, and WGSL artificial-life game and research project building persistent embodied organisms whose neural policy runs on the GPU and whose actions remain subject to an authoritative world.
+Rust, Bevy 0.18, wgpu, and WGSL artificial-life game and research workspace building persistent embodied organisms whose neural policy runs on the GPU under an authoritative world.
 
-`production-voxel` starts and ticks a GPU-authoritative cognition loop. The visible scene starts from the selected save, then projects live authoritative creature positions, adds newborns, and applies runtime retirement events.
+## Quick start (Windows)
 
-## Run the current voxel frontend
-
-Windows prerequisites:
-
-- a current Rust toolchain;
-- Git for Windows, used by the repository's validation wrappers;
-- a Vulkan-capable adapter for GPU neural execution.
-
-Start a fresh game with one creature:
+Prerequisites: current Rust toolchain, Git for Windows (PowerShell wrappers route shell scripts through Git Bash, never WSL), and a Vulkan-capable GPU.
 
 ```powershell
+# Fresh game with 1 creature (fresh seed, existing saves preserved)
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/run_production_voxel_frontend.ps1 -NewGame -Population 1
-```
 
-New Game creates a current-format creature and save. The launcher chooses a fresh seed; pass `-Seed` to choose one explicitly. Existing save files are preserved.
-
-Check an existing save's manifest, assets, and GPU setup without opening a window (`-DryRun` does not exercise New Game):
-
-```powershell
+# Preflight existing save, assets, and GPU without opening a window (-DryRun does not run New Game)
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/run_production_voxel_frontend.ps1 -DryRun
-```
 
-Print the Cargo command without executing it:
-
-```powershell
+# Print the Cargo command without running it
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/run_production_voxel_frontend.ps1 -PreviewCommand
-```
 
-Build the local Windows package:
-
-```powershell
+# Build local Windows package
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package_windows_production_voxel.ps1
 ```
 
-`MinSpecComfort1080p` is the default presentation profile. `MinimumSettings30x30` is the graphics floor. A graphics setting is not a neural fallback: production cognition remains GPU-authoritative, and unavailable neural hardware is reported as unavailable.
-
-## What exists today
-
-- World perception, unscored candidate generation, action validation, outcomes, and sealed experience are implemented.
-- WGSL selection, signed action/speech decoding, credit-gated fast plasticity, sleep consolidation, and batched training state capture are implemented. The runtime also coordinates organism-owned memory and topology sidecars on the CPU.
-- The production shell constructs and ticks that runtime.
-- The voxel UI provides camera, selection, care dock, inspector, naming, speech, save, load, pause, speed, and overlays.
-- The renderer projects tick-bound runtime transforms, births, and retirement events without owning simulation truth.
-- Read [current status](docs/STATUS.md) before treating a feature as integrated or proven.
-- Read the [organism and gameplay design](docs/architecture/ALife_Complete_Organism_and_Intelligence_Architecture_v2.0_CONTROLLING.md) before treating any current implementation choice as a permanent requirement.
+Default presentation profile: `MinSpecComfort1080p` (`MinimumSettings30x30` is the graphics floor; cognition always requires GPU).
 
 ## Project map
 
-- [Vision](docs/VISION.md) — what the project is trying to become
-- [Organism and gameplay design](docs/architecture/ALife_Complete_Organism_and_Intelligence_Architecture_v2.0_CONTROLLING.md) — organism behavior, gameplay goals, and longer-term research
-- [Status](docs/STATUS.md) — implemented, integrated, visible, and proven state
-- [Current implementation map](docs/ARCHITECTURE.md) — ownership and production data flow
-- [Roadmap](docs/ROADMAP.md) — the shortest path from here to the aspiration
-- [Development](docs/DEVELOPMENT.md) — Windows commands, checks, and diagnostics
-- [Evidence](docs/EVIDENCE.md) — measured results and their limits
-- [Current implementation reference](docs/REFERENCE.md) — technical conventions and evidence terms
+Read only what your task needs:
 
-## Current implementation boundaries
+| Document | Purpose |
+| --- | --- |
+| [AGENTS.md](AGENTS.md) | Repo-wide engineering rules (see nearest crate `AGENTS.md` too) |
+| [Vision](docs/VISION.md) | Product direction, principles, and non-goals |
+| [Controlling architecture](docs/architecture/ALife_Complete_Organism_and_Intelligence_Architecture_v2.0_CONTROLLING.md) | Intended organism, gameplay, and deferred research design (`AOA-*`) |
+| [Status](docs/STATUS.md) | Current integration state, limits, and unmeasured areas |
+| [Architecture](docs/ARCHITECTURE.md) | Current crate map, neural tick, biology, persistence, and boundaries |
+| [Roadmap](docs/ROADMAP.md) | Path from care loop to releasable game, scaling, and deferred research |
+| [Development](docs/DEVELOPMENT.md) | Build/check commands, controls, headless traces, and GPU benchmarks |
+| [Reference](docs/REFERENCE.md) | World/physics rules, brain classes, inheritance, SLM rules, and evidence terms |
+| [Evidence](docs/EVIDENCE.md) | Evidence standards and historical campaign links |
+| [Docs index](docs/README.md) | Full map of core guides, training workflows, and historical archives |
+| [Lantern Garden](docs/LANTERN_GARDEN.md) | Wordless player UX, Hand care loop, kinship album, orchard, and nursery art |
+| [Training guides](docs/training/README.md) | Offline GPU/CPU training workflows, single-current checkpoint, rehearsal |
+| [Lifelong habitats](docs/benchmarks/qualia-lifelong-habitats.md) | Disclosed cross-save habitat evaluation and aging-policy comparisons |
 
-These boundaries describe the current codebase.
+## Hard boundaries (current codebase)
 
-- Production neural execution is GPU-authoritative WGSL. There is no automatic CPU neural fallback or live CPU parity shadow.
-- The world owns legality, targets, action execution, and outcomes.
-- Teachers communicate through normal perception. The private local SLM cannot act for an organism or write its mind.
-- `Standard2048` is a reference profile, not the global brain topology. N4096 remains research-only.
-- Missing evidence is `Unknown` or `Blocked`, never a pass.
-
-Use the PowerShell wrappers in `scripts/` on Windows. They route shell checks through Git Bash rather than WSL.
+- **GPU-authoritative gameplay:** Production cognition runs in WGSL; unavailable hardware returns `Unavailable` with zero CPU fallback. Opt-in offline CPU training (`alife_training/cpu-backend`) is separate and reported as CPU.
+- **World authority:** `alife_world` owns perception, unscored legal candidates, validation, outcomes, and sealed experience; Bevy presentation is strictly read-only.
+- **Grounded teaching & private SLM:** External teachers act through ordinary spatial perception. The local SLM provides optional bounded translation or offline developmental priors only; it never selects actions, targets, rewards, or weights.
+- **Scalable brains:** `Standard2048` is a reference class, not a global shape (`N512`/`N1024`/`N2048` production-admissible; `N4096`–`Ascended5M` research tiers).
+- **Honest status:** Missing observations are `Unknown`, `Unavailable`, or `Blocked`—never a pass.
 
 ## Licensing
 
-No project license has been selected for A-Life. Third-party materials retain
-their own licenses and notices.
+No project license has been selected for A-Life. Third-party assets retain their own licenses and notices.

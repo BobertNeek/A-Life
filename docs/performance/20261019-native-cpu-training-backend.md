@@ -1,7 +1,7 @@
 # Native CPU foundation training backend
 
 The October26 single-current retention decision supersedes this report's older
-retain-history/rollback recommendations. See [the current native serial workflow](../training-current-checkpoint.md).
+retain-history/rollback recommendations. See [the current native serial workflow](../training/current-checkpoint.md).
 Historical byte measurements below retain their original scope.
 
 Dated implementation/evidence report, updated 2026-10-26. This report covers

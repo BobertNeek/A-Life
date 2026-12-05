@@ -1,74 +1,34 @@
 # Current status
 
-This describes source integration as inspected on 21 October 2026. It does not
-report a new hardware run or playtest. Dated measurements and their source
-revisions are linked in [Evidence](EVIDENCE.md).
+Source integration snapshot as of **4 December 2026**. Source integration is not a new hardware run or playtest; dated measurements live in [Evidence](EVIDENCE.md).
 
-## Production game
+## Integration summary
 
-`production-voxel` restores a selected save and a required GPU neural runtime.
-The world constructs grounded perception and unscored legal candidates; WGSL
-selects actions and applies neural learning after world execution. The renderer
-consumes tick-bound positions, births, and retirement events. It cannot change
-world truth.
+| Area | Status | Notes |
+| --- | --- | --- |
+| GPU closed-loop cognition | Integrated | WGSL encoding, recurrent dynamics, signed action/speech decoding, credit-gated Oja fast plasticity, sleep consolidation, batched training capture |
+| World, biology & aging | Integrated | Grounded terrain sight, unscored candidates, hands-on Eat/Play prep, progressive organ wear & aging (default-on in New Game; `--disable-age-death` opt-out) |
+| Production voxel shell & UX | Integrated | Lantern Garden wordless UX: 7-control care dock (`E/C/J/K/V/B/Enter`), familiarity, kinship album (`Y`), lantern pear orchard + survey (`F6`), field signs + fieldglass (`Z`), field camera (`F5`), rattle play, grounded landmarks, island geology |
+| Save/load & archives | Integrated | `GeneticRebuild`, `DurableLearnedFounder`, `ExactResume` (digest-bound GPU checkpoint); birth archive precedes GPU admission, final life archive precedes retirement |
+| Offline training & evaluation | Integrated | GPU foundation trainer + opt-in native CPU backend (exact weights/moments/integer ages), single-current checkpoint workflow ([training/current-checkpoint.md](training/current-checkpoint.md)), lifelong habitats harness ([benchmarks/qualia-lifelong-habitats.md](benchmarks/qualia-lifelong-habitats.md)) |
+| 50 creatures @ 20 FPS | **Unmeasured** | Target hardware (`i7-3770K` / 32 GB / `RTX 3050` 8 GB, 1080p) not yet measured on current `HEAD` |
 
-The player surfaces include camera/follow, creature selection and naming, care
-tools, speech, needs/inspector views, pause, speed, save, and load. Load replaces
-the runtime and reconstructs the scene. Save can include the real GPU checkpoint;
-exact restoration is distinct from genetic rebuild or a learned-founder clone.
+## Cognition & training details
 
-World/runtime lifecycle and archive hooks exist for reproduction, development,
-ageing, and death. The complete autonomous family lifecycle, retained learning,
-and visible save/load continuity still need observation through the current
-application on supported hardware.
+- **Decoders & sign policy:** Signed `ActionCandidate` and `SpeechPayload` readouts survive compilation and offline training. Legacy/V2 recurrent `MotorProposal` genetic weights stay nonnegative; opt-in fresh `N2048ExperimentalGraphV3` permits signed recurrent `MotorProposal` weights (incompatible with V2 checkpoints).
+- **Action families:** `Play` uses `Other`, `Grab` uses `Contact`, preserving physical lanes (including angular speed). Non-contact `Avoid` uses spatial bearing under danger urgency; object chemistry/temperature remain contact observations.
+- **Orientation:** Opt-in schema-2 independent orientation (`with_independent_orientation_v2`) separates `Look` sampling from locomotion; not enabled by default and not a navigation policy.
+- **Plasticity:** Waking Oja normalization scales by `abs(local_third_factor * credited_eligibility)`; zero local credit preserves genetic/lifetime weights.
+- **Language & SLM:** Spatial world speech with optional local SLM surface translation. The SLM developmental-prior service is offline-only and never wired into live gameplay cognition.
+- **Retired paths:** Former synthetic evolution, active-battery, and Era 1/EI runners are retired (preserved in Git history).
 
-## Cognition and training
+## Known limits & unmeasured behavior
 
-- Signed action and speech readouts survive foundation compilation and offline
-  training. Recurrent routes retain their inherited sign restrictions.
-- Play and Grab use distinct decoder families while retaining physical feature
-  lanes. Older learned Play coordinates and replay have different semantics.
-- Waking Oja normalization follows local third-factor credit times credited
-  eligibility; zero local credit leaves fast weights unchanged.
-- Terrain vision gates object chemistry by contact. Noncontact Avoid uses spatial
-  bearing under danger urgency; this alone does not establish learned hazard
-  recognition or avoidance under combined drives.
-- The runtime coordinates episodic memory, topology, sleep, and individual neural
-  state. Batched training captures private organism rows and streams cohort replay.
-- Language teaching uses spatial world speech and perception. A local SLM can
-  optionally translate player/creature speech. Its developmental-prior service is
-  available to offline training, but is not wired into live gameplay cognition.
-- Offline native CPU training and native GPU training preserve actor/value
-  weights, moments, and integer optimizer ages. A successful optimizer update or
-  checkpoint handoff does not establish learned-care competence.
-
-The foundation trainer and production organism loop are the execution paths.
-The former synthetic evolution, active-battery, and Era 1 runners are retired.
-
-## Known limits and unmeasured behavior
-
-- Current-source rendered controls, complete lifecycle, and fresh-process
-  restoration need hardware observation; source integration is not a playtest.
-- Dynamic overlays and some VFX triggers still derive from the launch snapshot.
-  Sleep feedback follows the living individual's authoritative sleep phase and
-  displayed pose, clears on waking/removal/load, and pauses with playback.
-- Creature LOD remains selected by graphics profile rather than camera distance.
-- Production admission supports N512, N1024, and N2048. Fresh games use the
-  built-in Nano512 founder. N2048 care training remains experimental; N4096 is a
-  research class. Enum values and population caps do not establish hardware
-  capacity or useful behavior.
-- The user target of fifty creatures at 20 FPS on i7-3770K / 32 GB /
-  RTX 3050 8 GB at 1080p remains unmeasured for the current source.
-
-This is a research alpha. A public release claim needs a working packaged game,
-observed care and learning, retained individual state, practical performance,
-and the user's release decision.
+- **Needs live hardware verification:** Full autonomous family lifecycle (birth → learning → reproduction → ageing/death → archive → fresh-process reload), rendered controls, and human first-time playability on current `HEAD`.
+- **Presentation limits:** Dynamic overlays and some VFX triggers still derive from launch snapshots (live sleep feedback follows authoritative sleep phase/pose). Creature LOD selects by graphics profile rather than camera distance.
+- **Brain admission:** Production admits `N512`, `N1024`, and `N2048`. Default New Game uses the built-in `Nano512` founder; `N2048` care founders remain experimental (`terrain-care-n2048-v1`/`v2`). `Large4096` and upper tiers (`Cognitive32768`–`Ascended5M`) are research-only.
+- **Release status:** Research alpha. Public release requires a packaged game, observed care/learning, retained individual state across restart, measured performance, and the user's release decision.
 
 ## Historical experiments
 
-EI0 measured bounded lifecycle/archive/save behavior and a GPU challenge battery
-on its original source. EI1 recorded 2,640 descendant receipts and 52,800 GPU
-dispatches but failed its learning comparison. These historical results do not
-certify current gameplay or impose promotion gates on ordinary fixes. The exact
-reports, blockers, hardware, and source revisions remain in
-[Evidence](EVIDENCE.md).
+EI0 (bounded lifecycle/archive/save + GPU battery) and EI1 (`Blocked` learning comparison across 2,640 receipts / 52,800 dispatches) describe their original revisions only and do not gate current gameplay fixes. Exact reports and revisions live in [Evidence](EVIDENCE.md).

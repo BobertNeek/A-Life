@@ -1,6 +1,6 @@
 # Simulator based varied rehearsal
 
-For native serial care retention, use [the single-current checkpoint workflow](training-current-checkpoint.md).
+For native serial care retention, use [the single-current checkpoint workflow](current-checkpoint.md).
 Cassidy's October26 direction supersedes older full-history/recent-rollback
 retention guidance. Historical receipts remain read-only migration inputs.
 

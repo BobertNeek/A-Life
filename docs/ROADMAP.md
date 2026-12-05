@@ -1,75 +1,41 @@
 # Roadmap
 
-Prioritize the persistent creature game: care, useful learning, and save/load;
-then a small community, breeding, and practical breed promotion. The
-[organism and gameplay design](architecture/ALife_Complete_Organism_and_Intelligence_Architecture_v2.0_CONTROLLING.md)
-contains the longer-term ambitions. Research mechanisms are selected when they
-help that game or answer a specific learning question.
+Prioritize the persistent creature game first (care, grounded learning, save/load, community, breeding, performance), then scale native brains and explore deferred research. Intended organism behavior lives in the [controlling architecture](architecture/ALife_Complete_Organism_and_Intelligence_Architecture_v2.0_CONTROLLING.md).
 
-## A working care loop
+## 1. Working care loop
 
-Use the actual production terrain, a fresh save, and one creature to connect
-reachable food, eating, rest, recovery, readable needs, and direct care tools.
-Observe a real GPU-selected action, its world consequence, and the matching
-visible creature. Fix the observed break and preserve existing saves.
+- Verify reachable food, eating, rest, recovery, readable needs, and direct Hand care tools on production terrain with a fresh save and one creature.
+- Confirm GPU-selected actions match world consequences and visible presentation, and that a useful lesson changes later independent behavior across sleep and fresh-process restore.
+- Keep pause, speed, save, load, selection, follow, and New Game consistent across runtime and presentation; failed loads must leave prior state intact, and unavailable GPU hardware must report `Unavailable`.
 
-A useful lesson should change later independent behavior. Natural sleep and a
-fresh-process restore should retain the same individual and its acquired skill.
-Pause, speed, save, load, selection, follow, and new-world controls should continue
-to operate on the same runtime and presentation state. Failed load must leave a
-usable prior state; unavailable hardware should be explained clearly.
+## 2. Community & generational play
 
-## Community and generational play
+- Extend the loop to a small community with sustainable resources, readable social behavior, reproduction, inherited variation, progressive organ aging, death, and durable lineage records.
+- Preserve transaction order: birth archive precedes GPU admission; final life archive precedes retirement; save/load restores the exact family.
+- Support practical named breed promotion from one selected individual (retaining a useful skill in a fresh descendant while clearing personal records and leaving the source individual intact). Ordinary mating never clones an acquired adult mind (see [historical promotion decision](https://github.com/BobertNeek/A-Life/blob/f49bc8d94b6f2733bb2fcaa59f10bd5267a079de/docs/reviews/2026-09-11-breed-promotion-scope.md)).
 
-Extend that loop to a small community with useful objects, sustainable resources,
-readable social behavior, reproduction, inherited variation, development, death,
-and lasting lineage records. Offspring need fresh identities and meaningful
-inherited differences. Birth archive precedes GPU admission; final life archive
-precedes retirement. Restoring a save should restore that same family.
+## 3. Grounded language & learning
 
-Practical named breed promotion should retain a useful skill in a fresh
-descendant, clear personal records, and leave the source individual unchanged.
-One selected individual is sufficient; cohort research is optional. Ordinary
-mating does not copy an acquired adult mind. The
-[historical promotion decision](https://github.com/BobertNeek/A-Life/blob/f49bc8d94b6f2733bb2fcaa59f10bd5267a079de/docs/reviews/2026-09-11-breed-promotion-scope.md)
-explains that distinction.
+- Investigate concrete learning problems with matched controls and unprompted post-training behavior while preserving acquired state (historical EI campaigns remain in [Evidence](EVIDENCE.md) and do not gate fixes).
+- **Grounded "Creature English" expansion:** Preserve `BASIC_VOCABULARY_V1` (`1..=18`) bit-for-bit while expanding the canonical grounded vocabulary (`256`-slot codebook with dynamic novel-word slots), deterministic natural-English input normalization, and honest baby-babble-to-fluent creature output with **zero** LLM output rewriting (`AOA-GOAL-007`).
 
-## Learning questions
+## 4. Performance: 50 individuals at 20 FPS
 
-Investigate a concrete learning problem with an appropriate comparison and later
-unprompted behavior. Preserve acquired state and report failed or missing
-observations. Historical EI campaigns remain in [Evidence](EVIDENCE.md); their
-score matrices and review eligibility do not gate a gameplay fix.
+- Target hardware: `i7-3770K` / 32 GB / `RTX 3050` 8 GB at 1080p, 20 Hz simulation/cognition cadence, useful learning, individual memory, and exact continuity. **Currently unmeasured on `HEAD`.**
+- Profile real play sessions (source, config, population, profiles, frame/tick latency, CPU/GPU memory, bottleneck stage) before further optimization; preserve grounded candidates, private state, GPU selection, and save/load.
+- Earlier arithmetic lives in the [historical optimization plan](https://github.com/BobertNeek/A-Life/blob/f49bc8d94b6f2733bb2fcaa59f10bd5267a079de/docs/performance/20261001-fifty-creature-optimization-plan.md).
 
-## Performance: fifty individuals at 20 FPS
+## 5. Releasable game
 
-The user's target is i7-3770K / 32 GB / RTX 3050 8 GB at 1080p, with the existing
-20 Hz simulation/cognition schedule, useful learning, individual memory, and exact
-continuity. **Fifty creatures at 20 FPS remains unmeasured for the current source.**
+- Verify the packaged Windows application on supported hardware: care and retained learning, full family lifecycle, truthful controls, restart continuity, and practical performance. Resolve critical defects using player feedback before release.
 
-Measure the supported play session on available hardware. Record source,
-configuration, population, brain/sensor profiles, useful neural work, progressed
-ticks, frame/tick latency, CPU/GPU memory, and the stage responsible for a real
-bottleneck. Fresh and populated memory, crowded scenes, and sleep can affect the
-result; choose comparisons relevant to the question rather than a universal
-population/profile matrix.
+## 6. Upper-tier brain scaling & deferred thalamocortical LLM harness (`AOA-DEF-005`)
 
-Existing work has removed discarded preparation copies and bounded CPU
-preparation. Further reuse, world-query, allocation, transfer, or presentation
-changes should follow measurements. Preserve grounded candidates, private state,
-GPU action selection, cognition cadence, and ordinary save/load. Hardware work
-needs an available resource window; this roadmap does not schedule work on the
-user's PC.
+Keep this track separate from the ordinary playable game (`AOA-GOAL-006`, `AOA-GOAL-007`):
 
-The [historical optimization plan](https://github.com/BobertNeek/A-Life/blob/f49bc8d94b6f2733bb2fcaa59f10bd5267a079de/docs/performance/20261001-fifty-creature-optimization-plan.md)
-preserves earlier arithmetic and alternatives. Completed implementation and
-review logs remain in Git history.
-
-## A releasable game
-
-Exercise the packaged Windows application on supported hardware: care and later
-learning, a complete family lifecycle, truthful controls, and retained individual
-state across restart. Measure practical graphics/cognition performance and
-resolve observed critical defects. Use player feedback to improve the experience
-before the user's release decision. The checks should support those claims
-without adding a separate reporting framework or research campaign to each fix.
+1. **Scale native brains first:** Progress from `Standard2048` → `Large4096` → `Cognitive32768` / `Student131k` → `Ascended1M` / `Ascended5M` (using optional offline high-VRAM GPU compute for heavy training sweeps while keeping local Vulkan hardware authoritative for gameplay and certification). Build substantial native compositional language, `Temporal-Predictive` world models, and consolidated episodic memory (up to `16,384` replay events) **before** coupling an external LLM. Do not bolt a hotlooped LLM onto `Standard2048`/`Large4096`, where extreme parameter asymmetry causes LLM "ventriloquism."
+2. **Thalamocortical research harness (once large native brains mature):** Let the continuous WGSL + biochemical brain remain the subcortical executive and steer a frozen small local LLM in VRAM:
+   - **Continuous neural steering, zero persona prompts:** Recruit a derived cortical-bridge region (`AOA-REG-006`) from `FlexibleReserve` matching the LLM's hidden width, projecting live interoceptive valence, executive goals, prediction residuals, and recalled episodes into soft-prefix embeddings and mid-layer activation steering vectors.
+   - **Dual-rate workspace with metabolic cost:** Keep WGSL reflexes, homeostasis, and motor control at tick rate while running short latent cortical bursts every `4–10` ticks (`h_last` read back into `MultimodalAssociation` and `FlexibleReserve`) that consume real ATP and build fatigue.
+   - **Subcortical veto, 3-factor bridge plasticity, and sleep distillation:** `ActionPlanning` retains sole motor/speech authority and vetoes cortical associations contradicting lived `Temporal-Predictive` forecasts or aversive memories; 3-factor neuromodulated plasticity updates bridge weights online; sleep replay distills useful structure into native sparse synapses (`AOA-SLM-006`).
+   - **Falsifiable evaluation:** Test functional self-modeling, agency boundaries (efference copy), and interoceptive valence through causal receptor/tract interventions without claiming phenomenal consciousness.

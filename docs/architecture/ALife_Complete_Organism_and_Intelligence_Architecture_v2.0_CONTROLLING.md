@@ -1324,6 +1324,8 @@ These are optional longer-term work, selected when they advance the game or a sp
 
 **AOA-DEF-004 (research).** Cross-world software-agent embodiment with tools, files, and external services represented through grounded adapters and virtual physiology.
 
+**AOA-DEF-005 (research).** Large-brain thalamocortical LLM harness in which an upper-tier organism brain (`Cognitive32768` / `Student131k` through `Ascended1M` / `Ascended5M`) with established native language, episodic memory, and causal world-modelling steers a frozen local language model in VRAM via continuous activation/prefix projections rather than text roleplay prompts.
+
 **AOA-RES-001 (research).** Evolved compact local plasticity programs or tiny meta-learned update networks, provided they remain bounded, inspectable, and accelerator-friendly.
 
 **AOA-RES-002 (research).** Indirect developmental encodings such as CPPN-like generators, coordinate networks, or learned graph grammars for efficient neural and biochemical topology generation.
@@ -1333,6 +1335,15 @@ These are optional longer-term work, selected when they advance the game or a sp
 **AOA-RES-004 (research).** Differentiable or surrogate models of organism development and lifetime learning for more efficient founder meta-training.
 
 **AOA-RES-005 (research).** Shared community teacher ecosystems in which trained creatures teach younger creatures without an external LLM.
+
+### 45.1 Large-brain thalamocortical LLM harness (`AOA-DEF-005`)
+
+This research architecture is intentionally deferred until large native brain tiers (`Student131k`–`Ascended5M`, with optional plumbing pilots at `Cognitive32768`) possess substantial native compositional language, `Temporal-Predictive` world models, and consolidated episodic replay (`8,192–16,384` events), avoiding parameter-asymmetry "ventriloquism" on small playable-game brains:
+
+1. **Subcortical executive authority:** The continuous WGSL neural and biochemical organism remains the sole owner of homeostasis, efference-copy self-boundaries (`P(z_t, A_t, c_t)`), candidate evaluation, and motor/speech execution. The external model never issues actions, rewards, or ungrounded speech directly.
+2. **In-VRAM continuous steering without persona prompts:** A derived cortical-bridge region (`AOA-REG-006`) recruited from `FlexibleReserve` maps live interoceptive valence, executive context, prediction residuals (`ε_t`), and episodic recalls into soft-prefix embeddings and mid-layer activation steering vectors inside a frozen small local model, returning pre-logit latent vectors at an asynchronous workspace cadence (`4–10` ticks) while spinal/subcortical cognition stays at tick rate.
+3. **Metabolic cost, reality-check veto, and native distillation:** Invoking the cortical workspace consumes real simulated ATP and builds fatigue; `Temporal-Predictive` and `MemoryInterface` circuits can veto cortical suggestions that contradict lived physical or aversive experience; three-factor neuromodulated plasticity updates the bridge projections online, while sleep replay distills useful regularities into native sparse synapses (`AOA-SLM-006`).
+4. **Falsifiable functional scope (`AOA-GOAL-007`):** Experiments remain separate from ordinary game claims and evaluate functional self-modelling, agency detection, and valenced deliberation via causal neural/biochemical interventions rather than prompt instruction or claims of phenomenal consciousness.
 
 # Appendix A - Information and ownership reference
 
