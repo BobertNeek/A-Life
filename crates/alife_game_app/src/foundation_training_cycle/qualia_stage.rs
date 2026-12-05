@@ -1,5 +1,5 @@
 //! Ordinary single-life stages for biological sleep and independent checkpoint continuations.
-use super::saved_life_retention::{StageObserver, evaluate_with_observer};
+use super::saved_life_retention::StageObserver;
 use super::{Result, SavedLifeRetentionRequest};
 use crate::gpu_live_runtime::{FoundationTrainingStep, GpuLiveBrainRuntime};
 use crate::hot_weight_workbench::{
@@ -742,6 +742,24 @@ impl Recorder {
 }
 
 pub fn run_qualia_stage(source: &Path, output: &Path, bytes: &[u8]) -> Result<Value> {
+    run_qualia_stage_inner(None, source, output, bytes)
+}
+
+pub fn run_qualia_stage_with_backend(
+    backend: alife_gpu_backend::GpuClosedLoopBackend,
+    source: &Path,
+    output: &Path,
+    bytes: &[u8],
+) -> Result<Value> {
+    run_qualia_stage_inner(Some(backend), source, output, bytes)
+}
+
+fn run_qualia_stage_inner(
+    backend: Option<alife_gpu_backend::GpuClosedLoopBackend>,
+    source: &Path,
+    output: &Path,
+    bytes: &[u8],
+) -> Result<Value> {
     let request: Request = serde_json::from_slice(bytes)?;
     if (request.stage.observe_recall_sources || request.stage.observe_predictions)
         && !request.stage.observe_cognition
@@ -776,5 +794,11 @@ pub fn run_qualia_stage(source: &Path, output: &Path, bytes: &[u8]) -> Result<Va
         intervals: 0,
         last_observed_sleep_cycle: None,
     };
-    evaluate_with_observer(source, output, request.retention, Some(&mut recorder))
+    super::saved_life_retention::evaluate_with_observer_and_backend(
+        source,
+        output,
+        request.retention,
+        Some(&mut recorder),
+        backend,
+    )
 }

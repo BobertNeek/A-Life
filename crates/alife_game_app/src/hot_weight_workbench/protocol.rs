@@ -4,7 +4,7 @@ use serde_json::{json, value::RawValue};
 use std::io::{self, BufRead, Write};
 
 const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
-const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_RESPONSE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_ID: usize = 256;
 const OPS: &[&str] = &[
     "capabilities",
@@ -12,6 +12,7 @@ const OPS: &[&str] = &[
     "recover_backend",
     "list_synapses",
     "capture_cut",
+    "clear_cuts",
     "patch_weights",
     "reset_weights",
     "evaluate",
@@ -146,6 +147,10 @@ fn dispatch(
         }
         "list_synapses" => write_success(writer, id, workbench.list_synapses(parse(args)?)?)?,
         "capture_cut" => write_success(writer, id, workbench.capture_cut(parse(args)?)?)?,
+        "clear_cuts" => {
+            parse::<Empty>(args)?;
+            write_success(writer, id, workbench.clear_cuts()?)?;
+        }
         "patch_weights" => write_success(writer, id, workbench.patch_weights(parse(args)?)?)?,
         "reset_weights" => {
             let args: ResetArgs = parse(args)?;

@@ -350,7 +350,17 @@ pub(crate) fn evaluate_with_observer(
     source: &Path,
     output: &Path,
     request: SavedLifeRetentionRequest,
+    observer: Option<&mut dyn StageObserver>,
+) -> Result<serde_json::Value> {
+    evaluate_with_observer_and_backend(source, output, request, observer, None)
+}
+
+pub(crate) fn evaluate_with_observer_and_backend(
+    source: &Path,
+    output: &Path,
+    request: SavedLifeRetentionRequest,
     mut observer: Option<&mut dyn StageObserver>,
+    precreated_backend: Option<GpuClosedLoopBackend>,
 ) -> Result<serde_json::Value> {
     request.validate(now()?)?;
     let prior_backend = observer
@@ -457,7 +467,10 @@ pub(crate) fn evaluate_with_observer(
         .iter()
         .filter_map(|c| c.gpu_brain.clone())
         .collect::<Vec<_>>();
-    let backend = GpuClosedLoopBackend::new_required(GpuRuntimeProfile::production_v1())?;
+    let backend = match precreated_backend {
+        Some(backend) => backend,
+        None => GpuClosedLoopBackend::new_required(GpuRuntimeProfile::production_v1())?,
+    };
     receipt["hardware"] = serde_json::to_value(backend.hardware_receipt())?;
     // The frozen observer suspends the provider checkpoint byte for byte. The
     // live arm uses the ordinary provider-aware restore and retains its saved

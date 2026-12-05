@@ -125,7 +125,7 @@ fn sha256(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-fn copy_closed_life(source: &Path, destination: &Path) -> Result<()> {
+fn copy_closed_life_inner(source: &Path, destination: &Path, allow_hardlink: bool) -> Result<()> {
     let asset_source = source
         .parent()
         .ok_or("portable save needs a parent")?
@@ -148,7 +148,13 @@ fn copy_closed_life(source: &Path, destination: &Path) -> Result<()> {
             continue;
         }
         fs::create_dir_all(to.parent().ok_or("invalid asset destination")?)?;
-        alife_storage::write(&to, fs::read(&from)?)?;
+        if allow_hardlink {
+            if fs::hard_link(&from, &to).is_err() {
+                fs::copy(&from, &to)?;
+            }
+        } else {
+            alife_storage::write(&to, fs::read(&from)?)?;
+        }
     }
     GpuDurableSaveManifest::publish_snapshot(destination.join("world.json"), assets, &loaded.save)?;
     Ok(())
@@ -366,6 +372,16 @@ fn objects(world: &HeadlessWorld, ids: &[WorldEntityId]) -> Vec<Value> {
 }
 
 pub fn run_qualia_population(source: &Path, output: &Path, bytes: &[u8]) -> Result<Value> {
+    run_qualia_population_with_backend(None, source, output, bytes, false)
+}
+
+pub fn run_qualia_population_with_backend(
+    precreated_backend: Option<GpuClosedLoopBackend>,
+    source: &Path,
+    output: &Path,
+    bytes: &[u8],
+    fast_metrics_only: bool,
+) -> Result<Value> {
     let recipe: Recipe = serde_json::from_slice(bytes)?;
     if recipe.world_ticks > 256
         || (recipe.world_ticks == 0 && !recipe.rebuild_control)
@@ -410,7 +426,11 @@ pub fn run_qualia_population(source: &Path, output: &Path, bytes: &[u8]) -> Resu
     if fs::metadata(&source)?.len() > alife_training::MAX_CURRENT_CHECKPOINT_BYTES {
         return Err("population source exceeds the checkpoint bound".into());
     }
-    let original = fs::read(&source)?;
+    let original = if fast_metrics_only {
+        Vec::new()
+    } else {
+        fs::read(&source)?
+    };
     fs::create_dir(output)?;
     let _budget = alife_storage::OutputBudget::register(output, 2 * 1024 * 1024 * 1024)?;
     let life = output.join("life");
@@ -419,7 +439,7 @@ pub fn run_qualia_population(source: &Path, output: &Path, bytes: &[u8]) -> Resu
         current.require_living_continuation()?;
         materialize_current_training_life(&current, &life)?;
     } else {
-        copy_closed_life(&source, &life)?;
+        copy_closed_life_inner(&source, &life, fast_metrics_only)?;
     }
     let save_path = life.join("world.json");
     let assets = life.join("world-assets");
@@ -427,12 +447,19 @@ pub fn run_qualia_population(source: &Path, output: &Path, bytes: &[u8]) -> Resu
     if loaded.save.creatures.len() > if recipe.lineage_monitor { 16 } else { 4 } {
         return Err("population fixture supports up to four resident lives".into());
     }
-    let backend = GpuClosedLoopBackend::new_required(GpuRuntimeProfile::production_v1())?;
+    let backend = match precreated_backend {
+        Some(backend) => backend,
+        None => GpuClosedLoopBackend::new_required(GpuRuntimeProfile::production_v1())?,
+    };
     let hardware = serde_json::to_value(backend.hardware_receipt())?;
     let mut runtime =
         GpuLiveBrainRuntime::restore_qualia_population(backend, manifest, loaded.clone())
             .map_err(|error| format!("could not reopen native population: {error}"))?;
-    let origin_sha256 = sha256(&original);
+    let origin_sha256 = if fast_metrics_only {
+        String::new()
+    } else {
+        sha256(&original)
+    };
     let growth_anchor_audit =
         if recipe.verify_growth_anchors || recipe.growth_anchor_reopen.is_some() {
             Some(runtime.verify_qualia_growth_anchors(
@@ -726,8 +753,17 @@ pub fn run_qualia_population(source: &Path, output: &Path, bytes: &[u8]) -> Resu
         .checked_add(u64::from(recipe.world_ticks))
         .ok_or("population tick overflow")?;
     let deadline = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() + 590;
-    let mut trace = BufWriter::new(File::create(output.join("population.jsonl"))?);
+    let mut trace = if fast_metrics_only {
+        None
+    } else {
+        Some(BufWriter::new(File::create(output.join("population.jsonl"))?))
+    };
     let mut trace_sha = Sha256::new();
+    let mut fast_paid_meals: u64 = 0;
+    let mut fast_held_food_decisions: u64 = 0;
+    let mut fast_offered_eat_held_food: u64 = 0;
+    let mut fast_chose_eat_held_food: u64 = 0;
+    let mut fast_death_tick: Option<u64> = None;
     let mut nursery_tick = None;
     let mut observed_tick = None;
     let mut nursery_events = Vec::new();
@@ -759,8 +795,31 @@ pub fn run_qualia_population(source: &Path, output: &Path, bytes: &[u8]) -> Resu
             )?;
             nursery_tick = Some(tick);
         }
-        let before = bodies(runtime.world())?;
-        let props_before = objects(runtime.world(), &observed);
+        let (before, props_before, focal_alive_before, held_food_ids) = if fast_metrics_only {
+            let alive_b = runtime
+                .world()
+                .organism_registry()
+                .get(recipe.actor)
+                .is_some_and(|r| r.lifecycle().is_alive());
+            let held: std::collections::BTreeSet<u64> = observed
+                .iter()
+                .filter_map(|id| runtime.world().entity(*id))
+                .filter(|o| {
+                    o.kind == WorldObjectKind::Food
+                        && o.carried_by == Some(recipe.actor)
+                        && !o.consumed
+                })
+                .map(|o| o.id.raw())
+                .collect();
+            (Vec::new(), Vec::new(), alive_b, held)
+        } else {
+            (
+                bodies(runtime.world())?,
+                objects(runtime.world(), &observed),
+                false,
+                std::collections::BTreeSet::new(),
+            )
+        };
         if let Some(ns) = recipe.controlled_gpu_time_ns {
             runtime.set_stage_gpu_time(ns);
         }
@@ -773,6 +832,56 @@ pub fn run_qualia_population(source: &Path, output: &Path, bytes: &[u8]) -> Resu
         }
         if runtime.world().tick().raw() != tick + 1 {
             return Err("discontinuous population interval".into());
+        }
+        if fast_metrics_only {
+            let alive_a = runtime
+                .world()
+                .organism_registry()
+                .get(recipe.actor)
+                .is_some_and(|r| r.lifecycle().is_alive());
+            if focal_alive_before && !alive_a && fast_death_tick.is_none() {
+                fast_death_tick = Some(tick + 1);
+            }
+            for patch in runtime.last_sealed_patches() {
+                let header = patch.header();
+                if header.world_tick.raw() != tick || header.organism_id != recipe.actor {
+                    continue;
+                }
+                let outcome = patch.outcome();
+                if !held_food_ids.is_empty() {
+                    fast_held_food_decisions += 1;
+                    if patch
+                        .pre_action()
+                        .perception()
+                        .candidates()
+                        .iter()
+                        .any(|c| {
+                            c.action_id.raw() == 210
+                                && c.target.entity.is_some_and(|e| held_food_ids.contains(&e.raw()))
+                        })
+                    {
+                        fast_offered_eat_held_food += 1;
+                    }
+                    for c in outcome.joint.iter().flat_map(|j| &j.channel_outcomes) {
+                        if let Some(ev) = c.execution_evidence {
+                            if ev.primitive.raw() == 210
+                                && ev.command_target.is_some_and(|t| held_food_ids.contains(&t.raw()))
+                            {
+                                fast_chose_eat_held_food += 1;
+                            }
+                        }
+                    }
+                }
+                for c in outcome.joint.iter().flat_map(|j| &j.channel_outcomes) {
+                    if c.physical.energy_cost.0 > 0.0
+                        && c.execution_evidence.is_some_and(|ev| ev.succeeded)
+                        && c.physical.contact == alife_core::PhysicalContactKind::Consumed
+                    {
+                        fast_paid_meals += 1;
+                    }
+                }
+            }
+            continue;
         }
         let activation_anchors = if recipe.observe_neural_work
             && activation_readbacks < 32
@@ -798,7 +907,9 @@ pub fn run_qualia_population(source: &Path, output: &Path, bytes: &[u8]) -> Resu
             "teacher_emissions":nursery_events,
         }))?;
         row.push(b'\n');
-        trace.write_all(&row)?;
+        if let Some(t) = trace.as_mut() {
+            t.write_all(&row)?;
+        }
         trace_sha.update(&row);
     }
     if !recipe.teacher_cues.is_empty() {
@@ -817,8 +928,10 @@ pub fn run_qualia_population(source: &Path, output: &Path, bytes: &[u8]) -> Resu
             }
         }
     }
-    trace.flush()?;
-    trace.get_ref().sync_all()?;
+    if let Some(mut t) = trace {
+        t.flush()?;
+        t.get_ref().sync_all()?;
+    }
     runtime
         .quiesce_live_foundation_checkpoint(deadline + 120)
         .map_err(|error| {
@@ -849,9 +962,24 @@ pub fn run_qualia_population(source: &Path, output: &Path, bytes: &[u8]) -> Resu
             None,
         )
     };
-    if fs::read(&source)? != original || runtime.world().tick().raw() != end {
+    if (!fast_metrics_only && fs::read(&source)? != original) || runtime.world().tick().raw() != end {
         return Err("population checkpoint boundary changed during publication".into());
     }
+    let focal_alive_at_end = runtime
+        .world()
+        .organism_registry()
+        .get(recipe.actor)
+        .is_some_and(|r| r.lifecycle().is_alive());
+    let fast_metrics = fast_metrics_only.then(|| {
+        json!({
+            "paid_meals": fast_paid_meals,
+            "held_food_decisions": fast_held_food_decisions,
+            "offered_eat_held_food": fast_offered_eat_held_food,
+            "chose_eat_held_food": fast_chose_eat_held_food,
+            "death_tick": fast_death_tick,
+            "focal_alive_at_end": focal_alive_at_end,
+        })
+    });
     let receipt = json!({
         "schema":1, "kind":"qualia-v3-population-stage", "hardware":hardware,
         "source_sha256":origin_sha256, "recipe_sha256":sha256(bytes),
@@ -866,13 +994,17 @@ pub fn run_qualia_population(source: &Path, output: &Path, bytes: &[u8]) -> Resu
         "growth_anchor_audit":growth_anchor_audit,"growth_endpoint":growth_end,
         "reopened_growth_endpoint":reopened_growth,
         "closed_creatures":closed_creatures,
-        "endpoint":endpoint, "endpoint_sha256":sha256(&fs::read(output.join(endpoint))?),
+        "endpoint":endpoint,
+        "endpoint_sha256":if fast_metrics_only { String::new() } else { sha256(&fs::read(output.join(endpoint))?) },
         "trace_sha256":format!("{:x}", trace_sha.finalize()),
         "prior":runtime.semantic_prior_metrics(),
+        "fast_metrics":fast_metrics,
     });
-    alife_storage::write(
-        output.join("population.receipt.json"),
-        serde_json::to_vec_pretty(&receipt)?,
-    )?;
+    if !fast_metrics_only {
+        alife_storage::write(
+            output.join("population.receipt.json"),
+            serde_json::to_vec_pretty(&receipt)?,
+        )?;
+    }
     Ok(receipt)
 }

@@ -48,9 +48,9 @@ use std::sync::{
 
 const MAX_ROOMS: usize = 64;
 const MAX_DECISIONS: usize = 1024;
-const MAX_CUTS: usize = 16;
+const MAX_CUTS: usize = 128;
 const MAX_EDITS: usize = 32_768;
-const MAX_CACHE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_CACHE_BYTES: u64 = 2048 * 1024 * 1024;
 const DEFAULT_GPU_TIME_NS: u64 = 1_000_000;
 type Result<T> = std::result::Result<T, Error>;
 
@@ -649,6 +649,14 @@ impl HotWeightWorkbench {
                 .hardware_receipt()
                 .into(),
         })
+    }
+
+    pub fn clear_cuts(&mut self) -> Result<serde_json::Value> {
+        let session = self.session_mut()?;
+        session.unpin()?;
+        let cleared = session.cuts.len();
+        session.cuts.clear();
+        Ok(serde_json::json!({ "cleared_cuts": cleared, "cut_count": 0 }))
     }
 
     pub fn list_synapses(&self, args: ListSynapsesArgs) -> Result<ListSynapsesResult> {
