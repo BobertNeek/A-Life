@@ -198,6 +198,29 @@ impl SparseGraph {
                         let social_sum: f32 = (0..16).map(|k| previous[384 + lane * 16 + k]).sum();
                         sum += vnext_cfg.inner_speech_gain * (social_sum * 0.0625);
                     }
+                    if vnext_cfg.lexical_mirror_enabled
+                        && step >= 1
+                        && step + 1 < tick_steps
+                        && n >= 1872
+                    {
+                        let mirror_gain = vnext_cfg.lexical_mirror_gain;
+                        if (1632..1648).contains(&target) {
+                            let lane = target - 1632;
+                            let vocal_excess = (previous[1856 + lane] - 0.55).max(0.0);
+                            sum -= mirror_gain * vocal_excess;
+                        } else if (1864..1872).contains(&target) {
+                            let mut vocal_gate = 0.0_f32;
+                            for k in 0..8 {
+                                vocal_gate = vocal_gate.max((previous[1856 + k] - 0.55).max(0.0));
+                            }
+                            if vocal_gate > 0.0 {
+                                let lane = target - 1864;
+                                let readout = 0.5
+                                    * (previous[1664 + lane * 2] + previous[1664 + lane * 2 + 1]);
+                                sum += mirror_gain * vocal_gate * readout;
+                            }
+                        }
+                    }
                     if vnext_cfg.kv_scratchpad_enabled
                         && kv_scratchpad.len() == alife_core::VNEXT_KV_LEN
                         && (1664..1680).contains(&target)

@@ -3312,7 +3312,9 @@ impl GpuFixedSlotUpload {
                 consequence_rollout_gain_bits: config.consequence_rollout_gain.to_bits(),
                 sparse_edge_count: u32::try_from(sorted.len())
                     .map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?,
-                reserved: [0; 4],
+                semantic_role_gain_bits: config.semantic_role_gain.to_bits(),
+                lexical_mirror_gain_bits: config.lexical_mirror_gain.to_bits(),
+                reserved: [0; 2],
             };
             store_pod_at(
                 &mut immutable_plan_words,

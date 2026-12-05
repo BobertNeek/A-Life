@@ -54,6 +54,22 @@ pub fn basic_vocabulary_bindings() -> Vec<SurfaceTokenBinding> {
         .collect()
 }
 
+/// Full 191-word canonical Creature English vocabulary bindings (`1..=18` locked V1
+/// plus Semantic Gray-Code lemmas across `LanguageCodebookV1` bands; `129..=192`
+/// left open for `LearnedAliasDialect` dynamic novel words).
+pub fn creature_english_vocabulary_bindings() -> Vec<SurfaceTokenBinding> {
+    crate::CREATURE_ENGLISH_VOCABULARY_V2
+        .iter()
+        .map(|(word, id)| {
+            SurfaceTokenBinding::try_new(
+                *word,
+                LanguageTokenId::new(*id).expect("bounded creature english code"),
+            )
+            .expect("bounded creature english word")
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct LanguageCodebookId(pub u32);
 
@@ -150,7 +166,7 @@ impl Validate for PlayerUtterance {
 }
 
 pub const SPEECH_TRANSLATION_MAX_SURFACE_CHARS: usize = 512;
-pub const SPEECH_TRANSLATION_MAX_BINDINGS: usize = 64;
+pub const SPEECH_TRANSLATION_MAX_BINDINGS: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SurfaceTokenBinding {

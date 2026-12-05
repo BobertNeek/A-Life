@@ -142,10 +142,13 @@ const VNEXT_FLAG_SILENT_INNER_SPEECH:u32 = 2u;
 const VNEXT_FLAG_KV_SCRATCHPAD:u32 = 4u;
 const VNEXT_FLAG_CONSEQUENCE_ROLLOUT:u32 = 8u;
 const VNEXT_FLAG_SPARSE_EDGES:u32 = 16u;
+const VNEXT_FLAG_SEMANTIC_ROLE_SUMMARY:u32 = 32u;
+const VNEXT_FLAG_LEXICAL_MIRROR:u32 = 64u;
 struct GpuVNextConfigRecord {
   magic_version:u32, flags:u32, max_ponder_microsteps:u32, ponder_conflict_margin_bits:u32,
   inner_speech_gain_bits:u32, kv_decay_bits:u32, kv_write_gain_bits:u32, kv_read_gain_bits:u32,
   kv_write_gate_neuron:u32, kv_reset_gate_neuron:u32, consequence_rollout_gain_bits:u32, sparse_edge_count:u32,
+  semantic_role_gain_bits:u32, lexical_mirror_gain_bits:u32,
 }
 struct GpuVNextSparseEdgeRecord {
   source:u32, target_neuron:u32, weight_bits:u32, route:u32,
@@ -574,11 +577,11 @@ fn sparse_selector_request_spans_valid(header:GpuPerceptionHeader) -> bool {
 
 fn load_vnext_config(offset:u32) -> GpuVNextConfigRecord {
   if (offset == 0u || !plan_span_within(offset, GPU_VNEXT_CONFIG_WORDS)) {
-    return GpuVNextConfigRecord(0u, 0u, 4u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
+    return GpuVNextConfigRecord(0u, 0u, 4u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
   }
   let magic = immutable_plan_words[offset];
   if (magic != GPU_VNEXT_MAGIC_V1) {
-    return GpuVNextConfigRecord(0u, 0u, 4u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
+    return GpuVNextConfigRecord(0u, 0u, 4u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
   }
   return GpuVNextConfigRecord(
     magic,
@@ -592,7 +595,9 @@ fn load_vnext_config(offset:u32) -> GpuVNextConfigRecord {
     immutable_plan_words[offset + 8u],
     immutable_plan_words[offset + 9u],
     immutable_plan_words[offset + 10u],
-    immutable_plan_words[offset + 11u]
+    immutable_plan_words[offset + 11u],
+    immutable_plan_words[offset + 12u],
+    immutable_plan_words[offset + 13u]
   );
 }
 

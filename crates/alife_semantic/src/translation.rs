@@ -2,7 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use alife_core::{
     Confidence, LanguageCodebookV1, LanguageTokenId, NovelLanguageToken, ScaffoldContractError,
-    SpeechTranslationInput, SpeechTranslationReceipt, SpeechTranslationRequest, Validate,
+    SpeechActKind, SpeechMotorPayload, SpeechTranslationInput, SpeechTranslationReceipt,
+    SpeechTranslationRequest, SurfaceTokenBinding, Validate,
 };
 use serde::{Deserialize, Serialize};
 
@@ -159,6 +160,361 @@ impl BoundedSpeechTranslator {
         };
         receipt.validate_contract()?;
         Ok(receipt)
+    }
+
+    /// Translate natural player English into bounded Creature English tokens
+    /// using deterministic phrase/contraction normalization, filler stripping,
+    /// and inflectional lemmatization while keeping unknown content words as
+    /// dynamic novel tokens (`129..=192`).
+    pub fn translate_natural_english(
+        &self,
+        request: &SpeechTranslationRequest,
+    ) -> Result<SpeechTranslationReceipt, ScaffoldContractError> {
+        match &request.input {
+            SpeechTranslationInput::PlayerText { text } => {
+                let normalized = normalize_creature_english_words(text);
+                let normalized_text = if normalized.is_empty() {
+                    text.clone()
+                } else {
+                    normalized.join(" ")
+                };
+                let normalized_request = SpeechTranslationRequest::try_new(
+                    request.utterance_id,
+                    request.addressee,
+                    SpeechTranslationInput::PlayerText {
+                        text: normalized_text,
+                    },
+                    request.known_bindings.clone(),
+                )?;
+                self.translate(&normalized_request)
+            }
+            SpeechTranslationInput::CreatureTokens { .. } => self.translate(request),
+        }
+    }
+}
+
+/// Deterministic natural English -> Creature English canonical lemma normalizer.
+/// Strips conversational filler, expands negations/phrases, and lemmatizes
+/// inflections & common synonyms into canonical root lemmas while preserving
+/// unknown content words verbatim for dynamic novel-token grounding.
+pub fn normalize_creature_english_words(text: &str) -> Vec<String> {
+    let raw_words = normalized_words(text);
+    let mut expanded: Vec<String> = Vec::with_capacity(raw_words.len());
+    for word in raw_words {
+        match word.as_str() {
+            "don't" | "dont" | "doesn't" | "doesnt" | "didn't" | "didnt" | "can't" | "cant"
+            | "cannot" | "won't" | "wont" | "wouldn't" | "shouldn't" | "couldn't" | "isn't"
+            | "aren't" | "wasn't" | "weren't" | "never" | "nope" | "nah" => {
+                expanded.push("no".to_string());
+            }
+            "i'm" | "im" | "i" | "myself" | "mine" => expanded.push("me".to_string()),
+            "you're" | "youre" | "yourself" | "yours" => expanded.push("you".to_string()),
+            "we're" | "let's" | "lets" | "us" | "ours" => expanded.push("we".to_string()),
+            "they're" | "them" | "theirs" => expanded.push("they".to_string()),
+            "what's" | "whats" => expanded.push("what".to_string()),
+            "where's" | "wheres" => expanded.push("where".to_string()),
+            "who's" | "whos" => expanded.push("who".to_string()),
+            "it's" | "its" | "that's" | "there's" => {}
+            _ => expanded.push(word),
+        }
+    }
+
+    // Two-word phrasal verb / directive normalization
+    let mut phrased: Vec<String> = Vec::with_capacity(expanded.len());
+    let mut idx = 0usize;
+    while idx < expanded.len() {
+        if idx + 1 < expanded.len() {
+            let pair = (expanded[idx].as_str(), expanded[idx + 1].as_str());
+            let replacement: Option<&[&str]> = match pair {
+                ("pick", "up") | ("picked", "up") | ("picking", "up") => Some(&["get"]),
+                ("put", "down") | ("set", "down") | ("let", "go") | ("drop", "it") => {
+                    Some(&["drop"])
+                }
+                ("look", "at") | ("looking", "at") | ("looked", "at") | ("check", "out") => {
+                    Some(&["look"])
+                }
+                ("go", "away") | ("back", "off") | ("back", "up") | ("step", "back")
+                | ("run", "away") => Some(&["retreat"]),
+                ("stay", "away") | ("keep", "away") => Some(&["no", "approach"]),
+                ("watch", "out") | ("look", "out") | ("be", "careful") => Some(&["danger"]),
+                ("come", "over") | ("move", "closer") | ("walk", "over") => Some(&["approach"]),
+                ("good", "job") | ("well", "done") | ("good", "boy") | ("good", "girl") => {
+                    Some(&["good"])
+                }
+                _ => None,
+            };
+            if let Some(rep) = replacement {
+                for &w in rep {
+                    phrased.push(w.to_string());
+                }
+                idx += 2;
+                continue;
+            }
+        }
+        phrased.push(expanded[idx].clone());
+        idx += 1;
+    }
+
+    let mut out = Vec::with_capacity(phrased.len());
+    for word in phrased {
+        if is_english_filler(&word) {
+            continue;
+        }
+        let lemma = canonicalize_english_lemma(&word);
+        if !lemma.is_empty() && !is_english_filler(&lemma) {
+            out.push(lemma);
+        }
+    }
+    if out.is_empty() {
+        return normalized_words(text);
+    }
+    out
+}
+
+fn is_english_filler(word: &str) -> bool {
+    matches!(
+        word,
+        "a" | "an"
+            | "the"
+            | "please"
+            | "pls"
+            | "hey"
+            | "hi"
+            | "hello"
+            | "oh"
+            | "um"
+            | "uh"
+            | "just"
+            | "very"
+            | "really"
+            | "so"
+            | "too"
+            | "that"
+            | "this"
+            | "those"
+            | "these"
+            | "it"
+            | "to"
+            | "of"
+            | "for"
+            | "with"
+            | "at"
+            | "on"
+            | "in"
+            | "into"
+            | "from"
+            | "by"
+            | "about"
+            | "is"
+            | "am"
+            | "are"
+            | "was"
+            | "were"
+            | "be"
+            | "been"
+            | "being"
+            | "do"
+            | "does"
+            | "did"
+            | "can"
+            | "could"
+            | "will"
+            | "would"
+            | "should"
+            | "may"
+            | "might"
+            | "have"
+            | "has"
+            | "had"
+            | "my"
+            | "your"
+            | "our"
+            | "their"
+            | "his"
+            | "her"
+            | "some"
+            | "any"
+            | "and"
+            | "or"
+            | "but"
+            | "then"
+            | "okay"
+            | "ok"
+            | "alright"
+            | "over"
+            | "go"
+    )
+}
+
+fn canonicalize_english_lemma(word: &str) -> String {
+    let direct = match word {
+        // Food / edible synonyms & inflections
+        "foods" | "snack" | "snacks" | "treat" | "treats" | "dinner" | "lunch" | "breakfast"
+        | "yummy" | "yum" | "nibble" | "chomp" | "munch" => Some("food"),
+        "berries" => Some("berry"),
+        "apples" => Some("apple"),
+        "fruits" | "melon" | "melons" | "plum" | "plums" | "pear" | "pears" | "peach"
+        | "peaches" | "grape" | "grapes" => Some("fruit"),
+        "roots" | "carrot" | "carrots" | "turnip" | "potato" => Some("root"),
+        "seeds" | "kernels" | "beans" => Some("seed"),
+        "mushrooms" | "fungi" | "fungus" => Some("mushroom"),
+        "nuts" | "acorn" | "acorns" => Some("nut"),
+        "leaves" | "foliage" => Some("leaf"),
+        "herbs" => Some("herb"),
+        "grains" | "wheat" | "oats" => Some("grain"),
+        "meals" => Some("meal"),
+        "plants" | "crop" | "crops" | "bush" | "shrub" | "tree" => Some("plant"),
+        "flowers" | "blossom" | "blossoms" => Some("flower"),
+        "drinks" | "drinking" | "drank" | "sip" => Some("drink"),
+        "eats" | "eating" | "ate" | "eaten" | "bite" | "bites" | "chew" | "chews" | "feed" => {
+            Some("eat")
+        }
+        // Toys / manipulables
+        "toys" | "plaything" | "ring" | "rings" => Some("toy"),
+        "balls" | "orb" | "sphere" | "wheel" | "wheels" => Some("ball"),
+        "rattles" | "shaker" => Some("rattle"),
+        "bells" | "chime" => Some("bell"),
+        "drums" => Some("drum"),
+        "sticks" | "twig" | "branch" => Some("stick"),
+        "stones" | "rock" | "rocks" | "pebble" => Some("stone"),
+        "blocks" | "cube" | "cubes" | "brick" => Some("block"),
+        "lanterns" | "lamp" | "lamps" | "torch" => Some("lantern"),
+        "buttons" | "pad" | "switch" => Some("button"),
+        "levers" | "handle" => Some("lever"),
+        "doors" => Some("door"),
+        "gates" => Some("gate"),
+        "walls" | "barrier" | "fence" => Some("wall"),
+        "obstacles" | "blockage" => Some("obstacle"),
+        "nests" => Some("nest"),
+        "beds" | "pillow" | "blanket" | "cot" => Some("bed"),
+        "boxes" | "crate" => Some("box"),
+        "keys" => Some("key"),
+        "cups" | "mug" => Some("cup"),
+        "bowls" | "dish" => Some("bowl"),
+        // Hazards & sensations
+        "burning" | "burned" | "burns" | "burnt" | "scorch" => Some("burn"),
+        "fiery" | "flame" | "flames" | "blaze" => Some("fire"),
+        "boiling" | "heat" | "warmth" => Some("hot"),
+        "icy" | "chilly" | "freezing" | "frozen" => Some("cold"),
+        "thorns" | "spike" | "spikes" | "spiky" | "prickly" | "briar" => Some("thorn"),
+        "toxins" | "toxic" | "venom" => Some("toxin"),
+        "poisonous" | "poisons" => Some("poison"),
+        "pains" | "painful" | "ouch" | "ow" | "sting" | "stings" | "shock" | "ache" => {
+            Some("pain")
+        }
+        "hurts" | "hurting" | "wound" | "wounded" | "injured" => Some("hurt"),
+        "dangerous" | "hazard" | "hazards" | "unsafe" | "careful" | "beware" => Some("danger"),
+        "rotten" | "spoiled" | "yuck" | "yucky" | "nasty" | "bitter" | "gross" => Some("bad"),
+        // Action directives
+        "grab" | "grabs" | "grabbed" | "grabbing" | "fetch" | "fetched" | "fetching" | "gets"
+        | "getting" | "got" | "gotten" | "collect" | "gather" | "pick" | "picks" => Some("get"),
+        "takes" | "taking" | "took" | "taken" => Some("take"),
+        "drops" | "dropped" | "dropping" | "release" | "released" | "put" => Some("drop"),
+        "gives" | "giving" | "gave" | "given" | "toss" | "throw" | "throws" => Some("give"),
+        "carries" | "carrying" | "carried" => Some("carry"),
+        "holds" | "holding" | "held" => Some("hold"),
+        "looks" | "looking" | "looked" | "see" | "sees" | "watch" | "watches" | "watching"
+        | "inspect" | "check" | "listen" | "listens" => Some("look"),
+        "approaches" | "approaching" | "approached" | "closer" | "walk" | "walks" | "walking"
+        | "run" | "runs" | "running" | "move" => Some("approach"),
+        "retreats" | "retreating" | "retreated" | "flee" | "escape" | "away" => Some("retreat"),
+        "comes" | "coming" | "came" => Some("come"),
+        "follows" | "following" | "followed" => Some("follow"),
+        "stays" | "staying" | "stayed" | "stand" | "standing" => Some("stay"),
+        "waits" | "waiting" | "waited" => Some("wait"),
+        "stops" | "stopping" | "stopped" | "halt" | "freeze" => Some("stop"),
+        "plays" | "playing" | "played" | "bounce" | "bouncing" | "roll" | "rolling" => {
+            Some("play")
+        }
+        "rests" | "resting" | "rested" | "nap" | "napping" | "relax" | "sit" | "sitting" => {
+            Some("rest")
+        }
+        "sleeps" | "sleeping" | "slept" => Some("sleep"),
+        "touches" | "touching" | "touched" | "poke" | "pokes" | "tap" | "pat" => Some("touch"),
+        "pushes" | "pushing" | "pushed" | "shove" => Some("push"),
+        "pulls" | "pulling" | "pulled" | "tug" => Some("pull"),
+        "opens" | "opening" | "opened" => Some("open"),
+        "closes" | "closing" | "closed" | "shut" => Some("close"),
+        "brings" | "bringing" | "brought" => Some("bring"),
+        "finds" | "finding" | "found" | "search" => Some("find"),
+        "shares" | "sharing" | "shared" => Some("share"),
+        "helps" | "helping" | "helped" => Some("help"),
+        "speaks" | "speaking" | "spoke" | "talk" | "say" => Some("speak"),
+        "learns" | "learning" | "learned" => Some("learn"),
+        // Drives, emotions, social
+        "starving" | "famished" | "peckish" => Some("hungry"),
+        "exhausted" | "weary" | "drowsy" => Some("tired"),
+        "afraid" | "frightened" | "terrified" => Some("scared"),
+        "glad" | "joyful" | "cheerful" => Some("happy"),
+        "unhappy" | "upset" => Some("sad"),
+        "mad" | "furious" => Some("angry"),
+        "creatures" | "critter" | "norn" | "pet" => Some("creature"),
+        "friends" | "pal" | "pals" | "buddy" | "buddies" | "mate" => Some("friend"),
+        "peers" => Some("peer"),
+        "teachers" | "mentor" => Some("teacher"),
+        "babies" | "infant" | "little" => Some("baby"),
+        "parents" | "mom" | "dad" => Some("parent"),
+        "wake" | "waking" => Some("awake"),
+        // Polarity / affirmations / spatial
+        "yeah" | "yep" | "yup" | "sure" | "true" => Some("yes"),
+        "nice" | "great" | "awesome" | "well" => Some("good"),
+        "wrong" | "nope" => Some("no"),
+        "nearby" | "close" => Some("near"),
+        "distant" => Some("far"),
+        "ahead" | "front" => Some("forward"),
+        "behind" => Some("back"),
+        "quickly" | "quick" | "hurry" => Some("fast"),
+        "slowly" | "gentle" | "gently" => Some("slow"),
+        _ => None,
+    };
+    if let Some(hit) = direct {
+        return hit.to_string();
+    }
+    // Lightweight English plural stripping ONLY for regular -ies/-s words > 4 chars
+    // that are not already canonical words ending in 's' (like "yes", "grass", "less", "glass").
+    if word.len() > 4 && word.ends_with("ies") {
+        return format!("{}y", &word[..word.len() - 3]);
+    }
+    if word.len() > 4
+        && word.ends_with('s')
+        && !word.ends_with("ss")
+        && !word.ends_with("us")
+        && !word.ends_with("is")
+    {
+        return word[..word.len() - 1].to_string();
+    }
+    word.to_string()
+}
+
+/// Honest, zero-hallucination rendering of a creature's neural SpeechMotorPayload.
+/// Renders strictly the creature's emitted tokens (bound English lemma when known,
+/// honest phonetic babble symbol otherwise) with minimal SpeechActKind punctuation.
+pub fn render_creature_english_payload(
+    payload: &SpeechMotorPayload,
+    known_bindings: &[SurfaceTokenBinding],
+) -> String {
+    let codebook = LanguageCodebookV1::canonical();
+    let by_token = known_bindings
+        .iter()
+        .map(|binding| (binding.token, binding.surface.as_str()))
+        .collect::<BTreeMap<_, _>>();
+    let words = payload
+        .tokens
+        .iter()
+        .copied()
+        .map(|token| {
+            by_token
+                .get(&token)
+                .map(|surface| (*surface).to_string())
+                .unwrap_or_else(|| codebook.pronounceable_symbol(token))
+        })
+        .collect::<Vec<_>>();
+    let body = words.join(" ");
+    match payload.speech_act {
+        SpeechActKind::QueryWhat | SpeechActKind::QueryWhy => format!("{body}?"),
+        SpeechActKind::Refuse => format!("{body}!"),
+        SpeechActKind::ExpressState if payload.confidence.raw() >= 0.75 => format!("{body}!"),
+        _ => body,
     }
 }
 

@@ -283,7 +283,9 @@ gpu_record!(GpuVNextConfigRecord {
     kv_reset_gate_neuron: u32,
     consequence_rollout_gain_bits: u32,
     sparse_edge_count: u32,
-    reserved: [u32; 4]
+    semantic_role_gain_bits: u32,
+    lexical_mirror_gain_bits: u32,
+    reserved: [u32; 2]
 });
 gpu_record!(GpuVNextSparseEdgeRecord {
     source: u32,

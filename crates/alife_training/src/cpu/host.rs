@@ -3024,6 +3024,12 @@ impl CpuCanonicalHost {
                     })
                     .collect(),
             )?;
+            super::input::apply_vnext_semantic_role_summary_cpu(
+                &mut context.encoded_inputs,
+                &frame,
+                &effects,
+                r.v11.vnext_config(),
+            );
             if let Some((ordinary_frame, ordinary)) = prepared.joint_ordinary_success2275 {
                 let projection = project_joint_contact_success2275(
                     &frame,

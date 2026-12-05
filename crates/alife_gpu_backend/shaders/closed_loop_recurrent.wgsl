@@ -227,6 +227,30 @@ fn recurrent_microstep(@builtin(global_invocation_id) gid:vec3<u32>) {
     }
     recurrent_sum += bitcast<f32>(vnext_cfg.inner_speech_gain_bits) * (social_sum * 0.0625);
   }
+  if ((vnext_cfg.flags & VNEXT_FLAG_LEXICAL_MIRROR) != 0u
+      && microstep_index >= 1u
+      && microstep_index + 1u < header.microstep_count
+      && brain.neuron_count >= 1872u) {
+    let mirror_gain = bitcast<f32>(vnext_cfg.lexical_mirror_gain_bits);
+    if (target_index >= 1632u && target_index < 1648u) {
+      let lane = target_index - 1632u;
+      let vocal_excess = max(load_state_f32(source_base + 1856u + lane) - 0.55, 0.0);
+      recurrent_sum -= mirror_gain * vocal_excess;
+    } else if (target_index >= 1864u && target_index < 1872u) {
+      var vocal_gate = 0.0;
+      for (var k = 0u; k < 8u; k++) {
+        vocal_gate = max(vocal_gate, max(load_state_f32(source_base + 1856u + k) - 0.55, 0.0));
+      }
+      if (vocal_gate > 0.0) {
+        let lane = target_index - 1864u;
+        let readout = 0.5 * (
+          load_state_f32(source_base + 1664u + lane * 2u)
+          + load_state_f32(source_base + 1664u + lane * 2u + 1u)
+        );
+        recurrent_sum += mirror_gain * vocal_gate * readout;
+      }
+    }
+  }
   if ((vnext_cfg.flags & VNEXT_FLAG_KV_SCRATCHPAD) != 0u
       && brain.reserved[2] != 0u
       && target_index >= 1664u

@@ -18,6 +18,7 @@ pub mod chemistry;
 pub mod cognitive_channel;
 pub mod cognitive_context;
 pub mod cognitive_work;
+pub mod creature_english_table;
 pub mod dendritic;
 pub mod diagnostics;
 pub mod embodiment;
@@ -217,12 +218,17 @@ pub use ids::{
     ExperienceSequenceId, GaussianClusterId, GenomeId, LineageId, LobeIndex, MemoryId, NeuronIndex,
     OrganismId, TrackedObjectId, WorldEntityId,
 };
+pub use creature_english_table::{
+    compute_semantic_role_summary_32, CREATURE_ENGLISH_ROLE_MASKS,
+    CREATURE_ENGLISH_SEMANTIC_FEATURES, CREATURE_ENGLISH_VOCABULARY_V2,
+};
 pub use language::{
-    LanguageCodebookId, LanguageCodebookV1, LanguageGroundingEntry, LanguageGroundingLedger,
-    LanguageTokenClass, LanguageTokenId, NovelLanguageToken, PlayerUtterance, SpeechActKind,
-    SpeechDecoderLayoutV1, SpeechMotorPayload, SpeechTranslationInput, SpeechTranslationReceipt,
-    SpeechTranslationRequest, SurfaceTokenBinding, UtteranceGroundingReceiptV2, UtteranceId,
-    UtteranceSourceKind, LANGUAGE_GROUNDING_LEDGER_CAPACITY, SPEECH_TRANSLATION_MAX_BINDINGS,
+    creature_english_vocabulary_bindings, LanguageCodebookId, LanguageCodebookV1,
+    LanguageGroundingEntry, LanguageGroundingLedger, LanguageTokenClass, LanguageTokenId,
+    NovelLanguageToken, PlayerUtterance, SpeechActKind, SpeechDecoderLayoutV1, SpeechMotorPayload,
+    SpeechTranslationInput, SpeechTranslationReceipt, SpeechTranslationRequest,
+    SurfaceTokenBinding, UtteranceGroundingReceiptV2, UtteranceId, UtteranceSourceKind,
+    LANGUAGE_GROUNDING_LEDGER_CAPACITY, SPEECH_TRANSLATION_MAX_BINDINGS,
     SPEECH_TRANSLATION_MAX_SURFACE_CHARS, UTTERANCE_GROUNDING_RECEIPT_V2_SCHEMA_VERSION,
 };
 pub use learning::{

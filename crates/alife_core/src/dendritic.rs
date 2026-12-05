@@ -45,6 +45,14 @@ pub struct VNextNeuralConfig {
     pub consequence_rollout_enabled: bool,
     /// Residual scale applied to `(pred_valence - pred_pain - pred_blocked)` for top-2 candidates.
     pub consequence_rollout_gain: f32,
+    /// Enable shift-invariant semantic role summary pooling into FlexibleReserve `2016..2047`.
+    pub semantic_role_summary_enabled: bool,
+    /// Gain scaling semantic role summary features written into `2016..2047` when tokens are heard.
+    pub semantic_role_gain: f32,
+    /// Enable thresholded vocal-to-executive lexical mirror & vocal-gated reverse recall.
+    pub lexical_mirror_enabled: bool,
+    /// Gain scaling thresholded lexical mirror echo during internal ponder microsteps.
+    pub lexical_mirror_gain: f32,
 }
 
 impl Default for VNextNeuralConfig {
@@ -63,6 +71,10 @@ impl Default for VNextNeuralConfig {
             kv_reset_gate_neuron: 1649,
             consequence_rollout_enabled: false,
             consequence_rollout_gain: 0.0,
+            semantic_role_summary_enabled: false,
+            semantic_role_gain: 0.0,
+            lexical_mirror_enabled: false,
+            lexical_mirror_gain: 0.0,
         }
     }
 }
@@ -73,6 +85,8 @@ impl VNextNeuralConfig {
     pub const FLAG_KV_SCRATCHPAD: u32 = 1 << 2;
     pub const FLAG_CONSEQUENCE_ROLLOUT: u32 = 1 << 3;
     pub const FLAG_SPARSE_EDGES: u32 = 1 << 4;
+    pub const FLAG_SEMANTIC_ROLE_SUMMARY: u32 = 1 << 5;
+    pub const FLAG_LEXICAL_MIRROR: u32 = 1 << 6;
 
     pub const fn is_enabled(&self) -> bool {
         self.gated_only_dendritic_atp
@@ -80,6 +94,8 @@ impl VNextNeuralConfig {
             || self.silent_inner_speech
             || self.kv_scratchpad_enabled
             || self.consequence_rollout_enabled
+            || self.semantic_role_summary_enabled
+            || self.lexical_mirror_enabled
     }
 
     pub const fn flags_u32(&self, has_sparse_edges: bool) -> u32 {
@@ -99,6 +115,12 @@ impl VNextNeuralConfig {
         if has_sparse_edges {
             flags |= Self::FLAG_SPARSE_EDGES;
         }
+        if self.semantic_role_summary_enabled {
+            flags |= Self::FLAG_SEMANTIC_ROLE_SUMMARY;
+        }
+        if self.lexical_mirror_enabled {
+            flags |= Self::FLAG_LEXICAL_MIRROR;
+        }
         flags
     }
 
@@ -113,6 +135,8 @@ impl VNextNeuralConfig {
             self.kv_write_gain,
             self.kv_read_gain,
             self.consequence_rollout_gain,
+            self.semantic_role_gain,
+            self.lexical_mirror_gain,
         ] {
             validate_finite(v)?;
         }
@@ -130,6 +154,12 @@ impl VNextNeuralConfig {
             return Err(ScaffoldContractError::InvalidSparseProjectionSchema);
         }
         if self.consequence_rollout_enabled && neuron_count <= 968 {
+            return Err(ScaffoldContractError::InvalidSparseProjectionSchema);
+        }
+        if self.semantic_role_summary_enabled && neuron_count < 2048 {
+            return Err(ScaffoldContractError::InvalidSparseProjectionSchema);
+        }
+        if self.lexical_mirror_enabled && neuron_count < 1872 {
             return Err(ScaffoldContractError::InvalidSparseProjectionSchema);
         }
         Ok(())
