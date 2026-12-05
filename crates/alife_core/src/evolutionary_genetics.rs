@@ -1465,6 +1465,58 @@ impl CreatureGenome {
 }
 
 impl CreaturePhenotype {
+    /// Cross-platform check that a persisted phenotype matches `genome.express()`.
+    /// Allows <= 4 ULPs only on fields derived via OS `libm` (`exp2f`/`powf`)
+    /// so checkpoints saved on Windows MSVC load cleanly on Linux glibc and vice versa.
+    pub fn matches_expressed(&self, other: &Self) -> bool {
+        fn f32_within_ulps(a: f32, b: f32, max_ulps: u32) -> bool {
+            if a == b {
+                return true;
+            }
+            if !a.is_finite() || !b.is_finite() || a.is_sign_negative() != b.is_sign_negative() {
+                return false;
+            }
+            a.to_bits().abs_diff(b.to_bits()) <= max_ulps
+        }
+        const MAX_LIBM_ULPS: u32 = 4;
+        let body_matches = self.body.frame == other.body.frame
+            && self.body.size_scale == other.body.size_scale
+            && self.body.metabolic_efficiency == other.body.metabolic_efficiency
+            && f32_within_ulps(
+                self.body.metabolic_turnover,
+                other.body.metabolic_turnover,
+                MAX_LIBM_ULPS,
+            )
+            && self.body.sensory_acuity == other.body.sensory_acuity
+            && self.body.movement_efficiency == other.body.movement_efficiency
+            && self.body.lifespan_scale == other.body.lifespan_scale
+            && self.body.injury_resistance == other.body.injury_resistance
+            && self.body.temperature_tolerance == other.body.temperature_tolerance
+            && self.body.appearance_hue == other.body.appearance_hue;
+        let chemistry_matches = self.chemistry.biochemical.matches_expressed(&other.chemistry.biochemical)
+            && self.chemistry.endocrine == other.chemistry.endocrine
+            && self.chemistry.stress_baseline == other.chemistry.stress_baseline
+            && self.chemistry.reward_sensitivity == other.chemistry.reward_sensitivity
+            && self.chemistry.bonding_sensitivity == other.chemistry.bonding_sensitivity
+            && self.chemistry.hormone_production == other.chemistry.hormone_production
+            && self.chemistry.hormone_decay == other.chemistry.hormone_decay
+            && self.chemistry.hunger_threshold == other.chemistry.hunger_threshold
+            && self.chemistry.fatigue_threshold == other.chemistry.fatigue_threshold
+            && self.chemistry.sleep_threshold == other.chemistry.sleep_threshold
+            && self.chemistry.reproductive_threshold == other.chemistry.reproductive_threshold
+            && self.chemistry.brain_atp_efficiency == other.chemistry.brain_atp_efficiency;
+        self.source_genome_id == other.source_genome_id
+            && self.lineage_id == other.lineage_id
+            && self.foundation == other.foundation
+            && self.genetic_provenance == other.genetic_provenance
+            && self.brain_genome == other.brain_genome
+            && body_matches
+            && chemistry_matches
+            && self.development == other.development
+            && self.reproduction == other.reproduction
+            && self.predisposition == other.predisposition
+    }
+
     pub fn development_state_at(
         &self,
         age: Tick,
