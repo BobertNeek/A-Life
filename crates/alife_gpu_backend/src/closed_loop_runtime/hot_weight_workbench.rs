@@ -85,6 +85,7 @@ pub(super) struct WorkbenchResidency {
     clones: BTreeSet<u32>,
     pristine: BTreeSet<u32>,
     cached_vram_bytes: Arc<AtomicU64>,
+    neural_receptor_cache: BTreeMap<[u64; 4], NeuralReceptorPhenotype>,
     pub(super) telemetry: WorkbenchSubmissionTelemetry,
     #[cfg(feature = "gpu-tests")]
     reject_discard: Option<u32>,
@@ -251,6 +252,7 @@ impl GpuClosedLoopBackend {
             clones: BTreeSet::new(),
             pristine: BTreeSet::new(),
             cached_vram_bytes: Arc::new(AtomicU64::new(0)),
+            neural_receptor_cache: BTreeMap::new(),
             telemetry: WorkbenchSubmissionTelemetry::default(),
             #[cfg(feature = "gpu-tests")]
             reject_discard: None,
@@ -1071,17 +1073,37 @@ impl GpuClosedLoopBackend {
         let mut sampling = Vec::with_capacity(rows.len());
         for row in rows {
             let input = row.tick_input;
-            let resident = self.clone_resident(input.handle)?;
-            row.sampling.validate()?;
-            if row.sampling.demonstrator.is_some()
-                || row.sampling.counter.checked_add(1).is_none()
-                || row.expected_sequence_id.raw() == 0
-                || input.frame.tick().raw().checked_add(1) != Some(row.expected_outcome_tick.raw())
-                || row.neural_receptors.source_tick != input.frame.tick()
-            {
-                return Err(ScaffoldContractError::InvalidDecisionEvidence.into());
-            }
-            let receptors = NeuralReceptorPhenotype::compile(&resident.phenotype)?;
+            let (phenotype_hash, cached_receptors) = {
+                let resident = self.clone_resident(input.handle)?;
+                row.sampling.validate()?;
+                if row.sampling.demonstrator.is_some()
+                    || row.sampling.counter.checked_add(1).is_none()
+                    || row.expected_sequence_id.raw() == 0
+                    || input.frame.tick().raw().checked_add(1) != Some(row.expected_outcome_tick.raw())
+                    || row.neural_receptors.source_tick != input.frame.tick()
+                {
+                    return Err(ScaffoldContractError::InvalidDecisionEvidence.into());
+                }
+                let hash = resident.phenotype.phenotype_hash().0;
+                let cached = self
+                    .workbench
+                    .as_ref()
+                    .and_then(|wb| wb.neural_receptor_cache.get(&hash).copied());
+                (hash, cached)
+            };
+            let receptors = match cached_receptors {
+                Some(receptors) => receptors,
+                None => {
+                    let compiled = {
+                        let resident = self.clone_resident(input.handle)?;
+                        NeuralReceptorPhenotype::compile(&resident.phenotype)?
+                    };
+                    if let Some(wb) = self.workbench.as_mut() {
+                        wb.neural_receptor_cache.insert(phenotype_hash, compiled);
+                    }
+                    compiled
+                }
+            };
             let effects = NeuralReceptorEffects::from_frame(row.neural_receptors, &receptors)?;
             if input
                 .memory_upload

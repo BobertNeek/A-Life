@@ -1259,6 +1259,8 @@ fn advance_wave(
     emit: bool,
     capture_activations: bool,
 ) -> Result<bool> {
+    let prof = crate::gpu_live_runtime::workbench::workbench_profile_enabled();
+    let tb = prof.then(std::time::Instant::now);
     let mut active = Vec::new();
     let mut active_handles = Vec::new();
     for (run, &handle) in wave.iter_mut().zip(handles) {
@@ -1267,6 +1269,11 @@ fn advance_wave(
             active.push(run);
             active_handles.push(handle);
         }
+    }
+    if let Some(tb) = tb {
+        crate::gpu_live_runtime::workbench::WORKBENCH_PROFILE
+            .before_tick_ns
+            .fetch_add(tb.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
     if active.is_empty() {
         return Ok(false);
@@ -1282,8 +1289,14 @@ fn advance_wave(
         capture_activations,
     )
     .map_err(room_error)?;
+    let ta = prof.then(std::time::Instant::now);
     for (run, row) in active.into_iter().zip(evidence) {
         run.after_tick(row)?;
+    }
+    if let Some(ta) = ta {
+        crate::gpu_live_runtime::workbench::WORKBENCH_PROFILE
+            .after_tick_ns
+            .fetch_add(ta.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
     Ok(true)
 }

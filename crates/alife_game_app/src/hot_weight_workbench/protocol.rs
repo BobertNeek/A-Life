@@ -166,6 +166,7 @@ fn dispatch(
         }
         "shutdown" => {
             parse::<Empty>(args)?;
+            crate::gpu_live_runtime::workbench::dump_workbench_profile();
             write_success(writer, id, json!({"status": "shutting_down"}))?;
             return Ok(true);
         }
@@ -224,6 +225,7 @@ impl Write for BoundedBuffer {
 }
 
 fn write_success(writer: &mut impl Write, id: &str, result: impl Serialize) -> Result<()> {
+    let tw = crate::gpu_live_runtime::workbench::workbench_profile_enabled().then(std::time::Instant::now);
     let mut buffer = BoundedBuffer(Vec::new());
     serde_json::to_writer(
         &mut buffer,
@@ -238,6 +240,11 @@ fn write_success(writer: &mut impl Write, id: &str, result: impl Serialize) -> R
     writer.write_all(&buffer.0)?;
     writer.write_all(b"\n")?;
     writer.flush()?;
+    if let Some(tw) = tw {
+        crate::gpu_live_runtime::workbench::WORKBENCH_PROFILE
+            .json_write_ns
+            .fetch_add(tw.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
     Ok(())
 }
 
