@@ -10,6 +10,7 @@ Start at root [AGENTS.md](../AGENTS.md) and [README.md](../README.md). Read only
 | [STATUS.md](STATUS.md) | Current integration state, known limits, and unmeasured areas |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Crate map, neural tick, biology/aging, clearance, voxel startup, persistence |
 | [ROADMAP.md](ROADMAP.md) | Priorities from care loop and Creature English to brain scaling and `AOA-DEF-005` |
+| [BRAIN_SCALING_AND_EVOLUTION_PLAN.md](BRAIN_SCALING_AND_EVOLUTION_PLAN.md) | Staged brain-expansion order, live-world evolution epochs, inter-layer hooks, and developmental pruning |
 | [DEVELOPMENT.md](DEVELOPMENT.md) | Windows commands, controls, check suites, headless tracing, GPU benchmarks |
 | [REFERENCE.md](REFERENCE.md) | Grounded sensing/Eat/Play/steering rules, `BrainScaleTier`, inheritance, SLM, archive rules |
 | [EVIDENCE.md](EVIDENCE.md) | Evidence standards, honest failure states, and historical campaign links |
