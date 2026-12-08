@@ -16,8 +16,17 @@ from build_hearthling_features import (
     paw_details,
     whiskers,
 )
-from build_hearthling_groom import uv_for
-from build_hearthling_sculpt import body, ears, head, tail
+from build_hearthling_groom import smooth, uv_for
+from build_hearthling_sculpt import (
+    body,
+    conform_profile,
+    ears,
+    head,
+    normals,
+    socket_radius,
+    tail,
+    unit,
+)
 from finished_island_glb import save
 
 BASE = "61df1be9bcf4e2d6974de29bb8be82c1a9c6c696"
@@ -185,6 +194,7 @@ def serialize(d, b, parts, lod, elder=False):
     allpos = []
     for mi, k in enumerate(keys):
         packed = []
+        follow_profile = []
         faces = []
         count = 0
         for part in (p for p in parts if p.mat == k):
@@ -199,11 +209,7 @@ def serialize(d, b, parts, lod, elder=False):
                     uv[uv < 0.5] += 1.0
                     if uv.mean() > 1:
                         uv -= 1
-            uv = (
-                local
-                if k == 7
-                else (uv_for(part.tag, local) if part.tag != "whisker" else local)
-            )
+            uv = local if k in (7, 8) else uv_for(part.tag, local)
             ids = f.ravel()
             data = np.c_[
                 part.pos[ids],
@@ -225,10 +231,39 @@ def serialize(d, b, parts, lod, elder=False):
             # corners of quad rings and cards can use the same skinned vertex.
             unique, rev = np.unique(data.astype("<f4"), axis=0, return_inverse=True)
             packed.append(unique)
+            if k == 8:
+                follow_profile.append(np.full(len(unique), part.tag != "vibrissa"))
             faces.append(rev + count)
             count += len(unique)
         data = np.vstack(packed)
+        if k == 2:
+            # Keep the leather cap round while seating it above the paired pads.
+            pivot = np.array([0, 1.489, 0.476])
+            scale = np.array([1.12, 1.12, 1.08])
+            data[:, :3] = (data[:, :3] - pivot) * scale + pivot + [0, 0.019, 0.030]
+            normal = data[:, 3:6] / scale
+            data[:, 3:6] = normal / np.linalg.norm(normal, axis=1, keepdims=True)
+        elif k == 8:
+            attached = np.concatenate(follow_profile)
+            data[attached, :3], data[attached, 3:6] = conform_profile(
+                data[attached, :3], data[attached, 3:6]
+            )
+        elif k not in (4, 5, 6):
+            data[:, :3], data[:, 3:6] = conform_profile(data[:, :3], data[:, 3:6])
         ind = np.concatenate(faces)
+        if k == 0:
+            # Average the finished bridge triangles while retaining the authored
+            # socket normals and the split UV normals elsewhere on the coat.
+            x, y, z = data[:, :3].T
+            bridge = (
+                smooth(0.15, 0.25, z)
+                * (1 - smooth(0.12, 0.21, abs(x)))
+                * smooth(1.36, 1.44, y)
+                * (1 - smooth(1.76, 1.84, y))
+                * smooth(1.05, 1.30, socket_radius(x, y))
+            )[:, None]
+            surface = normals(data[:, :3], ind.reshape(-1, 3))
+            data[:, 3:6] = unit(data[:, 3:6] * (1 - bridge) + surface * bridge)
         norm = data[:, 3:6]
         bad = np.linalg.norm(norm, axis=1) < 0.99
         if bad.any():
