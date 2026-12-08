@@ -1001,7 +1001,11 @@ pub(super) fn highlight(
     mut commands: Commands,
     selection: Res<Fvr03ProductionVoxelSelectionResource>,
     children: Query<&Children>,
-    roots: Query<(Entity, &ProductionCreatureAssemblyRoot)>,
+    roots: Query<(
+        Entity,
+        &ProductionCreatureAssemblyRoot,
+        Has<hearthling::HearthlingVisual>,
+    )>,
     objects: Query<(Entity, &live_food_projection::LiveCareObject)>,
     mut meshes: Query<
         (
@@ -1021,16 +1025,19 @@ pub(super) fn highlight(
         }
     }
     let selected = selection.selected.and_then(|s| s.stable_id);
-    let target = roots
+    let target = match roots
         .iter()
-        .find(|(_, r)| Some(r.stable_id) == selected)
-        .map(|(e, _)| e)
-        .or_else(|| {
-            objects
-                .iter()
-                .find(|(_, o)| Some(o.0) == selected)
-                .map(|(e, _)| e)
-        });
+        .find(|(_, root, _)| Some(root.stable_id) == selected)
+    {
+        // The creature card identifies the selected Hearthling.
+        // Keep its authored materials out of the emissive prop highlight.
+        Some((_, _, true)) => None,
+        Some((entity, _, false)) => Some(entity),
+        None => objects
+            .iter()
+            .find(|(_, object)| Some(object.0) == selected)
+            .map(|(entity, _)| entity),
+    };
     // Resolve the current hierarchy every frame so late glTF meshes, reparenting
     // and replacement roots need no separate invalidation cache. Unrelated
     // terrain and prop materials are never visited by this presentation pass.

@@ -215,6 +215,37 @@ impl Fixture {
 }
 
 #[test]
+fn selected_hearthling_keeps_authored_materials_even_when_geometry_streams_in() {
+    let mut fixture = Fixture::new(true, 0);
+    fixture
+        .app
+        .world_mut()
+        .entity_mut(fixture.root)
+        .insert(hearthling::HearthlingVisual::new(
+            CreatureAppearanceGenome::default(),
+            Vec3::ZERO,
+        ));
+    fixture.select(Some(1));
+    fixture.update();
+    let late_nose = fixture
+        .app
+        .world_mut()
+        .spawn((
+            ChildOf(fixture.root),
+            MeshMaterial3d(fixture.material.clone()),
+        ))
+        .id();
+    fixture.update();
+    for entity in [fixture.root, fixture.child, late_nose] {
+        assert_eq!(fixture.handle(entity), &fixture.material);
+        assert!(fixture.app.world().get::<SelectedTint>(entity).is_none());
+    }
+    fixture.select(Some(2));
+    fixture.update();
+    assert_ne!(fixture.handle(fixture.other), &fixture.replacement);
+}
+
+#[test]
 fn stable_selection_and_deselection_stop_material_writes_among_3716_props() {
     let mut old = Fixture::new(false, 3716);
     let mut new = Fixture::new(true, 3716);

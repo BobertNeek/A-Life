@@ -7,11 +7,21 @@ use bevy::{
     scene::{SceneInstance, SceneInstanceReady},
 };
 
+mod details;
 mod fur;
 mod shells;
 
 pub(super) fn install_fur(app: &mut App) {
     fur::install(app);
+    app.init_resource::<SharedHearthlingAssets>();
+    let world = app.world_mut();
+    let roughness = world
+        .resource_mut::<Assets<Image>>()
+        .add(details::roughness_map());
+    world
+        .resource_mut::<SharedHearthlingAssets>()
+        .details
+        .roughness = Some(roughness);
 }
 
 const PATH: &str = "creatures/hearthling/hearthling.glb";
@@ -260,6 +270,7 @@ fn advance_walk(distance: f32, forward_scale: f32, seconds: f32) -> f32 {
 struct SharedHearthlingAssets {
     graphs: BTreeMap<bevy::asset::AssetId<Gltf>, (Handle<AnimationGraph>, Vec<AnimationNodeIndex>)>,
     coats: BTreeMap<(bevy::asset::AssetId<StandardMaterial>, usize), Handle<StandardMaterial>>,
+    details: details::DetailAssets,
 }
 
 impl SharedHearthlingAssets {
@@ -311,6 +322,22 @@ pub(super) struct HearthlingVisual {
 }
 
 impl HearthlingVisual {
+    pub(super) fn new(appearance: CreatureAppearanceGenome, position: Vec3) -> Self {
+        Self {
+            appearance,
+            previous_position: position,
+            walk_seconds: 0.0,
+            moved: false,
+            feedback: OutcomeFeedback::default(),
+            familiarity: None,
+            hungry_ears: HungryEars::default(),
+            hungry_ears_eligible: false,
+            water_pose: Vec2::ZERO,
+            stage: "Adult",
+            clip_phase: None,
+        }
+    }
+
     pub(super) fn capture_feedback(&self) -> serde_json::Value {
         serde_json::json!({
             "last_confirmed_ingestion_tick": self.feedback.last_ingestion_tick,
@@ -348,19 +375,7 @@ pub(super) fn spawn(world: &mut World, root: Entity, appearance: CreatureAppeara
     let gltf: Handle<Gltf> = server.load(PATH);
     let previous_position = world.get::<Transform>(root).unwrap().translation;
     world.entity_mut(root).insert((
-        HearthlingVisual {
-            appearance,
-            previous_position,
-            walk_seconds: 0.0,
-            moved: false,
-            feedback: OutcomeFeedback::default(),
-            familiarity: None,
-            hungry_ears: HungryEars::default(),
-            hungry_ears_eligible: false,
-            water_pose: Vec2::ZERO,
-            stage: "Adult",
-            clip_phase: None,
-        },
+        HearthlingVisual::new(appearance, previous_position),
         fur::CoatWetness::default(),
     ));
     world
@@ -765,11 +780,6 @@ fn ready(
     let (state, seek) = visual
         .clip_phase
         .unwrap_or((clip(marker.animation), marker.phase % 3.0));
-    // Revision 9 reuses the historical brow slot for the polished nose.
-    // Keep it, the eyes, mouth and tongue on their original shared materials.
-    // Cream markings inside the coat's COLOR_0 still receive its existing tint.
-    let coat_materials =
-        COAT_MATERIAL_NAMES.map(|name| gltf.named_materials.get(name).map(Handle::id));
     let hero = model.lod() == 0;
     let mesh_for_material = |name| {
         let handle = gltf.named_materials.get(name).filter(|_| hero)?;
@@ -779,8 +789,8 @@ fn ready(
         })
     };
     let face = shells::FaceMeshes {
-        nose: mesh_for_material(fur::POLISHED_NOSE),
-        corneas: mesh_for_material("Hearthling | cornea"),
+        nose: mesh_for_material(details::NOSE),
+        corneas: mesh_for_material(details::CORNEA),
     };
     let inherited_hands = hand_scale(visual.appearance);
     let mut mesh_count = 0;
@@ -859,16 +869,28 @@ fn ready(
                         .map(|index| gltf.materials[index + 6].clone())
                 })
                 .flatten();
-            let base = elder_variant.unwrap_or_else(|| {
-                if visual.stage != "Elder" && coat_materials.contains(&Some(handle.0.id())) {
+            let name = gltf
+                .named_materials
+                .iter()
+                .find_map(|(name, material)| (material == &handle.0).then_some(name.as_ref()));
+            let mut base = elder_variant.unwrap_or_else(|| {
+                if visual.stage != "Elder"
+                    && name.is_some_and(|name| COAT_MATERIAL_NAMES.contains(&name))
+                {
                     shared.coat(&handle.0, visual.appearance.palette_family, &mut materials)
                 } else {
                     handle.0.clone()
                 }
             });
-            let role = gltf.named_materials.iter().find_map(|(name, material)| {
-                (material == &handle.0).then(|| fur::role(name)).flatten()
-            });
+            if let Some(detail) = name.and_then(details::Detail::named) {
+                if let Some(visibility) = detail.visibility() {
+                    // The original cornea still locates the fur clearance on both eyes.
+                    commands.entity(entity).insert(visibility);
+                    continue;
+                }
+                base = shared.details.material(detail, &base, &mut materials);
+            }
+            let role = name.and_then(fur::role);
             if let (Some(hairs), Some(coats), Some(extended)) = (
                 role,
                 coats.as_deref_mut(),
@@ -882,12 +904,13 @@ fn ready(
                         .insert((MeshMaterial3d(material), damp.tag()));
                     if hairs {
                         fur::guard_hair_lighting(&mut commands, entity);
-                    } else if hero
-                        && gltf.named_materials.get(COAT_MATERIAL_NAMES[0]) == Some(&handle.0)
+                    } else if name.is_some_and(|name| shells::accepts_primitive(model.lod(), name))
                     {
-                        commands
-                            .entity(entity)
-                            .insert(shells::Source::new(root, base, face.clone()));
+                        commands.entity(entity).insert(shells::Source::new(
+                            root,
+                            base,
+                            face.clone(),
+                        ));
                     }
                     continue;
                 }

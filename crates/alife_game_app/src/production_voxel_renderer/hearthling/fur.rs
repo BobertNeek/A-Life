@@ -10,7 +10,6 @@ use bevy::{
 };
 
 pub(super) type Coat = ExtendedMaterial<StandardMaterial, HearthlingFurExtension>;
-pub(super) const POLISHED_NOSE: &str = "Hearthling | brows and tuft shadows";
 
 #[derive(Asset, TypePath, AsBindGroup, Clone)]
 pub(super) struct HearthlingFurExtension {

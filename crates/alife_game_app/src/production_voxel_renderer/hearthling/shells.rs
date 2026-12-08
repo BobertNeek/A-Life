@@ -14,7 +14,7 @@ use bevy::{
 };
 
 const LAYERS: usize = 8;
-const CLOSEST_COATS: usize = 3;
+const CLOSEST_COATS: usize = 2;
 const FULL_DISTANCE: f32 = 4.6;
 const HALF_LAYER_DISTANCE: f32 = 6.6;
 const END_DISTANCE: f32 = 9.5;
@@ -136,7 +136,7 @@ pub(super) struct Source {
     root: Entity,
     coat: Handle<StandardMaterial>,
     face: FaceMeshes,
-    layers: Option<[Entity; LAYERS]>,
+    layers: [Option<Entity>; LAYERS],
 }
 
 impl Source {
@@ -145,13 +145,18 @@ impl Source {
             root,
             coat,
             face,
-            layers: None,
+            layers: [None; LAYERS],
         }
     }
 }
 
 #[derive(Component)]
+#[require(NotShadowCaster)]
 struct Layer;
+
+pub(super) fn accepts_primitive(lod: usize, name: &str) -> bool {
+    lod == 0 && name == COAT_MATERIAL_NAMES[0]
+}
 
 pub(super) fn install(app: &mut App, flow: Handle<Image>, thinness_and_length: Handle<Image>) {
     app.add_plugins(MaterialPlugin::<Shell>::default())
@@ -172,6 +177,29 @@ fn fade_at(distance: f32) -> f32 {
     1. - island::atmosphere::smooth(FULL_DISTANCE, END_DISTANCE, distance)
 }
 
+fn layer_fades(distance: f32) -> [f32; LAYERS] {
+    let fade = fade_at(distance);
+    let alternate = fade
+        * (1.
+            - island::atmosphere::smooth(HALF_LAYER_DISTANCE - 1., HALF_LAYER_DISTANCE, distance));
+    std::array::from_fn(|layer| if layer % 2 == 0 { alternate } else { fade })
+}
+
+fn closest_coats(
+    candidates: impl Iterator<Item = (f32, Entity)>,
+) -> [(f32, Entity); CLOSEST_COATS] {
+    let limit = END_DISTANCE * END_DISTANCE;
+    let mut closest = [(limit, Entity::PLACEHOLDER); CLOSEST_COATS];
+    for candidate in candidates.filter(|(squared, _)| *squared < limit) {
+        let index = closest.partition_point(|other| *other <= candidate);
+        if index < CLOSEST_COATS {
+            closest[index..].rotate_right(1);
+            closest[index] = candidate;
+        }
+    }
+    closest
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "Separate ECS accesses avoid mutating source meshes"
@@ -187,7 +215,7 @@ fn update(
     terrain: Option<Res<creature_grounding::SelectedTerrain>>,
     roots: Query<&Transform, With<HearthlingVisual>>,
     mut sources: Query<(Entity, &Mesh3d, &SkinnedMesh, &MeshTag, &mut Source), Without<Layer>>,
-    mut layers: Query<(&mut Visibility, &mut MeshTag), With<Layer>>,
+    mut layers: Query<&mut MeshTag, With<Layer>>,
 ) {
     let Some(camera) = cameras.iter().next() else {
         return;
@@ -214,57 +242,32 @@ fn update(
         shared.authored_lengths = Some(authored);
     }
     let shared = &mut *shared;
-    let mut closest = [(END_DISTANCE * END_DISTANCE, Entity::PLACEHOLDER); CLOSEST_COATS];
-    for (entity, _, _, _, source) in sources.iter() {
-        let Ok(pose) = roots.get(source.root) else {
-            continue;
-        };
+    let closest = closest_coats(sources.iter().filter_map(|(entity, _, _, _, source)| {
+        let pose = roots.get(source.root).ok()?;
         let offset = pose.translation - eye;
-        if offset.dot(*camera.0.forward()) < -0.5 {
-            continue;
-        }
-        let distance_squared = offset.length_squared();
-        let index = closest.partition_point(|(other, _)| *other <= distance_squared);
-        if index < CLOSEST_COATS {
-            closest[index..].rotate_right(1);
-            closest[index] = (distance_squared, entity);
-        }
-    }
+        (offset.dot(*camera.0.forward()) >= -0.5).then(|| (offset.length_squared(), entity))
+    }));
     for (entity, mesh, skin, wetness, mut source) in &mut sources {
         let distance = closest
             .iter()
             .find(|(_, nearest)| *nearest == entity)
             .map_or(END_DISTANCE, |(squared, _)| squared.sqrt());
-        let fade = fade_at(distance);
-        let even_layer_fade = fade
-            * (1.
-                - island::atmosphere::smooth(
-                    HALF_LAYER_DISTANCE - 1.,
-                    HALF_LAYER_DISTANCE,
-                    distance,
-                ));
-        let layer_fade = |layer| {
-            if layer % 2 == 0 {
-                even_layer_fade
-            } else {
-                fade
-            }
-        };
-        if let Some(spawned) = source.layers {
-            for (layer, id) in spawned.into_iter().enumerate() {
-                if let Ok((mut visibility, mut tag)) = layers.get_mut(id) {
-                    let fade = layer_fade(layer);
-                    visibility.set_if_neq(if fade > 0. {
-                        Visibility::Inherited
-                    } else {
-                        Visibility::Hidden
-                    });
-                    if fade > 0. {
-                        tag.set_if_neq(layer_tag(wetness.0, layer, fade));
-                    }
+        if distance >= END_DISTANCE && source.layers == [None; LAYERS] {
+            continue;
+        }
+        let mut spawned = source.layers;
+        for (layer, (slot, fade)) in spawned.iter_mut().zip(layer_fades(distance)).enumerate() {
+            if fade <= 0. {
+                if let Some(id) = slot.take() {
+                    commands.entity(id).try_despawn();
                 }
+                continue;
             }
-        } else if fade > 0. {
+            let tag = layer_tag(wetness.0, layer, fade);
+            if let Some(mut current) = slot.and_then(|id| layers.get_mut(id).ok()) {
+                current.set_if_neq(tag);
+                continue;
+            }
             let Some(coat) = standard.get(&source.coat) else {
                 continue;
             };
@@ -289,28 +292,25 @@ fn update(
                     },
                 })
             });
-            source.layers = Some(std::array::from_fn(|layer| {
-                let fade = layer_fade(layer);
+            *slot = Some(
                 commands
                     .spawn((
                         Layer,
                         mesh.clone(),
                         skin.clone(),
                         MeshMaterial3d(material.clone()),
-                        layer_tag(wetness.0, layer, fade),
+                        tag,
                         Transform::default(),
-                        if fade > 0. {
-                            Visibility::Inherited
-                        } else {
-                            Visibility::Hidden
-                        },
+                        Visibility::Inherited,
                         Aabb::from_min_max(Vec3::splat(-3.1), Vec3::splat(3.1)),
-                        NotShadowCaster,
                         bevy::picking::Pickable::IGNORE,
                         ChildOf(entity),
                     ))
-                    .id()
-            }));
+                    .id(),
+            );
+        }
+        if source.layers != spawned {
+            source.layers = spawned;
         }
     }
 }
@@ -324,4 +324,55 @@ fn shell_tags_keep_wetness_layer_and_fade_independent() {
     assert_eq!((tag >> 12) & 255, 128);
     assert_eq!(fade_at(FULL_DISTANCE), 1.);
     assert_eq!(fade_at(END_DISTANCE), 0.);
+}
+
+#[cfg(test)]
+#[test]
+fn shell_layers_cannot_cast_shadows_and_only_hero_coat_can_spawn_them() {
+    let mut world = World::new();
+    assert!(world.spawn(Layer).contains::<NotShadowCaster>());
+    assert!(!ShellExtension::enable_shadows());
+    assert!(!ShellExtension::enable_prepass());
+    assert!(accepts_primitive(0, COAT_MATERIAL_NAMES[0]));
+    for lod in [1, 2] {
+        assert!(!accepts_primitive(lod, COAT_MATERIAL_NAMES[0]));
+    }
+    for name in [
+        "Hearthling | warm ochre",
+        "Hearthling | cream",
+        details::NOSE,
+        details::CORNEA,
+        "Hearthling | mouth and nose",
+        "Hearthling | spherical eyes",
+        "Hearthling | whiskers",
+    ] {
+        assert!(!accepts_primitive(0, name), "{name}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn shell_budget_caps_the_two_nearest_coats_and_drops_to_four_then_zero_layers() {
+    let mut world = World::new();
+    let candidates =
+        [8_f32, 18., 5., 7., 4.].map(|distance| (distance * distance, world.spawn_empty().id()));
+    assert_eq!(
+        closest_coats(candidates.into_iter()),
+        [candidates[4], candidates[2]]
+    );
+    assert_eq!(
+        closest_coats(candidates.into_iter().rev()),
+        [candidates[4], candidates[2]]
+    );
+    let active = |distance| {
+        layer_fades(distance)
+            .into_iter()
+            .filter(|&fade| fade > 0.)
+            .count()
+    };
+    assert_eq!(active(4.0), 8);
+    assert_eq!(active(HALF_LAYER_DISTANCE), 4);
+    assert_eq!(active(END_DISTANCE - 0.25), 4);
+    assert_eq!(active(END_DISTANCE), 0);
+    assert_eq!(active(25.0), 0);
 }
