@@ -1,0 +1,697 @@
+"""Nursery joinery, volcanic fracture plates, carved stone and tangled bramble."""
+
+from itertools import pairwise
+from math import cos, pi, sin, tau
+
+import numpy as np
+from build_island_v2 import FIELD, STEP, N
+from build_sanctuary_pack import UP, direction, unit
+
+
+def beam(m, start, end, width, depth, mat="Timber", tint=(1, 1, 1)):
+    s, e = np.array(start), np.array(end)
+    t = unit(e - s)
+    a = unit(np.cross(t, UP if abs(t[2]) < 0.9 else [0, 1, 0]))
+    b = unit(np.cross(t, a))
+    ring = [
+        a * x * width / 2 + b * y * depth / 2
+        for x, y in [
+            (-0.75, -1),
+            (0.75, -1),
+            (1, -0.76),
+            (1, 0.76),
+            (0.75, 1),
+            (-0.75, 1),
+            (-1, 0.76),
+            (-1, -0.76),
+        ]
+    ]
+    for k, v in enumerate(ring):
+        w = ring[(k + 1) % 8]
+        m.geom(
+            mat,
+            [s + v, s + w, e + w, e + v],
+            [(0, 1, 2), (0, 2, 3)],
+            [
+                (0, 0),
+                (0.55, 0),
+                (0.55, -np.linalg.norm(e - s) / 2.2),
+                (0, -np.linalg.norm(e - s) / 2.2),
+            ],
+            tint,
+        )
+    for p in (s, e):
+        m.geom(
+            mat, [p + r for r in ring], [(0, k, k + 1) for k in range(1, 7)], color=tint
+        )
+
+
+def hearth(m):
+    m.role = "Hearth"
+    for side in (-1, 1):
+        m.rock((side * 0.91, 2.25, 0.02), (0.44, 0.58, 0.73), "Basalt", 0.02, sides=8)
+        m.rock((side * 0.88, 2.36, 0.60), (0.40, 0.48, 0.76), "Granite", 0.03, sides=7)
+    m.rock((0, 2.85, 0.02), (1.25, 0.42, 1.22), "Basalt", 0.02, sides=11)
+    m.rock((0, 2.42, 1.23), (1.38, 0.61, 0.48), "Granite", 0.10, sides=8)
+    for j in range(10):
+        z = 1.57 + j * 0.51
+        m.rock(
+            (0.37 + 0.11 * sin(j * 0.66), 2.83, z),
+            (0.70 - 0.025 * j, 0.50 - 0.010 * j, 0.63),
+            "Basalt",
+            0.05,
+            sides=8,
+        )
+    # Fitted firebrick arch around the firebox; the little soot-black flue cap
+    # stays open to the sky and projects above the thatch ridge.
+    for j in range(9):
+        a, b = j * pi / 9 + 0.005, (j + 1) * pi / 9 - 0.005
+        q = [
+            [r * cos(t), 1.88, 0.62 + r * sin(t)]
+            for t, r in ((a, 0.64), (a, 0.91), (b, 0.91), (b, 0.64))
+        ]
+        m.geom(
+            "Granite",
+            q,
+            [(0, 1, 2), (0, 2, 3)],
+            [(p[0], -p[2]) for p in q],
+            (0.55, 0.47, 0.38),
+        )
+    for k in range(6):
+        a = k * tau / 6
+        m.rock(
+            (0.36 + 0.40 * cos(a), 2.83 + 0.29 * sin(a), 6.57),
+            (0.25, 0.20, 0.24),
+            "Basalt",
+            sides=7,
+        )
+    for k in range(12):
+        a = k * tau / 12
+        m.rock(
+            (cos(a) * 0.72, 2.13 + sin(a) * 0.48, 0.02),
+            (0.25, 0.20, 0.23),
+            "Basalt",
+            sides=7,
+        )
+    for a in (-0.48, 0.72):
+        p = np.array([0, 2.15, 0.24])
+        m.tube(
+            [p - direction(a) * 0.57, p + direction(a) * 0.58],
+            [0.14, 0.12],
+            "Cinder",
+            8,
+        )
+    for j in range(25):
+        x, y = m.rng.normal((0, 2.13), (0.31, 0.16))
+        m.rock(
+            (x, y, 0.14 + m.rng.uniform(0.01, 0.11)),
+            (0.17, 0.12, 0.12),
+            "Cinder" if j % 4 else "Basalt",
+            sides=7,
+            tint=(0.94, 0.78, 0.63),
+        )
+    for a, span, high in [(0, 1.08, 0.70), (1.47, 0.63, 0.45)]:
+        p = np.array([0, 2.13, 0.21])
+        v = direction(a) * span * 0.5
+        m.geom(
+            "HearthFlame",
+            [p - v, p + v, p + v + UP * high, p - v + UP * high],
+            [(0, 1, 2), (0, 2, 3)],
+            [(0, 1), (1, 1), (1, 0), (0, 0)],
+        )
+
+
+def pavilion(m):
+    m.role = "Frame"
+    for x in (-3.45, 3.45):
+        for y in (-2.84, 2.84):
+            m.rock((x, y, 0), (0.56, 0.50, 0.36), "Granite", 0.22, sides=9)
+            beam(m, (x, y, 0.21), (x + 0.06 * np.sign(x), y, 3.44), 0.38, 0.39)
+            for dx, dy in ((-np.sign(x), 0), (0, -np.sign(y))):
+                m.tube(
+                    [
+                        (x, y, 2.14),
+                        (x + dx * 0.32, y + dy * 0.32, 2.65),
+                        (x + dx * 1.06, y + dy * 1.06, 3.12),
+                    ],
+                    [0.13, 0.16, 0.11],
+                    "Orchard",
+                    7,
+                )
+    for y in (-2.84, 2.84):
+        beam(m, (-3.80, y, 3.18), (3.80, y, 3.22), 0.32, 0.34)
+        for x in (-3.45, 0, 3.45):
+            beam(m, (x, y, 3.10), (x * 0.53, 0, 5.38), 0.19, 0.19)
+    for x in (-3.45, 3.45):
+        beam(m, (x, -3.1, 3.37), (x, 3.1, 3.37), 0.32, 0.34)
+    beam(m, (-2.38, 0, 5.34), (2.38, 0, 5.36), 0.33, 0.34)
+    # Pegged bench seats sit against the two sides, outside the open floor.
+    for x in (-3.12, 3.12):
+        beam(m, (x, -0.84, 0.52), (x, 1.72, 0.52), 0.57, 0.14)
+        for y in (-0.58, 1.36):
+            beam(m, (x, y, 0.02), (x, y, 0.49), 0.22, 0.22)
+    m.role = "Thatched_roof"
+    # Four hip planes meet on a short ridge. Scalloped overlapping eaves carry
+    # separate straw ends and visible bundle ties at the ridge.
+    eaves = [(-4.12, -3.55), (4.12, -3.55), (4.12, 3.55), (-4.12, 3.55)]
+    ridge = [(-2.14, 0), (2.14, 0), (2.14, 0), (-2.14, 0)]
+    rng = m.rng
+    for face in range(4):
+        nxt = (face + 1) % 4
+        a, b = np.array(eaves[face]), np.array(eaves[nxt])
+        c, d = np.array(ridge[face]), np.array(ridge[nxt])
+        panels = 32 if face % 2 == 0 else 25
+        ends = []
+        for k in range(panels + 1):
+            t = k / panels
+            e = a * (1 - t) + b * t
+            top = c * (1 - t) + d * t
+            out = unit(e - top)
+            e += out * (0.06 * cos(7 * t) + 0.075 * sin(29 * t))
+            low = 3.02 + 0.10 * (2 * t - 1) ** 2 + 0.055 * sin(19 * t + face)
+            ends.append((e, top, low))
+        for k in range(panels):
+            pair = ends[k : k + 2]
+            for tier in range(4):
+                f = tier / 4
+                g = (tier + 1) / 4
+
+                def roofpoint(sample, fraction, edge):
+                    e, top, low = sample
+                    xy = e * (1 - fraction) + top * fraction
+                    z = low + (5.71 - low) * fraction - 0.29 * sin(pi * fraction)
+                    if edge and fraction > 0:
+                        xy += unit(e - top) * 0.095
+                        z -= 0.032
+                    return [*xy, z]
+
+                q = [
+                    roofpoint(pair[0], f, True),
+                    roofpoint(pair[1], f, True),
+                    roofpoint(pair[1], g, False),
+                    roofpoint(pair[0], g, False),
+                ]
+                u0 = k / panels * 5
+                u1 = (k + 1) / panels * 5
+                uv = [(u0, 1.48), (u1, 1.48), (u1, 0.0), (u0, 0)]
+                faces = [(0, 1, 2), (0, 2, 3)]
+                if tier == 3 and face % 2:
+                    # A hip terminates in one point at the end of the ridge.
+                    q = q[:3]
+                    uv = uv[:3]
+                    faces = [(0, 1, 2)]
+                m.geom(
+                    "Thatch",
+                    q,
+                    faces,
+                    uv,
+                    (0.87 + 0.035 * tier, 0.80 + 0.04 * tier, 0.68 + 0.045 * tier),
+                )
+                if tier == 0:
+                    p0, p1 = np.array(q[0]), np.array(q[1])
+                    m.geom(
+                        "Thatch",
+                        [p0, p1, p1 - UP * 0.24, p0 - UP * 0.24],
+                        [(0, 1, 2), (0, 2, 3)],
+                        [(u0, 0.5), (u1, 0.5), (u1, 0.92), (u0, 0.92)],
+                        (0.68, 0.57, 0.46),
+                    )
+                    for _ in range(3):
+                        t = rng.random()
+                        pos = p0 * (1 - t) + p1 * t
+                        dr = np.r_[unit(pair[0][0] - pair[0][1]), 0.0]
+                        m.tube(
+                            [
+                                pos - dr * 0.25 + UP * 0.11,
+                                pos + dr * 0.02 - UP * 0.10,
+                                pos + dr * 0.06 - UP * rng.uniform(0.18, 0.34),
+                            ],
+                            [0.016, 0.013, 0.006],
+                            "Thatch",
+                            4,
+                        )
+    m.tube(
+        [
+            (-2.53, 0, 5.62),
+            (-2.13, 0, 5.77),
+            (0.13, 0, 5.80),
+            (2.12, 0.01, 5.76),
+            (2.50, 0, 5.62),
+        ],
+        [0.07, 0.23, 0.25, 0.23, 0.07],
+        "Thatch",
+        10,
+    )
+    for x in np.arange(-2.08, 2.22, 0.48):
+        m.tube(
+            [
+                (x, -0.28, 5.60),
+                (x, -0.20, 5.91),
+                (x, 0, 6.01),
+                (x, 0.21, 5.90),
+                (x, 0.28, 5.59),
+            ],
+            [0.03] * 5,
+            "Orchard",
+            5,
+        )
+    hearth(m)
+
+
+def terrain_height(x, z):
+    grid = np.frombuffer(FIELD.read_bytes()[32:], "<f4").reshape(N, N)
+    u, v = (x + 450) / STEP, (z + 450) / STEP
+    i, j = int(u), int(v)
+    u -= i
+    v -= j
+    return (
+        (1 - max(u, v)) * grid[j, i]
+        + min(u, v) * grid[j + 1, i + 1]
+        + max(u - v, 0) * grid[j, i + 1]
+        + max(v - u, 0) * grid[j + 1, i]
+    )
+
+
+def bridge(m):
+    pivot = terrain_height(15, 130)
+
+    def ground(x, y):
+        return terrain_height(15 + x, 130 - y) - pivot
+
+    def deck(x, y):
+        t = (x + 11) / 22
+        return (1 - t) * ground(-11, y) + t * ground(11, y) + 0.055 + 2.78 * t * (1 - t)
+
+    m.role = "Walkable_deck"
+    for k in range(55):
+        left = -11 + k * 0.4
+        right = left + 0.4
+        w = m.rng.uniform(1.15, 1.23)
+        q = np.array(
+            [
+                (x, y, deck(x, y))
+                for x, y in ((left, -w), (right, -w), (right, w), (left, w))
+            ]
+        )
+        v = m.rng.uniform(0.62, 0.98)
+        m.geom(
+            "Timber",
+            q,
+            [(0, 1, 2), (0, 2, 3)],
+            [(0, 0.06), (0.28, 0.06), (0.28, 1.1), (0, 1.1)],
+            (v, v * 0.92, v * 0.79),
+        )
+        for a, b in ((0, 1), (1, 2), (2, 3), (3, 0)):
+            m.geom(
+                "Timber",
+                [q[a], q[b], q[b] - UP * 0.145, q[a] - UP * 0.145],
+                [(0, 1, 2), (0, 2, 3)],
+                color=(0.67, 0.61, 0.51),
+            )
+    m.role = "Bridge_frame"
+    for side in (-1, 1):
+        y = 0.98 * side
+        xx = np.linspace(-10.8, 10.8, 10)
+        for a, b in pairwise(xx):
+            beam(m, (a, y, deck(a, y) - 0.29), (b, y, deck(b, y) - 0.29), 0.28, 0.34)
+        for x in (-9.4, -5.2, -1.7, 1.7, 5.2, 9.4):
+            base = ground(x, y) - 0.11 if abs(x) in (5.2, 9.4) else deck(x, y) - 0.50
+            stop = deck(x, y) + 0.79
+            m.tube(
+                [(x, y, base), (x, y, deck(x, y) + 0.02), (x + 0.046, y * 1.04, stop)],
+                [0.18, 0.135, 0.124],
+                "Oak",
+                8,
+            )
+            if abs(x) in (5.2, 9.4):
+                m.rock(
+                    (x, y, ground(x, y) - 0.13),
+                    (0.39, 0.37, 0.43),
+                    "Granite",
+                    0.28,
+                    sides=8,
+                )
+        for a, b in zip([-9.4, -5.2, -1.7, 1.7, 5.2], [-5.2, -1.7, 1.7, 5.2, 9.4]):
+            z = deck(a, y) + 0.69
+            m.tube(
+                [
+                    (a, y, z),
+                    ((a + b) / 2, y + 0.035 * side, deck((a + b) / 2, y) + 0.62),
+                    (b, y, deck(b, y) + 0.68),
+                ],
+                [0.083, 0.074, 0.081],
+                "Orchard",
+                7,
+            )
+        for x in (-5.2, 5.2):
+            for sign in (-1, 1):
+                beam(
+                    m,
+                    (x, y, deck(x, y) - 1.42),
+                    (x + 1.39 * sign, y, deck(x + 1.39 * sign, y) - 0.31),
+                    0.15,
+                    0.18,
+                )
+    for x in (-5.2, 5.2):
+        beam(m, (x, -1.27, deck(x, 0) - 0.62), (x, 1.27, deck(x, 0) - 0.62), 0.27, 0.26)
+
+
+def shrine(m):
+    m.role = "Carved_gate"
+    for side in (-1, 1):
+        for j in range(3):
+            m.rock(
+                (side * 1.61, 0, j * 0.54),
+                (0.72 - 0.06 * j, 0.74 - 0.06 * j, 0.65),
+                "Granite",
+                0.57 if j == 0 else 0.15,
+                sides=9,
+            )
+    # Individual voussoirs taper inwards and seat on the springing stones.
+    for j in range(11):
+        a0 = j * pi / 11 + 0.004
+        a1 = (j + 1) * pi / 11 - 0.004
+        pts = []
+        for y in (-0.47, 0.46):
+            for a, r in ((a0, 1.25), (a0, 1.96), (a1, 1.96), (a1, 1.25)):
+                pts.append(
+                    [
+                        r * cos(a),
+                        y,
+                        1.52 + r * sin(a) + (0.12 if j == 5 and r > 1.8 else 0),
+                    ]
+                )
+        for face in [
+            (0, 1, 2, 3),
+            (7, 6, 5, 4),
+            (0, 4, 5, 1),
+            (1, 5, 6, 2),
+            (2, 6, 7, 3),
+            (3, 7, 4, 0),
+        ]:
+            q = np.array([pts[k] for k in face])
+            m.geom(
+                "Moss" if face[0] == 1 and j % 4 else "Granite",
+                q,
+                [(0, 1, 2), (0, 2, 3)],
+                np.c_[q[:, 0] + q[:, 1] * 0.67, -q[:, 2] + q[:, 1] * 0.66],
+                (0.82, 0.88, 0.83),
+            )
+
+    # Low-relief genealogical tree on the weathered keystone, with branching vines at the feet.
+    def relief(line, r):
+        m.tube(
+            [(x, -0.492, z) for x, z in line],
+            np.linspace(r, 0.013, len(line)),
+            "Carving",
+            6,
+            (0.38, 0.30, 0.18),
+        )
+
+    relief([(0, 2.84), (-0.04, 3.04), (0.02, 3.26), (0.0, 3.43)], 0.047)
+    for side in (-1, 1):
+        relief([(-0.01, 3.03), (side * 0.12, 3.10), (side * 0.17, 3.21)], 0.034)
+        relief([(0, 3.21), (side * 0.09, 3.27), (side * 0.12, 3.35)], 0.026)
+        vine = [
+            (side * 1.84, -0.48, 0.12),
+            (side * 1.57, -0.53, 0.52),
+            (side * 1.72, -0.49, 1.0),
+            (side * 1.61, -0.49, 1.43),
+            (side * 1.45, -0.49, 1.98),
+        ]
+        m.tube(vine, [0.058, 0.047, 0.04, 0.028, 0.01], "Orchard", 6)
+        for k in range(8):
+            p = np.array(vine[k // 2]) + [0.13 * (k % 2), -0.03, 0.12 * (k % 2)]
+            m.spray(
+                "hearth_oak",
+                p,
+                [side * 0.22, -0.03, 0.29],
+                (0.80, 0.21, 0.17),
+                0.30,
+                (0.72, 0.86, 0.63),
+                0.02,
+            )
+
+
+def emberstone(m):
+    rng = m.rng
+    outline = np.array(
+        [
+            (
+                1.38 * cos(k * tau / 11) * rng.uniform(0.85, 1.10),
+                1.00 * sin(k * tau / 11) * rng.uniform(0.91, 1.08),
+            )
+            for k in range(11)
+        ]
+    )
+    sites = np.array(
+        [
+            (-0.95, -0.22),
+            (-0.75, 0.54),
+            (-0.56, -0.66),
+            (-0.35, 0.04),
+            (-0.08, 0.70),
+            (0.16, -0.64),
+            (0.27, 0.03),
+            (0.60, 0.54),
+            (0.93, -0.34),
+            (1.15, 0.25),
+        ]
+    )
+
+    def elevation(p):
+        x, y = p
+        return (
+            0.37
+            + 1.10 * max(0, 1 - (x / 1.53) ** 2 - (y / 1.16) ** 2) ** 0.72
+            + 0.20 * x
+            + 0.09 * y
+        )
+
+    m.role = "Split_basalt"
+    side_cracks = set()
+    for j, site in enumerate(sites):
+        poly = outline.copy()
+        for other in sites:
+            normal = other - site
+            if np.linalg.norm(normal) < 0.01:
+                continue
+            dist = (poly - (other + site) / 2) @ normal
+            clipped = []
+            for i, p in enumerate(poly):
+                q = poly[(i + 1) % len(poly)]
+                dp, dq = dist[i], dist[(i + 1) % len(poly)]
+                if dp <= 0:
+                    clipped.append(p)
+                if (dp <= 0) != (dq <= 0):
+                    clipped.append(p + (q - p) * dp / (dp - dq))
+            poly = np.array(clipped)
+        center = poly.mean(0)
+        n = len(poly)
+        gaps = 0.90 if j % 3 else 0.86
+        ring = center + (poly - center) * gaps
+        height = rng.uniform(-0.08, 0.09)
+        top = np.array([[*p, elevation(p) + height] for p in ring])
+        peak = [*center, elevation(center) + 0.10 + height]
+        m.geom(
+            "MagmaCrust",
+            [*top, peak],
+            [(i, (i + 1) % n, n) for i in range(n)],
+            color=(0.75, 0.68, 0.68),
+        )
+        for i in range(n):
+            k = (i + 1) % n
+            a, b = top[i], top[k]
+            low0 = np.r_[ring[i] * 0.91, 0.01]
+            low1 = np.r_[ring[k] * 0.91, 0.01]
+            m.geom(
+                "MagmaCrust",
+                [low0, low1, b, a],
+                [(0, 1, 2), (0, 2, 3)],
+                [(0, 1), (0.7, 1), (0.7, 0), (0, 0)],
+                (0.58, 0.54, 0.56),
+            )
+            # The shared original polygon boundary carries recessed orange rock.
+            p, q = poly[i], poly[k]
+            # Only internal faults glow. The exposed outer silhouette is basalt.
+            if not any(
+                np.linalg.norm(other - site) > 0.01
+                and abs((p - (other + site) / 2) @ (other - site)) < 1e-6
+                and abs((q - (other + site) / 2) @ (other - site)) < 1e-6
+                for other in sites
+            ):
+                continue
+            u, v = np.r_[p, elevation(p) - 0.091], np.r_[q, elevation(q) - 0.091]
+            m.geom(
+                "LavaCore",
+                [a - UP * 0.095, b - UP * 0.095, v, u],
+                [(0, 1, 2), (0, 2, 3)],
+                color=(0.96, 0.33, 0.025),
+            )
+            for t, point in ((0, p), (1, q)):
+                key = tuple(np.round(point, 5))
+                edge_vector = np.roll(outline, -1, axis=0) - outline
+                offset = point - outline
+                if key not in side_cracks and np.any(
+                    abs(
+                        edge_vector[:, 0] * offset[:, 1]
+                        - edge_vector[:, 1] * offset[:, 0]
+                    )
+                    < 1e-5
+                ):
+                    side_cracks.add(key)
+                    peak_edge = u if t == 0 else v
+                    x, y = point
+                    m.tube(
+                        [
+                            peak_edge,
+                            [x * 0.984, y * 0.984, peak_edge[2] * 0.72],
+                            [x * 0.955 + 0.018, y * 0.955, peak_edge[2] * 0.42],
+                            [x * 0.938, y * 0.938, peak_edge[2] * 0.29],
+                        ],
+                        [0.029, 0.023, 0.019, 0.002],
+                        "LiveCoals",
+                        5,
+                        (1, 0.28, 0.025),
+                    )
+    for i in range(7):
+        a = rng.uniform(0, tau)
+        p = direction(a) * rng.uniform(0.96, 1.41)
+        m.rock((p[0], p[1] * 0.72, -0.006), (0.24, 0.16, 0.18), "Basalt", sides=6)
+
+
+def bramble(m):
+    rng = m.rng
+    for k in range(35):
+        x, y = rng.uniform(-1.6, 1.6), rng.uniform(-0.77, 0.77)
+        a = rng.uniform(0, tau)
+        v = direction(a)
+        p = np.array([x, y, 0.01])
+        height = rng.uniform(0.83, 1.85)
+        reach = rng.uniform(0.91, 2.1)
+        pts = [
+            p,
+            p + 0.18 * v + UP * height * 0.41,
+            p + v * reach * 0.39 + UP * height,
+            p + v * reach * 0.72 + UP * height * 0.88,
+            p + v * reach + UP * height * 0.40,
+        ]
+        m.tube(
+            pts, [0.077, 0.064, 0.045, 0.035, 0.017], "Bramble", 6, (0.17, 0.055, 0.092)
+        )
+        for j in range(8):
+            segment = 1 + j // 3
+            f = (j % 3 + 0.28) / 3
+            pos = pts[segment] * (1 - f) + pts[segment + 1] * f
+            dr = direction(a + rng.uniform(-2.1, 2.1))
+            m.tube(
+                [pos, pos + 0.078 * dr + UP * 0.045, pos + 0.19 * dr + UP * 0.14],
+                [0.055, 0.033, 0.0025],
+                "Thorn",
+                5,
+                (0.83, 0.68, 0.43),
+            )
+            if j % 2 == 0:
+                m.spray(
+                    "sun_fig_tree",
+                    pos,
+                    dr * 0.33 + UP * 0.16,
+                    direction(a + 1.4),
+                    0.30,
+                    (0.32, 0.27, 0.29),
+                    0.025,
+                )
+    m.role = "Thicket_roots"
+    for j in range(12):
+        y = rng.uniform(-0.90, 0.80)
+        z = rng.uniform(0.48, 1.18)
+        pts = [
+            np.array(
+                [
+                    -1.65 + k * 0.46,
+                    y + 0.31 * sin(k * 1.34 + j),
+                    z + 0.26 * sin(k * 1.66 - j),
+                ]
+            )
+            for k in range(8)
+        ]
+        pts[0][2] = 0.012
+        pts[-1][2] = 0.07
+        m.tube(
+            pts,
+            [0.046, 0.057, 0.06, 0.055, 0.043, 0.033, 0.024, 0.013],
+            "Bramble",
+            5,
+            (0.23, 0.12, 0.19),
+        )
+    for i in range(7):
+        p = np.r_[rng.uniform(-1.4, 1.4), rng.uniform(-0.73, 0.73), 0.01]
+        m.tube(
+            [p, p + [0.32, 0.18, 0.16], p + [0.88, -0.25, 0.04]],
+            [0.09, 0.065, 0.022],
+            "Bramble",
+            6,
+            (0.17, 0.063, 0.098),
+        )
+
+
+def landmark(m, name):
+    if name == "hearth_pavilion":
+        pavilion(m)
+    elif name == "wooden_bridge":
+        bridge(m)
+    elif name == "lineage_shrine":
+        shrine(m)
+    elif name == "volcanic_emberstone":
+        emberstone(m)
+    elif name == "bramble_thicket":
+        bramble(m)
+    elif name == "stepping_stones":
+        for i, (x, y, a, b, h) in enumerate(
+            [
+                (-2.27, -0.09, 0.69, 0.54, 0.32),
+                (-1.03, 0.20, 0.61, 0.67, 0.37),
+                (0.19, -0.11, 0.73, 0.55, 0.31),
+                (1.39, -0.25, 0.60, 0.58, 0.34),
+                (2.57, 0.12, 0.65, 0.52, 0.30),
+            ]
+        ):
+            m.role = f"Flagstone_{i + 1}"
+            m.rock(
+                (x, y, 0),
+                (a, b, h),
+                "Granite",
+                0.35,
+                angle=m.rng.uniform(-0.8, 0.8),
+                sides=9,
+            )
+    elif name == "trail_cairn":
+        for x, y, z, sx, sy, sz in [
+            (0, 0, 0, 0.67, 0.52, 0.40),
+            (0.03, 0.01, 0.35, 0.52, 0.39, 0.30),
+            (-0.06, 0.02, 0.61, 0.39, 0.32, 0.30),
+            (0.03, 0.01, 0.85, 0.33, 0.26, 0.24),
+            (0.04, -0.04, 1.03, 0.19, 0.16, 0.26),
+        ]:
+            m.rock(
+                (x, y, z),
+                (sx, sy, sz),
+                "Granite",
+                0.53 if z < 0.4 else 0.28,
+                angle=z * 2,
+                sides=9,
+            )
+    elif name == "mossy_boulder_a":
+        m.rock(
+            (-0.18, 0.04, 0), (1.44, 1.03, 1.53), "Granite", 0.74, angle=0.27, sides=12
+        )
+        m.rock((0.91, 0.19, -0.04), (0.73, 0.72, 0.75), "Granite", 0.62, angle=-0.6)
+        m.rock((-0.78, -0.60, 0), (0.51, 0.41, 0.38), "Granite", 0.75)
+    elif name == "mossy_boulder_b":
+        m.rock(
+            (0.35, 0.08, 0), (1.56, 0.84, 0.97), "Basalt", 0.39, angle=-0.27, sides=9
+        )
+        m.rock((-0.97, 0.17, 0), (0.83, 0.59, 1.38), "Basalt", 0.48, angle=0.4, sides=7)
+        m.rock((-0.19, -0.54, 0), (0.61, 0.39, 0.46), "Basalt", 0.57, angle=0.8)
+    else:
+        raise ValueError(name)
