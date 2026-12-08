@@ -9,10 +9,7 @@ from build_island_v2 import OUT, STEP
 
 
 def cover(h, water, masks):
-    import io
-
     from build_island_v2_mesh import Asset, linear
-    from PIL import Image
 
     rng = np.random.default_rng(4026)
     patches = {}
@@ -33,53 +30,86 @@ def cover(h, water, masks):
     def patch(x, z):
         return patches.setdefault(key(x, z), ([], [], []))
 
-    # Crop to the opaque root of each photographed colony. A small transparent
-    # gutter protects the cutout edge at mip transitions.
-    atlas = Image.new("RGBA", (1024, 1024))
-    sheet = Image.open(OUT / "source/meadow-colonies.png").convert("RGBA")
-    for slot in range(4):
-        r, c = divmod(slot, 2)
-        w, hh = sheet.size
-        plant = sheet.crop(
-            (c * w // 2, r * hh // 2, (c + 1) * w // 2, (r + 1) * hh // 2)
-        )
-        bounds = plant.getchannel("A").point(lambda a: 255 if a > 80 else 0).getbbox()
-        plant = plant.crop(bounds).resize((504, 504), Image.Resampling.LANCZOS)
-        atlas.paste(plant, (c * 512 + 4, r * 512 + 4))
-
     def plant_bed(x, z, slot, size):
-        p, uv, color, f = colonies.setdefault(key(x, z), ([], [], [], []))
-        phase = rng.uniform(0, np.pi)
-        breadth = size * rng.uniform(0.78, 1.36)
-        tall = size * [0.35, 0.18, 0.44, 0.52][slot] * rng.uniform(0.64, 1.15)
-        row, col = divmod(slot, 2)
-        warmth = rng.uniform(0.74, 1)
-        tint = [warmth, min(1, warmth + 0.035), warmth * 0.92]
-        for angle in (phase, phase + rng.uniform(1.25, 1.72)):
-            dx, dz = 0.5 * breadth * np.cos(angle), 0.5 * breadth * np.sin(angle)
-            lo = at(h, x - dx, z - dz) - 0.035
-            hi = at(h, x + dx, z + dz) - 0.035
-            i = len(p)
-            p.extend(
-                [
-                    (x - dx, lo, z - dz),
-                    (x + dx, hi, z + dz),
-                    (x + dx + 0.055 * size, hi + tall, z + dz),
-                    (x - dx + 0.055 * size, lo + tall, z - dz),
-                ]
-            )
-            uv.extend(
-                [
-                    ((col + u) / 2, (row + v) / 2)
-                    for u, v in [(0, 1), (1, 1), (1, 0), (0, 0)]
-                ]
-            )
-            color.extend([tint] * 4)
-            f.extend([(i, i + 1, i + 2), (i, i + 2, i + 3)])
+        points, normals, colors, faces = colonies.setdefault(
+            key(x, z), ([], [], [], [])
+        )
+        phase = rng.uniform(0, 2 * np.pi)
+        # Vary the fan angle, tip twist and arc length of each individual blade.
+        # Three curved intervals preserve the bend even in a 55-degree view.
+        palettes = [(111, 157, 66), (102, 151, 70), (121, 162, 70), (115, 153, 74)]
+        n = rng.integers(5, 9)
+        for k in range(n):
+            a = phase + k * 2.39996 + rng.uniform(-0.37, 0.37)
+            dx, dz = np.cos(a), np.sin(a)
+            spread = rng.uniform(0.018, 0.10) * size
+            bx, bz = x + dx * spread, z + dz * spread
+            base = np.array([bx, at(h, bx, bz) - 0.012, bz])
+            tall = rng.uniform(0.108, 0.235) * size * (1.25 if slot == 3 else 1)
+            reach = rng.uniform(0.15, 0.31) * size
+            width = rng.uniform(0.007, 0.015) * size * (1.32 if slot == 3 else 1)
+            turn = rng.uniform(-0.43, 0.43)
+            tint = np.array(palettes[slot]) * rng.uniform(0.88, 1.15)
+            start = len(points)
+            for t, thick in ((0, 0.59), (0.32, 1), (0.63, 0.86), (0.85, 0.49), (1, 0)):
+                ang = a + turn * t
+                along = np.array([np.cos(ang), 0, np.sin(ang)])
+                across = np.array([-np.sin(ang), 0.20 * np.sin(a + t), np.cos(ang)])
+                tip = (
+                    base
+                    + along * reach * (0.48 * t + 0.52 * t * t)
+                    + [0, tall * np.sin(t * 2.16), 0]
+                )
+                for sign in (-1, 1) if thick else (0,):
+                    points.append(tip + sign * across * width * thick)
+                    norm = np.array([0.12 * dx, 1, 0.12 * dz]) + across * sign * 0.25
+                    normals.append(norm / np.linalg.norm(norm))
+                    colors.append(tint * (0.78 + 0.37 * t + 0.035 * sign))
+            for n0 in (start, start + 2, start + 4):
+                faces.extend([(n0, n0 + 1, n0 + 3), (n0, n0 + 3, n0 + 2)])
+            faces.append((start + 6, start + 7, start + 8))
+            if slot in (1, 2) and k == 0:
+                # Distinct rounded leaflets around a common stem joint: the
+                # light chevron is part of the leaf, visible from overhead.
+                centre = tip
+                petals = 3 if slot == 1 else 5
+                length = (0.064 if slot == 1 else 0.032) * size
+                for j in range(petals):
+                    t = a + j * 2 * np.pi / petals
+                    outward = np.array([np.cos(t), 0.20, np.sin(t)]) * length
+                    side = np.array([-np.sin(t), 0.03, np.cos(t)]) * length
+                    local = [
+                        (0, 0),
+                        (0.39, 0.36),
+                        (0.73, 0.54),
+                        (0.97, 0.31),
+                        (0.88, 0),
+                        (0.97, -0.31),
+                        (0.73, -0.54),
+                        (0.39, -0.36),
+                        (0.54, 0),
+                    ]
+                    i = len(points)
+                    for index, (u, v) in enumerate(local):
+                        points.append(
+                            centre
+                            + outward * u
+                            + side * v
+                            + [0, length * 0.14 * (1 - abs(v)) * np.sin(u * np.pi), 0]
+                        )
+                        normals.append([0, 1, 0])
+                        if slot == 1:
+                            colors.append(tint * (1.22 if index in (2, 6, 8) else 0.89))
+                        else:
+                            colors.append(
+                                [230, 180, 68] if index == 0 else [244, 231, 205]
+                            )
+                    for edge in range(8):
+                        tri = (i + 8, i + edge, i + (edge + 1) % 8)
+                        # Boundary order is clockwise in XZ, up in game Y.
+                        faces.append(tri)
 
-    # Individual cards each carry a many-leaf curved clump. Groups have
-    # different dimensions, orientation and species composition; colonies
-    # taper to scattered single plants around paths and water edges.
+    # Clustered, species-weighted colonies taper into the surrounding terrain.
     rr, cc = np.indices(h.shape)
     xx, zz = cc * STEP - 450, rr * STEP - 450
     bank = (masks["river"] < 22) & (zz > 0) & (zz < 296)
@@ -106,8 +136,8 @@ def cover(h, water, masks):
             p=[0.34, 0.14, 0.07, 0.45] if wetland else [0.50, 0.33, 0.16, 0.01],
         )
         axis = rng.uniform(0, 6.28)
-        width, length = rng.uniform(0.5, 2.2), rng.uniform(1.4, 5.7)
-        for _ in range(rng.integers(17, 27)):
+        width, length = rng.uniform(0.18, 0.72), rng.uniform(0.36, 1.64)
+        for _ in range(rng.integers(4, 7)):
             u, v = rng.normal(size=2) * [width, length]
             px = x + u * np.cos(axis) - v * np.sin(axis)
             pz = z + u * np.sin(axis) + v * np.cos(axis)
@@ -119,8 +149,40 @@ def cover(h, water, masks):
                 continue
             slot = group if rng.random() < 0.8 else rng.choice([0, 1, 2])
             plant_bed(px, pz, slot, rng.uniform(0.52, 1.18))
+    # Interlocking fescue and clover beds under the sheltering orchard canopy.
+    # Neighbouring tufts share small openings and touch at their outer blades.
+    for cx, cz in (
+        (68, 207),
+        (74, 214),
+        (78, 193),
+        (103, 175),
+        (112, 77),
+        (-224, 171),
+        (-248, -14),
+        (227, -61),
+        (251, 89),
+    ):
+        for j in range(62):
+            a = rng.uniform(0, 2 * np.pi)
+            r = rng.random() ** 0.56
+            x = cx + 1.36 * r * np.cos(a)
+            z = cz + 0.72 * r * np.sin(a) + 0.19 * np.cos(2.3 * x)
+            if at(h, x, z) > max(0.8, at(water, x, z) + 0.04):
+                slot = rng.choice([0, 1, 2], p=[0.72, 0.24, 0.04])
+                plant_bed(x, z, slot, rng.uniform(0.7, 1.07))
     # Sub-metre shingle rides the bars in loose downstream bands. Each
     # skirt corner samples the actual triangle under it, including on banks.
+    # Continue from the approved shoreline bake's first pebble. Grass density
+    # and species changes must not move pebbles on the locked river bars.
+    rng.bit_generator.state = {
+        "bit_generator": "PCG64",
+        "state": {
+            "state": 304875367755271342517161801763501859864,
+            "inc": 334542373039279489639608538865713236279,
+        },
+        "has_uint32": 1,
+        "uinteger": 115870487,
+    }
     for _ in range(3500):
         x, z = rng.uniform([-240, -102], [229, 347])
         near_river = (
@@ -155,43 +217,17 @@ def cover(h, water, masks):
             "pbrMetallicRoughness": {"roughnessFactor": 0.9, "metallicFactor": 0},
         }
     ]
-    buf = io.BytesIO()
-    atlas.save(buf, format="PNG")
-    blob = buf.getvalue()
-    asset.doc["bufferViews"].append(
-        {"buffer": 0, "byteOffset": 0, "byteLength": len(blob)}
-    )
-    asset.data.extend(blob)
-    asset.doc.update(
-        images=[{"bufferView": 0, "mimeType": "image/png"}], textures=[{"source": 0}]
-    )
-    asset.doc["materials"].append(
-        {
-            "name": "Fescue, clover and bankside flowers",
-            "alphaMode": "MASK",
-            "alphaCutoff": 0.31,
-            "doubleSided": True,
-            "emissiveTexture": {"index": 0},
-            "emissiveFactor": [0.20, 0.23, 0.17],
-            "pbrMetallicRoughness": {
-                "baseColorTexture": {"index": 0},
-                "roughnessFactor": 0.96,
-                "metallicFactor": 0,
-            },
-        }
-    )
     count = 0
-    for (cx, cz), (p, uv, color, f) in sorted(colonies.items()):
+    for (cx, cz), (p, normals, color, f) in sorted(colonies.items()):
         asset.mesh(
             f"Groundcover_{cx}_{cz}_meadow",
             {
                 "POSITION": p,
-                "TEXCOORD_0": uv,
-                "COLOR_0": color,
-                "NORMAL": np.tile([0, 1, 0], (len(p), 1)),
+                "COLOR_0": linear(np.clip(np.asarray(color) / 255, 0, 1)),
+                "NORMAL": normals,
             },
-            np.array(f),
-            1,
+            np.asarray(f),
+            0,
         )
         count += len(f)
     for (cx, cz), (v, c, f) in sorted(patches.items()):
