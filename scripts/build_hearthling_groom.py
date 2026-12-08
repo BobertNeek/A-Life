@@ -14,12 +14,12 @@ GROOM = HERE / "groom"
 SIZE = 2048
 CHART = {
     "head": (0, 0, 1024, 752),
-    "body": (1024, 0, 2048, 752),
-    "tail": (0, 752, 1024, 1352),
-    "ear": (1024, 752, 1536, 1300),
-    "earback": (1536, 752, 2048, 1300),
-    "arm": (0, 1352, 512, 2048),
-    "leg": (512, 1352, 1024, 2048),
+    "body": (0, 752, 1024, 1504),
+    "tail": (1024, 0, 2048, 600),
+    "ear": (1024, 600, 1536, 1148),
+    "earback": (1536, 600, 2048, 1148),
+    "arm": (0, 1504, 512, 2048),
+    "leg": (512, 1504, 1024, 2048),
     "nose": (1024, 1300, 1336, 1600),
     "eye": (1336, 1300, 2048, 2012),
     "brow": (1024, 1600, 1336, 1824),
@@ -30,6 +30,12 @@ PAD = 0.045
 
 def uv_for(key, uv):
     x, y, r, b = CHART[key]
+    if key in ("head", "body"):
+        uv = np.array(uv, copy=True)
+        uv[..., 1] = (
+            uv[..., 1] * 0.76 if key == "head" else 0.64 + uv[..., 1] * 1.02
+        ) / 1.67
+        x, y, r, b = 0, 0, 1024, 1504
     return (np.clip(uv, -0.044, 1.044) * (1 - 2 * PAD) + PAD) * [
         (r - x) / SIZE,
         (b - y) / SIZE,
@@ -88,52 +94,50 @@ def paint():
         if key == "head":
             # Hair parts along the bridge of the nose and fans over both cheeks.
             side = np.sin(ang)
-            front = (1 + np.cos(ang)) * 0.5
             drift = 0.16 * side * np.sin(np.pi * (v - 0.10)) + 0.038 * np.sin(
                 ang * 2 + v * 4
             )
             tilt = 0.16 * side * np.pi * np.cos(np.pi * (v - 0.10)) + 0.152 * np.cos(
                 ang * 2 + v * 4
             )
-            face = 1 - smooth(0.15, 0.93, np.abs(ang) / np.pi)
-            muzzle = (
-                smooth(
-                    0.57,
-                    0.68,
-                    v + 0.17 * np.abs(side) * front - 0.045 * np.cos(ang * 3),
-                )
-                * face
+            # Cream cheek fans curve around a darker teardrop on each side
+            # of the short muzzle. Fur-grain breaks the limits of each marking.
+            phi = np.abs(ang)
+            tuft = sample((u - drift) * 2.15 + 0.4, v * 1.80 + 0.23)
+            stroke = 0.022 * np.tanh(4 * tuft)
+            base = np.broadcast_to([169.0, 79.0, 46.0], (*u.shape, 3)).copy()
+            base = mix(base, [142, 66, 44], smooth(1.03, 2.40, phi) * 0.60)
+            cheek_r = ((phi - 1.035) / 0.52) ** 2 + (
+                (v - 0.646 + 0.074 * (phi - 1.035)) / 0.165
+            ) ** 2
+            cheek = 1 - smooth(0.64, 1.18, cheek_r + 3.2 * stroke)
+            muzzle_r = (phi / 0.565) ** 2 + ((v - 0.710) / 0.171) ** 2
+            muzzle = 1 - smooth(0.54, 1.20, muzzle_r + 3 * stroke)
+            cheek *= 1 - smooth(1.43, 1.84, phi)
+            col = mix(base, [235, 212, 177], cheek * 0.96)
+            col = mix(col, [246, 222, 186], muzzle)
+            trail = (
+                np.exp(-(((phi - (0.328 + 0.92 * (v - 0.52))) / 0.087) ** 2))
+                * smooth(0.48, 0.60, v)
+                * (1 - smooth(0.74, 0.88, v))
             )
-            col = mix(col, cream, muzzle)
-            mantle = smooth(0.18, 0.85, np.abs(ang) / np.pi) * (
-                0.25 + 0.52 * smooth(0.6, 0.15, v)
+            col = mix(col, [117, 54, 35], trail * 0.46)
+            ex = (phi - 0.582) / 0.285
+            ey = (v - 0.510) / 0.105
+            col = mix(col, [88, 49, 36], 0.64 * np.exp(-1.25 * (ex * ex + ey * ey)))
+            brow_r = ((phi - 0.605 - 0.46 * (v - 0.336)) / 0.164) ** 2 + (
+                (v - 0.336 - 0.094 * (phi - 0.605)) / 0.065
+            ) ** 2
+            brow = 1 - smooth(0.30, 1.30, brow_r + 7.2 * stroke)
+            col = mix(col, [243, 222, 186], brow * 0.95)
+            frost = np.clip(
+                0.65 * muzzle
+                + 0.45 * cheek
+                + 0.75 * brow
+                + 0.10 * np.exp(-((ang / 0.55) ** 2) - ((v - 0.27) / 0.28) ** 2),
+                0,
+                1,
             )
-            col = mix(col, [139, 68, 42], mantle)
-            ex = (np.abs(ang) - 0.52) / 0.30
-            ey = (v - 0.485) / 0.118
-            eye = np.exp(-1.55 * (ex * ex + ey * ey))
-            col = mix(col, [113, 62, 41], eye * 0.61)
-            brow = np.exp(
-                -(((np.abs(ang) - 0.54) / 0.25) ** 2) - ((v - 0.32) / 0.055) ** 2
-            )
-            col = mix(col, [228, 174, 115], brow * 0.72)
-            blaze = np.exp(-((ang / 0.17) ** 2) - ((v - 0.35) / 0.32) ** 2)
-            col = mix(col, [216, 150, 87], blaze * 0.43)
-            # A fine auburn brow runs along the outer orbital ridge.
-            arch = np.exp(
-                -(((np.abs(ang) - 0.60) / 0.24) ** 4)
-                - ((v - (0.323 + 0.039 * ((np.abs(ang) - 0.53) / 0.27) ** 2)) / 0.019)
-                ** 2
-            )
-            col = mix(col, [117, 69, 42], arch * 0.64)
-            frost = (
-                0.74
-                * np.exp(
-                    -(((np.abs(ang) - 0.5) / 0.36) ** 2) - ((v - 0.32) / 0.105) ** 2
-                )
-                + 0.75 * muzzle
-                + 0.24 * blaze
-            ).clip(0, 1)
         elif key == "body":
             bib = (1 - smooth(0.19, 0.72, np.abs(ang) / np.pi)) * smooth(1.02, 0.73, v)
             bib *= 1 - smooth(0.76, 1.06, v + 0.30 * np.abs(np.sin(ang)))
@@ -146,13 +150,24 @@ def paint():
             frost = 0.16 * bib
             freq = (2.1, 1.6)
         elif key == "tail":
-            markings = 0.18 * np.exp(-(((v - 0.27) / 0.080) ** 2)) + 0.32 * np.exp(
-                -(((v - 0.56) / 0.072) ** 2)
+            wave = (
+                v + 0.016 * np.cos(ang * 2 + v * 11) + 0.009 * np.sin(ang * 3 - v * 7)
             )
-            col = mix(col, [107, 57, 36], markings)
-            tip = smooth(0.65, 0.76, v + 0.024 * np.cos(ang * 3))
-            col = mix(col, cream, tip)
-            frost = 0.35 * tip
+            band = sum(
+                np.exp(-(((wave - c) / w) ** 4))
+                for c, w in (
+                    (0.196, 0.036),
+                    (0.361, 0.043),
+                    (0.545, 0.049),
+                    (0.731, 0.050),
+                )
+            )
+            edge = sample(u * 2.35, v * 2.10)
+            band = np.clip(band * (0.89 + 0.09 * np.tanh(4 * edge)), 0, 1)
+            col = mix([153.0, 71.0, 44.0], [216.0, 165.0, 112.0], band)
+            tip = smooth(0.815, 0.910, wave + 0.014 * np.tanh(4 * edge))
+            col = mix(col, [237.0, 205.0, 163.0], tip)
+            frost = 0.24 * tip + 0.13 * band
             drift = 0.058 * np.sin(ang + v * 6) + 0.027 * np.sin(2 * ang - v * 4)
             tilt = 0.35 * np.cos(ang + v * 6) - 0.108 * np.cos(2 * ang - v * 4)
             freq = (1.5, 1.9)
@@ -160,16 +175,19 @@ def paint():
             rad = np.sqrt(((u - 0.5) * 2) ** 2 + ((v - 0.5) * 2) ** 2)
             top = smooth(0.43, 0.08, v) * smooth(0.17, 0.65, u)
             if key == "ear":
-                col = mix([181, 109, 90], [217, 150, 124], smooth(0.22, 0.85, rad))
-                col = mix(col, [214, 163, 110], smooth(0.78, 0.97, rad))
+                col = mix([187, 122, 105], [224, 169, 145], smooth(0.22, 0.85, rad))
+                col = mix(col, [249, 230, 198], smooth(0.57, 0.80, rad))
                 base = smooth(0.70, 0.15, u) * smooth(0.43, 0.87, v)
                 col = mix(col, cream, base * 0.94)
-                thickness = (1 - smooth(0.35, 0.95, rad)) * 0.85 + 0.12 * (
+                thickness = (1 - smooth(0.35, 0.95, rad)) * 0.45 + 0.08 * (
                     1 - smooth(0.84, 1, rad)
                 )
-                coverage = 0.38 + 0.62 * smooth(0.40, 0.87, rad)
+                gain = 0.27
+                coverage = 0.15 + 0.50 * smooth(0.40, 0.87, rad)
                 rough = 0.78
-            col = mix(col, [76, 52, 44], 0.83 * top)
+            if key == "earback":
+                col = mix(col, [119, 63, 41], 0.42 * top)
+                col = mix(col, [239, 215, 183], smooth(0.73, 0.96, rad))
             frost = 0.9 * top + 0.12 * smooth(0.4, 0.85, rad)
             drift = 0.32 * (1 - v) ** 2
             tilt = -0.64 * (1 - v)
@@ -215,9 +233,14 @@ def paint():
                 ],
                 -1,
             )
-            col *= np.array([0.72, 1.02, 0.84])
-            col *= (0.72 + 0.28 * smooth(0.2, 0.75, v))[..., None]
-            col = mix(col, [226, 209, 183], smooth(0.695, 0.728, radius))
+            fibers = col @ [0.27, 0.58, 0.15]
+            amber = np.stack(
+                (13 + 1.52 * fibers, 8 + 0.91 * fibers, 4 + 0.43 * fibers), -1
+            )
+            amber *= (0.76 + 0.24 * smooth(0.18, 0.78, v))[..., None]
+            amber = mix(amber, [54, 31, 23], smooth(0.51, 0.68, radius))
+            col = mix([14.0, 10.0, 9.0], amber, smooth(0.330, 0.385, radius))
+            col = mix(col, [149, 116, 91], smooth(0.72, 0.92, radius))
             rough = 0.24
             gain = 0
             coverage *= 0
@@ -228,6 +251,12 @@ def paint():
             (u - drift * 0.83) * freq[0] * 1.81 + 0.7, v * freq[1] * 1.65 + 0.41
         )
         hair = 0.72 * grain + 0.28 * guard
+        if key == "arm":
+            # Individual lighter arm hairs carry into the darker paw along
+            # the length of the hair rather than tracing a transverse cuff.
+            transition = np.exp(-(((v - 0.57) / 0.24) ** 2))
+            flecks = np.tanh(4.2 * grain)
+            col *= (1 - 0.11 * transition * (1 - flecks))[..., None]
         relief = hair * coverage
         if key == "nose":
             rand = np.random.default_rng(724)
@@ -238,7 +267,13 @@ def paint():
         # Direction measured in normalized atlas texture space, +V is glTF down.
         vx = tilt * (r - x) / (b - y)
         vy = np.ones_like(vx)
-        l = np.sqrt(vx * vx + vy * vy)
+        if key == "head":
+            crown_flow = (1 - smooth(0.10, 0.35, v)) * (
+                1 - smooth(0.7, 1.0, np.abs(ang) / np.pi)
+            )
+            vx = vx * (1 - crown_flow) + np.sin(ang + 0.24) * crown_flow
+            vy = vy * (1 - crown_flow) - np.cos(ang + 0.24) * crown_flow
+        l = np.maximum(1e-8, np.sqrt(vx * vx + vy * vy))
         region = np.s_[y:b, x:r]
         flow[region] = np.uint8(
             np.clip(
@@ -273,8 +308,77 @@ def paint():
         ("fur-flow", flow),
         ("ear-sss", sss),
     ):
+        join_coat_chart(im, name)
         Image.fromarray(im).save(GROOM / (name + ".png"))
     locks()
+
+
+def join_coat_chart(atlas, name):
+    """Use one continuous longitude/height chart through the sculpted throat."""
+    yy, xx = np.indices((1504, 1024))
+    u = ((xx + 0.5) / 1024 - PAD) / (1 - 2 * PAD)
+    height = 2.01 - 1.67 * ((yy + 0.5) / 1504 - PAD) / (1 - 2 * PAD)
+    layers = []
+    for key, v in (("head", (2.01 - height) / 0.76), ("body", (1.37 - height) / 1.02)):
+        x, y, r, b = CHART[key]
+        local = atlas[y:b, x:r]
+        cols = np.clip((u * (1 - 2 * PAD) + PAD) * (r - x) - 0.5, 0, r - x - 1)
+        rows = np.clip((v * (1 - 2 * PAD) + PAD) * (b - y) - 0.5, 0, b - y - 1)
+        channels = local[:, :, None] if local.ndim == 2 else local
+        layers.append(
+            np.stack(
+                [
+                    nd.map_coordinates(
+                        channels[:, :, i].astype("f"), [rows, cols], order=1
+                    )
+                    for i in range(channels.shape[2])
+                ],
+                -1,
+            )
+        )
+    blend = smooth(1.17, 1.39, height)[..., None]
+    if name in ("albedo", "elder-albedo"):
+        # Bake the breast marking once across the continuous chart. Baking
+        # pigment and then blending vertex colors again would bleach the nape.
+        angle = (u - 0.5) * 2 * np.pi
+        rx = np.interp(
+            height,
+            [0.38, 0.57, 0.76, 0.94, 1.22, 1.38],
+            [0.23, 0.34, 0.34, 0.32, 0.25, 0.35],
+        )
+        rz = np.interp(
+            height,
+            [0.38, 0.57, 0.76, 0.94, 1.22, 1.38],
+            [0.18, 0.26, 0.26, 0.23, 0.18, 0.25],
+        )
+        z = 0.012 + rz * np.cos(angle)
+        bib = np.exp(
+            -((rx * np.sin(angle) / 0.275) ** 2) - ((height - 0.745) / 0.41) ** 2
+        ) * smooth(-0.06, 0.13, z)
+        pigment = mix([157.0, 76.0, 43.0], [202.0, 138.0, 83.0], bib)
+        if name == "elder-albedo":
+            pigment = mix(
+                pigment, [207.0, 193.0, 170.0], 0.12 * bib * smooth(0.7, 1.28, height)
+            )
+        layers[1] *= (pigment / [244.0, 239.0, 229.0]) ** smooth(0.94, 1.105, height)[
+            ..., None
+        ]
+    pixels = layers[0] * blend + layers[1] * (1 - blend)
+    if name == "fur-normal":
+        n = pixels / 127.5 - 1
+        pixels = (
+            n / np.maximum(1.0e-6, np.linalg.norm(n, axis=2, keepdims=True)) + 1
+        ) * 127.5
+    if name == "fur-flow":
+        rg = pixels[:, :, :2] / 127.5 - 1
+        pixels[:, :, :2] = (
+            rg / np.maximum(1.0e-6, np.linalg.norm(rg, axis=2, keepdims=True)) + 1
+        ) * 127.5
+    atlas[:1504, :1024] = (
+        np.rint(pixels if atlas.ndim == 3 else pixels[:, :, 0])
+        .clip(0, 255)
+        .astype("u1")
+    )
 
 
 def locks():
@@ -287,13 +391,13 @@ def locks():
     draw = ImageDraw.Draw(rgba)
     for i in range(4):
         origin = np.array([i % 2, i // 2]) * 256
-        for _ in range(135):
+        for _ in range(84):
             root = rng.normal(0, 0.18)
             tip = root * 0.79 + rng.normal(0, 0.14)
             length = np.clip(
                 rng.normal(0.69 + 0.18 * (1 - abs(root) * 2), 0.12), 0.33, 0.96
             )
-            shade = int(rng.integers(169, 255))
+            emergence = rng.uniform(0.025, 0.20)
             phase = rng.normal(0, 0.045)
             t = np.linspace(0, 1, 15)
             u = (
@@ -308,8 +412,13 @@ def locks():
             for j in range(len(t) - 1):
                 draw.line(
                     [tuple(line[j]), tuple(line[j + 1])],
-                    fill=(shade, shade, shade, int(230 - 39 * t[j])),
-                    width=max(1, round((1.30 - 1.13 * t[j]) * s)),
+                    fill=(
+                        255,
+                        255,
+                        255,
+                        int(225 * smooth(0, emergence, t[j]) * (1 - 0.55 * t[j] ** 2)),
+                    ),
+                    width=max(1, round((1.10 - 0.94 * t[j]) * s)),
                 )
     rgba.resize((n, n), Image.Resampling.LANCZOS).save(GROOM / "guard-hairs.png")
 

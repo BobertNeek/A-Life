@@ -101,6 +101,25 @@ def cyl(a, v):
     return np.stack((a / (2 * np.pi) + 0.5, v), -1)
 
 
+# Geometric eye centers are independent of the frozen animation pivots.
+EYE_X = 0.188
+EYE_Y = 1.612
+EYE_Z = 0.185
+EYE_RADIUS = 0.104
+SOCKET_X = 0.079
+SOCKET_Y = 0.058
+
+
+def socket_depth(x, y):
+    dx = np.abs(x) - EYE_X
+    dy = y - EYE_Y
+    return (
+        EYE_Z
+        + np.sqrt(np.maximum(0.00003, (EYE_RADIUS + 0.008) ** 2 - dx * dx - dy * dy))
+        + 0.004
+    )
+
+
 def head(lod):
     from scipy.spatial import Delaunay
 
@@ -115,12 +134,12 @@ def head(lod):
     ry = 0.367
 
     def width(y):
-        return 0.445 + 0.029 * np.exp(-(((y - 1.495) / 0.111) ** 2))
+        return 0.468 + 0.101 * np.exp(-(((y - 1.509) / 0.168) ** 2))
 
     ang = 2 * np.pi * np.arange(sectors) / sectors
     edge_y = center + ry * np.sin(ang)
     edge = np.c_[width(edge_y) * np.cos(ang), edge_y]
-    xs = np.arange(-0.45, 0.46, step)
+    xs = np.arange(-0.56, 0.57, step)
     ys = np.arange(center - ry, center + ry, step)
     xx, yy = np.meshgrid(xs, ys)
     xx[1::2] += step * 0.5
@@ -130,23 +149,42 @@ def head(lod):
 
     def rho(x, y):
         return np.sqrt(
-            ((np.abs(x) - 0.2165) / 0.110) ** 2
-            + ((y - 1.610 - ((np.abs(x) - 0.2165) * 0.09)) / 0.070) ** 2
+            ((np.abs(x) - EYE_X) / SOCKET_X) ** 2
+            + ((y - (EYE_Y + 0.002) - ((np.abs(x) - EYE_X) * 0.09)) / SOCKET_Y) ** 2
         )
 
     inner = inner[rho(inner[:, 0], inner[:, 1]) > 1.57]
     eye_ang = np.arange(eye_n) * 2 * np.pi / eye_n
     pts = [edge, inner]
+    if lod:
+        # Anchor the two muzzle pads even at the coarsest sampling distance.
+        pts.append(
+            np.array(
+                [
+                    [0, 1.483],
+                    [0, 1.432],
+                    [-0.081, 1.474],
+                    [0.081, 1.474],
+                    [-0.160, 1.458],
+                    [0.160, 1.458],
+                    [-0.263, 1.475],
+                    [0.263, 1.475],
+                ]
+            )
+        )
     for side in (-1, 1):
         for scale in (
             [1.0, 1.17, 1.47] if lod == 0 else [1.0, 1.46] if lod == 1 else [1.0]
         ):
             pts.append(
                 np.c_[
-                    side * 0.2165 + scale * 0.110 * np.cos(eye_ang),
-                    1.610
+                    side * EYE_X + scale * SOCKET_X * np.cos(eye_ang),
+                    (EYE_Y + 0.002)
                     + scale
-                    * (0.070 * np.sin(eye_ang) + side * 0.0099 * np.cos(eye_ang)),
+                    * (
+                        SOCKET_Y * np.sin(eye_ang)
+                        + side * 0.09 * SOCKET_X * np.cos(eye_ang)
+                    ),
                 ]
             )
     xy = np.vstack(pts)
@@ -157,18 +195,20 @@ def head(lod):
     disk = np.sqrt(np.maximum(0, 1 - radial(xy)))
     z = -0.006 + 0.325 * disk
     front = 1 - smooth(0.295, 0.465, abs(x))
-    muzzle = 0.102 * np.exp(
-        -(((y - 1.445) / 0.096) ** 2) - (x / 0.225) ** 4
-    ) + 0.071 * np.exp(-(((y - 1.458) / 0.061) ** 2) - ((abs(x) - 0.064) / 0.090) ** 2)
-    z += front * muzzle
-    dx = np.abs(x) - 0.2165
-    dy = y - 1.607
-    surface_z = (
-        0.192 + np.sqrt(np.maximum(0.00003, 0.136**2 - dx * dx - dy * dy)) + 0.006
+    cushion = 0.119 * np.exp(-(((y - 1.477) / 0.108) ** 2) - (x / 0.214) ** 4)
+    pads = 0.080 * np.exp(
+        -(((y - 1.474) / 0.070) ** 2) - ((abs(x) - 0.083) / 0.103) ** 2
     )
-    z += (surface_z - z) * (1 - smooth(1.03, 1.75, rho(x, y)))
+    jowls = 0.059 * np.exp(
+        -(((abs(x) - 0.298) / 0.122) ** 2) - ((y - 1.511) / 0.108) ** 2
+    )
+    z += front * (cushion + pads) + disk * jowls
+    surface_z = socket_depth(x, y)
+    r = rho(x, y)
+    z += (surface_z - z) * (1 - smooth(1.0, 1.72, r))
+    dx = np.abs(x) - EYE_X
     z = np.where(
-        (rho(x, y) >= 0.995) & (dx * dx + dy * dy < 0.139**2),
+        (r >= 0.995) & (dx * dx + (y - EYE_Y) ** 2 < (EYE_RADIUS + 0.011) ** 2),
         np.maximum(z, surface_z),
         z,
     )
@@ -194,6 +234,9 @@ def head(lod):
         fs.append((last[(j + 1) % sectors], last[j], tip))
     v = np.asarray(v)
     fs = np.asarray(fs)
+    v[:, 1] -= 0.039 * np.exp(
+        -(((np.abs(v[:, 0]) - 0.350) / 0.135) ** 2) - ((v[:, 1] - 1.475) / 0.124) ** 2
+    )
     # A shallow swept forelock changes the curvature of the crown itself.
     x, y, z = v.T
     v[:, 1] += (
@@ -211,18 +254,18 @@ def ears(lod, side):
     n, s = [(13, 46), (3, 13), (2, 8)][lod]
     controls = np.array(
         [
-            [0.336, 1.745],
-            [0.391, 1.842],
-            [0.544, 1.952],
-            [0.720, 2.112],
-            [0.775, 2.154],
-            [0.799, 2.091],
-            [0.799, 1.975],
-            [0.767, 1.831],
-            [0.699, 1.720],
-            [0.572, 1.658],
-            [0.440, 1.638],
-            [0.351, 1.662],
+            [0.253, 1.785],
+            [0.283, 1.913],
+            [0.325, 2.006],
+            [0.375, 2.069],
+            [0.439, 2.105],
+            [0.479, 2.094],
+            [0.514, 2.047],
+            [0.544, 1.980],
+            [0.556, 1.900],
+            [0.527, 1.825],
+            [0.432, 1.764],
+            [0.335, 1.756],
         ]
     )
     spline = CubicSpline(
@@ -231,20 +274,20 @@ def ears(lod, side):
         bc_type="periodic",
     )
     outline = spline(np.arange(s) * len(controls) / s)
-    center = np.array([0.558, 1.824])
+    center = np.array([0.415, 1.922])
     result = []
     for back in (False, True):
         t, _a = angle_grid(n, s)
         rad = t
         xy = center + (outline[None, :, :] - center) * rad[:, :, None]
-        baseline = -0.061 + (xy[:, :, 0] - 0.47) * 0.087
+        baseline = -0.061 + (xy[:, :, 0] - 0.40) * 0.10
         z = baseline + (
-            0.071 * np.sin(rad * np.pi * 0.91) ** 2 - 0.012 * (1 - rad) ** 2
+            0.054 * np.sin(rad * np.pi * 0.91) ** 2 - 0.012 * (1 - rad) ** 2
             if not back
             else -0.087 * (1 - rad**2)
         )
         if not back:
-            z -= 0.071 * np.sin(np.pi * 0.91) ** 2 * rad**8
+            z -= 0.054 * np.sin(np.pi * 0.91) ** 2 * rad**8
         p = np.stack((xy[:, :, 0] * side, xy[:, :, 1], z), -1)
         # Atlas points follow the local polar frame; chart top points to the ear tip.
         angle = 2 * np.pi * np.arange(s) / s + np.pi * 0.95
@@ -252,7 +295,7 @@ def ears(lod, side):
             (0.5 + 0.49 * rad * np.cos(angle), 0.5 + 0.49 * rad * np.sin(angle)), -1
         )
         sk = rigid(p.shape[0] * p.shape[1], 9 if side < 0 else 10)
-        w = smooth(0.34, 0.49, np.abs(p[:, :, 0])).ravel()
+        w = smooth(1.766, 1.91, p[:, :, 1]).ravel()
         sk[0][:, 1] = 8
         sk[1][:, 0] = w
         sk[1][:, 1] = 1 - w
@@ -297,7 +340,7 @@ def tail(lod):
     axis = unit(path.derivative()(t))
     across = unit(np.cross(axis, [0, 0, 1]))
     depth = unit(np.cross(axis, across))
-    radius = PchipInterpolator(keys, [0, 0.147, 0.231, 0.278, 0.252, 0.138, 0])(t)
+    radius = PchipInterpolator(keys, [0, 0.163, 0.263, 0.316, 0.289, 0.158, 0])(t)
     r = radius[:, :, None]
     out = across * np.cos(a)[:, :, None] + 0.89 * depth * np.sin(a)[:, :, None]
     p = c + out * r
@@ -361,76 +404,232 @@ def fitted_skin(j, w, ids, dist):
     return jj, ww / ww.sum(1)[:, None]
 
 
-def neck_surface(v, f):
-    """Slice away the former overlapping bib and bridge its boundary into the neck."""
-    cut = 1.075
-    verts = list(v)
-    faces = []
-    edgeverts = {}
-    rim = []
-    for tri in f:
-        under = v[tri, 1] <= cut
-        if under.all():
-            faces.append(list(tri))
-            continue
-        if not under.any():
-            continue
-        polygon = []
-        intersections = []
-        for a, b in zip(tri, np.roll(tri, -1)):
-            if v[a, 1] <= cut:
+def section(vertices, faces, height, upper, plane=(0, 2)):
+    """Cut a skinned surface at a plane, retaining one ordered attachment loop."""
+    level = vertices[:, 1] - height if np.isscalar(height) else height
+    side = level > 0 if upper else level < 0
+    mesh = list(vertices)
+    kept = list(faces[side[faces].all(1)])
+    splits = {}
+    boundary = {}
+    for face in faces[side[faces].any(1) & ~side[faces].all(1)]:
+        polygon, ends = [], []
+        for a, b in zip(face, np.roll(face, -1)):
+            if side[a]:
                 polygon.append(a)
-            if (v[a, 1] <= cut) == (v[b, 1] <= cut):
+            if side[a] == side[b]:
                 continue
-            key = (min(a, b), max(a, b))
-            if key not in edgeverts:
-                t = (cut - v[a, 1]) / (v[b, 1] - v[a, 1])
-                edgeverts[key] = len(verts)
-                verts.append(v[a] + t * (v[b] - v[a]))
-            ix = edgeverts[key]
-            polygon.append(ix)
-            intersections.append(ix)
-        faces.extend(
-            [polygon[0], polygon[j], polygon[j + 1]] for j in range(1, len(polygon) - 1)
+            edge = tuple(sorted((a, b)))
+            if edge not in splits:
+                t = level[a] / (level[a] - level[b])
+                splits[edge] = len(mesh)
+                mesh.append(vertices[a] + t * (vertices[b] - vertices[a]))
+            polygon.append(splits[edge])
+            ends.append(splits[edge])
+        a, b = ends
+        boundary.setdefault(a, []).append(b)
+        boundary.setdefault(b, []).append(a)
+        kept.extend((polygon[0], i, j) for i, j in zip(polygon[1:], polygon[2:]))
+    mesh = np.asarray(mesh)
+    start = min(boundary, key=lambda i: abs(mesh[i, 0]) + max(0, mesh[i, 2]))
+    order = [start]
+    while True:
+        prev = order[-2] if len(order) > 1 else None
+        nxt = next(i for i in boundary[order[-1]] if i != prev)
+        if nxt == start:
+            break
+        order.append(nxt)
+    if len(order) != len(boundary):
+        raise ValueError(("Expected one attachment loop", len(order), len(boundary)))
+    order = np.array(order)
+    projected = mesh[order][:, plane]
+    projected -= projected.mean(0)
+    angles = np.unwrap(np.arctan2(projected[:, 0], projected[:, 1]))
+    if angles[-1] < angles[0]:
+        order = order[np.r_[0, np.arange(len(order) - 1, 0, -1)]]
+    ids, faces = np.unique(kept, return_inverse=True)
+    return mesh[ids], faces.reshape(-1, 3), np.searchsorted(ids, order)
+
+
+def belly_surface(vertices, faces):
+    """Replace the old central fur folds with one rounded, continuous breast."""
+    x, y, z = vertices.T
+    r = np.hypot(x / 0.36, (y - 0.675) / 0.365)
+    cut = 0.085 + 0.43 * smooth(0.62, 1.13, r)
+    verts, kept, rim = section(vertices, faces, z - cut, False, (0, 1))
+    boundary = verts[rim]
+    center = np.array([0.0, 0.672])
+
+    def depth(xy):
+        x, y = xy.T
+        rx = np.interp(
+            y,
+            [0.32, 0.45, 0.62, 0.76, 0.95, 1.04],
+            [0.22, 0.327, 0.397, 0.383, 0.322, 0.300],
         )
-        # Find the directed boundary edge so the rising bands continue its winding.
-        for a, b in zip(polygon, np.roll(polygon, -1)):
-            if a in intersections and b in intersections:
-                rim.append((a, b))
-    verts = np.array(verts)
-    old = verts.copy()
-    indices = np.unique(rim)
-    angles = np.arctan2(verts[indices, 0], verts[indices, 2] - 0.012)
-    for y, rx, rz, blend in [
-        (1.10, 0.243, 0.19, 0.38),
-        (1.14, 0.244, 0.192, 0.80),
-        (1.20, 0.249, 0.191, 1),
-        (1.27, 0.246, 0.183, 1),
-        (1.35, 0.218, 0.172, 1),
-        (1.415, 0.155, 0.138, 1),
-    ]:
-        points = np.c_[
-            rx * np.sin(angles), np.full(len(indices), y), rz * np.cos(angles) + 0.012
+        rz = np.interp(
+            y,
+            [0.32, 0.45, 0.62, 0.76, 0.95, 1.04],
+            [0.19, 0.254, 0.323, 0.321, 0.261, 0.240],
+        )
+        return 0.017 + rz * np.sqrt(np.maximum(0.045, 1 - (x / rx) ** 2))
+
+    residual = boundary[:, 2] - depth(boundary[:, :2])
+    built = list(verts)
+    patch = []
+    prior = rim
+    for t in (0.93, 0.82, 0.68, 0.52, 0.36, 0.19):
+        xy = center + (boundary[:, :2] - center) * t
+        q = np.c_[xy, depth(xy) + residual * smooth(0.66, 1, t)]
+        nxt = np.arange(len(built), len(built) + len(q))
+        for a, b, c, d in zip(prior, np.roll(prior, -1), np.roll(nxt, -1), nxt):
+            patch.extend(((a, b, c), (a, c, d)))
+        built.extend(q)
+        prior = nxt
+    last = len(built)
+    built.append([*center, depth(center[None, :])[0]])
+    patch.extend((a, b, last) for a, b in zip(prior, np.roll(prior, -1)))
+    built = np.array(built)
+    patch = np.array(patch)
+    cross = np.cross(
+        built[patch[:, 1]] - built[patch[:, 0]], built[patch[:, 2]] - built[patch[:, 0]]
+    )
+    if cross[:, 2].sum() < 0:
+        patch = patch[:, [0, 2, 1]]
+    return built, np.vstack((kept, patch))
+
+
+def radial_profile(v, f, y, angles):
+    """Measure the outer coat in horizontal cross-section at each longitude."""
+    tri = v[f]
+    tri = tri[(tri[:, :, 1].min(1) < y) & (tri[:, :, 1].max(1) > y)]
+    other = np.roll(tri, -1, axis=1)
+    mask = (tri[:, :, 1] < y) != (other[:, :, 1] < y)
+    a, b = tri[mask], other[mask]
+    points = a + (b - a) * ((y - a[:, 1]) / (b[:, 1] - a[:, 1]))[:, None]
+    seg = points[:, [0, 2]].reshape(-1, 2, 2)
+    start = seg[:, 0]
+    edge = seg[:, 1] - start
+    ray = np.stack((np.sin(angles), np.cos(angles)), 1)[:, None, :]
+
+    def det(a, b):
+        return a[..., 0] * b[..., 1] - a[..., 1] * b[..., 0]
+
+    with np.errstate(divide="ignore", invalid="ignore"):
+        denom = det(ray, edge)
+        radius = det(start, edge) / denom
+        along = det(start, ray) / denom
+    radius = np.where((along >= 0) & (along <= 1) & (radius > 0), radius, -1).max(1)
+    if (radius < 0).any():
+        raise ValueError(("Open donor silhouette", y))
+    return radius
+
+
+def attach_throat(v, faces, loop, skin, skull, lod, source, source_faces):
+    """Bridge chest to jaw with shared edge positions, normals and skin weights."""
+    from scipy.ndimage import gaussian_filter1d
+
+    cut = 0.9571
+    top_v, top_f, top_loop = section(skull.pos, skull.faces, 1.383, True)
+    count = [64, 21, 11][lod]
+    # Uniform angular sampling prevents folding on either side of the neck.
+    angles = np.linspace(-np.pi, np.pi, count, endpoint=False) + 1.0e-5
+    direction = np.stack((np.sin(angles), np.cos(angles)), 1)
+
+    def perimeter(q):
+        lengths = np.linalg.norm((np.roll(q, -1, axis=0) - q)[:, [0, 2]], axis=1)
+        return np.r_[0, np.cumsum(lengths[:-1])] / lengths.sum()
+
+    low = v[loop]
+    high = top_v[top_loop]
+    levels = [0.928, cut, 1.023, 1.082, 1.145, 1.206, 1.259, 1.318, 1.383, 1.404]
+    radii = []
+    for y in levels[:6]:
+        raw = radial_profile(source, source_faces, y, angles)
+        # Follow the deltoid and shoulder blade, smoothing the old breast folds.
+        radii.append(gaussian_filter1d(raw, max(0.36, count * 0.017), mode="wrap"))
+    for y, rx, rz in [(1.259, 0.304, 0.216), (1.318, 0.375, 0.250)]:
+        radii.append(
+            1 / np.sqrt((direction[:, 0] / rx) ** 2 + (direction[:, 1] / rz) ** 2)
+        )
+    for y in levels[-2:]:
+        radii.append(radial_profile(skull.pos, skull.faces, y, angles))
+    interp = PchipInterpolator(levels, np.array(radii), axis=0)
+    ys = np.linspace(cut, 1.383, [14, 7, 5][lod])[1:-1]
+    bands = np.stack(
+        [
+            np.c_[
+                direction[:, 0] * interp(y),
+                np.full(count, y),
+                direction[:, 1] * interp(y),
+            ]
+            for y in ys
         ]
-        points[:, [0, 2]] = (
-            old[indices][:, [0, 2]] * (1 - blend) + points[:, [0, 2]] * blend
-        )
-        nxt = dict(
-            zip(np.unique(rim), np.arange(len(verts), len(verts) + len(indices)))
-        )
-        verts = np.vstack((verts, points))
-        for a, b in rim:
-            faces.extend(((b, a, nxt[a]), (b, nxt[a], nxt[b])))
-        rim = [(nxt[a], nxt[b]) for a, b in rim]
-    tip = len(verts)
-    verts = np.vstack((verts, [0, 1.425, 0.012]))
-    for a, b in rim:
-        faces.append((b, a, tip))
-    used, ij = np.unique(faces, return_inverse=True)
-    return verts[used], ij.reshape(-1, 3).astype("i4")
+    )
+    base = len(v)
+    verts = np.vstack([v, bands.reshape(-1, 3), top_v])
+    head_start = base + bands.shape[0] * count
+    all_faces = list(faces)
+    last = loop
+    last_phase = perimeter(low)
+
+    def stitch(a, ua, b, ub):
+        i = j = 0
+        while i < len(a) or j < len(b):
+            sa = ua[i + 1] if i + 1 < len(a) else (1 if i < len(a) else 2)
+            sb = ub[j + 1] if j + 1 < len(b) else (1 if j < len(b) else 2)
+            if sa <= sb:
+                all_faces.append((a[i % len(a)], a[(i + 1) % len(a)], b[j % len(b)]))
+                i += 1
+            else:
+                all_faces.append((a[i % len(a)], b[(j + 1) % len(b)], b[j % len(b)]))
+                j += 1
+
+    for i in range(len(bands)):
+        this = base + i * count + np.arange(count)
+        this_phase = perimeter(bands[i])
+        stitch(last, last_phase, this, this_phase)
+        last, last_phase = this, this_phase
+    stitch(last, last_phase, head_start + top_loop, perimeter(high))
+    all_faces = np.array(all_faces)
+    allnorm = normals(verts, np.vstack((all_faces, head_start + top_f)))
+    # Upper ring is identical to the jaw in each pose; the lower ring uses
+    # the exact shoulder weights. Smoothly introduce head influence between.
+    sw = np.zeros((len(loop), 34))
+    np.add.at(sw, (np.arange(len(loop))[:, None], skin[0][loop]), skin[1][loop])
+    sw = np.stack(
+        [
+            np.interp(perimeter(bands[0]), perimeter(low), sw[:, i], period=1.0)
+            for i in range(34)
+        ],
+        1,
+    )
+    middle = []
+    for ring in bands:
+        y = ring[:, 1:2]
+        transfer = smooth(cut, 1.21, y)
+        weights = sw * (1 - transfer)
+        weights[:, 7] += transfer[:, 0]
+        nod = smooth(1.12, 1.365, y)
+        weights *= 1 - nod
+        weights[:, 8] += nod[:, 0]
+        middle.append(weights)
+    w = np.vstack(middle)
+    j = np.argsort(-w, axis=1)[:, :4]
+    w = np.take_along_axis(w, j, axis=1)
+    w /= w.sum(1)[:, None]
+    hj, hw = rigid(len(top_v), 8)
+    joints = np.vstack((skin[0], j, hj))
+    weights = np.vstack((skin[1], w, hw))
+    uv = cyl(
+        np.arctan2(top_v[:, 0], top_v[:, 2] + 0.006),
+        np.clip((2.01 - top_v[:, 1]) / 0.76, 0, 1),
+    )
+    crown = Surface("head", 0, top_v, top_f, allnorm[head_start:], uv, hj, hw)
+    return verts, all_faces, allnorm, (joints, weights), crown
 
 
-def body(d, b, lod):
+def body(d, b, lod, skull):
     import fast_simplification
 
     a = d["meshes"][0]["primitives"][0]["attributes"]
@@ -452,13 +651,13 @@ def body(d, b, lod):
     # Expand tissue transverse to each bone. Keep joint positions and finger/toe lengths.
     offset = np.zeros_like(v)
     indices = {
-        17: (18, 0.27),
+        17: (18, 0.31),
         18: (19, 0.34),
-        20: (21, 0.27),
+        20: (21, 0.31),
         21: (22, 0.34),
-        28: (29, 0.22),
+        28: (29, 0.25),
         29: (30, 0.34),
-        31: (32, 0.22),
+        31: (32, 0.25),
         32: (33, 0.34),
     }
     for bone, (end, amount) in indices.items():
@@ -478,12 +677,12 @@ def body(d, b, lod):
     rx = np.interp(
         y,
         [0.40, 0.50, 0.64, 0.78, 0.94, 1.06, 1.17, 1.27],
-        [0.20, 0.30, 0.345, 0.333, 0.29, 0.255, 0.19, 0.13],
+        [0.214, 0.344, 0.396, 0.378, 0.309, 0.264, 0.191, 0.13],
     )
     rz = np.interp(
         y,
         [0.40, 0.50, 0.64, 0.78, 0.94, 1.06, 1.17, 1.27],
-        [0.15, 0.219, 0.27, 0.272, 0.235, 0.196, 0.156, 0.11],
+        [0.156, 0.256, 0.316, 0.312, 0.252, 0.201, 0.156, 0.11],
     )
     distance = np.hypot(v[:, 0] / rx, (v[:, 2] - 0.012) / rz)
     factor = (
@@ -502,23 +701,35 @@ def body(d, b, lod):
         strength = 0.10 + 0.4 * core * smooth(0.85, 1.02, v[:, 1])
         v += lap * strength[:, None]
     source = v.copy()
-    v, faces = neck_surface(v, faces)
+    v, faces = belly_surface(v, faces)
+    envelope = v.copy()
+    source_faces = faces.copy()
     v, faces = fast_simplification.simplify(
-        v, faces, target_count=[3750, 935, 236][lod], agg=6
+        v, faces, target_count=[3750, 840, 186][lod], agg=6
     )
     if lod == 0:
         v, faces = subdivide(v, faces)
+    v, faces, loop = section(v, faces, 0.9571, False)
     tree = cKDTree(source)
     dist, near = tree.query(v, k=4)
     skin = fitted_skin(j, w, near, dist)
     # Ease the outer paw away from the folded knee at the broad inherited
     # hand scale. Taper the correction through the forearm without moving a joint.
     influence = np.isin(skin[0], [19, 22]) + 0.32 * np.isin(skin[0], [18, 21])
-    v[:, 0] += 0.016 * np.sign(v[:, 0]) * (influence * skin[1]).sum(1)
-    n = normals(v, faces)
+    v[:, 0] += 0.023 * np.sign(v[:, 0]) * (influence * skin[1]).sum(1)
+    palms = (np.isin(skin[0], [19, 22]) * skin[1]).sum(1)
+    curl = palms * smooth(0.685, 0.53, v[:, 1])
+    v[:, 2] -= 0.014 * curl
+    v[:, 1] += 0.006 * curl
+    v, faces, n, skin, crown = attach_throat(
+        v, faces, loop, skin, skull, lod, envelope, source_faces
+    )
     dom = skin[0][np.arange(len(v)), skin[1].argmax(1)]
     tags = np.where((dom >= 17) & (dom <= 22), 1, np.where(dom >= 28, 2, 0))
     use = np.array([np.sum(tags[faces] == i, 1) for i in range(3)]).argmax(0)
+    # The cream breast crosses the deltoid. Keep it on the same pigment
+    # chart until the upper arm reaches its solid tawny coat.
+    use[(use == 1) & (v[faces, 1].max(1) > 0.84)] = 0
     out = []
     for i, name in enumerate(("body", "arm", "leg")):
         ff = faces[use == i]
@@ -527,7 +738,7 @@ def body(d, b, lod):
         x, y, z = q.T
         if i == 0:
             cx = 0
-            cz = 0.015
+            cz = -0.006
             vv = (1.37 - y) / 1.02
         elif i == 1:
             cx = np.sign(x) * np.interp(
@@ -541,30 +752,27 @@ def body(d, b, lod):
             )
             cz = np.interp(y, [0, 0.13, 0.37, 0.60], [0.14, 0.056, -0.058, -0.074])
             vv = (0.59 - y) / 0.52
-        uv = cyl(np.arctan2(x - cx, z - cz), np.clip(vv, 0, 1))
+        uv = cyl(np.arctan2(x - cx, z - cz), vv if i == 0 else np.clip(vv, 0, 1))
         # Paint macro markings in rest space so they traverse chart and joint boundaries.
-        bib = (
-            smooth(0.015, 0.16, z)
-            * (
-                1
-                - smooth(
-                    0.79,
-                    1.04,
-                    np.abs(x) / (0.30 - 0.095 * np.exp(-(((y - 0.53) / 0.12) ** 2))),
-                )
-            )
-            * smooth(0.39, 0.59, y)
+        bib = np.exp(-((x / 0.275) ** 2) - ((y - 0.745) / 0.41) ** 2) * smooth(
+            -0.06, 0.13, z
         )
         tint = (
-            np.array([172.0, 92.0, 44.0])
-            + (np.array([233.0, 210.0, 177.0]) - [172.0, 92.0, 44.0]) * bib[:, None]
+            np.array([157.0, 76.0, 43.0])
+            + (np.array([202.0, 138.0, 83.0]) - [157.0, 76.0, 43.0]) * bib[:, None]
         )
         arm = ((skin[0][idx] >= 17) & (skin[0][idx] <= 22)) * skin[1][idx]
-        cuff = arm.sum(1) * smooth(0.89, 0.718, y)
-        tint += (np.array([80.0, 54.0, 42.0]) - tint) * cuff[:, None]
+        cuff = arm.sum(1) * smooth(
+            1.025,
+            0.607,
+            y + 0.021 * np.sin(3 * np.arctan2(x - np.sign(x) * 0.47, z - 0.12)),
+        )
+        tint += (np.array([84.0, 51.0, 39.0]) - tint) * cuff[:, None]
         sock = smooth(0.245, 0.115, y)
-        tint += (np.array([227.0, 206.0, 174.0]) - tint) * sock[:, None]
+        tint += (np.array([103.0, 65.0, 47.0]) - tint) * sock[:, None]
         ratio = np.clip(tint / np.array([244.0, 239.0, 229.0]), 0, 1) ** 2.2
+        if i == 0:
+            ratio **= (1 - smooth(0.94, 1.105, y))[:, None]
         out.append(
             Surface(
                 name,
@@ -578,4 +786,4 @@ def body(d, b, lod):
                 ratio,
             )
         )
-    return out
+    return [*out, crown]

@@ -1,6 +1,6 @@
 {
   "adult_reference_height_m": 1.0,
-  "source_rest_height_m": 2.166714,
+  "source_rest_height_m": 2.100883,
   "lod_switch_distance_m": [
     25,
     85
@@ -21,7 +21,7 @@
         1.1
       ],
       "ear_roll_deg": 12,
-      "verified_reference_height_m": 0.56255,
+      "verified_reference_height_m": 0.57753,
       "spine": [
         1.09,
         0.97,
@@ -41,7 +41,7 @@
         1.06
       ],
       "ear_roll_deg": 7,
-      "verified_reference_height_m": 0.66244,
+      "verified_reference_height_m": 0.67117,
       "spine": [
         1.045,
         0.985,
@@ -66,7 +66,7 @@
         1.04,
         0.97
       ],
-      "verified_reference_height_m": 0.87483
+      "verified_reference_height_m": 0.87723
     },
     "Adult": {
       "scale": 1,
@@ -98,7 +98,7 @@
       "ear_roll_deg": 2,
       "near_model": "hearthling_elder.glb",
       "distance_material_variant": "Elder",
-      "verified_reference_height_m": 0.98508
+      "verified_reference_height_m": 0.98951
     }
   },
   "scale_basis": "Multiply the existing adult actor scale by stage.scale. The one-metre reference is for comparing heights across stages."

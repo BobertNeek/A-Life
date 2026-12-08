@@ -130,6 +130,45 @@ def silhouette(v, faces, cutouts, angle):
     return mask
 
 
+def verify_throat(doc, buf):
+    """Each outward ray through the ruff should exit one layer of coat."""
+    primitive = next(
+        p
+        for p in doc["meshes"][0]["primitives"]
+        if doc["materials"][p["material"]]["name"] == "Hearthling | vertex-colored coat"
+    )
+    points = attribute(doc, buf, primitive["attributes"]["POSITION"]).astype(np.float64)
+    triangles = points[attribute(doc, buf, primitive["indices"]).reshape(-1, 3)]
+    angles = (np.arange(128) + 0.397) * 2 * np.pi / 128
+    ray = np.stack((np.sin(angles), np.cos(angles)), 1)[:, None, :]
+
+    def det(a, b):
+        return a[..., 0] * b[..., 1] - a[..., 1] * b[..., 0]
+
+    for y in np.linspace(1.19, 1.396, 33):
+        crossing = triangles[
+            (triangles[:, :, 1].min(1) < y) & (triangles[:, :, 1].max(1) > y)
+        ]
+        a = crossing
+        b = np.roll(crossing, -1, axis=1)
+        e = (a[:, :, 1] > y) != (b[:, :, 1] > y)
+        a, b = a[e], b[e]
+        t = (y - a[:, 1]) / (b[:, 1] - a[:, 1])
+        ends = (a + (b - a) * t[:, None])[:, [0, 2]].reshape(-1, 2, 2)
+        p = ends[:, 0]
+        edge = ends[:, 1] - p
+        with np.errstate(divide="ignore", invalid="ignore"):
+            den = det(ray, edge)
+            r = det(p, edge) / den
+            fraction = det(p, ray) / den
+        hits = ((fraction >= 0) & (fraction < 1) & (r > 0.02) & (r < 0.55)).sum(1)
+        assert np.all(hits == 1), (
+            "folded or open throat",
+            y,
+            np.unique(hits, return_counts=True),
+        )
+
+
 def verify():
     models = [
         open_glb(HERE / (name + ".glb"))
@@ -140,6 +179,8 @@ def verify():
             "hearthling_elder",
         )
     ]
+    for model in models:
+        verify_throat(*model)
     d, b = models[0]
     from build_hearthling_hero import BASE, ROOT
 

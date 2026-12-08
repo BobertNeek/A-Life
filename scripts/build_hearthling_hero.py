@@ -306,7 +306,7 @@ def build():
     d, b = open_glb(original)
     for lod in range(3):
         skull = head(lod)
-        main = [*body(d, b, lod), skull, *ears(lod, -1), *ears(lod, 1), tail(lod)]
+        main = [*body(d, b, lod, skull), *ears(lod, -1), *ears(lod, 1), tail(lod)]
         face = [
             *orbital_details(skull, lod),
             *eyes(lod, -1),

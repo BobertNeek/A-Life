@@ -4,23 +4,30 @@ import numpy as np
 from build_hearthling_distance import attribute, components
 from build_hearthling_groom import GROOM, smooth, uv_for
 from build_hearthling_sculpt import (
+    EYE_RADIUS,
+    EYE_X,
+    EYE_Y,
+    EYE_Z,
+    SOCKET_X,
+    SOCKET_Y,
     Surface,
     angle_grid,
     cyl,
     lathe,
     rigid,
+    socket_depth,
     surface,
     unit,
 )
-from PIL import Image
+from PIL import Image, ImageFilter
 from scipy.interpolate import LinearNDInterpolator
 from scipy.spatial import cKDTree
 
 
 def eyes(lod, side):
     joint = 11 if side < 0 else 12
-    center = np.array([side * 0.2165, 1.607, 0.192])
-    radius = 0.127
+    center = np.array([side * EYE_X, EYE_Y, EYE_Z])
+    radius = EYE_RADIUS
     eye = []
     for shell in (False, True):
         if shell and lod:
@@ -64,7 +71,18 @@ def features(d, b, lod, skull):
             tag = {2: "nose", 5: "lid"}[mi]
             q = v.copy()
             if mi == 2:
-                q[:, 2] += 0.009
+                # Seat the nose leather on the new padded muzzle.
+                q[:, 0] *= 1.11
+                q[:, 1] = 1.485 + (q[:, 1] - 1.485) * 1.07
+                q[:, 2] += float(face(0, 1.483)) - 0.416
+            else:
+                side = np.sign(np.mean(q[:, 0]))
+                old_center = np.array([side * 0.2165, 1.607, 0.192])
+                q = (q - old_center) * (EYE_RADIUS / 0.127) + [
+                    side * EYE_X,
+                    EYE_Y,
+                    EYE_Z,
+                ]
             budget = {2: (576, 52, 16), 5: (260, 28, 6)}[mi][lod]
             qq, ff = fast_simplification.simplify(
                 q, f, target_count=min(budget, len(f)), agg=6
@@ -88,11 +106,11 @@ def features(d, b, lod, skull):
         bands = [27, 9, 5][lod] if not vertical else [11, 4, 2][lod]
         around = 5 if lod == 0 else 3
         grid, a = angle_grid(bands, around)
-        x = 0 * grid if vertical else (grid - 0.5) * 0.295
+        x = 0 * grid if vertical else (grid - 0.5) * 0.332
         y = (
-            1.417 + 0.052 * grid
+            1.431 + 0.046 * grid
             if vertical
-            else 1.417 + 0.025 * (x / 0.148) ** 2 - 0.003 * np.exp(-((x / 0.043) ** 2))
+            else 1.431 + 0.027 * (x / 0.166) ** 2 - 0.003 * np.exp(-((x / 0.043) ** 2))
         )
         z = face(np.stack((x, y), -1)) + 0.0033
         radius = (0.0028 if vertical else 0.0035) * (
@@ -119,9 +137,9 @@ def linear(rgb):
 def furnishings(parts, lod, elder=False):
     rng = np.random.default_rng(3571)
     coat = np.asarray(
-        Image.open(GROOM / ("elder-albedo.png" if elder else "albedo.png")).convert(
-            "RGB"
-        )
+        Image.open(GROOM / ("elder-albedo.png" if elder else "albedo.png"))
+        .convert("RGB")
+        .filter(ImageFilter.GaussianBlur(3))
     )
     pos = []
     tex = []
@@ -149,18 +167,15 @@ def furnishings(parts, lod, elder=False):
                 * smooth(1.25, 1.40, y)
             )
             crown = smooth(1.77, 1.95, y)
-            mask = 0.024 + 2.0 * cheek + 2.2 * crown
+            mask = 1.6 * cheek + 1.8 * crown * (1 - smooth(0.08, 0.23, z))
             mask *= 1 - smooth(0.20, 0.35, z) * (
                 1 - smooth(0.11, 0.19, np.hypot(np.abs(x) - 0.216, y - 1.607))
             )
             count = [430, 3, 1][lod]
         elif key == "ear":
-            mask = (
-                0.02
-                + smooth(0.30, 0.49, np.linalg.norm(part.uv[f].mean(1) - 0.5, axis=1))
-                + 3 * smooth(0.66, 0.47, abs(x)) * smooth(1.66, 1.78, y)
-            )
-            count = [156, 2, 1][lod]
+            radial = np.linalg.norm(part.uv[f].mean(1) - 0.5, axis=1)
+            mask = smooth(0.37, 0.46, radial)
+            count = [104, 2, 1][lod]
         elif key == "earback":
             mask = 0.2 + smooth(
                 0.28, 0.45, np.linalg.norm(part.uv[f].mean(1) - 0.5, axis=1)
@@ -175,6 +190,8 @@ def furnishings(parts, lod, elder=False):
         else:
             mask = smooth(0.10, 0.29, y)
             count = [78, 0, 0][lod]
+        nearby = cKDTree(centers)
+        face_normals = unit(np.cross(v[f[:, 1]] - v[f[:, 0]], v[f[:, 2]] - v[f[:, 0]]))
         prob = area * mask
         if count == 0 or prob.sum() <= 0:
             continue
@@ -187,7 +204,15 @@ def furnishings(parts, lod, elder=False):
             root = bary @ v[corners]
             n = unit(bary @ part.norm[corners])
             x, y, z = root
-            uv = bary @ part.uv[corners]
+            coords = part.uv[corners].copy()
+            if (
+                key in ("head", "body", "arm", "leg", "tail")
+                and np.ptp(coords[:, 0]) > 0.5
+            ):
+                coords[coords[:, 0] < 0.5, 0] += 1
+            uv = bary @ coords
+            if key in ("head", "body", "arm", "leg", "tail"):
+                uv[0] %= 1
             raw = uv_for(key, uv)
             col = linear(
                 coat[
@@ -211,12 +236,12 @@ def furnishings(parts, lod, elder=False):
                     if crown
                     else np.array([np.sign(x) * 0.91, -0.57, -0.12])
                 )
-                length = rng.uniform(0.046, 0.097) * (1.22 if crown else 1)
+                length = rng.uniform(0.042, 0.081)
             elif key.startswith("ear"):
                 direction = np.array([np.sign(x) * 0.83, 0.54, 0.11])
-                length = rng.uniform(0.030, 0.080)
-                if key == "ear" and abs(x) < 0.64:
-                    col = col * 0.55 + linear(np.array([226.0, 192.0, 151.0])) * 0.45
+                length = rng.uniform(0.025, 0.046)
+                if key == "ear":
+                    col = col * 0.35 + linear(np.array([238.0, 211.0, 180.0])) * 0.65
             elif key == "tail":
                 direction = np.array(
                     [
@@ -236,21 +261,27 @@ def furnishings(parts, lod, elder=False):
                 continue
             across = unit(np.cross(n, tangent))
             bias = rng.uniform(-0.15, 0.15)
-            width = length * rng.uniform(0.19, 0.44)
+            width = length * rng.uniform(0.095, 0.19)
+
+            def follow(distance, bend, t):
+                # Follow the base coat around its curvature. Keep the tip close to
+                # the skin even where a long tangent would leave the crown.
+                guess = root + distance * tangent + bend * across
+                nearest = nearby.query(guess)[1]
+                ref = face_normals[nearest]
+                along = np.dot(guess - centers[nearest], ref)
+                push = np.clip(along, -0.007, 0.030) if np.dot(ref, n) > 0.30 else 0.0
+                return guess - ref * push + n * (-0.0025 + 0.0078 * t)
+
             base = len(pos)
             slot = rng.integers(0, 4)
             for t, spread in ((0, 0.70), (0.49, 1.0), (1, 0.69)):
-                cp = (
-                    root
-                    + tangent * length * t
-                    + n * length * (-0.073 + 0.228 * t**1.65)
-                    + across * bias * t * t * length
-                )
+                cp = follow(length * t, bias * t * t * length, t)
                 for side in (-1.0, 0.0, 1.0):
                     pos.append(
                         cp
                         + across * width * 0.5 * side * spread
-                        - n * length * 0.026 * side**2
+                        - n * length * 0.008 * side**2
                     )
                     tex.append(
                         [
@@ -258,23 +289,18 @@ def furnishings(parts, lod, elder=False):
                             (slot // 2 + 0.977 - 0.958 * t) / 2,
                         ]
                     )
-                    norm.append(unit(n + 0.12 * across * side))
+                    norm.append(unit(n + 0.035 * across * side))
                     joints.append(jj)
                     weights.append(ww)
-                    tint.append(np.minimum(1, col * (1.04 + 0.08 * t)))
+                    tint.append(np.minimum(1, col * (1.016 + 0.04 * t)))
             if not lod and rng.random() < (0.48 if key.startswith("ear") else 0.22):
                 # Fine guard hairs bridge the broad underfur and the outer contour.
                 curl = rng.uniform(-0.19, 0.19)
-                length2 = length * rng.uniform(1.13, 1.60)
+                length2 = length * rng.uniform(1.08, 1.27)
                 basepos = []
                 ftri = []
                 for j, t2 in enumerate((0, 0.28, 0.62, 1.0)):
-                    cp = (
-                        root
-                        + tangent * t2 * length2
-                        + n * length2 * (-0.036 + 0.25 * t2 * t2)
-                        + across * length2 * curl * t2 * t2
-                    )
+                    cp = follow(t2 * length2, length2 * curl * t2 * t2, t2)
                     half = (0.00082 if key.startswith("ear") else 0.00092) * (
                         1 - 0.96 * t2
                     )
@@ -363,15 +389,14 @@ def orbital_details(skull, lod):
         faces = []
         color = []
         for row, t in enumerate((0.0, 0.28, 0.67, 1.0)):
-            x = side * 0.2165 + (0.110 + 0.014 * t) * np.cos(a)
-            y = 1.610 + (0.070 + 0.018 * t) * np.sin(a) + side * 0.0099 * np.cos(a)
-            dx = np.abs(x) - 0.2165
-            dy = y - 1.607
-            z = (
-                0.192
-                + np.sqrt(np.maximum(0.0001, 0.136**2 - dx * dx - dy * dy))
-                + 0.0068
+            x = side * EYE_X + (SOCKET_X + 0.011 * t) * np.cos(a)
+            y = (
+                EYE_Y
+                + 0.002
+                + (SOCKET_Y + 0.013 * t) * np.sin(a)
+                + side * 0.09 * SOCKET_X * np.cos(a)
             )
+            z = socket_depth(x, y) + 0.00075
             z += 0.005 * np.sin(np.pi * t) * (0.6 + 0.4 * np.sin(a))
             verts.extend(np.c_[x, y, z])
             top = (np.sin(a) + 1) * 0.5
@@ -398,45 +423,5 @@ def orbital_details(skull, lod):
             "head", 0, v, faces, uv, rigid(len(v), 8), np.tile([0, 0, 1], (len(v), 1))
         )
         part.tint = np.asarray(color)
-        pieces.append(part)
-        if lod:
-            continue
-        v = skull.pos
-        front = v[:, 2] > 0.01
-        face = LinearNDInterpolator(v[front, :2], v[front, 2], fill_value=0.27)
-        points = []
-        cols = []
-        fs = []
-        for j, t in enumerate(np.linspace(0, 1, 23)):
-            x = side * (0.101 + 0.218 * t)
-            yc = 1.726 + 0.032 * np.sin(np.pi * t) + 0.008 * (1 - t)
-            width = 0.0008 + 0.011 * np.sin(np.pi * t) ** 0.8
-            for h in (-1.0, 0.0, 1.0):
-                y = yc + width * h
-                points.append(
-                    (
-                        x,
-                        y,
-                        float(face(x, y))
-                        + 0.0017
-                        + 0.004 * (1 - h * h) * np.sin(np.pi * t),
-                    )
-                )
-                cols.append(
-                    np.array([0.41, 0.34, 0.29])
-                    + (1 - np.sin(np.pi * t) * (0.8 + 0.2 * (1 - h * h))) * 0.50
-                )
-            if j:
-                for k in (0, 1):
-                    i = 3 * (j - 1) + k
-                    fs.extend(((i, i + 1, i + 4), (i, i + 4, i + 3)))
-        v = np.asarray(points)
-        uv = cyl(
-            np.arctan2(v[:, 0], v[:, 2] + 0.006), np.clip((2.01 - v[:, 1]) / 0.76, 0, 1)
-        )
-        part = surface(
-            "head", 0, v, fs, uv, rigid(len(v), 8), np.tile([0, 0, 1], (len(v), 1))
-        )
-        part.tint = np.array(cols)
         pieces.append(part)
     return pieces
