@@ -58,6 +58,7 @@ impl GpuClosedLoopBackend {
         &mut self,
         requests: &[(GpuBrainHandle, Tick)],
     ) -> Result<Vec<Snapshot>, ScaffoldContractError> {
+        self.require_production()?;
         self.ensure_ready()?;
         let mut identities = BTreeSet::new();
         for (handle, tick) in requests {
@@ -174,6 +175,7 @@ impl GpuClosedLoopBackend {
         handle: GpuBrainHandle,
         tick: alife_core::Tick,
     ) -> Result<Snapshot, ScaffoldContractError> {
+        self.require_production()?;
         let (mut snapshot, ranges) = self.training_snapshot_metadata(handle, tick)?;
         snapshot.mutable_words = self.read_slot_mutable_words(handle, &ranges)?;
         if self.training_structural_needed(&mut snapshot) {

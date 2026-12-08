@@ -246,6 +246,7 @@ impl GpuClosedLoopBackend {
         &self,
         handle: GpuBrainHandle,
     ) -> Result<bool, ScaffoldContractError> {
+        self.require_production()?;
         Ok(replay_journal_has_events(
             self.sleep_slot_snapshot(handle)?.replay_journal_event_count,
         ))
@@ -255,6 +256,7 @@ impl GpuClosedLoopBackend {
         &mut self,
         handle: GpuBrainHandle,
     ) -> Result<BoundedReplayBatch, ScaffoldContractError> {
+        self.require_production()?;
         self.ensure_ready()?;
         let snapshot = self.sleep_slot_snapshot(handle)?;
         let words = self.read_slot_mutable_words(handle, &snapshot.ranges)?;
@@ -376,6 +378,7 @@ impl GpuClosedLoopBackend {
         intent: ConsolidationIntent,
         replay: &BoundedReplayBatch,
     ) -> Result<GpuConsolidationRequest, ScaffoldContractError> {
+        self.require_production()?;
         intent.validate_contract()?;
         let snapshot = self.sleep_slot_snapshot(handle)?;
         let words = self.read_slot_mutable_words(handle, &snapshot.ranges)?;
@@ -425,6 +428,7 @@ impl GpuClosedLoopBackend {
         request: &GpuConsolidationRequest,
         replay: &BoundedReplayBatch,
     ) -> Result<GpuSleepJobId, ScaffoldContractError> {
+        self.require_production()?;
         self.submit_sleep_consolidation_inner(handle, request, replay, None)
     }
 
@@ -435,6 +439,7 @@ impl GpuClosedLoopBackend {
         replay: &BoundedReplayBatch,
         lost_process_job_id: GpuSleepJobId,
     ) -> Result<GpuSleepJobId, ScaffoldContractError> {
+        self.require_production()?;
         if self.sleep_jobs.contains_key(&lost_process_job_id.raw())
             || self
                 .committed_sleep
@@ -456,6 +461,7 @@ impl GpuClosedLoopBackend {
         handle: GpuBrainHandle,
         job_id: GpuSleepJobId,
     ) -> Result<Option<GpuSleepStagingReceipt>, ScaffoldContractError> {
+        self.require_production()?;
         self.ensure_ready()?;
         self.validate_handle_backend(handle)?;
         let job = self
@@ -474,6 +480,7 @@ impl GpuClosedLoopBackend {
         request: &GpuConsolidationRequest,
         staged: &ConsolidationStagedOutput,
     ) -> Result<GpuSleepConsolidationReceipt, ScaffoldContractError> {
+        self.require_production()?;
         let mut submission_started = false;
         let result =
             self.commit_sleep_consolidation_inner(handle, request, staged, &mut submission_started);
@@ -1102,6 +1109,7 @@ impl GpuClosedLoopBackend {
         &mut self,
         handle: GpuBrainHandle,
     ) -> Result<(), ScaffoldContractError> {
+        self.require_production()?;
         self.ensure_ready()?;
         let snapshot = self.sleep_slot_snapshot(handle)?;
         let words = self.read_slot_mutable_words(handle, &snapshot.ranges)?;

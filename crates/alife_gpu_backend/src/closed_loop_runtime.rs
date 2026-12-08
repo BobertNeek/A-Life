@@ -5,6 +5,10 @@
 //! capabilities, bounded selection readback, and fail-stop transaction state.
 
 #[cfg(feature = "training-rollout")]
+#[cfg(feature = "hot-weight-workbench")]
+mod hot_weight_workbench;
+#[cfg(feature = "hot-weight-workbench")]
+pub use hot_weight_workbench::*;
 mod live_policy;
 mod selector_exploration;
 #[cfg(feature = "gpu-tests")]
@@ -1422,16 +1426,32 @@ fn build_hardware_receipt(
     enabled_features: wgpu::Features,
     enabled_limits: &wgpu::Limits,
 ) -> Result<GpuHardwareReceipt, ScaffoldContractError> {
+    let generation = next_hardware_receipt_generation()
+        .map_err(|_| ScaffoldContractError::NeuralBackendUnavailable)?;
+    hardware_receipt_for_generation(
+        info,
+        requested_features,
+        enabled_features,
+        enabled_limits,
+        generation.get(),
+    )
+}
+
+fn hardware_receipt_for_generation(
+    info: &wgpu::AdapterInfo,
+    requested_features: wgpu::Features,
+    enabled_features: wgpu::Features,
+    enabled_limits: &wgpu::Limits,
+    generation: u64,
+) -> Result<GpuHardwareReceipt, ScaffoldContractError> {
     // Cargo validates CARGO_PKG_VERSION as SemVer; the receipt additionally
     // enforces its transport bound before consuming a process-local ID.
     if !BACKEND_VERSION.is_ascii() || BACKEND_VERSION.len() > 64 {
         return Err(ScaffoldContractError::NeuralBackendUnavailable);
     }
-    let generation = next_hardware_receipt_generation()
-        .map_err(|_| ScaffoldContractError::NeuralBackendUnavailable)?;
     Ok(GpuHardwareReceipt {
         schema_version: GPU_HARDWARE_RECEIPT_SCHEMA_VERSION,
-        generation: generation.get(),
+        generation,
         backend_api: backend_slug(info.backend)?.to_owned(),
         adapter_name: truncate_utf8(&info.name, 256),
         vendor_id: info.vendor,
@@ -1691,6 +1711,7 @@ pub(crate) struct ResidentBrainSlot {
     pub(crate) pending_eligibility_record: Option<GpuPendingEligibilityRecord>,
 }
 
+#[cfg_attr(feature = "hot-weight-workbench", derive(Clone))]
 pub(crate) struct ResidentActivity {
     pub(crate) throttle: NeuralThrottleDecision,
     pub(crate) work: BrainWorkReceipt,
@@ -2625,29 +2646,146 @@ fn capacity_for_gpu_class(
     BrainCapacityClass::supported_for_id(class_id)
 }
 
+fn pack_outcome_joint_selection(
+    credit: &mut GpuOutcomeCreditRecord,
+    identity: &PendingEligibilityIdentity,
+    patch: &ExperiencePatch,
+) -> Result<(), ScaffoldContractError> {
+    if let Some(joint) = identity.joint_selection() {
+        joint.validate_decision(patch.decision())?;
+        credit.reserved = crate::pack_joint_motor_candidates(joint.candidate_slots());
+    }
+    Ok(())
+}
+
+fn prepare_activity_restore(
+    policy: &BrainActivityPolicyV1,
+    organism_id: OrganismId,
+    class_id: BrainClassId,
+    slot: u32,
+    generation: u32,
+    phenotype: &BrainPhenotype,
+    input: &GpuActivityRestoreInput,
+) -> Result<Option<ResidentActivity>, ScaffoldContractError> {
+    if input.brain_atp_q16 > BRAIN_ATP_Q16_MAX
+        || input
+            .last_world_atp_tick
+            .is_some_and(|tick| tick > input.checkpoint_tick)
+    {
+        return Err(ScaffoldContractError::BrainActivitySequenceMismatch);
+    }
+    let rebound = match &input.record {
+        Some(record) => {
+            if record.policy_version != policy.policy_version
+                || record.policy_digest != policy.policy_digest
+                || record.organism_id_raw != organism_id.raw()
+                || record.class_id_raw != class_id.raw()
+                || record.tick > input.checkpoint_tick
+                || input.next_sequence_cursor != record.sequence_cursor.checked_add(1).unwrap_or(0)
+                || record.brain_atp_fraction_q16 > BRAIN_ATP_Q16_MAX
+            {
+                return Err(ScaffoldContractError::BrainActivitySequenceMismatch);
+            }
+            let identity = BrainDispatchIdentity {
+                organism_id_raw: record.organism_id_raw,
+                tick: record.tick,
+                class_id_raw: record.class_id_raw,
+                handle_slot: slot,
+                handle_generation: generation,
+                sequence_cursor: record.sequence_cursor,
+                dispatch_generation: record.dispatch_generation,
+                frame_digest: record.frame_digest,
+            };
+            let pressure = GpuPressureSample::try_new(
+                policy,
+                GpuPressureSampleInput {
+                    identity,
+                    source_dispatch_generation: record.source_dispatch_generation,
+                    source_frame_digest: record.source_frame_digest,
+                    completed_gpu_time_ns: record.completed_gpu_time_ns,
+                    queue_depth: record.queue_depth,
+                    logical_heap_used: u64::from(record.logical_heap_pressure_q16),
+                    logical_heap_capacity: u64::from(BRAIN_ATP_Q16_MAX),
+                    brain_atp_remaining_q16: record.brain_atp_fraction_q16,
+                    brain_atp_capacity_q16: BRAIN_ATP_Q16_MAX,
+                },
+            )?;
+            let capacity = capacity_for_gpu_class(class_id)?;
+            let throttle = NeuralThrottleDecision::derive(
+                policy,
+                phenotype,
+                capacity.execution(),
+                identity,
+                pressure,
+            )?;
+            if throttle.level != record.level
+                || throttle.microsteps != record.microsteps
+                || throttle.enabled_route_ids != record.enabled_route_ids
+                || throttle.route_schedule_digest != record.route_schedule_digest
+            {
+                return Err(ScaffoldContractError::BrainActivitySequenceMismatch);
+            }
+            let work =
+                BrainWorkReceipt::try_new(policy, &throttle, record.work, record.atp_before_q16)?;
+            if work.neural_cost_q24 != record.neural_cost_q24
+                || work.atp_debit_q16 != record.atp_debit_q16
+                || work.atp_after_q16 != record.atp_after_q16
+            {
+                return Err(ScaffoldContractError::BrainActivitySequenceMismatch);
+            }
+            Some(ResidentActivity { throttle, work })
+        }
+        None if input.next_sequence_cursor == 1 && input.next_completed_gpu_time_ns == 0 => None,
+        None => return Err(ScaffoldContractError::BrainActivitySequenceMismatch),
+    };
+
+    Ok(rebound)
+}
+
+#[cfg(feature = "hot-weight-workbench")]
+pub fn validate_activity_restore_device_free(
+    policy: &BrainActivityPolicyV1,
+    organism_id: OrganismId,
+    class_id: BrainClassId,
+    phenotype: &BrainPhenotype,
+    input: &GpuActivityRestoreInput,
+) -> Result<(), ScaffoldContractError> {
+    prepare_activity_restore(policy, organism_id, class_id, 0, 1, phenotype, input).map(|_| ())
+}
+
 fn live_pressure_sample(
     policy: &BrainActivityPolicyV1,
     identity: BrainDispatchIdentity,
     resident: &ResidentBrainSlot,
     admission: &GpuAdmissionReceipt,
     runtime_budget: &GpuRuntimeBudget,
+    #[cfg(feature = "hot-weight-workbench")] control: Option<WorkbenchPressureControl>,
 ) -> Result<GpuPressureSample, ScaffoldContractError> {
-    GpuPressureSample::try_new(
-        policy,
-        GpuPressureSampleInput {
-            identity,
-            source_dispatch_generation: resident.last_activity_source().0,
-            source_frame_digest: resident.last_activity_source().1,
-            completed_gpu_time_ns: resident.last_completed_gpu_time_ns,
-            // The runtime waits for the submitted mixed-class batch before it
-            // accepts another neural dispatch, so no older neural work is queued.
+    let input = GpuPressureSampleInput {
+        identity,
+        source_dispatch_generation: resident.last_activity_source().0,
+        source_frame_digest: resident.last_activity_source().1,
+        completed_gpu_time_ns: resident.last_completed_gpu_time_ns,
+        // The runtime waits for the submitted mixed-class batch before it
+        // accepts another neural dispatch, so no older neural work is queued.
+        queue_depth: 0,
+        logical_heap_used: admission.logical_committed_bytes,
+        logical_heap_capacity: runtime_budget.logical_neural_heap_budget_bytes,
+        brain_atp_remaining_q16: resident.brain_atp_q16,
+        brain_atp_capacity_q16: BRAIN_ATP_Q16_MAX,
+    };
+    #[cfg(feature = "hot-weight-workbench")]
+    let input = match control {
+        Some(control) => GpuPressureSampleInput {
+            completed_gpu_time_ns: control.completed_gpu_time_ns,
             queue_depth: 0,
-            logical_heap_used: admission.logical_committed_bytes,
-            logical_heap_capacity: runtime_budget.logical_neural_heap_budget_bytes,
-            brain_atp_remaining_q16: resident.brain_atp_q16,
-            brain_atp_capacity_q16: BRAIN_ATP_Q16_MAX,
+            logical_heap_used: control.logical_heap_used_bytes,
+            logical_heap_capacity: control.logical_heap_capacity_bytes,
+            ..input
         },
-    )
+        None => input,
+    };
+    GpuPressureSample::try_new(policy, input)
 }
 
 pub(crate) fn map_gpu_contract_error(error: GpuClosedLoopError) -> ScaffoldContractError {
@@ -2735,6 +2873,10 @@ impl GpuLiveTopologyCheckpointV1 {
 }
 
 pub struct GpuClosedLoopBackend {
+    #[cfg(feature = "hot-weight-workbench")]
+    workbench: Option<WorkbenchResidency>,
+    #[cfg(feature = "hot-weight-workbench")]
+    workbench_pressure: Option<WorkbenchPressureControl>,
     pub(crate) backend_instance_id: NonZeroU64,
     pub(crate) hardware: GpuHardwareReceipt,
     adapter: wgpu::Adapter,
@@ -2858,6 +3000,14 @@ fn new_ephemeral_backend_state_plan() -> Result<EphemeralBackendStatePlan, Scaff
 }
 
 impl GpuClosedLoopBackend {
+    pub(crate) fn require_production(&self) -> Result<(), ScaffoldContractError> {
+        #[cfg(feature = "hot-weight-workbench")]
+        if self.workbench.is_some() {
+            return Err(ScaffoldContractError::BrainOwnershipMismatch);
+        }
+        Ok(())
+    }
+
     pub fn new_required(profile: GpuRuntimeProfile) -> Result<Self, ScaffoldContractError> {
         Self::new_with_factory_and_profile(&WgpuDeviceFactory, profile)
     }
@@ -2897,6 +3047,10 @@ impl GpuClosedLoopBackend {
         let kernels =
             GpuClosedLoopKernelSet::new(&required.device).map_err(map_gpu_contract_error)?;
         Ok(Self {
+            #[cfg(feature = "hot-weight-workbench")]
+            workbench: None,
+            #[cfg(feature = "hot-weight-workbench")]
+            workbench_pressure: None,
             backend_instance_id,
             hardware: required.hardware,
             adapter: required.adapter,
@@ -2954,6 +3108,7 @@ impl GpuClosedLoopBackend {
     /// admission, generations, counters, and replay state are new and cannot
     /// accept handles issued by the live backend.
     pub fn new_staging_like_live(&self) -> Result<Self, ScaffoldContractError> {
+        self.require_production()?;
         #[cfg(feature = "gpu-tests")]
         if self.offline_software_training_test {
             return Err(ScaffoldContractError::NeuralBackendUnavailable);
@@ -2966,6 +3121,10 @@ impl GpuClosedLoopBackend {
         let timestamp_resources = GpuTimestampResources::new(&self.device, &self.queue)?;
         let plasticity_timestamp_resources = GpuTimestampResources::new(&self.device, &self.queue)?;
         Ok(Self {
+            #[cfg(feature = "hot-weight-workbench")]
+            workbench: None,
+            #[cfg(feature = "hot-weight-workbench")]
+            workbench_pressure: None,
             backend_instance_id: plan.backend_instance_id,
             hardware: self.hardware.clone(),
             adapter: self.adapter.clone(),
@@ -3026,6 +3185,7 @@ impl GpuClosedLoopBackend {
     pub fn offline_training_device_queue(
         &self,
     ) -> Result<(&wgpu::Device, &wgpu::Queue), ScaffoldContractError> {
+        self.require_production()?;
         if !matches!(self.state, GpuBackendState::Ready) || self.device_lost.load(Ordering::Acquire)
         {
             return Err(ScaffoldContractError::NeuralBackendUnavailable);
@@ -3042,6 +3202,7 @@ impl GpuClosedLoopBackend {
         &mut self,
         samples: Vec<GpuPressureSample>,
     ) -> Result<(), ScaffoldContractError> {
+        self.require_production()?;
         if samples.is_empty() || !self.recorded_pressure_replay.is_empty() {
             return Err(ScaffoldContractError::BrainActivitySequenceMismatch);
         }
@@ -3225,6 +3386,7 @@ impl GpuClosedLoopBackend {
         neuron: u32,
         probe: crate::GpuV11MutableStateProbe,
     ) -> Result<(), ScaffoldContractError> {
+        self.require_production()?;
         self.validate_handle_backend(handle)?;
         let pool = self
             .class_buckets
@@ -3253,6 +3415,7 @@ impl GpuClosedLoopBackend {
         handle: GpuBrainHandle,
         evidence: &alife_core::sleep::SleepReplayEvidence,
     ) -> Result<(), ScaffoldContractError> {
+        self.require_production()?;
         evidence.validate_contract()?;
         if evidence
             .prediction_targets
@@ -3352,6 +3515,7 @@ impl GpuClosedLoopBackend {
         handle: GpuBrainHandle,
         branches: DendriticBranchSet,
     ) -> Result<(), ScaffoldContractError> {
+        self.require_production()?;
         self.ensure_ready()?;
         self.validate_handle_backend(handle)?;
         let pool = self
@@ -3402,6 +3566,7 @@ impl GpuClosedLoopBackend {
         handle: GpuBrainHandle,
         evidence: &[CoactivationEvidence],
     ) -> Result<GpuV11WorkReceipt, ScaffoldContractError> {
+        self.require_production()?;
         self.ensure_ready()?;
         self.validate_handle_backend(handle)?;
         let pool = self
@@ -3473,6 +3638,14 @@ impl GpuClosedLoopBackend {
         &self,
         handle: GpuBrainHandle,
     ) -> Result<GpuLiveTopologyCheckpointV1, ScaffoldContractError> {
+        self.require_production()?;
+        self.checkpoint_live_topology_internal(handle)
+    }
+
+    pub(crate) fn checkpoint_live_topology_internal(
+        &self,
+        handle: GpuBrainHandle,
+    ) -> Result<GpuLiveTopologyCheckpointV1, ScaffoldContractError> {
         self.validate_handle_backend(handle)?;
         let pool = self
             .class_buckets
@@ -3525,6 +3698,7 @@ impl GpuClosedLoopBackend {
         handle: GpuBrainHandle,
         checkpoint: GpuV11Checkpoint,
     ) -> Result<(), ScaffoldContractError> {
+        self.require_production()?;
         self.ensure_ready()?;
         self.validate_handle_backend(handle)?;
         let pool = self
@@ -3586,6 +3760,15 @@ impl GpuClosedLoopBackend {
     }
 
     pub fn restore_live_topology_checkpoint(
+        &mut self,
+        handle: GpuBrainHandle,
+        checkpoint: &GpuLiveTopologyCheckpointV1,
+    ) -> Result<(), ScaffoldContractError> {
+        self.require_production()?;
+        self.restore_live_topology_checkpoint_internal(handle, checkpoint)
+    }
+
+    pub(crate) fn restore_live_topology_checkpoint_internal(
         &mut self,
         handle: GpuBrainHandle,
         checkpoint: &GpuLiveTopologyCheckpointV1,
@@ -3715,15 +3898,17 @@ impl GpuClosedLoopBackend {
         handle: GpuBrainHandle,
         input: GpuActivityRestoreInput,
     ) -> Result<(), ScaffoldContractError> {
+        self.require_production()?;
+        self.restore_activity_state_internal(handle, input)
+    }
+
+    fn restore_activity_state_internal(
+        &mut self,
+        handle: GpuBrainHandle,
+        input: GpuActivityRestoreInput,
+    ) -> Result<(), ScaffoldContractError> {
         self.ensure_ready()?;
         self.validate_handle_backend(handle)?;
-        if input.brain_atp_q16 > BRAIN_ATP_Q16_MAX
-            || input
-                .last_world_atp_tick
-                .is_some_and(|tick| tick > input.checkpoint_tick)
-        {
-            return Err(ScaffoldContractError::BrainActivitySequenceMismatch);
-        }
         let phenotype = self
             .class_buckets
             .get(&handle.class_id.raw())
@@ -3731,78 +3916,15 @@ impl GpuClosedLoopBackend {
             .map(|resident| resident.phenotype.clone())
             .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
 
-        let rebound = match input.record {
-            Some(record) => {
-                if record.policy_version != self.activity_policy.policy_version
-                    || record.policy_digest != self.activity_policy.policy_digest
-                    || record.organism_id_raw != handle.organism_id.raw()
-                    || record.class_id_raw != handle.class_id.raw()
-                    || record.tick > input.checkpoint_tick
-                    || input.next_sequence_cursor
-                        != record.sequence_cursor.checked_add(1).unwrap_or(0)
-                    || record.brain_atp_fraction_q16 > BRAIN_ATP_Q16_MAX
-                {
-                    return Err(ScaffoldContractError::BrainActivitySequenceMismatch);
-                }
-                let identity = BrainDispatchIdentity {
-                    organism_id_raw: record.organism_id_raw,
-                    tick: record.tick,
-                    class_id_raw: record.class_id_raw,
-                    handle_slot: handle.slot,
-                    handle_generation: handle.generation,
-                    sequence_cursor: record.sequence_cursor,
-                    dispatch_generation: record.dispatch_generation,
-                    frame_digest: record.frame_digest,
-                };
-                let pressure = GpuPressureSample::try_new(
-                    &self.activity_policy,
-                    GpuPressureSampleInput {
-                        identity,
-                        source_dispatch_generation: record.source_dispatch_generation,
-                        source_frame_digest: record.source_frame_digest,
-                        completed_gpu_time_ns: record.completed_gpu_time_ns,
-                        queue_depth: record.queue_depth,
-                        logical_heap_used: u64::from(record.logical_heap_pressure_q16),
-                        logical_heap_capacity: u64::from(BRAIN_ATP_Q16_MAX),
-                        brain_atp_remaining_q16: record.brain_atp_fraction_q16,
-                        brain_atp_capacity_q16: BRAIN_ATP_Q16_MAX,
-                    },
-                )?;
-                let capacity = capacity_for_gpu_class(handle.class_id)?;
-                let throttle = NeuralThrottleDecision::derive(
-                    &self.activity_policy,
-                    &phenotype,
-                    capacity.execution(),
-                    identity,
-                    pressure,
-                )?;
-                if throttle.level != record.level
-                    || throttle.microsteps != record.microsteps
-                    || throttle.enabled_route_ids != record.enabled_route_ids
-                    || throttle.route_schedule_digest != record.route_schedule_digest
-                {
-                    return Err(ScaffoldContractError::BrainActivitySequenceMismatch);
-                }
-                let work = BrainWorkReceipt::try_new(
-                    &self.activity_policy,
-                    &throttle,
-                    record.work,
-                    record.atp_before_q16,
-                )?;
-                if work.neural_cost_q24 != record.neural_cost_q24
-                    || work.atp_debit_q16 != record.atp_debit_q16
-                    || work.atp_after_q16 != record.atp_after_q16
-                {
-                    return Err(ScaffoldContractError::BrainActivitySequenceMismatch);
-                }
-                Some(ResidentActivity { throttle, work })
-            }
-            None if input.next_sequence_cursor == 1 && input.next_completed_gpu_time_ns == 0 => {
-                None
-            }
-            None => return Err(ScaffoldContractError::BrainActivitySequenceMismatch),
-        };
-
+        let rebound = prepare_activity_restore(
+            &self.activity_policy,
+            handle.organism_id,
+            handle.class_id,
+            handle.slot,
+            handle.generation,
+            &phenotype,
+            &input,
+        )?;
         let resident = self
             .class_buckets
             .get_mut(&handle.class_id.raw())
@@ -3827,6 +3949,7 @@ impl GpuClosedLoopBackend {
         world_tick: u64,
         canonical_brain_atp: f32,
     ) -> Result<u32, ScaffoldContractError> {
+        self.require_production()?;
         self.ensure_ready()?;
         self.validate_handle_backend(handle)?;
         if !canonical_brain_atp.is_finite() {
@@ -3866,6 +3989,7 @@ impl GpuClosedLoopBackend {
         world_tick: u64,
         began_tick_asleep: bool,
     ) -> Result<u32, ScaffoldContractError> {
+        self.require_production()?;
         self.advance_world_brain_atp_tick(handle, world_tick, Some(began_tick_asleep))
     }
 
@@ -3877,6 +4001,7 @@ impl GpuClosedLoopBackend {
         handle: GpuBrainHandle,
         world_tick: u64,
     ) -> Result<u32, ScaffoldContractError> {
+        self.require_production()?;
         self.advance_world_brain_atp_tick(handle, world_tick, None)
     }
 
@@ -3943,6 +4068,10 @@ impl GpuClosedLoopBackend {
         learning: Option<&GpuLearningReceipt>,
         patch: &ExperiencePatch,
     ) -> Result<GpuAuthorityReceiptV1, ScaffoldContractError> {
+        self.require_production()?;
+        if patch.has_workbench_row_seal() {
+            return Err(ScaffoldContractError::LearningEvidenceMismatch);
+        }
         if self.device_lost.load(Ordering::Acquire) || !matches!(self.state, GpuBackendState::Ready)
         {
             return Err(ScaffoldContractError::NeuralBackendUnavailable);
@@ -4290,6 +4419,16 @@ impl GpuClosedLoopBackend {
         development: &alife_core::DevelopmentState,
         parameters: &alife_core::PlasticityGenomeParameters,
     ) -> Result<(), ScaffoldContractError> {
+        self.require_production()?;
+        self.set_developmental_plasticity_internal(handle, development, parameters)
+    }
+
+    fn set_developmental_plasticity_internal(
+        &mut self,
+        handle: GpuBrainHandle,
+        development: &alife_core::DevelopmentState,
+        parameters: &alife_core::PlasticityGenomeParameters,
+    ) -> Result<(), ScaffoldContractError> {
         self.ensure_ready()?;
         self.validate_handle_backend(handle)?;
         let resident = self
@@ -4310,6 +4449,13 @@ impl GpuClosedLoopBackend {
         &mut self,
         batch: &[(GpuBrainHandle, &ExperiencePatch, &NeuralReceptorFrame)],
     ) -> Result<Vec<GpuLearningReceipt>, ScaffoldContractError> {
+        self.require_production()?;
+        if batch
+            .iter()
+            .any(|(_, patch, _)| patch.has_workbench_row_seal())
+        {
+            return Err(ScaffoldContractError::LearningEvidenceMismatch);
+        }
         self.apply_sealed_outcome_batch_internal(batch)
     }
 
@@ -4373,10 +4519,7 @@ impl GpuClosedLoopBackend {
                 .pending_eligibility_record
                 .ok_or(ScaffoldContractError::LearningEvidenceMismatch)?;
             let identity = pending_receipt.identity();
-            if let Some(joint) = identity.joint_selection() {
-                joint.validate_decision(patch.decision())?;
-                outcome.reserved = crate::pack_joint_motor_candidates(joint.candidate_slots());
-            }
+            pack_outcome_joint_selection(&mut outcome, identity, patch)?;
             if packet.organism_id() != handle.organism_id
                 || packet.phenotype_hash() != handle.phenotype_hash
                 || identity.handle_generation() != handle.generation
@@ -4470,6 +4613,12 @@ impl GpuClosedLoopBackend {
                 let malformed_receipt = bucket.pipelines.take_fast_plasticity_malformed_receipt();
                 (result, malformed_receipt, submission_started)
             };
+            #[cfg(feature = "hot-weight-workbench")]
+            if submission_started {
+                if let Some(state) = self.workbench.as_mut() {
+                    state.telemetry.learning_queue_submits += 1;
+                }
+            }
             let gpu_timed_result = match gpu_result {
                 Ok(result) => result,
                 Err(
@@ -4650,6 +4799,15 @@ impl GpuClosedLoopBackend {
         handle: GpuBrainHandle,
         identity: &PendingEligibilityIdentity,
     ) -> Result<PendingEligibilityDiscardReceipt, ScaffoldContractError> {
+        self.require_production()?;
+        self.discard_pending_eligibility_internal(handle, identity)
+    }
+
+    fn discard_pending_eligibility_internal(
+        &mut self,
+        handle: GpuBrainHandle,
+        identity: &PendingEligibilityIdentity,
+    ) -> Result<PendingEligibilityDiscardReceipt, ScaffoldContractError> {
         self.ensure_ready()?;
         self.validate_handle_backend(handle)?;
         let (brain_slot, pending_receipt, pending_record, transaction_generation) = {
@@ -4796,6 +4954,7 @@ impl GpuClosedLoopBackend {
         &mut self,
         batch: &[(GpuBrainHandle, PerceptionFrame)],
     ) -> Result<Vec<GpuClosedLoopTick>, ScaffoldContractError> {
+        self.require_production()?;
         let inputs = batch
             .iter()
             .map(|(handle, frame)| GpuRuntimeTickInput {
@@ -4811,6 +4970,7 @@ impl GpuClosedLoopBackend {
         &mut self,
         batch: &GpuClosedLoopMemoryBatchInput<'_>,
     ) -> Result<Vec<GpuClosedLoopTick>, ScaffoldContractError> {
+        self.require_production()?;
         let inputs = batch
             .members
             .iter()
@@ -4847,6 +5007,7 @@ impl GpuClosedLoopBackend {
         batch: &GpuClosedLoopMemoryBatchInput<'_>,
         sampling: &[crate::GpuTrainingSamplingConfig],
     ) -> Result<Vec<GpuClosedLoopTick>, ScaffoldContractError> {
+        self.require_production()?;
         let inputs = batch
             .members
             .iter()
@@ -4864,6 +5025,8 @@ impl GpuClosedLoopBackend {
         batch: &GpuClosedLoopMemoryBatchInput<'_>,
         requested_candidate_indices: &[u16],
     ) -> Result<Vec<GpuClosedLoopTick>, GpuRuntimeSelectorDiagnosticError> {
+        self.require_production()
+            .map_err(GpuRuntimeSelectorDiagnosticError::Preflight)?;
         let inputs = batch
             .members
             .iter()
@@ -5063,7 +5226,8 @@ impl GpuClosedLoopBackend {
         organism_id: OrganismId,
         phenotype: BrainPhenotype,
     ) -> Result<GpuBrainHandle, ScaffoldContractError> {
-        self.insert_brain_inner(organism_id, phenotype, false)
+        self.require_production()?;
+        self.insert_brain_inner(organism_id, phenotype, false, None)
     }
 
     /// Research-only insertion used by sealed, equivalence-checked growth.
@@ -5072,7 +5236,8 @@ impl GpuClosedLoopBackend {
         organism_id: OrganismId,
         phenotype: BrainPhenotype,
     ) -> Result<GpuBrainHandle, ScaffoldContractError> {
-        self.insert_brain_inner(organism_id, phenotype, true)
+        self.require_production()?;
+        self.insert_brain_inner(organism_id, phenotype, true, None)
     }
 
     pub const fn curated_residency_generation(&self) -> u64 {
@@ -5090,6 +5255,12 @@ impl GpuClosedLoopBackend {
         &mut self,
         cohort: &GpuCuratedResidencyCohort,
     ) -> GpuCuratedResidencyOutcome {
+        if let Err(error) = self.require_production() {
+            return GpuCuratedResidencyOutcome::PreSubmitFailure {
+                error,
+                retryable: false,
+            };
+        }
         if let Err(error) = self.ensure_ready() {
             self.mark_device_lost();
             return GpuCuratedResidencyOutcome::Unknown {
@@ -5106,12 +5277,13 @@ impl GpuClosedLoopBackend {
         organism_id: OrganismId,
         phenotype: BrainPhenotype,
         allow_research: bool,
+        clone_generation: Option<u32>,
     ) -> Result<GpuBrainHandle, ScaffoldContractError> {
         self.ensure_ready()?;
         organism_id
             .validate()
             .map_err(|_| ScaffoldContractError::BrainOwnershipMismatch)?;
-        if self.organisms.contains_key(&organism_id.0) {
+        if clone_generation.is_none() && self.organisms.contains_key(&organism_id.0) {
             return Err(ScaffoldContractError::BrainOwnershipMismatch);
         }
         let class_id = phenotype.brain_class_id();
@@ -5147,6 +5319,7 @@ impl GpuClosedLoopBackend {
             .and_then(|pool| pool.reusable_slot(class_raw, &self.slot_generation_watermarks));
         let (chunk_index, slot, generation, upload, event_kind, transient_peak_physical_bytes) =
             if let Some((chunk_index, slot, generation)) = reusable {
+                let generation = clone_generation.unwrap_or(generation);
                 let bucket = self
                     .class_buckets
                     .get(&class_raw)
@@ -5184,6 +5357,8 @@ impl GpuClosedLoopBackend {
                 let transient_peak = current_physical
                     .checked_add(plan.aggregate_resident_bytes())
                     .ok_or(ScaffoldContractError::NeuralBackendUnavailable)?;
+                #[cfg(feature = "hot-weight-workbench")]
+                self.check_workbench_chunk_growth(transient_peak)?;
                 if transient_peak > self.runtime_budget.physical_allocation_ceiling_bytes {
                     return Err(ScaffoldContractError::NeuralBackendUnavailable);
                 }
@@ -5216,6 +5391,7 @@ impl GpuClosedLoopBackend {
                     .unwrap_or(0)
                     .checked_add(1)
                     .ok_or(ScaffoldContractError::NeuralBackendUnavailable)?;
+                let generation = clone_generation.unwrap_or(generation);
                 let upload = bucket
                     .plan
                     .prepare_slot_upload(slot, generation, &phenotype)
@@ -5339,7 +5515,9 @@ impl GpuClosedLoopBackend {
         });
         self.slot_generation_watermarks
             .insert((class_raw, slot), generation);
-        self.organisms.insert(organism_id.0, handle);
+        if clone_generation.is_none() {
+            self.organisms.insert(organism_id.0, handle);
+        }
         if self
             .commit_admission_event(event_kind, handle, transient_peak_physical_bytes)
             .is_err()
@@ -5359,6 +5537,15 @@ impl GpuClosedLoopBackend {
     }
 
     pub fn remove_brain(&mut self, handle: GpuBrainHandle) -> Result<(), ScaffoldContractError> {
+        self.require_production()?;
+        self.remove_brain_inner(handle, true)
+    }
+
+    fn remove_brain_inner(
+        &mut self,
+        handle: GpuBrainHandle,
+        unregister_organism: bool,
+    ) -> Result<(), ScaffoldContractError> {
         self.ensure_ready()?;
         self.validate_handle_backend(handle)?;
         let class_raw = handle.class_id.raw();
@@ -5420,7 +5607,9 @@ impl GpuClosedLoopBackend {
                 bucket.free_slots.push(handle.slot);
             }
         }
-        self.organisms.remove(&handle.organism_id.0);
+        if unregister_organism {
+            self.organisms.remove(&handle.organism_id.0);
+        }
         let drop_empty_chunk = self.runtime_profile.retain_empty_chunks == 0
             && self
                 .class_buckets
@@ -5715,6 +5904,7 @@ impl GpuClosedLoopBackend {
         invalid_replay_spans: &[u32],
         nonfinite_replay_eligibility: &[u32],
     ) -> Result<(), ScaffoldContractError> {
+        self.require_production()?;
         self.ensure_ready()?;
         self.validate_handle_backend(handle)?;
         let count = nonfinite_synapses_before_apply
@@ -5838,6 +6028,9 @@ impl GpuClosedLoopBackend {
 
     #[cfg(feature = "gpu-tests")]
     pub fn force_all_invalid_after_next_decode_for_test(&mut self, handle: GpuBrainHandle) {
+        if self.require_production().is_err() {
+            return;
+        }
         if handle.backend_instance_id == self.backend_instance_id {
             if let Some(bucket) = self
                 .class_buckets
@@ -5856,6 +6049,9 @@ impl GpuClosedLoopBackend {
         &mut self,
         handle: GpuBrainHandle,
     ) {
+        if self.require_production().is_err() {
+            return;
+        }
         if handle.backend_instance_id == self.backend_instance_id {
             if let Some(bucket) = self
                 .class_buckets
@@ -5880,6 +6076,7 @@ impl GpuClosedLoopBackend {
         handle: GpuBrainHandle,
         cursor: u64,
     ) -> Result<(), ScaffoldContractError> {
+        self.require_production()?;
         self.ensure_ready()?;
         self.validate_handle_backend(handle)?;
         let pool = self
@@ -5896,6 +6093,7 @@ impl GpuClosedLoopBackend {
         handle: GpuBrainHandle,
         brain_atp_q16: u32,
     ) -> Result<(), ScaffoldContractError> {
+        self.require_production()?;
         self.ensure_ready()?;
         self.validate_handle_backend(handle)?;
         if brain_atp_q16 > BRAIN_ATP_Q16_MAX {

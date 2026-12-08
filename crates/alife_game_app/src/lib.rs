@@ -224,3 +224,6 @@ mod tests;
 
 #[cfg(feature = "foundation-training")]
 pub mod simulator_rehearsal;
+
+#[cfg(feature = "hot-weight-workbench")]
+pub mod hot_weight_workbench;

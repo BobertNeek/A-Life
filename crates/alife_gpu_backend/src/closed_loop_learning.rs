@@ -229,6 +229,12 @@ pub enum GpuAuthorityCommitEvidenceV1 {
         transaction_generation: u64,
         hardware_receipt_generation: u64,
     },
+    #[cfg(feature = "hot-weight-workbench")]
+    LearningDiscarded {
+        transaction_generation: u64,
+        hardware_receipt_generation: u64,
+        pending_receipt_digest: [u64; 4],
+    },
     LearningRetained {
         active_eligibility_generation: u64,
         staging_eligibility_generation: u64,
@@ -289,6 +295,49 @@ impl GpuAuthorityReceiptV1 {
                 pending_receipt_digest: pending.receipt_digest(),
             },
         };
+        Self::from_evidence(
+            handle,
+            pending,
+            sequence_id,
+            outcome_tick,
+            patch_digest,
+            evidence,
+        )
+    }
+
+    #[cfg(feature = "hot-weight-workbench")]
+    pub(crate) fn from_backend_discard_validated(
+        handle: crate::GpuBrainHandle,
+        pending: &PendingEligibilityReceipt,
+        transaction_generation: u64,
+        hardware_receipt_generation: u64,
+        sequence_id: ExperienceSequenceId,
+        outcome_tick: Tick,
+        patch_digest: [u64; 4],
+    ) -> Result<Self, ScaffoldContractError> {
+        Self::from_evidence(
+            handle,
+            pending,
+            sequence_id,
+            outcome_tick,
+            patch_digest,
+            GpuAuthorityCommitEvidenceV1::LearningDiscarded {
+                transaction_generation,
+                hardware_receipt_generation,
+                pending_receipt_digest: pending.receipt_digest(),
+            },
+        )
+    }
+
+    fn from_evidence(
+        handle: crate::GpuBrainHandle,
+        pending: &PendingEligibilityReceipt,
+        sequence_id: ExperienceSequenceId,
+        outcome_tick: Tick,
+        patch_digest: [u64; 4],
+        evidence: GpuAuthorityCommitEvidenceV1,
+    ) -> Result<Self, ScaffoldContractError> {
+        let identity = pending.identity();
         let mut receipt = Self {
             schema_version: GPU_AUTHORITY_RECEIPT_SCHEMA_VERSION,
             class_id_raw: u32::from(handle.class_id().raw()),
@@ -370,6 +419,17 @@ impl GpuAuthorityReceiptV1 {
             {
                 Ok(())
             }
+            #[cfg(feature = "hot-weight-workbench")]
+            GpuAuthorityCommitEvidenceV1::LearningDiscarded {
+                transaction_generation,
+                hardware_receipt_generation,
+                pending_receipt_digest,
+            } if transaction_generation > 0
+                && hardware_receipt_generation > 0
+                && pending_receipt_digest != [0; 4] =>
+            {
+                Ok(())
+            }
             _ => Err(ScaffoldContractError::LearningEvidenceMismatch),
         }
     }
@@ -408,6 +468,19 @@ impl GpuAuthorityReceiptV1 {
                 digest.write_u64(replay_journal_generation);
                 digest.write_u64(transaction_generation);
                 digest.write_u64(hardware_receipt_generation);
+            }
+            #[cfg(feature = "hot-weight-workbench")]
+            GpuAuthorityCommitEvidenceV1::LearningDiscarded {
+                transaction_generation,
+                hardware_receipt_generation,
+                pending_receipt_digest,
+            } => {
+                digest.write_u8(3);
+                digest.write_u64(transaction_generation);
+                digest.write_u64(hardware_receipt_generation);
+                for word in pending_receipt_digest {
+                    digest.write_u64(word);
+                }
             }
             GpuAuthorityCommitEvidenceV1::LearningRetained {
                 active_eligibility_generation,

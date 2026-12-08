@@ -1,0 +1,1069 @@
+use super::*;
+use crate::foundation_training::food_outcome::{
+    ownership, FoodOutcomeObservation, FoodOwnershipSnapshot, FoundationFoodOutcome,
+};
+use crate::foundation_training_cycle::{continuous_world, retained_navigation_tasks as navigation};
+use crate::gpu_live_runtime::workbench::DecisionEvidenceRow;
+use alife_core::{LanguageTokenId, Tick, UtteranceSourceKind, Vec3f, WorldEntityId};
+use alife_world::{WorldEditorSpawnSpec, WorldObjectKind};
+pub use navigation::TaskSpec as NavigationTaskSpec;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoomScenarioSpec {
+    pub room_id: String,
+    pub setup: ScenarioSetup,
+    #[serde(default)]
+    pub assertions: Vec<ScenarioAssertion>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ScenarioSetup {
+    SavedLifeBaseline,
+    CueFreeFood,
+    NavigationTask {
+        task: NavigationTaskSpec,
+    },
+    CustomWorld {
+        #[serde(default)]
+        remove_labels: Vec<String>,
+        #[serde(default)]
+        move_props: Vec<MovePropSpec>,
+        #[serde(default)]
+        spawn_props: Vec<ScenarioSpawnPropSpec>,
+        #[serde(default)]
+        utterances: Vec<ScheduledUtteranceSpec>,
+        #[serde(default)]
+        require_teacher_free: bool,
+        #[serde(default)]
+        require_true_silence: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorldObjectKindDto {
+    Agent,
+    Food,
+    Hazard,
+    Obstacle,
+    Token,
+    Ball,
+    ActivityToy,
+}
+
+impl From<WorldObjectKindDto> for WorldObjectKind {
+    fn from(kind: WorldObjectKindDto) -> Self {
+        match kind {
+            WorldObjectKindDto::Agent => Self::Agent,
+            WorldObjectKindDto::Food => Self::Food,
+            WorldObjectKindDto::Hazard => Self::Hazard,
+            WorldObjectKindDto::Obstacle => Self::Obstacle,
+            WorldObjectKindDto::Token => Self::Token,
+            WorldObjectKindDto::Ball => Self::Ball,
+            WorldObjectKindDto::ActivityToy => Self::ActivityToy,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MovePropSpec {
+    pub label: String,
+    pub position: Vec3f,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScenarioSpawnPropSpec {
+    pub label: String,
+    pub kind: WorldObjectKindDto,
+    pub position: Vec3f,
+    pub nutrition: f32,
+    pub hazard_pain: f32,
+    pub radius: f32,
+    pub token_id: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduledUtteranceSpec {
+    pub offset_ticks: u16,
+    pub source_position: Vec3f,
+    pub addressee_organism: bool,
+    pub words: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MarginMask {
+    Representative,
+    MotorChannel { channel: u8 },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ScenarioAssertion {
+    RequireRepresentativeAction {
+        action_id: u32,
+        target_label: Option<String>,
+        within_decisions: usize,
+    },
+    ForbidRepresentativeAction {
+        action_id: u32,
+        target_label: Option<String>,
+        within_decisions: usize,
+    },
+    RequireMotorChannelAction {
+        channel: u8,
+        action_id: u32,
+        target_label: Option<String>,
+        within_decisions: usize,
+    },
+    ForbidMotorChannelAction {
+        channel: u8,
+        action_id: u32,
+        target_label: Option<String>,
+        within_decisions: usize,
+    },
+    RequireMinLogitMargin {
+        mask: MarginMask,
+        preferred_action_id: u32,
+        preferred_target_label: Option<String>,
+        min_margin: f32,
+        at_decision: usize,
+    },
+    RequireApproachTarget {
+        target_label: String,
+        min_distance_reduction: f32,
+    },
+    RequireFoodConsumed {
+        target_label: Option<String>,
+        min_meals: u32,
+    },
+    RequireSpokenWord {
+        word: String,
+        within_decisions: usize,
+    },
+    ForbidCreatureSpeech {
+        within_decisions: usize,
+    },
+    RequireNavigationCaptured,
+    RequireNavigationTraversed,
+    RequireAliveAtEnd,
+}
+
+#[derive(Clone, Default)]
+struct RoomTargetResolver {
+    labels: BTreeMap<String, BTreeSet<u64>>,
+}
+
+impl RoomTargetResolver {
+    fn insert(&mut self, label: String, id: WorldEntityId) {
+        self.labels.entry(label).or_default().insert(id.raw());
+    }
+
+    fn resolve(&self, label: &str) -> Result<WorldEntityId> {
+        match self.labels.get(label) {
+            None => Err(Error::request(format!("unknown target label {label:?}"))),
+            Some(ids) if ids.len() == 1 => Ok(WorldEntityId(*ids.first().expect("one target"))),
+            _ => Err(Error::request(format!("ambiguous target label {label:?}"))),
+        }
+    }
+
+    fn remove(&mut self, id: WorldEntityId) {
+        self.labels.retain(|_, ids| {
+            ids.remove(&id.raw());
+            !ids.is_empty()
+        });
+    }
+
+    fn optional(&self, label: &Option<String>) -> Result<Option<WorldEntityId>> {
+        label
+            .as_deref()
+            .map(|label| self.resolve(label))
+            .transpose()
+    }
+}
+
+#[derive(Clone)]
+struct Utterance {
+    spec: ScheduledUtteranceSpec,
+    tokens: Vec<LanguageTokenId>,
+}
+
+pub(super) struct RoomCut {
+    pub spec: RoomScenarioSpec,
+    pub room: WorkbenchRoom,
+    gpu: Arc<GpuTypedCutSnapshot>,
+    resolver: RoomTargetResolver,
+    navigation: Option<navigation::TaskState>,
+    scheduled: Vec<Utterance>,
+    teacher_free: bool,
+    silence: bool,
+    lexicon: BTreeMap<String, LanguageTokenId>,
+}
+
+impl RoomCut {
+    pub fn new(
+        spec: RoomScenarioSpec,
+        mut room: WorkbenchRoom,
+        gpu: Arc<GpuTypedCutSnapshot>,
+        phenotype: &BrainPhenotype,
+        pre_step_ticks: usize,
+    ) -> Result<Self> {
+        let result = (|| {
+            let codebook = phenotype.language_codebook();
+            let mut lexicon: BTreeMap<_, _> = (1..codebook.code_count())
+                .map(|raw| {
+                    let token = LanguageTokenId::new(raw).expect("bounded codebook token");
+                    (codebook.pronounceable_symbol(token), token)
+                })
+                .collect();
+            for &(word, raw) in alife_core::BASIC_VOCABULARY_V1 {
+                lexicon.insert(
+                    word.to_string(),
+                    LanguageTokenId::new(raw).expect("bounded codebook token"),
+                );
+            }
+            let mut resolver = RoomTargetResolver::default();
+            for object in room.world.object_snapshots() {
+                if object.kind != WorldObjectKind::Agent {
+                    resolver.insert(object.label, object.id);
+                    resolver.insert(format!("entity_{}", object.id.raw()), object.id);
+                }
+            }
+            let mut navigation = None;
+            let mut scheduled = Vec::new();
+            let (mut teacher_free, mut silence) = (false, false);
+            match &spec.setup {
+                ScenarioSetup::SavedLifeBaseline => {}
+                ScenarioSetup::CueFreeFood => {
+                    let food =
+                        continuous_world::workbench_cue_free_food(&mut room.world, room.actor)
+                            .map_err(Error::request)?;
+                    resolver.insert("cue_free_food".into(), food);
+                }
+                ScenarioSetup::NavigationTask { task } => {
+                    let state = navigation::configure(&mut room.world, room.actor, *task)
+                        .map_err(Error::request)?;
+                    resolver.insert("navigation_target".into(), state.target);
+                    navigation = Some(state);
+                }
+                ScenarioSetup::CustomWorld {
+                    remove_labels,
+                    move_props,
+                    spawn_props,
+                    utterances,
+                    require_teacher_free,
+                    require_true_silence,
+                } => {
+                    teacher_free = *require_teacher_free;
+                    silence = *require_true_silence;
+                    if silence && (!teacher_free || !utterances.is_empty()) {
+                        return Err(Error::request(
+                            "true silence requires teacher-free and no scripted speech",
+                        ));
+                    }
+                    for label in remove_labels {
+                        let id = resolver.resolve(label)?;
+                        room.world
+                            .editor_remove_object(id)
+                            .map_err(Error::request)?;
+                        resolver.remove(id);
+                    }
+                    for prop in move_props {
+                        room.world
+                            .editor_move_object(resolver.resolve(&prop.label)?, prop.position)
+                            .map_err(Error::request)?;
+                    }
+                    for prop in spawn_props {
+                        let kind = WorldObjectKind::from(prop.kind);
+                        if kind == WorldObjectKind::Agent
+                            || prop.label.is_empty()
+                            || prop.label.starts_with("entity_")
+                            || resolver.labels.contains_key(&prop.label)
+                        {
+                            return Err(Error::request(
+                                "spawned prop has an invalid kind or conflicting label",
+                            ));
+                        }
+                        let id = room
+                            .world
+                            .editor_spawn_object(WorldEditorSpawnSpec {
+                                label: prop.label.clone(),
+                                kind,
+                                organism_id: None,
+                                position: prop.position,
+                                nutrition: prop.nutrition,
+                                hazard_pain: prop.hazard_pain,
+                                radius: prop.radius,
+                                token_id: prop.token_id,
+                            })
+                            .map_err(Error::request)?;
+                        resolver.insert(prop.label.clone(), id);
+                        resolver.insert(format!("entity_{}", id.raw()), id);
+                    }
+                    for utterance in utterances {
+                        if !(1..=6).contains(&utterance.words.len()) {
+                            return Err(Error::request("scripted speech needs one to six tokens"));
+                        }
+                        utterance
+                            .source_position
+                            .validate()
+                            .map_err(Error::request)?;
+                        let tokens = utterance
+                            .words
+                            .iter()
+                            .map(|word| {
+                                lexicon
+                                    .get(word)
+                                    .copied()
+                                    .ok_or_else(|| Error::request(format!("unknown word {word:?}")))
+                            })
+                            .collect::<Result<_>>()?;
+                        scheduled.push(Utterance {
+                            spec: utterance.clone(),
+                            tokens,
+                        });
+                    }
+                }
+            }
+            if !room.alive() {
+                return Err(Error::request("cut actor is dead"));
+            }
+            for assertion in &spec.assertions {
+                assertion.validate(&resolver, &lexicon, navigation.is_some())?;
+            }
+            let cut = Self {
+                spec: spec.clone(),
+                room,
+                gpu,
+                resolver,
+                navigation,
+                scheduled,
+                teacher_free,
+                silence,
+                lexicon,
+            };
+            if pre_step_ticks == 0 {
+                cut.run().validate_teaching(true)?;
+            }
+            Ok(cut)
+        })();
+        result.map_err(|error: Error| error.room(&spec.room_id))
+    }
+
+    pub fn run(&self) -> RoomRun {
+        let mut run = RoomRun {
+            id: self.spec.room_id.clone(),
+            room: self.room.clone(),
+            gpu: self.gpu.clone(),
+            resolver: self.resolver.clone(),
+            assertions: self.spec.assertions.clone(),
+            navigation: self.navigation.clone(),
+            navigation_outcome: None,
+            scheduled: self.scheduled.clone(),
+            teacher_free: self.teacher_free,
+            silence: self.silence,
+            lexicon: self.lexicon.clone(),
+            cut_tick: self.room.world.tick().raw(),
+            records: Vec::new(),
+            activations: Vec::new(),
+            utterances: Vec::new(),
+            seen_speech: self
+                .room
+                .world
+                .audible_utterances()
+                .iter()
+                .map(|u| u.utterance_id.raw())
+                .collect(),
+            initial_distances: BTreeMap::new(),
+            minimum_distances: BTreeMap::new(),
+            food: BTreeMap::new(),
+            ownership: BTreeMap::new(),
+        };
+        for object in self.room.world.object_snapshots() {
+            if object.kind == WorldObjectKind::Food {
+                run.food.insert(
+                    object.id.raw(),
+                    (
+                        object.label,
+                        FoundationFoodOutcome::new(self.room.actor, object.id),
+                    ),
+                );
+            }
+        }
+        run.observe_distances();
+        run.initial_distances = run.minimum_distances.clone();
+        run
+    }
+
+    pub fn install_cut_policy(
+        &mut self,
+        policy: &Policy,
+        gpu: Arc<GpuTypedCutSnapshot>,
+    ) -> Result<()> {
+        self.room
+            .install_policy(&policy.inputs, &policy.phenotype)
+            .map_err(|error| Error::request(error).room(&self.spec.room_id))?;
+        self.gpu = gpu;
+        Ok(())
+    }
+
+    pub fn commit_cut(&mut self, run: RoomRun, gpu: Arc<GpuTypedCutSnapshot>) {
+        self.room = run.room;
+        self.gpu = gpu;
+        self.navigation = run.navigation;
+    }
+}
+
+struct DecisionRecord {
+    tick: u64,
+    candidates: Vec<(u32, Option<WorldEntityId>)>,
+    logits: Vec<f32>,
+    representative: u16,
+    motors: [u16; 6],
+    representative_mask: u32,
+    motor_masks: [u32; 6],
+}
+
+#[derive(Debug, Serialize)]
+struct DecisionTrace {
+    decision_index: usize,
+    world_tick: DecimalU64,
+    representative_index: u16,
+    motor_indices: [u16; 6],
+    selected_action_id: u32,
+    selected_target_entity_id: Option<DecimalU64>,
+    representative_mask: u32,
+    motor_masks: [u32; 6],
+    logits: Vec<Option<f32>>,
+}
+
+#[derive(Debug, Serialize)]
+struct CreatureUtterance {
+    utterance_id: DecimalU64,
+    world_tick: DecimalU64,
+    token_ids: Vec<u32>,
+    words: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct FoodOutcome {
+    target_label: String,
+    target_entity_id: DecimalU64,
+    explicit_grab_acquisition_events: usize,
+    ordinary_acquisition_events: usize,
+    consumption_events: usize,
+    nourished_meal_events: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct NavigationOutcome {
+    kind: navigation::TaskKind,
+    actor_position: Vec3f,
+    target_position: Vec3f,
+    distance: f32,
+    goal_distance: f32,
+    minimum_distance: f32,
+    path_length: f32,
+    captured: bool,
+    native_target_consumed: bool,
+    traversed: bool,
+    maze_gates_completed: u8,
+    maze_route_invalid: bool,
+    tick: DecimalU64,
+    elapsed_ticks: DecimalU64,
+    target_entity_id: DecimalU64,
+    held_ticks: DecimalU64,
+    longest_held_ticks: DecimalU64,
+    release_count: DecimalU64,
+    first_capture_tick: Option<DecimalU64>,
+    first_meal_tick: Option<DecimalU64>,
+    first_traversal_tick: Option<DecimalU64>,
+    consumption_events: usize,
+    nourished_meal_events: usize,
+}
+impl From<navigation::TaskObservation> for NavigationOutcome {
+    fn from(value: navigation::TaskObservation) -> Self {
+        Self {
+            kind: value.kind,
+            actor_position: value.actor_position,
+            target_position: value.target_position,
+            distance: value.distance,
+            goal_distance: value.goal_distance,
+            minimum_distance: value.minimum_distance,
+            path_length: value.path_length,
+            captured: value.captured,
+            native_target_consumed: value.native_target_consumed,
+            traversed: value.traversed,
+            maze_gates_completed: value.maze_gates_completed,
+            maze_route_invalid: value.maze_route_invalid,
+            tick: DecimalU64(value.tick.raw()),
+            elapsed_ticks: DecimalU64(value.elapsed_ticks),
+            target_entity_id: DecimalU64(value.target.raw()),
+            held_ticks: DecimalU64(value.held_ticks),
+            longest_held_ticks: DecimalU64(value.longest_held_ticks),
+            release_count: DecimalU64(value.release_count),
+            first_capture_tick: value.first_capture_tick.map(|tick| DecimalU64(tick.raw())),
+            first_meal_tick: value.first_meal_tick.map(|tick| DecimalU64(tick.raw())),
+            first_traversal_tick: value
+                .first_traversal_tick
+                .map(|tick| DecimalU64(tick.raw())),
+            consumption_events: value.food_outcome.consumption_events,
+            nourished_meal_events: value.food_outcome.nourished_meal_events,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct AssertionOutcome {
+    index: usize,
+    kind: &'static str,
+    passed: bool,
+    margin_status: Option<&'static str>,
+    margin: Option<f64>,
+    detail: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RoomEvaluationOutcome {
+    room_id: String,
+    pub passed: bool,
+    alive_at_end: bool,
+    decisions_executed: usize,
+    world_ticks_executed: usize,
+    final_world_tick: DecimalU64,
+    assertions: Vec<AssertionOutcome>,
+    min_target_distances: BTreeMap<String, f32>,
+    food_outcomes: Vec<FoodOutcome>,
+    navigation_outcome: Option<NavigationOutcome>,
+    creature_utterances: Vec<CreatureUtterance>,
+    decision_traces: Option<Vec<DecisionTrace>>,
+    activations: Option<Vec<super::ActivationTrace>>,
+}
+
+pub(super) struct RoomRun {
+    pub id: String,
+    pub room: WorkbenchRoom,
+    pub gpu: Arc<GpuTypedCutSnapshot>,
+    resolver: RoomTargetResolver,
+    assertions: Vec<ScenarioAssertion>,
+    navigation: Option<navigation::TaskState>,
+    navigation_outcome: Option<navigation::TaskObservation>,
+    scheduled: Vec<Utterance>,
+    teacher_free: bool,
+    silence: bool,
+    lexicon: BTreeMap<String, LanguageTokenId>,
+    cut_tick: u64,
+    records: Vec<DecisionRecord>,
+    activations: Vec<super::ActivationTrace>,
+    seen_speech: BTreeSet<u64>,
+    utterances: Vec<(usize, CreatureUtterance)>,
+    initial_distances: BTreeMap<String, f32>,
+    minimum_distances: BTreeMap<String, f32>,
+    food: BTreeMap<u64, (String, FoundationFoodOutcome)>,
+    ownership: BTreeMap<u64, Option<FoodOwnershipSnapshot>>,
+}
+
+impl RoomRun {
+    pub fn validate_teaching(&self, at_cut: bool) -> Result<()> {
+        let world = &self.room.world;
+        let speech = world.audible_utterances();
+        if self.teacher_free
+            && (world
+                .object_snapshots()
+                .iter()
+                .any(|o| o.teacher_channel.is_some())
+                || speech
+                    .iter()
+                    .any(|u| u.source_kind == UtteranceSourceKind::Teacher))
+        {
+            return Err(Error::request("teacher-free room contains a teacher cue").room(&self.id));
+        }
+        if self.silence
+            && at_cut
+            && (speech
+                .iter()
+                .any(|u| u.source_kind == UtteranceSourceKind::Player)
+                || self.room.has_heard_tokens().map_err(Error::request)?)
+        {
+            return Err(Error::request("true-silence cut contains heard tokens").room(&self.id));
+        }
+        Ok(())
+    }
+
+    pub fn before_tick(&mut self, emit: bool) -> Result<()> {
+        let tick = self.room.world.tick().raw();
+        if emit {
+            for utterance in &self.scheduled {
+                if self
+                    .cut_tick
+                    .checked_add(u64::from(utterance.spec.offset_ticks))
+                    == Some(tick)
+                {
+                    self.room
+                        .world
+                        .emit_player_tokens(
+                            utterance.spec.addressee_organism.then_some(self.room.actor),
+                            utterance.spec.source_position,
+                            utterance.tokens.clone(),
+                        )
+                        .map_err(|e| Error::request(e).room(&self.id))?;
+                }
+            }
+            self.validate_teaching(false)?;
+        }
+        self.ownership = self
+            .food
+            .keys()
+            .map(|&id| (id, ownership(&self.room.world, WorldEntityId(id))))
+            .collect();
+        Ok(())
+    }
+
+    pub fn after_tick(&mut self, evidence: DecisionEvidenceRow) -> Result<()> {
+        let world = &mut self.room.world;
+        let outcome_tick = world.tick();
+        for (&id, (_, food)) in &mut self.food {
+            food.observe(
+                FoodOutcomeObservation {
+                    organism: self.room.actor,
+                    target: WorldEntityId(id),
+                    decision_tick: Tick(evidence.tick),
+                    outcome_tick,
+                    before: self.ownership[&id],
+                    after: ownership(world, WorldEntityId(id)),
+                },
+                &evidence.patch,
+            );
+        }
+        if let Some(state) = &mut self.navigation {
+            if self.room.alive() {
+                self.navigation_outcome = Some(
+                    navigation::advance_after_actual_tick(
+                        &mut self.room.world,
+                        self.room.actor,
+                        state,
+                        Some(&evidence.patch),
+                    )
+                    .map_err(|error| Error::request(error).room(&self.id))?,
+                );
+            }
+        }
+        for u in self.room.world.audible_utterances() {
+            if u.source_kind == UtteranceSourceKind::Creature
+                && self.seen_speech.insert(u.utterance_id.raw())
+            {
+                let token_ids = u
+                    .tokens
+                    .iter()
+                    .map(|token| u32::from(token.raw()))
+                    .collect();
+                let words = u
+                    .tokens
+                    .iter()
+                    .map(|token| {
+                        self.lexicon
+                            .iter()
+                            .find(|(_, v)| *v == token)
+                            .map_or(String::new(), |(word, _)| word.clone())
+                    })
+                    .collect();
+                self.utterances.push((
+                    self.records.len(),
+                    CreatureUtterance {
+                        utterance_id: DecimalU64(u.utterance_id.raw()),
+                        world_tick: DecimalU64(u.emitted_tick.raw()),
+                        token_ids,
+                        words,
+                    },
+                ));
+            }
+        }
+        self.observe_distances();
+        if let Some(activation) = evidence.activation {
+            self.activations.push(super::ActivationTrace {
+                decision_index: self.records.len(),
+                world_tick: DecimalU64(evidence.tick),
+                active_activation_side: activation.active_side,
+                active_weight_bank: activation.weight_bank,
+                active_weight_generation: DecimalU64(activation.weight_generation),
+                transport_dispatch_generation: DecimalU64(activation.dispatch_generation),
+                activations: activation.values,
+            });
+        }
+        let b = evidence.behavior;
+        self.records.push(DecisionRecord {
+            tick: evidence.tick,
+            candidates: evidence
+                .candidates
+                .iter()
+                .map(|c| (c.action_id.raw(), c.target.entity))
+                .collect(),
+            logits: b.logits,
+            representative: b.representative_index,
+            motors: b.motor_indices,
+            representative_mask: b.representative_mask,
+            motor_masks: b.motor_masks,
+        });
+        Ok(())
+    }
+
+    fn observe_distances(&mut self) {
+        let world = &self.room.world;
+        let Some(actor) = world
+            .organism_registry()
+            .get(self.room.actor)
+            .and_then(|r| world.entity(r.world_entity_id()))
+        else {
+            return;
+        };
+        for (label, ids) in &self.resolver.labels {
+            if ids.len() == 1 {
+                if let Some(object) = ids.first().and_then(|id| world.entity(WorldEntityId(*id))) {
+                    let distance = (actor.position.x - object.position.x)
+                        .hypot(actor.position.z - object.position.z);
+                    self.minimum_distances
+                        .entry(label.clone())
+                        .and_modify(|d| *d = d.min(distance))
+                        .or_insert(distance);
+                }
+            }
+        }
+    }
+
+    pub fn outcome(
+        self,
+        include_traces: bool,
+        include_activations: bool,
+    ) -> Result<RoomEvaluationOutcome> {
+        let assertions = self
+            .assertions
+            .iter()
+            .enumerate()
+            .map(|(index, assertion)| assertion.evaluate(index, &self))
+            .collect::<Result<Vec<_>>>()?;
+        let decision_traces = include_traces.then(|| {
+            self.records
+                .iter()
+                .enumerate()
+                .map(|(index, record)| {
+                    let (action, target) = record.candidates[usize::from(record.representative)];
+                    DecisionTrace {
+                        decision_index: index,
+                        world_tick: DecimalU64(record.tick),
+                        representative_index: record.representative,
+                        motor_indices: record.motors,
+                        selected_action_id: action,
+                        selected_target_entity_id: target.map(|v| DecimalU64(v.raw())),
+                        representative_mask: record.representative_mask,
+                        motor_masks: record.motor_masks,
+                        logits: record
+                            .logits
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &logit)| {
+                                (record.representative_mask & (1 << i) != 0 && logit.is_finite())
+                                    .then_some(logit)
+                            })
+                            .collect(),
+                    }
+                })
+                .collect()
+        });
+        let alive = self.room.alive();
+        let final_tick = self.room.world.tick().raw();
+        Ok(RoomEvaluationOutcome {
+            room_id: self.id,
+            passed: assertions.iter().all(|v| v.passed),
+            alive_at_end: alive,
+            decisions_executed: self.records.len(),
+            world_ticks_executed: self.records.len(),
+            final_world_tick: DecimalU64(final_tick),
+            assertions,
+            min_target_distances: self.minimum_distances,
+            food_outcomes: self
+                .food
+                .into_iter()
+                .map(|(id, (label, food))| FoodOutcome {
+                    target_entity_id: DecimalU64(id),
+                    target_label: label,
+                    explicit_grab_acquisition_events: food.explicit_grab_acquisition_events,
+                    ordinary_acquisition_events: food.ordinary_acquisition_events,
+                    consumption_events: food.consumption_events,
+                    nourished_meal_events: food.nourished_meal_events,
+                })
+                .collect(),
+            navigation_outcome: self.navigation_outcome.map(NavigationOutcome::from),
+            creature_utterances: self.utterances.into_iter().map(|(_, u)| u).collect(),
+            decision_traces,
+            activations: include_activations.then_some(self.activations),
+        })
+    }
+}
+
+impl ScenarioAssertion {
+    fn validate(
+        &self,
+        r: &RoomTargetResolver,
+        lexicon: &BTreeMap<String, LanguageTokenId>,
+        navigation: bool,
+    ) -> Result<()> {
+        use ScenarioAssertion::*;
+        let (target, channel, within) = match self {
+            RequireRepresentativeAction {
+                target_label,
+                within_decisions,
+                ..
+            }
+            | ForbidRepresentativeAction {
+                target_label,
+                within_decisions,
+                ..
+            } => (target_label.as_deref(), None, Some(*within_decisions)),
+            RequireMotorChannelAction {
+                channel,
+                target_label,
+                within_decisions,
+                ..
+            }
+            | ForbidMotorChannelAction {
+                channel,
+                target_label,
+                within_decisions,
+                ..
+            } => (
+                target_label.as_deref(),
+                Some(*channel),
+                Some(*within_decisions),
+            ),
+            RequireMinLogitMargin {
+                mask,
+                min_margin,
+                preferred_target_label,
+                ..
+            } => {
+                if !min_margin.is_finite() {
+                    return Err(Error::request("margin must be finite"));
+                }
+                (
+                    preferred_target_label.as_deref(),
+                    match mask {
+                        MarginMask::Representative => None,
+                        MarginMask::MotorChannel { channel } => Some(*channel),
+                    },
+                    None,
+                )
+            }
+            RequireApproachTarget {
+                target_label,
+                min_distance_reduction,
+            } => {
+                if !min_distance_reduction.is_finite() || *min_distance_reduction < 0.0 {
+                    return Err(Error::request("invalid distance reduction"));
+                }
+                (Some(target_label.as_str()), None, None)
+            }
+            RequireFoodConsumed {
+                target_label,
+                min_meals,
+            } => {
+                if *min_meals == 0 {
+                    return Err(Error::request("meal threshold must be positive"));
+                }
+                (target_label.as_deref(), None, None)
+            }
+            RequireSpokenWord {
+                word,
+                within_decisions,
+            } => {
+                if !lexicon.contains_key(word) {
+                    return Err(Error::request(format!("unknown word {word:?}")));
+                }
+                (None, None, Some(*within_decisions))
+            }
+            ForbidCreatureSpeech { within_decisions } => (None, None, Some(*within_decisions)),
+            RequireNavigationCaptured | RequireNavigationTraversed if !navigation => {
+                return Err(Error::request(
+                    "navigation assertion needs a navigation task",
+                ))
+            }
+            _ => (None, None, None),
+        };
+        if channel.is_some_and(|v| v >= 6) || within == Some(0) {
+            return Err(Error::request("invalid channel or decision window"));
+        }
+        if let Some(label) = target {
+            r.resolve(label)?;
+        }
+        Ok(())
+    }
+
+    fn evaluate(&self, index: usize, run: &RoomRun) -> Result<AssertionOutcome> {
+        use ScenarioAssertion::*;
+        let action =
+            |id: u32, target: &Option<String>, within: usize, ch: Option<u8>| -> Result<bool> {
+                let target = run.resolver.optional(target)?;
+                Ok(run.records.iter().take(within).any(|row| {
+                    let selected = ch.map_or(row.representative, |channel| {
+                        row.motors[usize::from(channel)]
+                    });
+                    row.candidates.get(usize::from(selected)).is_some_and(
+                        |(candidate_id, entity)| {
+                            *candidate_id == id && target.is_none_or(|t| Some(t) == *entity)
+                        },
+                    )
+                }))
+            };
+        let mut margin = None;
+        let mut margin_status = None;
+        let (kind, passed) = match self {
+            RequireRepresentativeAction {
+                action_id,
+                target_label,
+                within_decisions,
+            } => (
+                "require_representative_action",
+                action(*action_id, target_label, *within_decisions, None)?,
+            ),
+            ForbidRepresentativeAction {
+                action_id,
+                target_label,
+                within_decisions,
+            } => (
+                "forbid_representative_action",
+                !action(*action_id, target_label, *within_decisions, None)?,
+            ),
+            RequireMotorChannelAction {
+                channel,
+                action_id,
+                target_label,
+                within_decisions,
+            } => (
+                "require_motor_channel_action",
+                action(*action_id, target_label, *within_decisions, Some(*channel))?,
+            ),
+            ForbidMotorChannelAction {
+                channel,
+                action_id,
+                target_label,
+                within_decisions,
+            } => (
+                "forbid_motor_channel_action",
+                !action(*action_id, target_label, *within_decisions, Some(*channel))?,
+            ),
+            RequireMinLogitMargin {
+                mask,
+                preferred_action_id,
+                preferred_target_label,
+                min_margin,
+                at_decision,
+            } => {
+                let target = run.resolver.optional(preferred_target_label)?;
+                let status = if let Some(row) = run.records.get(*at_decision) {
+                    let mask = match mask {
+                        MarginMask::Representative => row.representative_mask,
+                        MarginMask::MotorChannel { channel } => {
+                            row.motor_masks[usize::from(*channel)]
+                        }
+                    };
+                    let (mut preferred, mut competitor) = (None::<f32>, None::<f32>);
+                    for (i, (&logit, (id, entity))) in
+                        row.logits.iter().zip(&row.candidates).enumerate()
+                    {
+                        if !logit.is_finite() || mask & (1 << i) == 0 {
+                            continue;
+                        }
+                        let entry = if id == preferred_action_id
+                            && target.is_none_or(|t| Some(t) == *entity)
+                        {
+                            &mut preferred
+                        } else {
+                            &mut competitor
+                        };
+                        if entry.is_none_or(|v| logit.total_cmp(&v).is_gt()) {
+                            *entry = Some(logit);
+                        }
+                    }
+                    match (preferred, competitor) {
+                        (Some(p), Some(c)) => {
+                            let difference = f64::from(p) - f64::from(c);
+                            margin = Some(difference);
+                            if difference >= f64::from(*min_margin) {
+                                "passed"
+                            } else {
+                                "below_margin"
+                            }
+                        }
+                        (None, Some(_)) => "missing_preferred",
+                        (Some(_), None) => "missing_competitor",
+                        (None, None) => "both_missing",
+                    }
+                } else {
+                    "decision_not_reached"
+                };
+                margin_status = Some(status);
+                ("require_min_logit_margin", status == "passed")
+            }
+            RequireApproachTarget {
+                target_label,
+                min_distance_reduction,
+            } => (
+                "require_approach_target",
+                run.initial_distances
+                    .get(target_label)
+                    .zip(run.minimum_distances.get(target_label))
+                    .is_some_and(|(a, b)| a - b >= *min_distance_reduction),
+            ),
+            RequireFoodConsumed {
+                target_label,
+                min_meals,
+            } => {
+                let target = run.resolver.optional(target_label)?;
+                (
+                    "require_food_consumed",
+                    run.food
+                        .iter()
+                        .filter(|(id, _)| target.is_none_or(|t| t.raw() == **id))
+                        .map(|(_, (_, m))| m.nourished_meal_events)
+                        .sum::<usize>()
+                        >= *min_meals as usize,
+                )
+            }
+            RequireSpokenWord {
+                word,
+                within_decisions,
+            } => (
+                "require_spoken_word",
+                run.utterances.iter().any(|(index, u)| {
+                    *index < *within_decisions
+                        && u.token_ids.contains(&u32::from(run.lexicon[word].raw()))
+                }),
+            ),
+            ForbidCreatureSpeech { within_decisions } => (
+                "forbid_creature_speech",
+                run.utterances.iter().all(|(i, _)| i >= within_decisions),
+            ),
+            RequireNavigationCaptured => (
+                "require_navigation_captured",
+                run.navigation_outcome.as_ref().is_some_and(|n| n.captured),
+            ),
+            RequireNavigationTraversed => (
+                "require_navigation_traversed",
+                run.navigation_outcome.as_ref().is_some_and(|n| n.traversed),
+            ),
+            RequireAliveAtEnd => ("require_alive_at_end", run.room.alive()),
+        };
+        Ok(AssertionOutcome {
+            index,
+            kind,
+            passed,
+            margin_status,
+            margin,
+            detail: if passed { "met" } else { "unmet" },
+        })
+    }
+}

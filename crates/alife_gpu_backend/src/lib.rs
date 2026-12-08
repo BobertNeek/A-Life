@@ -42,3 +42,11 @@ pub use runtime::{
     probe_local_wgpu_runtime_for_graphics_backend, required_storage_buffers, GpuRuntimeBackendKind,
     GpuRuntimeHardwareProbe, P29_RUNTIME_SCHEMA_VERSION,
 };
+
+#[cfg(feature = "hot-weight-workbench")]
+pub use closed_loop_runtime::{
+    validate_activity_restore_device_free, GpuSameSlotHotSnapshot, GpuTypedCutSnapshot,
+    PreselectedGpuAdapter, SnapshotCacheBacking, WorkbenchActivation, WorkbenchAdapterSelector,
+    WorkbenchGpuError, WorkbenchOutcomeBinding, WorkbenchPlasticity, WorkbenchPressureControl,
+    WorkbenchRowToken, WorkbenchSubmissionTelemetry, WorkbenchTickInput,
+};

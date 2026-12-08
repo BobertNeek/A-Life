@@ -19,6 +19,7 @@ impl GpuClosedLoopBackend {
         handle: GpuBrainHandle,
         transition: &N2048LivePolicyTransition,
     ) -> Result<GpuLivePolicyInstallReceipt, ScaffoldContractError> {
+        self.require_production()?;
         self.ensure_ready()?;
         self.validate_handle_backend(handle)?;
         if self.sleep_jobs.values().any(|job| job.handle == handle) {

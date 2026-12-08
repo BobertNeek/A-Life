@@ -32,13 +32,14 @@ impl GpuClosedLoopBackend {
         }
         let mut seen_handles = BTreeSet::new();
         let mut seen_organisms = BTreeSet::new();
+        let require_unique_organisms = self.require_production().is_ok();
         let mut grouped = BTreeMap::<(u16, usize), Vec<usize>>::new();
         for (index, input) in batch.iter().enumerate() {
             let handle = input.handle;
             let frame = input.frame;
             self.validate_handle_backend(handle)?;
             if !seen_handles.insert((handle.class_id.raw(), handle.slot, handle.generation))
-                || !seen_organisms.insert(handle.organism_id.0)
+                || (require_unique_organisms && !seen_organisms.insert(handle.organism_id.0))
             {
                 return Err(ScaffoldContractError::BrainOwnershipMismatch);
             }
@@ -169,6 +170,8 @@ impl GpuClosedLoopBackend {
                         resident,
                         &self.admission,
                         &self.runtime_budget,
+                        #[cfg(feature = "hot-weight-workbench")]
+                        self.workbench_pressure,
                     )?,
                 };
                 let capacity = capacity_for_gpu_class(handle.class_id)?;

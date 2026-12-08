@@ -23,6 +23,7 @@ mod n512_founder_projection;
 mod persistent_address;
 mod record;
 mod topology_compile;
+mod weight_edits;
 
 pub use crate::evidence_digest::PhenotypeEvidenceManifest;
 pub use budgets::{CompiledBudgets, GlobalPhenotypeBudgetReceipt, RouteBudgetReceipt};
@@ -58,3 +59,9 @@ pub use record::{BrainPhenotype, CognitiveArchitecturePlan};
 /// Stable content hash of one compiled brain phenotype.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PhenotypeHash(pub [u64; 4]);
+
+pub use weight_edits::{
+    validate_n2048_weight_edits, weights_bits_equal, CandidateActionFamilyDto, DecoderHeadDto,
+    LobeKindDto, ProjectionTypeDto, SignPolicyDto, SynapseAddressInfo, SynapseKindDto,
+    SynapseWeightEdit, WeightEditGuardrails, WeightEditScope, WeightEditValidationError,
+};

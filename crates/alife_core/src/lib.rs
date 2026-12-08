@@ -181,7 +181,8 @@ pub use experience::{
     HeuristicDecisionEvidence, HeuristicPreActionEvidence, JointPhysicalOutcome,
     MeasuredPhysiologyTransition, MemoryExpectancySnapshot, MemoryHint, NeuralDecisionEvidence,
     PhysicalActionOutcome, PhysicalContactKind, PostActionOutcome, PreActionBrainEvidence,
-    PreActionSnapshot, TeacherFeedbackObservation, V11_EXPERIENCE_ABI_VERSION,
+    PreActionSnapshot, TeacherFeedbackObservation, WorkbenchDecisionRowSeal,
+    V11_EXPERIENCE_ABI_VERSION,
 };
 pub use foundation::{
     FoundationAbiBinding, FoundationCompatibilityFamilyId, FoundationId, FoundationLayoutId,
@@ -300,6 +301,11 @@ pub use perception::{
     PerceptionContextBlock, PerceptionContextDigest, PerceptionContextKind, PerceptionFrame,
     PerceptionFrameDigest, PerceptionFrameDraft, PolicyBackend, SensorProfile,
     CANDIDATE_FEATURE_COUNT, MAX_ACTION_CANDIDATES,
+};
+pub use phenotype::{
+    validate_n2048_weight_edits, weights_bits_equal, CandidateActionFamilyDto, DecoderHeadDto,
+    LobeKindDto, ProjectionTypeDto, SignPolicyDto, SynapseAddressInfo, SynapseKindDto,
+    SynapseWeightEdit, WeightEditGuardrails, WeightEditScope, WeightEditValidationError,
 };
 pub use phenotype::{
     validate_weight_only_policy_successor, AuxiliaryDecoderPlan, BrainCapacityClass,
