@@ -4,6 +4,26 @@
 mod live_tick_worker;
 
 #[cfg(feature = "gpu-runtime")]
+pub(crate) use live_tick_worker::run_command as run_authoritative_command;
+
+#[cfg(all(feature = "gpu-runtime", feature = "gpu-tests"))]
+#[doc(hidden)]
+pub fn enable_authoritative_worker_for_test(app: &mut bevy::prelude::App) {
+    live_tick_worker::install(app);
+}
+
+#[cfg(all(feature = "gpu-runtime", feature = "gpu-tests"))]
+#[doc(hidden)]
+pub fn authoritative_persistence_diagnostics_for_test(app: &bevy::prelude::App) -> String {
+    let world = app.world();
+    let schedule = world.resource::<ProductionGpuBrainTickScheduleResource>();
+    let diagnostics = world
+        .get_non_send_resource::<ProductionGpuBrainRuntimeResource>()
+        .map(|owner| owner.runtime.persistence_shutdown_diagnostics())
+        .unwrap_or_else(|| "runtime in authoritative worker".into());
+    format!("paused={}, failed={}, {diagnostics}", schedule.is_paused(), schedule.failed)
+}
+#[cfg(feature = "gpu-runtime")]
 pub(crate) use live_tick_worker::LastCommittedIslandClimate;
 
 #[cfg(feature = "gpu-runtime")]
@@ -733,7 +753,15 @@ fn tick_production_gpu_brain(
 
     // Pausing stops simulation time, not the asynchronous publication of a
     // checkpoint already requested by Save (or an in-flight sleep journal).
-    if schedule.is_paused() {
+    if schedule.is_paused() && !runtime.runtime.persistence_terminal_for_shutdown() {
+        if !schedule.step_pending {
+            if let Some(worker) = worker.as_mut().filter(|worker| worker.dispatch_enabled) {
+                worker.elapsed = 0.;
+                schedule.animation_speed = 0.;
+                worker.queued = Some(live_tick_worker::PendingWork::Persistence);
+                return;
+            }
+        }
         if let Err(error) = runtime.runtime.poll_persistence_for_shutdown() {
             schedule.failed = true;
             mark_production_gpu_authority_unavailable(&mut authority, error.to_string());
@@ -799,9 +827,9 @@ fn tick_production_gpu_brain(
     if ticks_to_run == 1 && rate == Some(1) && !consume_step {
         if let Some(worker) = desktop {
             schedule.scheduler_attempts = schedule.scheduler_attempts.saturating_add(1);
-            worker.queued = Some(live_tick_worker::TickAttempt {
+            worker.queued = Some(live_tick_worker::PendingWork::Tick(live_tick_worker::TickAttempt {
                 step: false, paced: true, unspent: 1,
-            });
+            }));
             return;
         }
     }

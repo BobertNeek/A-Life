@@ -628,7 +628,7 @@ fn mount_new(panel: &mut ChildrenSpawner<'_>, controls: &mut Controls, shelf: &S
             row,
             Action::Sanctuary(Control::Shuffle),
             "Randomize",
-            "⚄",
+            "Roll",
             false,
         );
     });
@@ -1140,25 +1140,28 @@ pub(crate) fn promote_breed(
 ) -> Result<(), String> {
     let ux = world.resource::<Fvr05ProductionUxStateResource>();
     let root = breeds_directory(ux);
-    let mut live = world
-        .get_non_send_resource_mut::<ProductionGpuBrainRuntimeResource>()
-        .ok_or("GPU runtime unavailable")?;
-    let (id, source) = if let Some((id, digest)) = archived {
-        (id, Some(digest))
-    } else {
-        (
-            breed_eligible(&live.runtime, stable).ok_or("Individual is ineligible")?,
-            None,
-        )
-    };
-    let token = stamp();
-    fs::create_dir_all(&root).map_err(|error| error.to_string())?;
-    if !is_plain_directory(&root) {
-        return Err("Breed catalog is unavailable".into());
-    }
-    let pending = root.join(format!(".pending-{token}"));
-    fs::create_dir(&pending).map_err(|error| error.to_string())?;
-    crate::founder_promotion::promote(&mut live.runtime, id, name, &pending, source)
-        .map_err(|error| error.to_string())?;
-    fs::rename(pending, root.join(format!("breed-{token}"))).map_err(|error| error.to_string())
+    let name = name.to_owned();
+    crate::bevy_shell::run_authoritative_command(world, move |runtime| {
+        let invalid = |message: &str| GameAppShellError::InvalidProductionFrontend {
+            message: message.into(),
+        };
+        let (id, source) = if let Some((id, digest)) = archived {
+            (id, Some(digest))
+        } else {
+            (
+                breed_eligible(runtime, stable).ok_or_else(|| invalid("Individual is ineligible"))?,
+                None,
+            )
+        };
+        let token = stamp();
+        fs::create_dir_all(&root)?;
+        if !is_plain_directory(&root) {
+            return Err(invalid("Breed catalog is unavailable"));
+        }
+        let pending = root.join(format!(".pending-{token}"));
+        fs::create_dir(&pending)?;
+        crate::founder_promotion::promote(runtime, id, &name, &pending, source)?;
+        fs::rename(pending, root.join(format!("breed-{token}")))?;
+        Ok(())
+    }).map_err(|error| error.to_string())
 }

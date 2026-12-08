@@ -2023,27 +2023,16 @@ fn run_exact_population_checkpoint_finalize_worker(
                             destination: request.destination.clone(),
                             checkpoint_tick: durability.published.save.world.tick,
                         };
-                        let manual_result = (|| {
-                            GpuDurableSaveManifest::publish_snapshot(
-                                &request.destination,
-                                durability.store.root(),
-                                &durability.published.save,
-                            )?;
-                            let (_, manual_published) = GpuDurableSaveManifest::open_loaded(
-                                &request.destination,
-                                durability.store.root(),
-                            )?;
-                            if manual_published.save != durability.published.save {
-                                return Err(GameAppShellError::InvalidProductionFrontend {
-                                        message: "manual checkpoint reload differs from the exact worker generation"
-                                            .to_string(),
-                                    });
-                            }
-                            Ok(())
-                        })();
+                        // Publication returns the reopened generation after checking its save
+                        // and journal against the immutable replacement.
+                        let manual_result = GpuDurableSaveManifest::publish_snapshot(
+                            &request.destination,
+                            durability.store.root(),
+                            &durability.published.save,
+                        );
                         match manual_result {
-                            Ok(()) => (Ok(()), Some(completion)),
-                            Err(error) => (Err(error), None),
+                            Ok(_) => (Ok(()), Some(completion)),
+                            Err(error) => (Err(error.into()), None),
                         }
                     }
                     None => (Ok(()), None),
