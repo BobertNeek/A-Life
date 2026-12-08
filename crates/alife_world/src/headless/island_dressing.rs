@@ -352,7 +352,7 @@ impl HeadlessWorld {
             (RiverOtter, 8., -30.),
             (MeadowBunny, -239., -6.),
             (MeadowBunny, -247., -11.),
-            (BristleBoar, -202., -159.),
+            (BristleBoar, -215., -167.),
             (WildWaspHive, 18., -126.),
             (WildWaspHive, 233., -71.),
         ];
@@ -908,6 +908,14 @@ mod tests {
                 .count(),
             9
         );
+        let boar = snapshot
+            .wildlife
+            .iter()
+            .find(|animal| animal.kind == WildlifeKind::BristleBoar)
+            .unwrap();
+        assert!(world.objects.values().all(|object| {
+            object.kind != WorldObjectKind::Obstacle || distance(object.position, boar.home) > 8.
+        }));
         let nest = snapshot
             .care
             .iter()

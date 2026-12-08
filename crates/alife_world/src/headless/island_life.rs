@@ -29,6 +29,10 @@ mod tests {
 
     #[test]
     fn fourteen_foods_and_every_spoilage_stage_restore_and_regrow() {
+        // Island Life is hashed as JSON by the exact-world signature.
+        let pre_dressing = r#"{"foods":{},"bodies":{}}"#;
+        let legacy: IslandLife = serde_json::from_str(pre_dressing).unwrap();
+        assert_eq!(serde_json::to_string(&legacy).unwrap(), pre_dressing);
         let mut world = HeadlessWorld::new(715);
         world.enable_island_v2_for_new_game().unwrap();
         let native = world
@@ -246,7 +250,7 @@ pub struct IslandVitals {
 pub struct IslandLife {
     pub foods: BTreeMap<u64, IslandFood>,
     pub bodies: BTreeMap<u64, IslandVitals>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dressing: Option<super::island_dressing::IslandDressingState>,
 }
 
