@@ -192,7 +192,8 @@ impl GpuClosedLoopBackend {
                 pollster::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN))
             }
         } else {
-            WgpuDeviceFactory
+            #[cfg_attr(not(test), allow(clippy::unnecessary_filter_map))]
+            let hardware_adapters = WgpuDeviceFactory
                 .request_adapters()?
                 .into_iter()
                 .filter_map(|candidate| match candidate {
@@ -200,7 +201,8 @@ impl GpuClosedLoopBackend {
                     #[cfg(test)]
                     GpuAdapterCandidate::Software => None,
                 })
-                .collect()
+                .collect();
+            hardware_adapters
         };
         let features = required_device_features();
         let limits = required_device_limits();
