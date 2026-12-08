@@ -106,14 +106,14 @@ def features(d, b, lod, skull):
         bands = [27, 9, 5][lod] if not vertical else [11, 4, 2][lod]
         around = 5 if lod == 0 else 3
         grid, a = angle_grid(bands, around)
-        x = 0 * grid if vertical else (grid - 0.5) * 0.332
+        x = 0 * grid if vertical else (grid - 0.5) * 0.158
         y = (
-            1.431 + 0.046 * grid
+            1.444 + 0.035 * grid
             if vertical
-            else 1.431 + 0.027 * (x / 0.166) ** 2 - 0.003 * np.exp(-((x / 0.043) ** 2))
+            else 1.443 + 0.011 * (x / 0.079) ** 2 - 0.003 * np.cos(2 * np.pi * x / 0.13)
         )
         z = face(np.stack((x, y), -1)) + 0.0033
-        radius = (0.0028 if vertical else 0.0035) * (
+        radius = (0.0021 if vertical else 0.0050) * (
             0.07 + 0.93 * np.sin(grid * np.pi) ** 0.55
         )
         q = np.stack(
@@ -127,6 +127,96 @@ def features(d, b, lod, skull):
         c = np.stack((x, y, z), axis=-1)
         pieces.append(lathe("brow", 3, q, cyl(a, grid), 8, bands, around, q - c))
     return pieces
+
+
+def paw_details(parts, lod):
+    if lod == 2:
+        return []
+    out = []
+    for part in parts:
+        if part.tag not in ("arm", "leg"):
+            continue
+        hand = part.tag == "arm"
+        landmarks = (
+            (
+                (0.409, 0.547, 0.235),
+                (0.479, 0.528, 0.226),
+                (0.545, 0.531, 0.200),
+                (0.603, 0.582, 0.169),
+            )
+            if hand
+            else ((0.164, 0.040, 0.367), (0.231, 0.040, 0.380), (0.294, 0.040, 0.343))
+        )
+        tree = cKDTree(part.pos)
+        n, sectors = (4, 7) if not lod else (1, 4)
+        t, a = angle_grid(n, sectors)
+        for side in (-1, 1):
+            for landmark in landmarks:
+                k = tree.query(np.array(landmark) * [side, 1, 1])[1]
+                anchor = part.pos[k].copy()
+                anchor += [0, 0.009 if hand else 0.005, -0.003]
+                axis = np.stack(
+                    (
+                        0 * t,
+                        -0.027 * t if hand else -0.008 * t * t,
+                        0.013 * t if hand else 0.024 * t,
+                    ),
+                    -1,
+                )
+                radius = (0.0085 if hand else 0.0095) * (1 - t**1.45)
+                radial = np.stack(
+                    (
+                        np.cos(a),
+                        0.45 * np.sin(a) if hand else np.sin(a),
+                        np.sin(a) if hand else 0.15 * np.sin(a),
+                    ),
+                    -1,
+                )
+                q = anchor + axis + radius[:, :, None] * radial
+                sk = (
+                    np.tile(part.joints[k], (t.size, 1)),
+                    np.tile(part.weights[k], (t.size, 1)),
+                )
+                out.append(lathe("claw", 3, q, cyl(a, t), 0, n, sectors, radial, sk))
+            if lod:
+                continue
+            # Pads follow the palm and sole, inheriting the adjacent skin.
+            target = (
+                [side * 0.476, 0.625, 0.255] if hand else [side * 0.225, 0.010, 0.228]
+            )
+            k = tree.query(target)[1]
+            center = part.pos[k]
+            tangent = np.array([1.0, 0.0, 0.0])
+            normal = np.array([0.0, 0.0, 1.0]) if hand else np.array([0.0, -1.0, 0.0])
+            along = np.cross(normal, tangent)
+            radial = (
+                np.cos(a)[:, :, None] * tangent * 0.031
+                + np.sin(a)[:, :, None] * along * 0.038
+            )
+            q = (
+                center
+                + t[:, :, None] * radial
+                + (0.0038 - 0.005 * t**2)[:, :, None] * normal
+            )
+            q[:, :, 1] = np.maximum(q[:, :, 1], 0.005)
+            sk = (
+                np.tile(part.joints[k], (t.size, 1)),
+                np.tile(part.weights[k], (t.size, 1)),
+            )
+            out.append(
+                lathe(
+                    "pad",
+                    3,
+                    q,
+                    cyl(a, t),
+                    0,
+                    n,
+                    sectors,
+                    np.broadcast_to(normal, q.shape),
+                    sk,
+                )
+            )
+    return out
 
 
 def linear(rgb):
@@ -167,29 +257,38 @@ def furnishings(parts, lod, elder=False):
                 * smooth(1.25, 1.40, y)
             )
             crown = smooth(1.77, 1.95, y)
-            mask = 1.6 * cheek + 1.8 * crown * (1 - smooth(0.08, 0.23, z))
+            mask = 0.14 + 2.0 * cheek + 1.3 * crown
             mask *= 1 - smooth(0.20, 0.35, z) * (
-                1 - smooth(0.11, 0.19, np.hypot(np.abs(x) - 0.216, y - 1.607))
+                1 - smooth(0.11, 0.19, np.hypot(np.abs(x) - EYE_X, y - EYE_Y))
             )
-            count = [430, 3, 1][lod]
+            count = [1110, 5, 1][lod]
+            front_face = z > 0.08
+            orbit = ((np.abs(x) - EYE_X) / 0.205) ** 2 + ((y - EYE_Y) / 0.165) ** 2
+            mask[front_face & (orbit < 1.5)] = 0
+            mask[front_face & (np.abs(x) < 0.20) & (y < 1.84)] = 0
         elif key == "ear":
             radial = np.linalg.norm(part.uv[f].mean(1) - 0.5, axis=1)
-            mask = smooth(0.37, 0.46, radial)
-            count = [104, 2, 1][lod]
+            mask = smooth(0.30, 0.42, radial) + 0.41 * (1 - smooth(1.83, 1.903, y))
+            count = [242, 3, 1][lod]
         elif key == "earback":
             mask = 0.2 + smooth(
                 0.28, 0.45, np.linalg.norm(part.uv[f].mean(1) - 0.5, axis=1)
             )
-            count = [30, 0, 0][lod]
+            count = [57, 0, 0][lod]
         elif key == "tail":
             mask = 0.4 + 1.2 * smooth(0.65, 1.31, y)
-            count = [305, 3, 0][lod]
+            count = [895, 4, 1][lod]
         elif key == "body":
-            mask = 0.2 + 1.5 * smooth(0.85, 1.15, y) * (0.6 + smooth(0.03, 0.19, z))
-            count = [130, 2, 0][lod] if y.max() > 1.38 else [132, 1, 0][lod]
+            mask = 0.34 + 1.35 * smooth(0.46, 0.81, y) * (0.45 + smooth(0.03, 0.19, z))
+            count = [720, 4, 1][lod]
         else:
-            mask = smooth(0.10, 0.29, y)
-            count = [78, 0, 0][lod]
+            mask = smooth(0.69, 0.83, y) if key == "arm" else smooth(0.14, 0.32, y)
+            if key == "leg":
+                # The rear hock rests on the ground in the curled sleep pose.
+                # Keep the tight undercoat at this point of contact.
+                mask *= smooth(-0.035, 0.045, z)
+            count = [145, 1, 0][lod]
+        start_vertex = len(pos)
         nearby = cKDTree(centers)
         face_normals = unit(np.cross(v[f[:, 1]] - v[f[:, 0]], v[f[:, 2]] - v[f[:, 0]]))
         prob = area * mask
@@ -234,14 +333,20 @@ def furnishings(parts, lod, elder=False):
                 direction = (
                     np.array([0.22 + 1.1 * x, -0.18, -0.97])
                     if crown
-                    else np.array([np.sign(x) * 0.91, -0.57, -0.12])
+                    else np.array([np.sign(x) * 0.58, -0.82, -0.21])
                 )
-                length = rng.uniform(0.042, 0.081)
+                length = rng.uniform(0.041, 0.087)
             elif key.startswith("ear"):
-                direction = np.array([np.sign(x) * 0.83, 0.54, 0.11])
-                length = rng.uniform(0.025, 0.046)
-                if key == "ear":
-                    col = col * 0.35 + linear(np.array([238.0, 211.0, 180.0])) * 0.65
+                direction = np.array(
+                    [
+                        np.sign(x) * (0.36 if y < 1.905 else 0.69),
+                        (-0.85 if y < 1.905 else 0.65),
+                        0.29,
+                    ]
+                )
+                length = rng.uniform(0.028, 0.061)
+                if key == "ear" and (np.linalg.norm(uv - 0.5) > 0.32 or y < 1.907):
+                    col = 0.84 * col + 0.16 * linear(np.array([238.0, 224.0, 205.0]))
             elif key == "tail":
                 direction = np.array(
                     [
@@ -250,10 +355,10 @@ def furnishings(parts, lod, elder=False):
                         -0.21 + 0.26 * y,
                     ]
                 )
-                length = rng.uniform(0.063, 0.125)
+                length = rng.uniform(0.061, 0.120)
             else:
                 direction = np.array([x * (1.45 if key == "body" else 0.45), -1, -0.14])
-                length = rng.uniform(0.038, 0.080) * (
+                length = rng.uniform(0.043, 0.090) * (
                     1.24 if key == "body" and y > 1.05 else 1
                 )
             tangent = unit(direction - n * np.dot(direction, n))
@@ -261,7 +366,8 @@ def furnishings(parts, lod, elder=False):
                 continue
             across = unit(np.cross(n, tangent))
             bias = rng.uniform(-0.15, 0.15)
-            width = length * rng.uniform(0.095, 0.19)
+            width = length * rng.uniform(0.21, 0.33)
+            lift = rng.uniform(0.11, 0.26) * length
 
             def follow(distance, bend, t):
                 # Follow the base coat around its curvature. Keep the tip close to
@@ -271,29 +377,60 @@ def furnishings(parts, lod, elder=False):
                 ref = face_normals[nearest]
                 along = np.dot(guess - centers[nearest], ref)
                 push = np.clip(along, -0.007, 0.030) if np.dot(ref, n) > 0.30 else 0.0
-                return guess - ref * push + n * (-0.0025 + 0.0078 * t)
+                return guess - ref * push + n * (-0.002 + lift * t**1.25)
 
             base = len(pos)
-            slot = rng.integers(0, 4)
-            for t, spread in ((0, 0.70), (0.49, 1.0), (1, 0.69)):
+            value = coat[min(2047, int(raw[1] * 2048)), min(2047, int(raw[0] * 2048))]
+            chest = key == "body" and 0.45 < y < 1.31 and z > 0.09 and abs(x) < 0.24
+            slot = (
+                2
+                if chest
+                else 1
+                if (key.startswith("ear") or value.min() > 146)
+                else 0
+                if value[0] > value[2] * 1.35
+                else 3
+            )
+            root_dye = linear(
+                np.array(
+                    [
+                        [250.0, 235.0, 218.0],
+                        [255.0, 251.0, 241.0],
+                        [203.0, 191.0, 179.0],
+                        [246.0, 239.0, 228.0],
+                    ]
+                )[slot]
+            )
+            tint_start = np.clip(col / root_dye, 0, 1)
+            tint_tip = tint_start * rng.uniform(1.03, 1.21)
+            if key == "ear" and 0.30 < np.linalg.norm(uv - 0.5) < 0.46:
+                tint_tip = 0.58 * tint_tip + 0.42 * linear(
+                    np.array([235.0, 223.0, 208.0])
+                )
+            if chest:
+                frost = (
+                    np.exp(-((x / 0.145) ** 2))
+                    * smooth(0.49, 0.78, y)
+                    * (1 - smooth(1.13, 1.35, y))
+                )
+                silver = linear(
+                    np.array([181.0, 174.0, 158.0] if elder else [147.0, 132.0, 120.0])
+                )
+                tint_tip += (silver - tint_tip) * frost * rng.uniform(0.42, 0.98)
+            for t, spread in ((0, 0.68), (0.47, 1.0), (1, 0.73)):
                 cp = follow(length * t, bias * t * t * length, t)
-                for side in (-1.0, 0.0, 1.0):
-                    pos.append(
-                        cp
-                        + across * width * 0.5 * side * spread
-                        - n * length * 0.008 * side**2
-                    )
+                for side in (-1.0, 1.0):
+                    pos.append(cp + across * width * 0.5 * side * spread)
                     tex.append(
                         [
                             (slot % 2 + 0.50 + 0.47 * side) / 2,
                             (slot // 2 + 0.977 - 0.958 * t) / 2,
                         ]
                     )
-                    norm.append(unit(n + 0.035 * across * side))
                     joints.append(jj)
                     weights.append(ww)
-                    tint.append(np.minimum(1, col * (1.016 + 0.04 * t)))
-            if not lod and rng.random() < (0.48 if key.startswith("ear") else 0.22):
+                    tint.append(np.clip(tint_start + t * (tint_tip - tint_start), 0, 1))
+            if not lod and rng.random() < (0.15 if key.startswith("ear") else 0.045):
                 # Fine guard hairs bridge the broad underfur and the outer contour.
                 curl = rng.uniform(-0.19, 0.19)
                 length2 = length * rng.uniform(1.08, 1.27)
@@ -326,13 +463,41 @@ def furnishings(parts, lod, elder=False):
                         np.tile(colour, (8, 1)),
                     )
                 )
-            for k in (0, 1, 3, 4):
+            for k in (0, 2):
                 idx.extend(
                     (
-                        (base + k, base + k + 4, base + k + 1),
-                        (base + k, base + k + 3, base + k + 4),
+                        (base + k, base + k + 3, base + k + 1),
+                        (base + k, base + k + 2, base + k + 3),
                     )
                 )
+        # Transfer smooth skin normals to each card corner at its own location.
+        # Roots and long tips can lie on different triangles of a rounded cheek.
+        if len(pos) > start_vertex:
+            points = np.asarray(pos[start_vertex:])
+            candidates = f[nearby.query(points, k=min(6, len(f)))[1]]
+            triangles = v[candidates]
+            a = triangles[:, :, 0]
+            ab, ac = triangles[:, :, 1] - a, triangles[:, :, 2] - a
+            ap = points[:, None, :] - a
+            dot = lambda u, w: np.sum(u * w, axis=-1)
+            aa, bb, cc = dot(ab, ab), dot(ab, ac), dot(ac, ac)
+            d, h = dot(ab, ap), dot(ac, ap)
+            denom = np.maximum(aa * cc - bb**2, 1e-18)
+            b1, b2 = (cc * d - bb * h) / denom, (aa * h - bb * d) / denom
+            barycentric = np.clip(np.stack((1 - b1 - b2, b1, b2), -1), 0, 1)
+            barycentric /= np.maximum(barycentric.sum(-1, keepdims=True), 1e-12)
+            hits = np.sum(triangles * barycentric[..., None], axis=2)
+            best = np.argmin(np.linalg.norm(points[:, None, :] - hits, axis=-1), axis=1)
+            rows = np.arange(len(points))
+            norm.extend(
+                unit(
+                    np.sum(
+                        part.norm[candidates[rows, best]]
+                        * barycentric[rows, best, :, None],
+                        axis=1,
+                    )
+                )
+            )
     if not pos:
         return []
     return [

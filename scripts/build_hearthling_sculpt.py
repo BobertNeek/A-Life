@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 import numpy as np
 from build_hearthling_distance import attribute, components
-from build_hearthling_groom import smooth
+from build_hearthling_groom import body_pigment, smooth, torso_atlas_weight
 from scipy.interpolate import CubicSpline, PchipInterpolator
 from scipy.sparse import coo_matrix, diags
 from scipy.spatial import cKDTree
@@ -102,12 +102,12 @@ def cyl(a, v):
 
 
 # Geometric eye centers are independent of the frozen animation pivots.
-EYE_X = 0.188
-EYE_Y = 1.612
-EYE_Z = 0.185
-EYE_RADIUS = 0.104
-SOCKET_X = 0.079
-SOCKET_Y = 0.058
+EYE_X = 0.158
+EYE_Y = 1.606
+EYE_Z = 0.190
+EYE_RADIUS = 0.134
+SOCKET_X = 0.104
+SOCKET_Y = 0.078
 
 
 def socket_depth(x, y):
@@ -126,25 +126,29 @@ def head(lod):
     # Closed posterior rings meet a triangulated facial disk with explicit eye
     # apertures. The lip of each socket lies in front of the rotating lid.
     sectors, back_rings, step, eye_n = [
-        (96, 16, 0.0195, 44),
+        (96, 15, 0.0206, 44),
         (28, 5, 0.089, 13),
         (16, 3, 0.16, 7),
     ][lod]
-    center = 1.621
-    ry = 0.367
+    center = 1.618
+    ry = 0.371
+    rx = 0.493
 
     def width(y):
-        return 0.468 + 0.101 * np.exp(-(((y - 1.509) / 0.168) ** 2))
+        # Broad frontal bone and full lower jowls, with a continuous curvature
+        # through the temple. This is a rounded coronal section of the skull.
+        h = np.clip(np.abs((y - center) / ry), 0, 1)
+        return rx * np.sqrt(np.maximum(0, 1 - h**2.65))
 
     ang = 2 * np.pi * np.arange(sectors) / sectors
     edge_y = center + ry * np.sin(ang)
-    edge = np.c_[width(edge_y) * np.cos(ang), edge_y]
+    edge = np.c_[width(edge_y) * np.sign(np.cos(ang)), edge_y]
     xs = np.arange(-0.56, 0.57, step)
     ys = np.arange(center - ry, center + ry, step)
     xx, yy = np.meshgrid(xs, ys)
     xx[1::2] += step * 0.5
     inner = np.c_[xx.ravel(), yy.ravel()]
-    radial = lambda q: (q[:, 0] / width(q[:, 1])) ** 2 + ((q[:, 1] - center) / ry) ** 2
+    radial = lambda q: (q[:, 0] / rx) ** 2 + np.abs((q[:, 1] - center) / ry) ** 2.65
     inner = inner[radial(inner) < (1 - 0.72 * step / 0.385) ** 2]
 
     def rho(x, y):
@@ -220,7 +224,7 @@ def head(lod):
         phi = np.pi * 0.5 * i / back_rings
         scale = np.cos(phi)
         yy = center + (edge[:, 1] - center) * scale
-        xx = width(yy) * np.cos(ang) * scale
+        xx = edge[:, 0] * scale
         ring = np.c_[xx, yy, np.full(sectors, -0.006 - 0.320 * np.sin(phi))]
         ids = np.arange(len(v), len(v) + sectors)
         v.extend(ring)
@@ -234,15 +238,12 @@ def head(lod):
         fs.append((last[(j + 1) % sectors], last[j], tip))
     v = np.asarray(v)
     fs = np.asarray(fs)
-    v[:, 1] -= 0.039 * np.exp(
-        -(((np.abs(v[:, 0]) - 0.350) / 0.135) ** 2) - ((v[:, 1] - 1.475) / 0.124) ** 2
-    )
-    # A shallow swept forelock changes the curvature of the crown itself.
+    # Broad paired whisker pads sit above a short soft chin.
     x, y, z = v.T
-    v[:, 1] += (
-        0.027
-        * np.exp(-(((x + 0.052) / 0.135) ** 2) - ((z - 0.016) / 0.16) ** 2)
-        * smooth(1.78, 1.95, y)
+    v[:, 2] += (
+        0.033
+        * np.exp(-((x / 0.128) ** 2) - ((y - 1.395) / 0.052) ** 2)
+        * smooth(0.10, 0.21, z)
     )
     uv = cyl(
         np.arctan2(v[:, 0], v[:, 2] + 0.006), np.clip((2.01 - v[:, 1]) / 0.76, 0, 1)
@@ -254,18 +255,18 @@ def ears(lod, side):
     n, s = [(13, 46), (3, 13), (2, 8)][lod]
     controls = np.array(
         [
-            [0.253, 1.785],
-            [0.283, 1.913],
-            [0.325, 2.006],
-            [0.375, 2.069],
-            [0.439, 2.105],
-            [0.479, 2.094],
-            [0.514, 2.047],
-            [0.544, 1.980],
-            [0.556, 1.900],
-            [0.527, 1.825],
-            [0.432, 1.764],
-            [0.335, 1.756],
+            [0.247, 1.790],
+            [0.259, 1.901],
+            [0.315, 1.962],
+            [0.408, 2.017],
+            [0.508, 2.062],
+            [0.562, 2.058],
+            [0.580, 2.014],
+            [0.568, 1.942],
+            [0.549, 1.861],
+            [0.496, 1.796],
+            [0.399, 1.761],
+            [0.301, 1.762],
         ]
     )
     spline = CubicSpline(
@@ -274,20 +275,20 @@ def ears(lod, side):
         bc_type="periodic",
     )
     outline = spline(np.arange(s) * len(controls) / s)
-    center = np.array([0.415, 1.922])
+    center = np.array([0.432, 1.910])
     result = []
     for back in (False, True):
         t, _a = angle_grid(n, s)
         rad = t
         xy = center + (outline[None, :, :] - center) * rad[:, :, None]
-        baseline = -0.061 + (xy[:, :, 0] - 0.40) * 0.10
+        baseline = 0.033 + (xy[:, :, 0] - 0.40) * 0.10
         z = baseline + (
-            0.054 * np.sin(rad * np.pi * 0.91) ** 2 - 0.012 * (1 - rad) ** 2
+            0.061 * np.sin(rad * np.pi * 0.73) ** 2 - 0.035 * (1 - rad) ** 2
             if not back
             else -0.087 * (1 - rad**2)
         )
         if not back:
-            z -= 0.054 * np.sin(np.pi * 0.91) ** 2 * rad**8
+            z -= 0.061 * np.sin(np.pi * 0.73) ** 2 * rad**8
         p = np.stack((xy[:, :, 0] * side, xy[:, :, 1], z), -1)
         # Atlas points follow the local polar frame; chart top points to the ear tip.
         angle = 2 * np.pi * np.arange(s) / s + np.pi * 0.95
@@ -547,8 +548,12 @@ def attach_throat(v, faces, loop, skin, skull, lod, source, source_faces):
     for y in levels[:6]:
         raw = radial_profile(source, source_faces, y, angles)
         # Follow the deltoid and shoulder blade, smoothing the old breast folds.
-        radii.append(gaussian_filter1d(raw, max(0.36, count * 0.017), mode="wrap"))
-    for y, rx, rz in [(1.259, 0.304, 0.216), (1.318, 0.375, 0.250)]:
+        raw = gaussian_filter1d(raw, max(0.36, count * 0.017), mode="wrap")
+        neck = 1 / np.sqrt(
+            (direction[:, 0] / 0.300) ** 2 + (direction[:, 1] / 0.225) ** 2
+        )
+        radii.append(raw + smooth(1.04, 1.21, y) * np.maximum(0, neck - raw))
+    for y, rx, rz in [(1.259, 0.327, 0.242), (1.318, 0.375, 0.275)]:
         radii.append(
             1 / np.sqrt((direction[:, 0] / rx) ** 2 + (direction[:, 1] / rz) ** 2)
         )
@@ -705,7 +710,7 @@ def body(d, b, lod, skull):
     envelope = v.copy()
     source_faces = faces.copy()
     v, faces = fast_simplification.simplify(
-        v, faces, target_count=[3750, 840, 186][lod], agg=6
+        v, faces, target_count=[3500, 780, 173][lod], agg=6
     )
     if lod == 0:
         v, faces = subdivide(v, faces)
@@ -753,26 +758,20 @@ def body(d, b, lod, skull):
             cz = np.interp(y, [0, 0.13, 0.37, 0.60], [0.14, 0.056, -0.058, -0.074])
             vv = (0.59 - y) / 0.52
         uv = cyl(np.arctan2(x - cx, z - cz), vv if i == 0 else np.clip(vv, 0, 1))
-        # Paint macro markings in rest space so they traverse chart and joint boundaries.
-        bib = np.exp(-((x / 0.275) ** 2) - ((y - 0.745) / 0.41) ** 2) * smooth(
-            -0.06, 0.13, z
+        # Arm and foot charts carry their own longitudinal colors. At mixed
+        # shoulder and hip edges use the same rest-space pigment for both charts.
+        tint = body_pigment(x, y, z)
+        arm = np.sum(np.isin(skin[0][idx], np.arange(17, 23)) * skin[1][idx], axis=1)
+        cuff = arm * smooth(
+            0.975,
+            0.680,
+            y + 0.024 * np.sin(3 * np.arctan2(x - np.sign(x) * 0.47, z - 0.12)),
         )
-        tint = (
-            np.array([157.0, 76.0, 43.0])
-            + (np.array([202.0, 138.0, 83.0]) - [157.0, 76.0, 43.0]) * bib[:, None]
-        )
-        arm = ((skin[0][idx] >= 17) & (skin[0][idx] <= 22)) * skin[1][idx]
-        cuff = arm.sum(1) * smooth(
-            1.025,
-            0.607,
-            y + 0.021 * np.sin(3 * np.arctan2(x - np.sign(x) * 0.47, z - 0.12)),
-        )
-        tint += (np.array([84.0, 51.0, 39.0]) - tint) * cuff[:, None]
-        sock = smooth(0.245, 0.115, y)
-        tint += (np.array([103.0, 65.0, 47.0]) - tint) * sock[:, None]
-        ratio = np.clip(tint / np.array([244.0, 239.0, 229.0]), 0, 1) ** 2.2
+        tint += (np.array([41.0, 34.0, 35.0]) - tint) * cuff[:, None]
+        tint += (np.array([40.0, 33.0, 33.0]) - tint) * smooth(0.36, 0.14, y)[:, None]
+        ratio = np.clip(tint / [244.0, 239.0, 229.0], 0, 1) ** 2.2
         if i == 0:
-            ratio **= (1 - smooth(0.94, 1.105, y))[:, None]
+            ratio **= (1 - torso_atlas_weight(x, y, z))[:, None]
         out.append(
             Surface(
                 name,

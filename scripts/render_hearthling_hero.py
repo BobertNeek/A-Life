@@ -2,6 +2,7 @@
 
 import json
 import math
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -9,27 +10,36 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 HERE = ROOT / "crates/alife_game_app/assets/creatures/hearthling"
-OUT = ROOT / "docs/media/hearthling-v2-review"
+OUT = ROOT / "docs/media/hearthling-v3-review"
 OUT.mkdir(parents=True, exist_ok=True)
-TMP = Path(tempfile.gettempdir()) / "hearthling-v2-bake"
+TMP = Path(tempfile.gettempdir()) / "hearthling-v3-bake"
 TMP.mkdir(exist_ok=True)
 LIFE = HERE / "life-stages.json"
 NAMES = [
-    "01_hearthling_before_after_turnaround",
-    "02_hearthling_face_and_fur_closeup",
-    "03_hearthling_lods_and_ages_v2",
-    "04_hearthling_in_nursery_lighting",
+    "01_red_panda_front_and_3q_portrait",
+    "02_red_panda_turnaround_before_after",
+    "03_red_panda_lods_and_ages_v3",
+    "04_red_panda_nursery_lighting",
 ]
 
 
 def compose():
     from PIL import Image, ImageDraw, ImageFont
 
+    with (
+        Image.open(TMP / "front.png") as front,
+        Image.open(TMP / "three-quarter.png") as angled,
+    ):
+        portraits = Image.new("RGB", (front.width + angled.width, front.height))
+        portraits.paste(front, (0, 0))
+        portraits.paste(angled, (front.width, 0))
+        portraits.save(OUT / (NAMES[0] + ".png"))
+
     for i, title, rows in [
         (
-            0,
+            1,
             "Hearthling   /   Sculpt turnaround",
-            [("before", "Approved adult · 61df1be9"), ("after", "Re-sculpted adult")],
+            [("before", "Previous adult · 4d39d974"), ("after", "Re-sculpted adult")],
         ),
         (
             2,
@@ -102,7 +112,7 @@ from mathutils import Matrix, Quaternion, Vector
 group = sys.argv[-1]
 scene = studio.sc
 cam = studio.camera
-scene.cycles.samples = 14 if group != "draft" else 4
+scene.cycles.samples = 18 if group != "draft" else 9
 scene.cycles.transparent_max_bounces = 8
 scene.view_settings.look = "AgX - Medium High Contrast"
 studio.floor.data.materials[0].use_nodes = True
@@ -127,11 +137,11 @@ def area(name, loc, energy, color, size, aim):
 
 
 key = area(
-    "Portrait window", (-2.3, -3.0, 3.8), 172, (1.0, 0.905, 0.79), 2.2, (0, 0, 0.65)
+    "Portrait window", (-2.3, -3.0, 3.8), 172, (1.0, 0.905, 0.79), 1.35, (0, 0, 0.65)
 )
 rim = area("Fur rim", (0.80, 1.65, 2.35), 118, (1, 0.74, 0.44), 1.1, (0, 0, 0.72))
 fill = area(
-    "Eye reflection", (0.62, -2.0, 1.60), 29, (0.84, 0.9, 1), 0.55, (0, 0, 0.76)
+    "Eye reflection", (0.62, -2.0, 1.60), 46, (0.94, 0.96, 1), 0.31, (0, 0, 0.76)
 )
 cache = {}
 life = json.loads(LIFE.read_text())
@@ -141,7 +151,35 @@ def snapshot(model, stage="Adult"):
     lookup = (model, stage)
     if lookup in cache:
         return cache[lookup]
-    path = TMP / "before.glb" if model == "before" else HERE / (model + ".glb")
+    if model == "before":
+        old = TMP / "previous"
+        (old / "groom").mkdir(parents=True, exist_ok=True)
+        path = old / "hearthling.glb"
+        for rel in [
+            "hearthling.glb",
+            *[
+                "groom/" + name + ".png"
+                for name in (
+                    "albedo",
+                    "fur-normal",
+                    "roughness-ao",
+                    "fur-flow",
+                    "guard-hairs",
+                )
+            ],
+        ]:
+            (old / rel).write_bytes(
+                subprocess.check_output(
+                    [
+                        "git",
+                        "show",
+                        "4d39d974:" + (HERE / rel).relative_to(ROOT).as_posix(),
+                    ],
+                    cwd=ROOT,
+                )
+            )
+    else:
+        path = HERE / (model + ".glb")
     before = set(bpy.data.objects)
     bpy.ops.import_scene.gltf(filepath=str(path))
     obs = set(bpy.data.objects) - before
@@ -170,7 +208,7 @@ def snapshot(model, stage="Adult"):
     mesh.transform(
         Matrix.Scale(
             spec["scale"]
-            / (2.159832 if model == "before" else life["source_rest_height_m"]),
+            / (2.100883 if model == "before" else life["source_rest_height_m"]),
             4,
         )
     )
@@ -291,7 +329,7 @@ if group == "editable":
         filepath=str(HERE / "hearthling.blend"), compress=True, relative_remap=False
     )
 elif group in ("draft", "plates"):
-    place("hearthling", yaw=0.25)
+    place("hearthling", yaw=0.0)
     if group == "draft":
         photo(
             TMP / "draft-face.png",
@@ -304,13 +342,16 @@ elif group in ("draft", "plates"):
             TMP / "draft-body.png", (0.06, 0, 0.49), (0.03, -1, 0.055), 1.32, (820, 720)
         )
     else:
-        photo(
-            OUT / (NAMES[1] + ".png"),
-            (0, -0.030, 0.765),
-            (0.08, -1, 0.115),
-            0.88,
-            (2112, 1512),
-        )
+        for name, rotation in (("front", 0), ("three-quarter", 0.64)):
+            studio.clear()
+            place("hearthling", yaw=rotation)
+            photo(
+                TMP / (name + ".png"),
+                (0, -0.02, 0.735),
+                (0, -1, 0.04),
+                0.70,
+                (1360, 1220),
+            )
         rows()
 elif group == "nursery":
     h = studio.terrain(True)
@@ -346,7 +387,9 @@ elif group == "nursery":
             tex = tree.nodes.new("ShaderNodeTexImage")
             tex.image = bpy.data.images.load(str(HERE / "groom/ear-sss.png"))
             tex.image.colorspace_settings.name = "Non-Color"
-            tree.links.new(tex.outputs["Color"], bs.inputs["Subsurface Weight"])
+            split = tree.nodes.new("ShaderNodeSeparateColor")
+            tree.links.new(tex.outputs["Color"], split.inputs["Color"])
+            tree.links.new(split.outputs["Red"], bs.inputs["Subsurface Weight"])
             bs.inputs["Subsurface Scale"].default_value = 0.013
     target = Vector((x, -z, y + 0.56))
     cam.location = target + Vector((0.63, -2.85, 0.25))
