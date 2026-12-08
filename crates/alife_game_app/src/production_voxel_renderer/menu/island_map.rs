@@ -168,14 +168,18 @@ fn unproject(surface: &alife_world::TerrainSurface, uv: Vec2) -> Vec2 {
 }
 
 #[cfg(feature = "gpu-runtime")]
-fn chart_image(world: &alife_world::HeadlessWorld, terrain: &alife_world::WorldTerrain) -> Image {
+fn chart_image(
+    terrain: &alife_world::WorldTerrain,
+    inland: Option<&island::water_surface::BakedWater>,
+) -> Option<Image> {
     if !island::is_v2(terrain) {
-        return garden_survey::overview(terrain.surface());
+        return Some(garden_survey::overview(terrain.surface()));
     }
+    let inland = inland?;
     use bevy::asset::RenderAssetUsages;
     use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
     use image::{imageops::FilterType, GenericImageView};
-    const SIZE: u32 = 768;
+    use island::water_surface::SIZE;
     let pigment = image::load_from_memory(include_bytes!(
         "../../../assets/landscape/island-v2/geology/pigment.png"
     ))
@@ -193,27 +197,31 @@ fn chart_image(world: &alife_world::HeadlessWorld, terrain: &alife_world::WorldT
             let uv = (Vec2::new(col as f32, row as f32) + Vec2::splat(0.5)) / SIZE as f32;
             let at = unproject(surface, uv);
             let height = surface.height(at.x, at.y).unwrap_or(0.);
-            let water = world.island_water_at(at.x, at.y);
             let [r, g, b, _] = pigment.get_pixel(col, row).0;
             let [nx, nz, _, _] = relief.get_pixel(col, row).0;
             let shade = ((nx as f32 - nz as f32) * 0.011).clamp(-0.30, 0.30);
             let is_contour = (height / 9.0).fract() < 0.024;
             let sea_edge = (-height / 28.).clamp(0., 1.);
-            let color = match water {
-                Some(alife_world::IslandWater::Fresh) => [63., 131., 137.],
-                Some(alife_world::IslandWater::Salt) => [
+            let sea = terrain.water_level().unwrap_or(0.);
+            let water_height = inland.pixel(col, row);
+            let color = if water_height > height && water_height > sea {
+                let depth = (water_height - height).clamp(0., 4.) / 4.;
+                [87. - depth * 27., 155. - depth * 30., 157. - depth * 22.]
+            } else if height < sea {
+                [
                     107. + sea_edge * 83.,
                     157. + sea_edge * 43.,
                     151. + sea_edge * 43.,
-                ],
-                None => [r as f32, g as f32, b as f32]
-                    .map(|tone| tone * (1.05 + shade) * if is_contour { 0.84 } else { 1. } + 14.),
+                ]
+            } else {
+                [r as f32, g as f32, b as f32]
+                    .map(|tone| tone * (1.05 + shade) * if is_contour { 0.84 } else { 1. } + 14.)
             };
             rgba.extend(color.map(|tone| tone.clamp(0., 255.) as u8));
             rgba.push(255);
         }
     }
-    Image::new(
+    Some(Image::new(
         Extent3d {
             width: SIZE,
             height: SIZE,
@@ -223,7 +231,7 @@ fn chart_image(world: &alife_world::HeadlessWorld, terrain: &alife_world::WorldT
         rgba,
         TextureFormat::Rgba8UnormSrgb,
         RenderAssetUsages::default(),
-    )
+    ))
 }
 
 #[cfg(feature = "gpu-runtime")]
@@ -426,7 +434,12 @@ pub(super) fn sync(world: &mut World) {
         let binding = live.terrain_binding();
         let refresh = Some((binding, live.tick(), filters));
         let image = if world.resource::<Atlas>().binding != binding {
-            live.terrain().map(|terrain| chart_image(live, terrain))
+            live.terrain().and_then(|terrain| {
+                chart_image(
+                    terrain,
+                    world.get_resource::<island::water_surface::BakedWater>(),
+                )
+            })
         } else {
             None
         };
@@ -439,7 +452,7 @@ pub(super) fn sync(world: &mut World) {
     let (binding, refresh, image, markers): (_, _, Option<Image>, Option<Vec<Marker>>) =
         (None, None, None, Some(Vec::new()));
     world.resource_mut::<Atlas>().refresh = refresh;
-    if world.resource::<Atlas>().binding != binding {
+    if world.resource::<Atlas>().binding != binding && (binding.is_none() || image.is_some()) {
         let handle = image
             .map(|image| world.resource_mut::<Assets<Image>>().add(image))
             .unwrap_or_default();
@@ -513,6 +526,32 @@ pub(super) fn sync(world: &mut World) {
         }
     }
     let selected = world.resource::<MenuState>().selected;
+    for (button, interaction, mut background, mut border) in world
+        .query::<(
+            &MenuButton,
+            &Interaction,
+            &mut BackgroundColor,
+            &mut BorderColor,
+        )>()
+        .iter_mut(world)
+    {
+        if button.screen != Screen::Map || button.index >= MAP.len() {
+            continue;
+        }
+        let base = match button.action {
+            Action::MapFilter(filter) if filters[filter as usize] => Color::srgb_u8(225, 232, 212),
+            Action::MapFilter(_) => Color::srgb_u8(230, 222, 209),
+            _ => paper::WELL,
+        };
+        background.set_if_neq(BackgroundColor(base));
+        border.set_if_neq(BorderColor::all(if button.index == selected {
+            paper::WALNUT
+        } else if *interaction == Interaction::Hovered {
+            paper::SAGE
+        } else {
+            paper::STONE
+        }));
+    }
     let pulse = (world.resource::<Time>().elapsed_secs() * 2.5).sin() * 0.2 + 0.80;
     for (marker, button, interaction, mut border) in world
         .query::<(&MarkerNode, &MenuButton, &Interaction, &mut BorderColor)>()

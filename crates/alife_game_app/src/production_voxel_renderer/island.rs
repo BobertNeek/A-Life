@@ -1,6 +1,7 @@
 //! Island chunk and prop rendering for the playable world.
 pub(super) mod atmosphere;
 mod nursery;
+pub(super) mod water_surface;
 use super::*;
 use bevy::{
     gltf::{Gltf, GltfMesh},
@@ -179,6 +180,7 @@ pub(super) fn stop(world: &mut World) {
         }
     }
     atmosphere::restore_camera(world);
+    world.remove_resource::<water_surface::BakedWater>();
 }
 pub(super) fn start(world: &mut World) {
     let Some(selected) = world.get_resource::<creature_grounding::SelectedTerrain>() else {
@@ -281,14 +283,18 @@ pub(super) fn start(world: &mut World) {
     if v2 {
         atmosphere::spawn_particles(world, &surface);
         for (name, scene) in details {
-            world
-                .spawn((
-                    Name::new(name),
-                    SceneRoot(scene),
-                    Fvr04ProductionRuntimeSceneRoot,
-                    bevy::picking::Pickable::IGNORE,
-                ))
-                .observe(ignore_detail_picking);
+            let is_water = name == "inland-water";
+            let mut root = world.spawn((
+                Name::new(name),
+                SceneRoot(scene),
+                Fvr04ProductionRuntimeSceneRoot,
+                bevy::picking::Pickable::IGNORE,
+            ));
+            if is_water {
+                root.observe(register_water);
+            } else {
+                root.observe(light_ground_cover);
+            }
         }
     } else {
         nursery::plant(world, &surface);
@@ -311,15 +317,70 @@ pub(super) fn start(world: &mut World) {
     ));
 }
 
-fn ignore_detail_picking(
+fn register_water(
     ready: On<bevy::scene::SceneInstanceReady>,
     children: Query<&Children>,
+    geometry: Query<&Mesh3d>,
+    transforms: bevy::transform::helper::TransformHelper,
+    meshes: Res<Assets<Mesh>>,
+    island: Res<IslandAssets>,
     mut commands: Commands,
 ) {
+    let mut water = water_surface::BakedWater::new(&island.surface);
     for entity in children.iter_descendants(ready.entity) {
         commands
             .entity(entity)
-            .insert(bevy::picking::Pickable::IGNORE);
+            .insert((NotShadowCaster, bevy::picking::Pickable::IGNORE));
+        if let (Ok(handle), Ok(pose)) = (
+            geometry.get(entity),
+            transforms.compute_global_transform(entity),
+        ) {
+            if let Some(mesh) = meshes.get(&handle.0) {
+                water.mesh(mesh, &pose);
+            }
+        }
+    }
+    let wet_cells = water.covered_cells();
+    if wet_cells == 0 {
+        warn!("Island water scene has no projectable surface");
+    } else {
+        info!("Island water: {wet_cells} projected cells");
+        commands.insert_resource(water);
+    }
+}
+
+fn light_ground_cover(
+    ready: On<bevy::scene::SceneInstanceReady>,
+    children: Query<&Children>,
+    geometry: Query<(&Mesh3d, &MeshMaterial3d<StandardMaterial>)>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut commands: Commands,
+) {
+    let mut adjusted_meshes = std::collections::HashSet::new();
+    let mut adjusted_materials = std::collections::HashSet::new();
+    for entity in children.iter_descendants(ready.entity) {
+        commands
+            .entity(entity)
+            .insert((NotShadowCaster, bevy::picking::Pickable::IGNORE));
+        if let Ok((handle, material)) = geometry.get(entity) {
+            if adjusted_meshes.insert(handle.id()) {
+                if let Some(mesh) = meshes.get_mut(&handle.0) {
+                    mesh.insert_attribute(
+                        Mesh::ATTRIBUTE_NORMAL,
+                        vec![[0., 1., 0.]; mesh.count_vertices()],
+                    );
+                }
+            }
+            if adjusted_materials.insert(material.id()) {
+                if let Some(material) = materials.get_mut(&material.0) {
+                    // Both card faces are visible and use the same upward lighting normal.
+                    material.cull_mode = None;
+                    material.double_sided = false;
+                    material.perceptual_roughness = 1.;
+                }
+            }
+        }
     }
 }
 /// The real island is immediately visible, even while the authored glTF is
@@ -379,6 +440,13 @@ pub(super) fn view_height(projection: &Projection) -> f32 {
         },
         _ => 30.0,
     }
+}
+
+pub(super) const FIELD_FOV: f32 = 1.10;
+
+pub(super) fn field_view(target: Vec3) -> Transform {
+    let focus = target + Vec3::Y * 0.70;
+    Transform::from_translation(focus + Vec3::new(2.0, 4.65, 23.7)).looking_at(focus, Vec3::Y)
 }
 pub(super) fn focus_on_surface(camera: &Transform, surface: &alife_world::TerrainSurface) -> Vec3 {
     let d = camera.rotation * Vec3::NEG_Z;
@@ -620,7 +688,19 @@ pub(super) fn constrain_camera(
     let Some(active) = active else {
         return;
     };
+    let field_terrain = is_v2(&active.0);
     for (mut camera, mut projection) in &mut cameras {
+        if field_terrain && matches!(&*projection, Projection::Perspective(_)) {
+            let surface = active.0.surface();
+            let ground = surface
+                .height(camera.translation.x, camera.translation.z)
+                .unwrap_or(0.);
+            let floor = ground.max(active.0.water_level().unwrap_or(0.)) + 2.;
+            if camera.translation.y < floor {
+                camera.translation.y = floor;
+            }
+            continue;
+        }
         let height = view_height(&projection);
         if matches!(
             &*projection,

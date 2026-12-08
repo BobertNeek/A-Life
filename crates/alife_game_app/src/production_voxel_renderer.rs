@@ -25,7 +25,7 @@ use alife_world::{
 use bevy::{
     app::AppExit,
     asset::RenderAssetUsages,
-    camera::ScalingMode,
+    camera::{OrthographicProjection, ScalingMode},
     ecs::schedule::{IntoScheduleConfigs, SystemSet},
     math::primitives::InfinitePlane3d,
     mesh::Indices,
@@ -5708,6 +5708,7 @@ fn handle_fvr03_camera_mode_input(
         &mut Fvr03ProductionVoxelCamera,
     )>,
     scene: Res<Fvr03ProductionVoxelSceneResource>,
+    terrain: Option<Res<creature_grounding::SelectedTerrain>>,
 ) {
     let next_mode = if keyboard.just_pressed(KeyCode::KeyO) {
         Some(Fvr03ProductionVoxelCameraMode::Orbit)
@@ -5722,6 +5723,33 @@ fn handle_fvr03_camera_mode_input(
     let extent = production_camera_extent(scene.profile_id);
     for (mut transform, mut projection, mut camera) in &mut cameras {
         camera.mode = next_mode;
+        if let Some(terrain) = terrain
+            .as_deref()
+            .filter(|terrain| island::is_v2(&terrain.0))
+        {
+            let focus = island::focus_on_surface(&transform, terrain.0.surface());
+            if next_mode == Fvr03ProductionVoxelCameraMode::Orbit {
+                *transform = island::field_view(focus);
+                *projection = Projection::Perspective(bevy::camera::PerspectiveProjection {
+                    fov: island::FIELD_FOV,
+                    near: 0.12,
+                    far: 2600.,
+                    ..default()
+                });
+                continue;
+            }
+            if matches!(&*projection, Projection::Perspective(_)) {
+                *projection = Projection::Orthographic(OrthographicProjection {
+                    scaling_mode: ScalingMode::FixedVertical {
+                        viewport_height: extent,
+                    },
+                    ..OrthographicProjection::default_3d()
+                });
+                *transform =
+                    production_follow_camera_transform(next_mode, extent, focus - Vec3::Y * 0.70);
+                continue;
+            }
+        }
         *transform = production_camera_transform(next_mode, extent);
         if let Projection::Orthographic(orthographic) = &mut *projection {
             orthographic.scaling_mode = ScalingMode::FixedVertical {
@@ -5940,7 +5968,13 @@ fn sync_fvr04_camera_follow(
         let height = projection.map_or(extent, island::view_height);
         let amount = (camera_navigation::FIELD_HEIGHT - height)
             / (camera_navigation::FIELD_HEIGHT - camera_navigation::ENCOUNTER_HEIGHT);
-        let field = production_follow_camera_transform(camera.mode, extent, body);
+        let field = if projection
+            .is_some_and(|projection| matches!(projection, Projection::Perspective(_)))
+        {
+            island::field_view(body)
+        } else {
+            production_follow_camera_transform(camera.mode, extent, body)
+        };
         if amount <= 0.0 {
             *portrait = None;
         } else if portrait.is_none_or(|(shown, _)| shown != id) {

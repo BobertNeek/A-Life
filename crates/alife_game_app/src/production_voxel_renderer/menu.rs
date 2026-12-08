@@ -1376,7 +1376,7 @@ fn sync_ui(
         }
     }
     for (button, interaction, mut background) in &mut buttons {
-        if matches!(button.action, Action::MapPin(_)) {
+        if button.screen == Screen::Map {
             continue;
         }
         let selected = button.screen == state.screen
