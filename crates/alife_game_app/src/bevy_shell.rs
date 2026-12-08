@@ -1012,6 +1012,7 @@ fn build_production_voxel_frontend_app_shell_inner(
                 .build()
         });
         let present_mode = if launch.record_performance
+            || crate::production_voxel_renderer::renderer_benchmark::enabled()
             || summary.ui_settings.playback_mode() == crate::ProductionRunMode::MaxSpeed
         {
             PresentMode::Immediate

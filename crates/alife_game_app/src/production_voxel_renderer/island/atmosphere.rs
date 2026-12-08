@@ -35,6 +35,7 @@ pub(super) fn restore_camera(world: &mut World) {
         camera
             .insert((baseline.1, baseline.2))
             .remove::<CameraBaseline>();
+        materials::disable_hdr(&mut camera);
     }
 }
 
@@ -68,7 +69,7 @@ fn lighting(climate: IslandClimate) -> Lighting {
     let mut result = Lighting {
         sun: night.mix(&daylight_ink, daylight).mix(&warm, gold * 0.88),
         lux: 3300.
-            + 11500.
+            + 9500.
                 * if twilight {
                     daylight.max(0.62)
                 } else {
@@ -90,10 +91,10 @@ fn lighting(climate: IslandClimate) -> Lighting {
             .mix(&Color::srgb(0.78, 0.86, 0.98), daylight)
             .mix(&Color::srgb(0.88, 0.70, 0.86), gold),
         fill: 285. + 350. * daylight.max(gold),
-        fog: Color::srgb(0.13, 0.16, 0.35)
-            .mix(&Color::srgb(0.48, 0.58, 0.63), daylight)
-            .mix(&Color::srgb(0.76, 0.54, 0.59), gold * 0.78),
-        haze: 0.24 + gold * 0.10,
+        fog: Color::srgb(0.097, 0.136, 0.32)
+            .mix(&Color::srgb(0.49, 0.65, 0.81), daylight)
+            .mix(&Color::srgb(0.68, 0.52, 0.64), gold * 0.72),
+        haze: 0.69 + gold * 0.09,
     };
     match climate.weather {
         IslandWeather::Rain => {
@@ -103,19 +104,19 @@ fn lighting(climate: IslandClimate) -> Lighting {
             result.ambient = Color::srgb(0.51, 0.62, 0.86);
             result.fill = 480.;
             result.fog = Color::srgb(0.39, 0.46, 0.57);
-            result.haze = 0.46;
+            result.haze = 0.73;
         }
         IslandWeather::Mist => {
             result.lux *= 0.62;
             result.fog = result.fog.mix(&Color::srgb(0.69, 0.74, 0.72), 0.52);
-            result.haze += 0.40;
+            result.haze = 0.91;
         }
         IslandWeather::Clear | IslandWeather::Breeze => {}
     }
     result
 }
 
-fn smooth(low: f32, high: f32, value: f32) -> f32 {
+pub(super) fn smooth(low: f32, high: f32, value: f32) -> f32 {
     let t = ((value - low) / (high - low)).clamp(0., 1.);
     t * t * (3. - 2. * t)
 }
@@ -299,6 +300,13 @@ pub(in crate::production_voxel_renderer) fn sync(world: &mut World) {
         return;
     };
     let lighting = lighting(climate);
+    materials::sync(
+        world,
+        climate,
+        lighting.sky,
+        lighting.sun,
+        lighting.position,
+    );
     let raining = climate.weather == IslandWeather::Rain;
     let camera = world.query_filtered::<
         (Entity, &Camera, &AmbientLight, &DistanceFog),
@@ -307,7 +315,9 @@ pub(in crate::production_voxel_renderer) fn sync(world: &mut World) {
         (entity, CameraBaseline(camera.clear_color.clone(), ambient.clone(), fog.clone()))
     });
     if let Some((entity, baseline)) = camera {
-        world.entity_mut(entity).insert(baseline);
+        let mut entity = world.entity_mut(entity);
+        entity.insert(baseline);
+        materials::enable_hdr(&mut entity);
     }
     let mut focus = Vec3::ZERO;
     let mut span = 38.;
@@ -334,18 +344,15 @@ pub(in crate::production_voxel_renderer) fn sync(world: &mut World) {
         ambient.color = lighting.ambient;
         ambient.brightness = lighting.fill;
         fog.color = lighting.fog.with_alpha(lighting.haze);
-        let range = match climate.weather {
-            IslandWeather::Rain => 165.,
-            IslandWeather::Mist => 70.,
-            _ => 240.,
+        let density = match climate.weather {
+            IslandWeather::Rain => 0.0080,
+            IslandWeather::Mist => 0.0140,
+            _ => 0.0041,
         };
-        fog.falloff = FogFalloff::Linear {
-            start: if camera_distance < 80. {
-                17.
-            } else {
-                camera_distance * 0.85 + 12.
-            },
-            end: camera_distance + range,
+        let altitude = (-focus.y.max(0.) / 95.).exp();
+        let overhead = 1. / (1. + (camera_distance - 75.).max(0.) / 165.);
+        fog.falloff = FogFalloff::Exponential {
+            density: density * altitude * overhead,
         };
     }
     for (mut light, mut pose) in world
@@ -361,6 +368,15 @@ pub(in crate::production_voxel_renderer) fn sync(world: &mut World) {
             .looking_at(Vec3::ZERO, Vec3::Y)
             .rotation;
     }
+    let orbit =
+        (climate.tick_of_day as f32 / ISLAND_DAY_TICKS as f32 - 0.25) * std::f32::consts::TAU;
+    foliage::sync(
+        world,
+        focus,
+        climate.weather,
+        smooth(-0.14, 0.22, orbit.sin()),
+        lighting.position,
+    );
     let elapsed = world.resource::<Time>().elapsed_secs();
     world.resource_scope(|world, mut island: Mut<IslandAssets>| {
         if !island.terrain_roughness.is_empty() && island.wet != raining {

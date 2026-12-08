@@ -230,8 +230,8 @@ pub(super) fn sync_care_objects(
                     parent.spawn((
                         LanternLight,
                         PointLight {
-                            intensity: if evening { 2750. } else { 0. },
-                            range: 9.2,
+                            intensity: if evening { 3450. } else { 0. },
+                            range: 10.4,
                             color: Color::srgb(1., 0.65, 0.31),
                             radius: 0.19,
                             shadows_enabled: false,
@@ -265,7 +265,7 @@ pub(super) fn animate_lanterns(
     let t = time.elapsed_secs();
     for mut light in &mut lights {
         light.intensity = if evening {
-            2750. * (1. + 0.07 * (t * 10.).sin() + 0.03 * (t * 21.).sin())
+            3450. * (1. + 0.07 * (t * 10.).sin() + 0.03 * (t * 21.).sin())
         } else {
             0.
         };

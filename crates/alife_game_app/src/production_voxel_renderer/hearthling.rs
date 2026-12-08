@@ -373,6 +373,12 @@ pub(super) struct HearthlingModel {
     stage: &'static str,
 }
 
+impl HearthlingModel {
+    pub(super) fn lod(&self) -> usize {
+        if self.model == 3 { 0 } else { self.model }
+    }
+}
+
 pub(super) fn update_models(
     server: Option<Res<AssetServer>>,
     mut handles: Local<Option<[(Handle<Gltf>, Handle<Scene>); 4]>>,

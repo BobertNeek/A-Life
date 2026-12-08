@@ -77,6 +77,27 @@ pub fn create_canonical_new_game(
     create_new_game_inner(config, foundation, None, false)
 }
 
+/// Isolated renderer load fixture using ordinary, independently admitted founders.
+pub fn create_canonical_render_benchmark(
+    world_seed: u64,
+) -> Result<CanonicalNewGame, ScaffoldContractError> {
+    let mut config = CanonicalNewGameConfig::phase3(world_seed, PHASE3_DEFAULT_POPULATION)?;
+    config.founder_count = 50;
+    let foundation = FoundationWeightAsset::builtin_nano512_v1(config.sensor_profile)?;
+    create_new_game_inner(&config, &foundation, None, false)
+}
+
+#[cfg(test)]
+#[test]
+fn renderer_benchmark_has_fifty_separately_registered_nursery_residents() {
+    let mut game = create_canonical_render_benchmark(9399).unwrap();
+    game.world.enable_island_v2_for_new_game().unwrap();
+    game.world.validate_organism_bindings().unwrap();
+    assert_eq!(game.creatures.len(), 50);
+    assert_eq!(game.world.organism_registry().len(), 50);
+    assert!(CanonicalNewGameConfig::phase3(9399, 50).is_err());
+}
+
 /// Fresh opt-in physiology fixture. This does not admit a new neural action or
 /// alter any existing founder, saved phenotype, acquired state or default recipe.
 pub fn create_canonical_new_game_with_awake_rest_research_v1(
@@ -277,6 +298,13 @@ fn create_new_game_with_identity_and_research(
                 (f32::from(slot / 10) - 2.0) * 24.0,
                 0.0,
             )
+        } else if config.founder_count > PHASE3_MAX_POPULATION {
+            // Stagger residents for a dense local view, with several out to LOD1
+            // and LOD2 distances. Slot zero remains the Nursery anchor.
+            let col = f32::from(slot % 10);
+            let row = f32::from(slot / 10);
+            let depth = [0., -3.2, -6.4, -32., -88.][usize::from(slot / 10)];
+            Vec3f::new(col * 2.5 - row * 2.0, depth, 0.)
         } else {
             founder_position(slot)
         };

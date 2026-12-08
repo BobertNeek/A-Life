@@ -35,6 +35,7 @@ pub struct CanonicalNewGameLaunchRequest {
 pub enum NewGameFounderSelection {
     #[default]
     BuiltinNano512,
+    RenderBenchmarkNano512,
     ScaledChoiceNociceptiveV1,
     N2048Candidate {
         asset_path: PathBuf,
@@ -48,6 +49,7 @@ impl NewGameFounderSelection {
     pub fn parse(value: &str) -> Result<Self, GameAppShellError> {
         match value {
             "builtin-nano512" => Ok(Self::BuiltinNano512),
+            "render-benchmark-nano512" => Ok(Self::RenderBenchmarkNano512),
             "scaled-choice-nociceptive-v1" => Ok(Self::ScaledChoiceNociceptiveV1),
             _ if value.starts_with("n2048-experimental:")
                 && value.len() > "n2048-experimental:".len() =>
@@ -113,14 +115,25 @@ pub fn stage_phase3_new_game_with_founder(
     request: CanonicalNewGameLaunchRequest,
     founder: NewGameFounderSelection,
 ) -> Result<StagedCanonicalNewGame, GameAppShellError> {
-    validate_stage_request(&request)?;
+    let benchmark = founder == NewGameFounderSelection::RenderBenchmarkNano512;
+    validate_stage_request(&request, benchmark)?;
 
-    let mut config = CanonicalNewGameConfig::phase3(request.world_seed, request.population)?;
+    let mut config = CanonicalNewGameConfig::phase3(
+        request.world_seed,
+        if benchmark {
+            alife_world::PHASE3_DEFAULT_POPULATION
+        } else {
+            request.population
+        },
+    )?;
     let mut game = match founder {
         NewGameFounderSelection::BuiltinNano512 => create_canonical_new_game(
             &config,
             &FoundationWeightAsset::builtin_nano512_v1(SensorProfile::GroundedObjectSlotsV1)?,
         )?,
+        NewGameFounderSelection::RenderBenchmarkNano512 => {
+            alife_world::create_canonical_render_benchmark(request.world_seed)?
+        }
         NewGameFounderSelection::ScaledChoiceNociceptiveV1 => {
             alife_world::create_canonical_new_game_with_nociceptive_candidate(
                 &config,
@@ -228,11 +241,17 @@ fn create_canonical_new_game_runtime_inner(
     founder: NewGameFounderSelection,
     force_late_failure_for_test: bool,
 ) -> Result<CanonicalNewGameLaunchResult, GameAppShellError> {
+    let mut profile = GpuRuntimeProfile::production_v1();
+    if founder == NewGameFounderSelection::RenderBenchmarkNano512 {
+        // Keep the review cohort in one allocation while exercising the same
+        // hardware kernels and the ordinary canonical tick path.
+        profile.growth_chunk_slots = 64;
+    }
     create_canonical_new_game_runtime_using_backend(
         request,
         founder,
         force_late_failure_for_test,
-        || GpuClosedLoopBackend::new_required(GpuRuntimeProfile::production_v1()),
+        || GpuClosedLoopBackend::new_required(profile),
     )
 }
 
@@ -386,9 +405,14 @@ fn create_canonical_new_game_runtime_using_backend(
 
 fn validate_stage_request(
     request: &CanonicalNewGameLaunchRequest,
+    benchmark: bool,
 ) -> Result<(), GameAppShellError> {
-    if !(alife_world::PHASE3_MIN_POPULATION..=alife_world::PHASE3_MAX_POPULATION)
-        .contains(&request.population)
+    if benchmark && request.population != 50 {
+        return Err(invalid_launch("renderer benchmark requires 50 creatures"));
+    }
+    if !benchmark
+        && !(alife_world::PHASE3_MIN_POPULATION..=alife_world::PHASE3_MAX_POPULATION)
+            .contains(&request.population)
     {
         return Err(invalid_launch(&format!(
             "New Game requires {} to {} creatures; requested {}",

@@ -1,5 +1,7 @@
 //! Island chunk and prop rendering for the playable world.
 pub(super) mod atmosphere;
+mod foliage;
+pub(super) mod materials;
 mod nursery;
 pub(super) mod sanctuary_render;
 pub(super) mod water_surface;
@@ -35,10 +37,11 @@ pub(super) struct IslandAssets {
     props: BTreeMap<String, Handle<Gltf>>,
     v2: bool,
     surface: std::sync::Arc<alife_world::TerrainSurface>,
-    spawned: bool,
+    pub(super) spawned: bool,
     bootstrap_ground: Option<Entity>,
     next_update: f64,
     terrain_roughness: Vec<(Handle<StandardMaterial>, f32)>,
+    terrain_textures: Vec<Handle<Image>>,
     wet: bool,
 }
 #[derive(Component)]
@@ -182,6 +185,8 @@ pub(super) fn stop(world: &mut World) {
     }
     atmosphere::restore_camera(world);
     world.remove_resource::<water_surface::BakedWater>();
+    world.remove_resource::<materials::IslandMaterials>();
+    world.remove_resource::<foliage::WindMaterials>();
 }
 pub(super) fn start(world: &mut World) {
     let Some(selected) = world.get_resource::<creature_grounding::SelectedTerrain>() else {
@@ -280,9 +285,11 @@ pub(super) fn start(world: &mut World) {
         bootstrap_ground: Some(bootstrap_ground),
         next_update: 0.0,
         terrain_roughness: Vec::new(),
+        terrain_textures: Vec::new(),
         wet: false,
     });
     if v2 {
+        materials::spawn(world, &surface, size, center);
         if let Some(terrain) = sanctuary.as_ref() {
             sanctuary_render::start(world, terrain);
         }
@@ -301,9 +308,9 @@ pub(super) fn start(world: &mut World) {
                 root.observe(light_ground_cover);
             }
         }
-    } else {
-        nursery::plant(world, &surface);
+        return;
     }
+    nursery::plant(world, &surface);
     let (mesh, mut material, images) = terrain_water::island_water(&surface, size, center);
     let [shore, ripple] = images.map(|image| world.resource_mut::<Assets<Image>>().add(image));
     material.base_color_texture = Some(shore);
@@ -326,9 +333,12 @@ fn register_water(
     ready: On<bevy::scene::SceneInstanceReady>,
     children: Query<&Children>,
     geometry: Query<&Mesh3d>,
+    parents: Query<&ChildOf>,
+    names: Query<&Name>,
     transforms: bevy::transform::helper::TransformHelper,
     meshes: Res<Assets<Mesh>>,
     island: Res<IslandAssets>,
+    materials: Res<materials::IslandMaterials>,
     mut commands: Commands,
 ) {
     let mut water = water_surface::BakedWater::new(&island.surface);
@@ -340,6 +350,18 @@ fn register_water(
             geometry.get(entity),
             transforms.compute_global_transform(entity),
         ) {
+            let waterfall = names
+                .get(entity)
+                .is_ok_and(|name| name.contains("Mist_Falls"))
+                || parents.get(entity).is_ok_and(|parent| {
+                    names
+                        .get(parent.parent())
+                        .is_ok_and(|name| name.contains("Mist_Falls"))
+                });
+            commands
+                .entity(entity)
+                .remove::<MeshMaterial3d<StandardMaterial>>()
+                .insert(MeshMaterial3d(materials.freshwater(waterfall)));
             if let Some(mesh) = meshes.get(&handle.0) {
                 water.mesh(mesh, &pose);
             }
@@ -369,6 +391,9 @@ fn light_ground_cover(
             .entity(entity)
             .insert((NotShadowCaster, bevy::picking::Pickable::IGNORE));
         if let Ok((handle, material)) = geometry.get(entity) {
+            commands
+                .entity(entity)
+                .insert(foliage::WindSurface::AuthoredGroundCover);
             if adjusted_meshes.insert(handle.id()) {
                 if let Some(mesh) = meshes.get_mut(&handle.0) {
                     mesh.insert_attribute(
@@ -497,11 +522,14 @@ pub(super) fn update(
     gltfs: Option<Res<Assets<Gltf>>>,
     gltf_meshes: Option<Res<Assets<GltfMesh>>>,
     standard_materials: Option<Res<Assets<StandardMaterial>>>,
+    mut images: Option<ResMut<Assets<Image>>>,
     mut chunks: Query<
         (
             &mut Mesh3d,
             &mut MeshMaterial3d<StandardMaterial>,
             &mut TerrainLod,
+            Entity,
+            Has<NotShadowCaster>,
         ),
         Without<PropRange>,
     >,
@@ -628,6 +656,26 @@ pub(super) fn update(
         }
         info!("Island loaded: {nx}x{nz} terrain chunks, shared prop meshes, 3 LODs");
         if let Some(materials) = standard_materials.as_deref() {
+            if assets.v2 {
+                let mut textures = BTreeMap::new();
+                for material in material_handles
+                    .values()
+                    .filter_map(|handle| materials.get(handle))
+                {
+                    for image in [
+                        &material.base_color_texture,
+                        &material.normal_map_texture,
+                        &material.metallic_roughness_texture,
+                        &material.occlusion_texture,
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        textures.entry(image.id()).or_insert_with(|| image.clone());
+                    }
+                }
+                assets.terrain_textures.extend(textures.into_values());
+            }
             assets.terrain_roughness = material_handles
                 .into_values()
                 .filter_map(|handle| {
@@ -639,6 +687,18 @@ pub(super) fn update(
             commands.entity(ground).despawn();
         }
         assets.spawned = true;
+    }
+    if let Some(images) = images.as_deref_mut() {
+        if let Some(index) = assets
+            .terrain_textures
+            .iter()
+            .position(|handle| images.contains(handle))
+        {
+            let handle = assets.terrain_textures.swap_remove(index);
+            if let Some(image) = images.get_mut(&handle) {
+                materials::filter_terrain_texture(image);
+            }
+        }
     }
     if time.elapsed_secs_f64() < assets.next_update {
         return;
@@ -653,8 +713,13 @@ pub(super) fn update(
         }
         if shadows_enabled {
             let distance = camera.translation.distance(focus);
-            let near = (distance - height * 0.5 - 90.0).max(0.1);
-            let far = distance + height * 0.5 + 130.0;
+            let (near_padding, far_padding) = if assets.v2 {
+                (58.0, 58.0)
+            } else {
+                (90.0, 130.0)
+            };
+            let near = (distance - height * 0.5 - near_padding).max(0.1);
+            let far = distance + height * 0.5 + far_padding;
             let desired = shadow_configs.desired(ShadowCascadeInputs {
                 count: sun.cascades,
                 near,
@@ -668,8 +733,21 @@ pub(super) fn update(
             }
         }
     }
-    for (mut mesh, mut material, mut lod) in &mut chunks {
+    for (mut mesh, mut material, mut lod, entity, no_shadow) in &mut chunks {
         let distance = Vec2::new(lod.center.x - focus.x, lod.center.z - focus.z).length();
+        if assets.v2 {
+            let offset = (lod.center.xz() - focus.xz()).abs();
+            let half_chunk = 16. * assets.surface.spacing;
+            let outside = (offset - Vec2::splat(half_chunk)).max(Vec2::ZERO);
+            let disable = outside.length_squared() > 55. * 55.;
+            if disable != no_shadow {
+                if disable {
+                    commands.entity(entity).insert(NotShadowCaster);
+                } else {
+                    commands.entity(entity).remove::<NotShadowCaster>();
+                }
+            }
+        }
         let occupied = creatures.iter().any(|c| {
             (c.translation.x - lod.center.x).abs() < assets.surface.spacing * 16.5
                 && (c.translation.z - lod.center.z).abs() < assets.surface.spacing * 16.5

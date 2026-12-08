@@ -2,9 +2,10 @@
 use super::*;
 
 /// Reproducible footing and sightline for native review captures.
-#[cfg(debug_assertions)]
 pub(super) fn frame_review_camera(world: &mut World) {
-    if std::env::var_os("ALIFE_GRAPHICS_CAPTURE_DIR").is_none() {
+    if !super::renderer_benchmark::enabled()
+        && !(cfg!(debug_assertions) && std::env::var_os("ALIFE_GRAPHICS_CAPTURE_DIR").is_some())
+    {
         return;
     }
     let Some(values) = std::env::var("ALIFE_GRAPHICS_CAPTURE_CAMERA")
@@ -117,6 +118,7 @@ pub(super) struct CaptureView<'w, 's> {
         Query<'w, 's, (&'static Transform, &'static Projection), With<Fvr03ProductionVoxelCamera>>,
     hand: Option<Res<'w, god_hand::HandInteraction>>,
     selection: Res<'w, Fvr03ProductionVoxelSelectionResource>,
+    models: Query<'w, 's, (&'static ChildOf, &'static hearthling::HearthlingModel)>,
 }
 
 #[allow(
@@ -154,6 +156,7 @@ pub(super) fn capture_player_view(
         cameras,
         hand,
         selection,
+        models,
     } = view;
     if !session.initialized {
         session.directory = std::env::var_os("ALIFE_GRAPHICS_CAPTURE_DIR").map(PathBuf::from);
@@ -320,6 +323,10 @@ pub(super) fn capture_player_view(
             "focus":highlands.as_ref().map(|s| island::focus_on_surface(t,s.0.surface()).to_array()),
         })),
         "selected_object": selection.selected.and_then(|s|s.stable_id).map(|id|id.raw()),
+        "hearthling_lod_counts": models.iter().fold([0_u32; 3], |mut counts, (_, model)| {
+            counts[model.lod()] += 1;
+            counts
+        }),
         "hand": hand.as_ref().map(|h|serde_json::json!({"held":h.held.map(|id|id.raw()),"contact":h.position.map(|p|p.to_array())})),
         "visible_mesh_primitives": visible_meshes.iter().filter(|(_,v)| v.get()).count(),
         "visible_mesh_triangles_before_batching": visible_meshes.iter().filter(|(_,v)| v.get())

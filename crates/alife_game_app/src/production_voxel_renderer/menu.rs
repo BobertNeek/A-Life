@@ -567,7 +567,7 @@ struct LoadWarning;
 pub(super) fn install(app: &mut App, summary: &ProductionVoxelLaunchSummary) {
     let mut state = MenuState::default();
     // Recorded graphical performance keeps its existing uninterrupted launch path.
-    if !summary.record_performance {
+    if !summary.record_performance && !super::renderer_benchmark::enabled() {
         state.open(summary.ui_settings.paused);
     }
     app.insert_resource(state);

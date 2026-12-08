@@ -62,6 +62,7 @@ fn fixture() -> (App, Entity) {
             bootstrap_ground: None,
             next_update: 0.0,
             terrain_roughness: Vec::new(),
+            terrain_textures: Vec::new(),
             wet: false,
         })
         .add_systems(Update, (update, record_changes).chain());

@@ -106,6 +106,7 @@ bevy-app = [
     "dep:bevy_anti_alias",
     "bevy/bevy_render",
     "bevy/bevy_pbr",
+    "bevy/bevy_post_process",
     "bevy/bevy_gltf",
     "bevy/gltf_animation",
     "bevy/bevy_picking",

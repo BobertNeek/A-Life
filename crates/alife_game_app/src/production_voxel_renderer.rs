@@ -92,6 +92,7 @@ mod performance_receipt;
 mod phase31_performance_health;
 #[cfg(feature = "gpu-runtime")]
 mod phase31_slow_frame_ranking;
+pub(crate) mod renderer_benchmark;
 pub(crate) mod sanctuary_ink;
 pub(crate) mod status_hud;
 mod terrain_water;
@@ -1977,6 +1978,9 @@ pub fn spawn_fvr03_production_voxel_scene(
     summary: &ProductionVoxelLaunchSummary,
 ) -> Result<(), GameAppShellError> {
     app.init_resource::<Assets<Image>>();
+    if app.world().contains_resource::<bevy::asset::AssetServer>() {
+        island::materials::install(app);
+    }
     let settings = Fvr03ProductionVoxelRendererSettings::for_profile(summary.profile_id);
     let creature_settings = Fvr04ProductionCreatureRendererSettings::for_profile(
         summary.profile_id,
@@ -1999,7 +2003,6 @@ pub fn spawn_fvr03_production_voxel_scene(
     let (mut scene, creature_scene) =
         spawn_fvr04_runtime_scene_candidate(app.world_mut(), prepared, &scene_assets);
     spawn_production_terrain_camera(app, &settings);
-    #[cfg(debug_assertions)]
     graphics_capture::frame_review_camera(app.world_mut());
 
     if summary.record_performance {
@@ -2035,6 +2038,7 @@ pub fn spawn_fvr03_production_voxel_scene(
             .before(bevy::transform::TransformSystems::Propagate),
     );
     graphics_capture::install(app);
+    renderer_benchmark::install(app);
     #[cfg(feature = "gpu-runtime")]
     toy_play::install(app);
     #[cfg(feature = "gpu-runtime")]

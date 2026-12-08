@@ -13,11 +13,18 @@ struct SanctuaryLod {
 }
 
 #[derive(Component)]
-struct CanopyLeaf;
+struct CanopyLeaf(Entity);
+
+#[derive(Component)]
+struct DressingRange(bool);
+
+#[derive(Component)]
+struct DressingShadow(Entity);
 
 #[derive(Resource)]
 struct Dressing {
     active: BTreeMap<usize, (Entity, usize)>,
+    models: BTreeMap<String, [Handle<Scene>; 3]>,
     next_update: f32,
 }
 
@@ -61,6 +68,7 @@ pub(super) fn start(world: &mut World, terrain: &alife_world::WorldTerrain) {
     if dressed {
         world.insert_resource(Dressing {
             active: BTreeMap::new(),
+            models: BTreeMap::new(),
             next_update: 0.,
         });
     } else {
@@ -112,7 +120,7 @@ pub(super) fn start(world: &mut World, terrain: &alife_world::WorldTerrain) {
                 PointLight {
                     intensity: 180.,
                     color: Color::srgb(1., 0.66, 0.32),
-                    range: if emberstone { 5.5 } else { 12. },
+                    range: if emberstone { 5.5 } else { 13.5 },
                     radius: 0.24,
                     shadows_enabled: !emberstone,
                     ..default()
@@ -174,6 +182,8 @@ fn configure_scene(
     ready: On<bevy::scene::SceneInstanceReady>,
     children: Query<&Children>,
     names: Query<&Name>,
+    parents: Query<&ChildOf>,
+    meshes: Query<(), With<Mesh3d>>,
     small: Query<(), With<SmallDressing>>,
     mut commands: Commands,
 ) {
@@ -182,16 +192,38 @@ fn configure_scene(
         entity.insert(bevy::picking::Pickable::IGNORE);
         if small.contains(ready.entity) {
             entity.insert(NotShadowCaster);
+        } else if meshes.contains(child) {
+            entity.insert(DressingShadow(ready.entity));
         }
         if let Ok(name) = names.get(child) {
             if name.as_str().starts_with("Canopy_") {
-                entity.insert(CanopyLeaf);
+                entity.insert(CanopyLeaf(ready.entity));
             } else if ["Fruit_", "Ripe_berries_", "Body_Melon_L"]
                 .iter()
                 .any(|prefix| name.as_str().starts_with(prefix))
             {
                 // The `alife_world` food objects supply the fruit a Hearthling can take.
                 entity.insert(Visibility::Hidden);
+            }
+        }
+        if meshes.contains(child) {
+            let is_foliage = std::iter::once(child)
+                .chain(
+                    parents
+                        .iter_ancestors(child)
+                        .take_while(|ancestor| *ancestor != ready.entity),
+                )
+                .filter_map(|ancestor| names.get(ancestor).ok())
+                .any(|name| {
+                    let name = name.as_str();
+                    [
+                        "Canopy_", "Leaves", "Leaf_", "Fern_", "Reed_", "Frond_", "Petal_",
+                    ]
+                    .iter()
+                    .any(|part| name.contains(part))
+                });
+            if is_foliage {
+                entity.insert(foliage::WindSurface::Leaves);
             }
         }
     }
@@ -248,18 +280,42 @@ pub(in crate::production_voxel_renderer) fn update(world: &mut World) {
         .map(|pose| pose.translation + Vec3::Y * 0.8)
         .filter(|at| at.distance_squared(focus) < 40.0_f32.powi(2))
         .collect();
-    for (pose, bounds, mut visibility) in world
-        .query_filtered::<(&GlobalTransform, &Aabb, &mut Visibility), With<CanopyLeaf>>()
-        .iter_mut(world)
+    let mut blocked = std::collections::HashSet::new();
+    for (pose, bounds, canopy) in world
+        .query::<(&GlobalTransform, &Aabb, &CanopyLeaf)>()
+        .iter(world)
     {
         let center = pose.transform_point(bounds.center.into());
-        let hides_body = center.distance_squared(focus) < 65.0_f32.powi(2)
-            && canopy_blocks_view(pose, bounds, camera.translation, &creatures);
-        visibility.set_if_neq(if hides_body {
-            Visibility::Hidden
-        } else {
+        if center.distance_squared(focus) < 65.0_f32.powi(2)
+            && !blocked.contains(&canopy.0)
+            && canopy_blocks_view(pose, bounds, camera.translation, &creatures)
+        {
+            blocked.insert(canopy.0);
+        }
+    }
+    for (entity, range, mut visibility) in world
+        .query::<(Entity, &DressingRange, &mut Visibility)>()
+        .iter_mut(world)
+    {
+        let show = range.0 && !blocked.contains(&entity);
+        visibility.set_if_neq(if show {
             Visibility::Inherited
+        } else {
+            Visibility::Hidden
         });
+    }
+    let landmarks: Vec<_> = world
+        .query_filtered::<Entity, With<SanctuaryLod>>()
+        .iter(world)
+        .collect();
+    for entity in landmarks {
+        if let Some(mut visibility) = world.get_mut::<Visibility>(entity) {
+            visibility.set_if_neq(if blocked.contains(&entity) {
+                Visibility::Hidden
+            } else {
+                Visibility::Inherited
+            });
+        }
     }
     let evening = matches!(
         climate.phase(),
@@ -273,7 +329,7 @@ pub(in crate::production_voxel_renderer) fn update(world: &mut World) {
         let base = if hearth.emberstone {
             2400.
         } else if evening {
-            5300.
+            6800.
         } else {
             220.
         };
@@ -353,9 +409,9 @@ fn update_dressing(world: &mut World, focus: Vec3) {
                     ));
             let small = row.asset.contains("/props/") && row.kind != "celestial_sundial_ring";
             let limit = if small {
-                105.
+                62.
             } else if tree {
-                290.
+                245.
             } else {
                 165.
             };
@@ -363,13 +419,14 @@ fn update_dressing(world: &mut World, focus: Vec3) {
                 if let Some(&(entity, _)) = dressing.active.get(&index) {
                     // Keep the parent alive while Bevy may still be attaching
                     // asynchronous glTF children. The hidden instance can be reused.
-                    if let Some(mut visibility) = world.get_mut::<Visibility>(entity) {
-                        visibility.set_if_neq(Visibility::Hidden);
+                    if let Some(mut range) = world.get_mut::<DressingRange>(entity) {
+                        range.0 = false;
                     }
                 }
                 continue;
             }
-            let lod = if !(small || tree || row.kind == "bramble_thicket") || distance < 38. {
+            let has_lods = small || tree || row.kind == "bramble_thicket";
+            let lod = if !has_lods || distance < 38. {
                 0
             } else if distance < 92. {
                 1
@@ -377,25 +434,31 @@ fn update_dressing(world: &mut World, focus: Vec3) {
                 2
             };
             if let Some(&(entity, active)) = dressing.active.get(&index) {
-                if let Some(mut visibility) = world.get_mut::<Visibility>(entity) {
-                    visibility.set_if_neq(Visibility::Inherited);
+                if let Some(mut range) = world.get_mut::<DressingRange>(entity) {
+                    range.0 = true;
                 }
                 if active != lod {
-                    world.entity_mut(entity).insert(SceneRoot(
-                        server.load(GltfAssetLabel::Scene(lod).from_asset(row.asset.clone())),
-                    ));
+                    let scenes = &dressing.models[&row.asset];
+                    world
+                        .entity_mut(entity)
+                        .insert(SceneRoot(scenes[lod].clone()));
                     dressing.active.insert(index, (entity, lod));
                 }
             } else if added < 128 {
+                let scenes = dressing.models.entry(row.asset.clone()).or_insert_with(|| {
+                    std::array::from_fn(|level| {
+                        let level = if has_lods { level } else { 0 };
+                        server.load(GltfAssetLabel::Scene(level).from_asset(row.asset.clone()))
+                    })
+                });
                 let mut root = world.spawn((
                     Name::new(row.kind.clone()),
-                    SceneRoot(
-                        server.load(GltfAssetLabel::Scene(lod).from_asset(row.asset.clone())),
-                    ),
+                    SceneRoot(scenes[lod].clone()),
                     Transform::from_translation(position)
                         .with_rotation(Quat::from_rotation_y(row.yaw))
                         .with_scale(Vec3::splat(row.scale)),
                     Fvr04ProductionRuntimeSceneRoot,
+                    DressingRange(true),
                     bevy::picking::Pickable::IGNORE,
                 ));
                 if small {
@@ -404,6 +467,23 @@ fn update_dressing(world: &mut World, focus: Vec3) {
                 root.observe(configure_scene);
                 dressing.active.insert(index, (root.id(), lod));
                 added += 1;
+            }
+        }
+        let changes: Vec<_> = world
+            .query::<(Entity, &DressingShadow, Has<NotShadowCaster>)>()
+            .iter(world)
+            .filter_map(|(entity, owner, disabled)| {
+                let pose = world.get::<Transform>(owner.0)?;
+                let hide = pose.translation.xz().distance_squared(focus.xz()) > 55.0 * 55.0;
+                (hide != disabled).then_some((entity, hide))
+            })
+            .collect();
+        for (entity, hide) in changes {
+            let mut entity = world.entity_mut(entity);
+            if hide {
+                entity.insert(NotShadowCaster);
+            } else {
+                entity.remove::<NotShadowCaster>();
             }
         }
     });
