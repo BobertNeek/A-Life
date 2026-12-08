@@ -6,6 +6,7 @@ static TERRAIN: OnceLock<WorldTerrain> = OnceLock::new();
 static TERRAIN_V2: OnceLock<WorldTerrain> = OnceLock::new();
 
 pub const NURSERY_CENTER: alife_core::Vec3f = alife_core::Vec3f::new(95.0, 10.0, 185.0);
+pub(crate) const ISLAND_V2_DIGEST: u64 = 10209319968907438224;
 
 pub(crate) fn cached_island_terrain() -> Option<&'static WorldTerrain> {
     TERRAIN.get()

@@ -340,7 +340,7 @@ fn river_stage(x: f32, z: f32) -> Option<f32> {
 }
 
 pub(crate) fn water_at(terrain: &WorldTerrain, x: f32, z: f32) -> Option<IslandWater> {
-    let ground = terrain.surface().height(x, z)?;
+    let ground = terrain.surface().bed_height(x, z)?;
     // Three distinct travertine basins on the high bench.
     let spring = (97.0..=192.0).contains(&x)
         && (-248.0..=-164.0).contains(&z)

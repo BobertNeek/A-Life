@@ -316,17 +316,21 @@ pub(super) fn handle_fvr05_production_ux_input(
     }
     dock.observe_selection(selection.selected);
     let pointer_action = dock.take_pending();
+    let feed = dock.take_feed_choice();
     for action in care_dock::ACTIONS
         .into_iter()
         .filter(|a| *a != care_dock::Action::Speech)
     {
+        let feed = feed.filter(|_| action == care_dock::Action::Food);
         if care_dock::requested(action, pointer_action, &keyboard, ux.debug_mode) {
             #[cfg(feature = "gpu-runtime")]
             let target = gpu_runtime.as_ref().and_then(|r| {
                 care_dock::contextual_target(
                     action,
                     selection.selected,
-                    if pointer_action.is_some() {
+                    if let Some((_, aim)) = feed {
+                        aim
+                    } else if pointer_action.is_some() {
                         None
                     } else {
                         selection.hovered
@@ -337,9 +341,10 @@ pub(super) fn handle_fvr05_production_ux_input(
             });
             #[cfg(not(feature = "gpu-runtime"))]
             let target = selection.selected;
-            let evidence = care_dock::dispatch(
+            let evidence = care_dock::dispatch_with_feed(
                 action,
                 target,
+                feed.map(|(variety, _)| variety),
                 &mut ux,
                 #[cfg(feature = "gpu-runtime")]
                 gpu_runtime.as_deref_mut().map(|r| &mut r.runtime),

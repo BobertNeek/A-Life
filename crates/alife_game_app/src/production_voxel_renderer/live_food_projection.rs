@@ -4,6 +4,7 @@ use bevy::{
     gltf::GltfAssetLabel,
     prelude::{AssetServer, Query},
 };
+mod island_mesh;
 
 #[derive(Component)]
 pub(super) struct LiveCareObject(pub(super) WorldEntityId);
@@ -103,7 +104,18 @@ pub(super) fn sync_care_objects(
     server: Option<Res<AssetServer>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut assets: Local<Option<Keepsakes>>,
-    mut object_entities: Query<(Entity, &LiveCareObject, &mut Transform)>,
+    #[cfg(feature = "gpu-runtime")] runtime: Option<NonSend<ProductionGpuBrainRuntimeResource>>,
+    mut meshes: Option<ResMut<Assets<Mesh>>>,
+    mut foods: Local<island_mesh::Catalogue>,
+    mut object_entities: Query<(Entity, &LiveCareObject, &mut Transform, Option<&Children>)>,
+    mut parts: Query<
+        (
+            &mut Mesh3d,
+            &MeshMaterial3d<StandardMaterial>,
+            &mut Transform,
+        ),
+        Without<LiveCareObject>,
+    >,
 ) {
     let Some(frame) = frame else {
         return;
@@ -126,9 +138,50 @@ pub(super) fn sync_care_objects(
     let translation = |object: &alife_world::WorldObject| {
         care_object_center(object, highlands.is_some(), &surface)
     };
-    for (entity, marker, mut transform) in &mut object_entities {
+    let island_food = |object: &alife_world::WorldObject| -> Option<alife_world::IslandFood> {
+        #[cfg(feature = "gpu-runtime")]
+        {
+            runtime.as_ref()?.runtime.world().island_food(object.id)
+        }
+        #[cfg(not(feature = "gpu-runtime"))]
+        {
+            let _ = object;
+            None
+        }
+    };
+    let island_size = |object: &alife_world::WorldObject, food: alife_world::IslandFood| {
+        let scale = keepsake_scale(object);
+        if food.variety == alife_world::FoodVariety::HoneyMelon {
+            scale * (f32::from(food.bites_left) / 3.).cbrt() * 1.32
+        } else {
+            scale
+        }
+    };
+    for (entity, marker, mut transform, children) in &mut object_entities {
         if let Some(object) = objects.remove(&marker.0.raw()) {
-            let next = translation(object);
+            let mut next = translation(object);
+            if let (Some(food), Some(meshes)) = (island_food(object), meshes.as_deref_mut()) {
+                let scale = island_size(object, food);
+                if object.carried_by.is_none() {
+                    next.y += 0.79 * (scale.y - keepsake_scale(object).y);
+                }
+                for child in children.into_iter().flatten() {
+                    if let Ok((mut mesh, material, mut pose)) = parts.get_mut(*child) {
+                        mesh.set_if_neq(Mesh3d(foods.get(food.visible_variety(), meshes)));
+                        pose.set_if_neq(Transform::from_scale(scale));
+                        let [r, g, b] = object.grounded_physical.color;
+                        let color = Color::srgb(r, g, b);
+                        if materials
+                            .get(&material.0)
+                            .is_some_and(|mat| mat.base_color != color)
+                        {
+                            if let Some(mat) = materials.get_mut(&material.0) {
+                                mat.base_color = color;
+                            }
+                        }
+                    }
+                }
+            }
             let travel = Vec3::new(
                 next.x - transform.translation.x,
                 0.,
@@ -162,18 +215,28 @@ pub(super) fn sync_care_objects(
         .map(|server| assets.get_or_insert_with(|| Keepsakes::load(server)));
     for (id, object) in objects {
         let physical = object.grounded_physical;
-        let shape = keepsake_scale(object);
+        let food = island_food(object);
+        let shape = food.map_or_else(|| keepsake_scale(object), |food| island_size(object, food));
+        let mut position = translation(object);
+        if food.is_some() && object.carried_by.is_none() {
+            position.y += 0.79 * (shape.y - keepsake_scale(object).y);
+        }
+        let food_mesh = food
+            .zip(meshes.as_deref_mut())
+            .map(|(food, meshes)| foods.get(food.visible_variety(), meshes));
         commands
             .spawn((
                 Name::new(object.label.clone()),
                 LiveCareObject(WorldEntityId(id)),
                 groundlight::ContactArea::new(0.99 * shape.x.max(shape.z)),
                 Fvr04ProductionRuntimeSceneRoot,
-                Transform::from_translation(translation(object)),
+                Transform::from_translation(position),
                 Visibility::default(),
             ))
             .with_children(|parent| {
-                let Some(mesh) = art.as_deref().and_then(|art| art.mesh(object.kind)) else {
+                let Some(mesh) =
+                    food_mesh.or_else(|| art.as_deref().and_then(|art| art.mesh(object.kind)))
+                else {
                     return; // A headless projection has transforms, not drawable assets.
                 };
                 let material = materials.add(StandardMaterial {

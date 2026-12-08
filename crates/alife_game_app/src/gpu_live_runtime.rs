@@ -8198,6 +8198,14 @@ impl GpuLiveBrainRuntime {
         place_food_in_world(&mut self.world, position)
     }
 
+    pub(crate) fn place_player_food_variety(
+        &mut self,
+        position: Vec3f,
+        variety: alife_world::FoodVariety,
+    ) -> Result<PlayerResourcePlacementReceipt, GameAppShellError> {
+        place_food_variety_in_world(&mut self.world, position, variety)
+    }
+
     /// The Hand acts on a world-owned garden bed; no organism is instructed to eat.
     pub fn tend_player_orchard(
         &mut self,
@@ -10384,11 +10392,19 @@ fn place_food_in_world(
     world: &mut HeadlessWorld,
     position: Vec3f,
 ) -> Result<PlayerResourcePlacementReceipt, GameAppShellError> {
+    let variety =
+        alife_world::FoodVariety::from_seed(world.seed().wrapping_add(world.object_count() as u64));
+    place_food_variety_in_world(world, position, variety)
+}
+
+fn place_food_variety_in_world(
+    world: &mut HeadlessWorld,
+    position: Vec3f,
+    variety: alife_world::FoodVariety,
+) -> Result<PlayerResourcePlacementReceipt, GameAppShellError> {
     validate_player_resource_position(world, position)?;
 
     let mut candidate = world.clone();
-    let variety =
-        alife_world::FoodVariety::from_seed(world.seed().wrapping_add(world.object_count() as u64));
     let world_entity_id = candidate.spawn_player_food(position, variety)?;
     let placed = candidate
         .entity(world_entity_id)

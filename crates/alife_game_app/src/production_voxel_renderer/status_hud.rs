@@ -46,13 +46,13 @@ impl Quantity {
     }
 
     fn value(self, row: &WorldOrganismPresentationRow) -> Option<f32> {
-        // Thermal stress is unsigned, so it cannot identify warmth or cold.
-        // This world has no hydration or general mood measurement.
         let measured = normalized(match self {
             Self::Hunger => row.biochemistry.homeostasis.drives.hunger,
             Self::Energy => row.body.energy,
             Self::Health => row.body.health,
-            Self::Thirst | Self::Warmth | Self::Mood => return None,
+            Self::Thirst => row.island_vitals?.hydration,
+            Self::Warmth => row.island_vitals?.warmth,
+            Self::Mood => row.island_vitals?.mood,
         })?;
         Some(if self == Self::Hunger {
             1. - measured

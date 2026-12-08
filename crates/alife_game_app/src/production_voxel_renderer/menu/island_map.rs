@@ -196,7 +196,7 @@ fn chart_image(
         for col in 0..SIZE {
             let uv = (Vec2::new(col as f32, row as f32) + Vec2::splat(0.5)) / SIZE as f32;
             let at = unproject(surface, uv);
-            let height = surface.height(at.x, at.y).unwrap_or(0.);
+            let height = surface.bed_height(at.x, at.y).unwrap_or(0.);
             let [r, g, b, _] = pigment.get_pixel(col, row).0;
             let [nx, nz, _, _] = relief.get_pixel(col, row).0;
             let shade = ((nx as f32 - nz as f32) * 0.011).clamp(-0.30, 0.30);

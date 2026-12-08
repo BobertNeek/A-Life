@@ -2008,6 +2008,7 @@ pub struct HeadlessWorld {
     thermal_contact_candidate: Option<ThermalContactCandidate>,
     terrain: Option<crate::WorldTerrain>,
     island_climate: Option<crate::IslandClimate>,
+    island_life: Option<IslandLife>,
     tick: Tick,
     next_entity_id: u64,
     next_organism_id: u64,
@@ -2043,6 +2044,10 @@ pub struct HeadlessWorld {
 
 mod awake_rest_research;
 pub use awake_rest_research::{AwakeRestReceiptV1, AwakeRestRequestV1};
+mod island_life;
+pub use island_life::{
+    island_shelter_at, FoodStage, IslandFood, IslandLife, IslandShelter, IslandVitals,
+};
 mod thermal_contact_candidate;
 pub use thermal_contact_candidate::ThermalContactCandidate;
 
@@ -2228,6 +2233,8 @@ impl HeadlessWorld {
         }
         candidate.enable_terrain_for_new_game(terrain, origin)?;
         candidate.ecology.config.max_zones = candidate.ecology.config.max_zones.max(zones.len());
+        candidate.ecology.config.max_world_objects =
+            candidate.ecology.config.max_world_objects.max(192);
         candidate.ecology.zones = zones;
         candidate.ecology.validate()?;
         candidate.rebuild_ecology_metrics();
@@ -2236,6 +2243,7 @@ impl HeadlessWorld {
             candidate.tick,
             start_offset,
         ));
+        candidate.start_island_life()?;
         *self = candidate;
         Ok(())
     }
@@ -2245,15 +2253,26 @@ impl HeadlessWorld {
     }
 
     pub fn island_water_at(&self, x: f32, z: f32) -> Option<crate::IslandWater> {
-        self.island_climate?;
-        crate::island_climate::water_at(self.terrain.as_ref()?, x, z)
+        let climate = self.island_climate?;
+        let terrain = self.terrain.as_ref()?;
+        crate::island_climate::water_at(terrain, x, z).or_else(|| {
+            (climate.weather == crate::IslandWeather::Rain
+                && crate::sanctuary::RAIN_PUDDLES
+                    .iter()
+                    .any(|(center, radius)| {
+                        crate::sanctuary::within(Vec3f::new(x, 0., z), *center, *radius)
+                    }))
+            .then_some(crate::IslandWater::Fresh)
+        })
     }
 
     pub fn island_microclimate_at(&self, x: f32, z: f32) -> Option<&crate::ZoneMicroclimate> {
         self.island_climate?;
         let distance =
             |zone: &TerrainZone| crate::island_climate::horizontal_distance(zone.center, x, z);
-        if self.island_water_at(x, z) == Some(crate::IslandWater::Fresh) {
+        if crate::island_climate::water_at(self.terrain.as_ref()?, x, z)
+            == Some(crate::IslandWater::Fresh)
+        {
             if let Some(zone) = self
                 .ecology
                 .zones
@@ -2356,6 +2375,7 @@ impl HeadlessWorld {
             thermal_contact_candidate: None,
             terrain: None,
             island_climate: None,
+            island_life: None,
             tick: Tick::ZERO,
             next_entity_id: DEFAULT_ENTITY_ID_START,
             next_organism_id: DEFAULT_ORGANISM_ID_START,
@@ -2873,6 +2893,8 @@ impl HeadlessWorld {
                     // Match voluntary intervals: sample both endpoints and dose
                     // at most once, without erasing a contact just left behind.
                     let final_position = candidate.objects[&entity.raw()].position;
+                    let body_event =
+                        candidate.island_body_interval(organism_id, final_position, body_event);
                     let thermal = candidate
                         .thermal_contact_severity_at(entity, position)
                         .max(candidate.thermal_contact_severity_at(entity, final_position));
@@ -3052,6 +3074,7 @@ impl HeadlessWorld {
         candidate.tick = next_tick;
         if candidate.island_climate.is_some() {
             candidate.advance_island_climate();
+            candidate.advance_island_food()?;
         }
         candidate.prune_ingestion_observations();
 
@@ -3755,6 +3778,12 @@ impl HeadlessWorld {
                 &serde_json::to_vec(&climate).map_err(|_| ScaffoldContractError::InvalidId)?,
             );
         }
+        if let Some(life) = &self.island_life {
+            digest.write_bytes(b"alife.world.island-life.v1");
+            digest.write_bytes(
+                &serde_json::to_vec(life).map_err(|_| ScaffoldContractError::InvalidId)?,
+            );
+        }
         Ok(HeadlessWorldSignatureDigest {
             schema_version,
             words: digest.finish256(),
@@ -4307,6 +4336,9 @@ impl HeadlessWorld {
             .remove(&id.raw())
             .ok_or(ScaffoldContractError::InvalidId)?;
         self.toy_rolls.remove(&id.raw());
+        if let Some(life) = &mut self.island_life {
+            life.foods.remove(&id.raw());
+        }
         self.labels.remove(&object.label);
         self.last_touched_entities.retain(|touched| *touched != id);
         if self
@@ -4536,6 +4568,7 @@ impl HeadlessWorld {
             terrain: self.terrain_binding(),
             terrain_state: self.terrain.as_ref().map(crate::WorldTerrain::state),
             island_climate: self.island_climate,
+            island_life: self.island_life.clone(),
             tick: self.tick,
             next_entity_id: self.next_entity_id,
             next_organism_id,
@@ -4737,6 +4770,7 @@ impl HeadlessWorld {
             disable_age_death: state.disable_age_death,
             terrain,
             island_climate: state.island_climate,
+            island_life: state.island_life.clone(),
             tick: state.tick,
             next_entity_id: state.next_entity_id,
             next_organism_id: state.next_organism_id,
@@ -4776,6 +4810,7 @@ impl HeadlessWorld {
         }
         world.validate_ingestion_observations()?;
         world.validate_player_hold()?;
+        world.validate_island_life()?;
         Ok(world)
     }
 
@@ -6256,6 +6291,7 @@ impl HeadlessWorld {
         let final_thermal = self
             .thermal_contact_severity_at(world_entity_id, final_position)
             .max(translation.as_ref().map_or(0.0, |state| state.thermal_peak));
+        let body_event = self.island_body_interval(bundle.organism_id, final_position, body_event);
         let (body_event, relief) =
             self.thermal_interval_event(body_event, initial_thermal.max(final_thermal));
         body_event.validate_contract()?;
@@ -6542,6 +6578,11 @@ impl HeadlessWorld {
             .remove(&command.organism_id.raw())
             .unwrap_or_else(BodyEventDelta::zero);
         action_result.body_event = combine_body_event(action_result.body_event, applied_care);
+        action_result.body_event = self.island_body_interval(
+            command.organism_id,
+            final_position,
+            action_result.body_event,
+        );
         let final_thermal = self.thermal_contact_severity_at(world_entity_id, final_position);
         let (body_event, relief) = self
             .thermal_interval_event(action_result.body_event, initial_thermal.max(final_thermal));
@@ -7380,6 +7421,9 @@ impl HeadlessWorld {
                 touched,
             );
         }
+        let (fraction, finished) = self
+            .island_bite(command.organism_id, target)
+            .unwrap_or((1., true));
         let object = self
             .objects
             .get_mut(&target.raw())
@@ -7387,9 +7431,11 @@ impl HeadlessWorld {
         let nutrition = object.nutrition;
         let pain = object.hazard_pain;
         let taste = object.grounded_physical.chemical[2];
-        object.consumed = true;
-        object.carried_by = None;
-        object.activity_hold = false;
+        if finished {
+            object.consumed = true;
+            object.carried_by = None;
+            object.activity_hold = false;
+        }
         self.ingestion_observations.insert(
             command.organism_id.raw(),
             IngestionObservation {
@@ -7397,8 +7443,10 @@ impl HeadlessWorld {
                 taste,
             },
         );
-        self.ecology.record_consumed(target, self.tick);
-        self.rebuild_ecology_metrics();
+        if finished {
+            self.ecology.record_consumed(target, self.tick);
+            self.rebuild_ecology_metrics();
+        }
         let mut result = self.finish_action(
             command,
             true,
@@ -7409,17 +7457,19 @@ impl HeadlessWorld {
                 Vec3f::ZERO,
                 0.03,
             )?,
-            OutcomeProfile::food(nutrition, pain),
+            OutcomeProfile::food(nutrition * fraction, pain * fraction),
             vec![target],
         )?;
-        result.grip_transfers.push(GripTransfer {
-            object: target,
-            previous_owner: Some(command.organism_id),
-            new_owner: None,
-            previous_position: target_position,
-            new_position: target_position,
-            kind: GripTransferKind::Consumed,
-        });
+        if finished {
+            result.grip_transfers.push(GripTransfer {
+                object: target,
+                previous_owner: Some(command.organism_id),
+                new_owner: None,
+                previous_position: target_position,
+                new_position: target_position,
+                kind: GripTransferKind::Consumed,
+            });
+        }
         Ok(result)
     }
 
@@ -8176,6 +8226,9 @@ impl HeadlessWorld {
             .map(|resource| resource.object_id)
             .collect::<Vec<_>>();
         for object_id in resource_ids {
+            if self.island_food(object_id).is_some() {
+                continue;
+            }
             let Some(object) = self.objects.get_mut(&object_id.raw()) else {
                 report.cap_rejections = report.cap_rejections.saturating_add(1);
                 continue;

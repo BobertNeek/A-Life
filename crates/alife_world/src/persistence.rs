@@ -1038,6 +1038,8 @@ pub struct WorldSaveState {
     pub terrain_state: Option<crate::TerrainState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub island_climate: Option<crate::IslandClimate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub island_life: Option<crate::IslandLife>,
     pub tick: Tick,
     pub next_entity_id: u64,
     pub next_organism_id: u64,
@@ -1250,6 +1252,8 @@ impl<'de> Deserialize<'de> for WorldSaveState {
             terrain_state: Option<crate::TerrainState>,
             #[serde(default)]
             island_climate: Option<crate::IslandClimate>,
+            #[serde(default)]
+            island_life: Option<crate::IslandLife>,
             tick: Tick,
             next_entity_id: u64,
             #[serde(default)]
@@ -1356,6 +1360,7 @@ impl<'de> Deserialize<'de> for WorldSaveState {
             terrain: wire.terrain,
             terrain_state: wire.terrain_state,
             island_climate: wire.island_climate,
+            island_life: wire.island_life,
             tick: wire.tick,
             next_entity_id: wire.next_entity_id,
             next_organism_id,

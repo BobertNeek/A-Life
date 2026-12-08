@@ -60,3 +60,4 @@ pub enum ActionLegality {
 pub trait ActionLegalityChecker {
     fn check_action(&self, action: &ActionCommand) -> ActionLegality;
 }
+pub mod sanctuary;

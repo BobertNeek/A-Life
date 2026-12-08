@@ -1,6 +1,7 @@
 //! Island chunk and prop rendering for the playable world.
 pub(super) mod atmosphere;
 mod nursery;
+pub(super) mod sanctuary_render;
 pub(super) mod water_surface;
 use super::*;
 use bevy::{
@@ -190,6 +191,7 @@ pub(super) fn start(world: &mut World) {
         return;
     }
     let v2 = is_v2(&selected.0);
+    let sanctuary = v2.then(|| selected.0.clone());
     let surface = selected.0.surface().clone();
     stop(world);
     world.insert_resource(IslandActive);
@@ -281,6 +283,9 @@ pub(super) fn start(world: &mut World) {
         wet: false,
     });
     if v2 {
+        if let Some(terrain) = sanctuary.as_ref() {
+            sanctuary_render::start(world, terrain);
+        }
         atmosphere::spawn_particles(world, &surface);
         for (name, scene) in details {
             let is_water = name == "inland-water";

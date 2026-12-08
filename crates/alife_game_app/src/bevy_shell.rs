@@ -1001,6 +1001,16 @@ fn build_production_voxel_frontend_app_shell_inner(
         app.add_message::<bevy::input::mouse::MouseWheel>();
         app.add_message::<bevy::window::WindowFocused>();
     } else {
+        // The sanctuary glTF files decode their embedded textures on the asset
+        // worker, where the Windows debug stack is too small for the loader.
+        #[cfg(windows)]
+        bevy::tasks::IoTaskPool::get_or_init(|| {
+            bevy::tasks::TaskPoolBuilder::new()
+                .num_threads(((bevy::tasks::available_parallelism() + 2) / 4).clamp(1, 4))
+                .thread_name("IO Task Pool".into())
+                .stack_size(16 * 1024 * 1024)
+                .build()
+        });
         let present_mode = if launch.record_performance
             || summary.ui_settings.playback_mode() == crate::ProductionRunMode::MaxSpeed
         {

@@ -2125,6 +2125,7 @@ pub fn spawn_fvr03_production_voxel_scene(
             island::constrain_camera.after(menu::island_map::glide),
             island::update.after(island::constrain_camera),
             island::atmosphere::sync.after(island::update),
+            island::sanctuary_render::update.after(island::update),
             sync_fvr04_creature_label,
             sync_fvr05_panel_visibility,
             sync_fvr05_overlay_visibility,

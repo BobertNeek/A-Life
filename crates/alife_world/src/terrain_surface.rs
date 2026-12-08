@@ -297,6 +297,20 @@ impl TerrainSurface {
     }
     /// Height and surface gradient on the exact near-mesh triangle diagonal.
     pub fn sample(&self, x: f32, z: f32) -> Option<(f32, [f32; 2])> {
+        let ground = self.bed_sample(x, z)?;
+        Some(
+            self.bridge_deck(x, z)
+                .filter(|(y, _)| *y > ground.0)
+                .unwrap_or(ground),
+        )
+    }
+
+    /// Bare heightfield, including the river bed under the authored deck.
+    pub fn bed_height(&self, x: f32, z: f32) -> Option<f32> {
+        self.bed_sample(x, z).map(|p| p.0)
+    }
+
+    fn bed_sample(&self, x: f32, z: f32) -> Option<(f32, [f32; 2])> {
         let max_u = (self.width - 1) as f32;
         let max_v = (self.depth - 1) as f32;
         if !x.is_finite()
@@ -312,6 +326,28 @@ impl TerrainSurface {
         let u = ((x - self.origin_x) / self.spacing).clamp(0.0, max_u);
         let v = ((z - self.origin_z) / self.spacing).clamp(0.0, max_v);
         Some(self.sample_grid(u, v))
+    }
+
+    fn has_sanctuary_bridge(&self) -> bool {
+        self.digest == crate::island::ISLAND_V2_DIGEST
+    }
+
+    fn bridge_deck(&self, x: f32, z: f32) -> Option<(f32, [f32; 2])> {
+        let [cx, cz] = crate::sanctuary::BRIDGE_XZ;
+        if !self.has_sanctuary_bridge() || (x - cx).abs() > 11.0001 || (z - cz).abs() > 1.1501 {
+            return None;
+        }
+        let (west, gw) = self.bed_sample(cx - 11., z)?;
+        let (east, ge) = self.bed_sample(cx + 11., z)?;
+        let t = ((x - cx + 11.) / 22.).clamp(0., 1.);
+        // The GLB deck is pegged to both banks and rises along this same arch.
+        Some((
+            (1. - t) * west + t * east + 0.055 + 2.78 * t * (1. - t),
+            [
+                (east - west + 2.78 * (1. - 2. * t)) / 22.,
+                (1. - t) * gw[1] + t * ge[1],
+            ],
+        ))
     }
     fn sample_grid(&self, u: f32, v: f32) -> (f32, [f32; 2]) {
         let i = (u.floor() as usize).min(self.width - 2);
@@ -407,7 +443,14 @@ impl TerrainSurface {
         let water_floor = self
             .water_level
             .map(|water| f64::from(water - limits.max_wading_depth));
+        let mut last_y: Option<f64> = None;
         for segment in self.grounded_sweep_segments(start, end)? {
+            if self.has_sanctuary_bridge()
+                && last_y.is_some_and(|y| (y - segment.start[1]).abs() > 0.30)
+            {
+                return None;
+            }
+            last_y = Some(segment.end[1]);
             if segment.gradient[0].hypot(segment.gradient[1]) > limits.max_slope {
                 return None;
             }
@@ -482,6 +525,25 @@ impl TerrainSurface {
                 }
             }
         }
+        let [x, z] = crate::sanctuary::BRIDGE_XZ;
+        if self.has_sanctuary_bridge()
+            && start.x.max(end.x) >= x - 11.
+            && start.x.min(end.x) <= x + 11.
+            && start.z.max(end.z) >= z - 1.15
+            && start.z.min(end.z) <= z + 1.15
+        {
+            for (from, to, edge) in [
+                (start.x, end.x, x - 11.),
+                (start.x, end.x, x + 11.),
+                (start.z, end.z, z - 1.15),
+                (start.z, end.z, z + 1.15),
+            ] {
+                let t = f64::from(edge - from) / f64::from(to - from);
+                if t > 0. && t < 1. {
+                    cuts.push(t);
+                }
+            }
+        }
         cuts.sort_by(f64::total_cmp);
         // Do not merge merely nearby cuts: they may enclose a thin bad triangle.
         cuts.dedup();
@@ -525,11 +587,29 @@ impl TerrainSurface {
                     f64::from(start.z) + (f64::from(end.z) - f64::from(start.z)) * t,
                 ]
             };
+            let mut from = position(interval[0]);
+            let mut to = position(interval[1]);
+            let mid = position(middle);
+            let gradient = if let Some((_, grade)) = self
+                .bridge_deck(mid[0] as f32, mid[2] as f32)
+                .filter(|(y, _)| f64::from(*y) > mid[1])
+            {
+                for endpoint in [&mut from, &mut to] {
+                    if let Some((height, _)) =
+                        self.bridge_deck(endpoint[0] as f32, endpoint[2] as f32)
+                    {
+                        endpoint[1] = endpoint[1].max(f64::from(height));
+                    }
+                }
+                grade
+            } else {
+                gradient
+            };
             segments.push(GroundedSweepSegment {
                 from: interval[0],
                 to: interval[1],
-                start: position(interval[0]),
-                end: position(interval[1]),
+                start: from,
+                end: to,
                 gradient,
             });
         }

@@ -246,6 +246,7 @@ pub(super) struct HearthlingVisual {
     familiarity: Option<f32>,
     hungry_ears: HungryEars,
     hungry_ears_eligible: bool,
+    water_pose: Vec2,
 }
 
 impl HearthlingVisual {
@@ -295,6 +296,7 @@ pub(super) fn spawn(world: &mut World, root: Entity, appearance: CreatureAppeara
             familiarity: None,
             hungry_ears: HungryEars::default(),
             hungry_ears_eligible: false,
+            water_pose: Vec2::ZERO,
         },
         HearthlingSource(gltf),
     ));
@@ -472,13 +474,22 @@ pub(super) fn apply_head_direction(
                 visual
                     .hungry_ears
                     .rotation(expression, bone.part, visual.hungry_ears_eligible);
-            transform.rotation = outcome_rotation(
+            let expression = outcome_rotation(
                 expression,
                 bone.part,
                 &visual.feedback,
                 visual.familiarity,
                 marker.animation,
             );
+            transform.rotation = if matches!(bone.part, ExpressionBone::Head)
+                && marker.animation != CreatureAnimationState::Sleeping
+            {
+                expression
+                    * Quat::from_rotation_x(visual.water_pose.x)
+                    * Quat::from_rotation_y(visual.water_pose.y)
+            } else {
+                expression
+            };
         }
     }
 }
@@ -681,6 +692,7 @@ pub(super) fn animate(
             .feedback
             .advance(time.delta_secs(), ux.settings.paused);
         if new_frame {
+            visual.water_pose = Vec2::ZERO;
             if let Some(frame) = frame.as_ref().filter(|frame| {
                 frame.current.organism(marker.stable_id).is_some_and(|row| {
                     row.world_entity_id == marker.stable_id
@@ -693,6 +705,22 @@ pub(super) fn animate(
                 })
             }) {
                 let tick = frame.current.authoritative_world_tick.raw();
+                if let Some(vitals) = frame
+                    .current
+                    .organism(marker.stable_id)
+                    .and_then(|row| row.island_vitals)
+                {
+                    if let Some(taste) = vitals.salt_tasted_at.filter(|_| vitals.salt_recoil) {
+                        let progress =
+                            (tick.saturating_sub(taste.raw()) as f32 / 12.).clamp(0., 1.);
+                        visual.water_pose = Vec2::new(
+                            -0.29 * (progress * std::f32::consts::PI).sin(),
+                            0.30 * (progress * std::f32::consts::TAU * 2.).sin() * (1. - progress),
+                        );
+                    } else if vitals.drinking == Some(alife_world::IslandWater::Fresh) {
+                        visual.water_pose.x = 0.28 + 0.055 * (tick as f32 * 0.49).sin();
+                    }
+                }
                 let ingestion = frame
                     .current
                     .tick_summaries

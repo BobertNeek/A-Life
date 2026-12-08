@@ -176,7 +176,7 @@ const RING_COUNT: usize = 60;
 
 pub(super) fn spawn_particles(world: &mut World, surface: &alife_world::TerrainSurface) {
     let mut meshes = world.resource_mut::<Assets<Mesh>>();
-    let rain_mesh = meshes.add(Cuboid::new(0.026, 0.87, 0.026));
+    let rain_mesh = meshes.add(Cuboid::new(0.013, 0.87, 0.013));
     let ring_mesh = meshes.add(Annulus::new(0.79, 1.));
     let fly_mesh = meshes.add(Sphere::new(0.028).mesh().uv(8, 4));
     let halo_mesh = meshes.add(Rectangle::new(0.53, 0.53));
@@ -184,7 +184,7 @@ pub(super) fn spawn_particles(world: &mut World, surface: &alife_world::TerrainS
     let rain = world
         .resource_mut::<Assets<StandardMaterial>>()
         .add(StandardMaterial {
-            base_color: Color::srgba(0.69, 0.81, 0.96, 0.68),
+            base_color: Color::srgba(0.69, 0.81, 0.96, 0.46),
             unlit: true,
             alpha_mode: AlphaMode::Blend,
             fog_enabled: false,
