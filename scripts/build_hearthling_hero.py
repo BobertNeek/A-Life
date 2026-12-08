@@ -13,6 +13,7 @@ from build_hearthling_features import (
     features,
     furnishings,
     orbital_details,
+    paw_details,
     whiskers,
 )
 from build_hearthling_groom import uv_for
@@ -27,7 +28,7 @@ GROOM_HINT = {
     "flow": "groom/fur-flow.png",
     "flow_encoding": "linear RG signed unit direction in glTF tangent space, B coat coverage",
     "ear_thickness": "groom/ear-sss.png",
-    "thickness_encoding": "linear R, 1 is a thin backlit ear membrane",
+    "thickness_encoding": "linear RGB: R ear thinness (1 = translucent); G normalized fur length; B clump-length variation 0.5-1.0",
     "texCoord": 0,
 }
 
@@ -62,12 +63,13 @@ def materials(elder, lod):
     nose = m("Hearthling | brows and tuft shadows", 0.30)
     nose.update(normalTexture=dict(index=1, scale=0.88))
     m("Hearthling | mouth and nose", 0.79)
-    iris = m("Hearthling | spherical eyes", 0.28)
+    iris = m("Hearthling | spherical eyes", 0.17)
     iris["extensions"] = {
         "KHR_materials_clearcoat": dict(
-            clearcoatFactor=0.55, clearcoatRoughnessFactor=0.085
+            clearcoatFactor=0.17, clearcoatRoughnessFactor=0.045
         )
     }
+    iris["extensions"]["KHR_materials_ior"] = dict(ior=1.25)
     lid = m("Hearthling | cream", 0.85)
     lid["normalTexture"] = dict(index=1, scale=0.42)
     cornea = m("Hearthling | cornea", 0.055, None)
@@ -80,15 +82,15 @@ def materials(elder, lod):
             ),
         },
     )
-    cornea["pbrMetallicRoughness"]["baseColorFactor"] = [0.53, 0.62, 0.57, 0.075]
+    cornea["pbrMetallicRoughness"]["baseColorFactor"] = [0.015, 0.012, 0.009, 0.045]
     cards = m("Hearthling | warm ochre", 0.91, 4)
     cards.update(
         alphaMode="MASK",
-        alphaCutoff=0.27,
+        alphaCutoff=0.20,
         doubleSided=True,
         extensions={
             "KHR_materials_sheen": dict(
-                sheenColorFactor=[0.14, 0.09, 0.055], sheenRoughnessFactor=0.84
+                sheenColorFactor=[0.045, 0.033, 0.024], sheenRoughnessFactor=0.84
             )
         },
     )
@@ -216,7 +218,7 @@ def serialize(d, b, parts, lod, elder=False):
                     part.tint[ids]
                     if part.tint is not None
                     else np.tile(
-                        [0.67, 0.50, 0.35] if k == 8 else [1, 1, 1], (len(ids), 1)
+                        [0.86, 0.81, 0.72] if k == 8 else [1, 1, 1], (len(ids), 1)
                     ),
                 ]
             # Welding across a UV seam would smear the normal map, but UV-identical
@@ -309,6 +311,7 @@ def build():
         main = [*body(d, b, lod, skull), *ears(lod, -1), *ears(lod, 1), tail(lod)]
         face = [
             *orbital_details(skull, lod),
+            *paw_details(main, lod),
             *eyes(lod, -1),
             *eyes(lod, 1),
             *features(d, b, lod, skull),

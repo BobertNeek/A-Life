@@ -6,6 +6,7 @@ from pathlib import Path
 
 import numpy as np
 from build_hearthling_distance import HERE, attribute, open_glb
+from build_hearthling_groom import uv_for
 from PIL import Image, ImageDraw
 from scipy.spatial.transform import Rotation, Slerp
 
@@ -169,7 +170,27 @@ def verify_throat(doc, buf):
         )
 
 
+def verify_groom():
+    with Image.open(HERE / "groom" / "ear-sss.png") as im:
+        assert im.mode == "RGB" and im.size == (2048, 2048)
+        packed = np.asarray(im)
+
+    def sample(chart, u, v):
+        x, y = (uv_for(chart, np.array([u, v])) * 2048).astype(int)
+        return packed[y, x].astype(float) / 255
+
+    assert sample("ear", 0.5, 0.5)[0] > 0.4
+    assert sample("ear", 0.92, 0.5)[1] >= 0.9
+    assert sample("tail", 0.5, 0.55)[1] >= 0.90
+    assert sample("body", 0.5, 0.44)[1] >= 0.90
+    assert sample("head", 0.5, 0.695)[1] < 0.21
+    assert sample("arm", 0.5, 0.91)[1] < 0.20
+    assert 0.58 < sample("head", 0.5, 0.21)[1] < 0.77
+    assert packed[:, :, 2].min() >= 127 and packed[:, :, 2].max() >= 221
+
+
 def verify():
+    verify_groom()
     models = [
         open_glb(HERE / (name + ".glb"))
         for name in (
