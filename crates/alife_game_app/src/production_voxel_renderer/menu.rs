@@ -624,7 +624,7 @@ pub(super) fn install(app: &mut App, summary: &ProductionVoxelLaunchSummary) {
                 state.screen = Screen::Settings;
                 shelf.show_audio();
             }
-            Ok("kinship") => state.screen = Screen::Closed,
+            Ok("kinship" | "play") => state.screen = Screen::Closed,
             _ => {}
         }
     }

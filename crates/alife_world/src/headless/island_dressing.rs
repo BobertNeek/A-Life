@@ -668,7 +668,7 @@ impl HeadlessWorld {
     #[cfg(debug_assertions)]
     pub fn prepare_island_family_capture(&mut self) -> Result<(), ScaffoldContractError> {
         if self.tick != Tick::ZERO
-            || self.organism_registry.iter().count() != 3
+            || !(3..=4).contains(&self.organism_registry.iter().count())
             || self.island_dressing_state().is_none()
         {
             return Err(ScaffoldContractError::InvalidId);
@@ -677,10 +677,24 @@ impl HeadlessWorld {
         let records = state.organism_records.as_mut().unwrap();
         let reference =
             alife_core::PassiveBodyUpkeepPolicy::reference_lifespan_ticks(records[2].phenotype());
+        let juvenile = records
+            .get(3)
+            .and_then(|record| {
+                record
+                    .phenotype()
+                    .brain_genome
+                    .developmental_schedule
+                    .milestones
+                    .iter()
+                    .find(|milestone| milestone.stage == alife_core::DevelopmentStage::Juvenile)
+                    .map(|milestone| milestone.begins_at.raw())
+            })
+            .unwrap_or(600);
         let ages = [
             0,
             u64::from(records[1].phenotype().development.maturation_duration_ticks) + 1,
             reference * 4 / 5,
+            juvenile,
         ];
         let now = Tick::new(*ages.iter().max().unwrap());
         for (record, age) in records.iter_mut().zip(ages) {
@@ -706,15 +720,16 @@ impl HeadlessWorld {
         let offset = (phase_offset + crate::ISLAND_DAY_TICKS - 9600) % crate::ISLAND_DAY_TICKS;
         state.island_climate = Some(crate::IslandClimate::at(self.seed, now, offset as u32));
         let mut staged = Self::from_save_state(&state)?;
-        let family: Vec<_> = staged
+        let mut family: Vec<_> = staged
             .organism_registry
             .iter()
-            .map(|record| record.world_entity_id())
+            .map(|record| (record.organism_id().raw(), record.world_entity_id()))
             .collect();
-        for (entity, [x, z]) in
+        family.sort_unstable_by_key(|(organism, _)| *organism);
+        for ((_, entity), [x, z]) in
             family
                 .into_iter()
-                .zip([[97.8, 187.3], [99.7, 185.8], [101.7, 186.4]])
+                .zip([[97.8, 187.3], [99.7, 185.8], [101.7, 186.4], [100.8, 188.2]])
         {
             staged.editor_move_object(entity, Vec3f::new(x, 0., z))?;
         }
@@ -727,6 +742,69 @@ impl HeadlessWorld {
             .clone();
         let habitat = staged.habitats.membership(adult).unwrap().habitat_id;
         staged.lay_island_egg(Vec3f::new(100.3, 0., 187.9), habitat, genome, 0.48)?;
+        *self = staged;
+        Ok(())
+    }
+
+    /// Frame a founder on walkable ground for an opt-in native portrait.
+    #[cfg(debug_assertions)]
+    pub fn prepare_island_portrait_capture(
+        &mut self,
+        [x, z]: [f32; 2],
+        yaw: f32,
+    ) -> Result<(), ScaffoldContractError> {
+        if self.tick != Tick::ZERO || self.organism_registry.iter().count() != 1 || !yaw.is_finite()
+        {
+            return Err(ScaffoldContractError::InvalidId);
+        }
+        let mut snapshot = self.save_state();
+        let record = snapshot
+            .organism_records
+            .as_mut()
+            .and_then(|rows| rows.first_mut())
+            .ok_or(ScaffoldContractError::InvalidId)?;
+        let id = record.world_entity_id();
+        let organism = record.organism_id();
+        let adult =
+            Tick::new(u64::from(record.phenotype().development.maturation_duration_ticks) + 1);
+        let phenotype = record.phenotype().clone();
+        let biology = alife_core::BiochemistryState::new_with_age(&phenotype, adult, adult)?;
+        *record = WorldOrganismRecord::new(
+            organism,
+            id,
+            record.genome().clone(),
+            phenotype,
+            biology,
+            Tick::ZERO,
+        )
+        .map_err(map_organism_registry_error)?;
+        snapshot.tick = adult;
+        if let Some(climate) = snapshot.island_climate {
+            let old = u64::from(climate.start_offset);
+            let cycles = adult
+                .raw()
+                .saturating_sub(old)
+                .div_ceil(crate::ISLAND_DAY_TICKS);
+            let shifted = old + cycles * crate::ISLAND_DAY_TICKS - adult.raw();
+            snapshot.island_climate =
+                Some(crate::IslandClimate::at(self.seed, adult, shifted as u32));
+        }
+        let mut staged = Self::from_save_state(&snapshot)?;
+        staged.editor_move_object(id, Vec3f::new(x, 0., z))?;
+        let agent = staged
+            .objects
+            .get_mut(&id.raw())
+            .ok_or(ScaffoldContractError::InvalidId)?;
+        agent.body_yaw = yaw;
+        agent.head_yaw = 0.;
+        let shelter = super::island_life::island_shelter_at(agent.position);
+        if let Some(vitals) = staged
+            .island_life
+            .as_mut()
+            .and_then(|life| life.bodies.get_mut(&organism.raw()))
+        {
+            vitals.shelter = shelter;
+        }
         *self = staged;
         Ok(())
     }

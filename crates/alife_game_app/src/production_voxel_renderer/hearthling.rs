@@ -1,6 +1,18 @@
 //! Approved Blender character, projected onto existing organism identities.
 use super::*;
-use bevy::{camera::primitives::Aabb, gltf::Gltf, prelude::*, scene::SceneInstanceReady};
+use bevy::{
+    camera::primitives::Aabb,
+    gltf::Gltf,
+    prelude::*,
+    scene::{SceneInstance, SceneInstanceReady},
+};
+
+mod fur;
+mod shells;
+
+pub(super) fn install_fur(app: &mut App) {
+    fur::install(app);
+}
 
 const PATH: &str = "creatures/hearthling/hearthling.glb";
 const LOD_PATHS: [&str; 4] = [
@@ -349,13 +361,14 @@ pub(super) fn spawn(world: &mut World, root: Entity, appearance: CreatureAppeara
             stage: "Adult",
             clip_phase: None,
         },
-        HearthlingSource(gltf),
+        fur::CoatWetness::default(),
     ));
     world
         .spawn((
             Name::new("Approved Hearthling skinned scene"),
             SceneRoot(scene),
             HearthlingModel {
+                gltf,
                 model: 0,
                 elder: false,
                 stage: "Adult",
@@ -368,6 +381,7 @@ pub(super) fn spawn(world: &mut World, root: Entity, appearance: CreatureAppeara
 
 #[derive(Component)]
 pub(super) struct HearthlingModel {
+    gltf: Handle<Gltf>,
     model: usize,
     elder: bool,
     stage: &'static str,
@@ -387,10 +401,7 @@ pub(super) fn update_models(
         (With<Fvr03ProductionVoxelCamera>, Without<HearthlingModel>),
     >,
     terrain: Option<Res<creature_grounding::SelectedTerrain>>,
-    mut roots: Query<
-        (&Transform, &mut HearthlingSource, &HearthlingVisual),
-        Without<HearthlingModel>,
-    >,
+    roots: Query<(&Transform, &HearthlingVisual), Without<HearthlingModel>>,
     mut models: Query<(
         &ChildOf,
         &mut HearthlingModel,
@@ -416,7 +427,7 @@ pub(super) fn update_models(
     );
     let [mid, far] = stage_art().lod_switch_distance_m;
     for (parent, mut model, mut scene, mut pose) in &mut models {
-        let Ok((root, mut source, visual)) = roots.get_mut(parent.parent()) else {
+        let Ok((root, visual)) = roots.get(parent.parent()) else {
             continue;
         };
         let stage = visual.stage;
@@ -436,7 +447,7 @@ pub(super) fn update_models(
             if !server.is_loaded_with_dependencies(handles[target].0.id()) {
                 continue;
             }
-            source.0 = handles[target].0.clone();
+            model.gltf = handles[target].0.clone();
             scene.0 = handles[target].1.clone();
             // A stage can change the bone modifier even when its GLB stays the same.
             // Those modifiers read the root's current stage on every sampled pose.
@@ -446,9 +457,6 @@ pub(super) fn update_models(
         }
     }
 }
-
-#[derive(Component)]
-pub(super) struct HearthlingSource(Handle<Gltf>);
 
 #[derive(Component)]
 pub(super) struct InheritedBoneScale {
@@ -707,32 +715,41 @@ fn ready(
     parents: Query<&ChildOf>,
     children: Query<&Children>,
     roots: Query<(
-        &HearthlingSource,
         &HearthlingVisual,
         &Fvr04ProductionCreatureVisualMarker,
+        &fur::CoatWetness,
     )>,
+    models: Query<(&HearthlingModel, &SceneInstance)>,
     gltfs: Res<Assets<Gltf>>,
     mut graphs: ResMut<Assets<AnimationGraph>>,
     mut shared: ResMut<SharedHearthlingAssets>,
     mut players: Query<&mut AnimationPlayer>,
-    mesh_materials: Query<&MeshMaterial3d<StandardMaterial>>,
+    mesh_materials: Query<(&MeshMaterial3d<StandardMaterial>, &Mesh3d)>,
     names: Query<&Name>,
     transforms: Query<&Transform>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut coats: Option<ResMut<fur::CoatAssets>>,
+    mut coat_material_assets: Option<ResMut<Assets<fur::Coat>>>,
 ) {
     let Ok(parent) = parents.get(event.entity) else {
         return;
     };
     let root = parent.parent();
-    let Ok((source, visual, marker)) = roots.get(root) else {
+    let Ok((visual, marker, damp)) = roots.get(root) else {
         return;
     };
-    let Some(gltf) = gltfs.get(&source.0) else {
+    let Ok((model, instance)) = models.get(event.entity) else {
+        return;
+    };
+    if **instance != event.instance_id {
+        return;
+    }
+    let Some(gltf) = gltfs.get(&model.gltf) else {
         return;
     };
     let (graph, clips) = shared
         .graphs
-        .entry(source.0.id())
+        .entry(model.gltf.id())
         .or_insert_with(|| {
             let (graph, clips) = AnimationGraph::from_clips(
                 [
@@ -753,8 +770,21 @@ fn ready(
     // Cream markings inside the coat's COLOR_0 still receive its existing tint.
     let coat_materials =
         COAT_MATERIAL_NAMES.map(|name| gltf.named_materials.get(name).map(Handle::id));
+    let hero = model.lod() == 0;
+    let mesh_for_material = |name| {
+        let handle = gltf.named_materials.get(name).filter(|_| hero)?;
+        children.iter_descendants(event.entity).find_map(|entity| {
+            let (material, mesh) = mesh_materials.get(entity).ok()?;
+            (&material.0 == handle).then(|| mesh.0.clone())
+        })
+    };
+    let face = shells::FaceMeshes {
+        nose: mesh_for_material(fur::POLISHED_NOSE),
+        corneas: mesh_for_material("Hearthling | cornea"),
+    };
     let inherited_hands = hand_scale(visual.appearance);
     let mut mesh_count = 0;
+    let mut fur_count = 0;
     for entity in children.iter_descendants(event.entity) {
         if let Ok(name) = names.get(entity) {
             let part = match name.as_str() {
@@ -812,7 +842,7 @@ fn ready(
                 },
             ));
         }
-        if let Ok(handle) = mesh_materials.get(entity) {
+        if let Ok((handle, _)) = mesh_materials.get(entity) {
             mesh_count += 1;
             // Authored translation/scale limits plus inherited proportions bound
             // the skin within radius 2.815, even with unrestricted bone rotations.
@@ -829,12 +859,41 @@ fn ready(
                         .map(|index| gltf.materials[index + 6].clone())
                 })
                 .flatten();
-            if let Some(replacement) = elder_variant {
-                commands.entity(entity).insert(MeshMaterial3d(replacement));
-            } else if coat_materials.contains(&Some(handle.0.id())) {
-                let replacement =
-                    shared.coat(&handle.0, visual.appearance.palette_family, &mut materials);
-                commands.entity(entity).insert(MeshMaterial3d(replacement));
+            let base = elder_variant.unwrap_or_else(|| {
+                if visual.stage != "Elder" && coat_materials.contains(&Some(handle.0.id())) {
+                    shared.coat(&handle.0, visual.appearance.palette_family, &mut materials)
+                } else {
+                    handle.0.clone()
+                }
+            });
+            let role = gltf.named_materials.iter().find_map(|(name, material)| {
+                (material == &handle.0).then(|| fur::role(name)).flatten()
+            });
+            if let (Some(hairs), Some(coats), Some(extended)) = (
+                role,
+                coats.as_deref_mut(),
+                coat_material_assets.as_deref_mut(),
+            ) {
+                if let Some(material) = coats.coat(&base, hero, hairs, &materials, extended) {
+                    fur_count += 1;
+                    commands
+                        .entity(entity)
+                        .remove::<MeshMaterial3d<StandardMaterial>>()
+                        .insert((MeshMaterial3d(material), damp.tag()));
+                    if hairs {
+                        fur::guard_hair_lighting(&mut commands, entity);
+                    } else if hero
+                        && gltf.named_materials.get(COAT_MATERIAL_NAMES[0]) == Some(&handle.0)
+                    {
+                        commands
+                            .entity(entity)
+                            .insert(shells::Source::new(root, base, face.clone()));
+                    }
+                    continue;
+                }
+            }
+            if base != handle.0 {
+                commands.entity(entity).insert(MeshMaterial3d(base));
             }
         }
     }
@@ -849,10 +908,13 @@ fn ready(
         }
     });
     info!(
-        "Hearthling ready: stable {}, palette {}, state {}",
+        "Hearthling ready: stable {}, stage {}, LOD {}, palette {}, state {}, fur primitives {}",
         marker.stable_id.raw(),
+        model.stage,
+        model.lod(),
         visual.appearance.palette_family,
-        state
+        state,
+        fur_count,
     );
 }
 
@@ -1146,7 +1208,7 @@ mod tests {
         let json_bytes = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
         let gltf: serde_json::Value = serde_json::from_slice(&glb[20..20 + json_bytes]).unwrap();
         let names = gltf["materials"].as_array().unwrap();
-        assert_eq!(names.len(), 6);
+        assert_eq!(names.len(), 8);
         assert_eq!(
             names
                 .iter()
@@ -1158,10 +1220,14 @@ mod tests {
         );
         for name in [
             "Hearthling | brows and tuft shadows",
+            "Hearthling | mouth and nose",
             "Hearthling | spherical eyes",
+            "Hearthling | cornea",
+            "Hearthling | whiskers",
         ] {
             assert!(names.iter().any(|material| material["name"] == name));
             assert!(!COAT_MATERIAL_NAMES.contains(&name));
+            assert_eq!(fur::role(name), None);
         }
     }
 

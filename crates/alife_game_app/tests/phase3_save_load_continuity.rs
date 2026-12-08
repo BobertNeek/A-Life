@@ -12,6 +12,7 @@ use alife_core::{Blake3Digest, BrainScaleTier, OrganismId, PolicyBackend, Tick};
 use alife_game_app::{
     bevy_shell::{
         build_production_voxel_frontend_app_shell_with_runtime, LiveBrainPresentationFrameResource,
+        ProductionVoxelFrontendResource,
     },
     create_canonical_new_game_runtime, default_environment_manifest_path,
     production_archive_birth_manifest_for_test, CanonicalNewGameLaunchRequest,
@@ -78,6 +79,35 @@ fn run_render_updates(app: &mut App, count: usize) {
     for _ in 0..count {
         app.update();
     }
+}
+
+fn offer_pear(app: &mut App) {
+    press_key(app, KeyCode::KeyE);
+    press_key(app, KeyCode::Enter);
+}
+
+fn step_paused(app: &mut App) {
+    app.world_mut()
+        .resource_mut::<ProductionVoxelFrontendResource>()
+        .summary
+        .developer_overlay = true;
+    if !app.world().resource::<Fvr05ProductionUxStateResource>().debug_mode {
+        press_key(app, KeyCode::F3);
+    }
+    let tick = |app: &App| {
+        app.world()
+            .resource::<LiveBrainPresentationFrameResource>()
+            .current
+            .authoritative_world_tick
+    };
+    let before = tick(app);
+    press_key(app, KeyCode::KeyN);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while tick(app) == before && std::time::Instant::now() < deadline {
+        run_render_updates(app, 1);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(tick(app), Tick::new(before.raw() + 1), "developer step must commit exactly one tick");
 }
 
 fn set_runtime_save_path(app: &mut App, path: &Path) {
@@ -419,7 +449,12 @@ fn production_save_load_restores_every_authority_and_rejects_missing_embodiment_
         "terrain mesh assets must remain bounded: {mesh_counts:?}"
     );
     press_key(&mut app, KeyCode::Home);
-    println!("PASS arrows, window-edge input, Home snap, follow release, terrain camera bounds: {mesh_counts:?}");
+    println!(
+        "PASS arrows, window-edge input, Home snap, follow release, terrain camera bounds: {mesh_counts:?}"
+    );
+    app.world_mut()
+        .resource_mut::<alife_game_app::Fvr04ProductionCreatureFollowResource>()
+        .enabled = false;
     let (before_action, _) = save_runtime(&mut app, &before_action_path, &asset_root);
     let existing_food = before_action
         .world
@@ -450,7 +485,7 @@ fn production_save_load_restores_every_authority_and_rejects_missing_embodiment_
         chunk: VoxelChunkCoord::for_tile(16, selected_tile),
         tile: None,
     });
-    press_key(&mut app, KeyCode::KeyE);
+    offer_pear(&mut app);
     {
         let ux = app.world().resource::<Fvr05ProductionUxStateResource>();
         assert_eq!(
@@ -477,7 +512,7 @@ fn production_save_load_restores_every_authority_and_rejects_missing_embodiment_
         chunk: VoxelChunkCoord::for_tile(16, selected_tile),
         tile: Some(selected_tile),
     });
-    press_key(&mut app, KeyCode::KeyE);
+    offer_pear(&mut app);
     {
         let ux = app.world().resource::<Fvr05ProductionUxStateResource>();
         assert!(ux.last_error.is_none());
@@ -489,13 +524,19 @@ fn production_save_load_restores_every_authority_and_rejects_missing_embodiment_
     assert_eq!(
         baseline.world.objects.len(),
         before_action.world.objects.len() + 1,
-        "the real production E handler must add one canonical world object"
+        "the production Feed picker must add one canonical world object"
     );
     let placed_food = baseline
         .world
         .objects
         .iter()
-        .find(|object| object.label.starts_with("player-food-"))
+        .find(|object| {
+            !before_action
+                .world
+                .objects
+                .iter()
+                .any(|before| before.id == object.id)
+        })
         .expect("the player action persists a canonical food object");
     assert!(placed_food
         .label
@@ -506,7 +547,7 @@ fn production_save_load_restores_every_authority_and_rejects_missing_embodiment_
     assert!(placed_food.nutrition > 0.0);
     assert_eq!(placed_food.hazard_pain, 0.0);
 
-    press_key(&mut app, KeyCode::KeyE);
+    offer_pear(&mut app);
     {
         let ux = app.world().resource::<Fvr05ProductionUxStateResource>();
         assert_eq!(ux.last_action, "Food placed");
@@ -576,14 +617,8 @@ fn production_save_load_restores_every_authority_and_rejects_missing_embodiment_
         })
         .collect::<BTreeMap<_, Blake3Digest>>();
 
-    press_key(&mut app, KeyCode::F3);
-    assert!(
-        app.world()
-            .resource::<Fvr05ProductionUxStateResource>()
-            .debug_mode
-    );
-    press_key(&mut app, KeyCode::KeyN);
-    press_key(&mut app, KeyCode::KeyN);
+    step_paused(&mut app);
+    step_paused(&mut app);
     let mutated_path = root.join("player-mutated.json");
     let (mutated, _) = save_runtime(&mut app, &mutated_path, &asset_root);
     assert!(mutated.world.tick > baseline.world.tick);
@@ -612,8 +647,7 @@ fn production_save_load_restores_every_authority_and_rejects_missing_embodiment_
         "L must restore the complete authoritative record, not selected presentation fields"
     );
 
-    press_key(&mut app, KeyCode::KeyN);
-    run_render_updates(&mut app, 13);
+    step_paused(&mut app);
     let before_rejected_path = root.join("player-before-rejected-load.json");
     let (before_rejected, _) = save_runtime(&mut app, &before_rejected_path, &asset_root);
     assert_eq!(

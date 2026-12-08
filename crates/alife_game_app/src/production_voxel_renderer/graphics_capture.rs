@@ -348,6 +348,9 @@ pub(super) fn capture_player_view(
                 .filter(|o| o.organism_id == v.organism_id).map(|o| {
                     let h = &o.biochemistry.homeostasis;
                     serde_json::json!({
+                        "life_stage": hearthling::stage_name(o, frame.as_ref().unwrap().current.authoritative_world_tick),
+                        "world_wetness": o.island_vitals.map(|vitals| vitals.wetness),
+                        "shelter": o.island_vitals.and_then(|vitals| vitals.shelter).map(|shelter| format!("{shelter:?}")),
                         "sleep_phase":format!("{:?}",o.sleep_phase),
                         "hunger":h.drives.hunger, "fatigue":h.drives.fatigue,
                         "fear":h.drives.fear, "pain":h.drives.pain,

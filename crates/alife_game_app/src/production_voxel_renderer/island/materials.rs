@@ -31,6 +31,7 @@ pub(in crate::production_voxel_renderer) fn install(app: &mut App) {
     ));
     foliage::install(app);
     terrain_layers::install(app);
+    hearthling::install_fur(app);
     app.add_systems(
         bevy::prelude::PostUpdate,
         update_glow.after(super::atmosphere::sync),
@@ -415,7 +416,7 @@ pub(super) fn disable_hdr(entity: &mut EntityWorldMut) {
     entity.remove::<(Hdr, bevy::post_process::bloom::Bloom)>();
 }
 
-pub(super) fn filter_terrain_texture(image: &mut Image) {
+pub(in crate::production_voxel_renderer) fn filter_terrain_texture(image: &mut Image) {
     use bevy::image::{ImageFilterMode, ImageSamplerDescriptor};
     let descriptor = &mut image.texture_descriptor;
     if descriptor.mip_level_count == 1

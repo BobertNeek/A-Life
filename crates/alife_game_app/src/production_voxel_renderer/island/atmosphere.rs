@@ -116,7 +116,7 @@ fn lighting(climate: IslandClimate) -> Lighting {
     result
 }
 
-pub(super) fn smooth(low: f32, high: f32, value: f32) -> f32 {
+pub(in crate::production_voxel_renderer) fn smooth(low: f32, high: f32, value: f32) -> f32 {
     let t = ((value - low) / (high - low)).clamp(0., 1.);
     t * t * (3. - 2. * t)
 }

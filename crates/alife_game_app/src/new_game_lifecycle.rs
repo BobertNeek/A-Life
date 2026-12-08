@@ -196,17 +196,19 @@ pub fn stage_phase3_new_game_with_founder(
         && std::env::var_os("ALIFE_GRAPHICS_CAPTURE_FAMILY").is_some()
     {
         game.world.prepare_island_family_capture()?;
-        if std::env::var("ALIFE_GRAPHICS_CAPTURE_MENU").as_deref() == Ok("kinship") {
+        if matches!(
+            std::env::var("ALIFE_GRAPHICS_CAPTURE_MENU").as_deref(),
+            Ok("kinship" | "play")
+        ) {
             stage_review_family(&mut game)?;
         }
-        for creature in &mut game.creatures {
-            if let Some(record) = game.world.organism_registry().get(creature.organism_id) {
-                let body = record.biochemistry();
-                creature.genome_id = record.genome().id;
-                creature.development_tick = body.development.last_update_tick;
-                creature.mind.tick = body.tick;
-                creature.mind.homeostasis = body.homeostasis;
-            }
+        sync_review_creatures(&mut game);
+    }
+    #[cfg(debug_assertions)]
+    if std::env::var_os("ALIFE_GRAPHICS_CAPTURE_DIR").is_some() {
+        if let Ok(pose) = std::env::var("ALIFE_GRAPHICS_CAPTURE_HEARTHLING") {
+            stage_review_portrait(&mut game.world, &pose)?;
+            sync_review_creatures(&mut game);
         }
     }
     if game.world.organism_registry().len() != usize::from(request.population)
@@ -243,6 +245,37 @@ pub fn stage_phase3_new_game_with_founder(
         return Ok(staged);
     }
     Ok(staged)
+}
+
+#[cfg(debug_assertions)]
+fn sync_review_creatures(game: &mut alife_world::CanonicalNewGame) {
+    for creature in &mut game.creatures {
+        if let Some(record) = game.world.organism_registry().get(creature.organism_id) {
+            let body = record.biochemistry();
+            creature.genome_id = record.genome().id;
+            creature.development_tick = body.development.last_update_tick;
+            creature.mind.tick = body.tick;
+            creature.mind.homeostasis = body.homeostasis;
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+fn stage_review_portrait(
+    world: &mut alife_world::HeadlessWorld,
+    pose: &str,
+) -> Result<(), GameAppShellError> {
+    let mut fields = pose.split(',');
+    let [x, z, yaw] = [fields.next(), fields.next(), fields.next()].map(|field| {
+        field
+            .and_then(|field| field.parse::<f32>().ok())
+            .filter(|value| value.is_finite())
+    });
+    let (Some(x), Some(z), Some(yaw)) = (x, z, yaw) else {
+        return Err(invalid_launch("Invalid Hearthling review pose"));
+    };
+    world.prepare_island_portrait_capture([x, z], yaw)?;
+    Ok(())
 }
 
 #[cfg(debug_assertions)]
