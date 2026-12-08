@@ -309,7 +309,5 @@ def distance(doc, buf, lod):
 
 
 if __name__ == "__main__":
-    doc, binary = open_glb(HERE / "hearthling.glb")
-    adult_to_elder(doc, binary)
-    for level in (1, 2):
-        distance(doc, binary, level)
+    from build_hearthling_hero import build
+    build()

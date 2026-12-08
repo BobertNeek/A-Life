@@ -11,12 +11,27 @@ priority; returning to Neutral fades the cue out. Pause freezes its blend.
 This is transient presentation state reconstructed after loading, not a change
 to biology, learned behavior, saved creature identity, or the shipping model.
 
-Export with Blender 5.2.1 using `scripts/export_hearthling.py`, then refresh
-registrations with `python scripts/register_approved_art.py`. The exporter uses
-the retained sculpt, face, eye, fur and runtime optimization scripts.
-`scripts/render_hearthling_states.py` reimports the exported model for visual
-inspection. Validate registered assets through the game app's
-`validate-production-assets` command. Historical revision evidence remains in Git.
+## Sculpt and groom
+
+Run `blender -b --python-exit-code 1 -P scripts/export_hearthling.py` to build the
+adult, elder, distance meshes, shared groom maps and editable Blender file.
+The system Python needs NumPy, SciPy, Pillow and fast-simplification. Set
+`HEARTHLING_PYTHON` to select its executable. Keep Git commit `61df1be9`
+available as the source of rest transforms, bind matrices and animation tracks.
+Run `scripts/render_hearthling_hero.py` in Blender with `-- plates` to measure
+stage heights, then run `python scripts/register_approved_art.py` to refresh digests.
+
+All groom textures use UV0. Adult and Elder albedo use sRGB. Sample the tangent
+normal, packed roughness/AO, flow and ear masks as linear data. In
+`groom/roughness-ao.png`, R is occlusion, G is roughness and B is metallic.
+Decode `groom/fur-flow.png` RG as `2 * rg - 1` in the glTF tangent basis.
+B controls fur coverage. In `groom/ear-sss.png`, R increases toward the thin
+ear membrane. The fur cards use `groom/guard-hairs.png` and a 0.27 alpha cutoff.
+The distance GLBs contain six adult materials followed by six Elder counterparts
+in matching order. Run `python scripts/build_hearthling_lod_verify.py` to check
+the animation streams, material variants and sampled silhouettes.
+
+## Earlier sculpt history
 
 The selected 09/16/19 pass rounds the existing digits and palm transition,
 softens the crown, and bakes finer fur relief into the existing shared atlas.

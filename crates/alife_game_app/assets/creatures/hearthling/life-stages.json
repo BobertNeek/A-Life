@@ -1,6 +1,6 @@
 {
   "adult_reference_height_m": 1.0,
-  "source_rest_height_m": 2.159832,
+  "source_rest_height_m": 2.100883,
   "lod_switch_distance_m": [
     25,
     85
@@ -11,32 +11,42 @@
     "Baby": {
       "scale": 0.55,
       "head": [
-        1.1,
-        1.09,
-        1.1
+        1.15,
+        1.115,
+        1.14
       ],
       "ears": [
+        1.1,
         1.12,
-        1.15,
-        1.12
+        1.1
       ],
       "ear_roll_deg": 12,
-      "verified_reference_height_m": 0.5737
+      "verified_reference_height_m": 0.57753,
+      "spine": [
+        1.09,
+        0.97,
+        1.07
+      ]
     },
     "Child": {
       "scale": 0.65,
       "head": [
-        1.06,
-        1.05,
-        1.06
+        1.085,
+        1.065,
+        1.08
       ],
       "ears": [
-        1.07,
-        1.09,
-        1.07
+        1.06,
+        1.08,
+        1.06
       ],
       "ear_roll_deg": 7,
-      "verified_reference_height_m": 0.6673
+      "verified_reference_height_m": 0.67117,
+      "spine": [
+        1.045,
+        0.985,
+        1.045
+      ]
     },
     "Adolescent": {
       "scale": 0.85,
@@ -56,7 +66,7 @@
         1.04,
         0.97
       ],
-      "verified_reference_height_m": 0.8752
+      "verified_reference_height_m": 0.87723
     },
     "Adult": {
       "scale": 1,
@@ -88,7 +98,7 @@
       "ear_roll_deg": 2,
       "near_model": "hearthling_elder.glb",
       "distance_material_variant": "Elder",
-      "verified_reference_height_m": 0.9857
+      "verified_reference_height_m": 0.98951
     }
   },
   "scale_basis": "Multiply the existing adult actor scale by stage.scale. The one-metre reference is for comparing heights across stages."
