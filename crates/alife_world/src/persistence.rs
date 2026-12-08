@@ -1036,6 +1036,8 @@ pub struct WorldSaveState {
     pub terrain: Option<crate::TerrainBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terrain_state: Option<crate::TerrainState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub island_climate: Option<crate::IslandClimate>,
     pub tick: Tick,
     pub next_entity_id: u64,
     pub next_organism_id: u64,
@@ -1246,6 +1248,8 @@ impl<'de> Deserialize<'de> for WorldSaveState {
             terrain: Option<crate::TerrainBinding>,
             #[serde(default)]
             terrain_state: Option<crate::TerrainState>,
+            #[serde(default)]
+            island_climate: Option<crate::IslandClimate>,
             tick: Tick,
             next_entity_id: u64,
             #[serde(default)]
@@ -1351,6 +1355,7 @@ impl<'de> Deserialize<'de> for WorldSaveState {
             disable_age_death: wire.disable_age_death,
             terrain: wire.terrain,
             terrain_state: wire.terrain_state,
+            island_climate: wire.island_climate,
             tick: wire.tick,
             next_entity_id: wire.next_entity_id,
             next_organism_id,

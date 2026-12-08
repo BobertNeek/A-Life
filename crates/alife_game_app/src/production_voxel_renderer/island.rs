@@ -1,4 +1,5 @@
 //! Island chunk and prop rendering for the playable world.
+pub(super) mod atmosphere;
 mod nursery;
 use super::*;
 use bevy::{
@@ -17,17 +18,26 @@ fn placements() -> &'static [Prop] {
     })
 }
 pub(super) fn has_baked_art(terrain: Option<&alife_world::WorldTerrain>) -> bool {
-    terrain.is_some_and(|terrain| terrain.binding() == alife_world::island_terrain().binding())
+    terrain.is_some_and(|terrain| {
+        terrain.binding() == alife_world::island_terrain().binding() || is_v2(terrain)
+    })
+}
+
+pub(super) fn is_v2(terrain: &alife_world::WorldTerrain) -> bool {
+    terrain.binding() == alife_world::island_v2_terrain().binding()
 }
 
 #[derive(Resource)]
 pub(super) struct IslandAssets {
     terrain: Handle<Gltf>,
     props: BTreeMap<String, Handle<Gltf>>,
+    v2: bool,
     surface: std::sync::Arc<alife_world::TerrainSurface>,
     spawned: bool,
     bootstrap_ground: Option<Entity>,
     next_update: f64,
+    terrain_roughness: Vec<(Handle<StandardMaterial>, f32)>,
+    wet: bool,
 }
 #[derive(Component)]
 pub(super) struct TerrainLod {
@@ -158,7 +168,17 @@ fn prop_view_state(
 }
 
 pub(super) fn stop(world: &mut World) {
-    world.remove_resource::<IslandAssets>();
+    if let Some(island) = world.remove_resource::<IslandAssets>() {
+        if island.wet {
+            let mut materials = world.resource_mut::<Assets<StandardMaterial>>();
+            for (handle, dry) in island.terrain_roughness {
+                if let Some(material) = materials.get_mut(&handle) {
+                    material.perceptual_roughness = dry;
+                }
+            }
+        }
+    }
+    atmosphere::restore_camera(world);
 }
 pub(super) fn start(world: &mut World) {
     let Some(selected) = world.get_resource::<creature_grounding::SelectedTerrain>() else {
@@ -167,7 +187,9 @@ pub(super) fn start(world: &mut World) {
     if !has_baked_art(Some(&selected.0)) {
         return;
     }
+    let v2 = is_v2(&selected.0);
     let surface = selected.0.surface().clone();
+    stop(world);
     world.insert_resource(IslandActive);
     let mut lights = world.query_filtered::<(
         Entity,
@@ -193,12 +215,32 @@ pub(super) fn start(world: &mut World) {
         return;
     };
     let mut handles = BTreeMap::new();
-    for p in placements() {
-        handles
-            .entry(p.kind.clone())
-            .or_insert_with(|| server.load(format!("landscape/island/{}.glb", p.kind)));
+    if !v2 {
+        for p in placements() {
+            handles
+                .entry(p.kind.clone())
+                .or_insert_with(|| server.load(format!("landscape/island/{}.glb", p.kind)));
+        }
     }
-    let terrain = server.load("landscape/island/terrain-chunks.glb");
+    let terrain = server.load(if v2 {
+        "landscape/island-v2/terrain-chunks.glb"
+    } else {
+        "landscape/island/terrain-chunks.glb"
+    });
+    let details: Vec<(String, Handle<Scene>)> = if v2 {
+        ["inland-water", "surface-detail"]
+            .into_iter()
+            .map(|name| {
+                let scene = server.load(
+                    bevy::gltf::GltfAssetLabel::Scene(0)
+                        .from_asset(format!("landscape/island-v2/{name}.glb")),
+                );
+                (name.to_owned(), scene)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let size = Vec2::splat(10000.0);
     let center = Vec3::new(
         surface.origin_x + (surface.width - 1) as f32 * surface.spacing * 0.5,
@@ -228,12 +270,29 @@ pub(super) fn start(world: &mut World) {
     world.insert_resource(IslandAssets {
         terrain,
         props: handles,
+        v2,
         surface: surface.clone(),
         spawned: false,
         bootstrap_ground: Some(bootstrap_ground),
         next_update: 0.0,
+        terrain_roughness: Vec::new(),
+        wet: false,
     });
-    nursery::plant(world, &surface);
+    if v2 {
+        atmosphere::spawn_particles(world, &surface);
+        for (name, scene) in details {
+            world
+                .spawn((
+                    Name::new(name),
+                    SceneRoot(scene),
+                    Fvr04ProductionRuntimeSceneRoot,
+                    bevy::picking::Pickable::IGNORE,
+                ))
+                .observe(ignore_detail_picking);
+        }
+    } else {
+        nursery::plant(world, &surface);
+    }
     let (mesh, mut material, images) = terrain_water::island_water(&surface, size, center);
     let [shore, ripple] = images.map(|image| world.resource_mut::<Assets<Image>>().add(image));
     material.base_color_texture = Some(shore);
@@ -250,6 +309,18 @@ pub(super) fn start(world: &mut World) {
         NotShadowCaster,
         Fvr04ProductionRuntimeSceneRoot,
     ));
+}
+
+fn ignore_detail_picking(
+    ready: On<bevy::scene::SceneInstanceReady>,
+    children: Query<&Children>,
+    mut commands: Commands,
+) {
+    for entity in children.iter_descendants(ready.entity) {
+        commands
+            .entity(entity)
+            .insert(bevy::picking::Pickable::IGNORE);
+    }
 }
 /// The real island is immediately visible, even while the authored glTF is
 /// streaming. The coarse mesh samples the same immutable heightfield and never
@@ -335,6 +406,7 @@ pub(super) fn update(
     assets: Option<ResMut<IslandAssets>>,
     gltfs: Option<Res<Assets<Gltf>>>,
     gltf_meshes: Option<Res<Assets<GltfMesh>>>,
+    standard_materials: Option<Res<Assets<StandardMaterial>>>,
     mut chunks: Query<
         (
             &mut Mesh3d,
@@ -370,6 +442,7 @@ pub(super) fn update(
             return;
         }
         let surface = &assets.surface;
+        let mut material_handles = BTreeMap::new();
         let nx = (surface.width - 1).div_ceil(32);
         let nz = (surface.depth - 1).div_ceil(32);
         for z in 0..nz {
@@ -388,6 +461,11 @@ pub(super) fn update(
                         .clone()
                         .expect("approved terrain material")
                 });
+                for handle in &materials {
+                    material_handles
+                        .entry(handle.id())
+                        .or_insert_with(|| handle.clone());
+                }
                 let cx = surface.origin_x
                     + (x * 32 + 16).min(surface.width - 1) as f32 * surface.spacing;
                 let cz = surface.origin_z
@@ -409,7 +487,8 @@ pub(super) fn update(
             }
         }
         let mut shared_prop_material = None;
-        for p in placements() {
+        let prop_placements = if assets.v2 { &[] } else { placements() };
+        for p in prop_placements {
             let gltf = gltfs.get(&assets.props[&p.kind]).unwrap();
             let position = grounded_prop_position(&p.kind, p.position, surface);
             let tree = matches!(p.kind.as_str(), "Broadleaf" | "Conifer" | "Sapling");
@@ -458,6 +537,14 @@ pub(super) fn update(
             }
         }
         info!("Island loaded: {nx}x{nz} terrain chunks, shared prop meshes, 3 LODs");
+        if let Some(materials) = standard_materials.as_deref() {
+            assets.terrain_roughness = material_handles
+                .into_values()
+                .filter_map(|handle| {
+                    Some((handle.clone(), materials.get(&handle)?.perceptual_roughness))
+                })
+                .collect();
+        }
         if let Some(ground) = assets.bootstrap_ground.take() {
             commands.entity(ground).despawn();
         }

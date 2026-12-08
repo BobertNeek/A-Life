@@ -2007,6 +2007,7 @@ pub struct HeadlessWorld {
     disable_age_death: bool,
     thermal_contact_candidate: Option<ThermalContactCandidate>,
     terrain: Option<crate::WorldTerrain>,
+    island_climate: Option<crate::IslandClimate>,
     tick: Tick,
     next_entity_id: u64,
     next_organism_id: u64,
@@ -2197,6 +2198,100 @@ impl HeadlessWorld {
         self.enable_terrain_for_new_game(crate::island_terrain(), Vec3f::new(80.0, 0.0, 250.0))
     }
 
+    pub fn enable_island_v2_for_new_game(&mut self) -> Result<(), ScaffoldContractError> {
+        self.enable_island_v2_at_for_new_game(0)
+    }
+
+    /// Set the initial island clock without advancing organism or ecology ticks.
+    pub fn enable_island_v2_at_for_new_game(
+        &mut self,
+        start_offset: u32,
+    ) -> Result<(), ScaffoldContractError> {
+        if u64::from(start_offset) >= crate::ISLAND_DAY_TICKS {
+            return Err(ScaffoldContractError::InvalidId);
+        }
+        let mut candidate = self.clone();
+        let terrain = crate::island_v2_terrain();
+        let zones = crate::island_climate::zones(&terrain)?;
+        for label in ["hazard-01", "obstacle-01", "obstacle-02"] {
+            if let Some(id) = candidate.entity_id(label) {
+                candidate.editor_remove_object(id)?;
+            }
+        }
+        let mut origin = crate::NURSERY_CENTER;
+        if let Some(founder) = candidate
+            .entity_id("founder-01")
+            .and_then(|id| candidate.entity(id))
+        {
+            origin.x -= founder.position.x;
+            origin.z -= founder.position.y;
+        }
+        candidate.enable_terrain_for_new_game(terrain, origin)?;
+        candidate.ecology.config.max_zones = candidate.ecology.config.max_zones.max(zones.len());
+        candidate.ecology.zones = zones;
+        candidate.ecology.validate()?;
+        candidate.rebuild_ecology_metrics();
+        candidate.island_climate = Some(crate::IslandClimate::at(
+            candidate.seed,
+            candidate.tick,
+            start_offset,
+        ));
+        *self = candidate;
+        Ok(())
+    }
+
+    pub fn island_climate(&self) -> Option<crate::IslandClimate> {
+        self.island_climate
+    }
+
+    pub fn island_water_at(&self, x: f32, z: f32) -> Option<crate::IslandWater> {
+        self.island_climate?;
+        crate::island_climate::water_at(self.terrain.as_ref()?, x, z)
+    }
+
+    pub fn island_microclimate_at(&self, x: f32, z: f32) -> Option<&crate::ZoneMicroclimate> {
+        self.island_climate?;
+        let distance =
+            |zone: &TerrainZone| crate::island_climate::horizontal_distance(zone.center, x, z);
+        if self.island_water_at(x, z) == Some(crate::IslandWater::Fresh) {
+            if let Some(zone) = self
+                .ecology
+                .zones
+                .iter()
+                .filter(|zone| {
+                    zone.microclimate
+                        .as_ref()
+                        .is_some_and(|climate| climate.water == Some(crate::IslandWater::Fresh))
+                        && distance(zone) <= zone.radius
+                })
+                .min_by(|a, b| distance(a).total_cmp(&distance(b)))
+            {
+                return zone.microclimate.as_ref();
+            }
+            return self.ecology.zone(EcologyZoneId(4))?.microclimate.as_ref();
+        }
+        self.ecology
+            .zones
+            .iter()
+            .filter(|zone| distance(zone) <= zone.radius)
+            .min_by(|a, b| distance(a).total_cmp(&distance(b)))?
+            .microclimate
+            .as_ref()
+    }
+
+    fn advance_island_climate(&mut self) {
+        let start = self
+            .island_climate
+            .map_or(0, |climate| climate.start_offset);
+        let climate = crate::IslandClimate::at(self.seed, self.tick, start);
+        self.island_climate = Some(climate);
+        if climate.weather == crate::IslandWeather::Rain {
+            for bed in &mut self.ecology.orchard_beds {
+                bed.watered = true;
+            }
+        }
+    }
+
     /// Convert the existing flat scenario's X/Y layout into this heightfield's
     /// X/Z plane. Placement is transactional; movement never searches for routes.
     pub fn enable_terrain_for_new_game(
@@ -2260,6 +2355,7 @@ impl HeadlessWorld {
             disable_age_death: false,
             thermal_contact_candidate: None,
             terrain: None,
+            island_climate: None,
             tick: Tick::ZERO,
             next_entity_id: DEFAULT_ENTITY_ID_START,
             next_organism_id: DEFAULT_ORGANISM_ID_START,
@@ -2954,6 +3050,9 @@ impl HeadlessWorld {
         // staged world's causal clock before admitting a next-tick newborn or
         // its habitat membership. The transaction still publishes atomically.
         candidate.tick = next_tick;
+        if candidate.island_climate.is_some() {
+            candidate.advance_island_climate();
+        }
         candidate.prune_ingestion_observations();
 
         if let Some((pair, child_position)) = conception_pair {
@@ -3649,6 +3748,12 @@ impl HeadlessWorld {
         // opt-in rule when it changes this world's future lifecycle behavior.
         if self.disable_age_death {
             digest.write_bytes(b"alife.world.disable-age-death.v1");
+        }
+        if let Some(climate) = self.island_climate {
+            digest.write_bytes(b"alife.world.island-climate.v1");
+            digest.write_bytes(
+                &serde_json::to_vec(&climate).map_err(|_| ScaffoldContractError::InvalidId)?,
+            );
         }
         Ok(HeadlessWorldSignatureDigest {
             schema_version,
@@ -4430,6 +4535,7 @@ impl HeadlessWorld {
             disable_age_death: self.disable_age_death,
             terrain: self.terrain_binding(),
             terrain_state: self.terrain.as_ref().map(crate::WorldTerrain::state),
+            island_climate: self.island_climate,
             tick: self.tick,
             next_entity_id: self.next_entity_id,
             next_organism_id,
@@ -4487,6 +4593,15 @@ impl HeadlessWorld {
             }
         }
         let terrain = crate::WorldTerrain::restore(state.terrain, state.terrain_state.as_ref())?;
+        if state.island_climate.is_some_and(|climate| {
+            terrain
+                .as_ref()
+                .is_none_or(|terrain| terrain.binding() != crate::island_v2_terrain().binding())
+                || u64::from(climate.start_offset) >= crate::ISLAND_DAY_TICKS
+                || climate != crate::IslandClimate::at(state.seed, state.tick, climate.start_offset)
+        }) {
+            return Err(ScaffoldContractError::InvalidId);
+        }
         let max_present_organism_id = state
             .objects
             .iter()
@@ -4621,6 +4736,7 @@ impl HeadlessWorld {
             seed: state.seed,
             disable_age_death: state.disable_age_death,
             terrain,
+            island_climate: state.island_climate,
             tick: state.tick,
             next_entity_id: state.next_entity_id,
             next_organism_id: state.next_organism_id,

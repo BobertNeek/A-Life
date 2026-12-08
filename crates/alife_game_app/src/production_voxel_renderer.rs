@@ -2121,8 +2121,10 @@ pub fn spawn_fvr03_production_voxel_scene(
             live_care_feedback::sync.after(god_hand::animate),
             sync_fvr11_creature_contact_shadows,
             sync_fvr04_camera_follow,
-            island::constrain_camera.after(sync_fvr04_camera_follow),
+            menu::island_map::glide.after(sync_fvr04_camera_follow),
+            island::constrain_camera.after(menu::island_map::glide),
             island::update.after(island::constrain_camera),
+            island::atmosphere::sync.after(island::update),
             sync_fvr04_creature_label,
             sync_fvr05_panel_visibility,
             sync_fvr05_overlay_visibility,
@@ -2892,6 +2894,7 @@ fn spawn_fvr04_runtime_scene_candidate(
     } = candidate;
     let snapshot = &runtime_state.snapshot;
     let selected = fvr04_runtime_scene_selection(&runtime_state, &visible_tiles);
+    spawn_fvr04_prepared_lighting(world, lighting);
     if let Some(terrain) = runtime_state.terrain.as_ref() {
         world.insert_resource(creature_grounding::SelectedTerrain(terrain.clone()));
     } else {
@@ -2942,7 +2945,6 @@ fn spawn_fvr04_runtime_scene_candidate(
             selection,
         );
     }
-    spawn_fvr04_prepared_lighting(world, lighting);
     let scene = Fvr03ProductionVoxelSceneResource {
         schema: FVR03_PRODUCTION_VOXEL_RENDERER_SCHEMA,
         schema_version: FVR03_PRODUCTION_VOXEL_RENDERER_SCHEMA_VERSION,

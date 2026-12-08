@@ -199,6 +199,14 @@ struct Day;
 #[derive(Component)]
 struct Daylight;
 #[derive(Component)]
+struct WeatherGlyph;
+#[derive(Component)]
+struct WeatherBadge;
+#[derive(Component)]
+struct WeatherTip;
+#[derive(Component)]
+struct PhaseTip;
+#[derive(Component)]
 struct Stage;
 #[derive(Component)]
 struct Age;
@@ -418,8 +426,11 @@ pub(super) fn spawn(world: &mut World) {
             .id();
         if image == "Sun" {
             world.entity_mut(entity).insert(Daylight);
+        } else {
+            world.entity_mut(entity).insert(WeatherGlyph);
+            world.entity_mut(badge).insert(WeatherBadge);
         }
-        paper::tooltip(
+        let tip = paper::tooltip(
             world,
             badge,
             if image == "Weather" {
@@ -429,6 +440,11 @@ pub(super) fn spawn(world: &mut World) {
             },
             true,
         );
+        if image == "Sun" {
+            world.entity_mut(tip).insert(PhaseTip);
+        } else {
+            world.entity_mut(tip).insert(WeatherTip);
+        }
     }
     divider(world, strip);
     use crate::ProductionRunMode::{FourX, OneX, TwoX};
@@ -888,17 +904,36 @@ pub(super) fn sync(world: &mut World) {
             node.bottom = Val::Px(card_bottom);
         }
     }
-    let day = format!("Day {}", tick.raw() / DAY_TICKS + 1);
+    let climate = island::atmosphere::world_climate(world);
+    let day = format!(
+        "Day {}",
+        climate.map_or(tick.raw() / DAY_TICKS + 1, |c| c.day)
+    );
     set_text::<Day>(world, &day);
     // Day one opens at 08:30. Match the published daylight window in island time.
     let minute = (tick.raw() % DAY_TICKS * 1_440 / DAY_TICKS + 510) % 1_440;
-    let sun = (330..1170).contains(&minute);
-    let daylight_text = if sun { "Daylight" } else { "Night" };
+    let phase = match climate.map(|c| c.phase()) {
+        Some(alife_world::DayPhase::Dawn) => "Dawn",
+        Some(alife_world::DayPhase::Day) => "Day",
+        Some(alife_world::DayPhase::Dusk) => "Dusk",
+        Some(alife_world::DayPhase::Night) => "Night",
+        None if (330..1170).contains(&minute) => "Day",
+        None => "Night",
+    };
+    let (weather, weather_glyph) = match climate.map(|c| c.weather) {
+        Some(alife_world::IslandWeather::Clear) => ("Clear", "Clear"),
+        Some(alife_world::IslandWeather::Breeze) => ("Breeze", "Breeze"),
+        Some(alife_world::IslandWeather::Rain) => ("Rain", "Rain"),
+        Some(alife_world::IslandWeather::Mist) => ("Mist", "Mist"),
+        None => ("Weather unknown", "Weather"),
+    };
+    set_text::<PhaseTip>(world, phase);
+    set_text::<WeatherTip>(world, weather);
     for mut description in world
         .query_filtered::<&mut AccessibilityNode, With<Strip>>()
         .iter_mut(world)
     {
-        description.set_description(format!("{day}. {daylight_text}. Weather unknown."));
+        description.set_description(format!("{day}. {phase}. {weather}."));
     }
     if card_visible {
         for mut description in world
@@ -908,7 +943,9 @@ pub(super) fn sync(world: &mut World) {
             description.set_description(format!("{stage}. Age {age}."));
         }
     }
-    let daylight = world.resource::<Icons>().0[if sun { "Sun" } else { "Moon" }].clone();
+    let icons = &world.resource::<Icons>().0;
+    let daylight = icons[if phase == "Night" { "Moon" } else { "Sun" }].clone();
+    let weather_icon = icons[weather_glyph].clone();
     for mut icon in world
         .query_filtered::<&mut ImageNode, With<Daylight>>()
         .iter_mut(world)
@@ -916,6 +953,25 @@ pub(super) fn sync(world: &mut World) {
         if icon.image != daylight {
             icon.image = daylight.clone();
         }
+    }
+    for mut icon in world
+        .query_filtered::<&mut ImageNode, With<WeatherGlyph>>()
+        .iter_mut(world)
+    {
+        if icon.image != weather_icon {
+            icon.image = weather_icon.clone();
+        }
+        icon.color = if climate.is_some() {
+            paper::INK
+        } else {
+            paper::STONE
+        };
+    }
+    for mut badge in world
+        .query_filtered::<&mut AccessibilityNode, With<WeatherBadge>>()
+        .iter_mut(world)
+    {
+        badge.set_label(weather);
     }
 
     set_text::<Stage>(world, stage);

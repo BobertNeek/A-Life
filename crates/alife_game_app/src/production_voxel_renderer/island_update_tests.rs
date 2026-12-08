@@ -56,10 +56,13 @@ fn fixture() -> (App, Entity) {
         .insert_resource(IslandAssets {
             terrain: Handle::default(),
             props: BTreeMap::new(),
+            v2: false,
             surface: std::sync::Arc::new(flat_surface()),
             spawned: true,
             bootstrap_ground: None,
             next_update: 0.0,
+            terrain_roughness: Vec::new(),
+            wet: false,
         })
         .add_systems(Update, (update, record_changes).chain());
     let camera = app

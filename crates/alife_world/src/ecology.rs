@@ -64,6 +64,8 @@ pub struct TerrainZone {
     pub radius: f32,
     pub resource_bias: f32,
     pub hazard_pressure: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub microclimate: Option<crate::ZoneMicroclimate>,
 }
 
 impl TerrainZone {
@@ -84,13 +86,19 @@ impl TerrainZone {
             radius,
             resource_bias,
             hazard_pressure,
+            microclimate: None,
         };
         zone.validate()?;
         Ok(zone)
     }
 
     pub fn contains(&self, position: Vec3f) -> bool {
-        distance(self.center, position) <= self.radius
+        if self.microclimate.is_some() {
+            crate::island_climate::horizontal_distance(self.center, position.x, position.z)
+                <= self.radius
+        } else {
+            distance(self.center, position) <= self.radius
+        }
     }
 
     pub fn validate(&self) -> Result<(), ScaffoldContractError> {
@@ -104,7 +112,11 @@ impl TerrainZone {
                 return Err(ScaffoldContractError::NonFiniteFloat);
             }
         }
-        if self.radius <= 0.0
+        if self
+            .microclimate
+            .as_ref()
+            .is_some_and(|climate| !climate.valid())
+            || self.radius <= 0.0
             || !(0.0..=1.0).contains(&self.resource_bias)
             || !(0.0..=1.0).contains(&self.hazard_pressure)
         {

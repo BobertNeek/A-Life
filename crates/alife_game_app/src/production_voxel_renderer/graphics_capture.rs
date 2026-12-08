@@ -249,8 +249,23 @@ pub(super) fn capture_player_view(
     } else {
         format!("view-{stamp}")
     };
+    #[cfg(feature = "gpu-runtime")]
+    let climate = runtime
+        .as_ref()
+        .and_then(|runtime| runtime.runtime.world().island_climate())
+        .map(|climate| {
+            serde_json::json!({
+                "day": climate.day,
+                "tick_of_day": climate.tick_of_day,
+                "phase": format!("{:?}", climate.phase()),
+                "weather": climate.weather,
+            })
+        });
+    #[cfg(not(feature = "gpu-runtime"))]
+    let climate: Option<serde_json::Value> = None;
     let receipt = serde_json::json!({
         "terrain_binding": highlands.as_ref().map(|t| t.0.binding()),
+        "island_climate": climate,
         "camera": cameras.iter().next().map(|(t,p)| serde_json::json!({
             "position":t.translation.to_array(),"rotation":t.rotation.to_array(),
             "view_height_m":island::view_height(p),

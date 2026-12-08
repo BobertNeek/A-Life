@@ -1,6 +1,7 @@
 //! A small modal player menu. Debug rails remain separate; world truth stays in runtime.
 mod field_camera;
 mod garden_survey;
+pub(super) mod island_map;
 use super::{
     parchment as paper,
     status_hud::{Control, HudInput},
@@ -41,6 +42,8 @@ pub(super) enum Action {
     Photos,
     Garden,
     Map,
+    MapFilter(island_map::Filter),
+    MapPin(island_map::Pin),
     VisitBed,
     FindSoil,
     NextBed,
@@ -91,7 +94,15 @@ const SPEED: [(Action, &str); 5] = [
     (Action::Max, "Max"),
     (Action::Back, "Back"),
 ];
-const MAP: [(Action, &str); 1] = [(Action::Back, "Back")];
+const MAP: [(Action, &str); 4] = [
+    (
+        Action::MapFilter(island_map::Filter::Creatures),
+        "Creatures",
+    ),
+    (Action::MapFilter(island_map::Filter::Gardens), "Gardens"),
+    (Action::MapFilter(island_map::Filter::Places), "Places"),
+    (Action::Back, "Close"),
+];
 const SETTINGS: [(Action, &str); 2] = [(Action::Focus, "Autopause"), (Action::Back, "Back")];
 
 const CONFIRM_LOAD: [(Action, &str); 2] = [
@@ -143,6 +154,8 @@ pub(crate) struct MenuState {
     release_gate: bool,
     initialized: bool,
     selected: usize,
+    map_pins: Vec<island_map::Pin>,
+    map_action: Option<Action>,
     load_phase: LoadPhase,
     load_origin: Screen,
     pointer_confirm_armed: bool,
@@ -399,7 +412,12 @@ impl MenuState {
                 action = Some(Action::Load);
             }
         } else {
-            let count = self.rows().len();
+            let count = self.rows().len()
+                + if self.screen == Screen::Map {
+                    self.map_pins.len()
+                } else {
+                    0
+                };
             let tab = keyboard.just_pressed(KeyCode::Tab);
             let reverse = keyboard.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
             if keyboard.any_just_pressed([KeyCode::ArrowDown, KeyCode::ArrowRight])
@@ -414,7 +432,12 @@ impl MenuState {
             // Focus loss clears Bevy's held keys, so an OS repeat can look like a
             // new edge. Every row, including Play and Quit, needs a fresh press.
             if fresh_enter && keyboard.any_just_pressed([KeyCode::Enter, KeyCode::NumpadEnter]) {
-                action = Some(self.rows()[self.selected].0);
+                action = self.rows().get(self.selected).map(|row| row.0).or_else(|| {
+                    self.map_pins
+                        .get(self.selected - self.rows().len())
+                        .copied()
+                        .map(Action::MapPin)
+                });
             }
             if self.screen != Screen::ConfirmLoad {
                 if keyboard.just_pressed(KeyCode::KeyS) {
@@ -469,6 +492,9 @@ impl MenuState {
                 outcome.opening = true;
                 self.screen = Screen::Map;
                 self.selected = 0;
+            }
+            Some(action @ (Action::MapFilter(_) | Action::MapPin(_))) => {
+                self.map_action = Some(action);
             }
             Some(Action::Photos) => {
                 if self.screen == Screen::Closed {
@@ -538,36 +564,6 @@ struct MenuButton {
 struct Status;
 #[derive(Component)]
 struct LoadWarning;
-#[derive(Component)]
-struct MapRelief;
-
-fn sync_map(world: &mut World) {
-    if world.resource::<MenuState>().screen != Screen::Map {
-        return;
-    }
-    let Some((entity, image)) = world
-        .query_filtered::<(Entity, &ImageNode), With<MapRelief>>()
-        .iter(world)
-        .next()
-    else {
-        return;
-    };
-    if image.image != Handle::<Image>::default() {
-        return;
-    }
-    #[cfg(feature = "gpu-runtime")]
-    let relief = world
-        .get_non_send_resource::<ProductionGpuBrainRuntimeResource>()
-        .and_then(|runtime| runtime.runtime.world().terrain())
-        .map(|terrain| garden_survey::overview(terrain.surface()));
-    #[cfg(not(feature = "gpu-runtime"))]
-    let relief: Option<Image> = None;
-    if let Some(relief) = relief {
-        let handle = world.resource_mut::<Assets<Image>>().add(relief);
-        world.get_mut::<ImageNode>(entity).unwrap().image = handle;
-    }
-}
-
 pub(super) fn install(app: &mut App, summary: &ProductionVoxelLaunchSummary) {
     let mut state = MenuState::default();
     // Recorded graphical performance keeps its existing uninterrupted launch path.
@@ -575,6 +571,8 @@ pub(super) fn install(app: &mut App, summary: &ProductionVoxelLaunchSummary) {
         state.open(summary.ui_settings.paused);
     }
     app.insert_resource(state);
+    app.init_resource::<island_map::Atlas>();
+    app.init_resource::<island_map::Glide>();
     spawn_ui(app.world_mut());
     field_camera::install(app);
     app.add_systems(
@@ -583,7 +581,7 @@ pub(super) fn install(app: &mut App, summary: &ProductionVoxelLaunchSummary) {
     )
     .add_systems(
         Update,
-        (sync_ui, (adapt_layout, sync_map).after(sync_ui))
+        (sync_ui, (adapt_layout, island_map::sync).after(sync_ui))
             .in_set(ProductionVoxelPresentationSet::RootReaders),
     );
     #[cfg(feature = "gpu-runtime")]
@@ -767,34 +765,19 @@ fn spawn_ui(world: &mut World) {
                     BorderColor::all(paper::WALNUT),
                 ))
                 .with_children(|panel| {
-                    if screen == Screen::Main || screen == Screen::Map {
+                    if screen == Screen::Map {
+                        island_map::mount(panel);
+                        return;
+                    }
+                    if screen == Screen::Main {
                         panel.spawn((
-                            paper::text(
-                                if screen == Screen::Main {
-                                    "Sanctuary"
-                                } else {
-                                    "Island Map"
-                                },
-                                20.,
-                            ),
+                            paper::text("Sanctuary", 20.),
                             Node {
                                 width: Val::Percent(100.),
                                 margin: UiRect::bottom(Val::Px(3.)),
                                 ..default()
                             },
                             TextLayout::new_with_justify(Justify::Center),
-                        ));
-                    }
-                    if screen == Screen::Map {
-                        panel.spawn((
-                            MapRelief,
-                            ImageNode::default(),
-                            Node {
-                                width: Val::Percent(100.),
-                                aspect_ratio: Some(4. / 3.),
-                                ..default()
-                            },
-                            paper::label(Role::Image, "Current island elevation"),
                         ));
                     }
                     if screen == Screen::Garden {
@@ -1084,6 +1067,7 @@ fn handle_input_with_availability(world: &mut World, availability: LoadAvailabil
         )
     });
     garden_survey::handle(world, &mut outcome, focused);
+    island_map::handle(world, &mut outcome, focused, left_pressed, cursor);
     let InputOutcome {
         opening,
         resume,
@@ -1392,6 +1376,9 @@ fn sync_ui(
         }
     }
     for (button, interaction, mut background) in &mut buttons {
+        if matches!(button.action, Action::MapPin(_)) {
+            continue;
+        }
         let selected = button.screen == state.screen
             && button.index == state.selected
             && state.screen != Screen::Closed;
@@ -1492,7 +1479,7 @@ fn apply_layout(world: &mut World, size: Vec2) {
             let width: f32 = if wide {
                 344.
             } else if panel.0 == Screen::Map {
-                (size.y - 100.).min(440.).max(180.)
+                (size.y - 105.).clamp(185., 870.)
             } else {
                 256.
             };
@@ -1520,7 +1507,7 @@ fn apply_layout(world: &mut World, size: Vec2) {
                 node.column_gap = Val::Px(10.0);
             }
         } else if let Some(button) = button {
-            if button.screen == Screen::Closed {
+            if matches!(button.screen, Screen::Closed | Screen::Map) {
                 continue;
             }
             if button.screen.illustrated() {

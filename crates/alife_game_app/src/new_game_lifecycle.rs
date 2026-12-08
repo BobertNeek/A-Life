@@ -142,7 +142,19 @@ pub fn stage_phase3_new_game_with_founder(
             alife_world::create_canonical_new_game_with_n2048_candidate(&config, &asset)?
         }
     };
-    game.world.enable_island_for_new_game()?;
+    // Review captures can start at an actual saved world-clock phase. Normal
+    // launches always use the standard world start, including release builds.
+    #[cfg(debug_assertions)]
+    let capture_clock = std::env::var_os("ALIFE_GRAPHICS_CAPTURE_DIR")
+        .and_then(|_| std::env::var("ALIFE_GRAPHICS_CAPTURE_ISLAND_TICK").ok())
+        .and_then(|value| value.parse::<u32>().ok());
+    #[cfg(not(debug_assertions))]
+    let capture_clock: Option<u32> = None;
+    if let Some(offset) = capture_clock {
+        game.world.enable_island_v2_at_for_new_game(offset)?;
+    } else {
+        game.world.enable_island_v2_for_new_game()?;
+    }
     game.world
         .set_age_death_disabled_for_new_game(request.disable_age_death)?;
     if game.world.organism_registry().len() != usize::from(request.population)
