@@ -754,7 +754,12 @@ mod tests {
             .iter()
             .all(|pin| (1..=2).contains(&pin.label.split_whitespace().count())));
         let beds = markers(&live, [false, true, false]);
-        assert_eq!(beds.len(), 1);
-        assert_eq!(beds[0].pin, Pin::Garden(bed));
+        assert_eq!(beds.len(), live.ecology().orchard_beds.len());
+        assert!(beds.iter().any(|marker| marker.pin == Pin::Garden(bed)));
+        for planted in &live.ecology().orchard_beds {
+            assert!(beds
+                .iter()
+                .any(|marker| marker.pin == Pin::Garden(planted.tile)));
+        }
     }
 }

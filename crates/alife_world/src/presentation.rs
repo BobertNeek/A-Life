@@ -90,6 +90,30 @@ pub struct WorldOrganismPresentationRow {
     pub familiarity: PresentationEvidence<PlayerFamiliarity>,
 }
 
+impl WorldOrganismPresentationRow {
+    /// Visible age follows the saved organism clock. Stock developmental schedules
+    /// end at Adult, so silvering uses the final quarter of the reference lifespan.
+    pub fn visible_life_stage(&self, tick: Tick) -> Option<alife_core::DevelopmentStage> {
+        use alife_core::{DevelopmentStage, PassiveBodyUpkeepPolicy};
+        let age = tick.raw().checked_sub(self.birth_tick.raw())?;
+        let stage = self
+            .phenotype
+            .brain_genome
+            .developmental_schedule
+            .milestones
+            .iter()
+            .rev()
+            .find(|milestone| milestone.begins_at.raw() <= age)?
+            .stage;
+        let silvering = PassiveBodyUpkeepPolicy::reference_lifespan_ticks(&self.phenotype) * 3 / 4;
+        Some(if stage == DevelopmentStage::Adult && age >= silvering {
+            DevelopmentStage::Elder
+        } else {
+            stage
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorldPresentationSnapshot {
     pub tick: Tick,

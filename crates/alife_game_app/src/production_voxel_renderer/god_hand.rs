@@ -41,6 +41,9 @@ pub(super) struct HandInteraction {
     pub ground: Option<Vec3>,
     pressed: Option<(StableVoxelObjectRef, f64, Vec2)>,
     pub held: Option<WorldEntityId>,
+    pub placement_valid: Option<bool>,
+    #[cfg(feature = "gpu-runtime")]
+    flick: Option<(Vec2, f64)>,
     #[cfg(feature = "gpu-runtime")]
     direct_prey_aim: Option<DirectPreyAim>,
     release_until: f64,
@@ -73,7 +76,7 @@ struct HandSource(Handle<Gltf>);
 fn hold_activation_delay_secs(kind: StableVoxelRefKind) -> f64 {
     match kind {
         StableVoxelRefKind::Resource => 0.08,
-        _ => 0.25,
+        _ => 0.4,
     }
 }
 
@@ -740,6 +743,21 @@ pub(super) fn input(
                     hand.pressed = None;
                     return;
                 }
+                let native_island = runtime.runtime.world().island_dressing_state().is_some();
+                if native_island && natural_drop && hand.placement_valid == Some(false) {
+                    // Keep the item raised when the actual pointer footprint is blocked.
+                    hand.pressed = None;
+                    return;
+                }
+                let flick =
+                    if native_island && natural_drop && mouse.just_released(MouseButton::Left) {
+                        hand.flick
+                            .take()
+                            .filter(|(_, at)| now - at < 0.105)
+                            .map(|(offset, _)| offset)
+                    } else {
+                        None
+                    };
                 let release = match reopened {
                     ReopenedChimeEnd::Native(receipt) => receipt,
                     ReopenedChimeEnd::Stock => runtime.runtime.release_player_hold(),
@@ -748,7 +766,15 @@ pub(super) fn input(
                     }
                 };
                 let released = match release {
-                    Ok(released) => released,
+                    Ok(released) => {
+                        if let (Some(id), Some(flick)) = (released, flick) {
+                            if runtime.runtime.world().can_roll_toy(id) {
+                                let _ =
+                                    runtime.runtime.roll_player_toy(id, (flick * 4.).to_array());
+                            }
+                        }
+                        released
+                    }
                     Err(error) => {
                         // The world still owns this hold. Retain local contact and follow
                         // intent so a later successful retry can finish the same gesture.
@@ -818,6 +844,7 @@ pub(super) fn input(
         }
         if hand.held.is_some() {
             hand.direct_prey_aim = None;
+            hand.placement_valid = Some(false);
             if REOPENED_CHIME_COMMIT_REVIEW {
                 if let Some(grip) = hand.reopened_chime.as_mut() {
                     // Every new held input sample must prove its own direct seat.
@@ -840,6 +867,17 @@ pub(super) fn input(
                     submit_chime_direct_aim(&mut hand, desired, |aim| {
                         runtime.runtime.move_player_hold(aim)
                     });
+                } else if runtime.runtime.world().island_dressing_state().is_some() {
+                    let accepted = runtime.runtime.move_player_hold(desired).is_ok();
+                    hand.placement_valid = Some(accepted);
+                    if accepted {
+                        if let Some(previous) = current {
+                            let delta = Vec2::new(desired.x - previous.x, desired.z - previous.z);
+                            if delta.length_squared() > 0.13_f32.powi(2) {
+                                hand.flick = Some((delta, now));
+                            }
+                        }
+                    }
                 } else {
                     let offered = slide_player_hold(desired, current, terrain_bound, |candidate| {
                         runtime.runtime.move_player_hold(candidate).is_ok()
@@ -2339,7 +2377,7 @@ mod tests {
         );
         assert_eq!(
             hold_activation_delay_secs(StableVoxelRefKind::Creature),
-            0.25
+            0.4
         );
     }
 

@@ -74,6 +74,8 @@ mod hearthling;
 #[cfg(test)]
 mod hearthling_asset_retirement_tests;
 mod island;
+#[cfg(feature = "gpu-runtime")]
+mod island_feedback;
 mod landmarks;
 mod landscape;
 mod live_care_feedback;
@@ -96,6 +98,8 @@ mod terrain_water;
 #[cfg(any(feature = "gpu-runtime", test))]
 mod toy_play;
 mod ux_input;
+#[cfg(feature = "gpu-runtime")]
+mod wildlife;
 use crate::{
     creature_visual_snapshot_from_parts_with_appearance,
     production_terrain::{ProductionTerrainSample, ProductionTerrainSampleMap},
@@ -1995,6 +1999,8 @@ pub fn spawn_fvr03_production_voxel_scene(
     let (mut scene, creature_scene) =
         spawn_fvr04_runtime_scene_candidate(app.world_mut(), prepared, &scene_assets);
     spawn_production_terrain_camera(app, &settings);
+    #[cfg(debug_assertions)]
+    graphics_capture::frame_review_camera(app.world_mut());
 
     if summary.record_performance {
         scene.performance_artifact_path = Some(write_fvr03_performance_artifact(&scene, None)?);
@@ -2047,10 +2053,19 @@ pub fn spawn_fvr03_production_voxel_scene(
         (
             (field_signs::sample, field_signs::draw).chain(),
             orchard::sync_plants,
+            wildlife::sync,
+            live_food_projection::animate_lanterns,
             orchard::fx::project,
             orchard::fx::drift,
         )
             .in_set(ProductionVoxelPresentationSet::AuthoritativeProjection),
+    );
+    #[cfg(feature = "gpu-runtime")]
+    app.add_systems(
+        Update,
+        island_feedback::sync
+            .after(god_hand::animate)
+            .in_set(ProductionVoxelPresentationSet::RootReaders),
     );
     landmarks::install(app);
     groundlight::install(app);
@@ -2105,6 +2120,7 @@ pub fn spawn_fvr03_production_voxel_scene(
         (
             animate_fvr04_creatures,
             hearthling::animate,
+            hearthling::update_models.after(hearthling::animate),
             landscape::reveal_creatures,
             creature_grounding::ground_creatures
                 .after(hearthling::animate)

@@ -128,7 +128,9 @@ fn image_with_mips(size: u32, mut pixels: Vec<[f32; 4]>, normal: bool, repeat: b
                     }
                 }
                 if normal {
-                    average = average.normalize();
+                    // Coarser mip footprints represent more distant or grazing rays.
+                    // Reduce their lateral slope as the sampled area grows.
+                    average = Vec3::new(average.x * 0.38, average.y * 0.38, average.z).normalize();
                 }
                 smaller.push([average.x, average.y, average.z, 1.0]);
             }
@@ -203,8 +205,10 @@ pub(super) fn island_water(
         for x in 0..RIPPLE_SIZE {
             let u = x as f32 / RIPPLE_SIZE as f32 * std::f32::consts::TAU;
             let v = y as f32 / RIPPLE_SIZE as f32 * std::f32::consts::TAU;
-            let nx = 0.09 * (u * 4.0 + v * 2.0).cos() + 0.035 * (u * 9.0 - v * 3.0).cos();
-            let ny = 0.045 * (u * 4.0 + v * 2.0).cos() - 0.012 * (u * 9.0 - v * 3.0).cos();
+            let nx = 0.042 * (u * 4.0 + v * 2.0 + 0.8 * (u - v).sin()).cos()
+                + 0.019 * (u * 9.0 - v * 3.0).cos();
+            let ny = 0.022 * (u * 4.0 + v * 2.0 + 0.8 * (u - v).sin()).cos()
+                - 0.008 * (u * 9.0 - v * 3.0).cos();
             let n = Vec3::new(nx, ny, 1.0).normalize();
             normals.push([n.x, n.y, n.z, 1.0]);
         }

@@ -816,6 +816,7 @@ pub struct ProductionConversationLineageUiState {
     slm_off: bool,
     developer_overlay: bool,
     bindings: Vec<SurfaceTokenBinding>,
+    pub(crate) last_player_emission: Option<(u64, Vec3f)>,
     last_player_receipt: Option<SpeechTranslationReceipt>,
     last_creature_receipt: Option<SpeechTranslationReceipt>,
     last_creature_utterance_id: Option<UtteranceId>,
@@ -857,6 +858,7 @@ impl ProductionConversationLineageUiState {
             slm_off: true,
             developer_overlay: summary.developer_overlay,
             bindings: alife_core::basic_vocabulary_bindings(),
+            last_player_emission: None,
             last_player_receipt: None,
             last_creature_receipt: None,
             last_creature_utterance_id: None,
@@ -2322,6 +2324,7 @@ fn complete_player_speech(
                 .push(SurfaceTokenBinding::try_new(&novel.surface, novel.token)?);
         }
     }
+    state.last_player_emission = Some((audible.utterance_id.raw(), audible.source_position));
     state.last_player_receipt = Some(receipt);
     state.complete_player_speech_input(origin);
     state.status = translation_warning.unwrap_or_else(|| match addressee {

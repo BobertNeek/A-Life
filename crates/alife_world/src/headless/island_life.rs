@@ -1,6 +1,6 @@
 //! Physical food stock and world-facing comfort on the sanctuary island.
 use super::*;
-use crate::sanctuary::{self, SanctuaryModel};
+use crate::sanctuary;
 use crate::{DayPhase, FoodVariety, IslandWater, IslandWeather, ISLAND_DAY_TICKS};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -205,6 +205,8 @@ pub struct IslandFood {
     born: Tick,
     changed: Tick,
     source: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    placement_source: Option<u16>,
 }
 
 impl IslandFood {
@@ -244,6 +246,8 @@ pub struct IslandVitals {
 pub struct IslandLife {
     pub foods: BTreeMap<u64, IslandFood>,
     pub bodies: BTreeMap<u64, IslandVitals>,
+    #[serde(default)]
+    pub dressing: Option<super::island_dressing::IslandDressingState>,
 }
 
 const SOURCES: [[f32; 2]; 14] = [
@@ -301,6 +305,13 @@ impl HeadlessWorld {
                 && food.source.is_none_or(|source| {
                     FoodVariety::ISLAND.get(source as usize) == Some(&food.variety)
                 })
+                && food.placement_source.is_none_or(|source| {
+                    crate::island_dressing::island_dressing()
+                        .get(usize::from(source))
+                        .is_some_and(|row| {
+                            row.food().or_else(|| row.growing_food()) == Some(food.variety)
+                        })
+                })
                 && self.objects.get(&id).is_some_and(|object| {
                     object.kind == WorldObjectKind::Food
                         && (food.stage != FoodStage::Composted || object.consumed)
@@ -325,7 +336,11 @@ impl HeadlessWorld {
                     .salt_tasted_at
                     .is_none_or(|tick| tick.raw() <= self.tick.raw())
         });
-        if self.island_climate.is_some() && valid_food && valid_bodies {
+        if self.island_climate.is_some()
+            && valid_food
+            && valid_bodies
+            && self.validate_island_dressing()
+        {
             Ok(())
         } else {
             Err(ScaffoldContractError::InvalidId)
@@ -351,41 +366,7 @@ impl HeadlessWorld {
         for id in starting_food {
             self.set_food_variety(id, FoodVariety::LanternPear)?;
         }
-        for (index, placement) in sanctuary::sanctuary_placements(&terrain)
-            .into_iter()
-            .enumerate()
-        {
-            use SanctuaryModel::*;
-            let (kind, radius, pain) = match placement.model {
-                Emberstone => (WorldObjectKind::Hazard, 0.78, 0.010),
-                Bramble => (WorldObjectKind::Obstacle, 1.55 * placement.scale, 0.),
-                BoulderA | BoulderB => (WorldObjectKind::Obstacle, 0.92 * placement.scale, 0.),
-                Cairn => (WorldObjectKind::Obstacle, 0.42 * placement.scale, 0.),
-                model if model.is_tree() && model != MotherTree => {
-                    (WorldObjectKind::Obstacle, 0.32 * placement.scale, 0.)
-                }
-                _ => continue,
-            };
-            let [x, z] = [placement.position.x, placement.position.z];
-            let position = Vec3f::new(
-                x,
-                terrain
-                    .surface()
-                    .height(x, z)
-                    .unwrap_or(placement.position.y),
-                z,
-            );
-            self.editor_spawn_object(WorldEditorSpawnSpec {
-                label: format!("island-landmark-{}-{index}", placement.model.asset()),
-                kind,
-                organism_id: None,
-                position,
-                nutrition: 0.,
-                hazard_pain: pain,
-                radius,
-                token_id: None,
-            })?;
-        }
+        self.start_island_dressing()?;
         // The den shell leaves a clear opening toward its south-facing entrance.
         let [x, z] = sanctuary::MOTHER_TREE_XZ;
         for (index, [dx, dz]) in [[-2.4, -0.45], [2.4, -0.45], [-1.2, -2.45], [1.2, -2.45]]
@@ -441,6 +422,7 @@ impl HeadlessWorld {
                     born: self.tick,
                     changed: self.tick,
                     source: None,
+                    placement_source: None,
                 },
             );
             if let Some(food) = self.objects.get_mut(&id.raw()) {
@@ -492,6 +474,38 @@ impl HeadlessWorld {
             .unwrap()
             .source = Some(source);
         Ok(id)
+    }
+
+    pub(super) fn grow_dressed_food(&mut self, index: u16) -> Result<(), ScaffoldContractError> {
+        let row = &crate::island_dressing::island_dressing()[usize::from(index)];
+        let food = row
+            .food()
+            .or_else(|| row.growing_food())
+            .ok_or(ScaffoldContractError::InvalidId)?;
+        let mut position = row.at();
+        if row.growing_food().is_some() {
+            position.x += 0.6 * row.yaw.cos();
+            position.z += 0.6 * row.yaw.sin();
+        }
+        let id = self.editor_spawn_object(WorldEditorSpawnSpec {
+            label: format!("{}-food", row.id),
+            kind: WorldObjectKind::Food,
+            organism_id: None,
+            position,
+            radius: 0.20,
+            nutrition: food.nutrition(),
+            hazard_pain: 0.,
+            token_id: None,
+        })?;
+        self.set_food_variety(id, food)?;
+        self.island_life
+            .as_mut()
+            .unwrap()
+            .foods
+            .get_mut(&id.raw())
+            .unwrap()
+            .placement_source = Some(index);
+        Ok(())
     }
 
     pub(super) fn advance_island_food(&mut self) -> Result<(), ScaffoldContractError> {
@@ -580,6 +594,9 @@ impl HeadlessWorld {
                 if let Some(source) = food.source {
                     self.grow_food_at_source(source)?;
                 }
+                if let Some(placement) = food.placement_source {
+                    self.grow_dressed_food(placement)?;
+                }
             }
         }
         Ok(())
@@ -643,6 +660,18 @@ impl HeadlessWorld {
             .unwrap_or_else(|| self.initial_island_vitals(position));
         let speed = (body.last_position.x - position.x).hypot(body.last_position.z - position.z);
         body.last_position = position;
+        use crate::island_dressing::IslandCareKind;
+        event.damage = (event.damage + self.wildlife_contact(organism)).min(1.);
+        let cozy_nest = self
+            .island_care_at(position, IslandCareKind::Nest, 0.95)
+            .is_some();
+        let lantern = self
+            .island_care_at(position, IslandCareKind::Lantern, 6.)
+            .is_some()
+            && matches!(climate.phase(), DayPhase::Dusk | DayPhase::Night);
+        let bowl = (body.hydration < 0.98 && speed < 0.075)
+            .then(|| self.island_care_at(position, IslandCareKind::DewBowl, 1.1))
+            .flatten();
         let x = position.x;
         let z = position.z;
         body.shelter = island_shelter_at(position);
@@ -676,7 +705,12 @@ impl HeadlessWorld {
             [sanctuary::PAVILION_XZ[0], sanctuary::PAVILION_XZ[1] - 2.01],
             5.5,
         );
-        let near_ember = sanctuary::within(position, sanctuary::EMBERSTONE_XZ, 4.0);
+        let near_ember = self.objects.values().any(|object| {
+            object
+                .label
+                .starts_with("island-landmark-volcanic_emberstone-")
+                && distance(position, object.position) < 4.
+        }) || sanctuary::within(position, sanctuary::EMBERSTONE_XZ, 4.0);
         let shade = outside
             && self.objects.values().any(|object| {
                 object.kind == WorldObjectKind::Obstacle
@@ -719,6 +753,8 @@ impl HeadlessWorld {
                 0.
             }
             + if near_ember { 0.23 } else { 0. }
+            + if cozy_nest { 0.09 } else { 0. }
+            + if lantern { 0.13 } else { 0. }
             + body.warmth_bonus;
         body.warmth +=
             ((air.clamp(0., 1.18) - 0.98).max(0.) * -1.35 + air.min(0.98) - body.warmth) * 0.018;
@@ -727,6 +763,9 @@ impl HeadlessWorld {
         body.drinking = (body.hydration < 0.98 && speed < 0.075)
             .then_some(water)
             .flatten();
+        if body.drinking.is_none() && bowl.is_some_and(|id| self.take_bowl_water(id)) {
+            body.drinking = Some(IslandWater::Fresh);
+        }
         if body.drinking == Some(IslandWater::Salt)
             && body
                 .salt_tasted_at
@@ -761,7 +800,7 @@ impl HeadlessWorld {
             event.energy = (event.energy - 0.001).max(-1.);
         }
         event.temperature_stress = (event.temperature_stress + 0.017 * (cold + heat)).min(1.);
-        if hot_spring || self.tick.raw() < body.recovery_until.raw() {
+        if hot_spring || cozy_nest && speed < 0.03 || self.tick.raw() < body.recovery_until.raw() {
             event.sleep_recovery = (event.sleep_recovery + 0.025).min(1.);
         }
         self.island_life

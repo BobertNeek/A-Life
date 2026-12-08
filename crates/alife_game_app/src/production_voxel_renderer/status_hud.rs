@@ -1111,24 +1111,8 @@ fn stage_and_age(
     row: &WorldOrganismPresentationRow,
     tick: alife_core::Tick,
 ) -> (&'static str, String) {
-    use alife_core::DevelopmentStage::*;
     let age = alife_core::Tick::new(tick.raw().saturating_sub(row.birth_tick.raw()));
-    let stage = row
-        .phenotype
-        .brain_genome
-        .developmental_schedule
-        .milestones
-        .iter()
-        .rev()
-        .find(|milestone| milestone.begins_at <= age)
-        .map(|milestone| milestone.stage);
-    let label = match stage {
-        Some(Hatchling) => "Baby",
-        Some(Juvenile | Adolescent) => "Child",
-        Some(Adult) => "Adult",
-        Some(Elder) => "Elder",
-        None => "—",
-    };
+    let label = hearthling::stage_name(row, tick).unwrap_or("—");
     (label, format!("Day {}", age.raw() / DAY_TICKS + 1))
 }
 

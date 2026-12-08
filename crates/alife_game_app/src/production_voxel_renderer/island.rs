@@ -468,6 +468,23 @@ pub(super) fn focus_on_surface(camera: &Transform, surface: &alife_world::Terrai
         .map(|p| Vec3::new(p.x, p.y, p.z))
         .unwrap_or_else(|| camera.translation + d * (-camera.translation.y / d.y.min(-0.01)))
 }
+
+/// Orthographic eye placement backs far away to keep terrain below its near
+/// plane. The viewing footprint, rather than that synthetic origin, controls LOD.
+pub(super) fn viewing_eye(
+    camera: &Transform,
+    projection: &Projection,
+    surface: Option<&alife_world::TerrainSurface>,
+) -> Vec3 {
+    let (Projection::Orthographic(view), Some(surface)) = (projection, surface) else {
+        return camera.translation;
+    };
+    let height = match view.scaling_mode {
+        ScalingMode::FixedVertical { viewport_height } => viewport_height * view.scale,
+        _ => view.area.height(),
+    };
+    focus_on_surface(camera, surface) + camera.rotation * Vec3::Z * height
+}
 #[allow(
     clippy::too_many_arguments,
     clippy::type_complexity,

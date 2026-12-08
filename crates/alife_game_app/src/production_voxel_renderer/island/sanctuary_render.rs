@@ -1,8 +1,10 @@
 //! Render the world-owned sanctuary layout using its authored glTF scenes.
 use super::*;
+use alife_world::island_dressing::island_dressing;
 use alife_world::sanctuary::{sanctuary_placements, SanctuaryModel};
 use bevy::camera::primitives::Aabb;
 use bevy::gltf::GltfAssetLabel;
+use bevy::math::bounding::{Aabb3d, RayCast3d};
 
 #[derive(Component)]
 struct SanctuaryLod {
@@ -12,6 +14,15 @@ struct SanctuaryLod {
 
 #[derive(Component)]
 struct CanopyLeaf;
+
+#[derive(Resource)]
+struct Dressing {
+    active: BTreeMap<usize, (Entity, usize)>,
+    next_update: f32,
+}
+
+#[derive(Component)]
+struct SmallDressing;
 
 #[derive(Component)]
 struct HearthLight {
@@ -41,6 +52,20 @@ pub(super) fn start(world: &mut World, terrain: &alife_world::WorldTerrain) {
             ..default()
         });
     spawn_puddles(world, terrain);
+    #[cfg(feature = "gpu-runtime")]
+    let dressed = world
+        .get_non_send_resource::<ProductionGpuBrainRuntimeResource>()
+        .is_some_and(|runtime| runtime.runtime.world().island_dressing_state().is_some());
+    #[cfg(not(feature = "gpu-runtime"))]
+    let dressed = false;
+    if dressed {
+        world.insert_resource(Dressing {
+            active: BTreeMap::new(),
+            next_update: 0.,
+        });
+    } else {
+        world.remove_resource::<Dressing>();
+    }
     for placement in sanctuary_placements(terrain) {
         let model = placement.model;
         let path = format!("landscape/island-v2/sanctuary/{}.glb", model.asset());
@@ -52,19 +77,21 @@ pub(super) fn start(world: &mut World, terrain: &alife_world::WorldTerrain) {
         )
         .with_rotation(Quat::from_rotation_y(placement.yaw))
         .with_scale(Vec3::splat(placement.scale));
-        let mut root = world.spawn((
-            Name::new(model.asset()),
-            SceneRoot(load(0)),
-            pose,
-            Fvr04ProductionRuntimeSceneRoot,
-            bevy::picking::Pickable::IGNORE,
-        ));
-        root.observe(configure_scene);
-        if model.has_lod() {
-            root.insert(SanctuaryLod {
-                scenes: std::array::from_fn(load),
-                active: 0,
-            });
+        if !dressed || model == SanctuaryModel::Emberstone {
+            let mut root = world.spawn((
+                Name::new(model.asset()),
+                SceneRoot(load(0)),
+                pose,
+                Fvr04ProductionRuntimeSceneRoot,
+                bevy::picking::Pickable::IGNORE,
+            ));
+            root.observe(configure_scene);
+            if model.has_lod() {
+                root.insert(SanctuaryLod {
+                    scenes: std::array::from_fn(load),
+                    active: 0,
+                });
+            }
         }
         if matches!(model, SanctuaryModel::Pavilion | SanctuaryModel::Emberstone) {
             let emberstone = model == SanctuaryModel::Emberstone;
@@ -84,8 +111,8 @@ pub(super) fn start(world: &mut World, terrain: &alife_world::WorldTerrain) {
                 HearthLight { emberstone },
                 PointLight {
                     intensity: 180.,
-                    color: Color::srgb(1., 0.49, 0.18),
-                    range: if emberstone { 5.5 } else { 9. },
+                    color: Color::srgb(1., 0.66, 0.32),
+                    range: if emberstone { 5.5 } else { 12. },
                     radius: 0.24,
                     shadows_enabled: !emberstone,
                     ..default()
@@ -147,15 +174,22 @@ fn configure_scene(
     ready: On<bevy::scene::SceneInstanceReady>,
     children: Query<&Children>,
     names: Query<&Name>,
+    small: Query<(), With<SmallDressing>>,
     mut commands: Commands,
 ) {
     for child in children.iter_descendants(ready.entity) {
         let mut entity = commands.entity(child);
         entity.insert(bevy::picking::Pickable::IGNORE);
+        if small.contains(ready.entity) {
+            entity.insert(NotShadowCaster);
+        }
         if let Ok(name) = names.get(child) {
             if name.as_str().starts_with("Canopy_") {
                 entity.insert(CanopyLeaf);
-            } else if name.as_str().starts_with("Fruit_") {
+            } else if ["Fruit_", "Ripe_berries_", "Body_Melon_L"]
+                .iter()
+                .any(|prefix| name.as_str().starts_with(prefix))
+            {
                 // The `alife_world` food objects supply the fruit a Hearthling can take.
                 entity.insert(Visibility::Hidden);
             }
@@ -190,6 +224,7 @@ pub(in crate::production_voxel_renderer) fn update(world: &mut World) {
         .get_resource::<IslandAssets>()
         .map(|terrain| focus_on_surface(&camera, &terrain.surface))
         .unwrap_or(camera.translation);
+    update_dressing(world, focus);
     for (pose, mut scene, mut lod) in world
         .query::<(&Transform, &mut SceneRoot, &mut SanctuaryLod)>()
         .iter_mut(world)
@@ -211,19 +246,15 @@ pub(in crate::production_voxel_renderer) fn update(world: &mut World) {
         .query_filtered::<&Transform, With<ProductionCreatureAssemblyRoot>>()
         .iter(world)
         .map(|pose| pose.translation + Vec3::Y * 0.8)
+        .filter(|at| at.distance_squared(focus) < 40.0_f32.powi(2))
         .collect();
     for (pose, bounds, mut visibility) in world
         .query_filtered::<(&GlobalTransform, &Aabb, &mut Visibility), With<CanopyLeaf>>()
         .iter_mut(world)
     {
         let center = pose.transform_point(bounds.center.into());
-        let radius = bounds.half_extents.min_element().max(1.6);
-        let hides_body = creatures.iter().any(|at| {
-            let sight = *at - camera.translation;
-            let t = (center - camera.translation).dot(sight) / sight.length_squared().max(0.001);
-            (0. ..1.).contains(&t)
-                && (center - camera.translation - sight * t).length_squared() < radius * radius
-        });
+        let hides_body = center.distance_squared(focus) < 65.0_f32.powi(2)
+            && canopy_blocks_view(pose, bounds, camera.translation, &creatures);
         visibility.set_if_neq(if hides_body {
             Visibility::Hidden
         } else {
@@ -242,7 +273,7 @@ pub(in crate::production_voxel_renderer) fn update(world: &mut World) {
         let base = if hearth.emberstone {
             2400.
         } else if evening {
-            3900.
+            5300.
         } else {
             220.
         };
@@ -269,4 +300,111 @@ pub(in crate::production_voxel_renderer) fn update(world: &mut World) {
             Visibility::Hidden
         });
     }
+}
+
+fn canopy_blocks_view(
+    pose: &GlobalTransform,
+    bounds: &Aabb,
+    eye: Vec3,
+    creatures: &[Vec3],
+) -> bool {
+    let to_local = pose.affine().inverse();
+    let origin = to_local.transform_point3(eye);
+    let local_bounds = Aabb3d::new(bounds.center, bounds.half_extents);
+    creatures.iter().any(|&creature| {
+        let delta = to_local.transform_point3(creature) - origin;
+        Dir3::new(delta).is_ok_and(|direction| {
+            // Include a camera already inside the canopy and exclude anything behind the creature.
+            RayCast3d::new(origin, direction, delta.length() * 0.99)
+                .aabb_intersection_at(&local_bounds)
+                .is_some()
+        })
+    })
+}
+
+fn update_dressing(world: &mut World, focus: Vec3) {
+    let elapsed = world.resource::<Time>().elapsed_secs();
+    let Some(dressing) = world.get_resource::<Dressing>() else {
+        return;
+    };
+    if elapsed < dressing.next_update {
+        return;
+    }
+    let server = world.resource::<AssetServer>().clone();
+    world.resource_scope(|world, mut dressing: Mut<Dressing>| {
+        dressing.next_update = elapsed + 0.22;
+        let mut added = 0;
+        for (index, row) in island_dressing().iter().enumerate() {
+            if row.care().is_some() || row.food().is_some() || row.garden() {
+                continue;
+            }
+            let position = Vec3::from_array(row.position);
+            let distance = position.xz().distance(focus.xz());
+            let tree = row.asset.contains("/sanctuary/")
+                && (row.kind.contains("tree")
+                    || matches!(
+                        row.kind.as_str(),
+                        "hearth_oak"
+                            | "autumn_maple"
+                            | "silver_birch"
+                            | "highland_pine"
+                            | "river_willow"
+                            | "coastal_cypress"
+                    ));
+            let small = row.asset.contains("/props/") && row.kind != "celestial_sundial_ring";
+            let limit = if small {
+                105.
+            } else if tree {
+                290.
+            } else {
+                165.
+            };
+            if distance > limit {
+                if let Some(&(entity, _)) = dressing.active.get(&index) {
+                    // Keep the parent alive while Bevy may still be attaching
+                    // asynchronous glTF children. The hidden instance can be reused.
+                    if let Some(mut visibility) = world.get_mut::<Visibility>(entity) {
+                        visibility.set_if_neq(Visibility::Hidden);
+                    }
+                }
+                continue;
+            }
+            let lod = if !(small || tree || row.kind == "bramble_thicket") || distance < 38. {
+                0
+            } else if distance < 92. {
+                1
+            } else {
+                2
+            };
+            if let Some(&(entity, active)) = dressing.active.get(&index) {
+                if let Some(mut visibility) = world.get_mut::<Visibility>(entity) {
+                    visibility.set_if_neq(Visibility::Inherited);
+                }
+                if active != lod {
+                    world.entity_mut(entity).insert(SceneRoot(
+                        server.load(GltfAssetLabel::Scene(lod).from_asset(row.asset.clone())),
+                    ));
+                    dressing.active.insert(index, (entity, lod));
+                }
+            } else if added < 128 {
+                let mut root = world.spawn((
+                    Name::new(row.kind.clone()),
+                    SceneRoot(
+                        server.load(GltfAssetLabel::Scene(lod).from_asset(row.asset.clone())),
+                    ),
+                    Transform::from_translation(position)
+                        .with_rotation(Quat::from_rotation_y(row.yaw))
+                        .with_scale(Vec3::splat(row.scale)),
+                    Fvr04ProductionRuntimeSceneRoot,
+                    bevy::picking::Pickable::IGNORE,
+                ));
+                if small {
+                    root.insert(SmallDressing);
+                }
+                root.observe(configure_scene);
+                dressing.active.insert(index, (root.id(), lod));
+                added += 1;
+            }
+        }
+    });
 }

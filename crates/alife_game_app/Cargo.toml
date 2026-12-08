@@ -137,6 +137,7 @@ vfx-hanabi = ["bevy-app", "dep:bevy_hanabi", "bevy_hanabi/3d"]
 production-voxel-frontend = [
     "bevy-app",
     "bevy/jpeg",
+    "bevy/bevy_audio",
     "gpu-runtime",
     "vfx-hanabi",
 ]

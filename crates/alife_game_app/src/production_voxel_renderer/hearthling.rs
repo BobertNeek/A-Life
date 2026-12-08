@@ -3,6 +3,53 @@ use super::*;
 use bevy::{camera::primitives::Aabb, gltf::Gltf, prelude::*, scene::SceneInstanceReady};
 
 const PATH: &str = "creatures/hearthling/hearthling.glb";
+const LOD_PATHS: [&str; 4] = [
+    PATH,
+    "creatures/hearthling/hearthling_lod1.glb",
+    "creatures/hearthling/hearthling_lod2.glb",
+    "creatures/hearthling/hearthling_elder.glb",
+];
+
+#[derive(serde::Deserialize)]
+struct StageProfile {
+    scale: f32,
+    head: [f32; 3],
+    ears: [f32; 3],
+    ear_roll_deg: f32,
+    spine: Option<[f32; 3]>,
+}
+
+#[derive(serde::Deserialize)]
+struct StageArt {
+    lod_switch_distance_m: [f32; 2],
+    stages: BTreeMap<String, StageProfile>,
+}
+
+fn stage_art() -> &'static StageArt {
+    static ART: std::sync::OnceLock<StageArt> = std::sync::OnceLock::new();
+    ART.get_or_init(|| {
+        serde_json::from_str(include_str!(
+            "../../assets/creatures/hearthling/life-stages.json"
+        ))
+        .expect("bundled Hearthling stages")
+    })
+}
+
+pub(super) fn stage_name(
+    row: &WorldOrganismPresentationRow,
+    tick: alife_core::Tick,
+) -> Option<&'static str> {
+    use alife_core::DevelopmentStage::*;
+    let stage = row.visible_life_stage(tick)?;
+    Some(match stage {
+        Hatchling => "Baby",
+        Juvenile => "Child",
+        Adolescent => "Adolescent",
+        Adult => "Adult",
+        Elder => "Elder",
+    })
+}
+
 const SKINNED_BOUND_HALF_EXTENT: f32 = 3.0;
 pub(super) const LOCAL_BOUNDS: CreatureVisualBounds =
     CreatureVisualBounds::new([-0.85, 0.0, -0.45], [0.85, 2.61, 0.9]);
@@ -199,7 +246,7 @@ fn advance_walk(distance: f32, forward_scale: f32, seconds: f32) -> f32 {
 
 #[derive(Resource, Default)]
 struct SharedHearthlingAssets {
-    graph: Option<(Handle<AnimationGraph>, Vec<AnimationNodeIndex>)>,
+    graphs: BTreeMap<bevy::asset::AssetId<Gltf>, (Handle<AnimationGraph>, Vec<AnimationNodeIndex>)>,
     coats: BTreeMap<(bevy::asset::AssetId<StandardMaterial>, usize), Handle<StandardMaterial>>,
 }
 
@@ -247,6 +294,8 @@ pub(super) struct HearthlingVisual {
     hungry_ears: HungryEars,
     hungry_ears_eligible: bool,
     water_pose: Vec2,
+    stage: &'static str,
+    clip_phase: Option<(usize, f32)>,
 }
 
 impl HearthlingVisual {
@@ -297,6 +346,8 @@ pub(super) fn spawn(world: &mut World, root: Entity, appearance: CreatureAppeara
             hungry_ears: HungryEars::default(),
             hungry_ears_eligible: false,
             water_pose: Vec2::ZERO,
+            stage: "Adult",
+            clip_phase: None,
         },
         HearthlingSource(gltf),
     ));
@@ -304,6 +355,11 @@ pub(super) fn spawn(world: &mut World, root: Entity, appearance: CreatureAppeara
         .spawn((
             Name::new("Approved Hearthling skinned scene"),
             SceneRoot(scene),
+            HearthlingModel {
+                model: 0,
+                elder: false,
+                stage: "Adult",
+            },
             Transform::default(),
             ChildOf(root),
         ))
@@ -311,10 +367,97 @@ pub(super) fn spawn(world: &mut World, root: Entity, appearance: CreatureAppeara
 }
 
 #[derive(Component)]
-struct HearthlingSource(Handle<Gltf>);
+pub(super) struct HearthlingModel {
+    model: usize,
+    elder: bool,
+    stage: &'static str,
+}
+
+pub(super) fn update_models(
+    server: Option<Res<AssetServer>>,
+    mut handles: Local<Option<[(Handle<Gltf>, Handle<Scene>); 4]>>,
+    cameras: Query<
+        (&Transform, &Projection),
+        (With<Fvr03ProductionVoxelCamera>, Without<HearthlingModel>),
+    >,
+    terrain: Option<Res<creature_grounding::SelectedTerrain>>,
+    mut roots: Query<
+        (&Transform, &mut HearthlingSource, &HearthlingVisual),
+        Without<HearthlingModel>,
+    >,
+    mut models: Query<(
+        &ChildOf,
+        &mut HearthlingModel,
+        &mut SceneRoot,
+        &mut Transform,
+    )>,
+) {
+    let (Some(server), Some(camera)) = (server, cameras.iter().next()) else {
+        return;
+    };
+    let handles = handles.get_or_insert_with(|| {
+        LOD_PATHS.map(|path| {
+            (
+                server.load(path),
+                server.load(bevy::gltf::GltfAssetLabel::Scene(0).from_asset(path)),
+            )
+        })
+    });
+    let eye = island::viewing_eye(
+        camera.0,
+        camera.1,
+        terrain.as_ref().map(|terrain| terrain.0.surface().as_ref()),
+    );
+    let [mid, far] = stage_art().lod_switch_distance_m;
+    for (parent, mut model, mut scene, mut pose) in &mut models {
+        let Ok((root, mut source, visual)) = roots.get_mut(parent.parent()) else {
+            continue;
+        };
+        let stage = visual.stage;
+        let elder = stage == "Elder";
+        let distance = eye.distance(root.translation);
+        let target = if distance >= far {
+            2
+        } else if distance >= mid {
+            1
+        } else if elder {
+            3
+        } else {
+            0
+        };
+        pose.scale = Vec3::splat(stage_art().stages[stage].scale);
+        if (model.model, model.elder, model.stage) != (target, elder, stage) {
+            if !server.is_loaded_with_dependencies(handles[target].0.id()) {
+                continue;
+            }
+            source.0 = handles[target].0.clone();
+            scene.0 = handles[target].1.clone();
+            // A stage can change the bone modifier even when its GLB stays the same.
+            // Those modifiers read the root's current stage on every sampled pose.
+            model.model = target;
+            model.elder = elder;
+            model.stage = stage;
+        }
+    }
+}
 
 #[derive(Component)]
-pub(super) struct InheritedBoneScale(Vec3);
+pub(super) struct HearthlingSource(Handle<Gltf>);
+
+#[derive(Component)]
+pub(super) struct InheritedBoneScale {
+    inherited: Vec3,
+    stage_bone: StageBone,
+    root: Entity,
+}
+
+#[derive(Clone, Copy)]
+enum StageBone {
+    Head,
+    Ear,
+    Spine,
+    Other,
+}
 
 #[derive(Component)]
 pub(super) struct HearthlingPoseBone {
@@ -461,6 +604,12 @@ pub(super) fn apply_head_direction(
         if let Ok((marker, visual)) = roots.get(bone.root) {
             let sampled = match bone.part {
                 ExpressionBone::Head => head_rotation(transform.rotation, marker.head_yaw),
+                ExpressionBone::Ear(side) => {
+                    transform.rotation
+                        * Quat::from_rotation_z(
+                            side * stage_art().stages[visual.stage].ear_roll_deg.to_radians(),
+                        )
+                }
                 _ => transform.rotation,
             };
             let expression = expression_rotation(
@@ -494,11 +643,26 @@ pub(super) fn apply_head_direction(
     }
 }
 
-pub(super) fn apply_inherited_proportions(mut bones: Query<(&mut Transform, &InheritedBoneScale)>) {
+pub(super) fn apply_inherited_proportions(
+    mut bones: Query<(&mut Transform, &InheritedBoneScale)>,
+    roots: Query<&HearthlingVisual>,
+) {
     // All three authored clips sample scale on these bones, including at speed zero.
     // Apply the inherited multiplier after animation has restored the sampled scale.
     for (mut transform, scale) in &mut bones {
-        transform.scale *= scale.0;
+        let profile = roots
+            .get(scale.root)
+            .ok()
+            .map(|visual| &stage_art().stages[visual.stage]);
+        let stage = profile.map_or(Vec3::ONE, |profile| {
+            Vec3::from_array(match scale.stage_bone {
+                StageBone::Head => profile.head,
+                StageBone::Ear => profile.ears,
+                StageBone::Spine => profile.spine.unwrap_or([1.; 3]),
+                StageBone::Other => [1.; 3],
+            })
+        });
+        transform.scale *= scale.inherited * stage;
     }
 }
 
@@ -561,8 +725,9 @@ fn ready(
         return;
     };
     let (graph, clips) = shared
-        .graph
-        .get_or_insert_with(|| {
+        .graphs
+        .entry(source.0.id())
+        .or_insert_with(|| {
             let (graph, clips) = AnimationGraph::from_clips(
                 [
                     "Hearthling_CuriousIdle",
@@ -574,11 +739,14 @@ fn ready(
             (graphs.add(graph), clips)
         })
         .clone();
-    let state = clip(marker.animation);
+    let (state, seek) = visual
+        .clip_phase
+        .unwrap_or((clip(marker.animation), marker.phase % 3.0));
     // Revision 9 reuses the historical brow slot for the polished nose.
     // Keep it, the eyes, mouth and tongue on their original shared materials.
     // Cream markings inside the coat's COLOR_0 still receive its existing tint.
-    let coat_materials = COAT_MATERIAL_NAMES.map(|name| gltf.named_materials[name].id());
+    let coat_materials =
+        COAT_MATERIAL_NAMES.map(|name| gltf.named_materials.get(name).map(Handle::id));
     let inherited_hands = hand_scale(visual.appearance);
     let mut mesh_count = 0;
     for entity in children.iter_descendants(event.entity) {
@@ -605,18 +773,29 @@ fn ready(
                 "ear.L" | "ear.R" => Some(Vec3::new(1.0, 0.85 + ear * 0.30, 1.0)),
                 "head" => Some(Vec3::new(0.94 + ear * 0.12, 1.0, 1.0)),
                 "tail.00" => Some(Vec3::splat(0.90 + tail * 0.20)),
+                "spine" => Some(Vec3::ONE),
                 "hand.L" | "hand.R" if inherited_hands != Vec3::ONE => Some(inherited_hands),
                 _ => None,
             };
             if let Some(scale) = scale {
-                commands.entity(entity).insert(InheritedBoneScale(scale));
+                let stage_bone = match name.as_str() {
+                    "head" => StageBone::Head,
+                    "ear.L" | "ear.R" => StageBone::Ear,
+                    "spine" => StageBone::Spine,
+                    _ => StageBone::Other,
+                };
+                commands.entity(entity).insert(InheritedBoneScale {
+                    inherited: scale,
+                    root,
+                    stage_bone,
+                });
             }
         }
         if let Ok(mut player) = players.get_mut(entity) {
             player
                 .play(clips[state])
                 .repeat()
-                .set_seek_time(marker.phase % 3.0)
+                .set_seek_time(seek)
                 .set_speed(0.0);
             commands.entity(entity).insert((
                 AnimationGraphHandle(graph.clone()),
@@ -636,7 +815,17 @@ fn ready(
                 Vec3::splat(-SKINNED_BOUND_HALF_EXTENT),
                 Vec3::splat(SKINNED_BOUND_HALF_EXTENT),
             ));
-            if coat_materials.contains(&handle.0.id()) {
+            let elder_variant = (visual.stage == "Elder" && gltf.materials.len() == 12)
+                .then(|| {
+                    gltf.materials[..6]
+                        .iter()
+                        .position(|source| source == &handle.0)
+                        .map(|index| gltf.materials[index + 6].clone())
+                })
+                .flatten();
+            if let Some(replacement) = elder_variant {
+                commands.entity(entity).insert(MeshMaterial3d(replacement));
+            } else if coat_materials.contains(&Some(handle.0.id())) {
                 let replacement =
                     shared.coat(&handle.0, visual.appearance.palette_family, &mut materials);
                 commands.entity(entity).insert(MeshMaterial3d(replacement));
@@ -705,6 +894,13 @@ pub(super) fn animate(
                 })
             }) {
                 let tick = frame.current.authoritative_world_tick.raw();
+                if let Some(stage) = frame
+                    .current
+                    .organism(marker.stable_id)
+                    .and_then(|row| stage_name(row, frame.current.authoritative_world_tick))
+                {
+                    visual.stage = stage;
+                }
                 if let Some(vitals) = frame
                     .current
                     .organism(marker.stable_id)
@@ -859,6 +1055,7 @@ pub(super) fn animate(
             } else {
                 active.set_speed(speed);
             }
+            visual.clip_phase = Some((next, active.seek_time()));
         }
     }
 }

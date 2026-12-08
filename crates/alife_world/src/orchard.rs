@@ -3,7 +3,7 @@ use crate::VoxelTileCoord;
 use alife_core::{ScaffoldContractError, Tick, WorldEntityId};
 use serde::{Deserialize, Serialize};
 
-pub const MAX_ORCHARD_BEDS: usize = 12;
+pub const MAX_ORCHARD_BEDS: usize = 16;
 const BUD: u64 = 80;
 const BLOOM: u64 = 205;
 const RIPE: u64 = 440;

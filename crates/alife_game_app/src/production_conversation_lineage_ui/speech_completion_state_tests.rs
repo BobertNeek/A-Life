@@ -19,6 +19,7 @@ pub(super) fn state() -> ProductionConversationLineageUiState {
         slm_off: false,
         developer_overlay: false,
         bindings: alife_core::basic_vocabulary_bindings(),
+        last_player_emission: None,
         last_player_receipt: None,
         last_creature_receipt: None,
         last_creature_utterance_id: None,

@@ -157,6 +157,20 @@ pub fn stage_phase3_new_game_with_founder(
     }
     game.world
         .set_age_death_disabled_for_new_game(request.disable_age_death)?;
+    #[cfg(debug_assertions)]
+    if std::env::var_os("ALIFE_GRAPHICS_CAPTURE_DIR").is_some()
+        && std::env::var_os("ALIFE_GRAPHICS_CAPTURE_FAMILY").is_some()
+    {
+        game.world.prepare_island_family_capture()?;
+        for creature in &mut game.creatures {
+            if let Some(record) = game.world.organism_registry().get(creature.organism_id) {
+                let body = record.biochemistry();
+                creature.development_tick = body.development.last_update_tick;
+                creature.mind.tick = body.tick;
+                creature.mind.homeostasis = body.homeostasis;
+            }
+        }
+    }
     if game.world.organism_registry().len() != usize::from(request.population)
         || game.creatures.len() != usize::from(request.population)
         || game.receipt.founders.len() != usize::from(request.population)

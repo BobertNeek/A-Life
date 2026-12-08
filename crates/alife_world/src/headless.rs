@@ -2044,7 +2044,11 @@ pub struct HeadlessWorld {
 
 mod awake_rest_research;
 pub use awake_rest_research::{AwakeRestReceiptV1, AwakeRestRequestV1};
+mod island_dressing;
 mod island_life;
+pub use island_dressing::{
+    IslandCare, IslandDressingState, IslandEgg, Wildlife, WildlifeKind, WildlifeMode,
+};
 pub use island_life::{
     island_shelter_at, FoodStage, IslandFood, IslandLife, IslandShelter, IslandVitals,
 };
@@ -2234,7 +2238,7 @@ impl HeadlessWorld {
         candidate.enable_terrain_for_new_game(terrain, origin)?;
         candidate.ecology.config.max_zones = candidate.ecology.config.max_zones.max(zones.len());
         candidate.ecology.config.max_world_objects =
-            candidate.ecology.config.max_world_objects.max(192);
+            candidate.ecology.config.max_world_objects.max(1600);
         candidate.ecology.zones = zones;
         candidate.ecology.validate()?;
         candidate.rebuild_ecology_metrics();
@@ -3125,62 +3129,94 @@ impl HeadlessWorld {
                 Err(error) => return Err(error),
             };
             if let Some((child_genome, child_phenotype)) = conception {
-                let child_id = OrganismId(candidate.next_organism_id);
-                child_id.validate()?;
-                candidate.next_organism_id = child_id
-                    .raw()
-                    .checked_add(1)
-                    .ok_or(ScaffoldContractError::InvalidId)?;
-                let child_label = format!("organism-{}", child_id.raw());
-                let child_entity_id =
-                    candidate.spawn_social_agent(&child_label, child_id, child_position, 0.0)?;
-                let mut child_record = WorldOrganismRecord::newborn(
-                    child_id,
-                    child_entity_id,
-                    child_genome,
-                    child_phenotype,
-                    next_tick,
-                )
-                .map_err(map_organism_registry_error)?;
-                // Investment transfers actual reserves from parents into the newborn.
-                // It does not instruct either brain to perform parental care.
-                let mut provision = 0.0;
-                for parent_id in [maternal_id, paternal_id] {
-                    let parent = candidate
-                        .organism_registry
-                        .get(parent_id)
+                if candidate.island_dressing_state().is_some() {
+                    let mut provision = 0.;
+                    for parent_id in [maternal_id, paternal_id] {
+                        let parent = candidate.organism_registry.get(parent_id).unwrap();
+                        let requested = (0.20
+                            + 0.30 * parent.phenotype().reproduction.parental_investment)
+                            .min((parent.biochemistry().body.energy - 0.20).max(0.0));
+                        provision += candidate
+                            .organism_registry
+                            .with_biology_mut(parent_id, |biology| {
+                                biology
+                                    .body
+                                    .debit_energy_pro_rata(requested)
+                                    .map_err(OrganismRegistryError::InvalidRecord)
+                            })
+                            .map_err(map_organism_registry_error)?;
+                    }
+                    candidate.lay_island_egg(
+                        child_position,
+                        habitat_id,
+                        child_genome,
+                        provision.min(1.0),
+                    )?;
+                } else {
+                    let child_id = OrganismId(candidate.next_organism_id);
+                    child_id.validate()?;
+                    candidate.next_organism_id = child_id
+                        .raw()
+                        .checked_add(1)
                         .ok_or(ScaffoldContractError::InvalidId)?;
-                    let requested = (0.20
-                        + 0.30 * parent.phenotype().reproduction.parental_investment)
-                        .min((parent.biochemistry().body.energy - 0.20).max(0.0));
-                    provision += candidate
-                        .organism_registry
-                        .with_biology_mut(parent_id, |biology| {
-                            biology
-                                .body
-                                .debit_energy_pro_rata(requested)
-                                .map_err(OrganismRegistryError::InvalidRecord)
-                        })
-                        .map_err(map_organism_registry_error)?;
-                }
-                // Newborn chemistry is initialized from its genes, not parent's state.
-                child_record
-                    .set_birth_energy(provision.min(1.0))
+                    let child_label = format!("organism-{}", child_id.raw());
+                    let child_entity_id = candidate.spawn_social_agent(
+                        &child_label,
+                        child_id,
+                        child_position,
+                        0.0,
+                    )?;
+                    let mut child_record = WorldOrganismRecord::newborn(
+                        child_id,
+                        child_entity_id,
+                        child_genome,
+                        child_phenotype,
+                        next_tick,
+                    )
                     .map_err(map_organism_registry_error)?;
-                candidate.register_organism_record(child_record)?;
-                let mut child_habitats = candidate.habitats.clone();
-                child_habitats
-                    .register_creature(child_id, habitat_id, next_tick)
-                    .map_err(|_| ScaffoldContractError::InvalidId)?;
-                candidate
-                    .replace_habitat_authority(child_habitats)
-                    .map_err(|_| ScaffoldContractError::InvalidId)?;
-                candidate.validate_complete_organism_bindings(true)?;
+                    // Investment transfers actual reserves from parents into the newborn.
+                    // It does not instruct either brain to perform parental care.
+                    let mut provision = 0.0;
+                    for parent_id in [maternal_id, paternal_id] {
+                        let parent = candidate
+                            .organism_registry
+                            .get(parent_id)
+                            .ok_or(ScaffoldContractError::InvalidId)?;
+                        let requested = (0.20
+                            + 0.30 * parent.phenotype().reproduction.parental_investment)
+                            .min((parent.biochemistry().body.energy - 0.20).max(0.0));
+                        provision += candidate
+                            .organism_registry
+                            .with_biology_mut(parent_id, |biology| {
+                                biology
+                                    .body
+                                    .debit_energy_pro_rata(requested)
+                                    .map_err(OrganismRegistryError::InvalidRecord)
+                            })
+                            .map_err(map_organism_registry_error)?;
+                    }
+                    // Newborn chemistry is initialized from its genes, not parent's state.
+                    child_record
+                        .set_birth_energy(provision.min(1.0))
+                        .map_err(map_organism_registry_error)?;
+                    candidate.register_organism_record(child_record)?;
+                    let mut child_habitats = candidate.habitats.clone();
+                    child_habitats
+                        .register_creature(child_id, habitat_id, next_tick)
+                        .map_err(|_| ScaffoldContractError::InvalidId)?;
+                    candidate
+                        .replace_habitat_authority(child_habitats)
+                        .map_err(|_| ScaffoldContractError::InvalidId)?;
+                    candidate.validate_complete_organism_bindings(true)?;
+                }
             }
         }
 
         candidate.advance_autonomous_critters();
         candidate.advance_toy_rolls();
+        if candidate.island_climate.is_some() {
+            candidate.advance_island_dressing()?;
+        }
         candidate.speech.retire_expired(candidate.tick);
         let _ = candidate.advance_ecology();
         Ok(next_tick)
@@ -4336,6 +4372,7 @@ impl HeadlessWorld {
             .remove(&id.raw())
             .ok_or(ScaffoldContractError::InvalidId)?;
         self.toy_rolls.remove(&id.raw());
+        self.remove_island_care(id);
         if let Some(life) = &mut self.island_life {
             life.foods.remove(&id.raw());
         }

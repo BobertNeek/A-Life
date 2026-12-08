@@ -143,6 +143,8 @@ fn hungry_ears_ecs_fresh_samples_leave_gaze_markers_and_feedback_intact() {
         hungry_ears: HungryEars { blend: 1.0 },
         hungry_ears_eligible: true,
         water_pose: Vec2::ZERO,
+        stage: "Adult",
+        clip_phase: None,
     };
     visual.feedback.observe(Some(8), Some(9), None);
     visual.feedback.advance(0.15, false);
@@ -338,6 +340,8 @@ fn hungry_ears_pause_retained_walk_clip_is_suppressed_until_idle_resumes() {
                 hungry_ears: HungryEars { blend: 1.0 },
                 hungry_ears_eligible: true,
                 water_pose: Vec2::ZERO,
+                stage: "Adult",
+                clip_phase: None,
             },
         ))
         .id();

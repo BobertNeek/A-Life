@@ -1,5 +1,53 @@
 //! In-engine screenshots, also usable when Windows desktop capture is unavailable.
 use super::*;
+
+/// Reproducible footing and sightline for native review captures.
+#[cfg(debug_assertions)]
+pub(super) fn frame_review_camera(world: &mut World) {
+    if std::env::var_os("ALIFE_GRAPHICS_CAPTURE_DIR").is_none() {
+        return;
+    }
+    let Some(values) = std::env::var("ALIFE_GRAPHICS_CAPTURE_CAMERA")
+        .ok()
+        .and_then(|value| {
+            value
+                .split(',')
+                .map(|part| part.trim().parse::<f32>())
+                .collect::<Result<Vec<_>, _>>()
+                .ok()
+        })
+    else {
+        return;
+    };
+    let [x, y, z, tx, ty, tz, fov] = values.as_slice() else {
+        return;
+    };
+    if !values.iter().all(|value| value.is_finite()) || !(0.35..1.5).contains(fov) {
+        return;
+    }
+    let from = Vec3::new(*x, *y, *z);
+    let target = Vec3::new(*tx, *ty, *tz);
+    if from.distance_squared(target) < 0.01 {
+        return;
+    }
+    for (mut camera, mut projection, mut view) in world
+        .query::<(
+            &mut Transform,
+            &mut Projection,
+            &mut Fvr03ProductionVoxelCamera,
+        )>()
+        .iter_mut(world)
+    {
+        *camera = Transform::from_translation(from).looking_at(target, Vec3::Y);
+        *projection = Projection::Perspective(bevy::camera::PerspectiveProjection {
+            fov: *fov,
+            near: 0.12,
+            far: 2600.,
+            ..default()
+        });
+        view.mode = Fvr03ProductionVoxelCameraMode::Orbit;
+    }
+}
 use bevy::ecs::system::{EntityCommands, SystemParam};
 use bevy::prelude::{First, PostUpdate, Query, ViewVisibility};
 use std::io::Write;
