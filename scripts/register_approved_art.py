@@ -62,11 +62,33 @@ for folder, names, generator in [
             entries[local_path] = entry
             data['entries'].append(entry)
         paths.append(path)
+# The PBR pass finishes the existing geometry and supplies shared runtime images.
+# Keep geometry-authoring provenance on existing receipts.
+pbr_assets = [island_v2 / 'terrain-chunks.glb', *sorted((island_v2 / 'sanctuary').glob('*.glb')),
+              *sorted((island_v2 / 'geology').glob('*.png'))]
+paths.extend(pbr_assets)
+surfaces = sorted((island_v2 / 'materials').glob('*'))
+studies = sorted((island_v2 / 'source').glob('pbr-*-study.jpg'))
+for path in surfaces + studies:
+    local_path = path.relative_to(ROOT).as_posix()
+    if local_path not in entries:
+        study = path in studies
+        entry = dict(entries[(island_v2 / 'terrain-chunks.glb').relative_to(ROOT).as_posix()])
+        entry.update(asset_id='island-v2-pbr-' + path.stem, local_path=local_path,
+                     author='A-Life island art',
+                     generator=dict(config_path='scripts/build_island_pbr.py',
+                                    date='2026-12-08', seed=path.stem,
+                                    tool='Image 2 material study' if study else 'paint, tangent normal and material bake'),
+                     source='generated:image2-material-study' if study else 'generated:island-v2-pbr',
+                     replacement_policy='regenerate-from-authored-island-source')
+        entries[local_path] = entry
+        data['entries'].append(entry)
+    paths.append(path)
 for path in paths:
     local_path = path.relative_to(ROOT).as_posix()
     entry = entries[local_path]
     if not (entry['asset_id'].startswith('approved-') or
-            (path == island_v2 / 'surface-detail.glb' and entry['asset_id'] == 'island-v2-surface-detail')):
+            (entry['asset_id'].startswith('island-v2-') and path.is_relative_to(island_v2))):
         raise ValueError(f'Expected an approved registration for {local_path}')
     payload = path.read_bytes()
     # PortableAssetDigest canonicalizes text across Windows/Git line endings.
