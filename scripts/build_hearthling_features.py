@@ -14,6 +14,7 @@ from build_hearthling_sculpt import (
     angle_grid,
     cyl,
     lathe,
+    profile_sculpt,
     rigid,
     socket_depth,
     surface,
@@ -519,27 +520,28 @@ def furnishings(parts, lod, elder=False):
 def whiskers(skull, lod):
     if lod:
         return []
-    p = skull.pos
+    # Fit each root to its finished whisker pad. The free shaft grows outward.
+    p = profile_sculpt(skull.pos)
     vis = p[:, 2] > 0.01
     face = LinearNDInterpolator(p[vis, :2], p[vis, 2], fill_value=0.32)
     out = []
     for side in (-1, 1):
         for i in range(5):
-            x = side * (0.114 + 0.012 * i)
-            y = 1.435 + i * 0.0105
+            x = side * (0.120 + 0.012 * i)
+            y = 1.415 + i * 0.012
             z = float(face(x, y))
             t, a = angle_grid(8, 4)
             c = np.stack(
                 (
                     x + side * (0.216 + 0.015 * i) * t,
                     y + (-0.043 + i * 0.021) * t - (0.027 - i * 0.003) * t * t,
-                    z + (0.07 + 0.01 * i) * t - 0.128 * t * t,
+                    z + (0.020 + 0.003 * i) * t - (0.095 + 0.015 * i) * t * t,
                 ),
                 -1,
             )
             radius = 0.00105 * (1 - t) + 0.00010
             q = c + radius[:, :, None] * np.stack((0 * t, np.cos(a), np.sin(a)), -1)
-            out.append(lathe("whisker", 8, q, cyl(a, t), 8, 8, 4, q - c))
+            out.append(lathe("vibrissa", 8, q, cyl(a, t), 8, 8, 4, q - c))
     return out
 
 

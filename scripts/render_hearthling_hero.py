@@ -10,16 +10,16 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 HERE = ROOT / "crates/alife_game_app/assets/creatures/hearthling"
-OUT = ROOT / "docs/media/hearthling-v3-review"
+OUT = ROOT / "docs/media/hearthling-v4-review"
 OUT.mkdir(parents=True, exist_ok=True)
-TMP = Path(tempfile.gettempdir()) / "hearthling-v3-bake"
+TMP = Path(tempfile.gettempdir()) / "hearthling-v4-bake"
 TMP.mkdir(exist_ok=True)
 LIFE = HERE / "life-stages.json"
 NAMES = [
-    "01_red_panda_front_and_3q_portrait",
-    "02_red_panda_turnaround_before_after",
-    "03_red_panda_lods_and_ages_v3",
-    "04_red_panda_nursery_lighting",
+    "01_profile_and_muzzle_before_after",
+    "02_hearthling_front_and_3q_portrait",
+    "03_hearthling_turnaround_v4",
+    "04_hearthling_lods_and_ages_v4",
 ]
 
 
@@ -33,16 +33,28 @@ def compose():
         portraits = Image.new("RGB", (front.width + angled.width, front.height))
         portraits.paste(front, (0, 0))
         portraits.paste(angled, (front.width, 0))
-        portraits.save(OUT / (NAMES[0] + ".png"))
+        portraits.save(OUT / (NAMES[1] + ".png"))
+
+    panel = Image.new("RGB", (2400, 2080), (243, 238, 224))
+    draw = ImageDraw.Draw(panel)
+    font = ImageFont.truetype("segoeui.ttf", 32)
+    for row, (model, caption) in enumerate(
+        (("before", "Previous adult · bff91141"), ("hearthling", "Revised adult"))
+    ):
+        draw.text((24, 1040 * row + 8), caption, fill=(46, 47, 39), font=font)
+        for col, view in enumerate(("side", "angled")):
+            with Image.open(TMP / f"{model}-{view}.png") as shot:
+                panel.paste(shot, (1200 * col, 1040 * row + 60))
+    panel.save(OUT / (NAMES[0] + ".png"))
 
     for i, title, rows in [
         (
-            1,
+            2,
             "Hearthling   /   Sculpt turnaround",
-            [("before", "Previous adult · 4d39d974"), ("after", "Re-sculpted adult")],
+            [("before", "Previous adult · bff91141"), ("after", "Revised adult")],
         ),
         (
-            2,
+            3,
             "Distance and age",
             [
                 (
@@ -173,7 +185,7 @@ def snapshot(model, stage="Adult"):
                     [
                         "git",
                         "show",
-                        "4d39d974:" + (HERE / rel).relative_to(ROOT).as_posix(),
+                        "bff91141:" + (HERE / rel).relative_to(ROOT).as_posix(),
                     ],
                     cwd=ROOT,
                 )
@@ -208,7 +220,7 @@ def snapshot(model, stage="Adult"):
     mesh.transform(
         Matrix.Scale(
             spec["scale"]
-            / (2.100883 if model == "before" else life["source_rest_height_m"]),
+            / (2.071718 if model == "before" else life["source_rest_height_m"]),
             4,
         )
     )
@@ -328,20 +340,30 @@ if group == "editable":
     bpy.ops.wm.save_as_mainfile(
         filepath=str(HERE / "hearthling.blend"), compress=True, relative_remap=False
     )
-elif group in ("draft", "plates"):
-    place("hearthling", yaw=0.0)
+elif group in ("draft", "plates", "close", "rows"):
     if group == "draft":
-        photo(
-            TMP / "draft-face.png",
-            (0, -0.035, 0.772),
-            (0.08, -1, 0.105),
-            0.84,
-            (840, 650),
-        )
-        photo(
-            TMP / "draft-body.png", (0.06, 0, 0.49), (0.03, -1, 0.055), 1.32, (820, 720)
-        )
-    else:
+        for tag, yaw in (("side", math.pi / 2), ("angled", 0.63)):
+            studio.clear()
+            place("hearthling", yaw=yaw)
+            photo(
+                TMP / ("draft-" + tag + ".png"),
+                (0.035, 0, 0.73),
+                (0, -1, 0.02),
+                0.77,
+                (840, 680),
+            )
+    if group in ("plates", "close"):
+        for model in ("before", "hearthling"):
+            for tag, yaw in (("side", math.pi / 2), ("angled", 0.64)):
+                studio.clear()
+                place(model, yaw=yaw)
+                photo(
+                    TMP / f"{model}-{tag}.png",
+                    (0.039, 0, 0.745),
+                    (0, -1, 0),
+                    0.70,
+                    (1200, 980),
+                )
         for name, rotation in (("front", 0), ("three-quarter", 0.64)):
             studio.clear()
             place("hearthling", yaw=rotation)
@@ -352,6 +374,7 @@ elif group in ("draft", "plates"):
                 0.70,
                 (1360, 1220),
             )
+    if group in ("plates", "rows"):
         rows()
 elif group == "nursery":
     h = studio.terrain(True)
@@ -416,5 +439,5 @@ elif group == "nursery":
     scene.render.resolution_x = 2048
     scene.render.resolution_y = 1536
     scene.render.resolution_percentage = 100
-    scene.render.filepath = str(OUT / (NAMES[3] + ".png"))
+    scene.render.filepath = str(TMP / "nursery.png")
     bpy.ops.render.render(write_still=True)

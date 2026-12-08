@@ -170,6 +170,34 @@ def verify_throat(doc, buf):
         )
 
 
+def profile_measurements(doc, buf):
+    """Measure the shipping coat halfway between the eye plane and muzzle tip."""
+    from build_hearthling_sculpt import EYE_RADIUS, EYE_Z
+
+    primitive = doc["meshes"][0]["primitives"][0]
+    v = attribute(doc, buf, primitive["attributes"]["POSITION"]).astype(float)
+    tri = v[attribute(doc, buf, primitive["indices"]).reshape(-1, 3)]
+
+    def intersections(a, b, axis, value):
+        hit = (a[..., axis] < value) != (b[..., axis] < value)
+        a, b = a[hit], b[hit]
+        t = (value - a[:, axis]) / (b[:, axis] - a[:, axis])
+        return a + t[:, None] * (b - a)
+
+    # Offset one millimetre from a row of sagittal vertices to avoid measuring
+    # the same edge twice. The sections exclude nose leather and guard hairs.
+    lines = intersections(tri, np.roll(tri, -1, axis=1), 0, 0.001).reshape(-1, 2, 3)
+    points = lines.reshape(-1, 3)
+    tip = points[points[:, 1] > 1.23, 2].max()
+    station = (EYE_Z + EYE_RADIUS + tip) / 2
+    hits = intersections(lines[:, 0], lines[:, 1], 2, station)
+    thickness = np.ptp(hits[hits[:, 1] > 1.23, 1])
+    chest, belly = [
+        intersections(lines[:, 0], lines[:, 1], 1, y)[:, 2].max() for y in (1.055, 0.69)
+    ]
+    return np.array([thickness, tip, chest, belly])
+
+
 def verify_groom():
     with Image.open(HERE / "groom" / "ear-sss.png") as im:
         assert im.mode == "RGB" and im.size == (2048, 2048)
@@ -212,6 +240,21 @@ def verify():
             subprocess.check_output(["git", "show", f"{BASE}:{path}"], cwd=ROOT)
         )
         old, old_buf = open_glb(source)
+        source.write_bytes(
+            subprocess.check_output(["git", "show", f"bff91141:{path}"], cwd=ROOT)
+        )
+        previous = open_glb(source)
+        before, after = [
+            profile_measurements(*model) for model in (previous, models[0])
+        ]
+        print(
+            "Sagittal coat (m): muzzle thickness, projection from origin, chest, belly",
+            before.round(4),
+            after.round(4),
+        )
+        # A deeper muzzle must carry a lower jaw, beyond simply moving the nose.
+        assert 1.48 <= after[0] / before[0] <= 1.72
+        assert after[1] > before[1] and after[2] > before[2] and after[3] < before[3]
     assert old["nodes"] == d["nodes"] and old["scenes"] == d["scenes"]
     old_skin, skin = old["skins"][0], d["skins"][0]
     assert old_skin["joints"] == skin["joints"] and len(skin["joints"]) == 34

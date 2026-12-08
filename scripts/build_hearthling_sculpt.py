@@ -109,6 +109,147 @@ EYE_RADIUS = 0.134
 SOCKET_X = 0.104
 SOCKET_Y = 0.078
 
+# Anterior surface of the cub on the midsagittal plane. Short tangent
+# transitions define the nasal tip, paired pads, stop and brow.
+_SAGITTAL_DEPTH = PchipInterpolator(
+    [
+        1.26,
+        1.30,
+        1.34,
+        1.38,
+        1.40,
+        1.42,
+        1.44,
+        1.46,
+        1.48,
+        1.50,
+        1.52,
+        1.54,
+        1.56,
+        1.58,
+        1.61,
+        1.64,
+        1.67,
+        1.70,
+        1.74,
+        1.78,
+        1.83,
+        1.90,
+        1.96,
+        1.99,
+    ],
+    [
+        0.245,
+        0.280,
+        0.346,
+        0.407,
+        0.456,
+        0.487,
+        0.510,
+        0.522,
+        0.524,
+        0.514,
+        0.494,
+        0.461,
+        0.429,
+        0.406,
+        0.380,
+        0.365,
+        0.351,
+        0.338,
+        0.315,
+        0.291,
+        0.257,
+        0.207,
+        0.124,
+        0.0,
+    ],
+)
+
+
+def profile_sculpt(points):
+    x, y, z = points.T
+    shaped = points.copy()
+    # A protected annulus provides an identical seat for the moving eyelids.
+    orbit = socket_radius(x, y)
+    pad = (
+        smooth(0.13, 0.28, z)
+        * (1 - smooth(0.22, 0.37, np.abs(x)))
+        * smooth(1.015, 1.45, orbit)
+    )
+    central = _SAGITTAL_DEPTH(np.clip(y, 1.26, 1.99)) * np.sqrt(
+        np.maximum(0.2, 1 - (x / 0.59) ** 2)
+    )
+    central += (
+        0.012
+        * (1 - np.exp(-((x / 0.066) ** 2)))
+        * np.exp(-(((y - 1.467) / 0.060) ** 2))
+    )
+    reference = face_depth(x, y)
+    reference += (
+        0.033
+        * np.exp(-((x / 0.128) ** 2) - ((y - 1.395) / 0.052) ** 2)
+        * smooth(0.10, 0.21, reference)
+    )
+    shaped[:, 2] += (
+        pad
+        * smooth(1.26, 1.385, y)
+        * (1 - smooth(1.94, 1.99, y))
+        * (central - reference)
+    )
+    lips = (
+        smooth(0.255, 0.445, z)
+        * (1 - smooth(1.57, 1.67, y))
+        * smooth(1.23, 1.36, y)
+        * pad
+    )
+    shaped[:, 0] += 0.14 * x * lips
+    shaped[:, 1] += (0.33 * (y - 1.49) - 0.005) * lips
+
+    # Seat the top of the crown and the pinnae on a rearward-sloping skull.
+    crown = smooth(1.735, 1.99, y)
+    shaped[:, 1] -= 0.025 * crown
+    shaped[:, 2] -= 0.024 * crown
+    pinna = smooth(0.24, 0.39, np.abs(x)) * smooth(1.76, 1.94, y)
+    shaped[:, 2] -= 0.38 * (np.abs(x) - 0.395) * pinna
+    rear = smooth(0.035, 0.25, -z) * (1 - smooth(0.355, 0.49, -z))
+    shaped[:, 2] += rear * (
+        0.047 * np.exp(-(((y - 1.29) / 0.112) ** 2))
+        - 0.064 * np.exp(-(((y - 1.69) / 0.205) ** 2))
+    )
+
+    # Carry the breast forward between the forelegs and ease the belly into it.
+    sternum = (1 - smooth(0.21, 0.38, np.abs(x))) * smooth(0.055, 0.205, z)
+    shaped[:, 2] += (
+        sternum
+        * (
+            0.081 * np.exp(-(((y - 1.035) / 0.194) ** 2))
+            - 0.032 * np.exp(-(((y - 0.663) / 0.170) ** 2))
+        )
+        * smooth(0.37, 0.51, y)
+        * (1 - smooth(1.25, 1.36, y))
+    )
+    return shaped
+
+
+def conform_profile(points, normals):
+    # Apply one spatial map to skin, groom roots/tips and facial attachments.
+    # The inverse transpose also carries the original smooth, transferred coat
+    # normals through the change of curvature.
+    points = points.astype(np.float64)
+    step = 0.00005
+    jacobian = np.stack(
+        [
+            (profile_sculpt(points + d) - profile_sculpt(points - d)) / (2 * step)
+            for d in np.eye(3) * step
+        ],
+        axis=-1,
+    )
+    if np.any(np.linalg.det(jacobian) <= 0):
+        raise ValueError("Profile sculpt folded a surface")
+    normal = np.linalg.solve(jacobian.transpose(0, 2, 1), normals[..., None])[..., 0]
+    return profile_sculpt(points), unit(normal)
+
 
 def socket_depth(x, y):
     dx = np.abs(x) - EYE_X
@@ -120,13 +261,46 @@ def socket_depth(x, y):
     )
 
 
+def socket_radius(x, y):
+    return np.sqrt(
+        ((np.abs(x) - EYE_X) / SOCKET_X) ** 2
+        + ((y - (EYE_Y + 0.002) - ((np.abs(x) - EYE_X) * 0.09)) / SOCKET_Y) ** 2
+    )
+
+
+def face_depth(x, y):
+    disk = np.sqrt(
+        np.maximum(0, 1 - (x / 0.493) ** 2 - np.abs((y - 1.618) / 0.371) ** 2.65)
+    )
+    z = -0.006 + 0.325 * disk
+    front = 1 - smooth(0.295, 0.465, abs(x))
+    cushion = 0.119 * np.exp(-(((y - 1.477) / 0.108) ** 2) - (x / 0.214) ** 4)
+    pads = 0.080 * np.exp(
+        -(((y - 1.474) / 0.070) ** 2) - ((abs(x) - 0.083) / 0.103) ** 2
+    )
+    jowls = 0.059 * np.exp(
+        -(((abs(x) - 0.298) / 0.122) ** 2) - ((y - 1.511) / 0.108) ** 2
+    )
+    z += front * (cushion + pads) + disk * jowls
+    surface_z = socket_depth(x, y)
+    r = socket_radius(x, y)
+    z += (surface_z - z) * (1 - smooth(1.0, 1.72, r))
+    dx = np.abs(x) - EYE_X
+    z = np.where(
+        (r >= 0.995) & (dx * dx + (y - EYE_Y) ** 2 < (EYE_RADIUS + 0.011) ** 2),
+        np.maximum(z, surface_z),
+        z,
+    )
+    return z
+
+
 def head(lod):
     from scipy.spatial import Delaunay
 
     # Closed posterior rings meet a triangulated facial disk with explicit eye
     # apertures. The lip of each socket lies in front of the rotating lid.
     sectors, back_rings, step, eye_n = [
-        (96, 15, 0.0206, 44),
+        (96, 14, 0.0206, 44),
         (28, 5, 0.089, 13),
         (16, 3, 0.16, 7),
     ][lod]
@@ -151,15 +325,13 @@ def head(lod):
     radial = lambda q: (q[:, 0] / rx) ** 2 + np.abs((q[:, 1] - center) / ry) ** 2.65
     inner = inner[radial(inner) < (1 - 0.72 * step / 0.385) ** 2]
 
-    def rho(x, y):
-        return np.sqrt(
-            ((np.abs(x) - EYE_X) / SOCKET_X) ** 2
-            + ((y - (EYE_Y + 0.002) - ((np.abs(x) - EYE_X) * 0.09)) / SOCKET_Y) ** 2
-        )
-
-    inner = inner[rho(inner[:, 0], inner[:, 1]) > 1.57]
+    inner = inner[socket_radius(inner[:, 0], inner[:, 1]) > 1.57]
     eye_ang = np.arange(eye_n) * 2 * np.pi / eye_n
     pts = [edge, inner]
+    # Independent centerline samples keep the bridge smooth between the two
+    # orbital loops, including where the coarse rings almost touch.
+    centerline = np.linspace(1.354, 1.84, [37, 16, 10][lod])
+    pts.append(np.c_[np.zeros_like(centerline), centerline])
     if lod:
         # Anchor the two muzzle pads even at the coarsest sampling distance.
         pts.append(
@@ -195,27 +367,8 @@ def head(lod):
     x, y = xy.T
     f = Delaunay(xy).simplices
     mean = xy[f].mean(1)
-    f = f[rho(mean[:, 0], mean[:, 1]) >= (0.964 if lod < 2 else 0.89)]
-    disk = np.sqrt(np.maximum(0, 1 - radial(xy)))
-    z = -0.006 + 0.325 * disk
-    front = 1 - smooth(0.295, 0.465, abs(x))
-    cushion = 0.119 * np.exp(-(((y - 1.477) / 0.108) ** 2) - (x / 0.214) ** 4)
-    pads = 0.080 * np.exp(
-        -(((y - 1.474) / 0.070) ** 2) - ((abs(x) - 0.083) / 0.103) ** 2
-    )
-    jowls = 0.059 * np.exp(
-        -(((abs(x) - 0.298) / 0.122) ** 2) - ((y - 1.511) / 0.108) ** 2
-    )
-    z += front * (cushion + pads) + disk * jowls
-    surface_z = socket_depth(x, y)
-    r = rho(x, y)
-    z += (surface_z - z) * (1 - smooth(1.0, 1.72, r))
-    dx = np.abs(x) - EYE_X
-    z = np.where(
-        (r >= 0.995) & (dx * dx + (y - EYE_Y) ** 2 < (EYE_RADIUS + 0.011) ** 2),
-        np.maximum(z, surface_z),
-        z,
-    )
+    f = f[socket_radius(mean[:, 0], mean[:, 1]) >= (0.964 if lod < 2 else 0.89)]
+    z = face_depth(x, y)
     z[:sectors] = -0.006
     v = list(np.c_[x, y, z])
     fs = list(f)
