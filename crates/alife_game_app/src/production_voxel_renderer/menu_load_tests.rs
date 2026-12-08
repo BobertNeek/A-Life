@@ -608,7 +608,7 @@ fn navigate_speed(code: KeyCode) {
     assert_eq!(state.screen, Screen::Speed, "{code:?} did not open Speed");
     key_frame(&mut state, &[KeyCode::ArrowDown]);
     key_frame(&mut state, &[code]);
-    assert_eq!(state.pending, Some(Action::Max));
+    assert_eq!(state.pending, Some(Action::TwoX));
 }
 
 fn keypad_input_app() -> App {
@@ -1033,13 +1033,36 @@ mod accessible_input {
 
     fn app() -> App {
         let mut app = input_app();
-        app.init_resource::<Messages<ActionRequest>>()
-            .add_systems(Update, sync_ui.after(ready_input));
+        app.init_resource::<Messages<ActionRequest>>().add_systems(
+            Update,
+            (
+                status_hud::collect_input.before(ready_input),
+                sync_ui.after(ready_input),
+            ),
+        );
+        status_hud::spawn(app.world_mut());
+        if let Some(entry) = app
+            .world_mut()
+            .query::<(Entity, &Control)>()
+            .iter(app.world())
+            .find_map(|(entity, action)| (*action == Control::Menu).then_some(entity))
+        {
+            app.world_mut()
+                .entity_mut(entry)
+                .insert(InheritedVisibility::VISIBLE);
+        }
         app.world_mut().spawn((Window::default(), PrimaryWindow));
         frame(&mut app, &[], false);
         app
     }
     fn button(world: &mut World, screen: Screen, action: Action) -> Entity {
+        if screen == Screen::Closed && action == Action::Open {
+            return world
+                .query::<(Entity, &Control)>()
+                .iter(world)
+                .find_map(|(entity, action)| (*action == Control::Menu).then_some(entity))
+                .unwrap();
+        }
         world
             .query::<(Entity, &MenuButton)>()
             .iter(world)
@@ -1094,7 +1117,7 @@ mod accessible_input {
                 .world()
                 .get::<AccessibilityNode>(entry)
                 .expect("the wordless menu entry needs an accessible name");
-            assert_eq!(node.label(), Some("Open player menu"));
+            assert_eq!(node.label(), Some("Open player menu. Escape."));
         }
     }
 
@@ -1318,7 +1341,7 @@ mod accessible_input {
                 }
             }
             let roots = world
-                .query_filtered::<Entity, With<MenuRoot>>()
+                .query_filtered::<Entity, Or<(With<MenuRoot>, With<Control>)>>()
                 .iter(world)
                 .collect::<Vec<_>>();
             let mut nodes = vec![];

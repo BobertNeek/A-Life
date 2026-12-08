@@ -495,14 +495,14 @@ impl ProductionGpuBrainTickScheduleResource {
     }
 
     fn observe_frame(&mut self, delta_seconds: f32) -> Result<u32, GameAppShellError> {
-        let max_mode = self.run_mode != crate::ProductionRunMode::OneX;
+        let rate = self.run_mode.wall_time_rate();
         let plan = self.scheduler.observe_render_frame(
-            if max_mode { 0.0 } else { delta_seconds },
+            rate.map_or(0., |rate| delta_seconds * rate as f32),
             self.playback,
             1,
         )?;
         Ok(
-            if max_mode && self.playback == RuntimePlaybackState::Running {
+            if rate.is_none() && self.playback == RuntimePlaybackState::Running {
                 crate::CA13_MAX_CATCH_UP_TICKS_PER_FRAME
             } else {
                 plan.ticks_to_run
@@ -724,7 +724,7 @@ fn tick_production_gpu_brain(
 
     schedule.animation_speed = 0.0;
     let playback = schedule.playback;
-    let max_mode = schedule.run_mode != crate::ProductionRunMode::OneX;
+    let rate = schedule.run_mode.wall_time_rate();
     let scheduled_ticks = match schedule.observe_frame(time.delta_secs()) {
         Ok(plan) => plan,
         Err(error) => {
@@ -744,10 +744,10 @@ fn tick_production_gpu_brain(
     if consume_step {
         schedule.step_pending = false;
     }
-    let (ticks_to_run, paced_deferred_ticks) = if consume_step || max_mode {
+    let (ticks_to_run, paced_deferred_ticks) = if consume_step || rate.is_none() {
         (planned_ticks, 0)
     } else {
-        let max_ticks_this_frame = 1;
+        let max_ticks_this_frame = rate.unwrap_or(1);
         match schedule
             .scheduler
             .pace_planned_ticks(planned_ticks, max_ticks_this_frame)
@@ -779,7 +779,7 @@ fn tick_production_gpu_brain(
                     schedule.checkpoint_publication_waits.saturating_add(1);
                 if consume_step {
                     schedule.step_pending = true;
-                } else if !max_mode {
+                } else if rate.is_some() {
                     let unspent = ticks_to_run.saturating_sub(attempt_index);
                     if let Err(error) = schedule.scheduler.preserve_unspent_planned_ticks(unspent) {
                         schedule.failed = true;
@@ -859,7 +859,7 @@ fn tick_production_gpu_brain(
         }
         // Yield to controls/rendering between bounded batches. No multiplier or
         // wall-time target limits Max speed; slow hardware still yields every tick.
-        if max_mode && frame_started.elapsed() >= Duration::from_millis(8) {
+        if rate.is_none() && frame_started.elapsed() >= Duration::from_millis(8) {
             break;
         }
     }
@@ -1441,6 +1441,19 @@ mod production_schedule_regression_tests {
         );
     }
 
+    #[test]
+    fn sanctuary_speed_controls_pace_multiple_authoritative_ticks_per_interval() {
+        for (mode, ticks) in [
+            (crate::ProductionRunMode::TwoX, 2),
+            (crate::ProductionRunMode::FourX, 4),
+        ] {
+            let mut schedule = ProductionGpuBrainTickScheduleResource::new(0);
+            schedule.set_run_mode(mode);
+            assert_eq!(schedule.observe_frame(0.05).unwrap(), ticks);
+            schedule.pause();
+            assert_eq!(schedule.observe_frame(0.05).unwrap(), 0);
+        }
+    }
     #[test]
     fn care_pacing_preserves_clock_pause_step_and_unpaced_modes() {
         let mut schedule = ProductionGpuBrainTickScheduleResource::new_with_playback(

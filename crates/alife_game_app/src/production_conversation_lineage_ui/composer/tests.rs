@@ -54,12 +54,13 @@ fn control(world: &mut World, c: Control) -> Entity {
 #[test]
 fn wordless_controls_stay_fixed_above_long_drafts_at_four_viewports_and_error_gutters() {
     let mut fixtures = Vec::new();
-    for (size, dock_height) in [
-        (Vec2::new(1280.0, 720.0), 72.0),
-        (Vec2::new(640.0, 360.0), 72.0),
-        (Vec2::new(320.0, 480.0), 128.0),
-        (Vec2::new(320.0, 240.0), 56.0),
+    for size in [
+        Vec2::new(1280.0, 720.0),
+        Vec2::new(640.0, 360.0),
+        Vec2::new(320.0, 480.0),
+        Vec2::new(320.0, 240.0),
     ] {
+        let dock_height = crate::production_voxel_renderer::care_dock::dock_size(size).y;
         for error in [false, true] {
             let draft = "x".repeat(MAX_TYPED_CHARS);
             let mut app = app(size, &draft);
@@ -72,8 +73,7 @@ fn wordless_controls_stay_fixed_above_long_drafts_at_four_viewports_and_error_gu
             let root = entity::<ProductionSpeechComposerBounds>(app.world_mut());
             let root_box = bounds(app.world(), root);
             assert!(contains((Vec2::ZERO, size), root_box));
-            // Reserve the responsive dock plus its inset and the error gutter.
-            // The compact two-row/short layouts do not have the desktop height.
+            // Reserve the dock plus its inset and the error gutter.
             let clearance = dock_height + if error { 36.0 } else { 20.0 };
             assert!(
                 (root_box.1.y - (size.y - clearance)).abs() <= 0.1,
@@ -116,13 +116,16 @@ fn wordless_controls_stay_fixed_above_long_drafts_at_four_viewports_and_error_gu
                 app.world().get::<AccessibilityNode>(entry).unwrap().value(),
                 Some(draft.as_str())
             );
-            let texts = app
-                .world_mut()
-                .query::<&Text>()
-                .iter(app.world())
-                .map(|t| t.0.clone())
-                .collect::<Vec<_>>();
-            assert!(texts.iter().all(|t| *t == format!("{draft}|") || t == HELP));
+            let mut texts = app.world_mut().query::<(Entity, &Text)>();
+            for (entity, text) in texts.iter(app.world()) {
+                let in_composer = std::iter::successors(Some(entity), |child| {
+                    app.world().get::<ChildOf>(*child).map(ChildOf::parent)
+                })
+                .any(|ancestor| ancestor == root);
+                if in_composer {
+                    assert!(text.0 == format!("{draft}|") || text.0 == HELP);
+                }
+            }
             app.world_mut().clear_trackers();
             adapt(app.world_mut());
             assert!(

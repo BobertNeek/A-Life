@@ -82,6 +82,8 @@ mod live_food_projection;
 mod live_sleep_feedback;
 pub(crate) mod menu;
 mod orchard;
+mod parchment;
+mod parchment_glyphs;
 #[cfg(feature = "gpu-runtime")]
 mod performance_receipt;
 #[cfg(feature = "gpu-runtime")]
@@ -2063,6 +2065,7 @@ pub fn spawn_fvr03_production_voxel_scene(
     .add_systems(
         Update,
         (
+            status_hud::collect_input.before(care_dock::collect_input),
             care_dock::collect_input.before(menu::handle_input),
             handle_fvr03_mouse_selection
                 .before(god_hand::input)
@@ -2081,7 +2084,7 @@ pub fn spawn_fvr03_production_voxel_scene(
                 .before(handle_fvr05_production_ux_input)
                 .after(menu::handle_input)
                 .run_if(menu::world_input_allowed)
-                .run_if(care_dock::world_input_allowed),
+                .run_if(status_hud::navigation_input_allowed),
             camera_navigation::pan_camera
                 .run_if(orchard::ordinary_hand)
                 .after(handle_fvr03_camera_mode_input)
@@ -2137,6 +2140,7 @@ pub fn spawn_fvr03_production_voxel_scene(
             sync_v0_player_control_strip,
             care_dock::sync,
             status_hud::sync,
+            parchment::sync_tooltips,
         )
             .chain()
             .in_set(ProductionVoxelPresentationSet::RootReaders),
@@ -4700,6 +4704,7 @@ const V0_PLAYER_CONTROL_HINTS: &str =
 
 fn spawn_v0_player_experience_ui(app: &mut App) {
     status_hud::spawn(app.world_mut());
+    status_hud::spawn_portrait(app.world_mut());
     care_dock::spawn(app.world_mut());
     app.world_mut().spawn((
         Name::new("A-Life explicit keyboard help"),
@@ -5727,74 +5732,22 @@ fn handle_fvr03_camera_mode_input(
     }
 }
 
-fn creature_care_urgency_score(row: &WorldOrganismPresentationRow) -> Option<f32> {
-    if row.object.consumed || !row.lifecycle.is_alive() {
-        return None;
-    }
-    let normalized = |v: f32| (v.is_finite() && (0.0..=1.0).contains(&v)).then_some(v);
-    let h = &row.biochemistry.homeostasis;
-    let needs = [
-        normalized(h.drives.hunger),
-        normalized(row.biochemistry.body.energy).map(|e| 1.0 - e),
-        normalized(h.drives.fatigue),
-        normalized(h.drives.fear),
-        normalized(h.hormones.sleep_pressure),
-    ];
-    let mut warning_bonus = 0.0f32;
-    let mut max_need = 0.0f32;
-    let mut any_valid = false;
-    for need in needs.into_iter().flatten() {
-        any_valid = true;
-        if need >= 0.65 {
-            warning_bonus += 1.0 + (need - 0.65) * 2.0;
-        }
-        max_need = max_need.max(need);
-    }
-    let score = warning_bonus + max_need * 0.25;
-    any_valid.then_some(score)
-}
-
 fn most_urgent_creature_index(
     creatures: &[StableVoxelObjectRef],
     frame: Option<&LiveBrainPresentationFrame>,
-    current: Option<WorldEntityId>,
+    _current: Option<WorldEntityId>,
 ) -> Option<usize> {
     let frame = frame?;
-    let mut scored = creatures
+    creatures
         .iter()
         .enumerate()
         .filter_map(|(index, creature)| {
             let id = creature.stable_id?;
-            let score = frame.organism(id).and_then(creature_care_urgency_score)?;
+            let (_, score) = status_hud::urgent_need(frame.organism(id)?)?;
             Some((index, id, score))
         })
-        .collect::<Vec<_>>();
-    if scored.is_empty() {
-        return None;
-    }
-    let warnings = scored
-        .iter()
-        .copied()
-        .filter(|(_, _, score)| *score >= 1.0)
-        .collect::<Vec<_>>();
-    if warnings.len() >= 2 {
-        if let Some(pos) = current.and_then(|id| warnings.iter().position(|(_, wid, _)| *wid == id))
-        {
-            return Some(warnings[(pos + 1) % warnings.len()].0);
-        }
-    }
-    scored.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
-    let top_score = scored[0].2;
-    if let Some(current_id) = current {
-        if let Some((index, _, _)) = scored
-            .iter()
-            .copied()
-            .find(|(_, id, score)| *id != current_id && (top_score - *score) <= 1e-4)
-        {
-            return Some(index);
-        }
-    }
-    Some(scored[0].0)
+        .max_by(|a, b| a.2.total_cmp(&b.2).then_with(|| b.1.raw().cmp(&a.1.raw())))
+        .map(|(index, _, _)| index)
 }
 
 #[allow(
@@ -5810,6 +5763,7 @@ fn handle_fvr04_camera_follow_input(
         &Fvr03ProductionVoxelCreatureMarker,
     )>,
     ux: Option<Res<Fvr05ProductionUxStateResource>>,
+    hud: Option<Res<status_hud::HudInput>>,
     frame: Option<Res<LiveBrainPresentationFrameResource>>,
     #[cfg(feature = "gpu-runtime")] conversation: Option<
         Res<crate::ProductionConversationLineageUiState>,
@@ -5823,13 +5777,24 @@ fn handle_fvr04_camera_follow_input(
         return;
     }
     let player_mode = ux.as_ref().is_none_or(|state| !state.debug_mode);
+    use status_hud::Control;
+    let action = hud.as_ref().and_then(|input| input.action);
     let shift = keyboard.pressed(KeyCode::ShiftLeft) || keyboard.pressed(KeyCode::ShiftRight);
     let tab_cycle = player_mode && keyboard.just_pressed(KeyCode::Tab);
     let previous = keyboard.just_pressed(KeyCode::PageUp) || (tab_cycle && shift);
-    let next = keyboard.just_pressed(KeyCode::PageDown) || (tab_cycle && !shift);
-    let urgent = player_mode && keyboard.just_pressed(KeyCode::KeyN);
+    let next = keyboard.just_pressed(KeyCode::PageDown)
+        || (tab_cycle && !shift)
+        || action == Some(Control::Next);
+    let urgent =
+        player_mode && (keyboard.just_pressed(KeyCode::KeyN) || action == Some(Control::Urgent));
     let recover = keyboard.just_pressed(KeyCode::Home);
-    if !previous && !next && !urgent && !recover && !keyboard.just_pressed(KeyCode::KeyF) {
+    if !previous
+        && !next
+        && !urgent
+        && !recover
+        && !keyboard.just_pressed(KeyCode::KeyF)
+        && action != Some(Control::Follow)
+    {
         return;
     }
     let mut selected_creature = selection
@@ -5859,11 +5824,26 @@ fn handle_fvr04_camera_follow_input(
                 .iter()
                 .position(|creature| creature.stable_id == selected_creature);
             let urgent_index = if urgent {
-                most_urgent_creature_index(
-                    &creatures,
-                    frame.as_deref().map(|frame| &frame.current),
-                    selected_creature,
-                )
+                if let Some(id) = hud.as_ref().and_then(|input| input.urgent) {
+                    creatures
+                        .iter()
+                        .position(|creature| creature.stable_id == Some(id))
+                        .filter(|_| {
+                            frame
+                                .as_ref()
+                                .and_then(|frame| frame.current.organism(id))
+                                .and_then(status_hud::urgent_need)
+                                .is_some()
+                        })
+                } else if hud.is_none() {
+                    most_urgent_creature_index(
+                        &creatures,
+                        frame.as_ref().map(|frame| &frame.current),
+                        selected_creature,
+                    )
+                } else {
+                    None
+                }
             } else {
                 None
             };
@@ -5919,6 +5899,7 @@ fn encounter_camera(field: Transform, body: Vec3, yaw: f32, amount: f32) -> Tran
 
 fn sync_fvr04_camera_follow(
     scene: Res<Fvr03ProductionVoxelSceneResource>,
+    time: Res<bevy::prelude::Time>,
     follow: Res<Fvr04ProductionCreatureFollowResource>,
     frame: Option<Res<LiveBrainPresentationFrameResource>>,
     entity_map: Res<BevyEntityMap>,
@@ -5935,9 +5916,11 @@ fn sync_fvr04_camera_follow(
         Without<ProductionCreatureAssemblyRoot>,
     >,
     mut portrait: Local<Option<(WorldEntityId, f32)>>,
+    mut glide: Local<Option<(WorldEntityId, Transform, f32)>>,
 ) {
     let Some(id) = follow.target_stable_id.filter(|_| follow.enabled) else {
         *portrait = None;
+        *glide = None;
         return;
     };
     let Some(body) = entity_map
@@ -5947,6 +5930,7 @@ fn sync_fvr04_camera_follow(
         .map(|(_, pose)| pose.translation)
     else {
         *portrait = None;
+        *glide = None;
         return;
     };
     let extent = production_camera_extent(scene.profile_id);
@@ -5965,7 +5949,19 @@ fn sync_fvr04_camera_follow(
                 .map(|o| (id, o.body_yaw));
         }
         let next = portrait.map_or(field, |(_, yaw)| encounter_camera(field, body, yaw, amount));
-        transform.set_if_neq(next);
+        if glide.as_ref().is_some_and(|(target, _, _)| *target != id) {
+            *glide = None;
+        }
+        let (_, origin, elapsed) = glide.get_or_insert((id, *transform, 0.));
+        const GLIDE_SECONDS: f32 = 0.4;
+        *elapsed = (*elapsed + time.delta_secs()).min(GLIDE_SECONDS);
+        let t = *elapsed / GLIDE_SECONDS;
+        let t = t * t * (3. - 2. * t);
+        transform.set_if_neq(Transform {
+            translation: origin.translation.lerp(next.translation, t),
+            rotation: origin.rotation.slerp(next.rotation, t),
+            ..next
+        });
     }
 }
 
@@ -7965,14 +7961,14 @@ mod tests {
         );
         let mut invalid = frame.current.organism(hungry_id).unwrap().clone();
         invalid.object.consumed = true;
-        assert_eq!(creature_care_urgency_score(&invalid), None);
+        assert_eq!(status_hud::urgent_need(&invalid), None);
         invalid.object.consumed = false;
         invalid.biochemistry.homeostasis.drives.hunger = f32::NAN;
         invalid.biochemistry.homeostasis.drives.fatigue = f32::NAN;
         invalid.biochemistry.homeostasis.drives.fear = f32::NAN;
         invalid.biochemistry.homeostasis.hormones.sleep_pressure = f32::NAN;
         invalid.biochemistry.body.energy = f32::NAN;
-        assert_eq!(creature_care_urgency_score(&invalid), None);
+        assert_eq!(status_hud::urgent_need(&invalid), None);
 
         // KeyN jumps from a comfortable creature to the most distressed one (`hungry`),
         // then cycles across all warning-level creatures (`hungry` <-> `tired`).
@@ -7982,7 +7978,7 @@ mod tests {
         );
         assert_eq!(
             most_urgent_creature_index(&refs, Some(&frame.current), Some(hungry_id)),
-            Some(2)
+            Some(1)
         );
         assert_eq!(
             most_urgent_creature_index(&refs, Some(&frame.current), Some(tired_id)),

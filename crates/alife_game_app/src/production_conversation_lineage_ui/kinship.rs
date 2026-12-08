@@ -17,7 +17,6 @@ use bevy::{
 mod art;
 mod pedigree;
 mod view;
-pub(crate) use art::open_button;
 use art::{a11y, button, image, signs, Signs};
 use pedigree::{Album, Member, Relative, PAGE};
 use view::draw;
@@ -46,6 +45,7 @@ pub(super) fn install(app: &mut App) {
         .add_systems(
             Update,
             input
+                .after(crate::production_voxel_renderer::status_hud::collect_input)
                 .before(crate::production_voxel_renderer::care_dock::collect_input)
                 .in_set(ProductionVoxelPresentationSet::Input),
         )
@@ -57,6 +57,10 @@ pub(super) fn install(app: &mut App) {
         );
 }
 fn input(world: &mut World) {
+    use crate::production_voxel_renderer::status_hud::{Control as HudControl, HudInput};
+    let family = world
+        .get_resource::<HudInput>()
+        .is_some_and(|input| input.action == Some(HudControl::Family));
     let was_open = world.resource::<State>().album.is_some();
     let keys = world.resource::<ButtonInput<KeyCode>>();
     let tab = keys.just_pressed(KeyCode::Tab);
@@ -66,7 +70,7 @@ fn input(world: &mut World) {
     let down = keys.just_pressed(KeyCode::ArrowDown);
     let mut key = if keys.just_pressed(KeyCode::Escape) {
         Some(Control::Close)
-    } else if keys.just_pressed(KeyCode::KeyY) {
+    } else if keys.just_pressed(KeyCode::KeyY) || family {
         Some(Control::Open)
     } else if keys.just_pressed(KeyCode::Backspace) {
         Some(Control::Back)

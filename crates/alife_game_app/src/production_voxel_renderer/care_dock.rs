@@ -1,12 +1,12 @@
-//! Wordless player care controls. Feedback distinguishes queued care, physical
+//! Parchment player care controls. Feedback distinguishes queued care, physical
 //! placement, and rejection; queued stimuli do not establish a creature response.
-use super::*;
+use super::{parchment as paper, *};
 use accesskit::{Action as AccessibleAction, Role};
 use bevy::a11y::{AccessibilityNode, ActionRequest};
 use bevy::ecs::message::MessageCursor;
 use bevy::image::{CompressedImageFormats, ImageSampler, ImageType};
 use bevy::prelude::*;
-use bevy::ui::{BorderColor, BorderRadius, FocusPolicy, UiRect};
+use bevy::ui::{BorderColor, FocusPolicy, UiRect};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Component)]
 pub(super) enum Action {
@@ -97,32 +97,22 @@ pub(super) enum Evidence {
     Rejected,
     Unavailable,
 }
-#[derive(Default)]
-struct FirstGesture {
-    elapsed: f32,
-    dismissed: bool,
-    recalled: bool,
-}
-impl FirstGesture {
-    fn visible(&mut self, eligible: bool, unknown: bool, delta: f32) -> bool {
-        if !eligible || self.dismissed || !(unknown || self.recalled) {
-            return false;
+impl Evidence {
+    fn label(self) -> Option<&'static str> {
+        match self {
+            Self::Queued => Some("Queued"),
+            Self::Placed(_) => Some("Placed"),
+            Self::Rolled(_) => Some("Rolled"),
+            Self::Rejected => Some("Rejected"),
+            Self::Unavailable => Some("Unavailable"),
+            Self::None => None,
         }
-        self.elapsed = (self.elapsed + delta.clamp(0., 1.)).min(16.);
-        (1.0..16.).contains(&self.elapsed)
-    }
-    fn recall(&mut self) {
-        *self = Self {
-            elapsed: 1.,
-            recalled: true,
-            dismissed: false,
-        };
     }
 }
+
 #[derive(Component, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Accessory {
     Garden,
-    Fieldglass,
 }
 
 #[cfg(feature = "gpu-runtime")]
@@ -147,7 +137,6 @@ impl HandFocus {
 pub(crate) struct State {
     pending: Option<Action>,
     garden_pending: bool,
-    pub(super) fieldglass_pending: bool,
     pub(super) last_gift: Option<WorldEntityId>,
     pub(super) garden_armed: bool,
     pub(super) garden_pointer: bool,
@@ -167,7 +156,6 @@ pub(crate) struct State {
     pub(super) framing: Option<(HandFocus, f32)>,
     #[cfg(feature = "gpu-runtime")]
     pub(super) garden_effect: Option<(VoxelTileCoord, alife_world::orchard::OrchardReceipt)>,
-    invitation: FirstGesture,
     captured: bool,
     release_gate: bool,
     pressed: [bool; 7],
@@ -177,9 +165,6 @@ pub(crate) struct State {
     evidence: [Evidence; 7],
 }
 impl State {
-    pub(super) fn recall_invitation(&mut self) {
-        self.invitation.recall();
-    }
     #[cfg(feature = "gpu-runtime")]
     pub(super) fn take_garden(&mut self) -> bool {
         std::mem::take(&mut self.garden_pending)
@@ -198,17 +183,10 @@ impl State {
             self.last_gift = Some(id);
         }
         self.evidence[action.index()] = evidence;
-        if matches!(
-            evidence,
-            Evidence::Queued | Evidence::Placed(_) | Evidence::Rolled(_)
-        ) {
-            self.invitation.dismissed = true;
-        }
     }
     pub(super) fn reset(&mut self) {
         self.pending = None;
         self.garden_pending = false;
-        self.fieldglass_pending = false;
         self.last_gift = None;
         self.garden_armed = false;
         self.garden_ground_click = false;
@@ -237,7 +215,9 @@ struct Marker(Action);
 #[derive(Component)]
 struct ErrorMarker;
 #[derive(Component)]
-struct Invitation;
+struct Badge;
+#[derive(Component)]
+struct CareTooltip(Action);
 #[derive(Resource)]
 struct Icons(BTreeMap<&'static str, Handle<Image>>);
 
@@ -252,27 +232,14 @@ fn decoration_accessibility() -> AccessibilityNode {
     node
 }
 
-const HEIGHT: f32 = 72.0;
-const BOTTOM: f32 = 12.0;
-const WIDTH: f32 = 408.0;
+const HEIGHT: f32 = 54.;
+const BOTTOM: f32 = 12.;
+const WIDTH: f32 = 424.;
+
 pub(crate) fn dock_size(viewport: Vec2) -> Vec2 {
-    if viewport.x < WIDTH + 24.0 && viewport.y < 320.0 {
-        Vec2::new(308.0, 56.0)
-    } else if viewport.x < WIDTH + 24.0 {
-        Vec2::new(240.0, 128.0)
-    } else {
-        Vec2::new(WIDTH, HEIGHT)
-    }
+    Vec2::new((viewport.x - 24.).clamp(272., WIDTH), HEIGHT)
 }
-const EMBEDDED: [(&str, &[u8]); 14] = [
-    (
-        "select",
-        include_bytes!("../../../../assets/ui/status_hud/selection.png"),
-    ),
-    (
-        "toward",
-        include_bytes!("../../../../assets/ui/kinship/handpath.png"),
-    ),
+const EMBEDDED: [(&str, &[u8]); 12] = [
     (
         "food",
         include_bytes!("../../../../assets/ui/care_dock/food.png"),
@@ -322,7 +289,6 @@ const EMBEDDED: [(&str, &[u8]); 14] = [
         include_bytes!("../../../../assets/ui/care_dock/placement.png"),
     ),
 ];
-use crate::production_voxel_renderer::sanctuary_ink::{self as ink, bevel};
 pub(super) fn spawn_accessory(
     world: &mut World,
     parent: Entity,
@@ -330,62 +296,53 @@ pub(super) fn spawn_accessory(
     image: Handle<Image>,
     label: &'static str,
 ) -> (Entity, Entity) {
-    let mut accessible = accesskit::Node::new(accesskit::Role::Button);
-    accessible.set_label(label);
-    accessible.add_action(accesskit::Action::Click);
-    accessible.set_hidden();
     let root = world
         .spawn((
             accessory,
             Name::new(label),
-            Node {
-                position_type: PositionType::Absolute,
-                left: if accessory == Accessory::Garden {
-                    Val::Px(2.)
-                } else {
-                    Val::Auto
-                },
-                right: if accessory == Accessory::Fieldglass {
-                    Val::Px(2.)
-                } else {
-                    Val::Auto
-                },
-                bottom: Val::Percent(115.),
-                width: Val::Px(50.),
-                height: Val::Px(42.),
-                border: UiRect::all(Val::Px(2.)),
-                border_radius: BorderRadius::all(Val::Px(15.)),
-                align_items: AlignItems::Center,
-                justify_content: JustifyContent::Center,
-                ..default()
-            },
-            Visibility::Hidden,
-            FocusPolicy::Block,
+            paper::button(46., 40.),
             Interaction::None,
-            AccessibilityNode(accessible),
-            BackgroundColor(ink::GLASS),
-            ink::bevel(true),
+            FocusPolicy::Block,
+            paper::label(Role::Button, label),
+            BackgroundColor(paper::WELL),
+            BorderColor::all(paper::STONE),
             ChildOf(parent),
         ))
         .id();
-    let mut decoration = accesskit::Node::new(accesskit::Role::Image);
-    decoration.set_hidden();
-    let icon = world
-        .spawn((
-            ImageNode::new(image),
-            Node {
-                width: Val::Px(32.),
-                height: Val::Px(32.),
-                ..default()
-            },
-            AccessibilityNode(decoration),
-            FocusPolicy::Pass,
-            bevy::picking::Pickable::IGNORE,
-            ChildOf(root),
-        ))
-        .id();
+    hotkey_badge(world, root, "U");
+    paper::tooltip(world, root, "Plant", false);
+    let icon = world.spawn((paper::icon(image, 22.), ChildOf(root))).id();
     (root, icon)
 }
+
+fn hotkey_badge(world: &mut World, button: Entity, key: &str) {
+    let badge = world
+        .spawn((
+            Badge,
+            ChildOf(button),
+            paper::decoration(),
+            BackgroundColor(paper::PAPER),
+            Node {
+                position_type: PositionType::Absolute,
+                bottom: Val::Px(1.),
+                right: Val::Px(1.),
+                padding: UiRect::axes(Val::Px(2.), Val::Px(0.)),
+                ..paper::border(0., 3.)
+            },
+        ))
+        .id();
+    world.spawn((paper::text(key, 10.), ChildOf(badge)));
+}
+
+const CARE_LABELS: [(&str, &str); 7] = [
+    ("Feed", "E"),
+    ("Pet", "C"),
+    ("Toy", "J"),
+    ("Praise", "K"),
+    ("Scold", "V"),
+    ("Tap", "B"),
+    ("Talk", "Enter"),
+];
 
 pub(super) fn decode_png(world: &mut World, bytes: &[u8]) -> Handle<Image> {
     let image = Image::from_buffer(
@@ -403,10 +360,10 @@ pub(super) fn decode_png(world: &mut World, bytes: &[u8]) -> Handle<Image> {
 pub(super) fn spawn(world: &mut World) {
     world.init_resource::<State>();
     world.init_resource::<Assets<Image>>();
-    let mut icons = BTreeMap::new();
-    for (name, bytes) in EMBEDDED {
-        icons.insert(name, decode_png(world, bytes));
-    }
+    let icons: BTreeMap<_, _> = EMBEDDED
+        .into_iter()
+        .map(|(name, bytes)| (name, decode_png(world, bytes)))
+        .collect();
     let root = world
         .spawn((
             Name::new("Player care dock"),
@@ -418,114 +375,49 @@ pub(super) fn spawn(world: &mut World) {
                 width: Val::Px(WIDTH),
                 height: Val::Px(HEIGHT),
                 bottom: Val::Px(BOTTOM),
-                left: Val::Px(12.0),
-                padding: UiRect::all(Val::Px(8.0)),
-                border: UiRect::all(Val::Px(4.0)),
-                border_radius: BorderRadius::all(Val::Px(22.0)),
-                column_gap: Val::Px(8.0),
-                row_gap: Val::Px(8.0),
-                flex_wrap: FlexWrap::Wrap,
-                align_content: AlignContent::Center,
                 align_items: AlignItems::Center,
-                ..default()
+                justify_content: JustifyContent::SpaceBetween,
+                padding: UiRect::axes(Val::Px(6.), Val::Px(4.)),
+                ..paper::border(2., 12.)
             },
-            BackgroundColor(ink::GLASS),
-            bevel(true),
+            BackgroundColor(paper::PAPER),
+            BorderColor::all(paper::WALNUT),
             GlobalZIndex(60),
             FocusPolicy::Block,
         ))
         .id();
-    for action in ACTIONS {
-        let mut node = accessible(Role::Button, action.accessible_label());
-        node.add_action(AccessibleAction::Click);
+    for (action, (label, hotkey)) in ACTIONS.into_iter().zip(CARE_LABELS) {
         let button = world
             .spawn((
-                Name::new(format!("Player {}", action.icon())),
-                // Explicit Interaction preserves wordless labels: Bevy's
-                // automatic Button label is derived from child Text only.
+                Name::new(format!("Player {label}")),
                 Interaction::None,
                 FocusPolicy::Block,
-                node,
+                paper::label(Role::Button, action.accessible_label()),
                 action,
-                Node {
-                    width: Val::Px(48.0),
-                    height: Val::Px(48.0),
-                    flex_shrink: 0.0,
-                    border: UiRect::all(Val::Px(3.0)),
-                    border_radius: BorderRadius::all(Val::Px(15.0)),
-                    align_items: AlignItems::Center,
-                    justify_content: JustifyContent::Center,
-                    ..default()
-                },
-                BackgroundColor(ink::WELL),
-                bevel(true),
+                paper::button(46., 40.),
+                BackgroundColor(paper::WELL),
+                BorderColor::all(paper::STONE),
                 ChildOf(root),
             ))
             .id();
-        if action == Action::Pet {
-            let hint = world
-                .spawn((
-                    Invitation,
-                    Name::new("First touch invitation"),
-                    accessible(
-                        Role::Image,
-                        "Try selecting an individual, then touching it.",
-                    ),
-                    Visibility::Hidden,
-                    FocusPolicy::Pass,
-                    bevy::picking::Pickable::IGNORE,
-                    Node {
-                        position_type: PositionType::Absolute,
-                        bottom: Val::Percent(112.),
-                        left: Val::Px(-14.),
-                        padding: UiRect::axes(Val::Px(7.), Val::Px(3.)),
-                        column_gap: Val::Px(2.),
-                        align_items: AlignItems::Center,
-                        border_radius: BorderRadius::all(Val::Px(12.)),
-                        ..default()
-                    },
-                    BackgroundColor(ink::GLASS),
-                    ChildOf(button),
-                ))
-                .id();
-            for name in ["select", "toward", "touch"] {
-                world.spawn((
-                    ImageNode::new(icons[name].clone()),
-                    decoration_accessibility(),
-                    FocusPolicy::Pass,
-                    bevy::picking::Pickable::IGNORE,
-                    Node {
-                        width: Val::Px(16.),
-                        height: Val::Px(16.),
-                        ..default()
-                    },
-                    ChildOf(hint),
-                ));
-            }
-        }
         world.spawn((
             Glyph(action),
-            decoration_accessibility(),
-            ImageNode::new(icons[action.icon()].clone()),
-            Node {
-                width: Val::Px(32.0),
-                height: Val::Px(32.0),
-                ..default()
-            },
-            bevy::picking::Pickable::IGNORE,
-            FocusPolicy::Pass,
+            paper::icon(icons[action.icon()].clone(), 23.),
             ChildOf(button),
         ));
+        hotkey_badge(world, button, hotkey);
+        let tip = paper::tooltip(world, button, label, false);
+        world.entity_mut(tip).insert(CareTooltip(action));
         world.spawn((
             Marker(action),
             decoration_accessibility(),
             ImageNode::new(icons["unavailable"].clone()),
             Node {
                 position_type: PositionType::Absolute,
-                width: Val::Px(16.0),
-                height: Val::Px(16.0),
-                right: Val::Px(-11.0),
-                bottom: Val::Px(-11.0),
+                width: Val::Px(10.),
+                height: Val::Px(10.),
+                left: Val::Px(2.),
+                top: Val::Px(2.),
                 ..default()
             },
             bevy::picking::Pickable::IGNORE,
@@ -537,13 +429,13 @@ pub(super) fn spawn(world: &mut World) {
     world.spawn((
         ErrorMarker,
         decoration_accessibility(),
-        ImageNode::new(icons["failed"].clone()),
+        ImageNode::new(icons["failed"].clone()).with_color(paper::CORAL),
         Node {
             position_type: PositionType::Absolute,
-            width: Val::Px(16.0),
-            height: Val::Px(16.0),
-            right: Val::Px(0.0),
-            top: Val::Px(-16.0),
+            width: Val::Px(14.),
+            height: Val::Px(14.),
+            right: Val::Px(0.),
+            top: Val::Px(-16.),
             ..default()
         },
         Visibility::Hidden,
@@ -553,7 +445,7 @@ pub(super) fn spawn(world: &mut World) {
     ));
     super::orchard::spawn_tool(world, root);
     #[cfg(feature = "gpu-runtime")]
-    super::field_signs::glass::spawn(world, root);
+    super::field_signs::glass::spawn(world);
     super::live_care_feedback::prepare_art(world, &icons);
     world.insert_resource(Icons(icons));
 }
@@ -650,7 +542,13 @@ pub(crate) fn collect_input(world: &mut World) {
             }
             (action, tool)
         });
-    let click = click.or(accessible_click);
+    let hud = world.get_resource::<status_hud::HudInput>();
+    let hud_pointer = hud.is_some_and(|input| input.pointer);
+    let hud_talk = hud.is_some_and(|input| input.action == Some(status_hud::Control::Talk));
+    let pointer = pointer || hud_pointer;
+    let click = click
+        .or(accessible_click)
+        .or(hud_talk.then_some(Action::Speech));
     let ground_click = world
         .resource::<ButtonInput<MouseButton>>()
         .just_pressed(MouseButton::Left)
@@ -662,7 +560,6 @@ pub(crate) fn collect_input(world: &mut World) {
         let mut state = world.resource_mut::<State>();
         state.speech_opened = false;
         state.garden_pending = tool == Some(Accessory::Garden);
-        state.fieldglass_pending = tool == Some(Accessory::Fieldglass);
         if state.garden_armed
             && cursor
                 .zip(state.garden_last_cursor)
@@ -671,7 +568,7 @@ pub(crate) fn collect_input(world: &mut World) {
             state.garden_pointer = true;
         }
         state.garden_last_cursor = cursor;
-        if blocked || click.is_some() || state.fieldglass_pending {
+        if blocked || click.is_some() {
             state.garden_armed = false;
             #[cfg(feature = "gpu-runtime")]
             {
@@ -1084,58 +981,30 @@ pub(super) fn sync(world: &mut World) {
         .map_or(Vec2::new(1280.0, 720.0), |w| {
             Vec2::new(w.width(), w.height())
         });
+    let dock = dock_size(size);
     for (mut node, mut visible, mut accessible) in world
         .query_filtered::<(&mut Node, &mut Visibility, &mut AccessibilityNode), With<DockRoot>>()
         .iter_mut(world)
     {
-        let dock = dock_size(size);
-        let compact = dock.y == 56.0;
-        node.padding = UiRect::all(Val::Px(if compact { 4.0 } else { 8.0 }));
-        node.column_gap = Val::Px(if compact { 2.0 } else { 8.0 });
         node.width = Val::Px(dock.x);
-        node.height = Val::Px(dock.y);
-        node.left = Val::Px(((size.x - dock.x) / 2.0).max(0.0));
+        node.left = Val::Px(((size.x - dock.x) / 2.).max(0.));
         if debug {
             accessible.set_hidden();
         } else {
             accessible.clear_hidden();
         }
-        *visible = if debug {
+        visible.set_if_neq(if debug {
             Visibility::Hidden
         } else {
             Visibility::Inherited
-        };
+        });
     }
-    let button_size = if dock_size(size).y == 56.0 {
-        40.0
-    } else {
-        48.0
-    };
+    let width = ((dock.x - 16.) / 8. - 2.).min(46.);
     for mut node in world
-        .query_filtered::<&mut Node, With<Action>>()
+        .query_filtered::<&mut Node, Or<(With<Action>, With<super::orchard::GardenTool>)>>()
         .iter_mut(world)
     {
-        node.width = Val::Px(button_size);
-        node.height = Val::Px(button_size);
-    }
-    for mut node in world
-        .query_filtered::<&mut Node, With<Glyph>>()
-        .iter_mut(world)
-    {
-        let glyph_size = if button_size == 40.0 { 24.0 } else { 32.0 };
-        node.width = Val::Px(glyph_size);
-        node.height = Val::Px(glyph_size);
-    }
-    for mut node in world
-        .query_filtered::<&mut Node, With<Marker>>()
-        .iter_mut(world)
-    {
-        let compact = button_size == 40.0;
-        let marker_size = if compact { 8.0 } else { 16.0 };
-        node.width = Val::Px(marker_size);
-        node.height = Val::Px(marker_size);
-        node.right = Val::Px(if compact { -3.0 } else { -11.0 });
-        node.bottom = Val::Px(if compact { -3.0 } else { -11.0 });
+        node.width = Val::Px(width);
     }
     #[cfg(feature = "gpu-runtime")]
     let selected_ball = world
@@ -1190,57 +1059,6 @@ pub(super) fn sync(world: &mut World) {
             SpeechInputCue::None => evidence[Action::Speech.index()],
         };
     }
-    let eligible = availability[Action::Pet.index()]
-        && !debug
-        && !error
-        && !world
-            .get_resource::<menu::MenuState>()
-            .is_some_and(menu::captures_input_state);
-    #[cfg(feature = "gpu-runtime")]
-    let (eligible, unknown) = {
-        let eligible = eligible
-            && !world
-                .get_resource::<ProductionConversationLineageUiState>()
-                .is_some_and(|c| c.blocks_world_shortcuts());
-        let row = world
-            .get_resource::<LiveBrainPresentationFrameResource>()
-            .and_then(|frame| {
-                selected
-                    .and_then(|s| s.stable_id)
-                    .and_then(|id| frame.current.organism(id))
-            });
-        (
-            eligible && row.is_some(),
-            row.is_some_and(|r| {
-                matches!(
-                    r.last_player_care,
-                    alife_world::PresentationEvidence::Unknown
-                )
-            }),
-        )
-    };
-    #[cfg(not(feature = "gpu-runtime"))]
-    let unknown = false;
-    let delta = world.get_resource::<Time>().map_or(0., |t| t.delta_secs());
-    let invite = world
-        .resource_mut::<State>()
-        .invitation
-        .visible(eligible, unknown, delta);
-    for (mut visible, mut node) in world
-        .query_filtered::<(&mut Visibility, &mut AccessibilityNode), With<Invitation>>()
-        .iter_mut(world)
-    {
-        *visible = if invite {
-            Visibility::Inherited
-        } else {
-            Visibility::Hidden
-        };
-        if invite {
-            node.clear_hidden();
-        } else {
-            node.set_hidden();
-        }
-    }
     let toy_icon = world.resource::<Icons>().0[if selected_ball.is_some() {
         "roll"
     } else {
@@ -1284,13 +1102,18 @@ fn apply_feedback(
         let cue = match evidence[marker.0.index()] {
             Evidence::Rejected => Some("failed"),
             Evidence::Unavailable => Some("unavailable"),
-            _ if !availability[marker.0.index()] => Some("unavailable"),
             Evidence::Queued => Some("pending"),
             Evidence::Placed(_) | Evidence::Rolled(_) => Some("placement"),
             Evidence::None => None,
         };
         if let Some(cue) = cue {
             image.image = handles[cue].clone();
+            image.color = match cue {
+                "failed" => paper::CORAL,
+                "pending" => paper::AMBER,
+                "placement" => paper::SAGE,
+                _ => paper::STONE,
+            };
         }
         *visible = if cue.is_some() {
             Visibility::Inherited
@@ -1300,16 +1123,36 @@ fn apply_feedback(
     }
     for (glyph, mut image) in world.query::<(&Glyph, &mut ImageNode)>().iter_mut(world) {
         image.color = if availability[glyph.0.index()] {
-            Color::WHITE
+            paper::INK
         } else {
-            Color::srgba(0.62, 0.66, 0.66, 1.0)
+            paper::WALNUT
         };
     }
-    for (interaction, mut border) in world
-        .query_filtered::<(&Interaction, &mut BorderColor), With<Action>>()
+    for (tip, mut text) in world.query::<(&CareTooltip, &mut Text)>().iter_mut(world) {
+        let index = tip.0.index();
+        let action = CARE_LABELS[index].0;
+        let label = evidence[index]
+            .label()
+            .map_or_else(|| action.to_string(), |value| format!("{action} {value}"));
+        if text.0 != label {
+            text.0 = label;
+        }
+    }
+    for (action, interaction, mut background, mut node) in world
+        .query::<(
+            &Action,
+            &Interaction,
+            &mut BackgroundColor,
+            &mut AccessibilityNode,
+        )>()
         .iter_mut(world)
     {
-        *border = bevel(*interaction != Interaction::Pressed);
+        if let Some(status) = evidence[action.index()].label() {
+            node.set_value(status);
+        } else {
+            node.clear_value();
+        }
+        background.set_if_neq(BackgroundColor(paper::button_color(*interaction, false)));
     }
     for mut visible in world
         .query_filtered::<&mut Visibility, With<ErrorMarker>>()

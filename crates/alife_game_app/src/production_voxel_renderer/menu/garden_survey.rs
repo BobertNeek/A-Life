@@ -4,6 +4,9 @@ use super::*;
 use alife_world::orchard::OrchardStage;
 mod chart;
 
+#[cfg(feature = "gpu-runtime")]
+pub(super) use chart::overview;
+
 #[derive(Default, Resource)]
 pub(super) struct Survey {
     plots: Vec<(VoxelTileCoord, OrchardStage)>,
@@ -107,8 +110,8 @@ pub(super) fn mount(parent: &mut ChildSpawner, seed: &Handle<Image>) {
                 border: UiRect::all(Val::Px(3.)),
                 ..default()
             },
-            BackgroundColor(ink::WELL),
-            BorderColor::all(ink::PORCELAIN),
+            BackgroundColor(paper::WELL),
+            BorderColor::all(paper::WALNUT),
             bevy::picking::Pickable::IGNORE,
         ))
         .with_children(|mount| {
@@ -132,8 +135,8 @@ pub(super) fn mount(parent: &mut ChildSpawner, seed: &Handle<Image>) {
                         border_radius: BorderRadius::all(Val::Percent(50.)),
                         ..default()
                     },
-                    BackgroundColor(ink::GLASS),
-                    bevel(true),
+                    BackgroundColor(paper::PAPER),
+                    BorderColor::all(paper::WALNUT),
                     bevy::picking::Pickable::IGNORE,
                 ))
                 .with_children(|rim| {

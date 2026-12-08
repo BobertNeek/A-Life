@@ -1665,6 +1665,8 @@ mod tests {
         assert_eq!(migrated.playback_mode(), crate::ProductionRunMode::MaxSpeed);
         for mode in [
             crate::ProductionRunMode::OneX,
+            crate::ProductionRunMode::TwoX,
+            crate::ProductionRunMode::FourX,
             crate::ProductionRunMode::MaxSpeed,
             crate::ProductionRunMode::HeadlessMaxSpeed,
         ] {

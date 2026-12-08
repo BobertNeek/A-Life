@@ -1,35 +1,19 @@
 //! A fieldglass looks back at the last actual gift. It cannot give food, command
 //! a carrier, or award a creature credit for an event the world didn't identify.
 use super::super::*;
-use bevy::{a11y::AccessibilityNode, prelude::*};
+use bevy::prelude::*;
 
-#[derive(Component)]
-struct Lens;
-#[derive(Component)]
-struct Glyph;
 #[derive(Component)]
 struct OpticalMark;
 #[derive(Resource)]
 struct Marks([Handle<Image>; 2]);
 pub(in crate::production_voxel_renderer) const SIGN_SECONDS: f32 = 3.6;
-#[derive(Resource)]
-struct Art([Handle<Image>; 4]);
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Condition {
     Food,
     Toy,
     Carried,
     Consumed,
-}
-impl Condition {
-    fn art(self) -> (usize, &'static str) {
-        match self {
-            Self::Food => (0, "Look at the food you left"),
-            Self::Toy => (1, "Look at the toy you left"),
-            Self::Carried => (2, "Look at the resident carrying your gift"),
-            Self::Consumed => (3, "Look where your food was consumed"),
-        }
-    }
 }
 struct Sighting {
     gift: WorldEntityId,
@@ -116,20 +100,8 @@ macro_rules! signs {
     ($($name:literal),+ $(,)?)=>{[$((concat!("assets/ui/fieldglass/",$name,".png"),
         include_bytes!(concat!("../../../../../assets/ui/fieldglass/",$name,".png")).as_slice())),+]};
 }
-const IMAGES: [(&str, &[u8]); 4] = signs!("food", "toy", "carried", "consumed");
 const MARK_IMAGES: [(&str, &[u8]); 2] = signs!("locator", "afterimage");
-pub(in crate::production_voxel_renderer) fn spawn(world: &mut World, parent: Entity) {
-    let art = IMAGES.map(|(_, b)| care_dock::decode_png(world, b));
-    let (root, icon) = care_dock::spawn_accessory(
-        world,
-        parent,
-        care_dock::Accessory::Fieldglass,
-        art[0].clone(),
-        "Fieldglass",
-    );
-    world.entity_mut(root).insert(Lens);
-    world.entity_mut(icon).insert(Glyph);
-    world.insert_resource(Art(art));
+pub(in crate::production_voxel_renderer) fn spawn(world: &mut World) {
     let marks = MARK_IMAGES.map(|(_, b)| care_dock::decode_png(world, b));
     world.spawn((
         Name::new("Fieldglass optical mark"),
@@ -165,32 +137,6 @@ pub(in crate::production_voxel_renderer) fn sync(world: &mut World, debug: bool)
         })
         .flatten();
     sync_mark(world, seen.as_ref());
-    let info = seen.map(|s| s.condition.art());
-    if let Some((slot, _)) = info {
-        let handle = world.resource::<Art>().0[slot].clone();
-        for mut glyph in world
-            .query_filtered::<&mut ImageNode, With<Glyph>>()
-            .iter_mut(world)
-        {
-            if glyph.image != handle {
-                glyph.image = handle.clone();
-            }
-        }
-    }
-    for (mut v, mut a, mut i) in world
-        .query_filtered::<(&mut Visibility, &mut AccessibilityNode, &mut Interaction), With<Lens>>()
-        .iter_mut(world)
-    {
-        if let Some((_, label)) = info {
-            v.set_if_neq(Visibility::Inherited);
-            a.clear_hidden();
-            a.set_label(label);
-        } else {
-            v.set_if_neq(Visibility::Hidden);
-            a.set_hidden();
-            *i = Interaction::None;
-        }
-    }
 }
 // A consumed gift leaves no food mesh. Rather than invent a replacement,
 // briefly register the fieldglass' own image against its recorded position.
@@ -240,11 +186,8 @@ pub(in crate::production_voxel_renderer) fn image_path(
     world: &World,
     image: &Handle<Image>,
 ) -> Option<String> {
-    let icons = world.get_resource::<Art>()?.0.iter().zip(IMAGES);
-    let marks = world.get_resource::<Marks>()?.0.iter().zip(MARK_IMAGES);
-    icons
-        .chain(marks)
-        .find_map(|(handle, (path, _))| (handle == image).then(|| path.to_string()))
+    let mut marks = world.get_resource::<Marks>()?.0.iter().zip(MARK_IMAGES);
+    marks.find_map(|(handle, (path, _))| (handle == image).then(|| path.to_string()))
 }
 
 #[cfg(test)]

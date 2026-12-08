@@ -248,13 +248,7 @@ fn assert_layout(world: &mut World, size: Vec2) {
         .unwrap();
     let dock = Box2::of(world, root);
     assert!(viewport.contains(dock), "dock outside {size:?}: {dock:?}");
-    let expected = if size.x < 432.0 && size.y < 320.0 {
-        Vec2::new(308.0, 56.0)
-    } else if size.x < 432.0 {
-        Vec2::new(240.0, 128.0)
-    } else {
-        Vec2::new(408.0, 72.0)
-    };
+    let expected = dock_size(size);
     assert!((dock.size() - expected).abs().max_element() < EPSILON);
     assert!((dock.min.x - (size.x - expected.x) * 0.5).abs() < EPSILON);
     assert!((dock.max.y - (size.y - BOTTOM)).abs() < EPSILON);
@@ -287,49 +281,23 @@ fn assert_layout(world: &mut World, size: Vec2) {
     );
     for (index, &(button, action)) in buttons.iter().enumerate() {
         let bounds = Box2::of(world, button);
-        assert_size(
-            bounds,
-            if size.x < 432.0 && size.y < 320.0 {
-                40.0
-            } else {
-                48.0
-            },
-        );
+        assert!((bounds.size().y - 40.).abs() < EPSILON);
+        assert!(bounds.size().x >= 30.);
         assert!(dock.contains(bounds));
         for &(other, _) in &buttons[index + 1..] {
             assert!(!bounds.overlaps(Box2::of(world, other)), "buttons overlap");
         }
         let glyph = glyphs.iter().find(|(_, a)| *a == action).unwrap().0;
         let glyph_box = Box2::of(world, glyph);
-        assert_size(
-            glyph_box,
-            if size.x < 432.0 && size.y < 320.0 {
-                24.0
-            } else {
-                32.0
-            },
-        );
+        assert_size(glyph_box, 23.);
         assert!(bounds.contains(glyph_box));
         let marker = markers.iter().find(|(_, a)| *a == action).unwrap().0;
         let marker_box = Box2::of(world, marker);
-        assert_size(
-            marker_box,
-            if size.x < 432.0 && size.y < 320.0 {
-                8.0
-            } else {
-                16.0
-            },
-        );
+        assert_size(marker_box, 10.);
         assert!(
             dock.contains(marker_box),
             "{action:?} marker outside dock at {size:?}: {marker_box:?}"
         );
-        for &(other, _) in &glyphs {
-            assert!(
-                !marker_box.overlaps(Box2::of(world, other)),
-                "marker overlaps glyph"
-            );
-        }
         for &(other, a) in &buttons {
             if a != action {
                 assert!(
@@ -352,7 +320,7 @@ fn assert_layout(world: &mut World, size: Vec2) {
         .single(world)
         .unwrap();
     let alert_box = Box2::of(world, alert);
-    assert_size(alert_box, 16.0);
+    assert_size(alert_box, 14.0);
     assert!(viewport.contains(alert_box));
     for &(entity, _) in &buttons {
         assert!(
@@ -360,11 +328,15 @@ fn assert_layout(world: &mut World, size: Vec2) {
             "error marker overlaps button"
         );
     }
-    assert_eq!(
-        world.query::<&Text>().iter(world).count(),
-        0,
-        "care dock must be wordless"
-    );
+    assert!(world
+        .query::<&Text>()
+        .iter(world)
+        .all(|text| text.0.split_whitespace().count() <= 2));
+    let plant = world
+        .query_filtered::<Entity, With<super::super::orchard::GardenTool>>()
+        .single(world)
+        .unwrap();
+    assert!(dock.contains(Box2::of(world, plant)));
     assert_eq!(
         world.query::<&bevy::prelude::Text2d>().iter(world).count(),
         0
@@ -435,30 +407,7 @@ pub(crate) fn export_nodes(world: &mut World) -> Vec<Value> {
     }).collect()
 }
 #[test]
-fn first_gesture_waits_for_a_real_target_retires_and_can_be_recalled() {
-    let mut hint = FirstGesture::default();
-    assert!(!hint.visible(false, true, 40.));
-    assert!(!hint.visible(true, false, 1.));
-    assert!(hint.visible(true, true, 1.));
-    for _ in 0..16 {
-        hint.visible(true, true, 1.);
-    }
-    assert!(!hint.visible(true, true, 0.));
-    hint.recall();
-    assert!(hint.visible(true, false, 0.));
-    let mut dock = State {
-        invitation: hint,
-        ..default()
-    };
-    dock.record(Action::Pet, Evidence::Queued);
-    assert!(
-        !dock.invitation.visible(true, true, 0.),
-        "queueing dismisses the teaching prompt, not a claim the creature felt it"
-    );
-}
-
-#[test]
-fn cpu_layout_fits_four_viewports_and_exports_actual_wordless_feedback_nodes() {
+fn cpu_layout_fits_four_viewports_and_preserves_care_receipt_evidence() {
     let mut queued = [Evidence::None; 7];
     queued[Action::Pet.index()] = Evidence::Queued;
     queued[Action::Praise.index()] = Evidence::Queued;
@@ -528,8 +477,6 @@ fn embedded_cues_are_distinct_nonempty_images() {
     for (name, bytes) in EMBEDDED {
         let icon = image::load_from_memory(bytes).unwrap().to_rgba8();
         let edge = match name {
-            "select" => 96, // Shared with the selected-creature HUD.
-            "toward" => 48,
             "roll" => 64,
             action if ACTIONS.iter().any(|a| a.icon() == action) => 64,
             _ => 16, // Compact evidence markers.
@@ -1108,59 +1055,6 @@ fn collected_pointer_care_resolves_dispatch_selection_and_rejects_retired_snapsh
         }
     }
 }
-#[cfg(feature = "gpu-runtime")]
-#[test]
-fn garden_and_fieldglass_fit_without_covering_care_and_looking_never_dispatches_care() {
-    for size in VIEWPORTS {
-        let mut app = layout_app(size);
-        let world = app.world_mut();
-        let tools: Vec<_> = world
-            .query::<(Entity, &Accessory)>()
-            .iter(world)
-            .map(|(e, a)| (e, *a))
-            .collect();
-        assert_eq!(tools.len(), 2);
-        for (e, _) in &tools {
-            world.entity_mut(*e).insert(Visibility::Inherited);
-        }
-        app.update();
-        let world = app.world_mut();
-        let area = Box2 {
-            min: Vec2::ZERO,
-            max: size,
-        };
-        let a = Box2::of(world, tools[0].0);
-        let b = Box2::of(world, tools[1].0);
-        assert!(area.contains(a) && area.contains(b) && !a.overlaps(b));
-        for (e, _) in world.query::<(Entity, &Action)>().iter(world) {
-            let button = Box2::of(world, e);
-            assert!(!a.overlaps(button) && !b.overlaps(button));
-        }
-    }
-    let mut app = input_app();
-    app.init_resource::<Messages<ActionRequest>>();
-    let world = app.world_mut();
-    let lens = world
-        .query::<(Entity, &Accessory)>()
-        .iter(world)
-        .find(|(_, a)| **a == Accessory::Fieldglass)
-        .unwrap()
-        .0;
-    world.entity_mut(lens).insert(Visibility::Inherited);
-    world
-        .resource_mut::<Messages<ActionRequest>>()
-        .write(ActionRequest(accesskit::ActionRequest {
-            action: accesskit::Action::Click,
-            target: accesskit::NodeId(lens.to_bits()),
-            data: None,
-        }));
-    app.update();
-    let dock = app.world().resource::<State>();
-    assert!(dock.fieldglass_pending && dock.captured);
-    assert!(dock.pending.is_none() && !dock.garden_pending);
-    assert_eq!(app.world().resource::<WorldReaderRuns>().0, 0);
-}
-
 #[test]
 fn actual_collect_input_captures_hover_press_wheel_and_release_without_repeat_dispatch() {
     let mut app = input_app();

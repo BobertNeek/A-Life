@@ -192,29 +192,34 @@ pub(super) fn sync_tool(world: &mut World, selected: Option<StableVoxelObjectRef
             icon.image = image.clone();
         }
     }
-    for (mut visibility, mut a, mut interaction, mut border) in world
+    use super::parchment as paper;
+    for (mut a, interaction, mut border, mut background) in world
         .query_filtered::<(
-            &mut Visibility,
             &mut AccessibilityNode,
-            &mut Interaction,
+            &Interaction,
             &mut BorderColor,
+            &mut BackgroundColor,
         ), With<GardenTool>>()
         .iter_mut(world)
     {
-        if let Some((_, label)) = art {
-            *visibility = Visibility::Inherited;
-            a.clear_hidden();
-            a.set_label(label);
-        } else {
-            *visibility = Visibility::Hidden;
+        if debug {
             a.set_hidden();
-            *interaction = Interaction::None;
-        }
-        *border = if armed {
-            BorderColor::all(sanctuary_ink::JADE)
         } else {
-            sanctuary_ink::bevel(*interaction != Interaction::Pressed)
-        };
+            a.clear_hidden();
+        }
+        if let Some((_, label)) = art {
+            a.set_label(label);
+            a.clear_disabled();
+        } else {
+            a.set_label("Plant. U.");
+            a.set_disabled();
+        }
+        border.set_if_neq(BorderColor::all(if armed {
+            paper::AMBER
+        } else {
+            paper::STONE
+        }));
+        background.set_if_neq(BackgroundColor(paper::button_color(*interaction, armed)));
     }
 }
 
