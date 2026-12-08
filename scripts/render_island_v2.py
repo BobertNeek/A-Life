@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 ASSETS = ROOT / "crates/alife_game_app/assets/landscape/island-v2"
 parser = argparse.ArgumentParser()
 parser.add_argument("--draft", action="store_true")
-parser.add_argument("--view", nargs="+", type=int, default=[1, 2, 3, 4, 5])
+parser.add_argument("--view", nargs="+", type=int, default=[1, 2, 3, 4, 5, 6])
 args = parser.parse_args(
     sys.argv[sys.argv.index("--") + 1 :] if "--" in sys.argv else []
 )
@@ -214,13 +214,15 @@ scene.collection.objects.link(camera)
 scene.camera = camera
 # Eye and target use game (X, elevation, Z). The home shot stands on its eastern rim.
 shots = [
+    ("04_lake_and_gorge", (-115, 154, 104), (5, 40, -91), 0, 32, 1),
+    ("06_hot_springs_and_terraces", (-8, 140, -125), (177, 60, -148), 0, 30, 1),
     ("01_overview_south", (215, 510, 985), (0, 21, 18), 0, 37, 1),
     ("02_overview_north", (520, 720, -740), (0, 36, -84), 0, 35, 1),
     ("03_nursery_and_river", (68, ground(68, 223) + 2.0, 223), (1, 26, 7), 0, 27, 0),
-    ("04_lake_and_gorge", (-115, 154, 104), (5, 40, -91), 0, 32, 1),
     ("05_topdown_relief", (0, 1100, 0), (0, 0, 0), 910, 36, 1),
 ]
-for number, (name, eye, target, span, lens, lod) in enumerate(shots, 1):
+for name, eye, target, span, lens, lod in shots:
+    number = int(name[:2])
     if number not in args.view:
         continue
     for ob in chunks:

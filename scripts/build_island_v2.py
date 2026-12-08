@@ -21,119 +21,149 @@ STEP = 900 / (N - 1)
 # Traverse clockwise from the north cliff. The eastern barrier spit doubles
 # back around the lagoon. Two unequal headlands enclose the crescent beach.
 COAST = [
-    (0, -384),
-    (45, -379),
-    (72, -395),
-    (100, -378),
-    (134, -382),
-    (157, -350),
-    (223, -330),
-    (241, -296),
-    (284, -291),
-    (279, -256),
-    (326, -230),
-    (315, -193),
-    (377, -136),
-    (354, -106),
-    (367, -77),
-    (345, -45),
-    (363, -22),
-    (335, 17),
-    (355, 63),
-    (342, 111),
-    (319, 136),
-    (328, 101),
-    (318, 58),
-    (297, 46),
-    (282, 62),
-    (278, 99),
-    (294, 127),
-    (288, 164),
-    (263, 199),
-    (274, 230),
-    (245, 267),
-    (243, 300),
-    (224, 342),
-    (208, 356),
-    (180, 342),
-    (148, 328),
-    (108, 321),
-    (70, 326),
-    (43, 323),
-    (6, 339),
-    (-28, 360),
-    (-62, 356),
-    (-72, 331),
-    (-116, 327),
-    (-145, 299),
-    (-164, 289),
-    (-188, 288),
-    (-209, 303),
-    (-239, 292),
-    (-236, 257),
-    (-274, 244),
-    (-284, 206),
-    (-326, 186),
-    (-314, 149),
-    (-350, 126),
-    (-334, 76),
-    (-378, 34),
-    (-358, 0),
-    (-371, -36),
-    (-344, -73),
-    (-365, -119),
-    (-340, -137),
-    (-349, -193),
-    (-305, -214),
-    (-311, -247),
-    (-274, -259),
-    (-259, -302),
-    (-217, -315),
-    (-204, -346),
-    (-158, -344),
-    (-133, -366),
-    (-92, -358),
-    (-71, -381),
-    (-42, -371),
+    (0, -386),
+    (57, -378),
+    (97, -389),
+    (148, -338),
+    (190, -322),
+    (233, -327),
+    (242, -299),
+    (228, -264),
+    (251, -224),
+    (315, -189),
+    (329, -155),
+    (306, -116),
+    (299, -95),
+    (310, -68),
+    (351, -50),
+    (385, -20),
+    (405, 21),
+    (423, 49),
+    (416, 64),
+    (380, 63),
+    (362, 81),
+    (354, 124),
+    (332, 147),
+    (321, 135),
+    (331, 99),
+    (327, 70),
+    (309, 55),
+    (292, 64),
+    (280, 96),
+    (289, 130),
+    (299, 161),
+    (264, 182),
+    (231, 193),
+    (216, 219),
+    (213, 255),
+    (230, 309),
+    (236, 356),
+    (216, 393),
+    (188, 411),
+    (178, 402),
+    (184, 369),
+    (170, 344),
+    (139, 325),
+    (93, 317),
+    (54, 312),
+    (15, 318),
+    (-23, 342),
+    (-44, 378),
+    (-48, 400),
+    (-63, 405),
+    (-89, 375),
+    (-112, 332),
+    (-133, 313),
+    (-153, 291),
+    (-177, 279),
+    (-204, 282),
+    (-225, 303),
+    (-250, 322),
+    (-281, 316),
+    (-291, 290),
+    (-274, 272),
+    (-242, 247),
+    (-244, 218),
+    (-276, 186),
+    (-293, 149),
+    (-287, 112),
+    (-304, 85),
+    (-348, 64),
+    (-394, 58),
+    (-427, 30),
+    (-435, 8),
+    (-416, -2),
+    (-393, -7),
+    (-381, -28),
+    (-348, -37),
+    (-290, -44),
+    (-265, -63),
+    (-274, -96),
+    (-303, -137),
+    (-337, -171),
+    (-331, -205),
+    (-297, -232),
+    (-283, -269),
+    (-249, -294),
+    (-198, -296),
+    (-166, -325),
+    (-148, -351),
+    (-105, -346),
+    (-66, -365),
+    (-45, -388),
 ]
+# One long diagonal reach below a confined upper pool. The low river cuts
+# along the west side of the clearing, swings over the ford and divides at sea.
 RIVER = [
-    (4, -29),
-    (16, -3),
-    (10, 12),
-    (-18, 29),
-    (-37, 44),
-    (-36, 57),
-    (-10, 67),
-    (23, 72),
-    (36, 83),
-    (36, 98),
+    (5, -28),
+    (26, -4),
+    (39, 14),
+    (40, 32),
+    (20, 48),
+    (-17, 60),
+    (-29, 71),
+    (-21, 83),
+    (-10, 92),
+    (2, 106),
     (15, 130),
-    (-2, 148),
-    (-3, 158),
-    (10, 170),
-    (38, 181),
-    (47, 198),
+    (25, 148),
+    (43, 162),
+    (53, 169),
+    (59, 180),
+    (57, 192),
+    (45, 205),
     (25, 220),
-    (14, 237),
-    (15, 248),
-    (7, 264),
-    (9, 278),
-    (33, 288),
-    (49, 302),
+    (4, 233),
+    (-15, 244),
+    (-31, 250),
+    (-39, 261),
+    (-35, 273),
+    (-14, 278),
+    (5, 279),
+    (27, 290),
+    (40, 306),
     (45, 320),
-    (47, 337),
+    (55, 342),
 ]
 GORGE = [
-    (8, -222),
-    (4, -204),
-    (-11, -182),
-    (-8, -166),
-    (3, -151),
+    (-53, -247),
+    (-49, -235),
+    (-35, -224),
+    (-22, -213),
+    (-12, -197),
+    (-8, -185),
+    (1, -179),
+    (6, -168),
+    (1, -157),
+    (-7, -151),
+    (-9, -141),
     (0, -135),
-    (-15, -118),
-    (-19, -103),
-    (-11, -84),
-    (0, -67),
+    (-3, -122),
+    (-17, -113),
+    (-20, -104),
+    (-12, -93),
+    (-17, -80),
+    (-17, -62),
 ]
 SWITCH = [
     (46, -76, 22),
@@ -152,15 +182,16 @@ SWITCH = [
 ]
 ASCENT = [
     (110, -200, 75),
-    (137, -217, 80),
-    (151, -241, 86),
-    (128, -260, 94),
-    (95, -256, 103),
-    (70, -264, 112),
-    (81, -280, 119),
-    (72, -302, 127),
-    (51, -316, 134),
-    (31, -308, 140),
+    (115, -218, 81),
+    (107, -239, 88),
+    (87, -243, 96),
+    (62, -234, 102),
+    (49, -245, 108),
+    (63, -260, 116),
+    (55, -274, 123),
+    (32, -265, 130),
+    (14, -270, 136),
+    (13, -281, 141),
     (20, -290, 145),
 ]
 PINE_PASS = [
@@ -259,23 +290,30 @@ def footprint(x, z, cx, cz, rx, rz):
     return np.hypot((x - cx) / rx, (z - cz) / rz)
 
 
+def shore_distance(x, z, outline):
+    """Signed distance to a freehand closed shoreline, positive inside."""
+    edge, _ = curve(outline, True)
+    # Polygon rasterizers snap their vertices to pixels. Determine the sign at
+    # the surveyed coordinates to sub-grid precision before applying the distance.
+    precision = 12
+    stamp = Image.new("L", (N * precision, N * precision))
+    ImageDraw.Draw(stamp).polygon(
+        [tuple(p) for p in (edge + 450) * (precision / STEP)], fill=1
+    )
+    dist = (
+        cKDTree(edge).query(np.column_stack((x.ravel(), z.ravel())))[0].reshape(x.shape)
+    )
+    inside = np.asarray(stamp)[::precision, ::precision].astype(float)
+    return dist * (2 * inside - 1)
+
+
 def sculpt():
     axis = np.linspace(-450, 450, N)
     x, z = np.meshgrid(axis, axis)
     broad = noise(x, z, 48, 105)
     folds = noise(x, z, 21, 71)
     grit = noise(x, z, 8, 35)
-    shore, _ = curve(COAST, True)
-    stamp = Image.new("L", (N, N))
-    ImageDraw.Draw(stamp).polygon([tuple(p) for p in (shore + 450) / STEP], fill=1)
-    distance = (
-        cKDTree(shore)
-        .query(np.column_stack((x.ravel(), z.ravel())))[0]
-        .reshape(x.shape)
-    )
-    inland = (
-        distance * (2 * np.asarray(stamp, dtype=float) - 1) + 1.8 * folds + 0.8 * grit
-    )
+    inland = shore_distance(x, z, COAST) + 2.1 * folds + 0.9 * grit
 
     # Interpolated regional divides. Extra saddles keep the mountain mass
     # asymmetric and give the two flanks distinct watersheds.
@@ -317,6 +355,13 @@ def sculpt():
         (-300, -30, 40),
         (-299, -170, 59),
         (290, -145, 40),
+        (-408, 19, 26),
+        (-361, 23, 33),
+        (391, 39, 19),
+        (356, 52, 20),
+        (210, 366, 18),
+        (-66, 377, 13),
+        (-259, 295, 14),
     ]
     # Establish the elevation of the whole mountainside around each pass
     # first. A narrow trail cut into an unrelated mountain produces a berm.
@@ -415,21 +460,60 @@ def sculpt():
     bench(-140, 90, 38, 27, 21 + 0.04 * (x + 140) + folds)
     bench(-210, -170, 34, 22, 85 + 1.7 * folds)
     bench(0, -370, 19, 14, 40 + 0.13 * x + 0.6 * folds)
-    bench(
-        20, -290, 11, 10, 145 - 0.022 * ((x - 20) ** 2 + (z + 290) ** 2) + 0.25 * grit
-    )
-    for cx, cz, rx, rz, level in [
-        (235, -100, 62, 28, 58),
-        (230, -60, 69, 26, 48),
-        (215, -32, 64, 22, 36),
-        (207, -5, 45, 20, 24),
+    # The main arete and three descending rock ribs define the silhouette.
+    # A lower saddle cuts the north face between the two seaward buttresses.
+    crest = np.full_like(h, -100.0)
+    for points, drop in [
+        (
+            [
+                (-100, -319, 81),
+                (-64, -310, 101),
+                (-30, -307, 124),
+                (1, -300, 138),
+                (20, -290, 145),
+                (43, -278, 131),
+                (71, -269, 112),
+                (98, -249, 87),
+            ],
+            0.82,
+        ),
+        ([(5, -300, 136), (-9, -319, 113), (-42, -330, 93), (-63, -345, 61)], 0.60),
+        ([(30, -286, 139), (52, -306, 116), (77, -319, 87), (92, -340, 61)], 0.74),
+        ([(-22, -304, 123), (-44, -279, 109), (-76, -253, 95), (-89, -222, 72)], 0.58),
     ]:
-        bench(cx, cz, rx, rz, level + 0.05 * (x - cx) - 0.045 * (z - cz) + 0.8 * folds)
-    bench(260, 75, 38, 37, 4 + 0.04 * (260 - x) + 0.55 * folds)
-    bench(110, -200, 44, 36, 75 + 0.065 * (x - 110) - 0.11 * (z + 200) + 0.7 * folds)
-    # Water level is a surface only inside these basin masks, never a global
-    # 18 m plane. The deep channel narrows onto a submerged gravel bar at the ford.
+        dist, spine = distance_line(x + 1.1 * folds, z + 1.2 * grit, points)
+        crest = np.maximum(crest, spine - drop * dist)
+    summit = 1 - smooth(0.76, 1.3, footprint(x, z, 8, -289, 127, 72))
+    crest += smooth(1, 14, np.hypot(x - 20, z + 290)) * (2.5 * folds + 1.55 * grit)
+    h = mix(h, crest, summit)
+
+    # Orchard shelves are discontinuous ledges that follow the east spur
+    # around its nose. Intervening chutes expose the original hillside.
+    for points, radius in [
+        ([(148, -119, 68), (174, -131, 65), (201, -120, 62), (220, -95, 61)], 13),
+        (
+            [
+                (192, -55, 47),
+                (209, -71, 49),
+                (230, -60, 48),
+                (250, -37, 43),
+                (276, -32, 39),
+            ],
+            16,
+        ),
+        ([(272, -104, 54), (280, -83, 49), (278, -58, 44)], 10),
+        ([(164, -27, 34), (190, -40, 36), (211, -23, 30), (221, -9, 25)], 10),
+    ]:
+        d, grade = distance_line(x + 3 * folds, z + 3 * broad, points)
+        h = mix(
+            h,
+            grade + 0.4 * grit,
+            1 - smooth(0.28 * radius, radius * (1.6 + 0.28 * folds), d),
+        )
+    bench(260, 75, 33, 28, 4 + 0.045 * (260 - x) + 0.48 * folds)
+    bench(124, -199, 62, 41, 75 + 0.10 * (x - 110) - 0.155 * (z + 200) + 0.48 * folds)
     water = np.zeros_like(h)
+    thermal = np.full_like(h, -100.0)
 
     def pool(cx, cz, rx, rz, level, depth, rim):
         nonlocal h, water
@@ -438,26 +522,49 @@ def sculpt():
         h = mix(h, bowl, 1 - smooth(0.95, 1.45, r))
         water = np.where(r < 1.09, level, water)
 
-    for px, pz, rx, rz, level in [
-        (128, -213, 13, 8, 77),
-        (115, -193, 12, 7, 74),
-        (95, -183, 10, 6, 72),
-    ]:
-        pool(px, pz, rx, rz, level, 1.25, 0.85)
     for px, pz, rx, rz in [(-191, 280, 8, 5), (-202, 275, 7, 4), (-174, 284, 6, 4)]:
         pool(px, pz, rx, rz, 0.8, 1.2, 1)
-    pool(270, 92, 15, 21, 2.1, 1.4, 0.8)
-    # The lake has two lobes, little gravel points and a rocky outer rim.
-    lake = np.minimum(
-        footprint(x + 10 * folds + 0.40 * (z + 44), z + 6 * broad, -7, -44, 56, 39),
-        footprint(x + 5 * folds, z, 15, -21, 30, 32),
+    # The lake is a drowned oblique valley. Its west spur divides the rocky
+    # north shore from an open gravel toe; the eastern outlet cuts a marsh flat.
+    lake_edge = (
+        shore_distance(
+            x,
+            z,
+            [
+                (-20, -96),
+                (1, -83),
+                (15, -80),
+                (33, -65),
+                (46, -53),
+                (51, -39),
+                (40, -24),
+                (44, -9),
+                (32, 1),
+                (15, -8),
+                (0, -16),
+                (-20, -18),
+                (-38, -25),
+                (-62, -24),
+                (-73, -36),
+                (-64, -47),
+                (-40, -47),
+                (-22, -55),
+                (-37, -64),
+                (-48, -80),
+                (-42, -89),
+            ],
+        )
+        + 1.5 * grit
     )
-    h = mix(
-        h,
-        11.8 + 9.3 * smooth(0.13, 1.08, lake) + 0.4 * folds,
-        1 - smooth(0.98, 1.43, lake),
+    bed = (
+        18
+        - 6.4 * smooth(-0.3, 19, lake_edge)
+        + 0.5 * folds
+        + np.maximum(-lake_edge, 0) * 0.20
     )
-    water = np.where(lake < 1.15, 18, water)
+    h = mix(h, bed, smooth(-19, -3, lake_edge))
+    water = np.where(lake_edge > -2, 18, water)
+    lake = 1 - lake_edge / 40
 
     def channel(line, stage, width, depth, banks, levee=False):
         nonlocal h, water
@@ -485,40 +592,177 @@ def sculpt():
         [18, 18, 14.1, 10.7, 7.5, 5.1, 2.3, 0, 0],
     )
     ford = np.exp(-(((z - 220) / 9) ** 2))
-    width = 8.8 + 2 * folds + 2 * broad + 3 * ford + 3 * np.exp(-(((z - 74) / 16) ** 2))
-    river = channel(RIVER, stage, width, 2.1 - 1.88 * ford, 2.4, levee=True)
-    brook = [(36, 181), (49, 178), (57, 185), (56, 197), (47, 201)]
-    channel(brook, stage, 3.1, 0.42, 0.8)
-    fall_stage = (
-        18
-        + 2 * smooth(88, 106, -z)
-        + 8 * smooth(113, 120, -z)
-        + 5 * smooth(127, 141, -z)
+    width = (
+        np.interp(
+            z,
+            [-20, 8, 26, 58, 82, 108, 130, 145, 172, 194, 220, 240, 264, 284, 305, 325],
+            [7, 8, 18, 11, 6, 6, 4.1, 6, 12, 8, 18, 8, 11, 6, 15, 28],
+        )
+        + 1.15 * folds
     )
-    fall_stage += (
-        12 * smooth(151, 158, -z)
-        + 6 * smooth(167, 180, -z)
-        + 15 * smooth(184, 192, -z)
-        + 10 * smooth(202, 219, -z)
+    river = channel(RIVER, stage, width, 1.7 - 1.50 * ford, 1.15, levee=True)
+    # A gravel spit grows from the inside bank; the ford remains submerged.
+    bar = np.exp(-(((x - 17 - 0.35 * (z - 220)) / 9) ** 2) - ((z - 218) / 14) ** 2)
+    h += 0.14 * bar
+    branch = [(49, 163), (62, 169), (67, 179), (63, 190), (53, 196)]
+    channel(branch, stage, 2.9, 0.48, 0.65)
+    channel(
+        [(21, 286), (31, 284), (52, 289), (66, 301), (75, 323)],
+        stage,
+        4 + 6 * smooth(284, 323, z),
+        1.1,
+        0.8,
     )
+    # An inland reed slough branches twice, then drains through the barrier
+    # into the east inlet. Its upper tip lies below the 4 m marsh access bench.
+    marsh_stage = np.interp(z, [54, 74, 96, 113, 134], [2.15, 1.6, 0.78, 0.30, 0])
+    marsh = np.full_like(h, 1000.0)
+    for line, width_m in [
+        (
+            [
+                (247, 55),
+                (248, 65),
+                (259, 69),
+                (272, 69),
+                (277, 80),
+                (269, 91),
+                (273, 99),
+                (287, 109),
+                (299, 130),
+            ],
+            7,
+        ),
+        ([(244, 81), (253, 89), (262, 92), (272, 90)], 5),
+        ([(282, 54), (288, 67), (282, 76), (277, 81)], 4),
+    ]:
+        d = channel(line, marsh_stage, width_m + 2 * folds, 1.25, 0.85)
+        marsh = np.minimum(marsh, d)
+    marsh_foot = [(224, 68, 6), (235, 73, 5.3), (249, 76, 4.7), (260, 75, 4)]
+    bank_distance, bank_grade = distance_line(x, z, marsh_foot)
+    h = mix(h, bank_grade + 0.06 * grit, 1 - smooth(2.6, 6.8, bank_distance))
+    # Three major ledges separated by long low-gradient plunge pools.
+    fall_stage = 18 + 0.043 * np.clip(-z - 81, 0, 143)
+    for start, end, drop in [(110, 116, 9), (146, 151, 16), (184, 191, 19)]:
+        fall_stage += drop * smooth(start, end, -z)
+    fall_stage += 0.51 * np.clip(-z - 207, 0, 40)
     gorge, _ = distance_line(x, z, GORGE)
-    flank = gorge * (0.17 + 0.06 * folds) + 0.013 * gorge**2
+    flank = gorge * (0.19 + 0.07 * folds) + 0.010 * gorge**2
     # Widen the incised valley into its old glacial bowl at the lake.
     apron = 1 - smooth(29, 61, gorge)
     h = mix(
         h,
         np.minimum(h, fall_stage + flank),
-        apron * smooth(-76, -96, z) * smooth(-233, -217, z),
+        apron * smooth(-76, -96, z) * smooth(-256, -233, z),
     )
-    gorge = channel(GORGE, fall_stage, 7.2 + 1.3 * folds, 1.25, 3.5)
-    # Gate the upstream stage against bed elevations at the springhead.
-    water = np.where((z < -221) & (gorge < 11), 0, water)
+    lip = np.maximum.reduce([np.exp(-(((z + k) / 5) ** 2)) for k in (113, 148, 187)])
+    plunge = np.maximum.reduce([np.exp(-(((z + k) / 8) ** 2)) for k in (104, 139, 177)])
+    width = 4.5 + 6.9 * plunge + 1.15 * folds - 0.75 * lip - 2.1 * smooth(210, 247, -z)
+    width = np.maximum(width, 2.5)
+    gorge = channel(GORGE, fall_stage, width, 1.2 + 2.3 * plunge, 2.0)
+    water = np.where((z < -248) & (gorge < 8), 0, water)
+    # Some old gullies lie below the new spillway. Build their actual banks
+    # back up to the wetted profile, including a rock sill around the source.
+    ratio = gorge / width
+    notch = 1.2 + 2.3 * plunge
+    section = fall_stage - notch + (notch + 2.1) * smooth(0.16, 1.25, ratio)
+    support = (1 - smooth(1.35, 3.4, ratio)) * smooth(-67, -82, z)
+    h = mix(h, np.maximum(h, section), support)
+    # Half-submerged basalt spurs interrupt the lip and rejoin the bank.
+    # The exposed rocks divide each fall into a few uneven whitewater chutes.
+    for px, pz, rx, rz, rise in [
+        (-13, -187, 6, 4, 3.6),
+        (-2, -183, 4, 5, 2.8),
+        (-10, -148, 4, 6, 2.4),
+        (-4, -150, 3, 3, 1.85),
+        (-20, -115, 5, 5, 3.2),
+        (-13, -112, 3, 3, 1.9),
+        (-22, -103, 5, 4, 2.1),
+        (-34, -220, 6, 5, 3.1),
+        (-50, -246, 4, 5, 4.0),
+        (-54, -241, 4, 5, 3.2),
+        (-46, -236, 3.5, 4, 3.4),
+        (-47, -228, 5, 3.5, 3.9),
+        (-36, -228, 5, 4.5, 3.8),
+        (-29, -216, 4.5, 6, 2.9),
+        (-17, -208, 5.2, 4.5, 3.7),
+        (-17, -197, 4, 6, 4.3),
+        (-7, -192, 3, 3.5, 3.6),
+        (4, -181, 4, 3, 2.6),
+        (7, -157, 4, 4.7, 3.9),
+        (-3, -154, 3, 4.3, 3.4),
+        (-13, -119, 3.6, 5, 3.1),
+        (-24, -111, 4.2, 5, 4.5),
+    ]:
+        r = footprint(x + 0.7 * grit, z + 0.45 * folds, px, pz, rx, rz)
+        h += rise * (1 - smooth(0.18, 1.24, r)) * (0.2 + 0.8 * smooth(2, 4.5, gorge))
     trail = np.full_like(h, 1e4)
     for points in (COVE_PATH, PINE_PASS, NORTH_RIM, SWITCH, ASCENT):
         d, grade = distance_line(x, z, points)
         shoulder = np.clip(9 + 1.35 * abs(h - grade), 12, 34)
-        h = mix(h, grade + 0.09 * grit, 1 - smooth(3.8, shoulder, d))
+        weight = 1 - smooth(3.8, shoulder, d)
+        if points is SWITCH:
+            weight *= smooth(width + 2, width + 8, gorge)
+        h = mix(h, grade + 0.09 * grit, weight)
         trail = np.minimum(trail, d)
+    # Preserve the submerged thalweg through the rocky lips and trail shoulders.
+    thalweg = (
+        (1 - smooth(2.7, 5.3, gorge)) * smooth(-252, -245, z) * smooth(-58, -69, z)
+    )
+    h = mix(h, np.minimum(h, fall_stage - 0.8 - 1.5 * plunge), thalweg)
+
+    def thermal_pool(outline, stage, depth):
+        nonlocal h, water, thermal
+        edge = shore_distance(x, z, outline) + 0.9 * grit
+        lip = 1.25 + 0.23 * grit + 0.35 * np.exp(-(((edge + 2) / 2.4) ** 2))
+        bed = stage + lip - (lip + depth) * smooth(-0.8, 5.5, edge)
+        apron = smooth(-19, -6, edge) * (1 - smooth(-8, -3, thermal))
+        h = mix(h, bed, apron * smooth(6, 10, trail))
+        thermal = np.maximum(thermal, edge)
+        water = np.where(edge > -1, stage, water)
+
+    thermal_pool(
+        [
+            (140, -237),
+            (154, -246),
+            (173, -244),
+            (189, -235),
+            (185, -228),
+            (165, -228),
+            (154, -220),
+            (139, -221),
+        ],
+        80.1,
+        2.15,
+    )
+    thermal_pool(
+        [
+            (129, -207),
+            (149, -215),
+            (173, -215),
+            (183, -208),
+            (169, -198),
+            (156, -199),
+            (140, -190),
+            (126, -191),
+        ],
+        76.3,
+        1.8,
+    )
+    thermal_pool(
+        [
+            (100, -177),
+            (113, -181),
+            (129, -179),
+            (146, -186),
+            (156, -183),
+            (147, -169),
+            (133, -165),
+            (105, -166),
+        ],
+        71.6,
+        1.5,
+    )
+
     return (
         x,
         z,
@@ -527,6 +771,9 @@ def sculpt():
         {
             "inland": inland,
             "lake": lake,
+            "lake_edge": lake_edge,
+            "thermal": thermal,
+            "marsh": marsh,
             "river": river,
             "gorge": gorge,
             "trail": trail,

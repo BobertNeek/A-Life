@@ -13,7 +13,7 @@ from island_ground_finish import png
 from PIL import Image
 from scipy import ndimage as nd
 from scipy.sparse import coo_matrix
-from scipy.sparse.csgraph import dijkstra
+from scipy.sparse.csgraph import connected_components, dijkstra
 
 
 def paths(h, water):
@@ -138,6 +138,10 @@ def linear(c):
     return np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
 
 
+def mix_colors(a, b, factor):
+    return a + (np.asarray(b) - a) * factor
+
+
 def water_mesh(x, z, h, w):
     # Clip triangles at their intersection with the authority triangles. A
     # shoreline vertex lies on the bed even where two local stages meet.
@@ -174,74 +178,128 @@ def water_mesh(x, z, h, w):
             for k in range(1, len(ring) - 1):
                 faces.append((ring[0], ring[k], ring[k + 1]))
     v = np.array(vertices)
-    px, level, pz, dep = v.T
+    px, _, pz, dep = v.T
     t = smooth(0.04, 4.4, dep)[:, None]
     rgb = (1 - t) * np.array([116, 178, 147]) + t * np.array([16, 103, 103])
-    riffle = np.sin(px * 1.65 + pz * 0.31 + 0.9 * np.sin(pz * 0.52)) + np.cos(
-        px * 0.73 - pz * 0.19
+    # Broad underwater colour variation is aperiodic. The lake has one
+    # opaque surface. Depth and mineral variations share its geometry.
+    from build_island_v2 import noise
+
+    eddy = noise(px, pz, 9, 710) + 0.36 * noise(px, pz, 3.5, 831)
+    rgb += eddy[:, None] * np.asarray([11, 16, 13])
+    thermal = (px > 85) & (px < 206) & (pz < -151) & (pz > -257)
+    mineral = smooth(0.05, 1.6, dep)[:, None]
+    rgb[thermal] = (
+        (1 - mineral) * [159, 222, 187]
+        + mineral * [12, 147, 153]
+        + eddy[:, None] * [5, 10, 8]
+    )[thermal]
+    runs = (pz < -90) & (pz > -254) & (np.abs(px) < 64)
+    headwater = runs * smooth(198, 231, -pz)
+    rgb = mix_colors(rgb, [43, 94, 88], (0.72 * headwater)[:, None])
+    turbulence = np.maximum.reduce(
+        [np.exp(-(((pz + k) / 5.6) ** 2)) for k in (113, 148, 187)]
     )
-    rgb += riffle[:, None] * (3 + 5 * (1 - t))
-    gy = np.abs(np.gradient(w, axis=0)) / STEP
-    fast = nd.map_coordinates(
-        gy, [(pz + 450) / STEP, (px + 450) / STEP], order=1, mode="nearest"
+    tails = np.maximum.reduce(
+        [np.exp(-(((pz + k) / 4.8) ** 2)) for k in (106, 140, 179)]
     )
-    falls = (pz < -89) & (pz > -222) & (np.abs(px) < 26)
-    foam = (falls * np.clip((fast - 0.22) * 1.9, 0, 1))[:, None]
-    rgb += (np.array([208, 231, 218]) - rgb) * foam * (0.78 + 0.10 * riffle[:, None])
-    opacity = 1 - smooth(293, 317, pz)
-    rgba = np.column_stack((linear(np.clip(rgb / 255, 0, 1)), opacity))
+    foam = np.clip(turbulence * 0.86 + tails * (0.46 + 0.33 * eddy), 0, 1) * runs
+    rgb = mix_colors(rgb, [249, 252, 247], foam[:, None])
+    # Dissolve into the bathymetric colour of the ocean at the low delta.
+    rgb = mix_colors(rgb, [94, 178, 162], smooth(287, 318, pz)[:, None])
     asset = Asset()
-    # Seamless travelling wavelets, embedded in the freshwater asset. The
-    # surface coordinates run down the cascade as well as along the river.
-    y, x = np.mgrid[:384, :384] * (2 * np.pi / 384)
-    phase = 2.2 * np.sin(2 * x + y) + 0.85 * np.cos(3 * x - 2 * y)
-    waves = 0.012 * np.sin(11 * y + 3 * x + phase) + 0.007 * np.cos(
-        17 * y - 5 * x + phase * 0.6
-    )
-    waves += 0.003 * np.sin(23 * y + 8 * x + np.cos(3 * y - x))
-    du = (np.roll(waves, -1, 1) - np.roll(waves, 1, 1)) * 32
-    dv = (np.roll(waves, -1, 0) - np.roll(waves, 1, 0)) * 32
-    normal = np.stack((-du, dv, np.ones_like(du)), axis=-1)
-    normal /= np.linalg.norm(normal, axis=2, keepdims=True)
-    maps = [
-        png(np.uint8(127.5 * (normal + 1))),
-        png(
-            np.uint8(
-                np.clip(230 + np.repeat(waves[:, :, None], 3, axis=2) * 810, 0, 255)
-            )
-        ),
-    ]
-    for blob in maps:
-        asset.data.extend(bytes(-len(asset.data) % 4))
-        asset.doc["bufferViews"].append(
-            {"buffer": 0, "byteOffset": len(asset.data), "byteLength": len(blob)}
-        )
-        asset.data.extend(blob)
-    asset.doc.update(
-        images=[{"bufferView": i, "mimeType": "image/png"} for i in range(2)],
-        textures=[{"source": i} for i in range(2)],
-    )
     asset.doc["materials"] = [
         {
-            "name": "Freshwater",
-            "doubleSided": True,
-            "alphaMode": "BLEND",
-            "normalTexture": {"index": 0},
-            "pbrMetallicRoughness": {
-                "baseColorTexture": {"index": 1},
-                "metallicFactor": 0,
-                "roughnessFactor": 0.24,
-            },
+            "name": "Emerald freshwater",
+            "doubleSided": False,
+            "pbrMetallicRoughness": {"metallicFactor": 0, "roughnessFactor": 0.38},
         }
     ]
-    uv = np.column_stack((px + 0.18 * pz, pz - 0.9 * level)) / 6
-    asset.mesh(
-        "Inland_water",
-        {"POSITION": v[:, :3], "COLOR_0": rgba, "TEXCOORD_0": uv},
-        np.array(faces),
-        0,
+    face_array = np.asarray(faces)
+    center = v[face_array].mean(axis=1)
+    cascade = (center[:, 2] < -94) & (center[:, 2] > -215) & (abs(center[:, 0]) < 37)
+    # Only the moving cascade carries a fine foam texture, stretched in
+    # the direction of gravity. Calm water never samples that texture.
+    rng = np.random.default_rng(850)
+    s = rng.normal(size=(768, 512))
+    streak = nd.gaussian_filter(s, (24, 1.8), mode="reflect")
+    streak = (streak - streak.mean()) / streak.std()
+    fine = nd.gaussian_filter(s, (7, 0.85), mode="reflect")
+    froth = nd.gaussian_filter(rng.normal(size=s.shape), (3.5, 3), mode="reflect")
+    st = np.indices(s.shape, dtype=float)
+    world_z = -220 + 135 * st[0] / (s.shape[0] - 1)
+    from build_island_v2 import GORGE
+
+    axis_x, axis_z = np.asarray(GORGE).T
+    st[1] -= 3.8 * np.interp(world_z, axis_z, axis_x)
+    st[1] += 1.1 * froth / froth.std()
+    ribbons = nd.map_coordinates(
+        streak + 0.35 * fine / fine.std(), st, order=1, mode="reflect"
     )
-    asset.write(OUT / "inland-water.glb", [{"nodes": [0]}])
+    streak_mask = np.maximum.reduce(
+        [np.exp(-(((world_z + k) / 4.4) ** 2)) for k in (113, 148, 187)]
+    )
+    impact_mask = np.maximum.reduce(
+        [np.exp(-(((world_z + k) / 3.8) ** 2)) for k in (106, 140, 179)]
+    )
+    # Thin aerated fingers braid down the lips. Their directional structure
+    # disappears in each impact pool, which carries scattered bubbles instead.
+    shade = streak_mask * smooth(-1.6, 1.3, ribbons)
+    shade += 0.44 * impact_mask * smooth(-1.1, 1.4, froth / froth.std())
+    dye = np.uint8(255 - np.minimum(1, shade)[..., None] * [100, 76, 68])
+    blob = png(dye)
+    asset.doc["bufferViews"].append(
+        {"buffer": 0, "byteOffset": 0, "byteLength": len(blob)}
+    )
+    asset.data.extend(blob)
+    asset.doc.update(
+        images=[{"bufferView": 0, "mimeType": "image/png"}], textures=[{"source": 0}]
+    )
+    # Sun glints on small, intersecting groups of capillary ripples.
+    # A low-amplitude filtered normal keeps the lake legible at grazing angles.
+    water_noise = rng.normal(size=(256, 256))
+    ripples = nd.gaussian_filter(water_noise, (2.2, 6.1), mode="wrap")
+    ripples += 0.54 * nd.gaussian_filter(water_noise, (4.5, 2.7), mode="wrap")
+    ny, nx = [
+        (np.roll(ripples, -1, axis=i) - np.roll(ripples, 1, axis=i)) for i in (0, 1)
+    ]
+    norm = np.stack((-nx * 3, ny * 3, np.ones_like(nx)), axis=-1)
+    norm /= np.linalg.norm(norm, axis=2, keepdims=True)
+    normal_blob = png(np.uint8(127.5 * (norm + 1)))
+    asset.data.extend(bytes(-len(asset.data) % 4))
+    asset.doc["bufferViews"].append(
+        {"buffer": 0, "byteOffset": len(asset.data), "byteLength": len(normal_blob)}
+    )
+    asset.data.extend(normal_blob)
+    asset.doc["images"].append({"bufferView": 1, "mimeType": "image/png"})
+    asset.doc["textures"].append({"source": 1})
+    asset.doc["materials"][0]["normalTexture"] = {"index": 1, "scale": 0.48}
+    asset.doc["materials"].append(
+        {
+            "name": "Mist Falls aerated chutes",
+            "doubleSided": True,
+            "pbrMetallicRoughness": {
+                "baseColorTexture": {"index": 0},
+                "metallicFactor": 0,
+                "roughnessFactor": 0.52,
+            },
+        }
+    )
+    uv = np.column_stack(((px + 42) / 84, (pz + 220) / 135))
+    for label, sel, mat in [("Inland_water", ~cascade, 0), ("Mist_Falls", cascade, 1)]:
+        keys, idx = np.unique(face_array[sel], return_inverse=True)
+        attrs = {
+            "POSITION": v[keys, :3],
+            "COLOR_0": linear(np.clip(rgb[keys] / 255, 0, 1)),
+        }
+        if mat:
+            attrs["TEXCOORD_0"] = uv[keys]
+        else:
+            attrs["TEXCOORD_0"] = np.column_stack(
+                ((px + 0.55 * pz) / 5.3, (pz - 0.55 * px) / 5.3)
+            )[keys]
+        asset.mesh(label, attrs, idx, mat)
+    asset.write(OUT / "inland-water.glb", [{"nodes": [0, 1]}])
 
 
 def export(x, z, h, water, pigment, masks):
@@ -275,11 +333,12 @@ def export(x, z, h, water, pigment, masks):
     normal /= np.linalg.norm(normal, axis=-1, keepdims=True)
     swatch = np.zeros(h.shape, int)
     swatch[(np.hypot(dx, dz) > 0.45) | (h > 91)] = 1
-    swatch[(masks["river"] < 12) | (masks["lake"] < 1.06) | (masks["gorge"] < 11)] = 2
+    swatch[(water > h) | (masks["gorge"] < 8) | (masks["thermal"] > -5)] = 2
+    swatch[(abs(z - 220) < 6) & (masks["river"] < 16)] = 2
     swatch[(z > 253) & (masks["inland"] < 28) & (np.hypot(dx, dz) < 0.40)] = 3
     scenes = []
     for lod, (step, coast, land) in enumerate(
-        [(1, 0, 0), (4, 0.17, 0.55), (16, 0.62, 2.05)]
+        [(1, 0, 0), (4, 0.17, 0.55), (16, 0.68, 2.18)]
     ):
         if step == 1:
             geom = ({(i, j): 1 for j in range(N - 1) for i in range(N - 1)}, set())
@@ -312,15 +371,33 @@ def export(x, z, h, water, pigment, masks):
                     # Weld by geography AND contact material. UVs reflect
                     # inside each swatch, preserving a single draw per chunk.
                     faces = indices.reshape(-1, 3)
-                    cells = swatch[j[faces].min(axis=1), i[faces].min(axis=1)]
+                    # Each ground cell gets a rotated, offset crop. The two
+                    # triangles share its mapping, breaking the mirrored lattice.
+                    base_i = i[faces].min(axis=1)
+                    base_j = j[faces].min(axis=1)
+                    tile_id = base_j * N + base_i
                     split, indices = np.unique(
-                        faces * 4 + cells[:, None], return_inverse=True
+                        faces * (N * N) + tile_id[:, None], return_inverse=True
                     )
-                    pick, slot = split // 4, split % 4
+                    pick, tile = split // (N * N), split % (N * N)
+                    tx, tz = tile % N, tile // N
+                    slot = swatch[tz, tx]
                     attrs = {name: stream[pick] for name, stream in attrs.items()}
-                    cycle = np.abs(np.column_stack((i[pick], j[pick])) % 4 - 2) / 2
+                    rng0 = (tile * 1664525 + 1013904223) % 4294967296
+                    angle = (rng0 % 97) * 0.071 + ((tile * 31) % 13)
+                    u0, v0 = i[pick] - tx - 0.5, j[pick] - tz - 0.5
+                    dd = np.column_stack(
+                        (
+                            u0 * np.cos(angle) - v0 * np.sin(angle),
+                            u0 * np.sin(angle) + v0 * np.cos(angle),
+                        )
+                    )
+                    off = (
+                        np.column_stack(((tile * 53) % 97, (tile * 27) % 83)) / [97, 83]
+                        - 0.5
+                    )
                     quadrant = np.column_stack((slot % 2, slot // 2))
-                    attrs["TEXCOORD_1"] = (quadrant + (3 + 506 * cycle) / 512) / 2
+                    attrs["TEXCOORD_1"] = (quadrant + 0.5 + dd * 0.55 + off * 0.18) / 2
                     uv = uv[pick]
                     u, v = np.clip(np.int32(uv * len(pigment)), 0, len(pigment) - 1).T
                     attrs["COLOR_0"] = np.minimum(
@@ -338,6 +415,68 @@ def export(x, z, h, water, pigment, masks):
     water_mesh(x, z, h, water)
 
 
+def verify_catchment(h):
+    """Check the welded exported triangles across material and pool boundaries."""
+    asset = Glb(OUT / "inland-water.glb")
+    vertices, faces = [], []
+    offset = 0
+    for mesh in asset.doc["meshes"]:
+        for prim in mesh["primitives"]:
+            pos = asset.attr(prim["attributes"]["POSITION"])
+            faces.append(
+                asset.attr(prim["indices"]).astype(int).reshape(-1, 3) + offset
+            )
+            vertices.append(pos)
+            offset += len(pos)
+    pos, index = np.unique(np.vstack(vertices), axis=0, return_inverse=True)
+    pools = pos[
+        (pos[:, 0] > 85) & (pos[:, 0] < 206) & (pos[:, 2] < -151) & (pos[:, 2] > -257)
+    ]
+    levels = np.array([71.6, 76.3, 80.1])
+    assert np.abs(pools[:, 1, None] - levels).min(axis=1).max() < 0.03
+    tri = index.ravel()[np.vstack(faces)]
+    assert len(np.unique(np.sort(tri, axis=1), axis=0)) == len(tri)
+    edges = np.sort(np.vstack([tri[:, [0, 1]], tri[:, [1, 2]], tri[:, [2, 0]]]), axis=1)
+    edges, counts = np.unique(edges, axis=0, return_counts=True)
+    assert counts.max() == 2
+    # Every exposed shoreline edge must meet an authoritative terrain triangle.
+    rim = pos[np.unique(edges[counts == 1])].astype(float)
+    i, j = ((rim[:, [0, 2]] + 450) / STEP).T
+    c, r = i.astype(int), j.astype(int)
+    u, v = i - c, j - r
+    bed = (
+        (1 - np.maximum(u, v)) * h[r, c]
+        + np.minimum(u, v) * h[r + 1, c + 1]
+        + np.maximum(u - v, 0) * h[r, c + 1]
+        + np.maximum(v - u, 0) * h[r + 1, c]
+    )
+    gap = np.max(np.abs(rim[:, 1] - bed))
+    assert gap < 0.0001, gap
+    print("Maximum water-to-bank intersection error (m)", round(float(gap), 7))
+    graph = coo_matrix((np.ones(len(edges)), edges.T), shape=(len(pos), len(pos)))
+    _, labels = connected_components(graph, directed=False)
+    for network in (
+        [
+            (-49, -235),
+            (-8, -185),
+            (6, -168),
+            (-7, -151),
+            (-17, -113),
+            (0, -40),
+            (15, 130),
+            (25, 220),
+            (44, 310),
+        ],
+        [(247, 55), (244, 81), (282, 54), (297, 125)],
+    ):
+        components = []
+        for anchor in network:
+            distance = np.linalg.norm(pos[:, [0, 2]] - anchor, axis=1)
+            assert distance.min() < 12, anchor
+            components.append(labels[distance.argmin()])
+        assert len(set(components)) == 1, (network, components)
+
+
 def verify(water):
     raw = FIELD.read_bytes()
     assert struct.unpack_from("<8sIIfffI", raw) == (
@@ -350,6 +489,7 @@ def verify(water):
         0,
     )
     h = np.frombuffer(raw[32:], dtype="<f4").reshape(N, N)
+    verify_catchment(h)
     _, routes, walk = paths(h, water)
     from build_island_v2 import ASCENT, SWITCH, distance_line
 

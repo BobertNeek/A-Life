@@ -136,9 +136,16 @@ def paint(gx, gz, h, water, masks):
         gorge = (1 - smooth(9, 32, sample(masks["gorge"]))) * smooth(-74, -110, z)
         brush([73, 84, 76], gorge * (0.74 + 0.25 * strata))
         brush([163, 174, 103], gorge * smooth(0.14, 0.83, scrub) * 0.55)
-        thermal = zone(112, -199, 35, 27)
-        brush([215, 202, 155], thermal * (0.88 + 0.15 * strata))
-        brush([171, 143, 95], thermal * smooth(0.22, 0.77, fractured) * 0.66)
+        mineral = sample(masks["thermal"])
+        thermal = smooth(-11, -1, mineral + 1.1 * small)
+        brush(
+            [112, 102, 88],
+            smooth(-14, -7, mineral)
+            * (1 - smooth(-5, -2, mineral))
+            * (0.65 + 0.27 * strata),
+        )
+        brush([230, 211, 163], thermal * (0.93 + 0.10 * strata))
+        brush([193, 165, 113], thermal * smooth(0.2, 0.85, fractured) * 0.47)
         marsh = zone(274, 77, 43, 53)
         brush([105, 130, 79], marsh)
         brush([103, 96, 71], marsh * smooth(1.4, 3.0, damp) * 0.68)
@@ -152,9 +159,24 @@ def paint(gx, gz, h, water, masks):
         brush([103, 103, 92], rocky_shore)
         cove = zone(-190, 279, 52, 31)
         brush([92, 96, 88], cove * (0.82 + 0.16 * strata))
-        bank = np.minimum(sample(masks["river"]) / 11, sample(masks["lake"]))
-        brush([183, 171, 123], (1 - smooth(0.9, 1.42, bank + 0.09 * small)) * 0.84)
-        brush([93, 125, 112], smooth(0.05, 1.6, sample(water) - height) * 0.84)
+        wet = sample(water) - height
+        # Vegetation follows the bank to the waterline. Exposed shingle
+        # occupies point bars and the ford, not a distance band around all water.
+        gravel = (
+            zone(14, 218, 22, 9) * 0.82
+            + zone(-27, 258, 14, 8) * 0.72
+            + zone(23, 20, 12, 9) * 0.69
+        )
+        riverside = 1 - smooth(9, 26, sample(masks["river"]))
+        lakeside = 1 - smooth(0, 9, abs(sample(masks["lake_edge"])))
+        brush([72, 133, 74], np.maximum(riverside, lakeside) * (0.63 + 0.25 * n))
+        brush([126, 128, 104], np.clip(gravel, 0, 1) * (0.80 + 0.18 * small))
+        brush([85, 105, 93], lakeside * smooth(0.27, 0.70, g + 0.16 * small) * 0.84)
+        brush([75, 111, 101], smooth(0.05, 1.5, wet) * 0.58 * (1 - thermal))
+        brush(
+            [102, 125, 67],
+            (1 - smooth(4, 15, sample(masks["marsh"]))) * (0.65 + 0.23 * scrub),
+        )
         worn = np.minimum(sample(trail) + 1.3, sample(masks["trail"]))
         brush([168, 146, 99], (1 - smooth(0.55, 2.4, worn + 0.54 * small)) * 0.54)
         # Distribute scanned-scale structure by catchment and slope. Sampling
@@ -166,7 +188,7 @@ def paint(gx, gz, h, water, masks):
         shingle = lithology(2, u, v, 15)
         sand = lithology(3, u, v, 26)
         rock = np.maximum.reduce([outcrop, crag, rocky_shore, gorge * 0.85])
-        sediment = np.maximum(1 - smooth(0.84, 1.4, bank), cove * 0.8)
+        sediment = np.maximum(np.clip(gravel, 0, 1), cove * 0.8)
         detail = turf * (1 - rock) + stone * rock
         detail = detail * (1 - beach) + sand * beach
         detail = detail * (1 - sediment) + shingle * sediment
@@ -204,15 +226,28 @@ def paint(gx, gz, h, water, masks):
             ),
             float,
         )
+        if index == 0:
+            tile = np.asarray(
+                Image.open(OUT / "source/meadow-floor.png")
+                .convert("RGB")
+                .resize((512, 512), Image.Resampling.LANCZOS),
+                float,
+            )
         lum = tile @ np.array([0.25, 0.6, 0.15])
-        local = np.log((lum + 12) / (nd.gaussian_filter(lum, 20) + 12))
-        local = np.clip(local, -1.6, 1.1)
+        local = np.clip(
+            np.log((lum + 18) / (nd.gaussian_filter(lum, 24) + 18)), -1.4, 1.05
+        )
         chroma = tile - lum[..., None]
-        dye = 213 * np.exp(0.46 * local[..., None]) + 0.27 * (
+        contrast = 0.28 if index == 0 else 0.43
+        dye = 208 * np.exp(contrast * local[..., None]) + 0.46 * (
             chroma - chroma.mean(axis=(0, 1))
         )
-        dy, dx = np.gradient(nd.gaussian_filter(local, 1.15))
-        normal = np.stack((-dx, dy, np.ones_like(dy) * 1.45), axis=-1)
+        # Broad soft leaf volumes; thin high-contrast blades do not emboss
+        # every vein into the metre-scale lighting normal.
+        dy, dx = np.gradient(nd.gaussian_filter(local, 3 if index == 0 else 1.3))
+        normal = np.stack(
+            (-dx, dy, np.ones_like(dy) * (2.6 if index == 0 else 1.6)), axis=-1
+        )
         normal /= np.linalg.norm(normal, axis=-1, keepdims=True)
         orm = np.stack(
             (
