@@ -1380,7 +1380,7 @@ fn fvr04_live_creature_inspectors_report_current_authoritative_position_and_tick
 }
 
 #[test]
-fn fvr04_live_creature_inspectors_reject_stable_id_mismatch() {
+fn fvr04_live_creature_inspector_reads_only_after_repairing_stale_binding() {
     let (_fixture, launch) = production_launch(ProductionFrontendProfileId::MinimumSettings30x30);
     let (mut app, launch_summary) =
         alife_game_app::bevy_shell::build_production_voxel_frontend_app_shell(&launch).unwrap();
@@ -1431,6 +1431,17 @@ fn fvr04_live_creature_inspectors_reject_stable_id_mismatch() {
     publish_position_fixture(&mut app, save, stable_id, Tick::new(77), moved_object.position);
     app.update();
 
+    let rebound = app
+        .world()
+        .resource::<alife_game_app::BevyEntityMap>()
+        .bevy_entity(stable_id)
+        .expect("live projection replaces the stale binding");
+    let root = app.world().get::<ProductionCreatureAssemblyRoot>(rebound).unwrap();
+    assert_eq!(root.stable_id, stable_id);
+    let visual = app.world().get::<Fvr04ProductionCreatureVisualMarker>(rebound).unwrap();
+    assert_eq!(visual.stable_id, stable_id);
+    assert_eq!(visual.organism_id, root.organism_id);
+
     let fvr05_text = {
         let mut panels = app
             .world_mut()
@@ -1441,20 +1452,8 @@ fn fvr04_live_creature_inspectors_reject_stable_id_mismatch() {
             .map(|(_, text)| text.0.clone())
             .expect("FVR05 right inspector panel must exist")
     };
-    let expected_unavailable = format!(
-        "live state: unavailable for selected stable {}",
-        stable_id.raw()
-    );
-    let mismatched_position = "world position: x=19.25 y=5.50 z=-23.75";
-    {
-        let text = &fvr05_text;
-        assert!(
-            text.contains(&expected_unavailable),
-            "stable-ID mismatch must be explicit in: {text}"
-        );
-        assert!(!text.contains("world tick: 77"));
-        assert!(!text.contains(mismatched_position));
-    }
+    assert!(fvr05_text.contains("world tick: 77"));
+    assert!(fvr05_text.contains("world position: x=19.25 y=5.50 z=-23.75"));
 }
 
 #[test]
@@ -1548,11 +1547,14 @@ fn recovery_key_restores_the_clean_isometric_player_view() {
     let (mut app, _summary) =
         alife_game_app::bevy_shell::build_production_voxel_frontend_app_shell(&launch).unwrap();
     app.update();
-    app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Escape);
-    app.world_mut().run_schedule(bevy::prelude::Update);
-    app.world_mut().resource_mut::<ButtonInput<KeyCode>>().reset_all();
-    app.world_mut().run_schedule(bevy::prelude::Update);
-
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .press(KeyCode::Escape);
+    app.update();
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .reset_all();
+    app.update();
 
     {
         let mut ux = app
@@ -1568,7 +1570,7 @@ fn recovery_key_restores_the_clean_isometric_player_view() {
     app.world_mut()
         .resource_mut::<ButtonInput<KeyCode>>()
         .press(KeyCode::KeyR);
-    app.world_mut().run_schedule(bevy::prelude::Update);
+    app.update();
 
     let ux = app.world().resource::<Fvr05ProductionUxStateResource>();
     assert!(!ux.settings.show_menu);
@@ -1584,9 +1586,16 @@ fn recovery_key_restores_the_clean_isometric_player_view() {
     assert!(camera_query
         .iter(app.world())
         .all(|camera| camera.mode == Fvr03ProductionVoxelCameraMode::OrthographicIsometric));
-    let mut projection_query = app.world_mut().query::<&Projection>();
+    let mut projection_query = app.world_mut().query_filtered::<
+        &Projection,
+        bevy::prelude::With<Fvr03ProductionVoxelCamera>,
+    >();
     assert!(projection_query.iter(app.world()).all(|projection| {
-        matches!(projection, Projection::Orthographic(orthographic) if orthographic.area.height() <= 16.0)
+        matches!(projection, Projection::Orthographic(orthographic)
+            if orthographic.scale == 1.0
+                && matches!(orthographic.scaling_mode,
+                    bevy::camera::ScalingMode::FixedVertical { viewport_height }
+                    if viewport_height.is_finite() && viewport_height > 0.0))
     }));
 }
 
@@ -1620,7 +1629,22 @@ fn island_v2_bindings_and_player_lighting_keep_the_world_readable() {
     let mut cameras = app.world_mut().query::<(&AmbientLight, &Projection)>();
     let (ambient, projection) = cameras.iter(app.world()).next().expect("player camera");
     assert!(ambient.brightness.is_finite() && ambient.brightness > 0.0);
-    assert!(matches!(projection, Projection::Orthographic(ortho) if ortho.area.height() > 0.0));
+    match projection {
+        Projection::Perspective(field) => {
+            assert!((0.0..std::f32::consts::PI).contains(&field.fov)
+                && field.near > 0.0
+                && field.far.is_finite()
+                && field.far > field.near);
+        }
+        // The compatibility fixture may retain its orthographic camera without a native viewport.
+        Projection::Orthographic(ortho) => {
+            assert!(matches!(ortho.scaling_mode,
+                bevy::camera::ScalingMode::FixedVertical { viewport_height }
+                if viewport_height.is_finite() && viewport_height > 0.0));
+            assert!(ortho.far > ortho.near);
+        }
+        _ => panic!("sanctuary terrain needs a field or isometric camera"),
+    }
     let mut sunlight = app.world_mut().query::<&DirectionalLight>();
     assert!(sunlight.iter(app.world()).any(|sun| {
         sun.shadows_enabled && sun.illuminance.is_finite() && sun.illuminance > 0.0

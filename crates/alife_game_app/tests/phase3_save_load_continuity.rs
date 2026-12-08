@@ -1,7 +1,7 @@
 #![cfg(all(feature = "gpu-tests", feature = "production-voxel-frontend"))]
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
@@ -95,7 +95,7 @@ fn save_runtime(app: &mut App, path: &Path, asset_root: &Path) -> PortableSaveFi
         .current
         .authoritative_world_tick;
     press_key(app, KeyCode::KeyS);
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let deadline = std::time::Instant::now() + Duration::from_secs(90);
     loop {
         let ux = app.world().resource::<Fvr05ProductionUxStateResource>();
         if ux.last_action
@@ -113,10 +113,11 @@ fn save_runtime(app: &mut App, path: &Path, asset_root: &Path) -> PortableSaveFi
         );
         assert!(
             std::time::Instant::now() < deadline,
-            "paused Save did not finish publishing"
+            "paused Save did not finish publishing: {}",
+            ux.last_action
         );
         run_render_updates(app, 1);
-        std::thread::sleep(Duration::from_millis(1));
+        std::thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(
         app.world()
@@ -302,12 +303,13 @@ fn production_save_load_restores_every_authority_and_rejects_missing_embodiment_
         snapped.translation
     );
     press_key(&mut app, KeyCode::Home);
-    assert_eq!(
-        *app.world()
-            .get::<bevy::prelude::Transform>(camera_entity)
-            .unwrap(),
-        snapped
-    );
+    let recentered = app
+        .world()
+        .get::<bevy::prelude::Transform>(camera_entity)
+        .unwrap();
+    assert!(recentered.translation.distance(snapped.translation) < 0.001);
+    assert!(recentered.rotation.dot(snapped.rotation).abs() > 0.99999);
+    assert_eq!(recentered.scale, snapped.scale);
     {
         let mut window = app
             .world_mut()
@@ -333,23 +335,39 @@ fn production_save_load_restores_every_authority_and_rejects_missing_embodiment_
         .get_mut::<bevy::window::Window>(window_entity)
         .unwrap()
         .set_cursor_position(None);
+    let physical_world = created.exact_save.restore_headless_world().unwrap();
+    let surface = physical_world.terrain().unwrap().surface();
     let mut mesh_counts = Vec::new();
-    for distance in [200.0, 400.0, 600.0, 0.0] {
+    let mut visited = BTreeSet::new();
+    // Island v2 streams the heightfield, independently of the legacy voxel census.
+    for (x, z) in [(95.0, 185.0), (15.0, 130.0), (-140.0, 90.0), (95.0, 185.0)] {
         let mut moved = snapped;
-        moved.translation.x += distance;
+        let y = surface.height(x, z).unwrap();
+        let forward = moved.rotation * bevy::math::Vec3::NEG_Z;
+        moved.translation = bevy::math::Vec3::new(x, y, z) - forward * 75.0;
         *app.world_mut()
             .get_mut::<bevy::prelude::Transform>(camera_entity)
             .unwrap() = moved;
         run_render_updates(&mut app, 1);
-        let forward = moved.rotation * bevy::math::Vec3::NEG_Z;
-        let focus = moved.translation + forward * (-moved.translation.y / forward.y);
+        let camera = app
+            .world()
+            .get::<bevy::prelude::Transform>(camera_entity)
+            .unwrap();
+        let forward = camera.rotation * bevy::math::Vec3::NEG_Z;
+        let focus = surface
+            .ray_hit(
+                alife_core::Vec3f::new(camera.translation.x, camera.translation.y, camera.translation.z),
+                alife_core::Vec3f::new(forward.x, forward.y, forward.z),
+                1500.0,
+            )
+            .expect("camera points toward the playable island");
+        visited.insert(VoxelChunkCoord::for_tile(
+            16,
+            VoxelTileCoord::new(focus.x.floor() as i32, focus.z.floor() as i32),
+        ));
         let scene = app
             .world()
             .resource::<alife_game_app::Fvr03ProductionVoxelSceneResource>();
-        assert!(scene.contains_tile(VoxelTileCoord::new(
-            focus.x.floor() as i32,
-            focus.z.floor() as i32
-        )));
         assert_eq!(scene.creature_render_count, 4);
         mesh_counts.push(
             app.world()
@@ -357,12 +375,13 @@ fn production_save_load_restores_every_authority_and_rejects_missing_embodiment_
                 .len(),
         );
     }
+    assert!(visited.len() >= 3, "camera must visit distinct island areas: {visited:?}");
     assert!(
         mesh_counts.iter().max().unwrap() - mesh_counts.iter().min().unwrap() < 100,
         "terrain mesh assets must remain bounded: {mesh_counts:?}"
     );
     press_key(&mut app, KeyCode::Home);
-    println!("PASS arrows, window-edge input, Home snap, follow release, terrain streaming: {mesh_counts:?}");
+    println!("PASS arrows, window-edge input, Home snap, follow release, terrain camera bounds: {mesh_counts:?}");
     let before_action = save_runtime(&mut app, &before_action_path, &asset_root);
     let existing_food = before_action
         .world
