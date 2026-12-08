@@ -1,10 +1,13 @@
 """Check the shipping skins and projected silhouettes at representative clip samples."""
 
+import subprocess
+import tempfile
+from pathlib import Path
+
 import numpy as np
+from build_hearthling_distance import HERE, attribute, open_glb
 from PIL import Image, ImageDraw
 from scipy.spatial.transform import Rotation, Slerp
-
-from build_hearthling_distance import HERE, attribute, open_glb
 
 
 def pose(doc, buf, action, t):
@@ -51,6 +54,7 @@ def pose(doc, buf, action, t):
     bones = np.array([transforms[i] for i in skin["joints"]]) @ ibm
     verts = []
     faces = []
+    cutouts = []
     offset = 0
     for p in doc["meshes"][0]["primitives"]:
         at = p["attributes"]
@@ -61,20 +65,69 @@ def pose(doc, buf, action, t):
         skinned = np.einsum("nijk,nk,ni->nj", bones[j], np.c_[v, np.ones(len(v))], w)
         assert np.isfinite(skinned).all()
         verts.append(skinned[:, :3])
-        faces.append(attribute(doc, buf, p["indices"]).reshape(-1, 3) + offset)
+        local_faces = attribute(doc, buf, p["indices"]).reshape(-1, 3)
+        mat = doc["materials"][p["material"]]
+        if mat.get("alphaMode") == "MASK":
+            image = doc["images"][
+                doc["textures"][
+                    mat["pbrMetallicRoughness"]["baseColorTexture"]["index"]
+                ]["source"]
+            ]
+            alpha = np.asarray(Image.open(HERE / image["uri"]).getchannel("A"))
+            cutouts.append(
+                (
+                    local_faces + offset,
+                    attribute(doc, buf, at["TEXCOORD_0"])[local_faces],
+                    alpha,
+                    mat["alphaCutoff"],
+                )
+            )
+        else:
+            faces.append(local_faces + offset)
         offset += len(v)
-    return np.concatenate(verts), np.concatenate(faces)
+    return np.concatenate(verts), np.concatenate(faces), cutouts
 
 
-def silhouette(v, faces, angle):
+def silhouette(v, faces, cutouts, angle):
     x = v[:, 0] * np.cos(angle) + v[:, 2] * np.sin(angle)
     y = v[:, 1] - 0.12 * (-v[:, 0] * np.sin(angle) + v[:, 2] * np.cos(angle))
-    xy = np.rint(np.c_[150 + x * 77, 227 - y * 77]).astype(int)
+    screen = np.c_[150 + x * 77, 227 - y * 77]
+    xy = np.rint(screen).astype(int)
     im = Image.new("1", (320, 270))
     draw = ImageDraw.Draw(im)
     for t in xy[faces].reshape(-1, 6).tolist():
         draw.polygon(t, fill=1)
-    return np.asarray(im)
+    mask = np.asarray(im).copy()
+    # Transparent space between hairs is background. Rasterize cutouts in
+    # screen space and interpolate UV at pixel centers through each triangle.
+    for indices, coords, alpha, cutoff in cutouts:
+        for tri, uv in zip(screen[indices], coords):
+            lo = np.maximum(np.floor(tri.min(0)).astype(int), 0)
+            hi = np.minimum(np.ceil(tri.max(0)).astype(int), [319, 269])
+            if np.any(lo > hi):
+                continue
+            yy, xx = np.mgrid[lo[1] : hi[1] + 1, lo[0] : hi[0] + 1]
+            a, b = tri[1:] - tri[0]
+            delta = a[0] * b[1] - a[1] * b[0]
+            if abs(delta) < 1.0e-8:
+                continue
+            px, py = xx + 0.5 - tri[0, 0], yy + 0.5 - tri[0, 1]
+            s, t = (px * b[1] - py * b[0]) / delta, (a[0] * py - a[1] * px) / delta
+            inside = (s >= 0) & (t >= 0) & (s + t <= 1)
+            tc = (
+                uv[0]
+                + s[inside, None] * (uv[1] - uv[0])
+                + t[inside, None] * (uv[2] - uv[0])
+            ) % 1
+            lit = (
+                alpha[
+                    (tc[:, 1] * alpha.shape[0]).astype(int),
+                    (tc[:, 0] * alpha.shape[1]).astype(int),
+                ]
+                >= 255 * cutoff
+            )
+            mask[yy[inside][lit], xx[inside][lit]] = True
+    return mask
 
 
 def verify():
@@ -88,6 +141,32 @@ def verify():
         )
     ]
     d, b = models[0]
+    from build_hearthling_hero import BASE, ROOT
+
+    with tempfile.TemporaryDirectory() as scratch:
+        source = Path(scratch) / "reference.glb"
+        path = (HERE / "hearthling.glb").relative_to(ROOT).as_posix()
+        source.write_bytes(
+            subprocess.check_output(["git", "show", f"{BASE}:{path}"], cwd=ROOT)
+        )
+        old, old_buf = open_glb(source)
+    assert old["nodes"] == d["nodes"] and old["scenes"] == d["scenes"]
+    old_skin, skin = old["skins"][0], d["skins"][0]
+    assert old_skin["joints"] == skin["joints"] and len(skin["joints"]) == 34
+    assert (
+        attribute(old, old_buf, old_skin["inverseBindMatrices"]).tobytes()
+        == attribute(d, b, skin["inverseBindMatrices"]).tobytes()
+    )
+    assert len(old["animations"]) == len(d["animations"]) == 3
+    for a, z in zip(old["animations"], d["animations"], strict=True):
+        assert a["name"] == z["name"] and a["channels"] == z["channels"]
+        for left, right in zip(a["samplers"], z["samplers"], strict=True):
+            assert left.get("interpolation") == right.get("interpolation")
+            for key in ("input", "output"):
+                assert (
+                    attribute(old, old_buf, left[key]).tobytes()
+                    == attribute(d, b, right[key]).tobytes()
+                )
     for child, buf in models[1:]:
         for key in ("nodes", "skins", "animations", "scenes"):
             assert d[key] == child[key], key
@@ -111,7 +190,7 @@ def verify():
             for n, buf in models[:3]
         ]
         for angle in (0, 0.59, 1.57):
-            masks = [silhouette(v, f, angle) for v, f in skinned]
+            masks = [silhouette(*parts, angle) for parts in skinned]
             iou = [
                 float((masks[0] & m).sum() / (masks[0] | m).sum()) for m in masks[1:]
             ]
@@ -140,7 +219,14 @@ def verify():
             texture = doc["materials"][variant["material"]]["pbrMetallicRoughness"][
                 "baseColorTexture"
             ]
-            assert doc["textures"][texture["index"]]["source"] == 1
+            assert (
+                len(doc["materials"]) == 12 and variant["material"] == p["material"] + 6
+            )
+            image = doc["images"][doc["textures"][texture["index"]]["source"]]["uri"]
+            cutout = doc["materials"][p["material"]].get("alphaMode") == "MASK"
+            assert image == (
+                "groom/guard-hairs.png" if cutout else "groom/elder-albedo.png"
+            )
 
 
 if __name__ == "__main__":

@@ -84,6 +84,27 @@ for path in surfaces + studies:
         entries[local_path] = entry
         data['entries'].append(entry)
     paths.append(path)
+hero = creatures / 'hearthling'
+template = entries[(hero / 'hearthling.glb').relative_to(ROOT).as_posix()]
+for path in [hero / 'hearthling.blend', hero / 'life-stages.json',
+             *sorted((hero / 'groom').glob('*')), *sorted(hero.glob('hearthling*.glb'))]:
+    local_path = path.relative_to(ROOT).as_posix()
+    entry = entries.get(local_path)
+    if entry is None:
+        entry = dict(template)
+        entry.update(asset_id='approved-hearthling-' + ('artist-mesh' if path.suffix == '.blend' else path.stem),
+                     local_path=local_path)
+        entries[local_path] = entry
+        data['entries'].append(entry)
+    study = path.suffix == '.jpg'
+    groom = path.parent.name == 'groom'
+    generator = ('build_hearthling_groom' if groom else 'render_hearthling_hero'
+                 if path.suffix in {'.blend', '.json'} else 'build_hearthling_hero')
+    entry.update(generator=dict(config_path=f'scripts/{generator}.py', date='2026-12-08', seed=path.stem,
+                                tool='Image 2 material study' if study else 'Hearthling sculpt and groom bake'),
+                 source='generated:image2-material-study' if study else 'generated:hearthling-fur-sculpt')
+    if path not in paths:
+        paths.append(path)
 for path in paths:
     local_path = path.relative_to(ROOT).as_posix()
     entry = entries[local_path]
