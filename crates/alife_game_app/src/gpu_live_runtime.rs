@@ -900,6 +900,7 @@ fn synchronize_residents_from_world(
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct AuthorityAdvanceTiming {
     world_advance_ns: u64,
+    ecology_ns: u64,
     resident_synchronize_ns: u64,
 }
 
@@ -911,10 +912,12 @@ fn advance_and_synchronize_authority(
     sleeping_body_contacts: &BTreeSet<u64>,
 ) -> Result<AuthorityAdvanceTiming, ScaffoldContractError> {
     let world_advance_started = Instant::now();
+    let mut ecology_ns = 0;
     let advanced_tick = world
-        .try_advance_tick_with_selected_body_contacts_in_staged_tick(
+        .advance_selected_body_contacts(
             body_events,
             sleeping_body_contacts,
+            Some(&mut ecology_ns),
         )?
         .outcome_tick;
     let world_advance_ns = elapsed_ns(world_advance_started);
@@ -925,6 +928,7 @@ fn advance_and_synchronize_authority(
     synchronize_residents_from_world(world, residents, tick_after)?;
     Ok(AuthorityAdvanceTiming {
         world_advance_ns,
+        ecology_ns,
         resident_synchronize_ns: elapsed_ns(resident_synchronize_started),
     })
 }
@@ -2897,6 +2901,10 @@ pub struct GpuLivePerformanceMetrics {
     pub preparation_sleep_phase_data_wall_ns: u64,
     pub preparation_sleep_replay_progress_wall_ns: u64,
     pub preparation_sleep_consolidation_wall_ns: u64,
+    pub perception_index_wall_ns: u64,
+    pub perception_visibility_wall_ns: u64,
+    pub candidate_enumeration_wall_ns: u64,
+    pub perception_terrain_vision_wall_ns: u64,
     pub preparation_grounded_perception_wall_ns: u64,
     pub preparation_episodic_retrieval_wall_ns: u64,
     pub preparation_baseline_recall_wall_ns: u64,
@@ -2942,6 +2950,7 @@ pub struct GpuLivePerformanceMetrics {
     pub topology_json_bytes: u64,
     pub state_reference_hash_wall_ns: u64,
     pub world_authority_advance_wall_ns: u64,
+    pub world_ecology_wall_ns: u64,
     pub resident_synchronize_wall_ns: u64,
     pub passive_observation_wall_ns: u64,
     pub population_reconcile_wall_ns: u64,
@@ -3073,6 +3082,10 @@ impl GpuLivePerformanceMetrics {
             preparation_sleep_consolidation_wall_ns: delta!(
                 preparation_sleep_consolidation_wall_ns
             ),
+            perception_index_wall_ns: delta!(perception_index_wall_ns),
+            perception_visibility_wall_ns: delta!(perception_visibility_wall_ns),
+            candidate_enumeration_wall_ns: delta!(candidate_enumeration_wall_ns),
+            perception_terrain_vision_wall_ns: delta!(perception_terrain_vision_wall_ns),
             preparation_grounded_perception_wall_ns: delta!(
                 preparation_grounded_perception_wall_ns
             ),
@@ -3126,6 +3139,7 @@ impl GpuLivePerformanceMetrics {
             topology_json_bytes: delta!(topology_json_bytes),
             state_reference_hash_wall_ns: delta!(state_reference_hash_wall_ns),
             world_authority_advance_wall_ns: delta!(world_authority_advance_wall_ns),
+            world_ecology_wall_ns: delta!(world_ecology_wall_ns),
             resident_synchronize_wall_ns: delta!(resident_synchronize_wall_ns),
             passive_observation_wall_ns: delta!(passive_observation_wall_ns),
             population_reconcile_wall_ns: delta!(population_reconcile_wall_ns),
@@ -4526,6 +4540,17 @@ fn apply_cognitive_work_cost(
     receipt: CognitiveWorkReceipt,
     policy: CognitiveWorkCostPolicy,
 ) -> Result<(), GameAppShellError> {
+    let record = record_with_cognitive_work_cost(world, organism_id, receipt, policy)?;
+    world.replace_organism_record_exact(record)?;
+    Ok(())
+}
+
+fn record_with_cognitive_work_cost(
+    world: &HeadlessWorld,
+    organism_id: OrganismId,
+    receipt: CognitiveWorkReceipt,
+    policy: CognitiveWorkCostPolicy,
+) -> Result<WorldOrganismRecord, GameAppShellError> {
     let mut record = world
         .organism_registry()
         .get(organism_id)
@@ -4536,8 +4561,7 @@ fn apply_cognitive_work_cost(
         .map_err(|error| GameAppShellError::InvalidProductionFrontend {
             message: error.to_string(),
         })?;
-    world.replace_organism_record_exact(record)?;
-    Ok(())
+    Ok(record)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4547,8 +4571,52 @@ enum WorldMutationRollback {
     EnclosingStagedTick,
 }
 
+enum MotorSealWorld<'a> {
+    Single(&'a mut HeadlessWorld),
+    Batch(alife_world::HeadlessMotorBatch<'a>),
+}
+
+impl std::ops::Deref for MotorSealWorld<'_> {
+    type Target = HeadlessWorld;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Single(world) => world,
+            Self::Batch(world) => world,
+        }
+    }
+}
+
+impl MotorSealWorld<'_> {
+    fn replace_record(
+        &mut self,
+        replacement: WorldOrganismRecord,
+    ) -> Result<(), ScaffoldContractError> {
+        match self {
+            Self::Single(world) => world.replace_organism_record_exact(replacement),
+            Self::Batch(world) => world.replace_organism_record_exact(replacement),
+        }
+    }
+}
+
+#[cfg(any(test, feature = "hot-weight-workbench"))]
 fn seal_prepared_selection_core(
     world: &mut HeadlessWorld,
+    residents: &mut BTreeMap<u64, ResidentCognition>,
+    sealed_patch_count: usize,
+    cognitive_work_cost_policy: CognitiveWorkCostPolicy,
+    schedule_sleep: bool,
+    rollback: WorldMutationRollback,
+    prepared: PreparedSealInput,
+) -> Result<SealedWorldSelection, GameAppShellError> {
+    seal_selection_in_world(
+        &mut MotorSealWorld::Single(world), residents, sealed_patch_count,
+        cognitive_work_cost_policy, schedule_sleep, rollback, prepared,
+    )
+}
+
+fn seal_selection_in_world(
+    world: &mut MotorSealWorld<'_>,
     residents: &mut BTreeMap<u64, ResidentCognition>,
     sealed_patch_count: usize,
     cognitive_work_cost_policy: CognitiveWorkCostPolicy,
@@ -4625,10 +4693,10 @@ fn seal_prepared_selection_core(
                 .map(|r| (entity, r.salience.novelty.raw()))
         })
         .collect::<Vec<_>>();
-    let motor_result = match rollback {
+    let motor_result = match (&mut *world, rollback) {
         #[cfg(test)]
-        WorldMutationRollback::Local => {
-            let before = world.clone();
+        (MotorSealWorld::Single(world), WorldMutationRollback::Local) => {
+            let before = (**world).clone();
             let result = world.apply_registered_motor_bundle_with_perceived_novelty_in_staged_tick(
                 &motor_bundle,
                 world_entity_id,
@@ -4637,11 +4705,11 @@ fn seal_prepared_selection_core(
                 &object_novelty,
             );
             if result.is_err() {
-                *world = before
+                **world = before
             }
             result
         }
-        WorldMutationRollback::EnclosingStagedTick => world
+        (MotorSealWorld::Single(world), WorldMutationRollback::EnclosingStagedTick) => world
             .apply_registered_motor_bundle_with_perceived_novelty_in_staged_tick(
                 &motor_bundle,
                 world_entity_id,
@@ -4649,6 +4717,13 @@ fn seal_prepared_selection_core(
                 frame.sensory().channels.novelty_signal.raw(),
                 &object_novelty,
             ),
+        (MotorSealWorld::Batch(world), _) => world.apply_with_perceived_novelty(
+            &motor_bundle,
+            world_entity_id,
+            &neural_emission,
+            frame.sensory().channels.novelty_signal.raw(),
+            &object_novelty,
+        ),
     };
     let motor_receipt = motor_result.map_err(|error| match error {
         alife_world::HeadlessMotorTransactionError::Contract(error) => {
@@ -4706,20 +4781,16 @@ fn seal_prepared_selection_core(
     resident.last_selected_motor_bundle = Some(motor_bundle.clone());
     resident.last_cognitive_work = cognitive_work;
     let combined_prediction_error = grounded_prediction_error;
-    apply_cognitive_work_cost(
+    let mut record = record_with_cognitive_work_cost(
         world,
         organism_id,
         cognitive_work,
         cognitive_work_cost_policy,
     )?;
+    world.replace_record(record.clone())?;
     // The outcome error becomes chemistry on the next biology transition.
     // Stage it before the measured receipt so its exact post-state remains
     // world-authoritative. The enclosing tick also rolls back this pulse.
-    let mut record = world
-        .organism_registry()
-        .get(organism_id)
-        .cloned()
-        .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
     record
         .stage_prediction_residual_pulse(
             sequence_id,
@@ -4730,7 +4801,7 @@ fn seal_prepared_selection_core(
         .map_err(|error| GameAppShellError::InvalidProductionFrontend {
             message: error.to_string(),
         })?;
-    world.replace_organism_record_exact(record)?;
+    world.replace_record(record)?;
     let biology_after = *world
         .organism_registry()
         .get(organism_id)
@@ -9075,26 +9146,37 @@ impl GpuLiveBrainRuntime {
 
         let seal_started = Instant::now();
         let mut sealed = Vec::with_capacity(prepared.len());
-        for selection in prepared {
-            match self.seal_prepared_selection(selection, rollback) {
-                Ok(selection) => sealed.push(selection),
-                Err(error) => {
-                    match rollback {
-                        #[cfg(test)]
-                        WorldMutationRollback::Local => {
-                            let first_unsealed = sealed.len();
-                            if !sealed.is_empty() {
-                                self.commit_sealed_batch(sealed)?;
-                            }
-                            self.discard_pending_transactions(&pending[first_unsealed..]);
-                        }
-                        WorldMutationRollback::EnclosingStagedTick => {
-                            self.discard_pending_transactions(&pending);
-                        }
+        let seal_result = (|| -> Result<(), GameAppShellError> {
+            let mut world = if prepared.len() > 1
+                && rollback == WorldMutationRollback::EnclosingStagedTick
+            {
+                MotorSealWorld::Batch(self.world.begin_registered_motor_batch()?)
+            } else {
+                MotorSealWorld::Single(&mut self.world)
+            };
+            for selection in prepared {
+                sealed.push(Self::seal_prepared_selection(
+                    &mut world, &mut self.residents, self.sealed_patch_count,
+                    self.cognitive_work_cost_policy, self.schedule_sleep, selection, rollback,
+                )?);
+            }
+            Ok(())
+        })();
+        if let Err(error) = seal_result {
+            match rollback {
+                #[cfg(test)]
+                WorldMutationRollback::Local => {
+                    let first_unsealed = sealed.len();
+                    if !sealed.is_empty() {
+                        self.commit_sealed_batch(sealed)?;
                     }
-                    return Err(error);
+                    self.discard_pending_transactions(&pending[first_unsealed..]);
+                }
+                WorldMutationRollback::EnclosingStagedTick => {
+                    self.discard_pending_transactions(&pending);
                 }
             }
+            return Err(error);
         }
         self.performance_metrics
             .seal_world_body_biochemistry_wall_ns = self
@@ -9269,7 +9351,11 @@ impl GpuLiveBrainRuntime {
     }
 
     fn seal_prepared_selection(
-        &mut self,
+        world: &mut MotorSealWorld<'_>,
+        residents: &mut BTreeMap<u64, ResidentCognition>,
+        sealed_patch_count: usize,
+        cognitive_work_cost_policy: CognitiveWorkCostPolicy,
+        schedule_sleep: bool,
         prepared: PreparedLiveSelection,
         rollback: WorldMutationRollback,
     ) -> Result<SealedLiveSelection, GameAppShellError> {
@@ -9296,12 +9382,12 @@ impl GpuLiveBrainRuntime {
             .cloned()
             .ok_or(ScaffoldContractError::MissingPhaseData)?;
         let social_recognition = memory_recall.recognized_social_emission();
-        let sealed = seal_prepared_selection_core(
-            &mut self.world,
-            &mut self.residents,
-            self.sealed_patch_count,
-            self.cognitive_work_cost_policy,
-            self.schedule_sleep,
+        let sealed = seal_selection_in_world(
+            world,
+            residents,
+            sealed_patch_count,
+            cognitive_work_cost_policy,
+            schedule_sleep,
             rollback,
             PreparedSealInput {
                 organism_id,

@@ -45,7 +45,10 @@ impl MaterialExtension for Wind {
 
 pub(super) fn install(app: &mut App) {
     app.add_plugins(MaterialPlugin::<FoliageMaterial>::default());
-    app.add_systems(Update, apply_wind.after(super::atmosphere::sync));
+    app.add_systems(
+        bevy::prelude::PostUpdate,
+        apply_wind.after(super::atmosphere::sync),
+    );
 }
 
 #[derive(Component)]

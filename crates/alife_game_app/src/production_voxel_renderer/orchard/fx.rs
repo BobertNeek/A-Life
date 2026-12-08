@@ -191,8 +191,12 @@ pub(in crate::production_voxel_renderer) fn frame_hand_focus(
     surface: Res<creature_grounding::RenderedTerrainSurface>,
     scene: Res<Fvr03ProductionVoxelSceneResource>,
     runtime: Option<NonSend<ProductionGpuBrainRuntimeResource>>,
+    committed_climate: Option<Res<crate::bevy_shell::LastCommittedIslandClimate>>,
     mut camera: Query<(&Fvr03ProductionVoxelCamera, &mut Transform, &mut Projection)>,
 ) {
+    if runtime.is_none() && committed_climate.is_some() {
+        return;
+    }
     let new_target = dock.hand_focus.take();
     let wheel = scroll.read().count() > 0;
     if let Some(tile) = new_target {

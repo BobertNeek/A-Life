@@ -4,6 +4,7 @@ mod foliage;
 pub(super) mod materials;
 mod nursery;
 pub(super) mod sanctuary_render;
+mod terrain_layers;
 pub(super) mod water_surface;
 use super::*;
 use bevy::{
@@ -332,13 +333,16 @@ pub(super) fn start(world: &mut World) {
 fn register_water(
     ready: On<bevy::scene::SceneInstanceReady>,
     children: Query<&Children>,
-    geometry: Query<&Mesh3d>,
+    geometry: Query<(&Mesh3d, &MeshMaterial3d<StandardMaterial>)>,
     parents: Query<&ChildOf>,
     names: Query<&Name>,
     transforms: bevy::transform::helper::TransformHelper,
     meshes: Res<Assets<Mesh>>,
     island: Res<IslandAssets>,
     materials: Res<materials::IslandMaterials>,
+    art_materials: Res<Assets<StandardMaterial>>,
+    mut waters: ResMut<Assets<materials::Water>>,
+    mut images: ResMut<Assets<Image>>,
     mut commands: Commands,
 ) {
     let mut water = water_surface::BakedWater::new(&island.surface);
@@ -346,7 +350,7 @@ fn register_water(
         commands
             .entity(entity)
             .insert((NotShadowCaster, bevy::picking::Pickable::IGNORE));
-        if let (Ok(handle), Ok(pose)) = (
+        if let (Ok((handle, art_material)), Ok(pose)) = (
             geometry.get(entity),
             transforms.compute_global_transform(entity),
         ) {
@@ -358,12 +362,21 @@ fn register_water(
                         .get(parent.parent())
                         .is_ok_and(|name| name.contains("Mist_Falls"))
                 });
+            let material = materials.freshwater(waterfall);
             commands
                 .entity(entity)
                 .remove::<MeshMaterial3d<StandardMaterial>>()
-                .insert(MeshMaterial3d(materials.freshwater(waterfall)));
+                .insert(MeshMaterial3d(material.clone()));
             if let Some(mesh) = meshes.get(&handle.0) {
                 water.mesh(mesh, &pose);
+                if let Some(material) = waters.get_mut(&material) {
+                    let edge = waterfall
+                        .then(|| water_surface::feathered_waterfall_edges(mesh))
+                        .flatten().map(|image| images.add(image));
+                    let detail = art_materials.get(art_material)
+                        .and_then(|art| art.normal_map_texture.clone());
+                    material.bind_surface_detail(edge, detail);
+                }
             }
         }
     }
@@ -526,7 +539,7 @@ pub(super) fn update(
     mut chunks: Query<
         (
             &mut Mesh3d,
-            &mut MeshMaterial3d<StandardMaterial>,
+            Option<&mut MeshMaterial3d<StandardMaterial>>,
             &mut TerrainLod,
             Entity,
             Has<NotShadowCaster>,
@@ -733,7 +746,7 @@ pub(super) fn update(
             }
         }
     }
-    for (mut mesh, mut material, mut lod, entity, no_shadow) in &mut chunks {
+    for (mut mesh, material, mut lod, entity, no_shadow) in &mut chunks {
         let distance = Vec2::new(lod.center.x - focus.x, lod.center.z - focus.z).length();
         if assets.v2 {
             let offset = (lod.center.xz() - focus.xz()).abs();
@@ -761,8 +774,10 @@ pub(super) fn update(
         };
         if target != lod.current {
             mesh.0 = lod.meshes[target].clone();
-            if material.0 != lod.materials[target] {
-                material.0 = lod.materials[target].clone();
+            if let Some(mut material) = material {
+                if material.0 != lod.materials[target] {
+                    material.0 = lod.materials[target].clone();
+                }
             }
             lod.current = target;
         }

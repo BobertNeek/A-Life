@@ -3,12 +3,12 @@ use super::*;
 use bevy::{
     core_pipeline::core_3d::{AlphaMask3d, Opaque3d, Transparent3d},
     render::{
-        Extract, ExtractSchedule, Render, RenderApp, RenderSystems,
         render_phase::{
             BinnedPhaseItem, BinnedRenderPhase, ViewBinnedRenderPhases, ViewSortedRenderPhases,
         },
         renderer::RenderAdapterInfo,
         view::window::ExtractedWindows,
+        Extract, ExtractSchedule, Render, RenderApp, RenderSystems,
     },
 };
 use std::time::Instant;
@@ -35,6 +35,10 @@ pub(super) fn install(app: &mut App) {
                 residents: 0,
                 authority_error: None,
                 previous: None,
+                #[cfg(feature = "gpu-runtime")]
+                profile: Default::default(),
+                #[cfg(feature = "gpu-runtime")]
+                baseline: Default::default(),
                 frames: Vec::new(),
                 finished: false,
             })
@@ -52,6 +56,10 @@ struct Recording {
     residents: usize,
     authority_error: Option<String>,
     previous: Option<Instant>,
+    #[cfg(feature = "gpu-runtime")]
+    profile: crate::bevy_shell::ProductionTickProfile,
+    #[cfg(feature = "gpu-runtime")]
+    baseline: crate::bevy_shell::ProductionTickProfile,
     frames: Vec<Frame>,
     finished: bool,
 }
@@ -70,8 +78,15 @@ fn extract_tick(
     #[cfg(feature = "gpu-runtime")] authority: Extract<
         Option<Res<ProductionGpuBrainAuthorityResource>>,
     >,
+    #[cfg(feature = "gpu-runtime")] profile: Extract<
+        Option<Res<crate::bevy_shell::ProductionTickProfile>>,
+    >,
     mut recording: ResMut<Recording>,
 ) {
+    #[cfg(feature = "gpu-runtime")]
+    if let Some(profile) = profile.as_ref() {
+        recording.profile = **profile;
+    }
     if let Some(frame) = frame.as_ref() {
         recording.tick = frame.current.authoritative_world_tick.raw();
         if recording.residents == 0 {
@@ -120,6 +135,10 @@ fn sample(
     let now = Instant::now();
     let Some(previous) = recording.previous.replace(now) else {
         recording.start_tick = recording.tick;
+        #[cfg(feature = "gpu-runtime")]
+        {
+            recording.baseline = recording.profile;
+        }
         return;
     };
     let (mut draws, mut instances) = (0, 0);
@@ -164,6 +183,31 @@ fn sample(
         "main_3d_mesh_instances_mean": recording.frames.iter().map(|row| row.instances).sum::<usize>() as f64 / count as f64,
         "frames": recording.frames,
     });
+    #[cfg(feature = "gpu-runtime")]
+    let evidence = {
+        let mut evidence = evidence;
+        evidence["runtime_stages"] = serde_json::json!(recording
+            .profile
+            .runtime
+            .delta_from(recording.baseline.runtime));
+        evidence["presentation_publication_ns"] = serde_json::json!(recording
+            .profile
+            .publication_ns
+            .saturating_sub(recording.baseline.publication_ns));
+        evidence["worker_committed_ticks"] = serde_json::json!(recording
+            .profile
+            .worker_ticks
+            .saturating_sub(recording.baseline.worker_ticks));
+        evidence["neural_gpu_timestamp_samples"] =
+            serde_json::json!(recording.profile.gpu_samples - recording.baseline.gpu_samples);
+        evidence["neural_gpu_inference_ns"] = serde_json::json!(
+            recording.profile.gpu_inference_ns - recording.baseline.gpu_inference_ns
+        );
+        evidence["neural_gpu_plasticity_ns"] = serde_json::json!(
+            recording.profile.gpu_plasticity_ns - recording.baseline.gpu_plasticity_ns
+        );
+        evidence
+    };
     if let Err(error) = fs::write(&recording.path, evidence.to_string()) {
         eprintln!("Renderer benchmark write failed: {error}");
     }

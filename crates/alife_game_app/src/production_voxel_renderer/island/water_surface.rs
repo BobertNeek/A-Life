@@ -98,6 +98,71 @@ impl BakedWater {
     }
 }
 
+/// Sample the projected ribbon edges in artist-authored UV space. The inset
+/// envelope spans several heightfield cells, so a stepped boundary falls
+/// outside the visible sheet while the water remains inside its baked mesh.
+pub(super) fn feathered_waterfall_edges(mesh: &Mesh) -> Option<Image> {
+    use bevy::image::ImageSampler;
+    use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+
+    const ROWS: usize = 256;
+    const INSET_ROWS: usize = 5;
+    let VertexAttributeValues::Float32x2(uv) = mesh.attribute(Mesh::ATTRIBUTE_UV_0)? else {
+        return None;
+    };
+    let indices: Vec<_> = mesh
+        .indices()
+        .map_or_else(|| (0..uv.len()).collect(), |indices| indices.iter().collect());
+    let mut outline = [(1.0_f32, 0.0_f32); ROWS];
+    for face in indices.chunks_exact(3) {
+        let [a, b, c] = [uv[face[0]], uv[face[1]], uv[face[2]]];
+        for ([ax, ay], [bx, by]) in [(a, b), (b, c), (c, a)] {
+            let dy = by - ay;
+            if dy.abs() < 1e-6 {
+                continue;
+            }
+            let first = ((ay.min(by) * ROWS as f32 - 0.5).ceil() as usize).min(ROWS);
+            let end = ((ay.max(by) * ROWS as f32 + 0.5).ceil() as usize).min(ROWS);
+            for (row, (lower, upper)) in outline.iter_mut().enumerate().take(end).skip(first) {
+                let t = ((row as f32 + 0.5) / ROWS as f32 - ay) / dy;
+                if (0.0..=1.0).contains(&t) {
+                    let x = ax + (bx - ax) * t;
+                    *lower = lower.min(x);
+                    *upper = upper.max(x);
+                }
+            }
+        }
+    }
+    let mut inset = outline;
+    for (row, borders) in inset.iter_mut().enumerate() {
+        let start = row.saturating_sub(INSET_ROWS);
+        let end = (row + INSET_ROWS + 1).min(ROWS);
+        for &(low, high) in &outline[start..end] {
+            borders.0 = borders.0.max(low);
+            borders.1 = borders.1.min(high);
+        }
+    }
+    let bytes = inset.iter().enumerate().flat_map(|(row, &(low, high))| {
+        let left = inset[row.saturating_sub(2)];
+        let right = inset[(row + 2).min(ROWS - 1)];
+        let smooth_low = ((low * 2.0 + left.0 + right.0) * 0.25).max(outline[row].0);
+        let smooth_high = ((high * 2.0 + left.1 + right.1) * 0.25).min(outline[row].1);
+        let pack = |x: f32| ((x.clamp(0.0, 1.0) * 65535.0).round() as u16).to_be_bytes();
+        let [lo_h, lo_l] = pack(smooth_low);
+        let [hi_h, hi_l] = pack(smooth_high);
+        [lo_h, lo_l, hi_h, hi_l]
+    }).collect();
+    let mut image = Image::new(
+        Extent3d { width: 1, height: ROWS as u32, depth_or_array_layers: 1 },
+        TextureDimension::D2,
+        bytes,
+        TextureFormat::Rgba8Unorm,
+        RenderAssetUsages::RENDER_WORLD,
+    );
+    image.sampler = ImageSampler::linear();
+    Some(image)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

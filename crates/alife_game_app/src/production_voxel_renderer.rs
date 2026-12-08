@@ -2043,13 +2043,33 @@ pub fn spawn_fvr03_production_voxel_scene(
     toy_play::install(app);
     #[cfg(feature = "gpu-runtime")]
     app.init_resource::<field_signs::Trail>();
+    // Interpolate camera and weather presentation on render frames between
+    // commits, using the last published creature poses and weather.
+    app.add_systems(
+        bevy::prelude::PostUpdate,
+        (
+            camera_navigation::pan_camera
+                .run_if(orchard::ordinary_hand)
+                .run_if(menu::world_input_allowed)
+                .run_if(care_dock::world_input_allowed),
+            sync_fvr04_camera_follow,
+            menu::island_map::glide,
+            island::constrain_camera,
+            island::update,
+            island::atmosphere::sync,
+            god_hand::animate,
+            parchment::sync_tooltips,
+        )
+            .chain()
+            .before(bevy::transform::TransformSystems::Propagate)
+            .before(bevy::ui::UiSystems::Layout),
+    );
     #[cfg(feature = "gpu-runtime")]
     app.add_systems(
-        Update,
+        bevy::prelude::PostUpdate,
         orchard::fx::frame_hand_focus
             .after(sync_fvr04_camera_follow)
-            .before(island::constrain_camera)
-            .in_set(ProductionVoxelPresentationSet::RootReaders),
+            .before(island::constrain_camera),
     );
     #[cfg(feature = "gpu-runtime")]
     app.add_systems(
@@ -2067,9 +2087,7 @@ pub fn spawn_fvr03_production_voxel_scene(
     #[cfg(feature = "gpu-runtime")]
     app.add_systems(
         Update,
-        island_feedback::sync
-            .after(god_hand::animate)
-            .in_set(ProductionVoxelPresentationSet::RootReaders),
+        island_feedback::sync.in_set(ProductionVoxelPresentationSet::RootReaders),
     );
     landmarks::install(app);
     groundlight::install(app);
@@ -2104,14 +2122,6 @@ pub fn spawn_fvr03_production_voxel_scene(
                 .after(menu::handle_input)
                 .run_if(menu::world_input_allowed)
                 .run_if(status_hud::navigation_input_allowed),
-            camera_navigation::pan_camera
-                .run_if(orchard::ordinary_hand)
-                .after(handle_fvr03_camera_mode_input)
-                .after(handle_fvr04_camera_follow_input)
-                .before(handle_fvr05_production_ux_input)
-                .after(menu::handle_input)
-                .run_if(menu::world_input_allowed)
-                .run_if(care_dock::world_input_allowed),
             handle_pause_on_focus_loss
                 .before(handle_fvr05_production_ux_input)
                 .before(menu::handle_input),
@@ -2136,16 +2146,10 @@ pub fn spawn_fvr03_production_voxel_scene(
         Update,
         (
             god_hand::highlight,
-            god_hand::animate.after(island::constrain_camera),
-            live_sleep_feedback::sync.after(god_hand::animate),
-            live_care_feedback::sync.after(god_hand::animate),
+            live_sleep_feedback::sync,
+            live_care_feedback::sync,
             sync_fvr11_creature_contact_shadows,
-            sync_fvr04_camera_follow,
-            menu::island_map::glide.after(sync_fvr04_camera_follow),
-            island::constrain_camera.after(menu::island_map::glide),
-            island::update.after(island::constrain_camera),
-            island::atmosphere::sync.after(island::update),
-            island::sanctuary_render::update.after(island::update),
+            island::sanctuary_render::update,
             sync_fvr04_creature_label,
             sync_fvr05_panel_visibility,
             sync_fvr05_overlay_visibility,
@@ -2163,7 +2167,6 @@ pub fn spawn_fvr03_production_voxel_scene(
             sync_v0_player_control_strip,
             care_dock::sync,
             status_hud::sync,
-            parchment::sync_tooltips,
         )
             .chain()
             .in_set(ProductionVoxelPresentationSet::RootReaders),
@@ -6327,7 +6330,7 @@ fn duration_summary(samples: &[u64]) -> serde_json::Value {
 }
 
 #[cfg(feature = "gpu-runtime")]
-fn gpu_timestamp_ns(ticks: u64, period_ns_q24: u64) -> u64 {
+pub(crate) fn gpu_timestamp_ns(ticks: u64, period_ns_q24: u64) -> u64 {
     let scaled = u128::from(ticks).saturating_mul(u128::from(period_ns_q24));
     u64::try_from(scaled >> 24).unwrap_or(u64::MAX)
 }

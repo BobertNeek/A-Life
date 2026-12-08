@@ -124,11 +124,12 @@ pub(super) fn smooth(low: f32, high: f32, value: f32) -> f32 {
 pub(in crate::production_voxel_renderer) fn world_climate(world: &World) -> Option<IslandClimate> {
     #[cfg(feature = "gpu-runtime")]
     {
-        world
-            .get_non_send_resource::<ProductionGpuBrainRuntimeResource>()?
-            .runtime
-            .world()
-            .island_climate()
+        match world.get_non_send_resource::<ProductionGpuBrainRuntimeResource>() {
+            Some(runtime) => runtime.runtime.world().island_climate(),
+            None => world
+                .get_resource::<crate::bevy_shell::LastCommittedIslandClimate>()
+                .and_then(|climate| climate.0),
+        }
     }
     #[cfg(not(feature = "gpu-runtime"))]
     {

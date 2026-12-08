@@ -30,7 +30,11 @@ pub(in crate::production_voxel_renderer) fn install(app: &mut App) {
         MaterialPlugin::<Water>::default(),
     ));
     foliage::install(app);
-    app.add_systems(Update, update_glow.after(super::atmosphere::sync));
+    terrain_layers::install(app);
+    app.add_systems(
+        bevy::prelude::PostUpdate,
+        update_glow.after(super::atmosphere::sync),
+    );
     let shader = app
         .world()
         .resource::<AssetServer>()
@@ -75,6 +79,14 @@ pub(super) struct Water {
     #[texture(3)]
     #[sampler(4)]
     heights: Handle<Image>,
+    #[texture(5)]
+    #[sampler(6)]
+    edge: Option<Handle<Image>>,
+    #[texture(7)]
+    #[sampler(8)]
+    detail: Option<Handle<Image>>,
+    #[uniform(9)]
+    has_detail: u32,
 }
 
 impl Material for Water {
@@ -106,7 +118,6 @@ pub(super) struct IslandMaterials {
 
 struct Emission {
     material: &'static str,
-    color: [f32; 3],
     daylight: f32,
     evening: f32,
 }
@@ -117,15 +128,13 @@ const GLOW_ART: &[(&str, &[Emission])] = &[
         &[
             Emission {
                 material: "HearthFlame",
-                color: [1., 0.67, 0.35],
-                daylight: 2.1,
-                evening: 5.1,
+                daylight: 0.60,
+                evening: 1.12,
             },
             Emission {
                 material: "Cinder",
-                color: [1., 0.44, 0.13],
-                daylight: 1.,
-                evening: 2.6,
+                daylight: 0.40,
+                evening: 1.,
             },
         ],
     ),
@@ -134,15 +143,13 @@ const GLOW_ART: &[(&str, &[Emission])] = &[
         &[
             Emission {
                 material: "LavaCore",
-                color: [1., 0.085, 0.002],
-                daylight: 3.1,
-                evening: 5.0,
+                daylight: 0.83,
+                evening: 1.,
             },
             Emission {
                 material: "LiveCoals",
-                color: [0.97, 0.036, 0.001],
-                daylight: 2.1,
-                evening: 3.3,
+                daylight: 0.75,
+                evening: 1.,
             },
         ],
     ),
@@ -150,27 +157,24 @@ const GLOW_ART: &[(&str, &[Emission])] = &[
         "props/camp_lantern",
         &[Emission {
             material: "AmberGlass",
-            color: [0.94, 0.30, 0.035],
-            daylight: 0.47,
-            evening: 5.9,
+            daylight: 0.12,
+            evening: 1.3,
         }],
     ),
     (
         "props/egg_incubator_cradle",
         &[Emission {
             material: "AmberGlass",
-            color: [0.94, 0.30, 0.035],
-            daylight: 1.45,
-            evening: 3.7,
+            daylight: 0.55,
+            evening: 1.2,
         }],
     ),
     (
         "props/lantern_pear",
         &[Emission {
             material: "OrchardPear",
-            color: [0.42, 0.16, 0.012],
             daylight: 1.,
-            evening: 3.8,
+            evening: 1.37,
         }],
     ),
 ];
@@ -178,6 +182,14 @@ const GLOW_ART: &[(&str, &[Emission])] = &[
 impl IslandMaterials {
     pub(super) fn freshwater(&self, waterfall: bool) -> Handle<Water> {
         self.waters[1 + usize::from(waterfall)].clone()
+    }
+}
+
+impl Water {
+    pub(super) fn bind_surface_detail(&mut self, edge: Option<Handle<Image>>, detail: Option<Handle<Image>>) {
+        self.edge = edge;
+        self.has_detail = u32::from(detail.is_some());
+        self.detail = detail;
     }
 }
 
@@ -204,6 +216,9 @@ pub(super) fn spawn(
             heights: heights.clone(),
             bounds,
             kind: kind as u32,
+            edge: None,
+            detail: None,
+            has_detail: 0,
         })
     });
     let sky = world
@@ -338,6 +353,7 @@ fn update_glow(
     island: Option<Res<IslandMaterials>>,
     gltfs: Option<Res<Assets<Gltf>>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut authored: Local<BTreeMap<AssetId<StandardMaterial>, LinearRgba>>,
 ) {
     let (Some(island), Some(gltfs)) = (island, gltfs) else {
         return;
@@ -355,8 +371,13 @@ fn update_glow(
                 continue;
             };
             let intensity = recipe.daylight + dark * (recipe.evening - recipe.daylight);
-            let [red, green, blue] = recipe.color.map(|channel| channel * intensity);
-            let glow = LinearRgba::rgb(red, green, blue);
+            let Some(material) = materials.get(id) else { continue; };
+            let original = authored.entry(id.id()).or_insert(material.emissive);
+            let glow = LinearRgba::rgb(
+                original.red * intensity,
+                original.green * intensity,
+                original.blue * intensity,
+            );
             if materials
                 .get(id)
                 .is_some_and(|material| material.emissive != glow)

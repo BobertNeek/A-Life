@@ -1,4 +1,4 @@
-//! Immutable per-owner CPU preparation, bounded to one scoped child and its caller.
+//! Immutable per-owner CPU preparation with deterministic ordered collection.
 use super::*;
 use alife_gpu_backend::{GpuBrainSlot, GpuClosedLoopError};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -51,11 +51,14 @@ pub(super) struct CpuPreparationOutcome {
 // Hints are captured serially into each owned draft before a worker sees it.
 // No worker may request, poll or consume a hint, including serial spawn fallback.
 pub(super) fn preparation_worker_count(rows: usize, available: usize) -> usize {
-    if rows >= 8 && available >= 2 {
+    let budget = if rows >= 32 {
+        4
+    } else if rows >= 8 {
         2
     } else {
         1
-    }
+    };
+    available.clamp(1, budget)
 }
 
 pub(super) fn upload_error(error: GpuClosedLoopError) -> ScaffoldContractError {
@@ -215,38 +218,51 @@ fn prepare_cpu_rows_inner(
             return Ok(compute(jobs, 0));
         }
         thread::scope(|scope| {
-            let split = jobs.len().div_ceil(2);
-            let (left, right) = jobs.split_at(split);
+            let grain = jobs.len().div_ceil(workers);
+            let mut chunks = jobs.chunks(grain);
+            let first = chunks.next().expect("nonempty jobs");
             #[cfg(test)]
             let forced_spawn_failure = faults.spawn_failure;
             #[cfg(not(test))]
             let forced_spawn_failure = false;
-            let child = if forced_spawn_failure {
-                Err(std::io::Error::other(
-                    "injected CPU preparation spawn failure",
-                ))
-            } else {
-                thread::Builder::new()
-                    .name("alife-cpu-preparation".into())
-                    .spawn_scoped(scope, move || {
-                        catch_unwind(AssertUnwindSafe(|| compute(right, split)))
-                    })
-            };
-            match child {
-                Err(_) => Ok(compute(jobs, 0)),
-                Ok(child) => {
-                    let left = catch_unwind(AssertUnwindSafe(|| compute(left, 0)));
-                    // Always join, including a panic on the calling thread.
-                    let right = child
-                        .join()
-                        .map_err(|_| ScaffoldContractError::InvalidDecisionEvidence)?
-                        .map_err(|_| ScaffoldContractError::InvalidDecisionEvidence)?;
-                    let mut output =
-                        left.map_err(|_| ScaffoldContractError::InvalidDecisionEvidence)?;
-                    output.extend(right);
-                    Ok(output)
+            if forced_spawn_failure {
+                return Ok(compute(jobs, 0));
+            }
+            let children: Vec<_> = chunks
+                .enumerate()
+                .map(|(i, chunk)| {
+                    let offset = (i + 1) * grain;
+                    let child = thread::Builder::new()
+                        .name("alife-cpu-preparation".into())
+                        .spawn_scoped(scope, move || {
+                            catch_unwind(AssertUnwindSafe(|| compute(chunk, offset)))
+                        })
+                        .ok();
+                    (child, chunk, offset)
+                })
+                .collect();
+            let mut output = catch_unwind(AssertUnwindSafe(|| compute(first, 0)));
+            // Join all started jobs even if a different chunk fails. Preserve
+            // roster order in the returned vector regardless of completion order.
+            let mut child_failed = false;
+            for (child, chunk, offset) in children {
+                let result = match child {
+                    Some(child) => child.join(),
+                    None => Ok(catch_unwind(AssertUnwindSafe(|| compute(chunk, offset)))),
+                };
+                match result {
+                    Ok(Ok(rows)) => {
+                        if let Ok(output) = &mut output {
+                            output.extend(rows);
+                        }
+                    }
+                    Ok(Err(_)) | Err(_) => child_failed = true,
                 }
             }
+            if child_failed {
+                return Err(ScaffoldContractError::InvalidDecisionEvidence);
+            }
+            output.map_err(|_| ScaffoldContractError::InvalidDecisionEvidence)
         })
     }))
     .map_err(|_| ScaffoldContractError::InvalidDecisionEvidence)?

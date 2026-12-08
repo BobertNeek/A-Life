@@ -6,6 +6,11 @@
 @group(#{MATERIAL_BIND_GROUP}) @binding(2) var<uniform> kind: u32;
 @group(#{MATERIAL_BIND_GROUP}) @binding(3) var heights: texture_2d<f32>;
 @group(#{MATERIAL_BIND_GROUP}) @binding(4) var heights_sampler: sampler;
+@group(#{MATERIAL_BIND_GROUP}) @binding(5) var edge_envelope: texture_2d<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(6) var edge_sampler: sampler;
+@group(#{MATERIAL_BIND_GROUP}) @binding(7) var surface_detail: texture_2d<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(8) var detail_sampler: sampler;
+@group(#{MATERIAL_BIND_GROUP}) @binding(9) var<uniform> has_detail: u32;
 
 @fragment
 fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
@@ -35,9 +40,24 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let b = dot(downstream, vec2(-3.2, 5.8)) - t * 1.3
         - broken_front * 2.6 + sin(dot(xy, vec2(0.4, 0.39)) - t * 0.72);
     let ripple_range = 1.0 - smoothstep(18.0, 138.0, distance);
-    let ripples = (vec2(0.83, 0.55) * sin(a) * (1.0 - smoothstep(0.9, 3.1, fwidth(a)))
+    var ripples = (vec2(0.83, 0.55) * sin(a) * (1.0 - smoothstep(0.9, 3.1, fwidth(a)))
         + vec2(-0.49, 0.87) * sin(b) * (1.0 - smoothstep(0.9, 3.1, fwidth(b))))
         * ripple_range * (0.034 + light.weather.z * 0.040);
+    if has_detail != 0u {
+        let uv = downstream * 0.46;
+        let veins = textureSample(surface_detail, detail_sampler, uv).rg * 2.0 - 1.0;
+        ripples += veins * ripple_range * 0.046;
+    }
+    var coverage = 1.0;
+#ifdef VERTEX_UVS_A
+    if waterfall {
+        let bounds_uv = textureSample(edge_envelope, edge_sampler, vec2(0.5, in.uv.y)) * 255.0;
+        let lower = dot(bounds_uv.rg, vec2(256.0, 1.0)) / 65535.0;
+        let upper = dot(bounds_uv.ba, vec2(256.0, 1.0)) / 65535.0;
+        let clearance = min(in.uv.x - lower, upper - in.uv.x);
+        coverage = smoothstep(0.001, 0.026, clearance);
+    }
+#endif
     var normal = vec3(0.0, 1.0, 0.0);
 #ifdef VERTEX_NORMALS
     if waterfall {
@@ -48,7 +68,7 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     normal = normalize(normal + vec3(ripples.x, 0.0, ripples.y) * (1.0 - cascade * 0.72));
     let facing = clamp(dot(normal, eye), 0.0, 1.0);
     let reflected = reflect(-eye, normal);
-    let fresnel = 0.025 + 0.90 * pow(1.0 - facing, 4.4);
+    let fresnel = 0.027 + 0.89 * pow(1.0 - facing, mix(4.4, 3.1, river));
     let day = light.weather.x;
     let deep = mix(vec3(0.005, 0.022, 0.057), vec3(0.012, 0.111, 0.158), day);
     let shallow = mix(vec3(0.021, 0.061, 0.075), vec3(0.19, 0.33, 0.23), day);
@@ -59,8 +79,9 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let shore = (1.0 - smoothstep(0.13, 0.95 + 0.23 * broken_front, depth))
         * smoothstep(0.40, 0.74, sky_noise(xy * 1.29 - vec2(0.23, current * 0.25) * t));
     let plume = vec2(at.x * 1.41 + at.y * 0.88, at.z * 0.73 + at.y * 1.39 + t * 2.6);
-    let aeration = smoothstep(0.30, 0.70, sky_noise(plume) * 0.65 + sky_noise(plume * 2.34) * 0.35);
-    let foam = max(shore * 0.45, cascade * (0.20 + aeration * 0.74));
+    let flow_ribbons = vec2(plume.x * 2.8, plume.y * 0.41);
+    let aeration = smoothstep(0.30, 0.70, sky_noise(flow_ribbons) * 0.67 + sky_noise(plume * 2.34) * 0.33);
+    let foam = max(shore * mix(0.43, 0.68, river), cascade * (0.18 + aeration * 0.77)) * coverage;
     let whitewater = mix(vec3(0.16, 0.23, 0.39), vec3(0.69, 0.84, 0.79), day);
     let star_reflection = sky_stars(light, reflected) * ripple_range * 0.38;
     var color = mix(water, sky_gradient(light, reflected) + star_reflection, fresnel)
@@ -70,5 +91,5 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     color = mix(color, light.horizon.rgb * 0.78, aerial);
     let clarity = mix(0.30, 0.96, 1.0 - exp(-depth * 0.94));
     let opacity = max(foam, mix(clarity, 0.97, fresnel));
-    return vec4(color, select(max(opacity, cascade * 0.93), 1.0, ocean));
+    return vec4(color, select(max(opacity, cascade * 0.93) * coverage, 1.0, ocean));
 }

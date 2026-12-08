@@ -2124,9 +2124,22 @@ impl GroundedTeacherActor {
     }
 }
 
-/// Opaque, immutable lookup built once for one same-snapshot perception batch.
-/// It contains world IDs and conservative physical bounds; semantic
-/// observations are still assembled by the canonical world sensing paths.
+/// Wall times of the existing indexed observation and candidate stages.
+#[derive(Default)]
+pub struct HeadlessPerceptionTiming {
+    pub visibility_ns: u64,
+    pub candidates_ns: u64,
+    pub terrain_vision_ns: u64,
+}
+
+impl HeadlessPerceptionTiming {
+    fn add(total: &mut u64, started: std::time::Instant) {
+        *total = total.saturating_add(u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX));
+    }
+}
+
+/// Immutable lookup built once for one same-snapshot perception batch.
+/// Canonical world sensing assembles the observations from these physical bounds.
 #[derive(Debug, Clone)]
 pub struct HeadlessPerceptionBatchIndex {
     world_seed: u64,
@@ -2138,6 +2151,41 @@ pub struct HeadlessPerceptionBatchIndex {
     max_contact_radius: f32,
     carried_entities: BTreeMap<u64, Vec<u64>>,
     nonvisual_requires_full_scan: bool,
+}
+
+/// Holds a validated cohort for the ordered motor portion of one staged tick.
+/// Its mutation methods preserve organism-to-entity bindings. The caller owns rollback.
+#[doc(hidden)]
+pub struct HeadlessMotorBatch<'a>(&'a mut HeadlessWorld);
+
+impl std::ops::Deref for HeadlessMotorBatch<'_> {
+    type Target = HeadlessWorld;
+
+    fn deref(&self) -> &Self::Target {
+        self.0
+    }
+}
+
+impl HeadlessMotorBatch<'_> {
+    pub fn apply_with_perceived_novelty(
+        &mut self,
+        bundle: &MotorCommandBundle,
+        entity: WorldEntityId,
+        neural: &NeuralEmissionFrame,
+        novelty: f32,
+        object_novelty: &[(WorldEntityId, f32)],
+    ) -> Result<HeadlessMotorTransactionReceipt, HeadlessMotorTransactionError> {
+        self.0.apply_motor_with_perceived_novelty(
+            bundle, entity, neural, novelty, object_novelty, true,
+        )
+    }
+
+    pub fn replace_organism_record_exact(
+        &mut self,
+        replacement: WorldOrganismRecord,
+    ) -> Result<(), ScaffoldContractError> {
+        self.0.replace_organism_record_exact(replacement)
+    }
 }
 
 const HEADLESS_MATING_RADIUS: f32 = 1.0;
@@ -2705,7 +2753,7 @@ impl HeadlessWorld {
         &mut self,
         body_events: &BTreeMap<u64, BodyEventDelta>,
     ) -> Result<Tick, ScaffoldContractError> {
-        self.advance_body_events_with_contact_mode(body_events, None, None)
+        self.advance_body_events_with_contact_mode(body_events, None, None, None)
     }
 
     /// Explicit body-only candidate. A real contact dose can withdraw the body
@@ -2728,8 +2776,12 @@ impl HeadlessWorld {
         body_events: &BTreeMap<u64, BodyEventDelta>,
     ) -> Result<BodyOnlyContactIntervalReceipt, ScaffoldContractError> {
         let mut responses = Vec::new();
-        let outcome_tick =
-            self.advance_body_events_with_contact_mode(body_events, None, Some(&mut responses))?;
+        let outcome_tick = self.advance_body_events_with_contact_mode(
+            body_events,
+            None,
+            Some(&mut responses),
+            None,
+        )?;
         Ok(BodyOnlyContactIntervalReceipt {
             schema_version: 1,
             outcome_tick,
@@ -2749,6 +2801,17 @@ impl HeadlessWorld {
         body_events: &BTreeMap<u64, BodyEventDelta>,
         contact_organisms: &BTreeSet<u64>,
     ) -> Result<BodyOnlyContactIntervalReceipt, ScaffoldContractError> {
+        self.advance_selected_body_contacts(body_events, contact_organisms, None)
+    }
+
+    /// Measures ecology and autonomous world updates inside the same body interval.
+    #[doc(hidden)]
+    pub fn advance_selected_body_contacts(
+        &mut self,
+        body_events: &BTreeMap<u64, BodyEventDelta>,
+        contact_organisms: &BTreeSet<u64>,
+        ecology_ns: Option<&mut u64>,
+    ) -> Result<BodyOnlyContactIntervalReceipt, ScaffoldContractError> {
         for &raw in contact_organisms {
             let id = OrganismId(raw);
             id.validate()?;
@@ -2765,6 +2828,7 @@ impl HeadlessWorld {
             body_events,
             Some(contact_organisms),
             Some(&mut responses),
+            ecology_ns,
         )?;
         Ok(BodyOnlyContactIntervalReceipt {
             schema_version: 1,
@@ -2778,6 +2842,7 @@ impl HeadlessWorld {
         body_events: &BTreeMap<u64, BodyEventDelta>,
         contact_organisms: Option<&BTreeSet<u64>>,
         mut contact_responses: Option<&mut Vec<BodyOnlyContactResponse>>,
+        ecology_ns: Option<&mut u64>,
     ) -> Result<Tick, ScaffoldContractError> {
         let candidate = self;
         let current_tick = candidate.tick;
@@ -3212,6 +3277,7 @@ impl HeadlessWorld {
             }
         }
 
+        let ecology_started = ecology_ns.as_ref().map(|_| std::time::Instant::now());
         candidate.advance_autonomous_critters();
         candidate.advance_toy_rolls();
         if candidate.island_climate.is_some() {
@@ -3219,6 +3285,9 @@ impl HeadlessWorld {
         }
         candidate.speech.retire_expired(candidate.tick);
         let _ = candidate.advance_ecology();
+        if let (Some(started), Some(total)) = (ecology_started, ecology_ns) {
+            *total = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        }
         Ok(next_tick)
     }
 
@@ -4177,7 +4246,7 @@ impl HeadlessWorld {
         }
 
         self.organism_registry
-            .replace_existing_exact(replacement)
+            .replace_existing_validated(replacement)
             .map_err(map_organism_registry_error)?;
         self.prune_ingestion_observations();
         Ok(())
@@ -4905,6 +4974,20 @@ impl HeadlessWorld {
         self.perception_frame_draft_with_index(organism_id, tick, profile, homeostasis, Some(index))
     }
 
+    pub fn perception_frame_draft_profiled(
+        &mut self,
+        organism_id: OrganismId,
+        tick: Tick,
+        profile: SensorProfile,
+        homeostasis: HomeostaticSnapshot,
+        index: &HeadlessPerceptionBatchIndex,
+        timing: &mut HeadlessPerceptionTiming,
+    ) -> Result<(PerceptionFrameDraft, Option<GroundedCandidateBinding>), ScaffoldContractError> {
+        self.perception_frame_draft_with_availability_and_coverage(
+            organism_id, tick, profile, homeostasis, Some(index), None, None, false, Some(timing),
+        )
+    }
+
     fn perception_frame_draft_with_index(
         &mut self,
         organism_id: OrganismId,
@@ -4945,6 +5028,7 @@ impl HeadlessWorld {
             None,
             Some(crate::CandidateOpportunityCoveragePlan::new(phase)),
             false,
+            None,
         )
     }
     pub fn perception_frame_draft_with_maze_heading2346(
@@ -4968,6 +5052,7 @@ impl HeadlessWorld {
             None,
             Some(crate::CandidateOpportunityCoveragePlan::new(phase)),
             true,
+            None,
         )
     }
     #[allow(clippy::too_many_arguments)]
@@ -4990,6 +5075,7 @@ impl HeadlessWorld {
             availability,
             None,
             false,
+            None,
         )
     }
 
@@ -5004,6 +5090,7 @@ impl HeadlessWorld {
         availability: Option<&mut Vec<GroundedSourceAvailabilityV1>>,
         coverage: Option<crate::CandidateOpportunityCoveragePlan>,
         maze_heading2346: bool,
+        mut timing: Option<&mut HeadlessPerceptionTiming>,
     ) -> Result<(PerceptionFrameDraft, Option<GroundedCandidateBinding>), ScaffoldContractError>
     {
         homeostasis
@@ -5044,6 +5131,7 @@ impl HeadlessWorld {
             | SensorProfile::GroundedTerrainVisionV1
             | SensorProfile::GroundedTerrainObjectPortsV2 => {
                 let terrain_vision = profile.has_terrain_vision();
+                let started = timing.as_ref().map(|_| std::time::Instant::now());
                 let snapshot = match (index, terrain_vision) {
                     (Some(index), true) => {
                         let observer = self.indexed_agent_for(organism_id, index)?;
@@ -5084,6 +5172,9 @@ impl HeadlessWorld {
                         sink, &snapshot, &grounded, embodiment,
                     )?;
                 }
+                if let (Some(timing), Some(started)) = (timing.as_deref_mut(), started) {
+                    HeadlessPerceptionTiming::add(&mut timing.visibility_ns, started);
+                }
                 // Possession is a real grip contact. Nominate only a target
                 // already present in this visual snapshot, after calibration;
                 // the enumerator independently requires its contact evidence.
@@ -5113,6 +5204,7 @@ impl HeadlessWorld {
                     profile == SensorProfile::GroundedObjectSlotsV1
                         && a.grounded_orientation_repertoire()
                 });
+                let started = timing.as_ref().map(|_| std::time::Instant::now());
                 let (candidates, opportunity_receipt) = if maze_heading2346 {
                     crate::enumerate_maze_heading2346(
                         &grounded,
@@ -5148,6 +5240,9 @@ impl HeadlessWorld {
                         None,
                     )
                 };
+                if let (Some(timing), Some(started)) = (timing.as_deref_mut(), started) {
+                    HeadlessPerceptionTiming::add(&mut timing.candidates_ns, started);
+                }
                 let binding = GroundedCandidateBinding::new(
                     grounded.clone(),
                     profile,
@@ -5204,6 +5299,7 @@ impl HeadlessWorld {
                     }
                 }
                 if terrain_vision {
+                    let started = timing.as_ref().map(|_| std::time::Instant::now());
                     let observer = self.agent_for(organism_id)?;
                     // Occluders are complete, independent of the source query.
                     // Resolve them once per observer, never once per contact.
@@ -5247,6 +5343,9 @@ impl HeadlessWorld {
                             self.objects.values(),
                             &obstacles,
                         )?;
+                    }
+                    if let (Some(timing), Some(started)) = (timing, started) {
+                        HeadlessPerceptionTiming::add(&mut timing.terrain_vision_ns, started);
                     }
                 }
                 // Explicit inherited self-proprioception. This reports occupancy of
@@ -6069,6 +6168,26 @@ impl HeadlessWorld {
         novelty: f32,
         object_novelty: &[(WorldEntityId, f32)],
     ) -> Result<HeadlessMotorTransactionReceipt, HeadlessMotorTransactionError> {
+        self.apply_motor_with_perceived_novelty(
+            bundle, world_entity_id, neural, novelty, object_novelty, false,
+        )
+    }
+
+    #[doc(hidden)]
+    pub fn begin_registered_motor_batch(&mut self) -> Result<HeadlessMotorBatch<'_>, ScaffoldContractError> {
+        self.validate_organism_bindings()?;
+        Ok(HeadlessMotorBatch(self))
+    }
+
+    fn apply_motor_with_perceived_novelty(
+        &mut self,
+        bundle: &MotorCommandBundle,
+        world_entity_id: WorldEntityId,
+        neural: &NeuralEmissionFrame,
+        novelty: f32,
+        object_novelty: &[(WorldEntityId, f32)],
+        cohort_validated: bool,
+    ) -> Result<HeadlessMotorTransactionReceipt, HeadlessMotorTransactionError> {
         if !novelty.is_finite()
             || !(0.0..=1.0).contains(&novelty)
             || object_novelty.len() > bundle.channels.len()
@@ -6078,13 +6197,14 @@ impl HeadlessWorld {
         {
             return Err(ScaffoldContractError::ScalarOutOfRange.into());
         }
-        self.apply_registered_motor_bundle_inner(
+        self.execute_registered_motor_bundle(
             bundle,
             world_entity_id,
             Some(neural),
             Some((novelty, object_novelty)),
             None,
             None,
+            cohort_validated,
         )
     }
 
@@ -6094,14 +6214,30 @@ impl HeadlessWorld {
         world_entity_id: WorldEntityId,
         neural: Option<&NeuralEmissionFrame>,
         novelty: Option<(f32, &[(WorldEntityId, f32)])>,
+        translation: Option<&mut awake_translation::AwakeTranslationState>,
+        awake_rest: Option<&mut alife_core::AwakeRestEventV1>,
+    ) -> Result<HeadlessMotorTransactionReceipt, HeadlessMotorTransactionError> {
+        self.execute_registered_motor_bundle(
+            bundle, world_entity_id, neural, novelty, translation, awake_rest, false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, reason = "The checked cohort and evidence are independent.")]
+    fn execute_registered_motor_bundle(
+        &mut self,
+        bundle: &MotorCommandBundle,
+        world_entity_id: WorldEntityId,
+        neural: Option<&NeuralEmissionFrame>,
+        novelty: Option<(f32, &[(WorldEntityId, f32)])>,
         mut translation: Option<&mut awake_translation::AwakeTranslationState>,
         awake_rest: Option<&mut alife_core::AwakeRestEventV1>,
+        cohort_validated: bool,
     ) -> Result<HeadlessMotorTransactionReceipt, HeadlessMotorTransactionError> {
         // No unqualified composition with the separate reflex experiment.
         if awake_rest.is_some() && translation.is_some() {
             return Err(ScaffoldContractError::InvalidDecisionEvidence.into());
         }
-        let outcome_tick = self.validate_registered_motor_bundle(bundle, world_entity_id)?;
+        let outcome_tick = self.validate_motor_subject(bundle, world_entity_id, cohort_validated)?;
         let embodiment = self
             .organism_registry
             .get(bundle.organism_id)
@@ -6474,9 +6610,20 @@ impl HeadlessWorld {
         bundle: &MotorCommandBundle,
         world_entity_id: WorldEntityId,
     ) -> Result<Tick, HeadlessMotorTransactionError> {
+        self.validate_motor_subject(bundle, world_entity_id, false)
+    }
+
+    fn validate_motor_subject(
+        &self,
+        bundle: &MotorCommandBundle,
+        world_entity_id: WorldEntityId,
+        cohort_validated: bool,
+    ) -> Result<Tick, HeadlessMotorTransactionError> {
         bundle.validate_contract()?;
         world_entity_id.validate()?;
-        self.validate_organism_bindings()?;
+        if !cohort_validated {
+            self.validate_organism_bindings()?;
+        }
         if bundle.tick != self.tick {
             return Err(HeadlessMotorTransactionError::Contract(
                 ScaffoldContractError::NonMonotonicTick,
