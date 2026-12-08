@@ -2,7 +2,7 @@
 import json
 from pathlib import Path
 
-from build_island_prop_catalog import CARE, FLORA, FOOD, GARDEN, TOYS
+from build_island_prop_catalog import CARE, FLORA, FOOD, GARDEN, TOYS, WILDLIFE
 
 ROOT = Path(__file__).resolve().parents[1]
 manifest = ROOT / 'crates/alife_game_app/assets/production_voxel_v1/production_asset_manifest.json'
@@ -44,6 +44,24 @@ for name in FOOD + GARDEN + FLORA + TOYS + CARE + ['props-v2']:
         entries[local_path] = entry
     paths.append(path)
 paths.append(island_v2 / 'surface-detail.glb')
+creatures = ROOT / 'crates/alife_game_app/assets/creatures'
+for folder, names, generator in [
+    ('wildlife', WILDLIFE, 'scripts/build_island_wildlife.py'),
+    ('hearthling', ('hearthling_lod1', 'hearthling_lod2', 'hearthling_elder'), 'scripts/build_hearthling_distance.py'),
+]:
+    for name in names:
+        path = creatures / folder / (name + '.glb')
+        local_path = path.relative_to(ROOT).as_posix()
+        if local_path not in entries:
+            entry = dict(entries[paths[0].relative_to(ROOT).as_posix()])
+            entry.update(asset_id='approved-' + name.replace('_','-'), local_path=local_path,
+                         generator=dict(config_path=generator, date='2026-12-08', seed=name,
+                                        tool='authored wildlife mesh' if folder == 'wildlife' else 'skinned Hearthling coat and mesh bake'),
+                         source='generated:island-wildlife' if folder == 'wildlife' else 'generated:approved-hearthling-derivative',
+                         replacement_policy='regenerate-from-authored-creature-source')
+            entries[local_path] = entry
+            data['entries'].append(entry)
+        paths.append(path)
 for path in paths:
     local_path = path.relative_to(ROOT).as_posix()
     entry = entries[local_path]

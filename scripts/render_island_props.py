@@ -100,9 +100,9 @@ import bpy
 import numpy as np
 from mathutils import Vector
 
-cli = sys.argv[sys.argv.index("--") + 1 :] if "--" in sys.argv else []
+cli = sys.argv[sys.argv.index("--") + 1 :] if __name__ == "__main__" and "--" in sys.argv else []
 ground_only = "--grass-only" in cli
-args = [] if ground_only else list(map(int, cli)) if cli else [1, 2, 3, 4]
+args = [] if ground_only or __name__ != "__main__" else list(map(int, cli)) if cli else [1, 2, 3, 4]
 OUT.mkdir(parents=True, exist_ok=True)
 TMP.mkdir(exist_ok=True)
 bpy.ops.wm.read_factory_settings(use_empty=True)
