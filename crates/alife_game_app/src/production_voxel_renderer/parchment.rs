@@ -7,15 +7,15 @@ use bevy::{
     ui::{BorderRadius, FocusPolicy, UiRect},
 };
 
-pub(super) const PAPER: Color = Color::srgba(245. / 255., 239. / 255., 225. / 255., 0.92);
-pub(super) const WALNUT: Color = Color::srgb_u8(90, 70, 52);
-pub(super) const INK: Color = Color::srgb_u8(46, 35, 26);
-pub(super) const SAGE: Color = Color::srgb_u8(91, 138, 94);
+pub(crate) const PAPER: Color = Color::srgba(245. / 255., 239. / 255., 225. / 255., 0.92);
+pub(crate) const WALNUT: Color = Color::srgb_u8(90, 70, 52);
+pub(crate) const INK: Color = Color::srgb_u8(46, 35, 26);
+pub(crate) const SAGE: Color = Color::srgb_u8(91, 138, 94);
 pub(super) const AMBER: Color = Color::srgb_u8(217, 147, 59);
 pub(super) const CORAL: Color = Color::srgb_u8(201, 91, 72);
 pub(super) const STONE: Color = Color::srgb_u8(184, 173, 155);
-pub(super) const WELL: Color = Color::srgb_u8(237, 225, 205);
-pub(super) const HOVER: Color = Color::srgb_u8(245, 215, 169);
+pub(crate) const WELL: Color = Color::srgb_u8(237, 225, 205);
+pub(crate) const HOVER: Color = Color::srgb_u8(245, 215, 169);
 
 pub(super) fn label(role: Role, text: impl Into<Box<str>>) -> AccessibilityNode {
     let mut node = accesskit::Node::new(role);
@@ -51,7 +51,7 @@ pub(super) fn button(width: f32, height: f32) -> Node {
     }
 }
 
-pub(super) fn text(value: impl Into<String>, size: f32) -> impl Bundle {
+pub(crate) fn text(value: impl Into<String>, size: f32) -> impl Bundle {
     (
         Text::new(value),
         TextFont::from_font_size(size),

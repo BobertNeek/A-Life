@@ -84,7 +84,7 @@ mod live_food_projection;
 mod live_sleep_feedback;
 pub(crate) mod menu;
 mod orchard;
-mod parchment;
+pub(crate) mod parchment;
 mod parchment_glyphs;
 #[cfg(feature = "gpu-runtime")]
 mod performance_receipt;
@@ -94,6 +94,8 @@ mod phase31_performance_health;
 mod phase31_slow_frame_ranking;
 pub(crate) mod renderer_benchmark;
 pub(crate) mod sanctuary_ink;
+#[cfg(feature = "gpu-runtime")]
+pub(crate) mod spatial_audio;
 pub(crate) mod status_hud;
 mod terrain_water;
 #[cfg(any(feature = "gpu-runtime", test))]
@@ -1793,14 +1795,22 @@ fn apply_production_runtime_load(world: &mut World) {
                 message: "FVR05 UX resource missing during runtime load".to_string(),
             })?
             .clone();
-        let save_path = PathBuf::from(&current_ux.settings.runtime_save_path);
+        let slot_path = world.get_resource::<menu::MenuState>().and_then(|menu| menu.slot_to_load.clone());
+        let save_path = slot_path.clone().unwrap_or_else(|| PathBuf::from(&current_ux.settings.runtime_save_path));
         let (durable, loaded) =
             crate::GpuDurableSaveManifest::open_loaded(&save_path, &current_ux.asset_root)?;
+        let population = if slot_path.is_some() {
+            loaded.save.creatures.len().try_into().map_err(|_| GameAppShellError::InvalidProductionFrontend {
+                message: "World slot has an unsupported population".into(),
+            })?
+        } else {
+            current_ux.population
+        };
         let candidate_runtime_state = load_fvr04_runtime_state_from_save(
             &loaded.save,
             &current_ux.asset_root,
             current_ux.profile_id,
-            current_ux.population,
+            population,
         )?;
         let candidate_frame = build_production_load_presentation_frame(&loaded.save)?;
         let mut candidate_settings = current_ux.settings.clone();
@@ -1871,16 +1881,34 @@ fn apply_production_runtime_load(world: &mut World) {
             RuntimePlaybackState::Running
         };
         let mode = candidate_settings.playback_mode();
+        let cross_world = slot_path.is_some() && save_path != Path::new(&current_ux.settings.runtime_save_path);
+        let replacement = if cross_world {
+            let launch = crate::AppShellLaunchConfig {
+                fixture_root: current_ux.asset_root.clone(),
+                config_path: PathBuf::new(),
+                asset_manifest_path: PathBuf::from(&current_ux.settings.asset_manifest_path),
+                save_path: save_path.clone(),
+                asset_root: current_ux.asset_root.clone(),
+                start_paused: true,
+                brain_policy: alife_core::PolicyBackend::NeuralClosedLoopGpu,
+            };
+            let mut candidate = crate::GpuLiveBrainRuntime::from_validated_launch_config(
+                staging_backend, &launch, &loaded.save.config,
+            )?;
+            let archive = menu::sanctuary::archive_path(&current_ux, &save_path);
+            candidate.attach_lineage_archive(
+                alife_archive::LineageLibraryConfig::profile_default(&archive),
+                alife_core::ArchiveLearnedCapturePolicy::GeneticOnly,
+            )?;
+            Some(candidate)
+        } else {
+            let mut live_runtime = world.non_send_resource_mut::<ProductionGpuBrainRuntimeResource>();
+            live_runtime.runtime.replace_from_durable_save(staging_backend, durable)?;
+            None
+        };
 
-        {
-            let mut live_runtime = world
-                .get_non_send_resource_mut::<ProductionGpuBrainRuntimeResource>()
-                .ok_or_else(|| GameAppShellError::InvalidProductionFrontend {
-                    message: "production GPU runtime missing at load commit".to_string(),
-                })?;
-            live_runtime
-                .runtime
-                .replace_from_durable_save(staging_backend, durable)?;
+        if let Some(candidate) = replacement {
+            world.non_send_resource_mut::<ProductionGpuBrainRuntimeResource>().runtime = candidate;
         }
 
         if let Some(mut menu) = world.get_resource_mut::<menu::MenuState>() {
@@ -1905,6 +1933,12 @@ fn apply_production_runtime_load(world: &mut World) {
             ux.settings.selected_stable_id = None;
             ux.settings.follow_selection = false;
             ux.source_save_path = save_path.clone();
+            ux.population = population;
+            if slot_path.is_some() {
+                ux.settings.runtime_save_path = save_path.to_string_lossy().into_owned();
+                ux.settings.source_save_path = ux.settings.runtime_save_path.clone();
+                ux.persist_ui_settings();
+            }
             ux.last_error = None;
         }
 
@@ -2041,6 +2075,8 @@ pub fn spawn_fvr03_production_voxel_scene(
     renderer_benchmark::install(app);
     #[cfg(feature = "gpu-runtime")]
     toy_play::install(app);
+    #[cfg(feature = "gpu-runtime")]
+    spatial_audio::install(app);
     #[cfg(feature = "gpu-runtime")]
     app.init_resource::<field_signs::Trail>();
     // Interpolate camera and weather presentation on render frames between
@@ -5954,6 +5990,7 @@ fn encounter_camera(field: Transform, body: Vec3, yaw: f32, amount: f32) -> Tran
 fn sync_fvr04_camera_follow(
     scene: Res<Fvr03ProductionVoxelSceneResource>,
     time: Res<bevy::prelude::Time>,
+    ux: Option<Res<Fvr05ProductionUxStateResource>>,
     follow: Res<Fvr04ProductionCreatureFollowResource>,
     frame: Option<Res<LiveBrainPresentationFrameResource>>,
     entity_map: Res<BevyEntityMap>,
@@ -6014,7 +6051,11 @@ fn sync_fvr04_camera_follow(
         }
         let (_, origin, elapsed) = glide.get_or_insert((id, *transform, 0.));
         const GLIDE_SECONDS: f32 = 0.4;
-        *elapsed = (*elapsed + time.delta_secs()).min(GLIDE_SECONDS);
+        *elapsed = if ux.as_ref().is_some_and(|ux| ux.settings.preferences.reduced_motion) {
+            GLIDE_SECONDS
+        } else {
+            (*elapsed + time.delta_secs()).min(GLIDE_SECONDS)
+        };
         let t = *elapsed / GLIDE_SECONDS;
         let t = t * t * (3. - 2. * t);
         transform.set_if_neq(Transform {

@@ -8,6 +8,10 @@ use std::{
 use serde::Deserialize;
 
 use crate::prelude::*;
+
+// The renderer inventory includes per-asset provenance and license metadata.
+// Keep the smaller portable runtime asset-manifest limit for save inputs.
+const MAX_PRODUCTION_ASSET_MANIFEST_BYTES: u64 = 512 * 1024;
 use crate::*;
 
 pub const CA12_APP_BUNDLE_MANIFEST_FILE: &str = "app_bundle_manifest.json";
@@ -151,7 +155,7 @@ fn validate_app_bundle_manifest_inner(
         resolve_workspace_path(root, &manifest.production_voxel_asset_manifest)?;
     largest_file_bytes = largest_file_bytes.max(bounded_file_size(
         &production_voxel_asset_path,
-        CA12_MAX_REFERENCED_MANIFEST_BYTES,
+        MAX_PRODUCTION_ASSET_MANIFEST_BYTES,
     )?);
     let production_voxel_assets = validate_production_assets(&production_voxel_asset_path)?;
     largest_file_bytes = largest_file_bytes.max(production_voxel_assets.largest_asset_bytes);

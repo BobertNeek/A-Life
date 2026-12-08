@@ -24,7 +24,7 @@ use alife_world::{
 };
 use bevy::{
     input::{keyboard::KeyCode, ButtonInput},
-    prelude::{App, Update},
+    prelude::App,
     time::TimeUpdateStrategy,
 };
 
@@ -43,10 +43,32 @@ fn isolated_root(label: &str) -> PathBuf {
 }
 
 fn press_key(app: &mut App, key: KeyCode) {
+    use bevy::input::{
+        keyboard::{Key, KeyboardInput, NativeKey},
+        ButtonState,
+    };
+    let window = app
+        .world_mut()
+        .query_filtered::<bevy::prelude::Entity, bevy::prelude::With<bevy::window::PrimaryWindow>>()
+        .iter(app.world())
+        .next()
+        .unwrap_or(bevy::prelude::Entity::PLACEHOLDER);
+    app.world_mut().write_message(KeyboardInput {
+        key_code: key,
+        logical_key: if key == KeyCode::Enter {
+            Key::Enter
+        } else {
+            Key::Unidentified(NativeKey::Unidentified)
+        },
+        state: ButtonState::Pressed,
+        text: None,
+        repeat: false,
+        window,
+    });
     app.world_mut()
         .resource_mut::<ButtonInput<KeyCode>>()
         .press(key);
-    app.world_mut().run_schedule(Update);
+    app.update();
     let mut keyboard = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
     keyboard.release(key);
     keyboard.clear();
@@ -54,7 +76,7 @@ fn press_key(app: &mut App, key: KeyCode) {
 
 fn run_render_updates(app: &mut App, count: usize) {
     for _ in 0..count {
-        app.world_mut().run_schedule(Update);
+        app.update();
     }
 }
 
@@ -112,25 +134,10 @@ fn save_runtime(app: &mut App, path: &Path, asset_root: &Path) -> PortableSaveFi
 }
 
 fn load_runtime(app: &mut App, path: &Path) {
-    use bevy::input::{
-        keyboard::{Key, KeyboardInput},
-        ButtonState,
-    };
-
     set_runtime_save_path(app, path);
     press_key(app, KeyCode::KeyL);
     run_render_updates(app, 1);
     press_key(app, KeyCode::ArrowDown);
-    app.world_mut()
-        .resource_mut::<bevy::ecs::message::Messages<KeyboardInput>>()
-        .write(KeyboardInput {
-            key_code: KeyCode::Enter,
-            logical_key: Key::Enter,
-            state: ButtonState::Pressed,
-            text: Some("\r".into()),
-            repeat: false,
-            window: bevy::prelude::Entity::PLACEHOLDER,
-        });
     press_key(app, KeyCode::Enter);
     run_render_updates(app, 1);
     press_key(app, KeyCode::Escape);
@@ -212,6 +219,24 @@ fn production_save_load_restores_every_authority_and_rejects_missing_embodiment_
     app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
         34,
     )));
+    // Exercise the production focus gate without creating a native window.
+    let window_entity = app
+        .world_mut()
+        .spawn((
+            bevy::window::Window {
+                focused: true,
+                ..Default::default()
+            },
+            bevy::window::PrimaryWindow,
+        ))
+        .id();
+    app.world_mut()
+        .resource_mut::<Fvr05ProductionUxStateResource>()
+        .settings
+        .preferences
+        .reduced_motion = true;
+    app.update();
+    press_key(&mut app, KeyCode::Enter);
 
     let reached_meaningful_state = (0..384).any(|_| {
         app.update();
@@ -251,11 +276,6 @@ fn production_save_load_restores_every_authority_and_rejects_missing_embodiment_
         "the display must have room for births"
     );
     let before_action_path = root.join("player-before-resource-action.json");
-    // Exercise the actual production input/schedule without a native window.
-    let window_entity = app
-        .world_mut()
-        .spawn((bevy::window::Window::default(), bevy::window::PrimaryWindow))
-        .id();
     press_key(&mut app, KeyCode::Home);
     assert!(
         app.world()
@@ -342,7 +362,6 @@ fn production_save_load_restores_every_authority_and_rejects_missing_embodiment_
         "terrain mesh assets must remain bounded: {mesh_counts:?}"
     );
     press_key(&mut app, KeyCode::Home);
-    app.world_mut().despawn(window_entity);
     println!("PASS arrows, window-edge input, Home snap, follow release, terrain streaming: {mesh_counts:?}");
     let before_action = save_runtime(&mut app, &before_action_path, &asset_root);
     let existing_food = before_action

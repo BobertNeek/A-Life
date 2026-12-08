@@ -705,6 +705,7 @@ pub(in crate::production_voxel_renderer) fn glide(
     time: Res<Time>,
     terrain: Option<Res<creature_grounding::SelectedTerrain>>,
     mut camera: Query<&mut Transform, With<Fvr03ProductionVoxelCamera>>,
+    ux: Option<Res<Fvr05ProductionUxStateResource>>,
 ) {
     let (Some(glide), Some(terrain), Ok(mut camera)) =
         (glide.as_deref_mut(), terrain, camera.single_mut())
@@ -720,7 +721,11 @@ pub(in crate::production_voxel_renderer) fn glide(
         )
     });
     travel.elapsed += time.delta_secs();
-    let t = (travel.elapsed / 0.65).min(1.);
+    let t = if ux.is_some_and(|ux| ux.settings.preferences.reduced_motion) {
+        1.
+    } else {
+        (travel.elapsed / 0.65).min(1.)
+    };
     camera.translation = from.lerp(to, t * t * (3. - 2. * t));
     if t >= 1. {
         glide.0 = None;

@@ -7444,6 +7444,11 @@ impl GpuLiveBrainRuntime {
         self.archive_retirement_receipts.get(&organism_id.raw())
     }
 
+    #[cfg(feature = "bevy-app")]
+    pub(crate) fn player_lineage_archive(&self) -> Option<(&LineageLibrary, &str)> {
+        Some((self.lineage_library.as_ref()?, self.lineage_run_id.as_deref()?))
+    }
+
     pub fn take_presentation_retirements(&mut self) -> Vec<WorldEntityId> {
         std::mem::take(&mut self.presentation_retirements)
             .into_iter()

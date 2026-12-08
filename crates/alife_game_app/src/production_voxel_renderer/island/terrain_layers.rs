@@ -14,6 +14,15 @@ struct Geography {
     #[texture(102)]
     #[sampler(103)]
     relief: Handle<Image>,
+    #[texture(104)]
+    #[sampler(105)]
+    contact_pigment: Handle<Image>,
+    #[texture(106)]
+    #[sampler(107)]
+    contact_normal: Handle<Image>,
+    #[texture(108)]
+    #[sampler(109)]
+    contact_roughness: Handle<Image>,
 }
 
 impl MaterialExtension for Geography {
@@ -73,11 +82,25 @@ fn bind_layers(
         else {
             return;
         };
+        let mut base = contact.clone();
+        let (Some(contact_pigment), Some(contact_normal), Some(contact_roughness)) = (
+            base.base_color_texture.take(),
+            base.normal_map_texture.take(),
+            base.metallic_roughness_texture.take(),
+        ) else {
+            return;
+        };
+        // The baked UV0 and vertex colors change per ground cell. Sample the
+        // authored contact maps in world space and use UV1 for the base color.
+        base.occlusion_texture = None;
         let material = materials.add(TerrainMaterial {
-            base: contact.clone(),
+            base,
             extension: Geography {
                 pigment: pigment.clone(),
                 relief: relief.clone(),
+                contact_pigment,
+                contact_normal,
+                contact_roughness,
             },
         });
         *cached = Some((island.terrain.id(), material));

@@ -278,6 +278,7 @@ fn production_new_game_source_builds_exact_runtime_before_scene_construction() {
     let fixture_save_path = launch.app_launch.save_path.clone();
     launch.world_source = ProductionWorldSource::NewGame { seed: 240_825 };
     launch.population = Some(4);
+    launch.disable_age_death = Some(true);
     launch.require_gpu = true;
     launch.dry_run = true;
     launch.ui_settings_path = Some(root.join("player-ui.json"));
@@ -315,6 +316,24 @@ fn production_new_game_source_builds_exact_runtime_before_scene_construction() {
     app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
         34,
     )));
+    // Start from the same title menu as the ordinary player launch.
+    use bevy::input::{
+        keyboard::{Key, KeyCode, KeyboardInput},
+        ButtonInput, ButtonState,
+    };
+    use bevy::prelude::{Entity, Update};
+    app.update();
+    app.world_mut().write_message(KeyboardInput {
+        key_code: KeyCode::Enter,
+        logical_key: Key::Enter,
+        state: ButtonState::Pressed,
+        text: None,
+        repeat: false,
+        window: Entity::PLACEHOLDER,
+    });
+    app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Enter);
+    app.world_mut().run_schedule(Update);
+    app.world_mut().resource_mut::<ButtonInput<KeyCode>>().reset_all();
     let expected_causal_stages = vec![
         LiveBrainCausalStage::EvaluateSleep,
         LiveBrainCausalStage::AdvanceSleep,
@@ -334,8 +353,10 @@ fn production_new_game_source_builds_exact_runtime_before_scene_construction() {
     let mut saw_awake_after_sleep = false;
     let mut resumed_ordinary_frame = None;
     let mut last_frame = None;
-    for _ in 0..384 {
+    let playback_deadline = std::time::Instant::now() + Duration::from_secs(90);
+    while std::time::Instant::now() < playback_deadline {
         app.update();
+        std::thread::sleep(Duration::from_millis(10));
         let frame = app
             .world()
             .resource::<LiveBrainPresentationFrameResource>()

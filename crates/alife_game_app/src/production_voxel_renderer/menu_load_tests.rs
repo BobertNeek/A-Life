@@ -470,7 +470,7 @@ fn actual_input_blocks_opening_and_dismissal_frames_and_requires_raw_fresh_enter
 }
 
 // UI-only resource metadata; this does not construct or select a GPU runtime.
-fn ux() -> Fvr05ProductionUxStateResource {
+pub(super) fn ux() -> Fvr05ProductionUxStateResource {
     let profile = ProductionFrontendProfileId::MinimumSettings30x30;
     Fvr05ProductionUxStateResource{
         settings:Fvr05ProductionUxSettings{
@@ -479,7 +479,8 @@ fn ux() -> Fvr05ProductionUxStateResource {
             active_inspector_tab:Fvr05ProductionInspectorTab::Creature,enabled_overlays:vec![],
             camera_mode:"orbit".into(),paused:false,run_mode:None,simulation_speed:1.0,
             follow_selection:false,show_menu:false,show_settings:false,show_overlays:false,
-            pause_on_focus_loss:true,selected_stable_id:None,source_save_path:String::new(),
+            pause_on_focus_loss:true,
+            preferences: Default::default(),selected_stable_id:None,source_save_path:String::new(),
             runtime_save_path:String::new(),created_world_save_path:String::new(),
             asset_manifest_path:String::new(),backend_descriptor:"UI-only fixture".into(),
             validation_receipt:String::new()},
@@ -601,7 +602,7 @@ fn activate_play(code: KeyCode) {
 fn navigate_speed(code: KeyCode) {
     let mut state = MenuState::default();
     key_frame(&mut state, &[KeyCode::Escape]);
-    for _ in 0..3 {
+    for _ in 0..MAIN.iter().position(|row| row.0 == Action::Speed).unwrap() {
         key_frame(&mut state, &[KeyCode::ArrowDown]);
     }
     key_frame(&mut state, &[code]);
@@ -718,7 +719,7 @@ fn keypad_enter_activates_default_cancel() {
 fn mixed_enter_chord_activates_only_one_menu_row() {
     let mut app = keypad_input_app();
     app.world_mut().resource_mut::<MenuState>().open(false);
-    for _ in 0..3 {
+    for _ in 0..MAIN.iter().position(|row| row.0 == Action::Speed).unwrap() {
         raw_frame(
             &mut app,
             &[(KeyCode::ArrowDown, ButtonState::Pressed, false)],
@@ -934,11 +935,17 @@ fn gated_opening_batch_cannot_supply_later_confirmation() {
 
 #[test]
 fn focus_reset_enter_repeats_cannot_activate_ordinary_menu_rows() {
+    let settings = [
+        (Action::Sanctuary(sanctuary::Control::Tab(1)), "Audio"),
+        (Action::Sanctuary(sanctuary::Control::Quality(0)), "Low"),
+        (Action::Focus, "Autopause"),
+        (Action::Back, "Back"),
+    ];
     for code in [KeyCode::Enter, KeyCode::NumpadEnter] {
         for (screen, rows) in [
             (Screen::Main, MAIN.as_slice()),
             (Screen::Speed, SPEED.as_slice()),
-            (Screen::Settings, SETTINGS.as_slice()),
+            (Screen::Settings, settings.as_slice()),
             (Screen::Photos, PHOTOS.as_slice()),
         ] {
             for (selected, &(action, _)) in rows.iter().enumerate() {
@@ -950,6 +957,9 @@ fn focus_reset_enter_repeats_cannot_activate_ordinary_menu_rows() {
                     state.open(true);
                     state.screen = screen;
                     state.selected = selected;
+                    if screen == Screen::Settings {
+                        state.sanctuary_rows = settings.to_vec();
+                    }
                 }
                 raw_frame(&mut app, &[]);
                 app.world_mut()
@@ -977,6 +987,8 @@ fn focus_reset_enter_repeats_cannot_activate_ordinary_menu_rows() {
                     Action::Load => assert_eq!(state.screen, Screen::ConfirmLoad),
                     Action::Speed => assert_eq!(state.screen, Screen::Speed),
                     Action::Settings => assert_eq!(state.screen, Screen::Settings),
+                    Action::Worlds => assert_eq!(state.screen, Screen::Worlds),
+                    Action::NewWorld => assert_eq!(state.screen, Screen::NewWorld),
                     Action::Garden => assert_eq!(state.screen, Screen::Garden),
                     Action::Photos => assert_eq!(state.screen, Screen::Photos),
                     Action::Older | Action::Newer | Action::Expose => {
@@ -1033,6 +1045,8 @@ mod accessible_input {
 
     fn app() -> App {
         let mut app = input_app();
+        app.add_plugins(bevy::app::TaskPoolPlugin::default())
+            .init_resource::<sanctuary::Shelf>();
         app.init_resource::<Messages<ActionRequest>>().add_systems(
             Update,
             (
@@ -1145,6 +1159,7 @@ mod accessible_input {
         activate(&mut app, Screen::Speed, Action::Back);
         activate(&mut app, Screen::Main, Action::Settings);
         assert_eq!(app.world().resource::<MenuState>().screen, Screen::Settings);
+        activate(&mut app, Screen::Settings, Action::Sanctuary(sanctuary::Control::Tab(2)));
         activate(&mut app, Screen::Settings, Action::Focus);
         assert_eq!(
             app.world_mut().resource_mut::<MenuState>().pending.take(),
@@ -1246,6 +1261,8 @@ mod accessible_input {
             .get::<AccessibilityNode>(other)
             .unwrap()
             .is_hidden());
+        activate(&mut app, Screen::Main, Action::Settings);
+        activate(&mut app, Screen::Settings, Action::Sanctuary(sanctuary::Control::Tab(2)));
         let focus = button(app.world_mut(), Screen::Settings, Action::Focus);
         assert_eq!(
             app.world()
@@ -1289,7 +1306,6 @@ mod accessible_input {
 
     fn install_cpu_ui(app: &mut App) {
         app.add_plugins((
-            bevy::app::TaskPoolPlugin::default(),
             bevy::asset::AssetPlugin::default(),
             bevy::text::TextPlugin,
             bevy::ui::UiPlugin,
@@ -1414,7 +1430,7 @@ mod accessible_input {
     }
 
     #[test]
-    fn menu_rows_have_direct_accessible_dialog_parent_with_load_warning() {
+    fn menu_rows_preserve_accessible_dialog_ancestry_and_load_warning() {
         let mut app = app();
         for screen in [
             Screen::Main,
@@ -1432,12 +1448,16 @@ mod accessible_input {
                 if button.screen != screen {
                     continue;
                 }
-                // Bevy's AccessKit exporter uses the immediate accessible parent
-                // and immediate accessible children, not a search up the hierarchy.
-                let dialog = app
-                    .world()
-                    .get::<AccessibilityNode>(parent.parent())
-                    .expect("menu rows must not be orphaned from their dialog");
+                // Bevy exports immediate accessible children. Every wrapper
+                // between the control and its dialog must participate.
+                let mut ancestor = parent.parent();
+                let dialog = loop {
+                    let node = app.world().get::<AccessibilityNode>(ancestor)
+                        .expect("menu rows must not be orphaned from their dialog");
+                    if node.role() == Role::Dialog { break node; }
+                    assert_eq!(node.role(), Role::Group);
+                    ancestor = app.world().get::<ChildOf>(ancestor).unwrap().parent();
+                };
                 assert_eq!(dialog.role(), Role::Dialog);
                 assert!(dialog.is_modal() && !dialog.is_hidden());
                 assert!(app

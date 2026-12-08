@@ -1,7 +1,8 @@
 //! Brief, terrain-following feedback from physical placement and emitted speech.
 use super::*;
 use alife_world::{WildlifeMode, DEFAULT_SPEECH_HEARING_RADIUS};
-use bevy::audio::{Pitch, Volume};
+use alife_world::island_dressing::IslandCareKind;
+use super::spatial_audio::{Cue, Sound};
 use bevy::mesh::PrimitiveTopology;
 use bevy::{light::NotShadowCaster, prelude::*, time::Real};
 
@@ -64,7 +65,7 @@ pub(super) fn sync(
     hand: Option<Res<god_hand::HandInteraction>>,
     terrain: Option<Res<creature_grounding::RenderedTerrainSurface>>,
     runtime: Option<NonSend<ProductionGpuBrainRuntimeResource>>,
-    mut pitches: Option<ResMut<Assets<Pitch>>>,
+    mut audio: MessageWriter<Cue>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut pulses: Query<(
@@ -111,7 +112,6 @@ pub(super) fn sync(
     }
     let world = runtime.runtime.world();
     let tick = world.tick().raw();
-    let mut new_notes = Vec::new();
     if let Some(state) = world.island_dressing_state() {
         for animal in &state.wildlife {
             if animal.mode == WildlifeMode::Warning
@@ -144,21 +144,19 @@ pub(super) fn sync(
                     Color::srgba(1., 0.84, 0.50, 0.55),
                 );
                 let note = [261.63, 293.66, 329.63, 392.0, 440.0][usize::from(care.note) % 5];
-                let pitch = if care.kind == alife_world::island_dressing::IslandCareKind::Drum {
-                    147.
-                } else {
-                    note
+                let sound = match care.kind {
+                    IslandCareKind::Ball => Sound::Ball,
+                    IslandCareKind::BellWheel => Sound::Bell,
+                    IslandCareKind::Drum => Sound::Drum,
+                    IslandCareKind::WindChimes => Sound::Chime,
+                    _ => Sound::Stone,
                 };
-                new_notes.push(pitch);
+                audio.write(Cue {
+                    sound,
+                    place: Some(Vec3::new(position.x, position.y, position.z)),
+                    pitch: if sound == Sound::Drum { 1.0 } else { note / 261.63 },
+                });
             }
-        }
-    }
-    if let Some(pitches) = pitches.as_mut() {
-        for pitch in new_notes {
-            commands.spawn((
-                AudioPlayer(pitches.add(Pitch::new(pitch, std::time::Duration::from_millis(180)))),
-                PlaybackSettings::DESPAWN.with_volume(Volume::Linear(0.13)),
-            ));
         }
     }
     for (entity, pulse, mesh, ink) in &mut pulses {

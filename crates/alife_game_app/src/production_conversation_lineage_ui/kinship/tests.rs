@@ -114,7 +114,7 @@ fn fire(app: &mut App, c: Control) {
         .reset_all();
 }
 #[test]
-fn responsive_wordless_album_navigates_parents_descendants_and_back() {
+fn responsive_album_keeps_labels_brief_and_navigates_relatives() {
     for size in [Vec2::new(960., 540.), Vec2::new(320., 240.)] {
         let mut app = fixture(size);
         let root = app.world().resource::<State>().root.unwrap();
@@ -126,7 +126,12 @@ fn responsive_wordless_album_navigates_parents_descendants_and_back() {
                 all.extend(children.iter());
             }
         }
-        assert!(all.iter().all(|&e| world.get::<Text>(e).is_none()));
+        let labels = all
+            .iter()
+            .filter_map(|&entity| world.get::<Text>(entity))
+            .map(|text| text.0.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(labels, ["Kinship Album"]);
         let parent = action(world, Control::Visit(1));
         let node = world.get::<bevy::ui::ComputedNode>(parent).unwrap();
         assert!(node.size().min_element() >= 30.);

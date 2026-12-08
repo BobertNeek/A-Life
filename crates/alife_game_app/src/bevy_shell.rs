@@ -992,11 +992,7 @@ fn prepare_production_runtime(
         let assets =
             alife_world::AssetManifest::from_json_file(&launch.app_launch.asset_manifest_path)?;
         assets.validate_with_root(&launch.app_launch.asset_root)?;
-        let mut config = alife_world::RuntimeConfig::deterministic_default(
-            seed,
-            alife_core::BrainScaleTier::Nano512,
-        );
-        config.features.gpu_backend_enabled = true;
+        let config = crate::new_game_lifecycle::gpu_new_game_config(seed);
         let created = crate::create_canonical_new_game_runtime_with_founder(
             crate::CanonicalNewGameLaunchRequest {
                 world_seed: seed,

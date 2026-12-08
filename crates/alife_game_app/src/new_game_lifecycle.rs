@@ -29,6 +29,13 @@ pub struct CanonicalNewGameLaunchRequest {
     pub assets: AssetManifest,
 }
 
+#[cfg(all(feature = "gpu-runtime", feature = "bevy-app"))]
+pub(crate) fn gpu_new_game_config(seed: u64) -> RuntimeConfig {
+    let mut config = RuntimeConfig::deterministic_default(seed, BrainScaleTier::Nano512);
+    config.features.gpu_backend_enabled = true;
+    config
+}
+
 /// Explicit launch choice. Experimental candidates are never the default and
 /// loaded individuals always use their saved genome, not this selection.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -37,6 +44,8 @@ pub enum NewGameFounderSelection {
     BuiltinNano512,
     RenderBenchmarkNano512,
     ScaledChoiceNociceptiveV1,
+    #[cfg(feature = "gpu-runtime")]
+    DurableLearnedFounder { manifest_path: PathBuf },
     N2048Candidate {
         asset_path: PathBuf,
     },
@@ -126,8 +135,20 @@ pub fn stage_phase3_new_game_with_founder(
             request.population
         },
     )?;
+    #[cfg(feature = "gpu-runtime")]
+    let promoted = match &founder {
+        NewGameFounderSelection::DurableLearnedFounder { manifest_path } => {
+            Some(crate::founder_promotion::read(manifest_path)?)
+        }
+        _ => None,
+    };
     let mut game = match founder {
         NewGameFounderSelection::BuiltinNano512 => create_canonical_new_game(
+            &config,
+            &FoundationWeightAsset::builtin_nano512_v1(SensorProfile::GroundedObjectSlotsV1)?,
+        )?,
+        #[cfg(feature = "gpu-runtime")]
+        NewGameFounderSelection::DurableLearnedFounder { .. } => create_canonical_new_game(
             &config,
             &FoundationWeightAsset::builtin_nano512_v1(SensorProfile::GroundedObjectSlotsV1)?,
         )?,
@@ -175,9 +196,13 @@ pub fn stage_phase3_new_game_with_founder(
         && std::env::var_os("ALIFE_GRAPHICS_CAPTURE_FAMILY").is_some()
     {
         game.world.prepare_island_family_capture()?;
+        if std::env::var("ALIFE_GRAPHICS_CAPTURE_MENU").as_deref() == Ok("kinship") {
+            stage_review_family(&mut game)?;
+        }
         for creature in &mut game.creatures {
             if let Some(record) = game.world.organism_registry().get(creature.organism_id) {
                 let body = record.biochemistry();
+                creature.genome_id = record.genome().id;
                 creature.development_tick = body.development.last_update_tick;
                 creature.mind.tick = body.tick;
                 creature.mind.homeostasis = body.homeostasis;
@@ -204,13 +229,58 @@ pub fn stage_phase3_new_game_with_founder(
     )?;
     save.validate_with_asset_root(&request.asset_root)?;
 
-    Ok(StagedCanonicalNewGame {
+    let staged = StagedCanonicalNewGame {
         world: game.world,
         save,
         receipt: game.receipt,
         save_path: request.save_path,
         asset_root: request.asset_root,
-    })
+    };
+    #[cfg(feature = "gpu-runtime")]
+    if let Some(breed) = promoted {
+        let mut staged = staged;
+        crate::founder_promotion::stage(&mut staged, &breed)?;
+        return Ok(staged);
+    }
+    Ok(staged)
+}
+
+#[cfg(debug_assertions)]
+fn stage_review_family(game: &mut alife_world::CanonicalNewGame) -> Result<(), GameAppShellError> {
+    use alife_core::{CreatureGenome, OrganismId};
+    use alife_world::WorldOrganismRecord;
+
+    let registry = game.world.organism_registry();
+    let parent = |id| {
+        registry
+            .get(OrganismId(id))
+            .ok_or_else(|| invalid_launch("review family is incomplete"))
+    };
+    let baby = parent(1)?;
+    let child = CreatureGenome::reproduce(
+        parent(2)?.genome(),
+        parent(3)?.genome(),
+        game.world.seed(),
+    )?;
+    let phenotype = child.express()?;
+    let record = WorldOrganismRecord::newborn(
+        baby.organism_id(),
+        baby.world_entity_id(),
+        child.clone(),
+        phenotype,
+        game.world.tick(),
+    )
+    .map_err(|error| invalid_launch(&error.to_string()))?;
+    game.world.replace_organism_record_exact(record)?;
+    let receipt = game
+        .receipt
+        .founders
+        .iter_mut()
+        .find(|founder| founder.organism_id == OrganismId(1))
+        .ok_or_else(|| invalid_launch("review family is missing its youngest member"))?;
+    receipt.genome_id = child.id;
+    receipt.lineage_id = child.lineage_id;
+    Ok(())
 }
 
 #[cfg(feature = "gpu-runtime")]
@@ -287,6 +357,12 @@ fn create_canonical_new_game_runtime_using_backend(
         }
         _ => BrainScaleTier::Nano512,
     };
+    let promotion = match &founder {
+        NewGameFounderSelection::DurableLearnedFounder { manifest_path } => Some((
+            manifest_path.clone(), crate::founder_promotion::read(manifest_path)?,
+        )),
+        _ => None,
+    };
     let staged = stage_phase3_new_game_with_founder(request, founder)?;
     let sensor_profile = staged
         .world
@@ -315,6 +391,9 @@ fn create_canonical_new_game_runtime_using_backend(
             create_backend().map_err(|error| GameAppShellError::NeuralBackendUnavailable {
                 message: error.to_string(),
             })?;
+        let promotion_backends = promotion.as_ref().map(|_| {
+            Ok::<_, GameAppShellError>((backend.new_staging_like_live()?, backend.new_staging_like_live()?))
+        }).transpose()?;
         let mut runtime = GpuLiveBrainRuntime::new_profiled_archived(
             backend,
             staged.world,
@@ -340,7 +419,24 @@ fn create_canonical_new_game_runtime_using_backend(
         let mut base_save = staged.save;
         base_save.replace_headless_world_snapshot(&runtime.world_snapshot())?;
         base_save.validate_with_asset_root(&asset_root)?;
+        if let (Some((breed_path, breed)), Some((clone_backend, restore_backend))) =
+            (promotion.as_ref(), promotion_backends)
+        {
+            let world = runtime.world_snapshot();
+            runtime.attach_durable_checkpoint_boundary(&staging_path, &asset_root, base_save.clone())?;
+            let newborn = runtime.capture_portable_checkpoint()?;
+            drop(runtime);
+            runtime = crate::founder_promotion::restore(
+                world, &mut base_save, &newborn, &asset_root, breed_path, breed, clone_backend, restore_backend,
+            )?;
+        }
         runtime.attach_durable_checkpoint_boundary(&staging_path, &asset_root, base_save)?;
+        if promotion.is_some() {
+            runtime.attach_lineage_archive(
+                LineageLibraryConfig::profile_default(&archive_root),
+                ArchiveLearnedCapturePolicy::GeneticOnly,
+            )?;
+        }
         let exact_save = runtime.capture_portable_checkpoint()?;
         if exact_save.creatures.len() != population
             || exact_save
