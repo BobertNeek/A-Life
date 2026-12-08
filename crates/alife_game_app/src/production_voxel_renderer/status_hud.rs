@@ -48,24 +48,21 @@ impl Quantity {
     fn value(self, row: &WorldOrganismPresentationRow) -> Option<f32> {
         // Thermal stress is unsigned, so it cannot identify warmth or cold.
         // This world has no hydration or general mood measurement.
-        normalized(match self {
+        let measured = normalized(match self {
             Self::Hunger => row.biochemistry.homeostasis.drives.hunger,
             Self::Energy => row.body.energy,
             Self::Health => row.body.health,
             Self::Thirst | Self::Warmth | Self::Mood => return None,
+        })?;
+        Some(if self == Self::Hunger {
+            1. - measured
+        } else {
+            measured
         })
     }
 
-    fn deficit(self, value: f32) -> f32 {
-        if self == Self::Hunger {
-            value
-        } else {
-            1. - value
-        }
-    }
-
-    fn fill(self, value: f32) -> Color {
-        match self.deficit(value) {
+    fn fill(fullness: f32) -> Color {
+        match 1. - fullness {
             v if v >= 0.8 => paper::CORAL,
             v if v >= 0.65 => paper::AMBER,
             _ => paper::SAGE,
@@ -90,7 +87,7 @@ pub(super) fn urgent_need(row: &WorldOrganismPresentationRow) -> Option<(&'stati
     ]
     .into_iter()
     .filter_map(|need| {
-        let deficit = need.value(row).map_or(0., |value| need.deficit(value));
+        let deficit = need.value(row).map_or(0., |fullness| 1. - fullness);
         let severity = if need == Quantity::Health {
             deficit.max(pain)
         } else {
@@ -263,16 +260,8 @@ const EMBEDDED: &[(&str, &[u8])] = &[
         include_bytes!("../../../../assets/ui/status_hud/familiarity.png"),
     ),
     (
-        "Mood",
-        include_bytes!("../../../../assets/ui/status_hud/calm.png"),
-    ),
-    (
         "Portrait",
         include_bytes!("../../../../assets/ui/kinship/cameo.png"),
-    ),
-    (
-        "Follow",
-        include_bytes!("../../../../assets/ui/fieldglass/locator.png"),
     ),
     (
         "Talk",
@@ -961,7 +950,7 @@ pub(super) fn sync(world: &mut World) {
             node.width = width;
         }
         if let Some(value) = value {
-            color.set_if_neq(BackgroundColor(fill.0.fill(value)));
+            color.set_if_neq(BackgroundColor(Quantity::fill(value)));
         }
     }
     for (unknown, mut visible) in world.query::<(&Unknown, &mut Visibility)>().iter_mut(world) {

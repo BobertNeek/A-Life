@@ -1295,8 +1295,16 @@ fn quit_checkpoint_complete(
         && matches!(status, crate::GpuManualCheckpointStatus::Complete { destination: saved, checkpoint_tick } if saved == destination && *checkpoint_tick >= tick)
 }
 
-fn button_color(interaction: Interaction, selected: bool, active: bool) -> Color {
-    paper::button_color(interaction, selected || active)
+const FOCUSED_FILL: Color = Color::srgb_u8(244, 206, 147);
+const HOVER_FILL: Color = Color::srgb_u8(237, 226, 204);
+const RESTING_FILL: Color = Color::srgb_u8(243, 233, 215);
+
+fn button_color(interaction: Interaction, selected: bool) -> Color {
+    match (selected, interaction) {
+        (true, _) => FOCUSED_FILL,
+        (false, Interaction::Hovered | Interaction::Pressed) => HOVER_FILL,
+        (false, Interaction::None) => RESTING_FILL,
+    }
 }
 
 #[allow(
@@ -1387,19 +1395,10 @@ fn sync_ui(
         let selected = button.screen == state.screen
             && button.index == state.selected
             && state.screen != Screen::Closed;
-        let active = matches!(button.action, Action::OneX)
-            && ux.settings.playback_mode() == crate::ProductionRunMode::OneX
-            || button.action == Action::TwoX
-                && ux.settings.playback_mode() == crate::ProductionRunMode::TwoX
-            || button.action == Action::FourX
-                && ux.settings.playback_mode() == crate::ProductionRunMode::FourX
-            || matches!(button.action, Action::Max)
-                && ux.settings.playback_mode() == crate::ProductionRunMode::MaxSpeed
-            || matches!(button.action, Action::Focus) && ux.settings.pause_on_focus_loss;
         let color = if available(button.action) {
-            button_color(*interaction, selected, active)
+            button_color(*interaction, selected)
         } else {
-            paper::WELL
+            RESTING_FILL
         };
         if background.0 != color {
             background.0 = color;
@@ -1560,6 +1559,16 @@ mod load_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pointer_hover_keeps_a_distinct_fill_from_keyboard_focus() {
+        assert_eq!(button_color(Interaction::None, true), FOCUSED_FILL);
+        assert_eq!(button_color(Interaction::Hovered, true), FOCUSED_FILL);
+        assert_eq!(button_color(Interaction::Hovered, false), HOVER_FILL);
+        assert_eq!(button_color(Interaction::Pressed, false), HOVER_FILL);
+        assert_ne!(FOCUSED_FILL, HOVER_FILL);
+        assert_ne!(RESTING_FILL, HOVER_FILL);
+    }
+
     #[test]
     fn either_speech_enter_captures_the_opening_frame_before_world_input() {
         for code in [KeyCode::Enter, KeyCode::NumpadEnter] {
@@ -1943,11 +1952,7 @@ mod tests {
         // Controlled fixture: first row focused, 1x selected, Autopause on.
         let mut buttons = world.query::<(&MenuButton, &mut BackgroundColor)>();
         for (button, mut color) in buttons.iter_mut(&mut world) {
-            color.0 = button_color(
-                Interaction::None,
-                button.index == 0,
-                matches!(button.action, Action::OneX | Action::Focus),
-            );
+            color.0 = button_color(Interaction::None, button.index == 0);
         }
         let mut fixtures = Vec::new();
         for size in [

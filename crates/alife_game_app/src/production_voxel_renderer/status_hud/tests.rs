@@ -146,10 +146,23 @@ fn values_use_measured_world_fields_and_leave_missing_channels_unknown() {
     row.body.temperature_stress = 0.93;
     assert_eq!(
         QUANTITIES.map(|quantity| quantity.value(&row)),
-        [Some(0.11), None, Some(0.22), None, Some(0.47), None]
+        [Some(1. - 0.11), None, Some(0.22), None, Some(0.47), None]
     );
     row.body.energy = f32::NAN;
     assert_eq!(Quantity::Energy.value(&row), None);
+}
+
+#[test]
+fn hunger_fullness_and_meter_color_fall_as_deficit_rises() {
+    let mut row = row();
+    for (hunger, color) in [(0., paper::SAGE), (0.7, paper::AMBER), (1., paper::CORAL)] {
+        row.biochemistry.homeostasis.drives.hunger = hunger;
+        let fullness = Quantity::Hunger.value(&row).unwrap();
+        assert_eq!(fullness, 1. - hunger);
+        assert_eq!(Quantity::fill(fullness), color);
+    }
+    row.biochemistry.homeostasis.drives.hunger = 1.2;
+    assert_eq!(Quantity::Hunger.value(&row), None);
 }
 
 #[test]
@@ -210,6 +223,79 @@ fn gameplay_hud_reserves_less_than_twelve_percent_at_1080p() {
         w.get::<AccessibilityNode>(card).unwrap().role(),
         Role::Group
     );
+}
+
+#[test]
+fn strip_and_card_tooltips_fit_the_view_and_keep_their_one_word_labels() {
+    for size in [Vec2::new(1920., 1080.), Vec2::new(320., 480.)] {
+        let mut app = care_dock::tests::layout_app(size);
+        let world = authoritative_world();
+        let id = world.entity_id("agent").unwrap();
+        app.insert_resource(
+            LiveBrainPresentationFrameResource::from_authoritative_world(&world).unwrap(),
+        );
+        let w = app.world_mut();
+        w.resource_mut::<Fvr03ProductionVoxelSelectionResource>()
+            .selected = Some(StableVoxelObjectRef {
+            kind: StableVoxelRefKind::Creature,
+            stable_id: Some(id),
+            tile: None,
+            chunk: VoxelChunkCoord::for_tile(16, VoxelTileCoord::new(0, 0)),
+        });
+        spawn(w);
+        sync(w);
+
+        let controls = w
+            .query::<(Entity, &Control)>()
+            .iter(w)
+            .filter_map(|(entity, action)| {
+                let label = match action {
+                    Control::Map => "Map",
+                    Control::Family => "Family",
+                    Control::Garden => "Garden",
+                    Control::Photos => "Photos",
+                    Control::Menu => "Menu",
+                    Control::Follow => "Follow",
+                    Control::Talk => "Talk",
+                    Control::Next => "Next",
+                    _ => return None,
+                };
+                Some((entity, label))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(controls.len(), 9);
+        for &(entity, _) in &controls {
+            w.entity_mut(entity).insert(Interaction::Hovered);
+        }
+        app.add_systems(Update, paper::sync_tooltips);
+        app.update();
+        app.update();
+
+        let w = app.world_mut();
+        for (entity, label) in controls {
+            let tip = w
+                .get::<Children>(entity)
+                .unwrap()
+                .iter()
+                .find(|&child| w.get::<paper::Tooltip>(child).is_some())
+                .unwrap();
+            let text = w.get::<Children>(tip).unwrap()[0];
+            assert_eq!(w.get::<Text>(text).unwrap().0, label);
+            assert_eq!(w.get::<Visibility>(tip), Some(&Visibility::Inherited));
+            let center = w
+                .get::<bevy::ui::UiGlobalTransform>(tip)
+                .unwrap()
+                .affine()
+                .translation;
+            let extent = w.get::<ComputedNode>(tip).unwrap().size() * 0.5;
+            assert!(
+                extent.x > 0.
+                    && (center - extent).cmpge(Vec2::ZERO).all()
+                    && (center + extent).cmple(size).all(),
+                "{label} tooltip outside {size:?}: center={center:?} extent={extent:?}"
+            );
+        }
+    }
 }
 
 #[test]

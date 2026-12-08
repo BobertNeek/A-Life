@@ -99,6 +99,7 @@ pub(super) fn tooltip(world: &mut World, parent: Entity, label: &str, below: boo
                 position_type: PositionType::Absolute,
                 top: if below { position } else { Val::Auto },
                 bottom: if below { Val::Auto } else { position },
+                right: if below { Val::Px(0.) } else { Val::Auto },
                 align_self: AlignSelf::Center,
                 padding: UiRect::axes(Val::Px(8.), Val::Px(3.)),
                 ..border(1.5, 8.)
