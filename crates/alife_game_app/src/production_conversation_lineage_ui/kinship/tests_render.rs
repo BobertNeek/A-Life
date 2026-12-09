@@ -46,19 +46,20 @@ fn capture_family_navigation_using_real_accessibility_actions() {
     std::fs::create_dir_all(&out).unwrap();
     println!("Family fixture: {}", out.display());
     let mut app = App::new();
+    let plugins = DefaultPlugins.set(WinitPlugin {
+        run_on_any_thread: true,
+    });
+    #[cfg(feature = "production-voxel-frontend")]
+    let plugins = plugins.disable::<bevy::audio::AudioPlugin>();
     app.add_plugins(
-        DefaultPlugins
-            .set(WinitPlugin {
-                run_on_any_thread: true,
-            })
-            .set(WindowPlugin {
-                primary_window: Some(Window {
-                    title: "Qualia family album | UI fixture".to_owned(),
-                    resolution: (640, 360).into(),
-                    ..default()
-                }),
+        plugins.set(WindowPlugin {
+            primary_window: Some(Window {
+                title: "Qualia family album | UI fixture".to_owned(),
+                resolution: (640, 360).into(),
                 ..default()
             }),
+            ..default()
+        }),
     )
     .insert_resource(WinitSettings::continuous());
     let mut ui = super::super::speech_completion_state_tests::state();

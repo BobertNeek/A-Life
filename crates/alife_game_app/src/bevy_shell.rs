@@ -1078,6 +1078,39 @@ pub fn build_production_voxel_frontend_app_shell_with_runtime(
     build_production_voxel_frontend_app_shell_inner(launch, summary, runtime)
 }
 
+#[cfg(feature = "production-voxel-frontend")]
+fn configure_frontend_audio(
+    plugins: bevy::app::PluginGroupBuilder,
+    silent: bool,
+    capture_audio: Option<bool>,
+) -> bevy::app::PluginGroupBuilder {
+    if silent || capture_audio == Some(false) {
+        plugins.disable::<bevy::audio::AudioPlugin>()
+    } else {
+        plugins
+    }
+}
+
+#[cfg(all(test, feature = "production-voxel-frontend"))]
+#[test]
+fn automation_audio_is_disabled_before_the_device_opens() {
+    use bevy::audio::AudioPlugin;
+
+    for (silent, capture_audio, enabled) in [
+        (true, None, false),
+        (true, Some(true), false),
+        (false, Some(false), false),
+        (false, Some(true), true),
+        (false, None, true),
+    ] {
+        assert_eq!(
+            configure_frontend_audio(DefaultPlugins.build(), silent, capture_audio)
+                .enabled::<AudioPlugin>(),
+            enabled
+        );
+    }
+}
+
 fn build_production_voxel_frontend_app_shell_inner(
     launch: &crate::ProductionVoxelLaunchConfig,
     mut summary: crate::ProductionVoxelLaunchSummary,
@@ -1124,34 +1157,41 @@ fn build_production_voxel_frontend_app_shell_inner(
                 .stack_size(16 * 1024 * 1024)
                 .build()
         });
-        let present_mode = if launch.record_performance
-            || crate::production_voxel_renderer::renderer_benchmark::enabled()
+        let measuring_performance = launch.record_performance
+            || crate::production_voxel_renderer::renderer_benchmark::enabled();
+        let present_mode = if measuring_performance
             || summary.ui_settings.playback_mode() == crate::ProductionRunMode::MaxSpeed
         {
             PresentMode::Immediate
         } else {
             PresentMode::AutoVsync
         };
-        app.add_plugins(
-            DefaultPlugins
-                .set(AssetPlugin {
-                    file_path: production_voxel_asset_root(),
-                    ..default()
-                })
-                .set(production_voxel_render_plugin(launch.record_performance))
-                .set(WindowPlugin {
-                    primary_window: Some(Window {
-                        title: summary.window_title.clone(),
-                        name: Some("alife.production_voxel_frontend".to_string()),
-                        resolution: summary.resolution.into(),
-                        present_mode,
-                        window_theme: Some(WindowTheme::Dark),
-                        ..default()
-                    }),
-                    exit_condition: ExitCondition::OnPrimaryClosed,
+        let plugins = DefaultPlugins
+            .set(AssetPlugin {
+                file_path: production_voxel_asset_root(),
+                ..default()
+            })
+            .set(production_voxel_render_plugin(launch.record_performance))
+            .set(WindowPlugin {
+                primary_window: Some(Window {
+                    title: summary.window_title.clone(),
+                    name: Some("alife.production_voxel_frontend".to_string()),
+                    resolution: summary.resolution.into(),
+                    present_mode,
+                    window_theme: Some(WindowTheme::Dark),
                     ..default()
                 }),
-        );
+                exit_condition: ExitCondition::OnPrimaryClosed,
+                ..default()
+            });
+        #[cfg(feature = "production-voxel-frontend")]
+        let plugins = {
+            // A dedicated audio review can opt in. Image capture is silent by default.
+            let capture_audio = std::env::var_os("ALIFE_GRAPHICS_CAPTURE_DIR")
+                .map(|_| std::env::var("ALIFE_CAPTURE_AUDIO").ok().as_deref() == Some("1"));
+            configure_frontend_audio(plugins, cfg!(test) || measuring_performance, capture_audio)
+        };
+        app.add_plugins(plugins);
         // Only the lightweight edge pass is used; temporal effects require a different render graph.
         app.add_plugins(bevy_anti_alias::fxaa::FxaaPlugin);
         #[cfg(feature = "vfx-hanabi")]
