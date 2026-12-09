@@ -1,6 +1,6 @@
 # Brain Scaling, World Epochs & Developmental Plasticity Plan
 
-> **Document role:** Strategic order-of-operations and architectural intent for multi-tier brain scaling (`Standard2048 → Large4096 → Cognitive32768 / Student131k → Ascended1M / Ascended5M`), live-world evolutionary epochs, inter-layer hooks, and developmental synaptogenesis/pruning. Current implementation state lives in [STATUS.md](STATUS.md); measured outcomes live in [EVIDENCE.md](EVIDENCE.md); organism-level design intent lives in the [controlling architecture](architecture/ALife_Complete_Organism_and_Intelligence_Architecture_v2.0_CONTROLLING.md).
+> **Document role:** Strategic order-of-operations and architectural intent for multi-tier brain scaling (`Standard2048 → Large4096 → Cognitive32768 / Student131k → Ascended1M / Ascended5M`), live-world evolutionary epochs, inter-layer hooks, and developmental synaptogenesis/pruning. The exact `N2048` chemical-to-behavior API and `n288..n303` relay bank live in [NEUROCHEMICAL_CONTRACT.md](NEUROCHEMICAL_CONTRACT.md); current implementation state lives in [STATUS.md](STATUS.md); measured outcomes live in [EVIDENCE.md](EVIDENCE.md); organism-level design intent lives in the [controlling architecture](architecture/ALife_Complete_Organism_and_Intelligence_Architecture_v2.0_CONTROLLING.md).
 
 ## 1. Layered Brain Model ("Geological Strata")
 
@@ -66,7 +66,7 @@ Because higher expansions focus increasingly on **planning, episodic reasoning, 
 - **Prediction residual / novelty trigger:** Clean surprise signal from `TemporalPredictive` to wake up metabolically expensive deliberation (`ponder_microsteps`, `consequence_rollout`, and later slow cortical bursts) only when reflexes are insufficient.
 
 ### Downward Control Bus (Higher Cortex → Lower Layers)
-- **Named reflex relay handles:** Keep lower-tier RL reflexes funneled through a compact, identifiable relay bank (e.g., the `N2048` `FlexibleReserve` reflex relays) so future `N4096+` executive circuits have clean targets for selective top-down inhibition without rewriting the reflexes themselves.
+- **Named reflex relay handles:** Keep lower-tier RL reflexes funneled through a compact, identifiable relay bank (the `N2048` 16-channel pristine `InteroceptiveMotivational` Chemical Relay Bank at `n288..n303`, mapped 1-to-1 from `n256..n271` per [NEUROCHEMICAL_CONTRACT.md](NEUROCHEMICAL_CONTRACT.md)) so future `N4096+` executive circuits have clean targets for selective top-down inhibition without rewriting the reflexes themselves.
 - **Dedicated memory write/query ports:** Maintain uncluttered write and retrieval gates into `MemoryInterface` (mirroring `R62`'s dedicated RL KV-write port) so higher reasoning and language layers can deliberately store and query episodic facts.
 - **Stable language codebook contract:** Preserve `BASIC_VOCABULARY_V1` (`1..=18`) and the `256`-slot codebook (`LearnedAliasDialect` dynamic slots `129..=192`) across every tier, widening sequence/working-context capacity as syntax grows.
 - **Multi-timescale ATP-gated cadences:** Keep reflexes tick-rate (`20–60 Hz`), memory/association mid-rate (`5–15 Hz`), and higher reasoning bursts event-gated at lower cadence with real ATP/fatigue cost.

@@ -11,6 +11,7 @@ Start at root [AGENTS.md](../AGENTS.md) and [README.md](../README.md). Read only
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Crate map, neural tick, biology/aging, clearance, voxel startup, persistence |
 | [ROADMAP.md](ROADMAP.md) | Priorities from care loop and Creature English to brain scaling and `AOA-DEF-005` |
 | [BRAIN_SCALING_AND_EVOLUTION_PLAN.md](BRAIN_SCALING_AND_EVOLUTION_PLAN.md) | Staged brain-expansion order, live-world evolution epochs, inter-layer hooks, and developmental pruning |
+| [NEUROCHEMICAL_CONTRACT.md](NEUROCHEMICAL_CONTRACT.md) | `N2048` 16-channel chemical-to-behavior API, priority rules, `n288..n303` relay bank, and Bio-Steering gate |
 | [DEVELOPMENT.md](DEVELOPMENT.md) | Windows commands, controls, check suites, headless tracing, GPU benchmarks |
 | [REFERENCE.md](REFERENCE.md) | Grounded sensing/Eat/Play/steering rules, `BrainScaleTier`, inheritance, SLM, archive rules |
 | [EVIDENCE.md](EVIDENCE.md) | Evidence standards, honest failure states, and historical campaign links |
