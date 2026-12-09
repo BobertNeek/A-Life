@@ -182,29 +182,34 @@ pub(super) fn sync_tool(world: &mut World, selected: Option<StableVoxelObjectRef
             icon.image = image.clone();
         }
     }
-    for (mut visibility, mut a, mut interaction, mut border) in world
+    use super::parchment as paper;
+    for (mut a, interaction, mut border, mut background) in world
         .query_filtered::<(
-            &mut Visibility,
             &mut AccessibilityNode,
-            &mut Interaction,
+            &Interaction,
             &mut BorderColor,
+            &mut BackgroundColor,
         ), With<GardenTool>>()
         .iter_mut(world)
     {
-        if let Some((_, label)) = art {
-            *visibility = Visibility::Inherited;
-            a.clear_hidden();
-            a.set_label(label);
-        } else {
-            *visibility = Visibility::Hidden;
+        if debug {
             a.set_hidden();
-            *interaction = Interaction::None;
-        }
-        *border = if armed {
-            BorderColor::all(sanctuary_ink::JADE)
         } else {
-            sanctuary_ink::bevel(*interaction != Interaction::Pressed)
-        };
+            a.clear_hidden();
+        }
+        if let Some((_, label)) = art {
+            a.set_label(label);
+            a.clear_disabled();
+        } else {
+            a.set_label("Plant. U.");
+            a.set_disabled();
+        }
+        border.set_if_neq(BorderColor::all(if armed {
+            paper::AMBER
+        } else {
+            paper::STONE
+        }));
+        background.set_if_neq(BackgroundColor(paper::button_color(*interaction, armed)));
     }
 }
 
@@ -389,6 +394,12 @@ mod plants {
     use alife_world::orchard::OrchardStage;
     #[derive(Component)]
     pub(in crate::production_voxel_renderer) struct Plant(VoxelTileCoord, OrchardStage);
+    #[derive(Component)]
+    pub(in crate::production_voxel_renderer) struct GardenScene(VoxelTileCoord, OrchardStage);
+
+    #[derive(Component)]
+    pub(in crate::production_voxel_renderer) struct CropScene;
+
     #[derive(Default)]
     pub(in crate::production_voxel_renderer) struct AssetsCache(
         Option<([Handle<Mesh>; 4], Handle<StandardMaterial>)>,
@@ -410,6 +421,8 @@ mod plants {
         mut pot_cache: Local<wick_pot::PotArt>,
         live_seat: court::PreviewInput,
         mut pots: Query<(Entity, &wick_pot::WickPiece, &mut Transform), Without<Plant>>,
+        gardens: Query<(Entity, &mut GardenScene, &Children)>,
+        mut crops: Query<&mut SceneRoot, With<CropScene>>,
         mut rims: court::Rims<'_, '_>,
         mut query: Query<
             (Entity, &mut Plant, &mut Mesh3d, &mut Transform),
@@ -417,6 +430,14 @@ mod plants {
         >,
     ) {
         let live = runtime.as_ref().map(|r| r.runtime.world());
+        if let (Some(w), Some(server), Some(surface)) =
+            (live, server.as_deref(), surface.as_deref())
+        {
+            if w.island_climate().is_some() {
+                sync_natural(&mut commands, w, server, surface, gardens, &mut crops);
+                return;
+            }
+        }
         wick_pot::sync(
             live,
             dock.as_deref(),
@@ -512,6 +533,82 @@ mod plants {
                 pose(b.tile),
                 bevy::picking::Pickable::IGNORE,
             ));
+        }
+    }
+    fn sync_natural(
+        commands: &mut Commands,
+        world: &alife_world::HeadlessWorld,
+        server: &AssetServer,
+        surface: &creature_grounding::RenderedTerrainSurface,
+        mut gardens: Query<(Entity, &mut GardenScene, &Children)>,
+        crops: &mut Query<&mut SceneRoot, With<CropScene>>,
+    ) {
+        let scene = |asset: &str| {
+            server.load(
+                bevy::gltf::GltfAssetLabel::Scene(0)
+                    .from_asset(format!("landscape/island-v2/props/{asset}.glb")),
+            )
+        };
+        let crop = |stage| {
+            scene(match stage {
+                OrchardStage::Seed => "crop_seed",
+                OrchardStage::Bud => "crop_sprout",
+                OrchardStage::Bloom => "crop_bloom",
+                OrchardStage::Ripe => "crop_ripe",
+            })
+        };
+        let mut beds: BTreeMap<_, _> = world
+            .ecology()
+            .orchard_beds
+            .iter()
+            .map(|bed| (bed.tile, bed.stage(world.tick())))
+            .collect();
+        for (entity, mut garden, children) in &mut gardens {
+            let Some(stage) = beds.remove(&garden.0) else {
+                commands.entity(entity).despawn();
+                continue;
+            };
+            if garden.1 != stage {
+                garden.1 = stage;
+                let handle = crop(stage);
+                for child in children {
+                    if let Ok(mut root) = crops.get_mut(*child) {
+                        root.0 = handle.clone();
+                    }
+                }
+            }
+        }
+        for (tile, stage) in beds {
+            let authored = alife_world::island_dressing::island_dressing()
+                .iter()
+                .find(|row| {
+                    row.kind == "garden_bed_wood"
+                        && row.position[0].floor() as i32 == tile.x
+                        && row.position[2].floor() as i32 == tile.z
+                });
+            let position = authored.map_or_else(
+                || {
+                    let at = Vec3::new(tile.x as f32 + 0.5, 0., tile.z as f32 + 0.5);
+                    at.with_y(surface.height(at).unwrap_or(0.))
+                },
+                |row| Vec3::from_array(row.position),
+            );
+            commands
+                .spawn((
+                    GardenScene(tile, stage),
+                    SceneRoot(scene("garden_bed_wood")),
+                    Transform::from_translation(position),
+                    Fvr04ProductionRuntimeSceneRoot,
+                ))
+                .with_children(|parent| {
+                    for x in [-0.56, 0., 0.56] {
+                        parent.spawn((
+                            CropScene,
+                            SceneRoot(crop(stage)),
+                            Transform::from_xyz(x, 0.22, 0.).with_scale(Vec3::splat(0.72)),
+                        ));
+                    }
+                });
         }
     }
 }

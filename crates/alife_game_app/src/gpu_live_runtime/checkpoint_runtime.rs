@@ -781,6 +781,16 @@ impl GpuLiveBrainRuntime {
 
     #[cfg_attr(not(feature = "bevy-app"), allow(dead_code))]
     pub(crate) fn poll_persistence_for_shutdown(&mut self) -> Result<(), GameAppShellError> {
+        // A paused owner has no next tick to start a buffered journal batch.
+        // Preserve the existing publication order when an exact capture owns the durable base.
+        if self.sleep_journal_publication_worker.is_none()
+            && self.checkpoint_durability.is_some()
+            && !self.exact_checkpoint_coordinator.is_active()
+            && !self.pending_sleep_journal_entries.is_empty()
+        {
+            let pending = std::mem::take(&mut self.pending_sleep_journal_entries);
+            self.start_sleep_journal_publication(pending)?;
+        }
         self.poll_sleep_journal_publication()?;
         self.poll_exact_population_checkpoint()?;
         if matches!(

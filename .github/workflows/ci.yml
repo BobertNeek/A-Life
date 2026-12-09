@@ -85,9 +85,9 @@ jobs:
         with:
           toolchain: stable
           components: clippy
-      - name: Install Linux controller build dependency
+      - name: Install Linux controller and audio build dependencies
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libudev-dev
+        run: sudo apt-get update && sudo apt-get install -y libudev-dev libasound2-dev
       - name: Decode and reject zstd KTX2 through the production Bevy image path
         run: cargo test --locked -p alife_game_app --features production-voxel-frontend --test bevy_texture_decode
       - name: Check native production targets
@@ -121,8 +121,8 @@ jobs:
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master; stable toolchain
         with:
           toolchain: stable
-      - name: Install Linux controller build dependency
-        run: sudo apt-get update && sudo apt-get install -y libudev-dev
+      - name: Install Linux controller and audio build dependencies
+        run: sudo apt-get update && sudo apt-get install -y libudev-dev libasound2-dev
       - name: Run island output change-tick and invalidation CPU tests
         run: 'cargo test --locked -p alife_game_app --features production-voxel-frontend --lib production_voxel_renderer::island::update_tests:: -- --test-threads=1 --color=never'
       - name: Run camera clamp and change-tick CPU tests

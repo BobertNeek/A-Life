@@ -1,137 +1,101 @@
-//! Wordless selected-creature identity, physiology, possession and playback readout.
-//! Icon meters show measured quantities, not seven interchangeable needs or health scores.
-use super::*;
+//! Selected Hearthling readout, sanctuary controls, and evidence-backed alerts.
+use super::{parchment as paper, *};
+use accesskit::{Action as AccessibleAction, Role};
 use alife_world::{
     HeadlessWorld, PlayerCareKind, PlayerCareReceipt, PlayerFamiliarity, PresentationEvidence,
-    WorldObject,
 };
-use bevy::a11y::AccessibilityNode;
-use bevy::image::{CompressedImageFormats, ImageSampler, ImageType};
-use bevy::prelude::*;
-use bevy::ui::{BorderColor, BorderRadius, FocusPolicy, UiRect};
+use bevy::{
+    a11y::{AccessibilityNode, ActionRequest},
+    ecs::message::MessageCursor,
+    prelude::*,
+    ui::{BorderColor, FocusPolicy, UiRect},
+};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Component)]
+const DAY_TICKS: u64 = 19_200;
+const CARD_WIDTH: f32 = 248.;
+const CARD_HEIGHT: f32 = 158.;
+
+#[derive(Clone, Copy, Debug, Component, PartialEq, Eq)]
 enum Quantity {
     Hunger,
+    Thirst,
     Energy,
-    Fatigue,
-    Calm,
-    SleepPressure,
-    PraiseSignal,
-    Familiarity,
+    Warmth,
+    Health,
+    Mood,
 }
-const QUANTITIES: [Quantity; 7] = [
+const QUANTITIES: [Quantity; 6] = [
     Quantity::Hunger,
+    Quantity::Thirst,
     Quantity::Energy,
-    Quantity::Fatigue,
-    Quantity::Calm,
-    Quantity::SleepPressure,
-    Quantity::PraiseSignal,
-    Quantity::Familiarity,
+    Quantity::Warmth,
+    Quantity::Health,
+    Quantity::Mood,
 ];
+
 impl Quantity {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Hunger => "hunger",
-            Self::Energy => "energy",
-            Self::Fatigue => "fatigue",
-            Self::Calm => "calm",
-            Self::SleepPressure => "sleep",
-            Self::PraiseSignal => "praise",
-            Self::Familiarity => "familiarity",
-        }
-    }
-    fn accessible_name(self) -> &'static str {
+    fn label(self) -> &'static str {
         match self {
             Self::Hunger => "Hunger",
+            Self::Thirst => "Thirst",
             Self::Energy => "Energy",
-            Self::Fatigue => "Fatigue",
-            Self::Calm => "Calm",
-            Self::SleepPressure => "Sleep pressure",
-            Self::PraiseSignal => "Praise signal",
-            Self::Familiarity => "Familiarity",
+            Self::Warmth => "Warmth",
+            Self::Health => "Health",
+            Self::Mood => "Mood",
         }
     }
+
     fn value(self, row: &WorldOrganismPresentationRow) -> Option<f32> {
-        // Familiarity is history, not physiology: the row carries the
-        // decayed record, or nothing when the creature has no history.
-        // The meter maps [-1, 1] to [0, 1] (wary empty, stranger half,
-        // trusting full); unknown stays unknown, never a midpoint.
-        let h = &row.biochemistry.homeostasis;
-        let raw = match self {
-            Self::Hunger => h.drives.hunger,
-            Self::Energy => row.biochemistry.body.energy,
-            Self::Fatigue => h.drives.fatigue,
-            Self::Calm => h.drives.fear,
-            Self::SleepPressure => h.hormones.sleep_pressure,
-            Self::PraiseSignal => h.hormones.extension[0],
-            Self::Familiarity => {
-                return match row.familiarity {
-                    PresentationEvidence::Observed { value, .. } => {
-                        normalized((value.value + 1.0) * 0.5)
-                    }
-                    PresentationEvidence::Unknown => None,
-                }
-            }
-        };
-        // Validate before transformation: malformed fear must not become apparent calm.
-        normalized(raw).map(|value| {
-            if self == Self::Calm {
-                1.0 - value
-            } else {
-                value
-            }
+        let measured = normalized(match self {
+            Self::Hunger => row.biochemistry.homeostasis.drives.hunger,
+            Self::Energy => row.body.energy,
+            Self::Health => row.body.health,
+            Self::Thirst => row.island_vitals?.hydration,
+            Self::Warmth => row.island_vitals?.warmth,
+            Self::Mood => row.island_vitals?.mood,
+        })?;
+        Some(if self == Self::Hunger {
+            1. - measured
+        } else {
+            measured
         })
     }
-    fn warning(self, value: f32) -> bool {
-        match self {
-            Self::Hunger | Self::Fatigue | Self::SleepPressure => value >= 0.65,
-            Self::Energy | Self::Calm => value <= 0.35,
-            Self::PraiseSignal | Self::Familiarity => false,
-        }
-    }
-    fn meter_color(self, value: f32) -> Color {
-        if self.warning(value) {
-            Color::srgb(0.96, 0.63, 0.28)
-        } else if matches!(self, Self::Hunger | Self::Fatigue | Self::SleepPressure) {
-            Color::srgb(0.65, 0.76, 0.82)
-        } else {
-            Color::srgb(0.42, 0.83, 0.71)
+
+    fn fill(fullness: f32) -> Color {
+        match 1. - fullness {
+            v if v >= 0.8 => paper::CORAL,
+            v if v >= 0.65 => paper::AMBER,
+            _ => paper::SAGE,
         }
     }
 }
+
 fn normalized(value: f32) -> Option<f32> {
     (value.is_finite() && (0.0..=1.0).contains(&value)).then_some(value)
 }
 
-#[derive(Debug, Clone, PartialEq)]
-struct Readout {
-    stable_id: u64,
-    name: Option<String>,
-    values: [Option<f32>; 7],
-    holding_food: bool,
-}
-impl Readout {
-    fn from_row<'a>(
-        stable_id: WorldEntityId,
-        organism_id: OrganismId,
-        row: Option<&WorldOrganismPresentationRow>,
-        objects: impl IntoIterator<Item = &'a WorldObject>,
-    ) -> Self {
-        let row = row.filter(|row| valid_row(stable_id, organism_id, row));
-        Self {
-            stable_id: stable_id.raw(),
-            name: row.map(|row| row.object.label.clone()),
-            values: QUANTITIES.map(|quantity| row.and_then(|row| quantity.value(row))),
-            // Possession is physical ownership, never a nearby fruit or a motor intention.
-            holding_food: row.is_some()
-                && objects.into_iter().any(|object| {
-                    object.kind == WorldObjectKind::Food
-                        && !object.consumed
-                        && object.carried_by == Some(organism_id)
-                }),
-        }
+pub(super) fn urgent_need(row: &WorldOrganismPresentationRow) -> Option<(&'static str, f32)> {
+    if !valid_row(row.world_entity_id, row.organism_id, row) {
+        return None;
     }
+    let pain = normalized(row.biochemistry.homeostasis.drives.pain).unwrap_or(0.);
+    [
+        Quantity::Hunger,
+        Quantity::Thirst,
+        Quantity::Warmth,
+        Quantity::Health,
+    ]
+    .into_iter()
+    .filter_map(|need| {
+        let deficit = need.value(row).map_or(0., |fullness| 1. - fullness);
+        let severity = if need == Quantity::Health {
+            deficit.max(pain)
+        } else {
+            deficit
+        };
+        (severity >= 0.8).then_some((need.label(), severity))
+    })
+    .max_by(|a, b| a.1.total_cmp(&b.1))
 }
 
 /// DEBUG-ONLY inspector line for the selected creature's last observed
@@ -223,689 +187,574 @@ fn valid_row(
         && !row.object.consumed
         && row.lifecycle.is_alive()
 }
+
 #[derive(Component)]
-struct HudDecoration;
+struct Card;
 #[derive(Component)]
-struct HudRoot;
+struct Strip;
 #[derive(Component)]
-struct Identity;
+struct Alert;
 #[derive(Component)]
-struct IdentityHeader;
+struct Day;
 #[derive(Component)]
-struct CrestBar(u32);
+struct Daylight;
 #[derive(Component)]
-struct CreatureName;
-/// Pointer and accessibility entry point for the shared naming composer.
+struct WeatherGlyph;
 #[derive(Component)]
-pub(crate) struct RenameButton;
-/// Explicit header actions are the only HUD nodes allowed to intercept a click.
+struct WeatherBadge;
 #[derive(Component)]
-struct SelectionAction;
+struct WeatherTip;
 #[derive(Component)]
-struct HeldFood;
+struct PhaseTip;
 #[derive(Component)]
-struct QuantityGrid;
+struct Stage;
 #[derive(Component)]
-struct QuantityIcon;
+struct Age;
 #[derive(Component)]
-struct MeterTrack(Quantity);
+struct NameText;
 #[derive(Component)]
-struct MeterFill(Quantity);
+struct AlertName;
+#[derive(Component)]
+struct Portrait;
+#[derive(Component)]
+struct PortraitCamera;
+#[derive(Component)]
+struct AlertIcon;
+#[derive(Component)]
+struct Fill(Quantity);
 #[derive(Component)]
 struct Unknown(Quantity);
 #[derive(Component)]
-struct Warning(Quantity);
+struct Meter(Quantity);
 #[derive(Component)]
-struct Count;
-#[derive(Component)]
-struct StatusRoot;
-#[derive(Component)]
-struct Playback;
+pub(crate) struct RenameButton;
+
+#[derive(Clone, Copy, Debug, Component, PartialEq, Eq)]
+pub(crate) enum Control {
+    Follow,
+    Talk,
+    Family,
+    Next,
+    Urgent,
+    Pause,
+    Speed(crate::ProductionRunMode),
+    Map,
+    Garden,
+    Photos,
+    Menu,
+}
+#[derive(Default, Resource)]
+pub(crate) struct HudInput {
+    pub(crate) action: Option<Control>,
+    pub(super) pointer: bool,
+    pub(super) urgent: Option<WorldEntityId>,
+    held: bool,
+    reader: MessageCursor<ActionRequest>,
+}
 #[derive(Resource)]
 struct Icons(BTreeMap<&'static str, Handle<Image>>);
-const PANEL: Color = ink::GLASS;
-const CARD: Color = ink::WELL;
-const INK: Color = ink::PORCELAIN;
-const URGENT_INK: Color = Color::srgb(0.96, 0.72, 0.32);
-const HEADER_HEIGHT: f32 = 36.0;
-// The panel is exactly wide enough for seven meter cards in one row:
-// seven 52px cards plus six 8px gaps is 412px, plus 12px padding and
-// 6px border. Widening it (rather than wrapping to two rows) keeps the
-// selection panel fitting above the care dock at 640x360.
-const PANEL_WIDTH: f32 = 430.0;
-const EMBEDDED: [(&str, &[u8]); 14] = [
+
+const EMBEDDED: &[(&str, &[u8])] = &[
     (
-        "holding_food",
-        include_bytes!("../../../../assets/ui/status_hud/holding_food.png"),
-    ),
-    (
-        "hunger",
+        "Hunger",
         include_bytes!("../../../../assets/ui/status_hud/hunger.png"),
     ),
     (
-        "energy",
+        "Energy",
         include_bytes!("../../../../assets/ui/status_hud/energy.png"),
     ),
     (
-        "fatigue",
-        include_bytes!("../../../../assets/ui/status_hud/fatigue.png"),
-    ),
-    (
-        "calm",
-        include_bytes!("../../../../assets/ui/status_hud/calm.png"),
-    ),
-    (
-        "sleep",
-        include_bytes!("../../../../assets/ui/status_hud/sleep.png"),
-    ),
-    (
-        "praise",
-        include_bytes!("../../../../assets/ui/status_hud/praise.png"),
-    ),
-    (
-        "familiarity",
+        "Health",
         include_bytes!("../../../../assets/ui/status_hud/familiarity.png"),
     ),
     (
-        "selection",
-        include_bytes!("../../../../assets/ui/status_hud/selection.png"),
+        "Portrait",
+        include_bytes!("../../../../assets/ui/kinship/cameo.png"),
     ),
     (
-        "population",
-        include_bytes!("../../../../assets/ui/status_hud/population.png"),
+        "Talk",
+        include_bytes!("../../../../assets/ui/care_dock/speech.png"),
     ),
     (
-        "playing",
-        include_bytes!("../../../../assets/ui/status_hud/playing.png"),
+        "Family",
+        include_bytes!("../../../../assets/ui/kinship/family.png"),
     ),
     (
-        "paused",
+        "Next",
+        include_bytes!("../../../../assets/ui/kinship/next.png"),
+    ),
+    (
+        "Pause",
         include_bytes!("../../../../assets/ui/status_hud/paused.png"),
     ),
     (
-        "fast",
-        include_bytes!("../../../../assets/ui/status_hud/fast.png"),
+        "Garden",
+        include_bytes!("../../../../assets/ui/orchard/sow.png"),
     ),
     (
-        "warning",
-        include_bytes!("../../../../assets/ui/status_hud/warning.png"),
+        "Photos",
+        include_bytes!("../../../../assets/ui/field_camera/shutter.png"),
     ),
 ];
-use crate::production_voxel_renderer::sanctuary_ink::{self as ink, bevel};
-fn accessible(role: accesskit::Role, label: &str) -> AccessibilityNode {
-    let mut node = accesskit::Node::new(role);
-    node.set_label(label);
-    // The final layout/visibility reconciliation exposes only visible HUD nodes.
-    node.set_hidden();
-    AccessibilityNode(node)
-}
-fn decorative() -> (HudDecoration, AccessibilityNode) {
-    (
-        HudDecoration,
-        accessible(accesskit::Role::GenericContainer, ""),
-    )
-}
-fn icon(world: &mut World, parent: Entity, handle: Handle<Image>, size: f32) -> Entity {
+
+fn root(world: &mut World, marker: impl Component, node: Node, role: Role, label: &str) -> Entity {
     world
         .spawn((
-            ImageNode::new(handle),
-            decorative(),
-            Node {
-                width: Val::Px(size),
-                height: Val::Px(size),
-                flex_shrink: 0.0,
-                ..default()
-            },
-            ChildOf(parent),
+            marker,
+            node,
+            Interaction::None,
+            FocusPolicy::Block,
+            paper::label(role, label),
+            BorderColor::all(paper::WALNUT),
+            BackgroundColor(paper::PAPER),
+            GlobalZIndex(60),
         ))
         .id()
 }
+
+fn control(
+    world: &mut World,
+    parent: Entity,
+    icons: &Icons,
+    action: Control,
+    label: &str,
+    accessible: &str,
+    width: f32,
+    below: bool,
+) -> Entity {
+    let entity = world
+        .spawn((
+            action,
+            paper::button(width, 26.),
+            ChildOf(parent),
+            Interaction::None,
+            FocusPolicy::Block,
+            paper::label(Role::Button, accessible),
+            BackgroundColor(paper::WELL),
+            BorderColor::all(Color::NONE),
+        ))
+        .id();
+    if let Some(image) = icons.0.get(label) {
+        world.spawn((paper::icon(image.clone(), 16.), ChildOf(entity)));
+    } else if label != "Urgent" {
+        world.spawn((paper::text(label, 13.), ChildOf(entity)));
+    }
+    paper::tooltip(world, entity, label, below);
+    entity
+}
+
+fn divider(world: &mut World, parent: Entity) {
+    world.spawn((
+        Node {
+            width: Val::Px(1.),
+            height: Val::Px(19.),
+            ..default()
+        },
+        BackgroundColor(paper::STONE),
+        paper::decoration(),
+        ChildOf(parent),
+    ));
+}
+
 pub(super) fn spawn(world: &mut World) {
-    if !world.contains_resource::<Assets<Image>>() {
-        world.init_resource::<Assets<Image>>();
-    }
-    let mut handles = BTreeMap::new();
-    for (name, bytes) in EMBEDDED {
-        let image = Image::from_buffer(
-            bytes,
-            ImageType::Extension("png"),
-            CompressedImageFormats::NONE,
+    world.init_resource::<HudInput>();
+    world.init_resource::<Assets<Image>>();
+    let mut icons = Icons(
+        EMBEDDED
+            .iter()
+            .map(|&(name, bytes)| (name, care_dock::decode_png(world, bytes)))
+            .collect(),
+    );
+    icons.0.extend(super::parchment_glyphs::load(world));
+
+    let strip = root(
+        world,
+        Strip,
+        Node {
+            position_type: PositionType::Absolute,
+            top: Val::Px(12.),
+            right: Val::Px(12.),
+            height: Val::Px(40.),
+            align_items: AlignItems::Center,
+            column_gap: Val::Px(2.),
+            padding: UiRect::axes(Val::Px(8.), Val::Px(4.)),
+            ..paper::border(2., 12.)
+        },
+        Role::Toolbar,
+        "Sanctuary",
+    );
+    world.spawn((
+        Day,
+        paper::text("Day 1", 14.),
+        TextLayout::new_with_no_wrap(),
+        ChildOf(strip),
+    ));
+    for (image, hint) in [("Sun", "Time"), ("Weather", "Weather")] {
+        let badge = world
+            .spawn((
+                paper::button(25., 26.),
+                Interaction::None,
+                FocusPolicy::Pass,
+                paper::label(
+                    Role::Image,
+                    if image == "Weather" {
+                        "Weather unknown"
+                    } else {
+                        hint
+                    },
+                ),
+                ChildOf(strip),
+            ))
+            .id();
+        let mut glyph = ImageNode::new(icons.0[image].clone());
+        glyph.color = if image == "Weather" {
+            paper::STONE
+        } else {
+            paper::WALNUT
+        };
+        let entity = world
+            .spawn((
+                glyph,
+                Node {
+                    width: Val::Px(17.),
+                    height: Val::Px(17.),
+                    ..default()
+                },
+                paper::decoration(),
+                ChildOf(badge),
+            ))
+            .id();
+        if image == "Sun" {
+            world.entity_mut(entity).insert(Daylight);
+        } else {
+            world.entity_mut(entity).insert(WeatherGlyph);
+            world.entity_mut(badge).insert(WeatherBadge);
+        }
+        let tip = paper::tooltip(
+            world,
+            badge,
+            if image == "Weather" {
+                "Weather unknown"
+            } else {
+                hint
+            },
             true,
-            ImageSampler::linear(),
-            RenderAssetUsages::default(),
-        )
-        .expect("embedded HUD PNG is validated by CPU tests");
-        handles.insert(name, world.resource_mut::<Assets<Image>>().add(image));
+        );
+        if image == "Sun" {
+            world.entity_mut(tip).insert(PhaseTip);
+        } else {
+            world.entity_mut(tip).insert(WeatherTip);
+        }
     }
-    let image = |name| handles.get(name).unwrap().clone();
-    let status = world
+    divider(world, strip);
+    use crate::ProductionRunMode::{FourX, OneX, TwoX};
+    for (action, label, accessible, w) in [
+        (Control::Pause, "Pause", "Pause or resume. Space.", 26.),
+        (Control::Speed(OneX), "1x", "Normal speed. 1.", 26.),
+        (Control::Speed(TwoX), "2x", "Double speed. 2.", 26.),
+        (Control::Speed(FourX), "4x", "Quadruple speed. 4.", 26.),
+    ] {
+        control(world, strip, &icons, action, label, accessible, w, true);
+    }
+    divider(world, strip);
+    for (action, label, accessible) in [
+        (Control::Map, "Map", "Island map. M."),
+        (Control::Family, "Family", "Family tree. Y."),
+        (Control::Garden, "Garden", "Garden survey. F6."),
+        (Control::Photos, "Photos", "Photo album. F5."),
+        (Control::Menu, "Menu", "Open player menu. Escape."),
+    ] {
+        control(world, strip, &icons, action, label, accessible, 28., true);
+    }
+
+    let card = root(
+        world,
+        Card,
+        Node {
+            position_type: PositionType::Absolute,
+            bottom: Val::Px(12.),
+            left: Val::Px(12.),
+            width: Val::Px(CARD_WIDTH),
+            height: Val::Px(CARD_HEIGHT),
+            padding: UiRect::all(Val::Px(8.)),
+            row_gap: Val::Px(5.),
+            flex_direction: FlexDirection::Column,
+            ..paper::border(2., 11.)
+        },
+        Role::Group,
+        "Selected creature",
+    );
+    let header = world
         .spawn((
-            Name::new("Rendered creature count and playback"),
-            StatusRoot,
-            accessible(
-                accesskit::Role::Group,
-                "Rendered creatures: 0. Playback: playing",
-            ),
+            paper::label(Role::Group, "Creature identity"),
             Node {
-                position_type: PositionType::Absolute,
-                left: Val::Px(16.0),
-                top: Val::Px(16.0),
-                height: Val::Px(48.0),
-                padding: UiRect::axes(Val::Px(10.0), Val::Px(6.0)),
-                border: UiRect::all(Val::Px(3.0)),
-                border_radius: BorderRadius::all(Val::Px(16.0)),
-                column_gap: Val::Px(8.0),
+                height: Val::Px(30.),
                 align_items: AlignItems::Center,
+                column_gap: Val::Px(5.),
                 ..default()
             },
-            BackgroundColor(PANEL),
-            bevel(true),
-            GlobalZIndex(30),
-        ))
-        .id();
-    let herd = icon(world, status, image("population"), 26.0);
-    world.entity_mut(herd).insert((Count, V0PlayerStatusChip));
-    let playback = icon(world, status, image("playing"), 22.0);
-    world.entity_mut(playback).insert(Playback);
-    let root = world
-        .spawn((
-            Name::new("Selected creature physiology readout"),
-            Node {
-                position_type: PositionType::Absolute,
-                left: Val::Px(16.0),
-                top: Val::Px(76.0),
-                width: Val::Px(PANEL_WIDTH),
-                padding: UiRect::all(Val::Px(6.0)),
-                border: UiRect::all(Val::Px(3.0)),
-                border_radius: BorderRadius::all(Val::Px(18.0)),
-                row_gap: Val::Px(4.0),
-                flex_direction: FlexDirection::Column,
-                ..default()
-            },
-            BackgroundColor(PANEL),
-            bevel(true),
-            GlobalZIndex(30),
-            HudRoot,
-            accessible(accesskit::Role::Group, "Selected creature"),
-            V0PlayerCreaturePanel,
-            Visibility::Hidden,
-        ))
-        .id();
-    let identity = world
-        .spawn((
-            Name::new("Actual selected stable identity, no portrait"),
-            IdentityHeader,
-            accessible(accesskit::Role::GenericContainer, ""),
-            Node {
-                width: Val::Percent(100.0),
-                height: Val::Px(HEADER_HEIGHT),
-                flex_shrink: 0.0,
-                align_items: AlignItems::Center,
-                column_gap: Val::Px(6.0),
-                ..default()
-            },
-            ChildOf(root),
-        ))
-        .id();
-    icon(world, identity, image("selection"), 16.0);
-    let crest = world
-        .spawn((
-            CreatureName,
-            accessible(accesskit::Role::Image, "Individual crest"),
-            Node {
-                height: Val::Px(24.0),
-                flex_grow: 1.0,
-                align_items: AlignItems::Center,
-                column_gap: Val::Px(4.0),
-                ..default()
-            },
-            ChildOf(identity),
+            ChildOf(card),
         ))
         .id();
     world.spawn((
-        Identity,
-        accessible(accesskit::Role::Image, "Individual"),
-        Node {
-            width: Val::Px(15.0),
-            height: Val::Px(15.0),
-            border_radius: BorderRadius::all(Val::Percent(50.0)),
-            ..default()
-        },
-        BackgroundColor(INK),
-        ChildOf(crest),
+        Portrait,
+        paper::icon(icons.0["Portrait"].clone(), 28.),
+        ChildOf(header),
     ));
-    // The asymmetric profile is readable even without hue discrimination.
-    for slot in 0..5 {
-        world.spawn((
-            CrestBar(slot),
-            decorative(),
-            BackgroundColor(INK),
-            Node {
-                width: Val::Px(4.0),
-                border_radius: BorderRadius::all(Val::Px(2.0)),
-                ..default()
-            },
-            ChildOf(crest),
-        ));
-    }
-    let held_food = icon(world, identity, image("holding_food"), 22.0);
-    world.entity_mut(held_food).insert((
-        Name::new("Selected creature holds unconsumed food"),
-        HeldFood,
-        Visibility::Hidden,
-    ));
-    #[cfg(feature = "gpu-runtime")]
-    {
-        let family =
-            crate::production_conversation_lineage_ui::kinship::open_button(world, identity);
-        world
-            .entity_mut(family)
-            .insert((SelectionAction, Visibility::Hidden, bevel(true)));
-        let mut node = world.get_mut::<AccessibilityNode>(family).unwrap();
-        node.set_disabled();
-        node.set_hidden();
-    }
-    let mut rename_accessibility = accesskit::Node::new(accesskit::Role::Button);
-    rename_accessibility.set_label("Name selected creature");
-    rename_accessibility.add_action(accesskit::Action::Click);
-    rename_accessibility.set_disabled();
-    rename_accessibility.set_hidden();
     let rename = world
         .spawn((
-            Name::new("Name selected creature"),
             RenameButton,
-            SelectionAction,
+            paper::label(Role::Button, "Rename selected creature. F2."),
             Interaction::None,
+            FocusPolicy::Block,
             Node {
-                width: Val::Px(36.0),
-                height: Val::Px(36.0),
-                flex_shrink: 0.0,
-                border: UiRect::all(Val::Px(2.0)),
-                border_radius: BorderRadius::all(Val::Px(10.0)),
-                align_items: AlignItems::Center,
-                justify_content: JustifyContent::Center,
-                ..default()
-            },
-            BackgroundColor(CARD),
-            bevel(true),
-            Visibility::Hidden,
-            AccessibilityNode(rename_accessibility),
-            ChildOf(identity),
-        ))
-        .id();
-    // A pencil built from native UI shapes needs no font glyph or image asset.
-    let pencil = world
-        .spawn((
-            Node {
-                width: Val::Px(18.0),
-                height: Val::Px(6.0),
-                flex_shrink: 0.0,
+                flex_grow: 1.,
+                min_width: Val::Px(0.),
+                max_width: Val::Px(102.),
+                height: Val::Px(28.),
                 align_items: AlignItems::Center,
                 ..default()
             },
-            UiTransform::from_rotation(Rot2::degrees(-45.0)),
-            ChildOf(rename),
+            ChildOf(header),
         ))
         .id();
-    for (width, height, color) in [
-        (3.0, 6.0, Color::srgb(0.78, 0.56, 0.43)),
-        (11.0, 6.0, INK),
-        (4.0, 3.0, Color::srgb(0.42, 0.83, 0.71)),
-    ] {
-        world.spawn((
-            Node {
-                width: Val::Px(width),
-                height: Val::Px(height),
-                flex_shrink: 0.0,
-                ..default()
-            },
-            BackgroundColor(color),
-            ChildOf(pencil),
-        ));
-    }
-    let grid = world
+    world.spawn((
+        NameText,
+        paper::text("", 15.),
+        TextLayout::new_with_no_wrap(),
+        Node {
+            max_width: Val::Percent(100.),
+            overflow: Overflow::clip_x(),
+            ..default()
+        },
+        ChildOf(rename),
+    ));
+    paper::tooltip(world, rename, "Rename", true);
+    let stage = world
         .spawn((
-            QuantityGrid,
-            accessible(accesskit::Role::GenericContainer, ""),
             Node {
-                width: Val::Percent(100.0),
-                column_gap: Val::Px(8.0),
-                row_gap: Val::Px(6.0),
-                flex_wrap: FlexWrap::Wrap,
-                ..default()
+                padding: UiRect::axes(Val::Px(6.), Val::Px(2.)),
+                ..paper::border(1., 8.)
             },
-            ChildOf(root),
+            BackgroundColor(paper::WELL),
+            BorderColor::all(paper::STONE),
+            ChildOf(header),
         ))
         .id();
-    for quantity in QUANTITIES {
-        let card = world
+    world.spawn((
+        Stage,
+        paper::text("—", 12.),
+        TextLayout::new_with_no_wrap(),
+        ChildOf(stage),
+    ));
+    world.spawn((
+        Age,
+        paper::text("—", 12.),
+        TextLayout::new_with_no_wrap(),
+        ChildOf(header),
+    ));
+
+    for pair in QUANTITIES.chunks_exact(2) {
+        let row = world
             .spawn((
-                Name::new(format!("{} measured quantity", quantity.name())),
-                quantity,
-                accessible(accesskit::Role::Meter, quantity.accessible_name()),
+                paper::label(Role::Group, "Creature needs"),
                 Node {
-                    position_type: PositionType::Relative,
-                    width: Val::Px(52.0),
-                    height: Val::Px(68.0),
-                    flex_shrink: 0.0,
-                    border: UiRect::all(Val::Px(2.0)),
-                    border_radius: BorderRadius::all(Val::Px(13.0)),
-                    flex_direction: FlexDirection::Column,
-                    align_items: AlignItems::Center,
-                    justify_content: JustifyContent::Center,
-                    row_gap: Val::Px(8.0),
+                    height: Val::Px(20.),
+                    column_gap: Val::Px(8.),
                     ..default()
                 },
-                BackgroundColor(CARD),
-                bevel(false),
-                ChildOf(grid),
-            ))
-            .id();
-        let quantity_icon = icon(world, card, image(quantity.name()), 32.0);
-        world.entity_mut(quantity_icon).insert(QuantityIcon);
-        let track = world
-            .spawn((
-                Node {
-                    width: Val::Px(38.0),
-                    height: Val::Px(5.0),
-                    border_radius: BorderRadius::all(Val::Px(2.5)),
-                    ..default()
-                },
-                BackgroundColor(Color::srgb(0.17, 0.24, 0.27)),
-                MeterTrack(quantity),
                 ChildOf(card),
             ))
             .id();
-        world.spawn((
-            Node {
-                width: Val::Percent(0.0),
-                height: Val::Percent(100.0),
-                border_radius: BorderRadius::all(Val::Px(2.5)),
-                ..default()
-            },
-            BackgroundColor(Color::srgb(0.42, 0.83, 0.71)),
-            MeterFill(quantity),
-            ChildOf(track),
-        ));
-        world.spawn((
-            Node {
-                position_type: PositionType::Absolute,
-                bottom: Val::Px(4.0),
-                width: Val::Px(7.0),
-                height: Val::Px(7.0),
-                border: UiRect::all(Val::Px(1.5)),
-                border_radius: BorderRadius::all(Val::Percent(50.0)),
-                ..default()
-            },
-            BorderColor::all(Color::srgb(0.65, 0.75, 0.80)),
-            Unknown(quantity),
-            decorative(),
-            ChildOf(card),
-        ));
-        world.spawn((
-            ImageNode::new(image("warning")),
-            Node {
-                position_type: PositionType::Absolute,
-                top: Val::Px(0.0),
-                right: Val::Px(0.0),
-                width: Val::Px(12.0),
-                height: Val::Px(12.0),
-                ..default()
-            },
-            Visibility::Hidden,
-            Warning(quantity),
-            decorative(),
-            ChildOf(card),
-        ));
-    }
-    // Begin passive. Only the explicit header actions become interactive for a known selection.
-    let mut pending = vec![status, root];
-    while let Some(entity) = pending.pop() {
-        if let Some(children) = world.get::<Children>(entity) {
-            pending.extend(children.iter());
+        for &quantity in pair {
+            let meter = world
+                .spawn((
+                    Meter(quantity),
+                    paper::label(Role::Meter, quantity.label()),
+                    Interaction::None,
+                    FocusPolicy::Pass,
+                    Node {
+                        width: Val::Px(110.),
+                        column_gap: Val::Px(4.),
+                        align_items: AlignItems::Center,
+                        ..default()
+                    },
+                    ChildOf(row),
+                ))
+                .id();
+            world.spawn((
+                paper::icon(icons.0[quantity.label()].clone(), 13.),
+                ChildOf(meter),
+            ));
+            world.spawn((
+                paper::text(quantity.label(), 12.),
+                TextLayout::new_with_no_wrap(),
+                ChildOf(meter),
+            ));
+            let track = world
+                .spawn((
+                    Node {
+                        width: Val::Px(39.),
+                        height: Val::Px(8.),
+                        margin: UiRect::left(Val::Auto),
+                        align_items: AlignItems::Center,
+                        justify_content: JustifyContent::Center,
+                        ..paper::border(1., 4.)
+                    },
+                    BorderColor::all(paper::STONE),
+                    paper::decoration(),
+                    ChildOf(meter),
+                ))
+                .id();
+            world.spawn((
+                Fill(quantity),
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: Val::Px(0.),
+                    width: Val::Percent(0.),
+                    height: Val::Percent(100.),
+                    ..paper::border(0., 3.)
+                },
+                BackgroundColor(paper::SAGE),
+                paper::decoration(),
+                ChildOf(track),
+            ));
+            world.spawn((Unknown(quantity), paper::text("—", 9.), ChildOf(track)));
+            paper::tooltip(world, meter, quantity.label(), false);
         }
+    }
+    let footer = world
+        .spawn((
+            paper::label(Role::Toolbar, "Creature controls"),
+            Node {
+                align_items: AlignItems::End,
+                justify_content: JustifyContent::SpaceBetween,
+                flex_grow: 1.,
+                border: UiRect::top(Val::Px(1.)),
+                ..default()
+            },
+            BorderColor::all(paper::STONE),
+            ChildOf(card),
+        ))
+        .id();
+    for (action, label, accessible) in [
+        (Control::Follow, "Follow", "Follow selected creature. F."),
+        (Control::Talk, "Talk", "Open speech composer. Enter."),
+        (Control::Family, "Family", "Family tree. Y."),
+        (Control::Next, "Next", "Next creature. Tab."),
+    ] {
+        let button = control(world, footer, &icons, action, label, accessible, 49., false);
         world
-            .entity_mut(entity)
-            .insert((bevy::picking::Pickable::IGNORE, FocusPolicy::Pass));
+            .entity_mut(button)
+            .insert(BorderColor::all(paper::STONE));
     }
-    world.insert_resource(Icons(handles));
-}
-fn set_readout(world: &mut World, readout: Option<&Readout>, debug: bool) {
-    for mut visibility in world
-        .query_filtered::<&mut Visibility, With<StatusRoot>>()
-        .iter_mut(world)
-    {
-        *visibility = if debug {
-            Visibility::Hidden
-        } else {
-            Visibility::Visible
-        };
-    }
-    for mut visible in world
-        .query_filtered::<&mut Visibility, With<HudRoot>>()
-        .iter_mut(world)
-    {
-        let next = if readout.is_some() && !debug {
-            Visibility::Visible
-        } else {
-            Visibility::Hidden
-        };
-        if *visible != next {
-            *visible = next;
-        }
-    }
-    let id = readout.map(|r| r.stable_id);
-    // Fold all 64 bits: late generations should not share the same five bars.
-    let crest = ink::Crest::new(id.unwrap_or(0));
-    for (mut pigment, mut accessible) in world
-        .query_filtered::<(&mut BackgroundColor, &mut AccessibilityNode), With<Identity>>()
-        .iter_mut(world)
-    {
-        pigment.0 = crest.pigment();
-        accessible.set_value(id.map_or_else(String::new, |id| format!("#{id}")));
-    }
-    for (bar, mut node) in world.query::<(&CrestBar, &mut Node)>().iter_mut(world) {
-        node.height = Val::Px(crest.bar_height(bar.0));
-    }
-    let name = readout.and_then(|r| r.name.as_deref());
-    for mut accessible in world
-        .query_filtered::<&mut AccessibilityNode, With<CreatureName>>()
-        .iter_mut(world)
-    {
-        accessible.set_label(name.unwrap_or(""));
-    }
-    for (
-        rename,
-        mut visible,
-        mut pickable,
-        mut focus,
-        mut interaction,
-        mut border,
-        mut accessible,
-    ) in world
-        .query_filtered::<(
-            Has<RenameButton>,
-            &mut Visibility,
-            &mut bevy::picking::Pickable,
-            &mut FocusPolicy,
-            &mut Interaction,
-            &mut BorderColor,
-            &mut AccessibilityNode,
-        ), With<SelectionAction>>()
-        .iter_mut(world)
-    {
-        if let Some(name) = name.filter(|_| !debug) {
-            *visible = Visibility::Inherited;
-            *pickable = bevy::picking::Pickable::default();
-            *focus = FocusPolicy::Block;
-            if rename {
-                accessible.set_label(format!("Name {name}"));
-            }
-            accessible.clear_disabled();
-            accessible.clear_hidden();
-        } else {
-            *visible = Visibility::Hidden;
-            *pickable = bevy::picking::Pickable::IGNORE;
-            *focus = FocusPolicy::Pass;
-            *interaction = Interaction::None;
-            if rename {
-                accessible.set_label("Name selected creature");
-            }
-            accessible.set_disabled();
-            accessible.set_hidden();
-        }
-        *border = bevel(*interaction != Interaction::Pressed);
-    }
-    for mut accessible in world
-        .query_filtered::<&mut AccessibilityNode, With<HudRoot>>()
-        .iter_mut(world)
-    {
-        if readout.is_some_and(|readout| readout.holding_food) {
-            accessible.set_description("Holding unconsumed food");
-        } else {
-            accessible.clear_description();
-        }
-    }
-    let values = readout.map_or([None; 7], |r| r.values);
-    for mut visibility in world
-        .query_filtered::<&mut Visibility, With<HeldFood>>()
-        .iter_mut(world)
-    {
-        *visibility = if readout.is_some_and(|readout| readout.holding_food) {
-            Visibility::Inherited
-        } else {
-            Visibility::Hidden
-        };
-    }
-    let value = |quantity| values[QUANTITIES.iter().position(|q| *q == quantity).unwrap()];
-    for (quantity, mut accessible) in world
-        .query::<(&Quantity, &mut AccessibilityNode)>()
-        .iter_mut(world)
-    {
-        accessible.set_min_numeric_value(0.0);
-        accessible.set_max_numeric_value(100.0);
-        if let Some(amount) = value(*quantity) {
-            // Match the visible width's f32 conversion, rather than exposing
-            // an independently calculated or extrapolated physiology reading.
-            let percent = amount * 100.0;
-            accessible.set_numeric_value(f64::from(percent));
-            accessible.set_value(format!("{percent:.0}%"));
-            if quantity.warning(amount) {
-                accessible.set_description("Warning");
-            } else {
-                accessible.clear_description();
-            }
-        } else {
-            accessible.clear_numeric_value();
-            accessible.set_value("Unknown");
-            accessible.clear_description();
-        }
-    }
-    for (fill, mut node, mut color) in world
-        .query::<(&MeterFill, &mut Node, &mut BackgroundColor)>()
-        .iter_mut(world)
-    {
-        let amount = value(fill.0);
-        let width = Val::Percent(amount.unwrap_or(0.0) * 100.0);
-        if node.width != width {
-            node.width = width;
-        }
-        let next = amount.map_or(Color::NONE, |v| fill.0.meter_color(v));
-        if color.0 != next {
-            color.0 = next;
-        }
-    }
-    for (track, mut visible) in world
-        .query::<(&MeterTrack, &mut Visibility)>()
-        .iter_mut(world)
-    {
-        *visible = if value(track.0).is_some() {
-            Visibility::Inherited
-        } else {
-            Visibility::Hidden
-        };
-    }
-    for (unknown, mut visible) in world.query::<(&Unknown, &mut Visibility)>().iter_mut(world) {
-        *visible = if value(unknown.0).is_none() {
-            Visibility::Inherited
-        } else {
-            Visibility::Hidden
-        };
-    }
-    for (warning, mut visible) in world.query::<(&Warning, &mut Visibility)>().iter_mut(world) {
-        *visible = if value(warning.0).is_some_and(|v| warning.0.warning(v)) {
-            Visibility::Inherited
-        } else {
-            Visibility::Hidden
-        };
-    }
-}
-fn apply_layout(world: &mut World, size: Vec2) {
-    let width = (size.x - 32.0).clamp(0.0, PANEL_WIDTH);
-    for mut node in world
-        .query_filtered::<&mut Node, With<HudRoot>>()
-        .iter_mut(world)
-    {
-        if node.width != Val::Px(width) {
-            node.width = Val::Px(width);
-        }
-    }
-    let short = size.y < 300.0;
-    for mut node in world
-        .query_filtered::<&mut Node, With<Quantity>>()
-        .iter_mut(world)
-    {
-        node.height = Val::Px(if short { 48.0 } else { 68.0 });
-        node.row_gap = Val::Px(if short { 4.0 } else { 8.0 });
-    }
-    for mut node in world
-        .query_filtered::<&mut Node, With<QuantityIcon>>()
-        .iter_mut(world)
-    {
-        let size = Val::Px(if short { 24.0 } else { 32.0 });
-        node.width = size;
-        node.height = size;
-    }
-}
-fn selected_readout(world: &World, stable_id: WorldEntityId) -> Readout {
-    let identity = world
-        .get_resource::<BevyEntityMap>()
-        .and_then(|map| map.bevy_entity(stable_id))
-        .and_then(|entity| {
-            let root = world.get::<ProductionCreatureAssemblyRoot>(entity)?;
-            let visual = world.get::<Fvr04ProductionCreatureVisualMarker>(entity)?;
-            (root.stable_id == stable_id
-                && visual.stable_id == stable_id
-                && root.organism_id == visual.organism_id)
-                .then_some(root.organism_id)
-        });
-    let frame = world.get_resource::<LiveBrainPresentationFrameResource>();
-    let row = frame.and_then(|frame| frame.current.organism(stable_id));
-    identity.map_or(
-        Readout {
-            stable_id: stable_id.raw(),
-            name: None,
-            values: [None; 7],
-            holding_food: false,
+
+    let alert = root(
+        world,
+        Alert,
+        Node {
+            position_type: PositionType::Absolute,
+            left: Val::Px(12.),
+            top: Val::Px(12.),
+            height: Val::Px(38.),
+            max_width: Val::Px(180.),
+            padding: UiRect::axes(Val::Px(8.), Val::Px(4.)),
+            column_gap: Val::Px(6.),
+            align_items: AlignItems::Center,
+            ..paper::border(2., 10.)
         },
-        |organism_id| {
-            let mut readout = Readout::from_row(
-                stable_id,
-                organism_id,
-                row,
-                frame.into_iter().flat_map(|frame| frame.current.objects()),
-            );
-            #[cfg(feature = "gpu-runtime")]
-            let canonical = world
-                .get_non_send_resource::<ProductionGpuBrainRuntimeResource>()
-                .map(|runtime| runtime.runtime.world());
-            #[cfg(not(feature = "gpu-runtime"))]
-            let canonical = None;
-            readout.name = selected_name(canonical, stable_id, organism_id, row);
-            readout
+        Role::Button,
+        "Urgent creature",
+    );
+    world.entity_mut(alert).insert((
+        Control::Urgent,
+        Visibility::Hidden,
+        BorderColor::all(paper::CORAL),
+    ));
+    world.spawn((
+        paper::icon(icons.0["Portrait"].clone(), 21.),
+        ChildOf(alert),
+    ));
+    world.spawn((
+        AlertName,
+        paper::text("", 14.),
+        TextLayout::new_with_no_wrap(),
+        Node {
+            max_width: Val::Px(103.),
+            overflow: Overflow::clip_x(),
+            ..default()
         },
-    )
+        ChildOf(alert),
+    ));
+    world.spawn((
+        AlertIcon,
+        paper::icon(icons.0["Health"].clone(), 17.),
+        ChildOf(alert),
+    ));
+    paper::tooltip(world, alert, "Urgent", true);
+    world.entity_mut(card).insert(Visibility::Hidden);
+    world.insert_resource(icons);
 }
+
+pub(crate) fn collect_input(world: &mut World) {
+    let blocked = world
+        .get_resource::<Fvr05ProductionUxStateResource>()
+        .is_some_and(|state| state.debug_mode)
+        || world
+            .get_resource::<menu::MenuState>()
+            .is_some_and(menu::captures_input_state)
+        || world
+            .query_filtered::<&Window, With<PrimaryWindow>>()
+            .iter(world)
+            .next()
+            .is_some_and(|window| !window.focused);
+    #[cfg(feature = "gpu-runtime")]
+    let blocked = blocked
+        || world
+            .get_resource::<ProductionConversationLineageUiState>()
+            .is_some_and(|state| state.blocks_world_shortcuts());
+    let mouse = world.resource::<ButtonInput<MouseButton>>();
+    let down = mouse.pressed(MouseButton::Left);
+    let fresh = mouse.just_pressed(MouseButton::Left);
+    let pointer = world
+        .query_filtered::<(&Interaction, &InheritedVisibility), Or<(
+            With<Card>,
+            With<Strip>,
+            With<Alert>,
+            With<Control>,
+            With<RenameButton>,
+        )>>()
+        .iter(world)
+        .any(|(i, v)| v.get() && *i != Interaction::None);
+    let controls: Vec<_> = world
+        .query::<(Entity, &Control, &Interaction, &InheritedVisibility)>()
+        .iter(world)
+        .filter(|(_, _, _, v)| v.get())
+        .map(|(e, a, i, _)| (e, *a, *i))
+        .collect();
+    world.resource_scope(|world, mut input: Mut<HudInput>| {
+        let mut action = None;
+        if !blocked && fresh && !input.held {
+            action = controls.iter().find_map(|(_, action, interaction)| {
+                (*interaction == Interaction::Pressed).then_some(*action)
+            });
+        }
+        if let Some(messages) = world.get_resource::<bevy::ecs::message::Messages<ActionRequest>>()
+        {
+            for request in input.reader.read(messages) {
+                if !blocked && action.is_none() && request.0.action == AccessibleAction::Click {
+                    action = controls.iter().find_map(|(entity, action, _)| {
+                        (entity.to_bits() == request.0.target.0).then_some(*action)
+                    });
+                }
+            }
+        }
+        input.held = down && (input.held || (!blocked && fresh && pointer));
+        input.pointer = !blocked && (pointer || action.is_some()) || input.held;
+        input.action = action;
+    });
+}
+
 fn selected_name(
     canonical: Option<&HeadlessWorld>,
     stable_id: WorldEntityId,
@@ -913,8 +762,6 @@ fn selected_name(
     row: Option<&WorldOrganismPresentationRow>,
 ) -> Option<String> {
     if let Some(canonical) = canonical {
-        // Names are world metadata and can change while presentation is paused.
-        // An available runtime is authoritative even when its target is absent.
         let object = canonical.entity(stable_id)?;
         let record = canonical.organism_registry().get(organism_id)?;
         return (stable_id.is_valid()
@@ -924,184 +771,410 @@ fn selected_name(
             && object.organism_id == Some(organism_id)
             && !object.consumed
             && record.world_entity_id() == stable_id
-            && record.organism_id() == organism_id
             && record.lifecycle().is_alive())
         .then(|| object.label.clone());
     }
     row.filter(|row| valid_row(stable_id, organism_id, row))
         .map(|row| row.object.label.clone())
 }
-fn count_urgent_creatures(frame: Option<&LiveBrainPresentationFrameResource>) -> usize {
-    let Some(frame) = frame else {
-        return 0;
-    };
-    frame
-        .current
-        .organisms()
-        .filter(|row| {
-            !row.object.consumed
-                && row.lifecycle.is_alive()
-                && (QUANTITIES
-                    .into_iter()
-                    .any(|q| q.value(row).is_some_and(|v| q.warning(v))))
-        })
-        .count()
-}
-fn set_status(world: &mut World, count: usize, paused: bool, fast: bool) {
-    let playback = if paused {
-        "paused"
-    } else if fast {
-        "fast"
-    } else {
-        "playing"
-    };
-    for mut accessible in world
-        .query_filtered::<&mut AccessibilityNode, With<StatusRoot>>()
-        .iter_mut(world)
-    {
-        accessible.set_label(format!("Rendered creatures: {count}. Playback: {playback}"));
-        accessible.clear_description();
-    }
-    let handle = world.resource::<Icons>().0[if paused {
-        "paused"
-    } else if fast {
-        "fast"
-    } else {
-        "playing"
-    }]
-    .clone();
-    for mut image in world
-        .query_filtered::<&mut ImageNode, With<Playback>>()
-        .iter_mut(world)
-    {
-        if image.image != handle {
-            image.image = handle.clone();
-        }
-    }
-    for mut herd in world
-        .query_filtered::<&mut ImageNode, With<Count>>()
-        .iter_mut(world)
-    {
-        herd.color = if count == 0 {
-            Color::srgb(0.37, 0.43, 0.42)
-        } else {
-            INK
-        };
-    }
-}
-fn set_urgent_status(world: &mut World, urgent_count: usize) {
-    if urgent_count > 0 {
-        for mut herd in world
-            .query_filtered::<&mut ImageNode, With<Count>>()
-            .iter_mut(world)
-        {
-            herd.color = URGENT_INK;
-        }
-    }
-    for mut accessible in world
-        .query_filtered::<&mut AccessibilityNode, With<StatusRoot>>()
-        .iter_mut(world)
-    {
-        if urgent_count > 0 {
-            accessible.set_description(format!("Urgent care needed: {urgent_count}"));
-        } else {
-            accessible.clear_description();
-        }
-    }
-}
-fn panel_bottom(size: Vec2) -> f32 {
-    let width = (size.x - 32.0).clamp(0.0, PANEL_WIDTH);
-    let columns = ((width - 18.0 + 8.0) / 60.0).floor().max(1.0) as usize;
-    let rows = QUANTITIES.len().div_ceil(columns);
-    76.0 + 18.0
-        + HEADER_HEIGHT
-        + 4.0
-        + rows as f32 * if size.y < 300.0 { 48.0 } else { 68.0 }
-        + (rows - 1) as f32 * 6.0
-}
-fn adapt_bottom_controls_visibility(world: &mut World, size: Vec2, selected_visible: bool) {
-    let occupied_top = care_dock::occupied_top(world, size);
-    if occupied_top < 72.0 {
-        for mut visible in world
-            .query_filtered::<&mut Visibility, With<StatusRoot>>()
-            .iter_mut(world)
-        {
-            *visible = Visibility::Hidden;
-        }
-    }
-    if selected_visible && panel_bottom(size) + 8.0 > occupied_top {
-        for mut visible in world
-            .query_filtered::<&mut Visibility, With<HudRoot>>()
-            .iter_mut(world)
-        {
-            *visible = Visibility::Hidden;
-        }
-    }
 
-    sync_accessibility_visibility(world);
-}
-fn sync_accessibility_visibility(world: &mut World) {
-    let roots = world
-        .query_filtered::<Entity, Or<(With<HudRoot>, With<StatusRoot>)>>()
-        .iter(world)
-        .collect::<Vec<_>>();
-    let mut pending = roots
-        .into_iter()
-        .map(|entity| (entity, true))
-        .collect::<Vec<_>>();
-    while let Some((entity, parent_visible)) = pending.pop() {
-        let visible =
-            parent_visible && world.get::<Visibility>(entity) != Some(&Visibility::Hidden);
-        if let Some(children) = world.get::<Children>(entity) {
-            pending.extend(children.iter().map(|child| (child, visible)));
-        }
-        let decorative = world.get::<HudDecoration>(entity).is_some();
-        if let Some(mut accessible) = world.get_mut::<AccessibilityNode>(entity) {
-            if visible && !decorative {
-                accessible.clear_hidden();
-            } else {
-                accessible.set_hidden();
-            }
+fn set_text<M: Component>(world: &mut World, value: &str) {
+    for mut text in world.query_filtered::<&mut Text, With<M>>().iter_mut(world) {
+        if text.0 != value {
+            text.0 = value.to_owned();
         }
     }
 }
+
+fn set_visible<M: Component>(world: &mut World, show: bool) {
+    for (mut visibility, mut node, mut accessibility, mut interaction) in world
+        .query_filtered::<(
+            &mut Visibility,
+            &mut Node,
+            &mut AccessibilityNode,
+            &mut Interaction,
+        ), With<M>>()
+        .iter_mut(world)
+    {
+        visibility.set_if_neq(if show {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        });
+        let display = if show { Display::Flex } else { Display::None };
+        if node.display != display {
+            node.display = display;
+        }
+        if show {
+            accessibility.clear_hidden();
+        } else {
+            accessibility.set_hidden();
+            interaction.set_if_neq(Interaction::None);
+        }
+    }
+}
+
 pub(super) fn sync(world: &mut World) {
+    let high_contrast = world
+        .get_resource::<super::settings_runtime::PlayerSettingsState>()
+        .map_or_else(
+            || {
+                world
+                    .get_resource::<Fvr05ProductionUxStateResource>()
+                    .is_some_and(|ux| ux.settings.preferences.high_contrast)
+            },
+            |ps| ps.live_preview().accessibility.high_contrast_mode,
+        );
+    let border = BorderColor::all(if high_contrast {
+        paper::INK
+    } else {
+        paper::WALNUT
+    });
+    let background = if high_contrast {
+        paper::PAPER.with_alpha(1.)
+    } else {
+        paper::PAPER
+    };
+    for (mut frame, mut fill) in world
+        .query_filtered::<(&mut BorderColor, &mut BackgroundColor), Or<(With<Card>, With<Strip>)>>()
+        .iter_mut(world)
+    {
+        frame.set_if_neq(border);
+        fill.set_if_neq(BackgroundColor(background));
+    }
     let ux = world.resource::<Fvr05ProductionUxStateResource>();
-    let debug = ux.debug_mode;
-    let paused = ux.settings.paused;
-    let fast = ux.settings.playback_mode() != crate::ProductionRunMode::OneX;
-    let count = world
-        .resource::<Fvr03ProductionVoxelSceneResource>()
-        .creature_render_count;
+    let (debug, paused, speed) = (
+        ux.debug_mode,
+        ux.settings.paused,
+        ux.settings.playback_mode(),
+    );
     let selected = world
         .resource::<Fvr03ProductionVoxelSelectionResource>()
         .selected
         .filter(|r| r.kind == StableVoxelRefKind::Creature)
         .and_then(|r| r.stable_id);
-    let readout = selected
-        .filter(|_| !debug)
-        .map(|stable_id| selected_readout(world, stable_id));
-    set_readout(world, readout.as_ref(), debug);
-    set_status(world, count, paused, fast);
-    let urgent_count =
-        count_urgent_creatures(world.get_resource::<LiveBrainPresentationFrameResource>());
-    set_urgent_status(world, urgent_count);
+    let follow = world
+        .get_resource::<Fvr04ProductionCreatureFollowResource>()
+        .is_some_and(|follow| follow.enabled && follow.target_stable_id == selected);
+    let frame = world
+        .get_resource::<LiveBrainPresentationFrameResource>()
+        .map(|f| &f.current);
+    #[cfg(feature = "gpu-runtime")]
+    let canonical = world
+        .get_non_send_resource::<ProductionGpuBrainRuntimeResource>()
+        .map(|r| r.runtime.world());
+    #[cfg(not(feature = "gpu-runtime"))]
+    let canonical = None;
+    let tick = frame.map_or(alife_core::Tick::new(0), |f| f.authoritative_world_tick);
+    let row = selected
+        .and_then(|id| frame?.organism(id))
+        .filter(|row| valid_row(row.world_entity_id, row.organism_id, row));
+    let name = row
+        .and_then(|row| selected_name(canonical, row.world_entity_id, row.organism_id, Some(row)));
+    let values = QUANTITIES.map(|quantity| row.and_then(|row| quantity.value(row)));
+    let (stage, age) = row.map_or(("—", "—".to_string()), |row| stage_and_age(row, tick));
+    let alert = frame
+        .into_iter()
+        .flat_map(LiveBrainPresentationFrame::organisms)
+        .filter_map(|row| {
+            let (need, severity) = urgent_need(row)?;
+            let name = selected_name(canonical, row.world_entity_id, row.organism_id, Some(row))?;
+            Some((row.world_entity_id, name, need, severity))
+        })
+        .max_by(|a, b| a.3.total_cmp(&b.3).then_with(|| b.0.raw().cmp(&a.0.raw())));
+    world.resource_mut::<HudInput>().urgent = alert.as_ref().map(|a| a.0);
     let size = world
         .query_filtered::<&Window, With<PrimaryWindow>>()
         .iter(world)
         .next()
-        .map_or(Vec2::new(1280.0, 720.0), |window| {
-            Vec2::new(window.width(), window.height())
+        .map_or(Vec2::new(1280., 720.), |w| Vec2::new(w.width(), w.height()));
+    let dock = care_dock::dock_size(size);
+    let card_bottom = if (size.x - dock.x) / 2. < CARD_WIDTH + 20. {
+        (size.y - care_dock::occupied_top(world, size) + 8.).max(20. + dock.y)
+    } else {
+        12.
+    };
+    let card_visible = !debug && name.is_some() && size.y >= card_bottom + CARD_HEIGHT + 55.;
+    set_visible::<Card>(world, card_visible);
+    set_visible::<Strip>(world, !debug);
+    set_visible::<Alert>(world, !debug && alert.is_some());
+    sync_portrait(world, selected.filter(|_| card_visible));
+    let strip = world
+        .query_filtered::<Entity, With<Strip>>()
+        .iter(world)
+        .next();
+    for (parent, mut node) in world
+        .query_filtered::<(&ChildOf, &mut Node), With<Control>>()
+        .iter_mut(world)
+    {
+        if Some(parent.parent()) == strip {
+            let w = if size.x < 390. { 20. } else { 27. };
+            if node.width != Val::Px(w) {
+                node.width = Val::Px(w);
+            }
+        }
+    }
+    for mut node in world
+        .query_filtered::<&mut Node, With<Alert>>()
+        .iter_mut(world)
+    {
+        let top = Val::Px(if size.x < 560. { 60. } else { 12. });
+        if node.top != top {
+            node.top = top;
+        }
+    }
+    for mut node in world
+        .query_filtered::<&mut Node, With<Card>>()
+        .iter_mut(world)
+    {
+        if node.bottom != Val::Px(card_bottom) {
+            node.bottom = Val::Px(card_bottom);
+        }
+    }
+    let climate = island::atmosphere::world_climate(world);
+    let day = format!(
+        "Day {}",
+        climate.map_or(tick.raw() / DAY_TICKS + 1, |c| c.day)
+    );
+    set_text::<Day>(world, &day);
+    // Day one opens at 08:30. Match the published daylight window in island time.
+    let minute = (tick.raw() % DAY_TICKS * 1_440 / DAY_TICKS + 510) % 1_440;
+    let phase = match climate.map(|c| c.phase()) {
+        Some(alife_world::DayPhase::Dawn) => "Dawn",
+        Some(alife_world::DayPhase::Day) => "Day",
+        Some(alife_world::DayPhase::Dusk) => "Dusk",
+        Some(alife_world::DayPhase::Night) => "Night",
+        None if (330..1170).contains(&minute) => "Day",
+        None => "Night",
+    };
+    let (weather, weather_glyph) = match climate.map(|c| c.weather) {
+        Some(alife_world::IslandWeather::Clear) => ("Clear", "Clear"),
+        Some(alife_world::IslandWeather::Breeze) => ("Breeze", "Breeze"),
+        Some(alife_world::IslandWeather::Rain) => ("Rain", "Rain"),
+        Some(alife_world::IslandWeather::Mist) => ("Mist", "Mist"),
+        None => ("Weather unknown", "Weather"),
+    };
+    set_text::<PhaseTip>(world, phase);
+    set_text::<WeatherTip>(world, weather);
+    for mut description in world
+        .query_filtered::<&mut AccessibilityNode, With<Strip>>()
+        .iter_mut(world)
+    {
+        description.set_description(format!("{day}. {phase}. {weather}."));
+    }
+    if card_visible {
+        for mut description in world
+            .query_filtered::<&mut AccessibilityNode, With<Card>>()
+            .iter_mut(world)
+        {
+            description.set_description(format!("{stage}. Age {age}."));
+        }
+    }
+    let icons = &world.resource::<Icons>().0;
+    let daylight = icons[if phase == "Night" { "Moon" } else { "Sun" }].clone();
+    let weather_icon = icons[weather_glyph].clone();
+    for mut icon in world
+        .query_filtered::<&mut ImageNode, With<Daylight>>()
+        .iter_mut(world)
+    {
+        if icon.image != daylight {
+            icon.image = daylight.clone();
+        }
+    }
+    for mut icon in world
+        .query_filtered::<&mut ImageNode, With<WeatherGlyph>>()
+        .iter_mut(world)
+    {
+        if icon.image != weather_icon {
+            icon.image = weather_icon.clone();
+        }
+        icon.color = if climate.is_some() {
+            paper::INK
+        } else {
+            paper::STONE
+        };
+    }
+    for mut badge in world
+        .query_filtered::<&mut AccessibilityNode, With<WeatherBadge>>()
+        .iter_mut(world)
+    {
+        badge.set_label(weather);
+    }
+
+    set_text::<Stage>(world, stage);
+    set_text::<Age>(world, &age);
+    set_text::<NameText>(world, name.as_deref().unwrap_or(""));
+    let has_alert = alert.is_some();
+    let key_label = |action: crate::player_settings::GameAction, default: &'static str| {
+        world
+            .get_resource::<super::settings_runtime::PlayerSettingsState>()
+            .map_or(default, |s| s.first_key_label(action))
+    };
+    let urgent_key = key_label(crate::player_settings::GameAction::UrgentCreature, "N");
+    let pause_key = key_label(crate::player_settings::GameAction::PlayPause, "Space");
+    let one_x_key = key_label(crate::player_settings::GameAction::Speed1x, "1");
+    let garden_key = key_label(crate::player_settings::GameAction::GardenSurvey, "F6");
+    let photos_key = key_label(crate::player_settings::GameAction::PhotoShutter, "F5");
+    let follow_key = key_label(crate::player_settings::GameAction::FollowToggle, "F");
+    let talk_key = key_label(crate::player_settings::GameAction::OpenSpeech, "Enter");
+    let next_key = key_label(crate::player_settings::GameAction::NextCreature, "Tab");
+    if let Some((_, name, need, _)) = alert {
+        set_text::<AlertName>(world, &name);
+        let handle = world.resource::<Icons>().0[need].clone();
+        for mut image in world
+            .query_filtered::<&mut ImageNode, With<AlertIcon>>()
+            .iter_mut(world)
+        {
+            if image.image != handle {
+                image.image = handle.clone();
+            }
+            image.color = paper::CORAL;
+        }
+        for mut node in world
+            .query_filtered::<&mut AccessibilityNode, With<Alert>>()
+            .iter_mut(world)
+        {
+            node.set_label(format!("{name}. Urgent {need}. {urgent_key}."));
+        }
+    }
+    for (fill, mut node, mut color) in world
+        .query::<(&Fill, &mut Node, &mut BackgroundColor)>()
+        .iter_mut(world)
+    {
+        let value = values[fill.0 as usize];
+        let width = Val::Percent(value.unwrap_or(0.) * 100.);
+        if node.width != width {
+            node.width = width;
+        }
+        if let Some(value) = value {
+            color.set_if_neq(BackgroundColor(Quantity::fill(value)));
+        }
+    }
+    for (unknown, mut visible) in world.query::<(&Unknown, &mut Visibility)>().iter_mut(world) {
+        visible.set_if_neq(if values[unknown.0 as usize].is_some() {
+            Visibility::Hidden
+        } else {
+            Visibility::Inherited
         });
-    apply_layout(world, size);
-    adapt_bottom_controls_visibility(world, size, readout.is_some() && !debug);
-    apply_player_settings(world, size, debug, urgent_count);
+    }
+    for (meter, mut accessible) in world
+        .query::<(&Meter, &mut AccessibilityNode)>()
+        .iter_mut(world)
+    {
+        if card_visible {
+            accessible.clear_hidden();
+        } else {
+            accessible.set_hidden();
+        }
+        if let Some(value) = values[meter.0 as usize] {
+            accessible.set_numeric_value(f64::from(value));
+            accessible.set_min_numeric_value(0.);
+            accessible.set_max_numeric_value(1.);
+            accessible.clear_value();
+        } else {
+            accessible.clear_numeric_value();
+            accessible.set_value("Unknown");
+        }
+    }
+    for (control, i, mut color, mut accessible, mut border, parent) in world
+        .query::<(
+            &Control,
+            &Interaction,
+            &mut BackgroundColor,
+            &mut AccessibilityNode,
+            &mut BorderColor,
+            Option<&ChildOf>,
+        )>()
+        .iter_mut(world)
+    {
+        match control {
+            Control::Pause => accessible.set_label(format!("Pause or resume. {pause_key}.")),
+            Control::Speed(crate::ProductionRunMode::OneX) => {
+                accessible.set_label(format!("Normal speed. {one_x_key}."))
+            }
+            Control::Garden => accessible.set_label(format!("Garden survey. {garden_key}.")),
+            Control::Photos => accessible.set_label(format!("Photo album. {photos_key}.")),
+            Control::Follow => {
+                accessible.set_label(format!("Follow selected creature. {follow_key}."))
+            }
+            Control::Talk => accessible.set_label(format!("Open speech composer. {talk_key}.")),
+            Control::Next => accessible.set_label(format!("Next creature. {next_key}.")),
+            _ => {}
+        }
+        let visible = match control {
+            Control::Follow | Control::Talk | Control::Next => card_visible,
+            Control::Family => {
+                parent.is_some_and(|p| Some(p.parent()) == strip && !debug || card_visible)
+            }
+            Control::Urgent => true,
+            _ => !debug,
+        };
+        if *control != Control::Urgent {
+            if visible {
+                accessible.clear_hidden();
+            } else {
+                accessible.set_hidden();
+            }
+        }
+        let active = match control {
+            Control::Pause => paused,
+            Control::Speed(mode) => !paused && speed == *mode,
+            Control::Follow => follow,
+            _ => false,
+        };
+        if matches!(
+            control,
+            Control::Pause | Control::Speed(_) | Control::Follow
+        ) {
+            accessible.set_toggled(if active {
+                accesskit::Toggled::True
+            } else {
+                accesskit::Toggled::False
+            });
+        }
+        let background = if *control == Control::Urgent && *i == Interaction::None {
+            paper::PAPER
+        } else {
+            paper::button_color(*i, active)
+        };
+        color.set_if_neq(BackgroundColor(background));
+        let rim = match control {
+            Control::Urgent => paper::CORAL,
+            _ if active => paper::AMBER,
+            _ if parent.is_some_and(|p| Some(p.parent()) == strip) => Color::NONE,
+            _ => paper::STONE,
+        };
+        border.set_if_neq(BorderColor::all(rim));
+    }
+    for mut accessible in world
+        .query_filtered::<&mut AccessibilityNode, With<RenameButton>>()
+        .iter_mut(world)
+    {
+        if card_visible {
+            accessible.clear_hidden();
+            accessible.set_label(format!(
+                "Rename {}. F2.",
+                name.as_deref().unwrap_or("creature")
+            ));
+        } else {
+            accessible.set_hidden();
+        }
+    }
+    apply_player_settings(world, size, debug, card_bottom, has_alert, strip);
 }
 
-fn apply_player_settings(world: &mut World, size: Vec2, debug: bool, urgent_count: usize) {
+fn apply_player_settings(
+    world: &mut World,
+    size: Vec2,
+    debug: bool,
+    card_bottom: f32,
+    has_alert: bool,
+    strip: Option<Entity>,
+) {
     let Some((
         show_status_bar,
         show_creature_panel,
+        show_corner_buttons,
         hud_opacity,
         safe_area_pct,
         cb_mode,
@@ -1114,6 +1187,7 @@ fn apply_player_settings(world: &mut World, size: Vec2, debug: bool, urgent_coun
             (
                 live.interface.show_status_bar,
                 live.interface.show_creature_panel,
+                live.interface.show_corner_buttons,
                 f32::from(live.interface.hud_opacity_percent.clamp(25, 100)) / 100.0,
                 live.display.safe_area_percent.clamp(85, 100),
                 live.accessibility.colorblind_mode,
@@ -1127,11 +1201,11 @@ fn apply_player_settings(world: &mut World, size: Vec2, debug: bool, urgent_coun
 
     let inset_x = ((100.0 - f32::from(safe_area_pct)) * 0.5) * 0.01 * size.x;
     let inset_y = ((100.0 - f32::from(safe_area_pct)) * 0.5) * 0.01 * size.y;
-    let panel_bg = PANEL.with_alpha(PANEL.alpha() * hud_opacity);
+    let panel_bg = paper::PAPER.with_alpha(paper::PAPER.alpha() * hud_opacity);
     let panel_border = if high_contrast {
         BorderColor::all(Color::WHITE)
     } else {
-        ink::bevel(true)
+        BorderColor::all(paper::WALNUT)
     };
 
     for (mut node, mut vis, mut acc, mut bg, mut border) in world
@@ -1141,16 +1215,52 @@ fn apply_player_settings(world: &mut World, size: Vec2, debug: bool, urgent_coun
             &mut AccessibilityNode,
             &mut BackgroundColor,
             &mut BorderColor,
-        ), With<StatusRoot>>()
+        ), With<Strip>>()
         .iter_mut(world)
     {
-        node.left = Val::Px(16.0 + inset_x);
-        node.top = Val::Px(16.0 + inset_y);
-        bg.0 = panel_bg;
-        *border = panel_border;
+        node.left = Val::Px(12.0 + inset_x);
+        node.top = Val::Px(12.0 + inset_y);
+        bg.set_if_neq(BackgroundColor(panel_bg));
+        border.set_if_neq(panel_border);
         if !show_status_bar {
-            *vis = Visibility::Hidden;
+            node.display = Display::None;
+            vis.set_if_neq(Visibility::Hidden);
             acc.set_hidden();
+        }
+    }
+
+    for (control, mut node, mut vis, mut acc, parent) in world
+        .query::<(
+            &Control,
+            &mut Node,
+            &mut Visibility,
+            &mut AccessibilityNode,
+            Option<&ChildOf>,
+        )>()
+        .iter_mut(world)
+    {
+        if parent.is_some_and(|p| Some(p.parent()) == strip)
+            && matches!(
+                control,
+                Control::Menu | Control::Photos | Control::Garden | Control::Map
+            )
+        {
+            let show_corner = !debug && show_status_bar && show_corner_buttons;
+            node.display = if show_corner {
+                Display::Flex
+            } else {
+                Display::None
+            };
+            vis.set_if_neq(if show_corner {
+                Visibility::Inherited
+            } else {
+                Visibility::Hidden
+            });
+            if show_corner {
+                acc.clear_hidden();
+            } else {
+                acc.set_hidden();
+            }
         }
     }
 
@@ -1161,22 +1271,23 @@ fn apply_player_settings(world: &mut World, size: Vec2, debug: bool, urgent_coun
             &mut AccessibilityNode,
             &mut BackgroundColor,
             &mut BorderColor,
-        ), With<HudRoot>>()
+        ), With<Card>>()
         .iter_mut(world)
     {
-        node.left = Val::Px(16.0 + inset_x);
-        node.top = Val::Px(72.0 + inset_y);
-        bg.0 = panel_bg;
-        *border = panel_border;
+        node.left = Val::Px(12.0 + inset_x);
+        node.bottom = Val::Px(card_bottom + inset_y);
+        bg.set_if_neq(BackgroundColor(panel_bg));
+        border.set_if_neq(panel_border);
         if debug || !show_creature_panel {
-            *vis = Visibility::Hidden;
+            node.display = Display::None;
+            vis.set_if_neq(Visibility::Hidden);
             acc.set_hidden();
         }
     }
 
     if cb_mode != crate::player_settings::ColorblindMode::Off && cb_intensity > 0.0 {
         for mut fill_bg in world
-            .query_filtered::<&mut BackgroundColor, With<MeterFill>>()
+            .query_filtered::<&mut BackgroundColor, With<Fill>>()
             .iter_mut(world)
         {
             if fill_bg.0 != Color::NONE {
@@ -1186,26 +1297,122 @@ fn apply_player_settings(world: &mut World, size: Vec2, debug: bool, urgent_coun
                     cb_mode,
                     cb_intensity,
                 );
-                fill_bg.0 = Color::srgba(shifted[0], shifted[1], shifted[2], srgba.alpha);
+                fill_bg.set_if_neq(BackgroundColor(Color::srgba(
+                    shifted[0],
+                    shifted[1],
+                    shifted[2],
+                    srgba.alpha,
+                )));
             }
         }
-        if urgent_count > 0 {
-            let u = URGENT_INK.to_srgba();
+        if has_alert {
+            let u = paper::CORAL.to_srgba();
             let shifted = crate::player_settings::transform_color_rgb(
                 [u.red, u.green, u.blue],
                 cb_mode,
                 cb_intensity,
             );
-            for mut herd in world
-                .query_filtered::<&mut ImageNode, With<Count>>()
+            for mut icon in world
+                .query_filtered::<&mut ImageNode, With<AlertIcon>>()
                 .iter_mut(world)
             {
-                herd.color = Color::srgb(shifted[0], shifted[1], shifted[2]);
+                icon.color = Color::srgb(shifted[0], shifted[1], shifted[2]);
             }
         }
     }
 }
 
+fn stage_and_age(
+    row: &WorldOrganismPresentationRow,
+    tick: alife_core::Tick,
+) -> (&'static str, String) {
+    let age = alife_core::Tick::new(tick.raw().saturating_sub(row.birth_tick.raw()));
+    let label = hearthling::stage_name(row, tick).unwrap_or("—");
+    (label, format!("Day {}", age.raw() / DAY_TICKS + 1))
+}
+
+pub(super) fn navigation_input_allowed(
+    dock: Option<Res<care_dock::State>>,
+    hud: Option<Res<HudInput>>,
+) -> bool {
+    hud.is_some_and(|input| {
+        matches!(
+            input.action,
+            Some(Control::Follow | Control::Next | Control::Urgent)
+        )
+    }) || care_dock::world_input_allowed(dock)
+}
+
 #[cfg(test)]
-#[path = "status_hud/data_tests.rs"]
-mod data_tests;
+#[path = "status_hud/tests.rs"]
+mod tests;
+
+pub(super) fn spawn_portrait(world: &mut World) {
+    use bevy::{camera::RenderTarget, render::render_resource::TextureFormat};
+    let texture = world
+        .resource_mut::<Assets<Image>>()
+        .add(Image::new_target_texture(
+            128,
+            128,
+            TextureFormat::Rgba8UnormSrgb,
+            None,
+        ));
+    world.spawn((
+        Name::new("Selected Hearthling portrait"),
+        PortraitCamera,
+        Camera3d::default(),
+        Camera {
+            is_active: false,
+            order: -3,
+            clear_color: bevy::camera::ClearColorConfig::Custom(paper::WELL),
+            ..default()
+        },
+        RenderTarget::Image(texture.clone().into()),
+        Projection::Perspective(PerspectiveProjection {
+            fov: 32_f32.to_radians(),
+            near: 0.08,
+            far: 2.2,
+            ..default()
+        }),
+        AmbientLight {
+            color: paper::PAPER,
+            brightness: 720.,
+            ..default()
+        },
+        Msaa::Off,
+    ));
+    for mut icon in world
+        .query_filtered::<&mut ImageNode, With<Portrait>>()
+        .iter_mut(world)
+    {
+        icon.image = texture.clone();
+        icon.color = Color::WHITE;
+    }
+}
+
+fn sync_portrait(world: &mut World, selected: Option<WorldEntityId>) {
+    let framing = selected.and_then(|id| {
+        let entity = world.get_resource::<BevyEntityMap>()?.bevy_entity(id)?;
+        let root = world.get::<ProductionCreatureAssemblyRoot>(entity)?;
+        let transform = world.get::<Transform>(entity)?;
+        let scale = world
+            .get::<super::hearthling::HearthlingVisual>(entity)
+            .map_or(1.0, super::hearthling::HearthlingVisual::portrait_scale);
+        (root.stable_id == id).then(|| {
+            let center = transform.translation + Vec3::Y * (0.74 * scale);
+            let offset = transform.rotation * (Vec3::new(0.32, 0.10, 0.94) * scale);
+            Transform::from_translation(center + offset).looking_at(center, Vec3::Y)
+        })
+    });
+    for (mut camera, mut pose) in world
+        .query_filtered::<(&mut Camera, &mut Transform), With<PortraitCamera>>()
+        .iter_mut(world)
+    {
+        if camera.is_active != framing.is_some() {
+            camera.is_active = framing.is_some();
+        }
+        if let Some(framing) = framing {
+            pose.set_if_neq(framing);
+        }
+    }
+}

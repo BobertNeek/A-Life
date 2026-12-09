@@ -253,7 +253,7 @@ pub(in crate::production_voxel_renderer) fn sync(
                     mesh: 0,
                     primitive: 0,
                 }
-                .from_asset("care/ceramic-waystone.glb"),
+                .from_asset("landscape/island-v2/props/garden_bed_wood.glb"),
             ),
             [
                 materials.add(StandardMaterial {

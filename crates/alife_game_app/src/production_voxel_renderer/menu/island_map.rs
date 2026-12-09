@@ -1,0 +1,850 @@
+//! The atlas projects live world geography and navigates the existing camera.
+use super::*;
+use bevy::ui::UiGlobalTransform;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::production_voxel_renderer) enum Filter {
+    Creatures,
+    Gardens,
+    Places,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::production_voxel_renderer) enum Pin {
+    Creature(WorldEntityId),
+    Garden(VoxelTileCoord),
+    Place(alife_world::EcologyZoneId),
+}
+
+#[derive(Resource)]
+pub(super) struct Atlas {
+    filters: [bool; 3],
+    binding: Option<alife_world::TerrainBinding>,
+    refresh: Option<(
+        Option<alife_world::TerrainBinding>,
+        alife_core::Tick,
+        [bool; 3],
+    )>,
+    pins: Vec<Marker>,
+    portrait: Handle<Image>,
+    pub(super) cursor_uv: Option<Vec2>,
+}
+
+impl Default for Atlas {
+    fn default() -> Self {
+        Self {
+            filters: [true; 3],
+            binding: None,
+            refresh: None,
+            pins: Vec::new(),
+            portrait: Handle::default(),
+            cursor_uv: None,
+        }
+    }
+}
+
+#[derive(Component)]
+struct Chart;
+#[derive(Component)]
+struct Crosshair;
+#[derive(Component)]
+struct MarkerNode {
+    urgent: bool,
+}
+#[derive(Component)]
+struct RiverLabel;
+#[derive(Component)]
+struct FilterLamp(Filter);
+
+#[derive(Clone, Debug, PartialEq)]
+struct Marker {
+    pin: Pin,
+    label: String,
+    accessible: String,
+    uv: Vec2,
+    urgent: bool,
+    ripe: bool,
+}
+
+#[derive(Default, Resource)]
+pub(in crate::production_voxel_renderer) struct Glide(Option<Travel>);
+
+struct Travel {
+    destination: Vec3,
+    from_to: Option<(Vec3, Vec3)>,
+    elapsed: f32,
+}
+
+pub(super) fn mount(panel: &mut ChildSpawner) {
+    panel
+        .spawn(Node {
+            width: Val::Percent(100.),
+            align_items: AlignItems::Center,
+            justify_content: JustifyContent::Center,
+            column_gap: Val::Px(5.),
+            ..default()
+        })
+        .with_children(|bar| {
+            for (index, (action, label)) in MAP.iter().copied().enumerate() {
+                let mut layout = paper::button(100., 36.);
+                layout.width = Val::Percent(if action == Action::Back { 19. } else { 24. });
+                bar.spawn((
+                    MenuButton {
+                        screen: Screen::Map,
+                        action,
+                        index,
+                    },
+                    Button,
+                    FocusPolicy::Block,
+                    accessible(Role::Button, label),
+                    layout,
+                    BackgroundColor(paper::WELL),
+                    BorderColor::all(paper::STONE),
+                ))
+                .with_children(|button| {
+                    if let Action::MapFilter(filter) = action {
+                        button.spawn((
+                            FilterLamp(filter),
+                            BackgroundColor(paper::SAGE),
+                            Node {
+                                width: Val::Px(6.),
+                                height: Val::Px(6.),
+                                border_radius: BorderRadius::all(Val::Percent(50.)),
+                                margin: UiRect::right(Val::Px(4.)),
+                                ..default()
+                            },
+                            paper::decoration(),
+                        ));
+                    }
+                    button.spawn((paper::text(label, 13.), TextLayout::new_with_no_wrap()));
+                });
+            }
+        });
+    panel
+        .spawn((
+            Chart,
+            ImageNode::default(),
+            Node {
+                width: Val::Percent(100.),
+                aspect_ratio: Some(1.),
+                flex_shrink: 0.,
+                ..paper::border(1.5, 8.)
+            },
+            BorderColor::all(paper::WALNUT),
+            BackgroundColor(paper::WELL),
+            FocusPolicy::Block,
+            paper::label(Role::Image, "Island terrain"),
+        ))
+        .with_children(|chart| {
+            chart
+                .spawn((
+                    RiverLabel,
+                    Visibility::Hidden,
+                    Node {
+                        position_type: PositionType::Absolute,
+                        left: Val::Percent(42.5),
+                        top: Val::Percent(62.5),
+                        padding: UiRect::axes(Val::Px(5.), Val::Px(2.)),
+                        border_radius: BorderRadius::all(Val::Px(4.)),
+                        ..default()
+                    },
+                    BackgroundColor(paper::PAPER),
+                    paper::label(Role::Label, "Silver-Run River"),
+                    bevy::picking::Pickable::IGNORE,
+                ))
+                .with_children(|label| {
+                    label.spawn((
+                        paper::text("Silver Run", 13.),
+                        TextLayout::new_with_no_wrap(),
+                    ));
+                });
+            chart.spawn((
+                Crosshair,
+                Visibility::Hidden,
+                ZIndex(3),
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: Val::Percent(50.),
+                    top: Val::Percent(50.),
+                    width: Val::Px(14.),
+                    height: Val::Px(14.),
+                    margin: UiRect {
+                        left: Val::Px(-7.),
+                        top: Val::Px(-7.),
+                        ..default()
+                    },
+                    border: UiRect::all(Val::Px(2.)),
+                    border_radius: BorderRadius::all(Val::Percent(50.)),
+                    ..default()
+                },
+                BackgroundColor(Color::srgba(1., 1., 1., 0.35)),
+                BorderColor::all(paper::CORAL),
+                paper::decoration(),
+            ));
+        });
+}
+
+fn project(surface: &alife_world::TerrainSurface, point: Vec2) -> Vec2 {
+    let size = Vec2::new((surface.width - 1) as f32, (surface.depth - 1) as f32) * surface.spacing;
+    (point - Vec2::new(surface.origin_x, surface.origin_z)) / size
+}
+
+fn unproject(surface: &alife_world::TerrainSurface, uv: Vec2) -> Vec2 {
+    Vec2::new(surface.origin_x, surface.origin_z)
+        + uv * Vec2::new((surface.width - 1) as f32, (surface.depth - 1) as f32) * surface.spacing
+}
+
+#[cfg(feature = "gpu-runtime")]
+fn chart_image(
+    terrain: &alife_world::WorldTerrain,
+    inland: Option<&island::water_surface::BakedWater>,
+) -> Option<Image> {
+    if !island::is_v2(terrain) {
+        return Some(garden_survey::overview(terrain.surface()));
+    }
+    let inland = inland?;
+    use bevy::asset::RenderAssetUsages;
+    use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+    use image::{imageops::FilterType, GenericImageView};
+    use island::water_surface::SIZE;
+    let pigment = image::load_from_memory(include_bytes!(
+        "../../../assets/landscape/island-v2/geology/pigment.png"
+    ))
+    .expect("approved island pigment")
+    .resize_exact(SIZE, SIZE, FilterType::Triangle);
+    let relief = image::load_from_memory(include_bytes!(
+        "../../../assets/landscape/island-v2/geology/relief.png"
+    ))
+    .expect("approved island relief")
+    .resize_exact(SIZE, SIZE, FilterType::Triangle);
+    let surface = terrain.surface();
+    let mut rgba = Vec::with_capacity((SIZE * SIZE * 4) as usize);
+    for row in 0..SIZE {
+        for col in 0..SIZE {
+            let uv = (Vec2::new(col as f32, row as f32) + Vec2::splat(0.5)) / SIZE as f32;
+            let at = unproject(surface, uv);
+            let height = surface.bed_height(at.x, at.y).unwrap_or(0.);
+            let [r, g, b, _] = pigment.get_pixel(col, row).0;
+            let [nx, nz, _, _] = relief.get_pixel(col, row).0;
+            let shade = ((nx as f32 - nz as f32) * 0.011).clamp(-0.30, 0.30);
+            let is_contour = (height / 9.0).fract() < 0.024;
+            let sea_edge = (-height / 28.).clamp(0., 1.);
+            let sea = terrain.water_level().unwrap_or(0.);
+            let water_height = inland.pixel(col, row);
+            let color = if water_height > height && water_height > sea {
+                let depth = (water_height - height).clamp(0., 4.) / 4.;
+                [87. - depth * 27., 155. - depth * 30., 157. - depth * 22.]
+            } else if height < sea {
+                [
+                    107. + sea_edge * 83.,
+                    157. + sea_edge * 43.,
+                    151. + sea_edge * 43.,
+                ]
+            } else {
+                [r as f32, g as f32, b as f32]
+                    .map(|tone| tone * (1.05 + shade) * if is_contour { 0.84 } else { 1. } + 14.)
+            };
+            rgba.extend(color.map(|tone| tone.clamp(0., 255.) as u8));
+            rgba.push(255);
+        }
+    }
+    Some(Image::new(
+        Extent3d {
+            width: SIZE,
+            height: SIZE,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        rgba,
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::default(),
+    ))
+}
+
+#[cfg(feature = "gpu-runtime")]
+fn markers(world: &alife_world::HeadlessWorld, filters: [bool; 3]) -> Vec<Marker> {
+    let Some(terrain) = world.terrain() else {
+        return Vec::new();
+    };
+    let surface = terrain.surface();
+    let mut markers = Vec::new();
+    if filters[Filter::Places as usize] {
+        for zone in &world.ecology().zones {
+            let Some(climate) = &zone.microclimate else {
+                continue;
+            };
+            markers.push(Marker {
+                pin: Pin::Place(zone.id),
+                label: climate.map_label.clone(),
+                accessible: zone.label.clone(),
+                uv: project(surface, Vec2::new(zone.center.x, zone.center.z)),
+                urgent: false,
+                ripe: false,
+            });
+        }
+    }
+    if filters[Filter::Gardens as usize] {
+        for bed in &world.ecology().orchard_beds {
+            let ripe = bed.stage(world.tick()) == alife_world::orchard::OrchardStage::Ripe;
+            markers.push(Marker {
+                pin: Pin::Garden(bed.tile),
+                label: String::new(),
+                accessible: if ripe {
+                    "Ripe garden bed"
+                } else {
+                    "Garden bed"
+                }
+                .into(),
+                uv: project(
+                    surface,
+                    Vec2::new(bed.tile.x as f32 + 0.5, bed.tile.z as f32 + 0.5),
+                ),
+                urgent: false,
+                ripe,
+            });
+        }
+    }
+    if filters[Filter::Creatures as usize] {
+        for row in world.presentation_snapshot().organisms {
+            if !row.lifecycle.is_alive() || row.object.consumed {
+                continue;
+            }
+            let urgent = status_hud::urgent_need(&row).is_some();
+            let name = row.object.label;
+            markers.push(Marker {
+                pin: Pin::Creature(row.world_entity_id),
+                accessible: if urgent {
+                    format!("{name}, urgent")
+                } else {
+                    name
+                },
+                label: String::new(),
+                uv: project(
+                    surface,
+                    Vec2::new(row.object.position.x, row.object.position.z),
+                ),
+                urgent,
+                ripe: false,
+            });
+        }
+    }
+    markers.retain(|marker| marker.uv.cmpge(Vec2::ZERO).all() && marker.uv.cmple(Vec2::ONE).all());
+    markers
+}
+
+fn mount_marker(
+    world: &mut World,
+    chart: Entity,
+    marker: &Marker,
+    index: usize,
+    portrait: &Handle<Image>,
+) {
+    let place = matches!(marker.pin, Pin::Place(_));
+    let creature = matches!(marker.pin, Pin::Creature(_));
+    let fill = if place {
+        paper::PAPER
+    } else if marker.ripe {
+        paper::AMBER
+    } else {
+        paper::SAGE
+    };
+    let marker_ink = if marker.urgent {
+        paper::CORAL
+    } else {
+        paper::WALNUT
+    };
+    let x = marker.uv.x * 100.;
+    let y = marker.uv.y * 100.;
+    let label_lift = if place && x > 76. { 24. } else { 0. };
+    let dimension = if creature { 27. } else { 16. };
+    let mut layout = if place {
+        Node {
+            height: Val::Px(22.),
+            padding: UiRect::horizontal(Val::Px(6.)),
+            align_items: AlignItems::Center,
+            ..paper::border(1., 5.)
+        }
+    } else {
+        let mut node = paper::button(dimension, dimension);
+        if creature {
+            node.border_radius = BorderRadius::all(Val::Percent(50.));
+        }
+        node
+    };
+    layout.position_type = PositionType::Absolute;
+    if place && x > 86. {
+        layout.right = Val::Percent(100. - x);
+    } else {
+        layout.left = Val::Percent(x);
+    }
+    layout.top = Val::Percent(y);
+    layout.margin.top = Val::Px(if place {
+        -31. - label_lift
+    } else {
+        -dimension / 2.
+    });
+    if !place {
+        layout.margin.left = Val::Px(-dimension / 2.);
+    }
+    world
+        .spawn((
+            MarkerNode {
+                urgent: marker.urgent,
+            },
+            MenuButton {
+                screen: Screen::Map,
+                action: Action::MapPin(marker.pin),
+                index,
+            },
+            Button,
+            ChildOf(chart),
+            ZIndex(if place { 1 } else { 2 }),
+            accessible(Role::Button, &marker.accessible),
+            FocusPolicy::Block,
+            BackgroundColor(fill),
+            BorderColor::all(marker_ink),
+            layout,
+        ))
+        .with_children(|pin| {
+            if creature {
+                pin.spawn((
+                    ImageNode::new(portrait.clone()),
+                    Node {
+                        width: Val::Px(20.),
+                        height: Val::Px(20.),
+                        border_radius: BorderRadius::all(Val::Percent(50.)),
+                        ..default()
+                    },
+                    paper::decoration(),
+                ));
+            } else if place {
+                pin.spawn((
+                    paper::text(&marker.label, 13.),
+                    TextLayout::new_with_no_wrap(),
+                ));
+                pin.spawn((
+                    Node {
+                        position_type: PositionType::Absolute,
+                        top: Val::Px(22. + label_lift),
+                        width: Val::Px(6.),
+                        height: Val::Px(6.),
+                        border_radius: BorderRadius::all(Val::Percent(50.)),
+                        ..default()
+                    },
+                    BackgroundColor(paper::INK),
+                    paper::decoration(),
+                ));
+            }
+        });
+}
+
+pub(super) fn sync(world: &mut World) {
+    if world.resource::<MenuState>().screen != Screen::Map {
+        if let Some(mut atlas) = world.get_resource_mut::<Atlas>() {
+            atlas.refresh = None;
+            atlas.cursor_uv = None;
+        }
+        return;
+    }
+    let Some(chart) = world
+        .query_filtered::<Entity, With<Chart>>()
+        .iter(world)
+        .next()
+    else {
+        return;
+    };
+    let cursor_uv = world.resource::<Atlas>().cursor_uv;
+    for (mut node, mut visible) in world
+        .query_filtered::<(&mut Node, &mut Visibility), With<Crosshair>>()
+        .iter_mut(world)
+    {
+        if let Some(uv) = cursor_uv {
+            node.left = Val::Percent(uv.x * 100.);
+            node.top = Val::Percent(uv.y * 100.);
+            visible.set_if_neq(Visibility::Inherited);
+        } else {
+            visible.set_if_neq(Visibility::Hidden);
+        }
+    }
+    let filters = world.resource::<Atlas>().filters;
+    #[cfg(feature = "gpu-runtime")]
+    let (binding, refresh, image, markers) = if let Some(runtime) =
+        world.get_non_send_resource::<ProductionGpuBrainRuntimeResource>()
+    {
+        let live = runtime.runtime.world();
+        let binding = live.terrain_binding();
+        let refresh = Some((binding, live.tick(), filters));
+        let image = if world.resource::<Atlas>().binding != binding {
+            live.terrain().and_then(|terrain| {
+                chart_image(
+                    terrain,
+                    world.get_resource::<island::water_surface::BakedWater>(),
+                )
+            })
+        } else {
+            None
+        };
+        let pins = (refresh != world.resource::<Atlas>().refresh).then(|| markers(live, filters));
+        (binding, refresh, image, pins)
+    } else {
+        (None, None, None, Some(Vec::new()))
+    };
+    #[cfg(not(feature = "gpu-runtime"))]
+    let (binding, refresh, image, markers): (_, _, Option<Image>, Option<Vec<Marker>>) =
+        (None, None, None, Some(Vec::new()));
+    world.resource_mut::<Atlas>().refresh = refresh;
+    if world.resource::<Atlas>().binding != binding && (binding.is_none() || image.is_some()) {
+        let handle = image
+            .map(|image| world.resource_mut::<Assets<Image>>().add(image))
+            .unwrap_or_default();
+        world.get_mut::<ImageNode>(chart).unwrap().image = handle;
+        world.resource_mut::<Atlas>().binding = binding;
+    }
+    if let Some(markers) = markers.filter(|markers| world.resource::<Atlas>().pins != *markers) {
+        let old = world
+            .query_filtered::<Entity, With<MarkerNode>>()
+            .iter(world)
+            .collect::<Vec<_>>();
+        for entity in old {
+            world.despawn(entity);
+        }
+        if world.resource::<Atlas>().portrait == Handle::default() {
+            let cameo = care_dock::decode_png(
+                world,
+                include_bytes!("../../../../../assets/ui/kinship/cameo.png"),
+            );
+            world.resource_mut::<Atlas>().portrait = cameo;
+        }
+        let portrait = world.resource::<Atlas>().portrait.clone();
+        for (index, marker) in markers.iter().enumerate() {
+            mount_marker(world, chart, marker, MAP.len() + index, &portrait);
+        }
+        let mut state = world.resource_mut::<MenuState>();
+        state.map_pins = markers.iter().map(|marker| marker.pin).collect();
+        state.selected = state.selected.min(MAP.len() + markers.len() - 1);
+        world.resource_mut::<Atlas>().pins = markers;
+    }
+    let show_river = binding == Some(alife_world::island_v2_terrain().binding())
+        && filters[Filter::Places as usize];
+    for (mut visible, mut label) in world
+        .query_filtered::<(&mut Visibility, &mut AccessibilityNode), With<RiverLabel>>()
+        .iter_mut(world)
+    {
+        visible.set_if_neq(if show_river {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        });
+        if show_river {
+            label.clear_hidden();
+        } else {
+            label.set_hidden();
+        }
+    }
+    for (lamp, mut background) in world
+        .query::<(&FilterLamp, &mut BackgroundColor)>()
+        .iter_mut(world)
+    {
+        background.set_if_neq(BackgroundColor(if filters[lamp.0 as usize] {
+            paper::SAGE
+        } else {
+            paper::STONE
+        }));
+    }
+    for (button, mut accessible) in world
+        .query::<(&MenuButton, &mut AccessibilityNode)>()
+        .iter_mut(world)
+    {
+        if let Action::MapFilter(filter) = button.action {
+            accessible.set_toggled(if filters[filter as usize] {
+                accesskit::Toggled::True
+            } else {
+                accesskit::Toggled::False
+            });
+        }
+        if matches!(button.action, Action::MapPin(_)) {
+            accessible.clear_hidden();
+        }
+    }
+    let selected = world.resource::<MenuState>().selected;
+    for (button, interaction, mut background, mut border) in world
+        .query::<(
+            &MenuButton,
+            &Interaction,
+            &mut BackgroundColor,
+            &mut BorderColor,
+        )>()
+        .iter_mut(world)
+    {
+        if button.screen != Screen::Map || button.index >= MAP.len() {
+            continue;
+        }
+        let base = match button.action {
+            Action::MapFilter(filter) if filters[filter as usize] => Color::srgb_u8(225, 232, 212),
+            Action::MapFilter(_) => Color::srgb_u8(230, 222, 209),
+            _ => paper::WELL,
+        };
+        background.set_if_neq(BackgroundColor(base));
+        border.set_if_neq(BorderColor::all(if button.index == selected {
+            paper::WALNUT
+        } else if *interaction == Interaction::Hovered {
+            paper::SAGE
+        } else {
+            paper::STONE
+        }));
+    }
+    let pulse = (world.resource::<Time>().elapsed_secs() * 2.5).sin() * 0.2 + 0.80;
+    for (marker, button, interaction, mut border) in world
+        .query::<(&MarkerNode, &MenuButton, &Interaction, &mut BorderColor)>()
+        .iter_mut(world)
+    {
+        let ink = if marker.urgent {
+            paper::CORAL.with_alpha(pulse)
+        } else if button.index == selected || *interaction == Interaction::Hovered {
+            paper::AMBER
+        } else {
+            paper::WALNUT
+        };
+        border.set_if_neq(BorderColor::all(ink));
+    }
+}
+
+fn point_on_chart(world: &mut World, cursor: Vec2) -> Option<Vec2> {
+    let (node, transform) = world
+        .query_filtered::<(&ComputedNode, &UiGlobalTransform), With<Chart>>()
+        .iter(world)
+        .next()?;
+    if !node.contains_point(*transform, cursor) {
+        return None;
+    }
+    Some(
+        (transform.affine().inverse().transform_point2(cursor) / node.size() + Vec2::splat(0.5))
+            .clamp(Vec2::ZERO, Vec2::ONE),
+    )
+}
+
+pub(super) fn handle(
+    world: &mut World,
+    outcome: &mut InputOutcome,
+    focused: bool,
+    pressed: bool,
+    cursor: Option<Vec2>,
+) {
+    let mut state = world.resource_mut::<MenuState>();
+    let action = state.map_action.take();
+    if state.screen != Screen::Map
+        || state.release_gate
+        || state.busy()
+        || !focused
+        || state.conversation_capture
+    {
+        return;
+    }
+    if let Some(Action::MapFilter(filter)) = action {
+        let mut atlas = world.resource_mut::<Atlas>();
+        atlas.filters[filter as usize] = !atlas.filters[filter as usize];
+        return;
+    }
+    let dt = world
+        .get_resource::<Time>()
+        .map_or(0.016, |t| t.delta_secs())
+        .min(0.05);
+    let mut steer = Vec2::ZERO;
+    if let Some(keys) = world.get_resource::<ButtonInput<KeyCode>>() {
+        steer.x += f32::from(u8::from(keys.pressed(KeyCode::KeyD)))
+            - f32::from(u8::from(keys.pressed(KeyCode::KeyA)));
+        steer.y -= f32::from(u8::from(keys.pressed(KeyCode::KeyW)))
+            - f32::from(u8::from(keys.pressed(KeyCode::KeyS)));
+    }
+    for pad in world.query::<&Gamepad>().iter(world) {
+        let rs = pad.right_stick();
+        if rs.length() > 0.25 {
+            steer.x += rs.x;
+            steer.y -= rs.y;
+        }
+    }
+    if steer.length_squared() > 0.001 {
+        steer = steer.clamp_length_max(1.0);
+        let selected = world.resource::<MenuState>().selected;
+        let seed_uv = {
+            let atlas = world.resource::<Atlas>();
+            atlas.cursor_uv.unwrap_or_else(|| {
+                selected
+                    .checked_sub(MAP.len())
+                    .and_then(|idx| atlas.pins.get(idx))
+                    .map_or(Vec2::splat(0.5), |m| m.uv)
+            })
+        };
+        let next_uv = (seed_uv + steer * dt * 0.55).clamp(Vec2::ZERO, Vec2::ONE);
+        world.resource_mut::<Atlas>().cursor_uv = Some(next_uv);
+    }
+    let pin = if let Some(Action::MapPin(pin)) = action {
+        Some(pin)
+    } else {
+        None
+    };
+    let crosshair_uv = if action == Some(Action::MapCursor) {
+        world.resource_mut::<Atlas>().cursor_uv.take()
+    } else if pin.is_none() && pressed {
+        cursor.and_then(|cursor| point_on_chart(world, cursor))
+    } else {
+        None
+    };
+    if pin.is_none() && crosshair_uv.is_none() {
+        return;
+    }
+    #[cfg(feature = "gpu-runtime")]
+    {
+        let Some(runtime) = world.get_non_send_resource::<ProductionGpuBrainRuntimeResource>()
+        else {
+            return;
+        };
+        let live = runtime.runtime.world();
+        let Some(terrain) = live.terrain() else {
+            return;
+        };
+        let surface = terrain.surface();
+        let mut creature = None;
+        let point = match pin {
+            Some(Pin::Creature(id)) => {
+                let Some(object) = live
+                    .entity(id)
+                    .filter(|object| !object.consumed && object.kind == WorldObjectKind::Agent)
+                else {
+                    return;
+                };
+                creature = Some(id);
+                Vec2::new(object.position.x, object.position.z)
+            }
+            Some(Pin::Garden(tile)) => {
+                if !live
+                    .ecology()
+                    .orchard_beds
+                    .iter()
+                    .any(|bed| bed.tile == tile)
+                {
+                    return;
+                }
+                Vec2::new(tile.x as f32 + 0.5, tile.z as f32 + 0.5)
+            }
+            Some(Pin::Place(id)) => {
+                let Some(zone) = live.ecology().zones.iter().find(|zone| zone.id == id) else {
+                    return;
+                };
+                Vec2::new(zone.center.x, zone.center.z)
+            }
+            None => {
+                let Some(uv) = crosshair_uv else { return };
+                unproject(surface, uv)
+            }
+        };
+        let altitude = surface
+            .height(point.x, point.y)
+            .unwrap_or(0.)
+            .max(terrain.water_level().unwrap_or(f32::MIN));
+        let selected = creature.map(|id| StableVoxelObjectRef {
+            kind: StableVoxelRefKind::Creature,
+            stable_id: Some(id),
+            tile: None,
+            chunk: VoxelChunkCoord::for_tile(
+                16,
+                VoxelTileCoord::new(point.x.floor() as i32, point.y.floor() as i32),
+            ),
+        });
+        world
+            .resource_mut::<Fvr03ProductionVoxelSelectionResource>()
+            .selected = selected;
+        let mut follow = world.resource_mut::<Fvr04ProductionCreatureFollowResource>();
+        follow.enabled = creature.is_some();
+        follow.target_stable_id = creature;
+        world.resource_mut::<Glide>().0 = creature.is_none().then_some(Travel {
+            destination: Vec3::new(point.x, altitude, point.y),
+            from_to: None,
+            elapsed: 0.,
+        });
+        if creature.is_some() {
+            for mut projection in world
+                .query_filtered::<&mut Projection, With<Fvr03ProductionVoxelCamera>>()
+                .iter_mut(world)
+            {
+                if let Projection::Orthographic(camera) = &mut *projection {
+                    if let ScalingMode::FixedVertical { viewport_height } = camera.scaling_mode {
+                        camera.scale = camera_navigation::FIELD_HEIGHT / viewport_height;
+                    }
+                }
+            }
+        }
+        outcome.resume = Some(world.resource_mut::<MenuState>().close(false));
+    }
+    #[cfg(not(feature = "gpu-runtime"))]
+    let _ = (crosshair_uv, cursor, outcome);
+}
+
+pub(in crate::production_voxel_renderer) fn glide(
+    mut glide: Option<ResMut<Glide>>,
+    time: Res<Time>,
+    terrain: Option<Res<creature_grounding::SelectedTerrain>>,
+    mut camera: Query<&mut Transform, With<Fvr03ProductionVoxelCamera>>,
+    ux: Option<Res<Fvr05ProductionUxStateResource>>,
+) {
+    let (Some(glide), Some(terrain), Ok(mut camera)) =
+        (glide.as_deref_mut(), terrain, camera.single_mut())
+    else {
+        return;
+    };
+    let Some(travel) = &mut glide.0 else { return };
+    let (from, to) = *travel.from_to.get_or_insert_with(|| {
+        let current = island::focus_on_surface(&camera, terrain.0.surface());
+        (
+            camera.translation,
+            camera.translation + travel.destination - current,
+        )
+    });
+    travel.elapsed += time.delta_secs();
+    let t = if ux.is_some_and(|ux| ux.settings.preferences.reduced_motion) {
+        1.
+    } else {
+        (travel.elapsed / 0.65).min(1.)
+    };
+    camera.translation = from.lerp(to, t * t * (3. - 2. * t));
+    if t >= 1. {
+        glide.0 = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn baked_map_northwest_and_nursery_keep_their_world_coordinates() {
+        let terrain = alife_world::island_v2_terrain();
+        assert_eq!(project(terrain.surface(), Vec2::splat(-450.)), Vec2::ZERO);
+        assert_eq!(project(terrain.surface(), Vec2::splat(450.)), Vec2::ONE);
+        let nursery = Vec2::new(95., 185.);
+        let uv = project(terrain.surface(), nursery);
+        assert!(unproject(terrain.surface(), uv).distance(nursery) < 0.001);
+    }
+
+    #[cfg(feature = "gpu-runtime")]
+    #[test]
+    fn atlas_pins_use_the_fourteen_world_zones_and_real_garden_beds() {
+        let mut live = alife_world::HeadlessWorld::new(26);
+        live.enable_island_v2_for_new_game().unwrap();
+        let bed = VoxelTileCoord::new(95, 190);
+        live.tend_orchard(bed).unwrap();
+        let places = markers(&live, [false, false, true]);
+        assert_eq!(places.len(), 14);
+        assert!(places
+            .iter()
+            .all(|pin| (1..=2).contains(&pin.label.split_whitespace().count())));
+        let beds = markers(&live, [false, true, false]);
+        assert_eq!(beds.len(), live.ecology().orchard_beds.len());
+        assert!(beds.iter().any(|marker| marker.pin == Pin::Garden(bed)));
+        for planted in &live.ecology().orchard_beds {
+            assert!(beds
+                .iter()
+                .any(|marker| marker.pin == Pin::Garden(planted.tile)));
+        }
+    }
+}

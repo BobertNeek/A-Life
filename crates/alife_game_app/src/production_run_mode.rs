@@ -11,6 +11,8 @@ use crate::{
 pub enum ProductionRunMode {
     #[default]
     OneX,
+    TwoX,
+    FourX,
     MaxSpeed,
     HeadlessMaxSpeed,
 }
@@ -19,15 +21,28 @@ impl ProductionRunMode {
     pub fn parse(value: &str) -> Result<Self, String> {
         match value {
             "1x" => Ok(Self::OneX),
+            "2x" => Ok(Self::TwoX),
+            "4x" => Ok(Self::FourX),
             "max" => Ok(Self::MaxSpeed),
             "headless-max" => Ok(Self::HeadlessMaxSpeed),
-            _ => Err("run mode must be 1x, max, or headless-max".to_string()),
+            _ => Err("run mode must be 1x, 2x, 4x, max, or headless-max".to_string()),
+        }
+    }
+
+    pub const fn wall_time_rate(self) -> Option<u32> {
+        match self {
+            Self::OneX => Some(1),
+            Self::TwoX => Some(2),
+            Self::FourX => Some(4),
+            Self::MaxSpeed | Self::HeadlessMaxSpeed => None,
         }
     }
 
     pub const fn label(self) -> &'static str {
         match self {
             Self::OneX => "1x",
+            Self::TwoX => "2x",
+            Self::FourX => "4x",
             Self::MaxSpeed => "Max speed",
             Self::HeadlessMaxSpeed => "Headless max speed",
         }

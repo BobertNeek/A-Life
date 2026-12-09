@@ -236,7 +236,7 @@ fn actual_input_blocks_opening_and_dismissal_frames_and_requires_raw_fresh_enter
 }
 
 // UI-only resource metadata; this does not construct or select a GPU runtime.
-fn ux() -> Fvr05ProductionUxStateResource {
+pub(super) fn ux() -> Fvr05ProductionUxStateResource {
     let profile = ProductionFrontendProfileId::MinimumSettings30x30;
     Fvr05ProductionUxStateResource{
         settings:Fvr05ProductionUxSettings{
@@ -245,7 +245,8 @@ fn ux() -> Fvr05ProductionUxStateResource {
             active_inspector_tab:Fvr05ProductionInspectorTab::Creature,enabled_overlays:vec![],
             camera_mode:"orbit".into(),paused:false,run_mode:None,simulation_speed:1.0,
             follow_selection:false,show_menu:false,show_settings:false,show_overlays:false,
-            pause_on_focus_loss:true,selected_stable_id:None,source_save_path:String::new(),
+            pause_on_focus_loss:true,
+            preferences: Default::default(),selected_stable_id:None,source_save_path:String::new(),
             runtime_save_path:String::new(),created_world_save_path:String::new(),
             asset_manifest_path:String::new(),backend_descriptor:"UI-only fixture".into(),
             validation_receipt:String::new()},
@@ -294,13 +295,38 @@ mod accessible_input {
 
     fn app() -> App {
         let mut app = input_app();
-        app.init_resource::<Messages<ActionRequest>>()
-            .add_systems(Update, (sync_ui, adapt_layout).chain().after(ready_input));
+        app.add_plugins(bevy::app::TaskPoolPlugin::default())
+            .init_resource::<sanctuary::Shelf>();
+        app.init_resource::<Messages<ActionRequest>>().add_systems(
+            Update,
+            (
+                status_hud::collect_input.before(ready_input),
+                (sync_ui, adapt_layout).chain().after(ready_input),
+            ),
+        );
+        status_hud::spawn(app.world_mut());
+        if let Some(entry) = app
+            .world_mut()
+            .query::<(Entity, &Control)>()
+            .iter(app.world())
+            .find_map(|(entity, action)| (*action == Control::Menu).then_some(entity))
+        {
+            app.world_mut()
+                .entity_mut(entry)
+                .insert(InheritedVisibility::VISIBLE);
+        }
         app.world_mut().spawn((Window::default(), PrimaryWindow));
         frame(&mut app, &[], false);
         app
     }
     fn button(world: &mut World, screen: Screen, action: Action) -> Entity {
+        if screen == Screen::Closed && action == Action::Open {
+            return world
+                .query::<(Entity, &Control)>()
+                .iter(world)
+                .find_map(|(entity, action)| (*action == Control::Menu).then_some(entity))
+                .unwrap();
+        }
         world
             .query::<(Entity, &MenuButton)>()
             .iter(world)
@@ -311,7 +337,6 @@ mod accessible_input {
     }
     fn install_cpu_ui(app: &mut App) {
         app.add_plugins((
-            bevy::app::TaskPoolPlugin::default(),
             bevy::asset::AssetPlugin::default(),
             bevy::text::TextPlugin,
             bevy::ui::UiPlugin,
@@ -363,7 +388,7 @@ mod accessible_input {
                 }
             }
             let roots = world
-                .query_filtered::<Entity, With<MenuRoot>>()
+                .query_filtered::<Entity, Or<(With<MenuRoot>, With<Control>)>>()
                 .iter(world)
                 .collect::<Vec<_>>();
             let mut nodes = vec![];
@@ -433,5 +458,51 @@ mod accessible_input {
                 .release(MouseButton::Left);
             frame(&mut app, &[], false);
         }
+    }
+
+    #[test]
+    fn f5_exposes_without_modal_lock_and_confirm_arms_without_wiggle() {
+        let mut state = MenuState::default();
+        let outcome = key_frame(&mut state, &[KeyCode::F5]);
+        assert!(!outcome.opening);
+        assert_eq!(state.screen, Screen::Closed);
+        assert_eq!(state.plate_action, Some(Action::Expose));
+        assert!(!state.captured);
+
+        // ConfirmLoad arms pointer confirmation while cursor rests stationary on Confirm button.
+        let mut load_state = prompt(Screen::Closed, false);
+        release(&mut load_state);
+        load_state.input(
+            &keys(&[]),
+            false,
+            false,
+            false,
+            Some(Vec2::new(100.0, 100.0)),
+            true,
+            &[],
+            false,
+            false,
+            LoadAvailability::Ready,
+        );
+        assert!(load_state.pointer_confirm_armed);
+
+        let shelf = sanctuary::Shelf::default();
+        assert!(!shelf.available(Action::Continue));
+
+        let mut app = app();
+        app.world_mut().resource_mut::<MenuState>().open(false);
+        app.world_mut().resource_mut::<MenuState>().release_gate = false;
+        let load_btn = button(app.world_mut(), Screen::Main, Action::Load);
+        let expected_index = MAIN.iter().position(|(a, _)| *a == Action::Load).unwrap();
+        app.world_mut()
+            .resource_mut::<Messages<ActionRequest>>()
+            .write(ActionRequest(accesskit::ActionRequest {
+                action: accesskit::Action::Focus,
+                target: accesskit::NodeId(load_btn.to_bits()),
+                data: None,
+            }));
+        frame(&mut app, &[], false);
+        assert_eq!(app.world().resource::<MenuState>().screen, Screen::Main);
+        assert_eq!(app.world().resource::<MenuState>().selected, expected_index);
     }
 }

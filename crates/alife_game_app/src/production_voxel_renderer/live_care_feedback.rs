@@ -149,6 +149,7 @@ pub(super) fn sync(
     time: Res<Time>,
     ux: Option<Res<Fvr05ProductionUxStateResource>>,
     settings: Option<Res<super::settings_runtime::PlayerSettingsState>>,
+    gfx: Option<Res<super::settings_runtime::GraphicsQualityRuntime>>,
     frame: Option<Res<LiveBrainPresentationFrameResource>>,
     roots: Query<
         (
@@ -176,9 +177,21 @@ pub(super) fn sync(
 ) {
     let paused = ux.as_ref().is_some_and(|ux| ux.settings.paused);
     let speed = ux.as_ref().map_or(1.0, |ux| ux.animation_speed);
-    let show_cues = settings
+    let effects_tier = gfx
         .as_deref()
-        .is_none_or(|s| s.live_preview().gameplay.care_and_sleep_cues);
+        .map_or(crate::player_settings::QualityLevelWithOff::High, |g| {
+            g.effects_quality
+        });
+    let max_cues = match effects_tier {
+        crate::player_settings::QualityLevelWithOff::Off => 0,
+        crate::player_settings::QualityLevelWithOff::Low => (MAX_CUES / 2).max(1),
+        crate::player_settings::QualityLevelWithOff::Medium => MAX_CUES.saturating_sub(2).max(1),
+        crate::player_settings::QualityLevelWithOff::High => MAX_CUES,
+    };
+    let show_cues = max_cues > 0
+        && settings
+            .as_deref()
+            .is_none_or(|s| s.live_preview().gameplay.care_and_sleep_cues);
     let reduced_motion = settings
         .as_deref()
         .is_some_and(|s| s.live_preview().accessibility.reduced_motion);
@@ -226,7 +239,7 @@ pub(super) fn sync(
     // Stable IDs, rather than ECS iteration order, decide the bounded visible set.
     let mut eligible = eligible
         .into_iter()
-        .take(MAX_CUES)
+        .take(max_cues)
         .collect::<BTreeMap<_, _>>();
     for (entity, mut cue, mut transform, children) in &mut cues {
         let key = (cue.stable_id.raw(), cue.organism_id.raw());

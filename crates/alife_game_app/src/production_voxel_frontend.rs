@@ -108,6 +108,8 @@ pub struct Fvr05ProductionUxSettings {
     pub show_settings: bool,
     pub show_overlays: bool,
     pub pause_on_focus_loss: bool,
+    #[serde(default)]
+    pub preferences: ProductionPlayerPreferences,
     pub selected_stable_id: Option<u64>,
     pub source_save_path: String,
     pub runtime_save_path: String,
@@ -115,6 +117,29 @@ pub struct Fvr05ProductionUxSettings {
     pub asset_manifest_path: String,
     pub backend_descriptor: String,
     pub validation_receipt: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProductionPlayerPreferences {
+    /// Master, ambience, creatures, and foley.
+    pub volumes: [f32; 4],
+    pub mute_on_unfocus: bool,
+    pub high_contrast: bool,
+    pub captions: bool,
+    pub reduced_motion: bool,
+}
+
+impl Default for ProductionPlayerPreferences {
+    fn default() -> Self {
+        Self {
+            volumes: [0.8, 0.65, 0.78, 0.70],
+            mute_on_unfocus: false,
+            high_contrast: false,
+            captions: false,
+            reduced_motion: false,
+        }
+    }
 }
 
 impl Fvr05ProductionUxSettings {
@@ -167,6 +192,7 @@ impl Fvr05ProductionUxSettings {
             show_settings: false,
             show_overlays: false,
             pause_on_focus_loss: true,
+            preferences: ProductionPlayerPreferences::default(),
             selected_stable_id: None,
             source_save_path: launch.app_launch.save_path.display().to_string(),
             runtime_save_path: runtime_save.display().to_string(),
@@ -204,6 +230,11 @@ impl Fvr05ProductionUxSettings {
         if self.schema != FVR05_PRODUCTION_UX_SCHEMA
             || self.schema_version != FVR05_PRODUCTION_UX_SCHEMA_VERSION
             || !self.simulation_speed.is_finite()
+            || self
+                .preferences
+                .volumes
+                .iter()
+                .any(|volume| !(0.0..=1.0).contains(volume))
             || !(0.10..=5.0).contains(&self.simulation_speed)
             || self.camera_mode.trim().is_empty()
             || self.source_save_path.trim().is_empty()
@@ -582,6 +613,7 @@ pub struct ProductionVoxelLaunchConfig {
     pub record_performance: bool,
     pub developer_overlay: bool,
     pub ui_settings_path: Option<PathBuf>,
+    pub use_saved_profile_preference: bool,
 }
 
 impl ProductionVoxelLaunchConfig {
@@ -618,6 +650,7 @@ impl ProductionVoxelLaunchConfig {
             record_performance: false,
             developer_overlay: false,
             ui_settings_path: None,
+            use_saved_profile_preference: false,
         })
     }
 
@@ -945,9 +978,49 @@ pub fn run_production_voxel_frontend_dry_run(
     run_production_voxel_frontend_preflight(&launch)
 }
 
+pub(crate) fn resolve_saved_world_scale_profile(
+    launch: &ProductionVoxelLaunchConfig,
+) -> ProductionVoxelLaunchConfig {
+    if !launch.use_saved_profile_preference {
+        return launch.clone();
+    }
+    let path = default_player_settings_path_for_launch(launch);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return launch.clone();
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return launch.clone();
+    };
+    let schema_ok = value
+        .get("schema")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|schema| schema == crate::player_settings::PLAYER_SETTINGS_SCHEMA)
+        && value
+            .get("schema_version")
+            .and_then(serde_json::Value::as_u64)
+            .is_some_and(|version| {
+                version == u64::from(crate::player_settings::PLAYER_SETTINGS_SCHEMA_VERSION)
+            });
+    if !schema_ok {
+        return launch.clone();
+    }
+    let Ok(parsed) = serde_json::from_value::<PlayerSettings>(value) else {
+        return launch.clone();
+    };
+    let mut resolved = launch.clone();
+    let next_profile = parsed.graphics.world_scale_profile;
+    if resolved.resolution == resolved.profile_id.budget().output_resolution {
+        resolved.resolution = next_profile.budget().output_resolution;
+    }
+    resolved.profile_id = next_profile;
+    resolved
+}
+
 pub fn run_production_voxel_frontend_preflight(
     launch: &ProductionVoxelLaunchConfig,
 ) -> Result<ProductionVoxelLaunchSummary, GameAppShellError> {
+    let launch_storage = resolve_saved_world_scale_profile(launch);
+    let launch = &launch_storage;
     if launch.record_performance
         && launch.run_mode == Some(crate::ProductionRunMode::HeadlessMaxSpeed)
     {
@@ -1501,6 +1574,7 @@ mod tests {
             record_performance: false,
             developer_overlay: false,
             ui_settings_path: None,
+            use_saved_profile_preference: false,
         };
         (fixture, launch)
     }
@@ -1706,6 +1780,8 @@ mod tests {
         assert_eq!(migrated.playback_mode(), crate::ProductionRunMode::MaxSpeed);
         for mode in [
             crate::ProductionRunMode::OneX,
+            crate::ProductionRunMode::TwoX,
+            crate::ProductionRunMode::FourX,
             crate::ProductionRunMode::MaxSpeed,
             crate::ProductionRunMode::HeadlessMaxSpeed,
         ] {

@@ -16,7 +16,15 @@ use std::{
 };
 mod album;
 mod plates;
-pub(super) use album::{paper, shutter_button, PlateControl};
+pub(super) use album::{paper, PlateControl};
+
+pub(super) fn latest_near_save(folder: &Path) -> Option<image::DynamicImage> {
+    let latest = plates::index(&folder.join("field-photographs"))
+        .ok()?
+        .into_iter()
+        .next()?;
+    image::open(latest).ok()
+}
 
 #[derive(Resource, Default)]
 pub(super) struct Shelf {
@@ -113,6 +121,10 @@ fn expose(world: &mut World, s: &mut Shelf) -> bool {
         shutter: None,
     });
     s.failed = false;
+    #[cfg(feature = "gpu-runtime")]
+    if world.contains_resource::<bevy::ecs::message::Messages<spatial_audio::Cue>>() {
+        world.write_message(spatial_audio::Cue::interface(spatial_audio::Sound::Shutter));
+    }
     true
 }
 fn received(shot: On<ScreenshotCaptured>, mut shelf: ResMut<Shelf>, mut commands: Commands) {
@@ -151,23 +163,32 @@ fn develop(world: &mut World) {
     {
         return;
     }
+    let debug_mode = world
+        .resource::<Fvr05ProductionUxStateResource>()
+        .debug_mode;
     let can_expose = action == Some(Action::Expose)
-        && !world
-            .resource::<Fvr05ProductionUxStateResource>()
-            .debug_mode
+        && !debug_mode
         && world
             .query_filtered::<&Window, With<PrimaryWindow>>()
             .iter(world)
             .next()
             .is_some_and(|w| w.focused);
     world.resource_scope(|world, mut s: Mut<Shelf>| {
-        if s.folder.as_os_str().is_empty() {
-            s.folder = world
-                .resource::<Fvr05ProductionUxStateResource>()
-                .ui_settings_path
-                .parent()
-                .unwrap_or(Path::new("."))
-                .join("field-photographs");
+        let ux = world.resource::<Fvr05ProductionUxStateResource>();
+        let save = Path::new(&ux.settings.runtime_save_path);
+        let managed = super::sanctuary::directory(ux);
+        let root = if save.starts_with(&managed) {
+            save
+        } else {
+            &ux.ui_settings_path
+        };
+        let folder = root
+            .parent()
+            .unwrap_or(Path::new("."))
+            .join("field-photographs");
+        if s.folder != folder && s.flight.is_none() && s.write.is_none() {
+            s.folder = folder;
+            s.failed = refresh(&mut s).is_err();
         }
         advance_exposure(world, &mut s, viewing);
         match action {
@@ -199,7 +220,7 @@ fn develop(world: &mut World) {
             album::hide_print(world);
         }
         s.album_open = viewing;
-        album::show_lamps(world, &s);
+        album::show_lamps(world, &s, debug_mode);
     });
 }
 
@@ -241,11 +262,11 @@ fn advance_exposure(world: &mut World, s: &mut Shelf, viewing: bool) {
     }
 }
 impl Shelf {
-    pub(super) fn available(&self, action: Action) -> bool {
+    pub(super) fn available_in_mode(&self, action: Action, debug_mode: bool) -> bool {
         match action {
             Action::Older => self.selected + 1 < self.entries.len(),
             Action::Newer => self.selected != 0,
-            Action::Expose => self.flight.is_none() && self.write.is_none(),
+            Action::Expose => !debug_mode && self.flight.is_none() && self.write.is_none(),
             _ => true,
         }
     }

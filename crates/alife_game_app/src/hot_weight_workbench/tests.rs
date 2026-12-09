@@ -1,4 +1,5 @@
 use super::*;
+#[cfg(feature = "gpu-tests")]
 use std::io::Cursor;
 
 #[cfg(feature = "gpu-tests")]

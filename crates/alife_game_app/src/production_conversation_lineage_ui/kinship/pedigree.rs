@@ -28,23 +28,27 @@ pub(super) struct Album {
     pub(super) page: usize,
 }
 impl Album {
-    pub(super) fn from_world(world: &HeadlessWorld, selected: Option<u64>) -> Option<Self> {
-        let members = world.organism_registry().iter().map(|r| {
-            let genome = r.genome();
-            let id = r.world_entity_id();
-            Member {
-                id: id.raw(),
-                genome: genome.id.raw(),
-                parents: genome.parent_genome_ids.iter().map(|g| g.raw()).collect(),
-                founder: genome.parent_genome_ids.is_empty() && !genome.provenance.ordinary_birth,
-                born: r.birth_tick().raw(),
-                alive: r.lifecycle().is_alive(),
-                name: world
-                    .entity(id)
-                    .map_or_else(|| format!("Individual {}", id.raw()), |o| o.label.clone()),
-            }
-        });
-        Self::new(members, selected)
+    pub(super) fn living_members(world: &HeadlessWorld) -> Vec<Member> {
+        world
+            .organism_registry()
+            .iter()
+            .map(|r| {
+                let genome = r.genome();
+                let id = r.world_entity_id();
+                Member {
+                    id: id.raw(),
+                    genome: genome.id.raw(),
+                    parents: genome.parent_genome_ids.iter().map(|g| g.raw()).collect(),
+                    founder: genome.parent_genome_ids.is_empty()
+                        && !genome.provenance.ordinary_birth,
+                    born: r.birth_tick().raw(),
+                    alive: r.lifecycle().is_alive(),
+                    name: world
+                        .entity(id)
+                        .map_or_else(|| format!("Individual {}", id.raw()), |o| o.label.clone()),
+                }
+            })
+            .collect()
     }
     pub(super) fn new(
         members: impl IntoIterator<Item = Member>,

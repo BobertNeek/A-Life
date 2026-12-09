@@ -3066,6 +3066,7 @@ pub(crate) struct GpuFixedSlotUpload {
 }
 
 impl GpuFixedSlotUpload {
+    #[cfg_attr(not(feature = "hot-weight-workbench"), allow(dead_code))]
     pub(crate) fn validate_weight_only_successor(
         &self,
         next: &Self,
@@ -4282,6 +4283,7 @@ impl GpuFixedClassArenaBuffers {
 
     /// One queue transaction updates only the immutable learned base and its
     /// compiled identity. No mutable buffer is referenced by these copies.
+    #[cfg_attr(not(feature = "hot-weight-workbench"), allow(dead_code))]
     pub(crate) fn record_weight_only_policy_upload(
         &self,
         device: &wgpu::Device,

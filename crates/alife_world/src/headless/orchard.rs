@@ -545,6 +545,9 @@ impl HeadlessWorld {
             .ecology
             .orchard_beds
             .binary_search_by_key(&tile, |bed| bed.tile);
+        let raining = self
+            .island_climate()
+            .is_some_and(|climate| climate.weather == crate::IslandWeather::Rain);
         match (action, slot) {
             (OrchardGesture::Sow, Err(i)) => {
                 self.ecology.orchard_beds.insert(
@@ -552,7 +555,7 @@ impl HeadlessWorld {
                     OrchardBed {
                         tile,
                         cycle_started: self.tick,
-                        watered: false,
+                        watered: raining,
                         last_fruit: None,
                         offered: false,
                     },
@@ -573,7 +576,7 @@ impl HeadlessWorld {
                 self.ecology.orchard_beds[i] = OrchardBed {
                     tile,
                     cycle_started: self.tick,
-                    watered: false,
+                    watered: raining,
                     last_fruit: Some(fruit),
                     offered: false,
                 };

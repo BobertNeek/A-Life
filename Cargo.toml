@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/alife_storage", "crates/alife_core", "crates/alife_world", "crates/alife_gpu_backend", "crates/alife_runtime", "crates/alife_training", "crates/alife_archive", "crates/alife_school", "crates/alife_semantic", "crates/alife_tools", "crates/alife_game_app"]
+members = ["crates/alife_storage", "crates/alife_core", "crates/alife_world", "crates/alife_gpu_backend", "crates/alife_runtime", "crates/alife_training", "crates/alife_archive", "crates/alife_school", "crates/alife_semantic", "crates/alife_tools", "crates/alife_game_app", "crates/norn_fur"]
 resolver = "2"
 
 [workspace.package]
@@ -25,10 +25,13 @@ wgpu = "29.0.3"
 rusqlite = { version = "0.41.0", features = ["bundled", "fallible_uint"] }
 zstd = "0.13.5"
 
+[profile.test]
+debug = "line-tables-only"
+
 # Real-hardware brain acceptance runs execute tens of thousands of neural,
 # memory, topology, and evidence operations. Keep debug assertions enabled but
-# optimize only the local hot-path crates so the exact workspace test gates
-# remain practical on Windows.
+# optimize only the local hot-path crates and hot serialization/hashing deps
+# so the exact workspace test gates remain practical on Windows.
 [profile.test.package.alife_core]
 opt-level = 2
 
@@ -43,11 +46,63 @@ opt-level = 2
 
 [profile.test.package.alife_game_app]
 opt-level = 2
+debug = 0
+
+[profile.test.package.wgpu-hal]
+debug = 0
+
+[profile.test.package.alife_training]
+opt-level = 2
+
+[profile.test.package.alife_archive]
+opt-level = 2
+
+[profile.test.package.serde]
+opt-level = 2
+
+[profile.test.package.serde_json]
+opt-level = 2
+
+[profile.test.package.blake3]
+opt-level = 2
+
+[profile.test.package.bincode]
+opt-level = 2
+
+[profile.test.package.zstd]
+opt-level = 2
+
+[profile.test.package.zstd-safe]
+opt-level = 2
+
+[profile.test.package.zstd-sys]
+opt-level = 2
+
+[profile.test.package.rusqlite]
+opt-level = 2
+
+[profile.test.package.libsqlite3-sys]
+opt-level = 2
+
+[profile.test.package.image]
+opt-level = 2
+
+[profile.test.package.flate2]
+opt-level = 2
+
+[profile.test.package.png]
+opt-level = 2
+
+[profile.test.package."naga:29.0.3"]
+opt-level = 2
 
 # Cooperative CPU fixtures repeatedly hash full handoffs and recovery artifacts.
 # Optimize test hashing while keeping debug assertions and overflow checks.
 [profile.test.package.sha2]
 opt-level = 2
+
+[profile.dev.package."*"]
+opt-level = 3
 
 # Rust 1.96/LLVM 22 on Windows failed code generation with full symbols in
 # these large crates. Keep debug assertions; omit only their debug symbols.

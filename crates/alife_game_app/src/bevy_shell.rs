@@ -1,6 +1,36 @@
 //! Production Bevy shell for the canonical Vulkan voxel frontend.
 
 #[cfg(feature = "gpu-runtime")]
+mod live_tick_worker;
+
+#[cfg(feature = "gpu-runtime")]
+pub(crate) use live_tick_worker::run_command as run_authoritative_command;
+
+#[cfg(all(feature = "gpu-runtime", feature = "gpu-tests"))]
+#[doc(hidden)]
+pub fn enable_authoritative_worker_for_test(app: &mut bevy::prelude::App) {
+    live_tick_worker::install(app);
+}
+
+#[cfg(all(feature = "gpu-runtime", feature = "gpu-tests"))]
+#[doc(hidden)]
+pub fn authoritative_persistence_diagnostics_for_test(app: &bevy::prelude::App) -> String {
+    let world = app.world();
+    let schedule = world.resource::<ProductionGpuBrainTickScheduleResource>();
+    let diagnostics = world
+        .get_non_send_resource::<ProductionGpuBrainRuntimeResource>()
+        .map(|owner| owner.runtime.persistence_shutdown_diagnostics())
+        .unwrap_or_else(|| "runtime in authoritative worker".into());
+    format!(
+        "paused={}, failed={}, {diagnostics}",
+        schedule.is_paused(),
+        schedule.failed
+    )
+}
+#[cfg(feature = "gpu-runtime")]
+pub(crate) use live_tick_worker::LastCommittedIslandClimate;
+
+#[cfg(feature = "gpu-runtime")]
 use std::path::PathBuf;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -363,6 +393,17 @@ pub(crate) struct ProductionGpuBrainRuntimeResource {
 }
 
 #[cfg(feature = "gpu-runtime")]
+#[derive(Resource, Default, Clone, Copy)]
+pub(crate) struct ProductionTickProfile {
+    pub(crate) runtime: crate::gpu_live_runtime::GpuLivePerformanceMetrics,
+    pub(crate) publication_ns: u64,
+    pub(crate) worker_ticks: u64,
+    pub(crate) gpu_samples: u64,
+    pub(crate) gpu_inference_ns: u64,
+    pub(crate) gpu_plasticity_ns: u64,
+}
+
+#[cfg(feature = "gpu-runtime")]
 #[derive(Debug, Clone, PartialEq, Eq, Message)]
 pub(crate) enum ProductionCuratedFounderResetCommand {
     Attempt(crate::gpu_live_runtime::LiveAgentResetIntent),
@@ -502,14 +543,14 @@ impl ProductionGpuBrainTickScheduleResource {
     }
 
     fn observe_frame(&mut self, delta_seconds: f32) -> Result<u32, GameAppShellError> {
-        let max_mode = self.run_mode != crate::ProductionRunMode::OneX;
+        let rate = self.run_mode.wall_time_rate();
         let plan = self.scheduler.observe_render_frame(
-            if max_mode { 0.0 } else { delta_seconds },
+            rate.map_or(0., |rate| delta_seconds * rate as f32),
             self.playback,
             1,
         )?;
         Ok(
-            if max_mode && self.playback == RuntimePlaybackState::Running {
+            if rate.is_none() && self.playback == RuntimePlaybackState::Running {
                 crate::CA13_MAX_CATCH_UP_TICKS_PER_FRAME
             } else {
                 plan.ticks_to_run
@@ -703,6 +744,8 @@ fn tick_production_gpu_brain(
     >,
     mut commands: Commands,
     mut map: ResMut<BevyEntityMap>,
+    mut worker: Option<NonSendMut<live_tick_worker::LiveTickWorker>>,
+    mut profile: ResMut<ProductionTickProfile>,
 ) {
     if performance
         .as_deref()
@@ -721,7 +764,15 @@ fn tick_production_gpu_brain(
 
     // Pausing stops simulation time, not the asynchronous publication of a
     // checkpoint already requested by Save (or an in-flight sleep journal).
-    if schedule.is_paused() {
+    if schedule.is_paused() && !runtime.runtime.persistence_terminal_for_shutdown() {
+        if !schedule.step_pending {
+            if let Some(worker) = worker.as_mut().filter(|worker| worker.dispatch_enabled) {
+                worker.elapsed = 0.;
+                schedule.animation_speed = 0.;
+                worker.queued = Some(live_tick_worker::PendingWork::Persistence);
+                return;
+            }
+        }
         if let Err(error) = runtime.runtime.poll_persistence_for_shutdown() {
             schedule.failed = true;
             mark_production_gpu_authority_unavailable(&mut authority, error.to_string());
@@ -729,10 +780,20 @@ fn tick_production_gpu_brain(
         }
     }
 
-    schedule.animation_speed = 0.0;
+    let desktop = worker.as_mut().filter(|worker| worker.dispatch_enabled);
+    let frame_delta = desktop
+        .as_ref()
+        .map_or(time.delta_secs(), |worker| worker.elapsed);
+    if desktop.as_ref().is_none_or(|worker| !worker.published) {
+        schedule.animation_speed = 0.0;
+    }
+    let desktop = desktop.map(|worker| {
+        worker.elapsed = 0.;
+        worker
+    });
     let playback = schedule.playback;
-    let max_mode = schedule.run_mode != crate::ProductionRunMode::OneX;
-    let scheduled_ticks = match schedule.observe_frame(time.delta_secs()) {
+    let rate = schedule.run_mode.wall_time_rate();
+    let scheduled_ticks = match schedule.observe_frame(frame_delta) {
         Ok(plan) => plan,
         Err(error) => {
             schedule.failed = true;
@@ -751,10 +812,10 @@ fn tick_production_gpu_brain(
     if consume_step {
         schedule.step_pending = false;
     }
-    let (ticks_to_run, paced_deferred_ticks) = if consume_step || max_mode {
+    let (ticks_to_run, paced_deferred_ticks) = if consume_step || rate.is_none() {
         (planned_ticks, 0)
     } else {
-        let max_ticks_this_frame = 1;
+        let max_ticks_this_frame = rate.unwrap_or(1);
         match schedule
             .scheduler
             .pace_planned_ticks(planned_ticks, max_ticks_this_frame)
@@ -774,111 +835,185 @@ fn tick_production_gpu_brain(
         .deferred_catch_up_ticks
         .saturating_add(u64::from(paced_deferred_ticks));
 
+    // A normal 1x attempt reserves exactly one tick. Step, accelerated
+    // playback and headless execution stay on the existing scheduler path.
+    if ticks_to_run == 1 && rate == Some(1) && !consume_step {
+        if let Some(worker) = desktop {
+            schedule.scheduler_attempts = schedule.scheduler_attempts.saturating_add(1);
+            worker.queued = Some(live_tick_worker::PendingWork::Tick(
+                live_tick_worker::TickAttempt {
+                    step: false,
+                    paced: true,
+                    unspent: 1,
+                },
+            ));
+            return;
+        }
+    }
+
     let frame_started = Instant::now();
     for attempt_index in 0..ticks_to_run {
         schedule.scheduler_attempts = schedule.scheduler_attempts.saturating_add(1);
-        let performance_started = performance
-            .as_deref()
-            .filter(|metrics| metrics.measuring())
-            .map(|_| Instant::now());
-        let tick_summaries = match runtime.runtime.tick_outcome() {
-            Ok(crate::GpuLiveTickOutcome::Progressed(tick_summaries)) => tick_summaries,
-            Ok(crate::GpuLiveTickOutcome::NoProgress(
-                crate::GpuLiveNoProgressReason::CheckpointPublicationPending,
-            )) => {
-                schedule.checkpoint_publication_waits =
-                    schedule.checkpoint_publication_waits.saturating_add(1);
-                if consume_step {
-                    schedule.step_pending = true;
-                } else if !max_mode {
-                    let unspent = ticks_to_run.saturating_sub(attempt_index);
-                    if let Err(error) = schedule.scheduler.preserve_unspent_planned_ticks(unspent) {
-                        schedule.failed = true;
-                        mark_production_gpu_authority_unavailable(
-                            &mut authority,
-                            format!("production scheduler debt preservation failed: {error}"),
-                        );
-                        return;
-                    }
-                    schedule.deferred_catch_up_ticks = schedule
-                        .deferred_catch_up_ticks
-                        .saturating_add(u64::from(unspent));
-                }
-                return;
-            }
-            Ok(crate::GpuLiveTickOutcome::NoProgress(
-                crate::GpuLiveNoProgressReason::CheckpointFailed,
-            )) => {
-                schedule.checkpoint_failed_waits =
-                    schedule.checkpoint_failed_waits.saturating_add(1);
-                schedule.failed = true;
-                mark_production_gpu_authority_unavailable(
-                    &mut authority,
-                    "exact checkpoint transaction entered the failed state".to_string(),
-                );
-                return;
-            }
-            Err(error) => {
-                schedule.failed = true;
-                mark_production_gpu_authority_unavailable(&mut authority, error.to_string());
-                return;
-            }
-        };
-        if let Some(started) = performance_started {
-            if let Some(metrics) = performance.as_deref_mut() {
-                metrics.record_completed_tick(started.elapsed(), &runtime.runtime);
-            }
-            if let Some(sample) = runtime.runtime.take_completed_neural_timing_sample() {
-                if let Some(metrics) = performance.as_deref_mut() {
-                    metrics.record_gpu_sample(sample);
-                }
-            }
-        }
-        let cognitive_snapshots = runtime
-            .runtime
-            .live_cognitive_presentation_snapshots(&tick_summaries);
-        if let Err(error) = schedule.scheduler.record_executed_ticks(1) {
-            schedule.failed = true;
-            mark_production_gpu_authority_unavailable(
-                &mut authority,
-                format!("production scheduler accounting failed: {error}"),
-            );
+        let tick_started = Instant::now();
+        let outcome = runtime.runtime.tick_outcome();
+        let tick_elapsed = tick_started.elapsed();
+        profile.runtime = runtime.runtime.performance_metrics();
+        if !finish_gpu_tick(
+            outcome,
+            tick_elapsed,
+            live_tick_worker::TickAttempt {
+                step: consume_step,
+                paced: rate.is_some(),
+                unspent: ticks_to_run.saturating_sub(attempt_index),
+            },
+            time.delta_secs(),
+            &mut runtime.runtime,
+            &mut authority,
+            &mut schedule,
+            &mut presentation,
+            performance.as_deref_mut(),
+            &mut commands,
+            &mut map,
+            &mut profile,
+        ) {
             return;
         }
-        schedule.animation_speed +=
-            1.0 / (crate::CA13_FIXED_SIM_TICK_HZ as f32 * time.delta_secs().max(f32::EPSILON));
-        let retired_ids = runtime.runtime.take_presentation_retirements();
-        apply_presentation_retirements(&mut commands, &mut map, &retired_ids);
-        let world = runtime.runtime.world();
-
-        match presentation.try_publish_successful_tick_with_cognitive(
-            tick_summaries,
-            cognitive_snapshots,
-            world,
-        ) {
-            Ok(()) => {
-                authority.telemetry = runtime.runtime.authority_telemetry();
-            }
-            Err(error) => {
-                schedule.failed = true;
-                mark_production_gpu_authority_unavailable(
-                    &mut authority,
-                    format!("live presentation frame publication failed: {error:?}"),
-                );
-                return;
-            }
-        }
-        // Yield to controls/rendering between bounded batches. No multiplier or
-        // wall-time target limits Max speed; slow hardware still yields every tick.
-        if max_mode && frame_started.elapsed() >= Duration::from_millis(8) {
+        if rate.is_none() && frame_started.elapsed() >= Duration::from_millis(8) {
             break;
         }
     }
 }
 
+#[cfg(feature = "gpu-runtime")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Foreground and worker ticks share one publication boundary."
+)]
+fn finish_gpu_tick(
+    result: live_tick_worker::TickOutcome,
+    tick_elapsed: Duration,
+    attempt: live_tick_worker::TickAttempt,
+    frame_delta: f32,
+    runtime: &mut crate::GpuLiveBrainRuntime,
+    authority: &mut ProductionGpuBrainAuthorityResource,
+    schedule: &mut ProductionGpuBrainTickScheduleResource,
+    presentation: &mut LiveBrainPresentationFrameResource,
+    mut performance: Option<
+        &mut crate::production_voxel_renderer::Phase31PerformanceMetricsResource,
+    >,
+    commands: &mut Commands,
+    map: &mut BevyEntityMap,
+    profile: &mut ProductionTickProfile,
+) -> bool {
+    let tick_summaries = match result {
+        Ok(crate::GpuLiveTickOutcome::Progressed(tick_summaries)) => tick_summaries,
+        Ok(crate::GpuLiveTickOutcome::NoProgress(
+            crate::GpuLiveNoProgressReason::CheckpointPublicationPending,
+        )) => {
+            schedule.checkpoint_publication_waits =
+                schedule.checkpoint_publication_waits.saturating_add(1);
+            if attempt.step {
+                schedule.step_pending = true;
+            } else if attempt.paced {
+                let unspent = attempt.unspent;
+                if let Err(error) = schedule.scheduler.preserve_unspent_planned_ticks(unspent) {
+                    schedule.failed = true;
+                    mark_production_gpu_authority_unavailable(
+                        authority,
+                        format!("production scheduler debt preservation failed: {error}"),
+                    );
+                    return false;
+                }
+                schedule.deferred_catch_up_ticks = schedule
+                    .deferred_catch_up_ticks
+                    .saturating_add(u64::from(unspent));
+            }
+            return false;
+        }
+        Ok(crate::GpuLiveTickOutcome::NoProgress(
+            crate::GpuLiveNoProgressReason::CheckpointFailed,
+        )) => {
+            schedule.checkpoint_failed_waits = schedule.checkpoint_failed_waits.saturating_add(1);
+            schedule.failed = true;
+            mark_production_gpu_authority_unavailable(
+                authority,
+                "exact checkpoint transaction entered the failed state".to_string(),
+            );
+            return false;
+        }
+        Err(error) => {
+            schedule.failed = true;
+            mark_production_gpu_authority_unavailable(authority, error.to_string());
+            return false;
+        }
+    };
+    let phase31 = performance
+        .as_deref()
+        .is_some_and(|metrics| metrics.measuring());
+    if let Some(metrics) = performance.as_deref_mut().filter(|_| phase31) {
+        metrics.record_completed_tick(tick_elapsed, runtime);
+    }
+    if phase31 || crate::production_voxel_renderer::renderer_benchmark::enabled() {
+        if let Some(sample) = runtime.take_completed_neural_timing_sample() {
+            use crate::production_voxel_renderer::gpu_timestamp_ns;
+            profile.gpu_samples = profile.gpu_samples.saturating_add(1);
+            profile.gpu_inference_ns = profile.gpu_inference_ns.saturating_add(gpu_timestamp_ns(
+                sample.inference_timestamp_ticks,
+                sample.timestamp_period_ns_q24,
+            ));
+            profile.gpu_plasticity_ns = profile.gpu_plasticity_ns.saturating_add(gpu_timestamp_ns(
+                sample.plasticity_timestamp_ticks,
+                sample.timestamp_period_ns_q24,
+            ));
+            if let Some(metrics) = performance.filter(|_| phase31) {
+                metrics.record_gpu_sample(sample);
+            }
+        }
+    }
+    let publication_started = Instant::now();
+    let cognitive_snapshots = runtime.live_cognitive_presentation_snapshots(&tick_summaries);
+    if let Err(error) = schedule.scheduler.record_executed_ticks(1) {
+        schedule.failed = true;
+        mark_production_gpu_authority_unavailable(
+            authority,
+            format!("production scheduler accounting failed: {error}"),
+        );
+        return false;
+    }
+    schedule.animation_speed +=
+        1.0 / (crate::CA13_FIXED_SIM_TICK_HZ as f32 * frame_delta.max(f32::EPSILON));
+    let retired_ids = runtime.take_presentation_retirements();
+    apply_presentation_retirements(commands, map, &retired_ids);
+    let world = runtime.world();
+
+    match presentation.try_publish_successful_tick_with_cognitive(
+        tick_summaries,
+        cognitive_snapshots,
+        world,
+    ) {
+        Ok(()) => {
+            authority.telemetry = runtime.authority_telemetry();
+        }
+        Err(error) => {
+            schedule.failed = true;
+            mark_production_gpu_authority_unavailable(
+                authority,
+                format!("live presentation frame publication failed: {error:?}"),
+            );
+            return false;
+        }
+    }
+    profile.publication_ns = profile.publication_ns.saturating_add(
+        u64::try_from(publication_started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+    );
+    true
+}
+
 pub fn build_production_voxel_frontend_app_shell(
     launch: &crate::ProductionVoxelLaunchConfig,
 ) -> Result<(App, crate::ProductionVoxelLaunchSummary), GameAppShellError> {
+    let resolved = crate::production_voxel_frontend::resolve_saved_world_scale_profile(launch);
+    let launch = &resolved;
     #[cfg(feature = "gpu-runtime")]
     {
         let (admitted, summary, runtime) = prepare_production_runtime(launch)?;
@@ -902,6 +1037,8 @@ fn prepare_production_runtime(
     ),
     GameAppShellError,
 > {
+    let resolved = crate::production_voxel_frontend::resolve_saved_world_scale_profile(launch);
+    let launch = &resolved;
     if let crate::ProductionWorldSource::NewGame { seed } = launch.world_source {
         let population = launch.effective_population();
         crate::production_voxel_frontend::validate_production_population_budget(
@@ -919,11 +1056,7 @@ fn prepare_production_runtime(
         let assets =
             alife_world::AssetManifest::from_json_file(&launch.app_launch.asset_manifest_path)?;
         assets.validate_with_root(&launch.app_launch.asset_root)?;
-        let mut config = alife_world::RuntimeConfig::deterministic_default(
-            seed,
-            alife_core::BrainScaleTier::Nano512,
-        );
-        config.features.gpu_backend_enabled = true;
+        let config = crate::new_game_lifecycle::gpu_new_game_config(seed);
         let create = if launch.record_performance
             && launch.run_mode != Some(crate::ProductionRunMode::HeadlessMaxSpeed)
             && population > alife_world::PHASE3_MAX_POPULATION
@@ -989,6 +1122,39 @@ pub fn build_production_voxel_frontend_app_shell_with_runtime(
     build_production_voxel_frontend_app_shell_inner(launch, summary, runtime)
 }
 
+#[cfg(feature = "production-voxel-frontend")]
+fn configure_frontend_audio(
+    plugins: bevy::app::PluginGroupBuilder,
+    silent: bool,
+    capture_audio: Option<bool>,
+) -> bevy::app::PluginGroupBuilder {
+    if silent || capture_audio == Some(false) {
+        plugins.disable::<bevy::audio::AudioPlugin>()
+    } else {
+        plugins
+    }
+}
+
+#[cfg(all(test, feature = "production-voxel-frontend"))]
+#[test]
+fn automation_audio_is_disabled_before_the_device_opens() {
+    use bevy::audio::AudioPlugin;
+
+    for (silent, capture_audio, enabled) in [
+        (true, None, false),
+        (true, Some(true), false),
+        (false, Some(false), false),
+        (false, Some(true), true),
+        (false, None, true),
+    ] {
+        assert_eq!(
+            configure_frontend_audio(DefaultPlugins.build(), silent, capture_audio)
+                .enabled::<AudioPlugin>(),
+            enabled
+        );
+    }
+}
+
 fn build_production_voxel_frontend_app_shell_inner(
     launch: &crate::ProductionVoxelLaunchConfig,
     #[cfg_attr(not(feature = "gpu-runtime"), allow(unused_mut))]
@@ -1026,7 +1192,19 @@ fn build_production_voxel_frontend_app_shell_inner(
         app.add_message::<bevy::input::mouse::MouseWheel>();
         app.add_message::<bevy::window::WindowFocused>();
     } else {
-        let present_mode = if launch.record_performance
+        // The sanctuary glTF files decode their embedded textures on the asset
+        // worker, where the Windows debug stack is too small for the loader.
+        #[cfg(windows)]
+        bevy::tasks::IoTaskPool::get_or_init(|| {
+            bevy::tasks::TaskPoolBuilder::new()
+                .num_threads(((bevy::tasks::available_parallelism() + 2) / 4).clamp(1, 4))
+                .thread_name("IO Task Pool".into())
+                .stack_size(16 * 1024 * 1024)
+                .build()
+        });
+        let measuring_performance = launch.record_performance
+            || crate::production_voxel_renderer::renderer_benchmark::enabled();
+        let present_mode = if measuring_performance
             || summary.ui_settings.playback_mode() == crate::ProductionRunMode::MaxSpeed
         {
             PresentMode::AutoNoVsync
@@ -1046,27 +1224,33 @@ fn build_production_voxel_frontend_app_shell_inner(
             }
             crate::DisplayMode::Windowed => WindowMode::Windowed,
         };
-        app.add_plugins(
-            DefaultPlugins
-                .set(AssetPlugin {
-                    file_path: production_voxel_asset_root(),
-                    ..default()
-                })
-                .set(production_voxel_render_plugin(launch.record_performance))
-                .set(WindowPlugin {
-                    primary_window: Some(Window {
-                        title: summary.window_title.clone(),
-                        name: Some("alife.production_voxel_frontend".to_string()),
-                        resolution: summary.resolution.into(),
-                        mode: window_mode,
-                        present_mode,
-                        window_theme: Some(WindowTheme::Dark),
-                        ..default()
-                    }),
-                    exit_condition: ExitCondition::OnPrimaryClosed,
+        let plugins = DefaultPlugins
+            .set(AssetPlugin {
+                file_path: production_voxel_asset_root(),
+                ..default()
+            })
+            .set(production_voxel_render_plugin(launch.record_performance))
+            .set(WindowPlugin {
+                primary_window: Some(Window {
+                    title: summary.window_title.clone(),
+                    name: Some("alife.production_voxel_frontend".to_string()),
+                    resolution: summary.resolution.into(),
+                    mode: window_mode,
+                    present_mode,
+                    window_theme: Some(WindowTheme::Dark),
                     ..default()
                 }),
-        );
+                exit_condition: ExitCondition::OnPrimaryClosed,
+                ..default()
+            });
+        #[cfg(feature = "production-voxel-frontend")]
+        let plugins = {
+            // A dedicated audio review can opt in. Image capture is silent by default.
+            let capture_audio = std::env::var_os("ALIFE_GRAPHICS_CAPTURE_DIR")
+                .map(|_| std::env::var("ALIFE_CAPTURE_AUDIO").ok().as_deref() == Some("1"));
+            configure_frontend_audio(plugins, cfg!(test) || measuring_performance, capture_audio)
+        };
+        app.add_plugins(plugins);
         app.add_plugins((
             bevy_anti_alias::fxaa::FxaaPlugin,
             bevy_anti_alias::smaa::SmaaPlugin,
@@ -1087,7 +1271,6 @@ fn build_production_voxel_frontend_app_shell_inner(
         app.add_plugins(bevy_hanabi::prelude::HanabiPlugin);
     }
     crate::production_voxel_renderer::sanctuary_audio::install(&mut app, launch.dry_run);
-    crate::production_voxel_renderer::terrain_shaders::install_plugins(&mut app, launch.dry_run);
     app.init_resource::<BevyEntityMap>()
         .insert_resource(WinitSettings::continuous())
         .insert_resource(ClearColor(Color::srgb(0.065, 0.105, 0.090)))
@@ -1110,7 +1293,10 @@ fn build_production_voxel_frontend_app_shell_inner(
         .insert_resource(ProductionCuratedFounderResetResultResource::default());
     #[cfg(feature = "gpu-runtime")]
     {
-        runtime.set_performance_measurement_enabled(launch.record_performance);
+        runtime.set_performance_measurement_enabled(
+            launch.record_performance
+                || crate::production_voxel_renderer::renderer_benchmark::enabled(),
+        );
         let telemetry = runtime.authority_telemetry();
         let initial_world = runtime.world_snapshot();
         let presentation = LiveBrainPresentationFrameResource::from_authoritative_world(
@@ -1121,6 +1307,7 @@ fn build_production_voxel_frontend_app_shell_inner(
         })?;
         app.insert_resource(ProductionGpuBrainAuthorityResource { telemetry })
             .insert_resource(presentation)
+            .init_resource::<ProductionTickProfile>()
             .insert_resource(ProductionGpuBrainTickScheduleResource::new_with_playback(
                 PRODUCTION_GPU_STARTUP_RENDER_FRAMES,
                 initial_runtime_settings.0,
@@ -1135,6 +1322,12 @@ fn build_production_voxel_frontend_app_shell_inner(
             );
     }
     crate::spawn_fvr03_production_voxel_scene(&mut app, &summary)?;
+    #[cfg(feature = "gpu-runtime")]
+    // The synchronous Phase31 diagnostic attributes wall time inside Update.
+    // The renderer benchmark records worker completions independently.
+    if !summary.dry_run && !launch.record_performance {
+        live_tick_worker::install(&mut app);
+    }
     #[cfg(feature = "gpu-runtime")]
     app.add_systems(
         Update,
@@ -1387,6 +1580,8 @@ fn handoff_production_to_headless(world: &mut bevy::prelude::World) {
 pub fn run_production_voxel_frontend_window(
     launch: &crate::ProductionVoxelLaunchConfig,
 ) -> Result<crate::ProductionVoxelLaunchSummary, GameAppShellError> {
+    let resolved = crate::production_voxel_frontend::resolve_saved_world_scale_profile(launch);
+    let launch = &resolved;
     #[cfg(feature = "gpu-runtime")]
     let (mut app, mut summary) = {
         let (admitted, summary, runtime) = prepare_production_runtime(launch)?;
@@ -1456,6 +1651,20 @@ mod production_schedule_regression_tests {
             super::resume_age(&source, &cached),
             super::ResumeAge::Foreign
         );
+    }
+
+    #[test]
+    fn sanctuary_speed_controls_pace_multiple_authoritative_ticks_per_interval() {
+        for (mode, ticks) in [
+            (crate::ProductionRunMode::TwoX, 2),
+            (crate::ProductionRunMode::FourX, 4),
+        ] {
+            let mut schedule = ProductionGpuBrainTickScheduleResource::new(0);
+            schedule.set_run_mode(mode);
+            assert_eq!(schedule.observe_frame(0.05).unwrap(), ticks);
+            schedule.pause();
+            assert_eq!(schedule.observe_frame(0.05).unwrap(), 0);
+        }
     }
 
     #[test]

@@ -259,7 +259,14 @@ impl Source for ProceduralSource {
     }
 }
 
-pub(crate) fn effective_bus_gain(
+pub(crate) fn dynamic_range_gain(mode: DynamicRangeMode, raw_gain: f32) -> f32 {
+    if !raw_gain.is_finite() || raw_gain <= 0.0 {
+        return 0.0;
+    }
+    shape_dynamic_range(raw_gain.clamp(0.0, 1.0), encode_dynamic_range(mode)).clamp(0.0, 1.0)
+}
+
+pub(crate) fn bus_linear_multiplier(
     audio: &AudioSettings,
     bus: AudioBus,
     window_focused: bool,
@@ -279,13 +286,21 @@ pub(crate) fn effective_bus_gain(
         return 0.0;
     }
     let bus_gain = f32::from(bus_vol.min(100)) / 100.0;
+    (master * bus_gain).clamp(0.0, 1.0)
+}
+
+pub(crate) fn effective_bus_gain(
+    audio: &AudioSettings,
+    bus: AudioBus,
+    window_focused: bool,
+) -> f32 {
     // Scale continuous ambient/music beds smoothly to avoid overpowering crisp UI/SFX cues.
     let headroom = match bus {
         AudioBus::Ambient => 0.32,
         AudioBus::Music => 0.35,
         AudioBus::Sfx | AudioBus::Voice | AudioBus::Ui => 0.72,
     };
-    (master * bus_gain * headroom).clamp(0.0, 1.0)
+    (bus_linear_multiplier(audio, bus, window_focused) * headroom).clamp(0.0, 1.0)
 }
 
 #[derive(Default)]
@@ -723,12 +738,9 @@ pub(crate) fn sync_audio_buses(
 
     let focused = windows.iter().next().is_none_or(|w| w.focused);
     if let Some(ref mut global) = global_volume {
-        let master = if audio.master_muted || (!focused && audio.mute_when_unfocused) {
-            0.0
-        } else {
-            f32::from(audio.master_volume.min(100)) / 100.0
-        };
-        global.volume = Volume::Linear(master);
+        // Master gain and focus-loss muting are applied per bus in `effective_bus_gain`
+        // and in the island spatial mixer so neither attenuator doubles master attenuation.
+        global.volume = Volume::Linear(1.0);
     }
 
     for (bus, mut sink) in &mut sinks {

@@ -174,12 +174,18 @@ impl GpuLiveBrainRuntime {
             thread::available_parallelism().map_or(1, usize::from),
         );
         let audited_cognition = self.uses_audited_cognition();
-        let mut captured_rows = Vec::with_capacity(if workers == 2 {
+        let mut captured_rows = Vec::with_capacity(if workers > 1 {
             scheduled_handles.len()
         } else {
             0
         });
+        let index_started = self.performance_measurement_enabled.then(Instant::now);
         let perception_index = self.world.build_perception_batch_index()?;
+        self.performance_metrics.perception_index_wall_ns = self
+            .performance_metrics
+            .perception_index_wall_ns
+            .saturating_add(index_started.map_or(0, elapsed_ns));
+        let mut perception_timing = alife_world::HeadlessPerceptionTiming::default();
         self.performance_metrics.tick_preamble_wall_ns = self
             .performance_metrics
             .tick_preamble_wall_ns
@@ -556,14 +562,24 @@ impl GpuLiveBrainRuntime {
                     .neural_receptors
                     .effects_for(&resident.phenotype, &neural_receptors)?;
                 preparation_stage = "grounded draft";
-                let (draft, candidate_binding) =
+                let (draft, candidate_binding) = if measure_preparation {
+                    self.world.perception_frame_draft_profiled(
+                        OrganismId(raw),
+                        tick_before,
+                        self.sensor_profile,
+                        resident.homeostasis,
+                        &perception_index,
+                        &mut perception_timing,
+                    )?
+                } else {
                     self.world.perception_frame_draft_indexed_with_bindings(
                         OrganismId(raw),
                         tick_before,
                         self.sensor_profile,
                         resident.homeostasis,
                         &perception_index,
-                    )?;
+                    )?
+                };
                 // This is the owner's hint snapshot boundary for this attempt.
                 // Poll once in roster order, freeze the returned context in the
                 // owned draft, and leave replies arriving after this point for
@@ -671,6 +687,18 @@ impl GpuLiveBrainRuntime {
                 )?;
             }
         }
+        self.performance_metrics.perception_visibility_wall_ns = self
+            .performance_metrics
+            .perception_visibility_wall_ns
+            .saturating_add(perception_timing.visibility_ns);
+        self.performance_metrics.candidate_enumeration_wall_ns = self
+            .performance_metrics
+            .candidate_enumeration_wall_ns
+            .saturating_add(perception_timing.candidates_ns);
+        self.performance_metrics.perception_terrain_vision_wall_ns = self
+            .performance_metrics
+            .perception_terrain_vision_wall_ns
+            .saturating_add(perception_timing.terrain_vision_ns);
         self.performance_metrics
             .perception_sleep_preparation_wall_ns = self
             .performance_metrics
@@ -1097,6 +1125,10 @@ impl GpuLiveBrainRuntime {
             .performance_metrics
             .world_authority_advance_wall_ns
             .saturating_add(authority_timing.world_advance_ns);
+        self.performance_metrics.world_ecology_wall_ns = self
+            .performance_metrics
+            .world_ecology_wall_ns
+            .saturating_add(authority_timing.ecology_ns);
         self.performance_metrics.resident_synchronize_wall_ns = self
             .performance_metrics
             .resident_synchronize_wall_ns

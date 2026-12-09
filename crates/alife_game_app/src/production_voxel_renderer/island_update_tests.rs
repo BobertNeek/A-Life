@@ -56,10 +56,14 @@ fn fixture() -> (App, Entity) {
         .insert_resource(IslandAssets {
             terrain: Handle::default(),
             props: BTreeMap::new(),
+            v2: false,
             surface: std::sync::Arc::new(flat_surface()),
             spawned: true,
             bootstrap_ground: None,
             next_update: 0.0,
+            terrain_roughness: Vec::new(),
+            terrain_textures: Vec::new(),
+            wet: false,
         })
         .add_systems(Update, (update, record_changes).chain());
     let camera = app
@@ -346,15 +350,7 @@ fn deferred_initial_population_is_reconciled_then_stops_visibility_writes() {
     assert!(app.world().resource::<IslandAssets>().spawned);
     let world = app.world_mut();
     let mut props = world.query::<(&PropRange, &Visibility)>();
-    let prop_count = props.iter(world).count();
-    let non_groundcover_count = placements()
-        .iter()
-        .filter(|p| !groundcover::is_groundcover_kind(&p.kind))
-        .count();
-    assert!(
-        prop_count > non_groundcover_count && prop_count < 2600,
-        "expected chunk-batched groundcover to reduce 3716 placements to <2600 entities, got {prop_count}"
-    );
+    assert_eq!(props.iter(world).count(), 3716);
     assert!(props
         .iter(world)
         .all(|(_, visibility)| *visibility == Visibility::Hidden));

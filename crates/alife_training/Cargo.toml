@@ -87,3 +87,31 @@ required-features = ["cpu-backend"]
 name = "corner_proposals"
 path = "examples/corner_proposals.rs"
 required-features = ["cpu-backend"]
+
+[[test]]
+name = "cpu_backend"
+required-features = ["cpu-backend"]
+
+[[test]]
+name = "cpu_cadence_csr"
+required-features = ["cpu-backend"]
+
+[[test]]
+name = "cpu_collect_only"
+required-features = ["cpu-backend"]
+
+[[test]]
+name = "cpu_collector"
+required-features = ["cpu-backend"]
+
+[[test]]
+name = "cpu_cooperative_round"
+required-features = ["cpu-backend"]
+
+[[test]]
+name = "wgsl_foundation_trainer"
+required-features = ["gpu-tests"]
+
+[[test]]
+name = "wgsl_sparse_food_imitation"
+required-features = ["gpu-tests", "cpu-backend"]

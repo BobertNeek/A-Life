@@ -149,8 +149,8 @@ pub(super) fn sync(
             )
         };
         Pieces {
-            ceramic: source("care/ceramic-waystone.glb"),
-            chime: source("care/chime-table.glb"),
+            ceramic: source("landscape/island-v2/sanctuary/mossy_boulder_a.glb"),
+            chime: source("landscape/island-v2/props/toy_drum.glb"),
             clay: materials.add(StandardMaterial {
                 base_color: Color::srgb(0.76, 0.64, 0.51),
                 perceptual_roughness: 0.78,

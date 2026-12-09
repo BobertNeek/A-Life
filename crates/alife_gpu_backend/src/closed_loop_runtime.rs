@@ -4,11 +4,11 @@
 //! owns the one authoritative device, fixed class arenas, generation-checked
 //! capabilities, bounded selection readback, and fail-stop transaction state.
 
-#[cfg(feature = "training-rollout")]
 #[cfg(feature = "hot-weight-workbench")]
 mod hot_weight_workbench;
 #[cfg(feature = "hot-weight-workbench")]
 pub use hot_weight_workbench::*;
+#[cfg(feature = "training-rollout")]
 mod live_policy;
 mod selector_exploration;
 #[cfg(feature = "gpu-tests")]

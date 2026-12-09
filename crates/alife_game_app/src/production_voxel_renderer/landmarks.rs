@@ -8,14 +8,14 @@ use bevy::{
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Form {
-    Waykeeper,
+    Boulder,
     Emberstone,
     PressurePlate,
 }
 impl Form {
     fn of(kind: WorldObjectKind) -> Option<Self> {
         match kind {
-            WorldObjectKind::Obstacle => Some(Self::Waykeeper),
+            WorldObjectKind::Obstacle => Some(Self::Boulder),
             WorldObjectKind::Hazard => Some(Self::Emberstone),
             WorldObjectKind::PressurePlate => Some(Self::PressurePlate),
             _ => None,
@@ -23,7 +23,7 @@ impl Form {
     }
     fn label(self) -> &'static str {
         match self {
-            Self::Waykeeper => "Grounded waykeeper",
+            Self::Boulder => "Grounded mossy boulder",
             Self::Emberstone => "Grounded emberstone",
             Self::PressurePlate => "Grounded pressure plate",
         }
@@ -34,19 +34,19 @@ impl Form {
 struct Models([Handle<Mesh>; 2]);
 impl Models {
     fn load(server: &AssetServer) -> Self {
-        Self(["waykeeper", "emberstone"].map(|stem| {
+        Self(["mossy_boulder_a", "volcanic_emberstone"].map(|stem| {
             server.load(
                 GltfAssetLabel::Primitive {
                     mesh: 0,
                     primitive: 0,
                 }
-                .from_asset(format!("care/landmarks/{stem}.glb")),
+                .from_asset(format!("landscape/island-v2/sanctuary/{stem}.glb")),
             )
         }))
     }
     fn get(&self, form: Form) -> Handle<Mesh> {
         self.0[match form {
-            Form::Waykeeper | Form::PressurePlate => 0,
+            Form::Boulder | Form::PressurePlate => 0,
             Form::Emberstone => 1,
         }]
         .clone()
@@ -90,7 +90,8 @@ fn body(
     surface: &creature_grounding::RenderedTerrainSurface,
 ) -> Option<Body> {
     let form = Form::of(object.kind)?;
-    if object.consumed
+    if object.label.starts_with("island-landmark-")
+        || object.consumed
         || object.radius <= 0.0
         || !object.radius.is_finite()
         || object.optical_opacity <= 0.0

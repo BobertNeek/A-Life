@@ -90,6 +90,8 @@ pub use alife_runtime::{
 #[cfg(feature = "gpu-runtime")]
 mod founder_import;
 #[cfg(feature = "gpu-runtime")]
+mod founder_promotion;
+#[cfg(feature = "gpu-runtime")]
 pub use founder_import::*;
 
 mod runtime_prereq_diagnostics;

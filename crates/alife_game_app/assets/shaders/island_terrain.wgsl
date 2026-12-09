@@ -1,139 +1,132 @@
 #import bevy_pbr::{
+    forward_io::{VertexOutput, FragmentOutput},
     pbr_fragment::pbr_input_from_standard_material,
     pbr_functions::{apply_pbr_lighting, main_pass_post_lighting_processing},
-    forward_io::{VertexOutput, FragmentOutput},
-    pbr_types::STANDARD_MATERIAL_FLAGS_UNLIT_BIT,
 }
 
-struct IslandTerrainUniform {
-    // xy = island world origin XZ, zw = island world span XZ
-    origin_span: vec4<f32>,
-    // x = detail tile frequency (1 / metres), y = ao strength, z = turf micro-detail strength, w = detail flags (bit 0 = albedo, bit 1 = normal)
-    detail_params: vec4<f32>,
+@group(#{MATERIAL_BIND_GROUP}) @binding(100) var pigment: texture_2d<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(101) var pigment_sampler: sampler;
+@group(#{MATERIAL_BIND_GROUP}) @binding(102) var relief: texture_2d<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(103) var relief_sampler: sampler;
+@group(#{MATERIAL_BIND_GROUP}) @binding(104) var contact_pigment: texture_2d<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(105) var contact_pigment_sampler: sampler;
+@group(#{MATERIAL_BIND_GROUP}) @binding(106) var contact_normal: texture_2d<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(107) var contact_normal_sampler: sampler;
+@group(#{MATERIAL_BIND_GROUP}) @binding(108) var contact_roughness: texture_2d<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(109) var contact_roughness_sampler: sampler;
+@group(#{MATERIAL_BIND_GROUP}) @binding(110) var<uniform> terrain_tuning: vec4<f32>;
+
+const TURN: mat2x2<f32> = mat2x2<f32>(
+    vec2(0.798636, 0.601815), vec2(-0.601815, 0.798636),
+);
+
+struct Contact {
+    contrast: f32,
+    slope: vec2<f32>,
+    orm: vec3<f32>,
 }
 
-@group(#{MATERIAL_BIND_GROUP}) @binding(100) var<uniform> terrain: IslandTerrainUniform;
-@group(#{MATERIAL_BIND_GROUP}) @binding(101) var terrain_ao_texture: texture_2d<f32>;
-@group(#{MATERIAL_BIND_GROUP}) @binding(102) var terrain_ao_sampler: sampler;
-@group(#{MATERIAL_BIND_GROUP}) @binding(103) var detail_albedo_texture: texture_2d<f32>;
-@group(#{MATERIAL_BIND_GROUP}) @binding(104) var detail_albedo_sampler: sampler;
-@group(#{MATERIAL_BIND_GROUP}) @binding(105) var detail_normal_texture: texture_2d<f32>;
-@group(#{MATERIAL_BIND_GROUP}) @binding(106) var detail_normal_sampler: sampler;
-
-fn hash22(p: vec2<f32>) -> vec2<f32> {
-    let p3 = fract(vec3<f32>(p.x, p.y, p.x) * vec3<f32>(0.1031, 0.1030, 0.0973));
-    let d = dot(p3, p3.yzx + vec3<f32>(33.33));
-    let shifted = p3 + vec3<f32>(d);
-    return fract((shifted.xx + shifted.yz) * shifted.zy);
+// Each atlas slot has an authored border. Mirror within the inset interior and
+// supply unwrapped gradients so that folds cannot select a different mip.
+fn contact_tap(slot: vec2<f32>, p: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> Contact {
+    let fold = fract(p * 0.5) * 2.0 - 1.0;
+    let sign = select(vec2(1.0), vec2(-1.0), fold > vec2(0.0));
+    let scale = 0.216;
+    let uv = slot * 0.25 + 0.017 + (1.0 - abs(fold)) * scale;
+    let gx = dx * sign * scale;
+    let gy = dy * sign * scale;
+    let dye = textureSampleGrad(contact_pigment, contact_pigment_sampler, uv, gx, gy).rgb;
+    let bump = textureSampleGrad(contact_normal, contact_normal_sampler, uv, gx, gy).xy;
+    let orm = textureSampleGrad(contact_roughness, contact_roughness_sampler, uv, gx, gy).rgb;
+    // The contact atlas is a high-pass dye over sRGB 199. Recover its contrast
+    // in linear light without blending in the neutral atlas background.
+    let contrast = clamp(dot(dye, vec3(0.2126, 0.7152, 0.0722)) / 0.571, 0.63, 1.45);
+    let normal_fade = smoothstep(vec2(0.0), vec2(0.08), 1.0 - abs(fold))
+        * smoothstep(vec2(0.0), vec2(0.08), abs(fold));
+    return Contact(contrast, (bump * 2.0 - 1.0) * sign * normal_fade, orm);
 }
 
-struct HexTap {
-    o1: vec2<f32>,
-    o2: vec2<f32>,
-    o3: vec2<f32>,
-    w: vec3<f32>,
+fn blend_contact(a: Contact, b: Contact, w: f32) -> Contact {
+    return Contact(mix(a.contrast, b.contrast, w), mix(a.slope, b.slope, w), mix(a.orm, b.orm, w));
 }
 
-fn hex_grid_weights(uv: vec2<f32>) -> HexTap {
-    let skew = mat2x2<f32>(
-        vec2<f32>(1.0, 0.0),
-        vec2<f32>(-0.57735027, 1.15470054),
-    );
-    let skewed = skew * (uv * 3.4641016);
-    let cell = floor(skewed);
-    let local = fract(skewed);
-
-    let v1 = cell;
-    let v2 = cell + select(vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), local.x > local.y);
-    let v3 = cell + vec2<f32>(1.0, 1.0);
-
-    var w = select(
-        vec3<f32>(1.0 - local.y, local.y - local.x, local.x),
-        vec3<f32>(1.0 - local.x, local.x - local.y, local.y),
-        local.x > local.y,
-    );
-    w = pow(max(w, vec3<f32>(0.0001)), vec3<f32>(2.5));
-    w = w / (w.x + w.y + w.z);
-
-    return HexTap(hash22(v1), hash22(v2), hash22(v3), w);
-}
-
-fn sample_hex_albedo(uv: vec2<f32>, duv_dx: vec2<f32>, duv_dy: vec2<f32>, h: HexTap) -> vec3<f32> {
-    let c1 = textureSampleGrad(detail_albedo_texture, detail_albedo_sampler, uv + h.o1, duv_dx, duv_dy).rgb;
-    let c2 = textureSampleGrad(detail_albedo_texture, detail_albedo_sampler, uv + h.o2, duv_dx, duv_dy).rgb;
-    let c3 = textureSampleGrad(detail_albedo_texture, detail_albedo_sampler, uv + h.o3, duv_dx, duv_dy).rgb;
-    return c1 * h.w.x + c2 * h.w.y + c3 * h.w.z;
-}
-
-fn sample_hex_normal(uv: vec2<f32>, duv_dx: vec2<f32>, duv_dy: vec2<f32>, h: HexTap) -> vec3<f32> {
-    let n1 = textureSampleGrad(detail_normal_texture, detail_normal_sampler, uv + h.o1, duv_dx, duv_dy).xyz * 2.0 - 1.0;
-    let n2 = textureSampleGrad(detail_normal_texture, detail_normal_sampler, uv + h.o2, duv_dx, duv_dy).xyz * 2.0 - 1.0;
-    let n3 = textureSampleGrad(detail_normal_texture, detail_normal_sampler, uv + h.o3, duv_dx, duv_dy).xyz * 2.0 - 1.0;
-    return normalize(n1 * h.w.x + n2 * h.w.y + n3 * h.w.z);
+fn contact_pair(slot_a: vec2<f32>, slot_b: vec2<f32>, p: vec2<f32>,
+                dx: vec2<f32>, dy: vec2<f32>, w: f32) -> Contact {
+    let a = contact_tap(slot_a, p, dx, dy);
+    var b = contact_tap(slot_b, TURN * p * 1.63 + vec2(0.37, 1.16),
+        TURN * dx * 1.63, TURN * dy * 1.63);
+    b.slope = transpose(TURN) * b.slope;
+    return blend_contact(a, b, w);
 }
 
 @fragment
-fn fragment(
-    vertex_output: VertexOutput,
-    @builtin(front_facing) is_front: bool,
-) -> FragmentOutput {
-    let v_in = vertex_output;
-    var pbr_input = pbr_input_from_standard_material(v_in, is_front);
+fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOutput {
+    var surface = pbr_input_from_standard_material(in, front);
+#ifdef VERTEX_UVS_B
+    let geographic = textureSample(pigment, pigment_sampler, in.uv_b).rgb;
+    let relief_normal = textureSample(relief, relief_sampler, in.uv_b).rgb * 2.0 - 1.0;
+    let n = normalize(surface.world_normal);
+    let east = normalize(vec3(1.0, 0.0, 0.0) - n * n.x + vec3(0.0, 0.0, 0.001));
+    let south = cross(east, n);
+    let broad_normal = normalize(n * relief_normal.z + east * relief_normal.x + south * relief_normal.y);
+    surface.material.base_color = vec4(geographic, 1.0);
+    surface.N = broad_normal;
 
-    let world_xz = v_in.world_position.xz;
-    let uv = world_xz * terrain.detail_params.x;
-    let duv_dx = dpdx(uv);
-    let duv_dy = dpdy(uv);
-    let hex = hex_grid_weights(uv);
-
-    let flags = u32(terrain.detail_params.w + 0.5);
-    if (flags & 1u) != 0u {
-        let detail_rgb = sample_hex_albedo(uv, duv_dx, duv_dy, hex);
-        pbr_input.material.base_color = vec4<f32>(
-            pbr_input.material.base_color.rgb * detail_rgb,
-            pbr_input.material.base_color.a,
-        );
+    let world_pos = in.world_position.xyz;
+    let p = world_pos.xz / 4.7;
+    let dx = dpdx(p);
+    let dy = dpdy(p);
+    let cliff = smoothstep(0.22, 0.58, 1.0 - n.y);
+    let horiz = (world_pos.x * abs(n.z) + world_pos.z * abs(n.x)) / (abs(n.x) + abs(n.z) + 1e-4);
+    let p_wall = vec2(horiz, world_pos.y * 1.15) / 4.7;
+    let dx_wall = dpdx(p_wall);
+    let dy_wall = dpdy(p_wall);
+    let p_rock = mix(p, p_wall, cliff);
+    let dx_rock = mix(dx, dx_wall, cliff);
+    let dy_rock = mix(dy, dy_wall, cliff);
+    let foot_xz = 4.7 * max(length(dx), length(dy));
+    let foot_wall = 4.7 * max(length(dx_wall), length(dy_wall));
+    let footprint = mix(foot_xz, foot_wall, cliff);
+    let strength = 1.0 - smoothstep(0.025, 0.24, footprint);
+    let greenery = max(geographic.g - geographic.r, 0.0);
+    let rock = smoothstep(0.10, 0.30, 1.0 - n.y - greenery * 0.6);
+    let broad_roughness = mix(0.84, 0.68, rock);
+    let weather_roughness = surface.material.perceptual_roughness;
+    surface.material.perceptual_roughness = weather_roughness * broad_roughness;
+    // Subtle world-space geological rock strata on steep cliffs so vertical faces
+    // stay crisp and banded even beyond close-detail fade range.
+    let strata_wave = sin(world_pos.y * 1.65 + sin(world_pos.x * 0.19 + world_pos.z * 0.17) * 1.45)
+        + 0.45 * sin(world_pos.y * 3.7 + world_pos.x * 0.11 - world_pos.z * 0.13);
+    let strata = mix(1.0, clamp(0.92 + 0.11 * strata_wave, 0.78, 1.12), cliff * rock);
+    let ao = clamp(terrain_tuning.x, 0.0, 1.0);
+    if strength > 0.0 {
+        let noise = sin(dot(world_pos.xz, vec2(0.141, 0.063))
+                        + 0.7 * sin(dot(world_pos.xz, vec2(0.058, -0.091))));
+        let weight = 0.5 + 0.35 * noise;
+        // Slope and geographic pigment are continuous across triangles. Blend
+        // the two substrates independently of the flat per-face atlas ID, using
+        // single-tap wall projection on steep cliff faces to avoid UV stretching.
+        var detail: Contact;
+        if rock <= 0.0 {
+            detail = contact_pair(vec2(0.0, 0.0), vec2(2.0, 0.0), p, dx, dy, weight);
+        } else if rock >= 1.0 {
+            detail = contact_pair(vec2(3.0, 1.0), vec2(0.0, 2.0), p_rock, dx_rock, dy_rock, weight);
+        } else {
+            detail = blend_contact(
+                contact_pair(vec2(0.0, 0.0), vec2(2.0, 0.0), p, dx, dy, weight),
+                contact_pair(vec2(3.0, 1.0), vec2(0.0, 2.0), p_rock, dx_rock, dy_rock, weight), rock);
+        }
+        surface.material.base_color = vec4(geographic * strata * mix(1.0, detail.contrast, strength * 0.64), 1.0);
+        surface.material.perceptual_roughness = weather_roughness * mix(broad_roughness, detail.orm.g, strength);
+        surface.diffuse_occlusion *= mix(1.0, detail.orm.r, strength * 0.65 * ao);
+        surface.N = normalize(broad_normal + strength * 0.48
+            * (east * detail.slope.x + south * detail.slope.y));
+    } else if cliff * rock > 0.0 {
+        surface.material.base_color = vec4(geographic * strata, 1.0);
     }
-
-    if (flags & 2u) != 0u {
-        let detail_n = sample_hex_normal(uv, duv_dx, duv_dy, hex);
-        let n_geom = normalize(pbr_input.world_normal);
-        let up_ref = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0), abs(n_geom.z) > 0.95);
-        let tangent = normalize(cross(up_ref, n_geom));
-        let bitangent = cross(n_geom, tangent);
-        pbr_input.N = normalize(tangent * detail_n.x + bitangent * detail_n.y + n_geom * max(detail_n.z, 0.25));
-    }
-
-    // Sample startup-baked terrain horizon AO, cavity, turf mask, and macro variation.
-    let ao_uv = clamp((world_xz - terrain.origin_span.xy) / terrain.origin_span.zw, vec2<f32>(0.0), vec2<f32>(1.0));
-    let baked = textureSample(terrain_ao_texture, terrain_ao_sampler, ao_uv);
-    let horizon_ao = mix(1.0, baked.r, terrain.detail_params.y);
-    let cavity = baked.g;
-    let turf_mask = baked.b;
-    let macro_var = baked.a;
-
-    // Ground valleys and crevices through diffuse occlusion + subtle cool valley tinting.
-    pbr_input.diffuse_occlusion *= vec3<f32>(horizon_ao);
-    pbr_input.specular_occlusion *= mix(1.0, horizon_ao, 0.65);
-
-    // Subtle macro tonal variation + micro-turf blade grain on grassy slopes so meadows
-    // stay visually rich beyond the batched grass culling distance.
-    let macro_lift = 0.94 + macro_var * 0.12;
-    let cavity_shade = 0.92 + cavity * 0.14;
-    let blade_grain = (sin(world_xz.x * 4.3 + world_xz.y * 2.7) * cos(world_xz.x * 2.1 - world_xz.y * 5.1)) * 0.5;
-    let turf_modulation = 1.0 + blade_grain * turf_mask * terrain.detail_params.z;
-
-    pbr_input.material.base_color = vec4<f32>(
-        pbr_input.material.base_color.rgb * macro_lift * cavity_shade * turf_modulation,
-        pbr_input.material.base_color.a,
-    );
-
+    surface.diffuse_occlusion *= mix(1.0, mix(0.86, 1.0, clamp(n.y, 0.0, 1.0)), ao * 0.65);
+#endif
     var out: FragmentOutput;
-    if (pbr_input.material.flags & STANDARD_MATERIAL_FLAGS_UNLIT_BIT) == 0u {
-        out.color = apply_pbr_lighting(pbr_input);
-    } else {
-        out.color = pbr_input.material.base_color;
-    }
-    out.color = main_pass_post_lighting_processing(pbr_input, out.color);
+    out.color = main_pass_post_lighting_processing(surface, apply_pbr_lighting(surface));
     return out;
 }

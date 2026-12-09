@@ -97,7 +97,7 @@ impl HeadlessWorld {
                 return None;
             }
         }
-        Some(end)
+        self.island_prey_destination(o.id, end).then_some(end)
     }
     /// Omnidirectional sight uses the same optical/heightfield occlusion query
     /// as native vision, not the opacity-independent physical reach query.

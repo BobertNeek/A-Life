@@ -209,6 +209,7 @@ fn parse_launch(args: &[String]) -> Result<ProductionVoxelLaunchConfig, String> 
     let mut manifest = default_environment_manifest_path();
     let mut scenario = None::<String>;
     let mut profile = ProductionFrontendProfileId::default();
+    let mut explicit_profile = false;
     let mut population = None;
     let mut resolution = None;
     let mut graphics_backend = if cfg!(windows) { "vulkan" } else { "auto" }.to_string();
@@ -237,6 +238,7 @@ fn parse_launch(args: &[String]) -> Result<ProductionVoxelLaunchConfig, String> 
             "--profile" => {
                 profile = ProductionFrontendProfileId::parse(value(args, index, "--profile")?)
                     .map_err(|error| error.to_string())?;
+                explicit_profile = true;
                 index += 2;
             }
             "--population" => {
@@ -334,6 +336,7 @@ fn parse_launch(args: &[String]) -> Result<ProductionVoxelLaunchConfig, String> 
     let mut launch =
         ProductionVoxelLaunchConfig::from_manifest(&manifest, scenario.as_deref(), profile)
             .map_err(|error| error.to_string())?;
+    launch.use_saved_profile_preference = !explicit_profile;
     if founder.is_some() && !new_game {
         return Err("--founder requires --new-game".to_string());
     }

@@ -1,5 +1,54 @@
 //! In-engine screenshots, also usable when Windows desktop capture is unavailable.
 use super::*;
+
+/// Reproducible footing and sightline for native review captures.
+pub(super) fn frame_review_camera(world: &mut World) {
+    if !super::renderer_benchmark::enabled()
+        && !(cfg!(debug_assertions) && std::env::var_os("ALIFE_GRAPHICS_CAPTURE_DIR").is_some())
+    {
+        return;
+    }
+    let Some(values) = std::env::var("ALIFE_GRAPHICS_CAPTURE_CAMERA")
+        .ok()
+        .and_then(|value| {
+            value
+                .split(',')
+                .map(|part| part.trim().parse::<f32>())
+                .collect::<Result<Vec<_>, _>>()
+                .ok()
+        })
+    else {
+        return;
+    };
+    let [x, y, z, tx, ty, tz, fov] = values.as_slice() else {
+        return;
+    };
+    if !values.iter().all(|value| value.is_finite()) || !(0.35..1.5).contains(fov) {
+        return;
+    }
+    let from = Vec3::new(*x, *y, *z);
+    let target = Vec3::new(*tx, *ty, *tz);
+    if from.distance_squared(target) < 0.01 {
+        return;
+    }
+    for (mut camera, mut projection, mut view) in world
+        .query::<(
+            &mut Transform,
+            &mut Projection,
+            &mut Fvr03ProductionVoxelCamera,
+        )>()
+        .iter_mut(world)
+    {
+        *camera = Transform::from_translation(from).looking_at(target, Vec3::Y);
+        *projection = Projection::Perspective(bevy::camera::PerspectiveProjection {
+            fov: *fov,
+            near: 0.12,
+            far: 2600.,
+            ..default()
+        });
+        view.mode = Fvr03ProductionVoxelCameraMode::Orbit;
+    }
+}
 use bevy::ecs::system::{EntityCommands, SystemParam};
 use bevy::prelude::{First, PostUpdate, Query, ViewVisibility};
 use std::io::Write;
@@ -64,6 +113,7 @@ pub(super) struct CaptureView<'w, 's> {
         Query<'w, 's, (&'static Transform, &'static Projection), With<Fvr03ProductionVoxelCamera>>,
     hand: Option<Res<'w, god_hand::HandInteraction>>,
     selection: Res<'w, Fvr03ProductionVoxelSelectionResource>,
+    models: Query<'w, 's, (&'static ChildOf, &'static hearthling::HearthlingModel)>,
 }
 
 #[allow(
@@ -101,6 +151,7 @@ pub(super) fn capture_player_view(
         cameras,
         hand,
         selection,
+        models,
     } = view;
     if !session.initialized {
         session.directory = std::env::var_os("ALIFE_GRAPHICS_CAPTURE_DIR").map(PathBuf::from);
@@ -244,14 +295,33 @@ pub(super) fn capture_player_view(
     } else {
         format!("view-{stamp}")
     };
+    #[cfg(feature = "gpu-runtime")]
+    let climate = runtime
+        .as_ref()
+        .and_then(|runtime| runtime.runtime.world().island_climate())
+        .map(|climate| {
+            serde_json::json!({
+                "day": climate.day,
+                "tick_of_day": climate.tick_of_day,
+                "phase": format!("{:?}", climate.phase()),
+                "weather": climate.weather,
+            })
+        });
+    #[cfg(not(feature = "gpu-runtime"))]
+    let climate: Option<serde_json::Value> = None;
     let receipt = serde_json::json!({
         "terrain_binding": highlands.as_ref().map(|t| t.0.binding()),
+        "island_climate": climate,
         "camera": cameras.iter().next().map(|(t,p)| serde_json::json!({
             "position":t.translation.to_array(),"rotation":t.rotation.to_array(),
             "view_height_m":island::view_height(p),
             "focus":highlands.as_ref().map(|s| island::focus_on_surface(t,s.0.surface()).to_array()),
         })),
         "selected_object": selection.selected.and_then(|s|s.stable_id).map(|id|id.raw()),
+        "hearthling_lod_counts": models.iter().fold([0_u32; 3], |mut counts, (_, model)| {
+            counts[model.lod()] += 1;
+            counts
+        }),
         "hand": hand.as_ref().map(|h|serde_json::json!({"held":h.held.map(|id|id.raw()),"contact":h.position.map(|p|p.to_array())})),
         "visible_mesh_primitives": visible_meshes.iter().filter(|(_,v)| v.get()).count(),
         "visible_mesh_triangles_before_batching": visible_meshes.iter().filter(|(_,v)| v.get())
@@ -273,6 +343,9 @@ pub(super) fn capture_player_view(
                 .filter(|o| o.organism_id == v.organism_id).map(|o| {
                     let h = &o.biochemistry.homeostasis;
                     serde_json::json!({
+                        "life_stage": hearthling::stage_name(o, frame.as_ref().unwrap().current.authoritative_world_tick),
+                        "world_wetness": o.island_vitals.map(|vitals| vitals.wetness),
+                        "shelter": o.island_vitals.and_then(|vitals| vitals.shelter).map(|shelter| format!("{shelter:?}")),
                         "sleep_phase":format!("{:?}",o.sleep_phase),
                         "hunger":h.drives.hunger, "fatigue":h.drives.fatigue,
                         "fear":h.drives.fear, "pain":h.drives.pain,

@@ -162,7 +162,10 @@ impl HeadlessWorld {
             return Err(ScaffoldContractError::InvalidActionDecision);
         }
         let object = self.entity(id).ok_or(ScaffoldContractError::InvalidId)?;
-        if object.consumed
+        if self
+            .island_care(id)
+            .is_some_and(|care| !care.kind.portable())
+            || object.consumed
             || object.carried_by.is_some()
             || !(matches!(
                 object.kind,

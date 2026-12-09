@@ -4,6 +4,9 @@ use super::*;
 use alife_world::orchard::OrchardStage;
 mod chart;
 
+#[cfg(feature = "gpu-runtime")]
+pub(super) use chart::overview;
+
 #[derive(Default, Resource)]
 pub(super) struct Survey {
     plots: Vec<(VoxelTileCoord, OrchardStage)>,
@@ -107,8 +110,8 @@ pub(super) fn mount(parent: &mut ChildSpawner, seed: &Handle<Image>) {
                 border: UiRect::all(Val::Px(3.)),
                 ..default()
             },
-            BackgroundColor(ink::WELL),
-            BorderColor::all(ink::PORCELAIN),
+            BackgroundColor(paper::WELL),
+            BorderColor::all(paper::WALNUT),
             bevy::picking::Pickable::IGNORE,
         ))
         .with_children(|mount| {
@@ -132,8 +135,8 @@ pub(super) fn mount(parent: &mut ChildSpawner, seed: &Handle<Image>) {
                         border_radius: BorderRadius::all(Val::Percent(50.)),
                         ..default()
                     },
-                    BackgroundColor(ink::GLASS),
-                    bevel(true),
+                    BackgroundColor(paper::PAPER),
+                    BorderColor::all(paper::WALNUT),
                     bevy::picking::Pickable::IGNORE,
                 ))
                 .with_children(|rim| {
@@ -212,7 +215,60 @@ pub(super) fn handle(world: &mut World, outcome: &mut InputOutcome, focused: boo
     }
     // Choosing a mark only turns the lens. Visiting still takes an explicit press.
     let pointed = action.is_none().then(|| pointed_bed(world)).flatten();
-    let Some(action) = action.or(pointed.map(|_| Action::Garden)) else {
+    let step_action = if action.is_none()
+        && pointed.is_none()
+        && !world.resource::<MenuState>().release_gate
+        && !world.resource::<MenuState>().conversation_capture
+        && !world.resource::<MenuState>().busy()
+    {
+        let kbd_step = world
+            .get_resource::<ButtonInput<KeyCode>>()
+            .and_then(|keys| {
+                if keys.just_pressed(KeyCode::BracketLeft) {
+                    Some(Action::PreviousBed)
+                } else if keys.just_pressed(KeyCode::BracketRight) {
+                    Some(Action::NextBed)
+                } else {
+                    None
+                }
+            });
+        kbd_step.or_else(|| {
+            use bevy::input::gamepad::GamepadButton;
+            let (confirm_btn, back_btn) = world
+                .get_resource::<super::settings_runtime::PlayerSettingsState>()
+                .map_or(
+                    (Some(GamepadButton::South), Some(GamepadButton::East)),
+                    |ps| {
+                        (
+                            ps.draft
+                                .controller
+                                .button_for(crate::player_settings::GamepadAction::Confirm)
+                                .map(super::settings_runtime::bindable_to_gamepad_button),
+                            ps.draft
+                                .controller
+                                .button_for(crate::player_settings::GamepadAction::Back)
+                                .map(super::settings_runtime::bindable_to_gamepad_button),
+                        )
+                    },
+                );
+            let lt_free = confirm_btn != Some(GamepadButton::LeftTrigger)
+                && back_btn != Some(GamepadButton::LeftTrigger);
+            let rt_free = confirm_btn != Some(GamepadButton::RightTrigger)
+                && back_btn != Some(GamepadButton::RightTrigger);
+            world.query::<&Gamepad>().iter(world).find_map(|pad| {
+                if lt_free && pad.just_pressed(GamepadButton::LeftTrigger) {
+                    Some(Action::PreviousBed)
+                } else if rt_free && pad.just_pressed(GamepadButton::RightTrigger) {
+                    Some(Action::NextBed)
+                } else {
+                    None
+                }
+            })
+        })
+    } else {
+        None
+    };
+    let Some(action) = action.or(pointed.map(|_| Action::Garden)).or(step_action) else {
         return;
     };
     if !world.contains_resource::<Survey>() {

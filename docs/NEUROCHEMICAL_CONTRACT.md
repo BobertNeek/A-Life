@@ -70,22 +70,22 @@ Every contracted drive uses the same `[0.0, 1.0]` operating bands (matching `clo
 
 ---
 
-## 5. Zero-Drift `n288..n303` Chemical Relay Bank & Motor Gradient Highway
+## 5. Zero-Drift, Zero-ATP `n288..n303` Chemical Relay Bank & Motor Gradient Highway
 
 In `R62`'s CSR synapse graph, `InteroceptiveMotivational` (`n256..n271`) projects only into `1968..1983` → `1216..1231`, a **dead end with zero outgoing CSR path to any motor family** (`Approach`, `Avoid`, `Contact`, `Ingest`, `Rest` all receive `0` CSR synapses from `n256..n271`, and `Rest 1744..1759` receives `0` incoming CSR synapses from anywhere). Without bridging this gap, WGSL PPO has mathematically zero gradient from chemicals to motor actions.
 
-`InteroceptiveMotivational` neurons **`n288..n303`** are `16 / 16` pristine (`0` incoming CSR, `0` outgoing CSR, `bias = 0.0`, `Tanh`, `0 / 16` protected, zero `R62` branches/edges). We build a two-stage **Zero-Drift Chemical Relay Bank**:
+`InteroceptiveMotivational` neurons **`n288..n303`** are `16 / 16` pristine (`0` incoming CSR, `0` outgoing CSR, `bias = 0.0`, `Tanh`, `0 / 16` protected, zero `R62` branches/edges). Furthermore, in `closed_loop_recurrent.wgsl`, every gated `v11_dendritic_branch` increments `branches_evaluated` / `inputs_evaluated` ATP cost (shifting `brain_atp` on 512-decision `frozen-29` mazes), whereas `v11_sparse_edges` carry full forward + backward BPTT gradients in `foundation_train.wgsl` at **zero extra dendritic ATP cost**. We therefore build a two-stage pure-sparse-edge **Zero-Drift Chemical Relay Bank** (`r62_chem_relay_recipe.json` + `r62_chem_relay_framework_mask.json`):
 
 1. **Stage 1 — 16-Channel Relay Bank (`n256 + k → n288 + k`, `k ∈ 0..15`):**
-   - `16` fixed `v11_sparse_edges` (`weight = 2.0`, compensating for `interoceptive_gain = 0.50`). Because `n288..n303` have zero outgoing CSR synapses, Stage 1 produces exact `0.000000` drift on `R62`.
-2. **Stage 2 — Thresholded Motor Gradient Gates (`n288..n303` → Motor `TP` Tiles & `Rest`):**
-   - High-threshold `v11_dendritic_branches` (`threshold` set strictly above calm resting baseline so `excess = 0.000000` on every calm `frozen-29` / silence room, firing smoothly once a chemical enters the Active/Emergency band) feed from `n288..n303` into:
+   - `16` fixed `v11_sparse_edges` (`weight = +2.0`, `-2.0` on inverted `brain_atp / n263`). Verified live on GPU: every relay `n288..n303` swings cleanly across Calm → Active (`+0.125` to `+0.648`, with `hunger +0.579`, `pain +0.630`, `fatigue +0.603`, `thirst +0.648`) at `0` extra dendritic ATP cost.
+2. **Stage 2 — Motor Gradient Highway (`76` `v11_sparse_edges`, `n288..n303` → Motor `TP` Tiles & `Rest`):**
+   - Per-group zero-drift weights (`Z5_micro`: `Avoid_TP 0.0004`, `Contact_TP 0.0004`, `Approach_TP 5e-5`, `Ingest_TP 2e-5`, `Rest 1747..1756 1e-5`, `Rest 1757..1759 0.001` — well above AdamW `eps = 1e-8`, so AdamW normalizes gradients to full-sized PPO updates) feed `n288..n303` into:
      - **`Approach_TP` (`1329..1343`, excluding protected-heavy `n1328`)** → `120+` trainable CSR synapses to `Approach` (`--unlock-approach-steer`),
      - **`Avoid_TP` (`1088..1103`)** → `192` trainable CSR synapses to `Avoid`,
      - **`Contact_TP` (`1296..1311`)** → `160` trainable CSR synapses to `Contact`,
      - **`Ingest_TP` (`1056..1071`)** → `224` trainable CSR synapses to `Ingest`,
      - **`Rest` (`1747..1759`, 13 free motor neurons)** → `312` direct trainable `ActionCandidate(Rest)` decoder synapses.
-   - Total budget: `16` sparse edges (of `1,012` free) + `~70` dendritic branches (of `306` free), leaving ample capacity for Block-ES sensory×chemical conjunctions.
+   - **Verified Tier-0 & Budget (`R62 + r62_chem_relay_v1`):** `frozen-29 = 98.33/100` (exact match to base `R62`), `52`-room Dev retention `= 0.9183` (`+0.0000` drop, `0` forbidden, `0` errors), `ppo_init` verified `27,376 / 32,768` trainable synapses (`vnext = True`). Consumes `0` dendritic branches (`306 / 512` remain free) and `92` sparse edges (`936 / 1,024` remain free).
    - **Forward hook for `N4096+`:** Once `N2048` reflexes lock at low plasticity, `n288..n303` serves as the exact 16-channel **Downward Control Bus** where higher cortical layers selectively inhibit individual instincts (impulse control) without rewriting the survival core.
 
 ---

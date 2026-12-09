@@ -36,27 +36,22 @@ use bevy_anti_alias::{
     smaa::{Smaa, SmaaPreset},
 };
 
+#[cfg(feature = "gpu-runtime")]
+use crate::production_conversation_lineage_ui::ProductionConversationLineageUiState;
 #[cfg(feature = "vfx-hanabi")]
 use crate::production_voxel_renderer::Fvr07ProductionHanabiVfxEmitter;
-#[cfg(feature = "gpu-runtime")]
-use crate::{
-    player_settings::SubtitlesMode,
-    production_conversation_lineage_ui::ProductionConversationLineageUiState,
-};
 use crate::{
     player_settings::{
         auto_detect_graphics_preset, transform_color_rgb, AnisotropicLevel, AntiAliasingMode,
         AspectRatioMode, BindableGamepadButton, BindableKey, ColorblindScope,
-        ControllerPromptStyle, ControllerScheme, DisplayMode, DisplaySettings, FpsLimit,
-        GameAction, GamepadAction, GraphicsPreset, PerformanceOverlayMode, PlayerSettings,
-        QualityLevel, QualityLevelWithOff, ShadowQuality, TonemappingMode, VSyncMode,
+        ControllerPromptStyle, DisplayMode, DisplaySettings, FpsLimit, GameAction, GamepadAction,
+        GraphicsPreset, PerformanceOverlayMode, PlayerSettings, QualityLevel, QualityLevelWithOff,
+        ShadowQuality, SubtitlesMode, TonemappingMode, VSyncMode,
     },
     production_voxel_renderer::{
-        island::TerrainSun,
-        menu, sanctuary_ink,
-        terrain_shaders::{IslandTerrainMaterial, IslandWaterMaterial},
-        Fvr03ProductionVoxelCamera, Fvr07ProductionGpuVfxMarker,
-        LiveBrainPresentationFrameResource, ProductionVoxelPresentationSet,
+        island::TerrainSun, menu, sanctuary_ink, Fvr03ProductionVoxelCamera,
+        Fvr07ProductionGpuVfxMarker, LiveBrainPresentationFrameResource,
+        ProductionCreatureAssemblyRoot, ProductionVoxelPresentationSet,
     },
     Fvr05ProductionUxStateResource, GameAppShellError, ProductionFrontendProfileId,
     ProductionVoxelLaunchSummary,
@@ -109,7 +104,9 @@ pub(crate) struct GraphicsQualityRuntime {
     pub contact_shadows_enabled: bool,
     pub effects_quality: QualityLevelWithOff,
     pub ao_strength: f32,
+    pub atmospheric_fog: QualityLevelWithOff,
     pub water_quality: QualityLevel,
+    pub anisotropy_clamp: u16,
 }
 
 impl Default for GraphicsQualityRuntime {
@@ -120,7 +117,9 @@ impl Default for GraphicsQualityRuntime {
             contact_shadows_enabled: true,
             effects_quality: QualityLevelWithOff::High,
             ao_strength: 1.0,
+            atmospheric_fog: QualityLevelWithOff::Medium,
             water_quality: QualityLevel::High,
+            anisotropy_clamp: 8,
         }
     }
 }
@@ -135,10 +134,12 @@ pub(crate) struct PlayerSettingsState {
     pub launch_profile: ProductionFrontendProfileId,
     pub recovery_notice: Option<String>,
     pub status_notice: Option<String>,
+    pub save_error_notice: Option<String>,
     pub pending_display_revert: Option<PendingDisplayRevert>,
     pub restart_required_pending: bool,
     pub active_input: ActiveInputKind,
     pub detected_vendor_style: ControllerPromptStyle,
+    pub vendor_detected: bool,
     pub monitors: Vec<DetectedMonitorInfo>,
     pub detected_monitors_validated: bool,
     pub dirty_display_apply: bool,
@@ -167,10 +168,12 @@ impl PlayerSettingsState {
             launch_profile: summary.profile_id,
             recovery_notice: summary.player_settings_recovery_notice.clone(),
             status_notice: None,
+            save_error_notice: None,
             pending_display_revert: None,
             restart_required_pending: false,
             active_input: ActiveInputKind::KeyboardMouse,
             detected_vendor_style: ControllerPromptStyle::Xbox,
+            vendor_detected: false,
             monitors: Vec::new(),
             detected_monitors_validated: false,
             dirty_display_apply: true,
@@ -206,32 +209,45 @@ impl PlayerSettingsState {
             || self.draft.display.refresh_rate_hz != self.applied.display.refresh_rate_hz
     }
 
-    /// Commits `draft` into `applied`. If display mode, monitor, resolution, or refresh rate changed
-    /// on a live window, starts a 15-second confirmation timer and returns `Ok(true)` while keeping
-    /// the previous display settings on disk until confirmed.
+    /// Commits `draft` into `applied` once disk persistence succeeds. If display mode,
+    /// monitor, resolution, or refresh rate changed on a live window, starts a 15-second
+    /// confirmation timer while keeping the previous display settings on disk until confirmed.
     pub(crate) fn apply_draft(&mut self) -> Result<bool, GameAppShellError> {
         self.draft.sanitize();
+        let next_applied = self.draft.clone();
         let display_hw_changed = self.has_pending_display_hardware_change();
         let prev_display = self.applied.display.clone();
-        self.restart_required_pending =
-            self.draft.graphics.world_scale_profile != self.launch_profile;
-        self.applied = self.draft.clone();
-        self.dirty_display_apply = true;
-        self.dirty_graphics_apply = true;
+        let next_restart_pending = next_applied.graphics.world_scale_profile != self.launch_profile;
 
         if display_hw_changed && !self.dry_run {
+            let mut safe_disk_copy = next_applied.clone();
+            safe_disk_copy.display = prev_display.clone();
+            if let Err(err) = safe_disk_copy.save_atomic(&self.path) {
+                self.save_error_notice = Some(format!("Save failed: {err}"));
+                return Err(err);
+            }
+            self.save_error_notice = None;
+            self.applied = next_applied;
+            self.restart_required_pending = next_restart_pending;
+            self.dirty_display_apply = true;
+            self.dirty_graphics_apply = true;
             self.pending_display_revert = Some(PendingDisplayRevert {
-                previous: prev_display.clone(),
+                previous: prev_display,
                 remaining_secs: DISPLAY_REVERT_TIMEOUT_SECS,
             });
-            let mut safe_disk_copy = self.applied.clone();
-            safe_disk_copy.display = prev_display;
-            safe_disk_copy.save_atomic(&self.path)?;
             self.status_notice = Some("Confirm display changes within 15 seconds".to_string());
             Ok(true)
         } else {
+            if let Err(err) = next_applied.save_atomic(&self.path) {
+                self.save_error_notice = Some(format!("Save failed: {err}"));
+                return Err(err);
+            }
+            self.save_error_notice = None;
+            self.applied = next_applied;
+            self.restart_required_pending = next_restart_pending;
+            self.dirty_display_apply = true;
+            self.dirty_graphics_apply = true;
             self.pending_display_revert = None;
-            self.applied.save_atomic(&self.path)?;
             self.status_notice = Some(if self.restart_required_pending {
                 "Settings saved (World Scale Profile takes effect on next launch)".to_string()
             } else {
@@ -242,13 +258,18 @@ impl PlayerSettingsState {
     }
 
     pub(crate) fn confirm_display_changes(&mut self) -> Result<(), GameAppShellError> {
+        if let Err(err) = self.applied.save_atomic(&self.path) {
+            self.save_error_notice = Some(format!("Save failed: {err}"));
+            return Err(err);
+        }
+        self.save_error_notice = None;
         self.pending_display_revert = None;
-        self.applied.save_atomic(&self.path)?;
         self.status_notice = Some("Display changes confirmed and saved".to_string());
         Ok(())
     }
 
     pub(crate) fn revert_display_changes(&mut self) {
+        self.save_error_notice = None;
         if let Some(pending) = self.pending_display_revert.take() {
             self.applied.display = pending.previous.clone();
             self.draft.display = pending.previous;
@@ -259,6 +280,7 @@ impl PlayerSettingsState {
     }
 
     pub(crate) fn discard_draft(&mut self) {
+        self.save_error_notice = None;
         self.draft = self.applied.clone();
         self.dirty_display_apply = true;
         self.dirty_graphics_apply = true;
@@ -296,16 +318,17 @@ impl PlayerSettingsState {
             .map_or("Unbound", BindableKey::label)
     }
 
-    pub(crate) fn gamepad_just_pressed(&self, gamepad: &Gamepad, action: GamepadAction) -> bool {
-        self.draft
-            .controller
-            .button_for(action)
-            .is_some_and(|btn| gamepad.just_pressed(bindable_to_gamepad_button(btn)))
-    }
-
     pub(crate) fn selected_monitor(&self) -> Option<&DetectedMonitorInfo> {
         let saved = self.applied.display.monitor_name.as_deref();
         saved
+            .and_then(|name| self.monitors.iter().find(|m| m.name == name))
+            .or_else(|| self.monitors.iter().find(|m| m.is_primary))
+            .or_else(|| self.monitors.first())
+    }
+
+    pub(crate) fn draft_selected_monitor(&self) -> Option<&DetectedMonitorInfo> {
+        let draft = self.draft.display.monitor_name.as_deref();
+        draft
             .and_then(|name| self.monitors.iter().find(|m| m.name == name))
             .or_else(|| self.monitors.iter().find(|m| m.is_primary))
             .or_else(|| self.monitors.first())
@@ -557,6 +580,7 @@ pub(crate) fn install(app: &mut App, summary: &ProductionVoxelLaunchSummary) {
                 apply_graphics_settings,
                 sync_gamepad_settings_and_input,
                 tick_auto_save,
+                sync_brightness_fallback_and_vignette_overlays,
                 sync_interface_and_accessibility_overlays,
             )
                 .chain()
@@ -565,6 +589,8 @@ pub(crate) fn install(app: &mut App, summary: &ProductionVoxelLaunchSummary) {
         .add_systems(Last, pace_frame_rate);
 }
 
+#[derive(Component)]
+struct BrightnessFallbackOverlay;
 #[derive(Component)]
 struct VignetteOverlay;
 #[derive(Component)]
@@ -581,6 +607,24 @@ struct UrgentCaptionRoot;
 struct UrgentCaptionText;
 
 fn spawn_settings_overlays(mut commands: Commands) {
+    // 0. Software brightness/tint fallback when Tonemapping::None bypasses HDR ColorGrading
+    commands.spawn((
+        Name::new("A-Life Brightness Fallback Overlay"),
+        BrightnessFallbackOverlay,
+        Visibility::Hidden,
+        Pickable::IGNORE,
+        GlobalZIndex(18),
+        Node {
+            position_type: PositionType::Absolute,
+            left: Val::Px(0.0),
+            right: Val::Px(0.0),
+            top: Val::Px(0.0),
+            bottom: Val::Px(0.0),
+            ..default()
+        },
+        BackgroundColor(Color::NONE),
+    ));
+
     // 1. Soft presentation vignette frame (border ring, completely non-interactive)
     commands.spawn((
         Name::new("A-Life Settings Vignette"),
@@ -698,6 +742,18 @@ fn spawn_settings_overlays(mut commands: Commands) {
         });
 }
 
+fn disambiguate_monitor_names(monitors: &mut [DetectedMonitorInfo]) {
+    let mut seen: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for m in monitors.iter_mut() {
+        let base = m.name.clone();
+        let count = seen.entry(base.clone()).or_insert(0);
+        *count += 1;
+        if *count > 1 {
+            m.name = format!("{base} (#{count})");
+        }
+    }
+}
+
 fn sync_detected_monitors(
     mut settings: ResMut<PlayerSettingsState>,
     monitors: Query<(Entity, &Monitor, Option<&PrimaryMonitor>)>,
@@ -740,13 +796,12 @@ fn sync_detected_monitors(
         })
         .collect();
     detected.sort_by_key(|m| (!m.is_primary, m.physical_position.x, m.name.clone()));
+    disambiguate_monitor_names(&mut detected);
 
     let same_list = settings.monitors.len() == detected.len()
-        && settings
-            .monitors
-            .iter()
-            .zip(detected.iter())
-            .all(|(a, b)| a.entity == b.entity && a.physical_size == b.physical_size);
+        && settings.monitors.iter().zip(detected.iter()).all(|(a, b)| {
+            a.entity == b.entity && a.physical_size == b.physical_size && a.name == b.name
+        });
     if !same_list {
         settings.monitors = detected;
     }
@@ -774,9 +829,18 @@ fn sync_detected_monitors(
     }
 }
 
-fn tick_display_revert_timer(time: Res<Time>, mut settings: ResMut<PlayerSettingsState>) {
+fn tick_display_revert_timer(
+    real_time: Option<Res<Time<bevy::time::Real>>>,
+    time: Res<Time>,
+    mut settings: ResMut<PlayerSettingsState>,
+) {
+    let dt = real_time
+        .as_deref()
+        .map(Time::delta_secs)
+        .unwrap_or(0.0)
+        .max(time.delta_secs());
     let timed_out = if let Some(pending) = settings.pending_display_revert.as_mut() {
-        pending.remaining_secs = (pending.remaining_secs - time.delta_secs()).max(0.0);
+        pending.remaining_secs = (pending.remaining_secs - dt).max(0.0);
         pending.remaining_secs <= 0.0
     } else {
         false
@@ -788,6 +852,7 @@ fn tick_display_revert_timer(time: Res<Time>, mut settings: ResMut<PlayerSetting
 
 fn apply_display_settings(
     mut settings: ResMut<PlayerSettingsState>,
+    menu: Option<Res<menu::MenuState>>,
     mut windows: Query<&mut Window, With<PrimaryWindow>>,
     mut cameras: Query<(&mut Camera, &mut ColorGrading), With<Fvr03ProductionVoxelCamera>>,
     #[cfg(feature = "gpu-runtime")] schedule: Option<
@@ -807,8 +872,11 @@ fn apply_display_settings(
             false
         }
     };
+    let focused = windows.iter().next().is_none_or(|w| w.focused);
+    let menu_open = menu.as_deref().is_some_and(menu::is_open);
 
-    let target_present_mode = if settings.record_performance || max_speed {
+    let target_present_mode = if settings.record_performance || (max_speed && focused && !menu_open)
+    {
         PresentMode::AutoNoVsync
     } else {
         match display.vsync {
@@ -827,11 +895,23 @@ fn apply_display_settings(
     let video_mode_sel = selected_monitor
         .as_ref()
         .and_then(|m| {
-            m.raw_video_modes.iter().find(|mode| {
+            let exact = m.raw_video_modes.iter().find(|mode| {
                 let hz = (mode.refresh_rate_millihertz + 500) / 1000;
                 mode.physical_size.x == display.resolution.0
                     && mode.physical_size.y == display.resolution.1
                     && display.refresh_rate_hz.is_none_or(|req| req == hz)
+            });
+            exact.or_else(|| {
+                m.raw_video_modes
+                    .iter()
+                    .filter(|mode| {
+                        mode.physical_size.x == display.resolution.0
+                            && mode.physical_size.y == display.resolution.1
+                    })
+                    .min_by_key(|mode| {
+                        let hz = (mode.refresh_rate_millihertz + 500) / 1000;
+                        display.refresh_rate_hz.map_or(0, |req| hz.abs_diff(req))
+                    })
             })
         })
         .copied()
@@ -891,11 +971,16 @@ fn apply_display_settings(
     let (hue_shift, tint_shift, post_sat) = if live.accessibility.colorblind_scope
         == ColorblindScope::WorldAndUi
         && live.accessibility.colorblind_mode != crate::player_settings::ColorblindMode::Off
+        && live.accessibility.colorblind_intensity_percent > 0
     {
         let amt = f32::from(live.accessibility.colorblind_intensity_percent.min(100)) / 100.0;
-        let sample = transform_color_rgb([1.0, 0.5, 0.2], live.accessibility.colorblind_mode, amt);
-        let hue = ((sample[2] - sample[0]) * 0.38).clamp(-0.45, 0.45);
-        let tint = ((sample[1] - 0.5) * 0.25).clamp(-0.3, 0.3);
+        let base = [1.0, 0.5, 0.2];
+        let sample = transform_color_rgb(base, live.accessibility.colorblind_mode, amt);
+        let d0 = sample[0] - base[0];
+        let d1 = sample[1] - base[1];
+        let d2 = sample[2] - base[2];
+        let hue = ((d2 - d0) * 0.85).clamp(-0.45, 0.45);
+        let tint = (d1 * 0.65).clamp(-0.3, 0.3);
         (hue, tint, 1.0 + amt * 0.12)
     } else {
         (0.0, 0.0, 1.0)
@@ -966,21 +1051,23 @@ fn pace_frame_rate(
         return;
     }
     #[cfg(feature = "gpu-runtime")]
-    if schedule
+    let max_speed = schedule
         .as_deref()
-        .is_some_and(|s| s.run_mode() == crate::ProductionRunMode::MaxSpeed)
-    {
-        *last_frame = Some(Instant::now());
-        return;
-    }
+        .is_some_and(|s| s.run_mode() == crate::ProductionRunMode::MaxSpeed);
+    #[cfg(not(feature = "gpu-runtime"))]
+    let max_speed = false;
 
     let focused = windows.iter().next().is_none_or(|w| w.focused);
     let menu_open = menu.as_deref().is_some_and(menu::is_open);
     let display = &settings.live_preview().display;
 
-    let gameplay_cap = match display.gameplay_fps_limit {
-        FpsLimit::Unlimited => None,
-        FpsLimit::Fixed(fps) => Some(u32::from(fps.max(15))),
+    let gameplay_cap = if max_speed && focused && !menu_open {
+        None
+    } else {
+        match display.gameplay_fps_limit {
+            FpsLimit::Unlimited => None,
+            FpsLimit::Fixed(fps) => Some(u32::from(fps.max(15))),
+        }
     };
     let mut cap = if !focused {
         display.background_fps_limit.as_fps()
@@ -994,7 +1081,9 @@ fn pace_frame_rate(
         gameplay_cap
     };
 
-    if settings.applied.display.vsync == VSyncMode::HalfRate {
+    if settings.applied.display.vsync == VSyncMode::HalfRate
+        && !(max_speed && focused && !menu_open)
+    {
         let native_hz = settings
             .selected_monitor()
             .and_then(|m| m.native_refresh_hz)
@@ -1029,8 +1118,6 @@ fn apply_graphics_settings(
     mut shadow_map: Option<ResMut<DirectionalLightShadowMap>>,
     mut suns: Query<&mut TerrainSun>,
     mut images: Option<ResMut<Assets<Image>>>,
-    mut terrain_materials: Option<ResMut<Assets<IslandTerrainMaterial>>>,
-    mut water_materials: Option<ResMut<Assets<IslandWaterMaterial>>>,
     mut cameras: Query<
         (
             Entity,
@@ -1207,25 +1294,6 @@ fn apply_graphics_settings(
         QualityLevelWithOff::Medium => 0.65,
         QualityLevelWithOff::High => 1.0,
     };
-    if let Some(ref mut mats) = terrain_materials {
-        let val = 0.82 * ao_strength;
-        for (_id, mat) in mats.iter_mut() {
-            mat.extension.params.detail_params.y = val;
-        }
-    }
-    let (wave_mul, ripple_mul, foam_mul) = match applied_gfx.water_shader_quality {
-        QualityLevel::Low => (0.45, 0.25, 0.35),
-        QualityLevel::Medium => (0.75, 0.60, 0.65),
-        QualityLevel::High => (1.0, 1.0, 1.0),
-        QualityLevel::Ultra => (1.20, 1.25, 1.15),
-    };
-    if let Some(ref mut mats) = water_materials {
-        for (_id, mat) in mats.iter_mut() {
-            mat.extension.params.wave_params.y = 0.22 * wave_mul;
-            mat.extension.params.wave_params.z = 0.85 * ripple_mul;
-            mat.extension.params.foam_color.w = 0.72 * foam_mul;
-        }
-    }
 
     // Runtime quality budgets read by island/groundlight/effects
     gfx_runtime.draw_distance_scale = match applied_gfx.view_distance {
@@ -1244,12 +1312,18 @@ fn apply_graphics_settings(
     gfx_runtime.contact_shadows_enabled = applied_gfx.soft_contact_shadows;
     gfx_runtime.effects_quality = applied_gfx.effects_quality;
     gfx_runtime.ao_strength = ao_strength;
+    gfx_runtime.atmospheric_fog = applied_gfx.atmospheric_fog;
     gfx_runtime.water_quality = applied_gfx.water_shader_quality;
+    gfx_runtime.anisotropy_clamp = target_clamp;
 
     // VFX marker/emitter visibility
-    let show_markers = applied_gfx.effects_quality != QualityLevelWithOff::Off;
-    for mut vis in &mut gpu_vfx {
-        vis.set_if_neq(if show_markers {
+    for (idx, mut vis) in gpu_vfx.iter_mut().enumerate() {
+        let show = match applied_gfx.effects_quality {
+            QualityLevelWithOff::Off => false,
+            QualityLevelWithOff::Low => idx % 2 == 0,
+            QualityLevelWithOff::Medium | QualityLevelWithOff::High => true,
+        };
+        vis.set_if_neq(if show {
             Visibility::Visible
         } else {
             Visibility::Hidden
@@ -1324,8 +1398,8 @@ fn sync_gamepad_settings_and_input(
     let right_inner = (f32::from(ctrl.right_deadzone_inner.min(40)) / 100.0).clamp(0.0, 0.45);
     let right_outer =
         (f32::from(ctrl.right_deadzone_outer.clamp(70, 100)) / 100.0).clamp(0.55, 1.0);
-    let trig_press = (f32::from(ctrl.trigger_deadzone.min(50)) / 100.0).clamp(0.02, 0.85);
-    let trig_release = (trig_press - 0.02).max(0.01);
+    let trig_press = (f32::from(ctrl.trigger_deadzone.min(50)) / 100.0).max(0.002);
+    let trig_release = (trig_press * 0.5).max(0.001);
 
     #[cfg(feature = "gpu-runtime")]
     let conv_blocked = conversation
@@ -1339,13 +1413,35 @@ fn sync_gamepad_settings_and_input(
     let trigger_test = std::mem::take(&mut settings.test_rumble_requested);
 
     for (entity, pad, mut pad_settings) in &mut gamepads {
+        let ls = pad.left_stick();
+        let rs = pad.right_stick();
+        let pad_active = ls.length_squared() > 0.04
+            || rs.length_squared() > 0.04
+            || [
+                GamepadButton::DPadUp,
+                GamepadButton::DPadDown,
+                GamepadButton::DPadLeft,
+                GamepadButton::DPadRight,
+            ]
+            .into_iter()
+            .any(|b| pad.just_pressed(b))
+            || GamepadAction::ALL
+                .into_iter()
+                .filter_map(|a| ctrl.button_for(a))
+                .any(|b| pad.just_pressed(bindable_to_gamepad_button(b)));
+        if pad_active {
+            settings.active_input = ActiveInputKind::Gamepad;
+        }
         if let Some(vid) = pad.vendor_id() {
-            settings.detected_vendor_style = match vid {
-                0x054C => ControllerPromptStyle::PlayStation,
-                0x057E => ControllerPromptStyle::NintendoSwitch,
-                0x045E | 0x0E6F | 0x24C6 | 0x2DC8 => ControllerPromptStyle::Xbox,
-                _ => ControllerPromptStyle::Generic,
-            };
+            if pad_active || !settings.vendor_detected {
+                settings.detected_vendor_style = match vid {
+                    0x054C => ControllerPromptStyle::PlayStation,
+                    0x057E => ControllerPromptStyle::NintendoSwitch,
+                    0x045E | 0x0E6F | 0x24C6 | 0x2DC8 => ControllerPromptStyle::Xbox,
+                    _ => ControllerPromptStyle::Generic,
+                };
+                settings.vendor_detected = true;
+            }
         }
 
         if let Ok(axis) = AxisSettings::new(-left_outer, -left_inner, left_inner, left_outer, 0.01)
@@ -1379,18 +1475,6 @@ fn sync_gamepad_settings_and_input(
             }
         }
 
-        let ls = pad.left_stick();
-        let rs = pad.right_stick();
-        let pad_active = ls.length_squared() > 0.04
-            || rs.length_squared() > 0.04
-            || GamepadAction::ALL
-                .into_iter()
-                .filter_map(|a| ctrl.button_for(a))
-                .any(|b| pad.just_pressed(bindable_to_gamepad_button(b)));
-        if pad_active {
-            settings.active_input = ActiveInputKind::Gamepad;
-        }
-
         if trigger_test && ctrl.vibration_enabled {
             let strength = f32::from(ctrl.vibration_intensity.min(100)) / 100.0;
             rumble_writer.write(GamepadRumbleRequest::Add {
@@ -1408,22 +1492,15 @@ fn sync_gamepad_settings_and_input(
             continue;
         }
 
-        let pan_raw = if ctrl.control_scheme == ControllerScheme::Southpaw {
-            rs
-        } else {
-            ls
-        };
-        let zoom_raw = if ctrl.control_scheme == ControllerScheme::Southpaw {
-            ls.y
-        } else {
-            rs.y
-        };
-        let (p_in, p_out) = if ctrl.control_scheme == ControllerScheme::Southpaw {
+        let swap_sticks = ctrl.effective_swap_sticks();
+        let pan_raw = if swap_sticks { rs } else { ls };
+        let zoom_raw = if swap_sticks { ls.y } else { rs.y };
+        let (p_in, p_out) = if swap_sticks {
             (right_inner, right_outer)
         } else {
             (left_inner, left_outer)
         };
-        let (z_in, z_out) = if ctrl.control_scheme == ControllerScheme::Southpaw {
+        let (z_in, z_out) = if swap_sticks {
             (left_inner, left_outer)
         } else {
             (right_inner, right_outer)
@@ -1517,6 +1594,117 @@ fn tick_auto_save(
     clippy::type_complexity,
     reason = "Bevy injects independent ECS HUD overlay queries."
 )]
+fn sync_brightness_fallback_and_vignette_overlays(
+    settings: Res<PlayerSettingsState>,
+    mut ux: Option<ResMut<Fvr05ProductionUxStateResource>>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    mut ui_scale: Option<ResMut<UiScale>>,
+    mut brightness_fallback: Query<
+        (&mut BackgroundColor, &mut Visibility),
+        (
+            With<BrightnessFallbackOverlay>,
+            Without<VignetteOverlay>,
+            Without<PerfOverlayRoot>,
+            Without<SubtitleBannerRoot>,
+            Without<UrgentCaptionRoot>,
+        ),
+    >,
+    mut vignette: Query<
+        &mut Visibility,
+        (With<VignetteOverlay>, Without<BrightnessFallbackOverlay>),
+    >,
+) {
+    let live = settings.live_preview();
+    if let Some(ref mut ux_res) = ux {
+        let master = if live.audio.master_muted {
+            0.0
+        } else {
+            f32::from(live.audio.master_volume.min(100)) / 100.0
+        };
+        let bus = |vol: u8, muted: bool| {
+            if muted {
+                0.0
+            } else {
+                f32::from(vol.min(100)) / 100.0
+            }
+        };
+        let desired_vols = [
+            master,
+            bus(live.audio.ambient_volume, live.audio.ambient_muted),
+            bus(live.audio.voice_volume, live.audio.voice_muted),
+            bus(live.audio.sfx_volume, live.audio.sfx_muted),
+        ];
+        ux_res.settings.preferences.volumes = desired_vols;
+        ux_res.settings.preferences.mute_on_unfocus = live.audio.mute_when_unfocused;
+        ux_res.settings.preferences.high_contrast = live.accessibility.high_contrast_mode;
+        ux_res.settings.preferences.reduced_motion = live.accessibility.reduced_motion;
+        ux_res.settings.preferences.captions = live.interface.subtitles_mode != SubtitlesMode::Off
+            || live.accessibility.urgent_need_captions;
+    }
+
+    let logical_size = windows
+        .iter()
+        .next()
+        .map(|w| Vec2::new(w.width(), w.height()))
+        .unwrap_or(Vec2::new(1280.0, 720.0));
+    if let Some(ref mut scale) = ui_scale {
+        let wanted = safe_ui_scale_for_viewport(logical_size, live.interface.ui_scale_percent);
+        if (scale.0 - wanted).abs() > 1e-4 {
+            scale.0 = wanted;
+        }
+    }
+
+    // Software fallback when Tonemapping::None skips HDR ColorGrading pass
+    let world_cb_active = live.accessibility.colorblind_scope == ColorblindScope::WorldAndUi
+        && live.accessibility.colorblind_mode != crate::player_settings::ColorblindMode::Off
+        && live.accessibility.colorblind_intensity_percent > 0;
+    let needs_tonemap_none_fallback = settings.applied.graphics.tonemapping
+        == TonemappingMode::None
+        && (live.display.brightness_percent != 50 || world_cb_active);
+    let fallback_color = if needs_tonemap_none_fallback {
+        let b = (f32::from(live.display.brightness_percent.min(100)) - 50.0) / 50.0;
+        let mut color = if b < 0.0 {
+            Color::srgba(0.0, 0.0, 0.0, (-b * 0.55).clamp(0.0, 0.55))
+        } else {
+            Color::srgba(1.0, 1.0, 1.0, (b * 0.28).clamp(0.0, 0.28))
+        };
+        if world_cb_active {
+            let amt = f32::from(live.accessibility.colorblind_intensity_percent.min(100)) / 100.0;
+            let shifted =
+                transform_color_rgb([0.55, 0.50, 0.45], live.accessibility.colorblind_mode, amt);
+            let old = color.to_srgba();
+            let blend_alpha = (old.alpha + amt * 0.14).clamp(0.0, 0.62);
+            color = Color::srgba(shifted[0], shifted[1], shifted[2], blend_alpha);
+        }
+        color
+    } else {
+        Color::NONE
+    };
+    for (mut bg, mut vis) in &mut brightness_fallback {
+        vis.set_if_neq(if needs_tonemap_none_fallback {
+            Visibility::Visible
+        } else {
+            Visibility::Hidden
+        });
+        bg.set_if_neq(BackgroundColor(fallback_color));
+    }
+
+    // Vignette
+    let vig_vis = if live.graphics.vignette {
+        Visibility::Visible
+    } else {
+        Visibility::Hidden
+    };
+    for mut vis in &mut vignette {
+        vis.set_if_neq(vig_vis);
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    clippy::type_complexity,
+    reason = "Bevy injects independent ECS HUD overlay queries."
+)]
 fn sync_interface_and_accessibility_overlays(
     settings: Res<PlayerSettingsState>,
     windows: Query<&Window, With<PrimaryWindow>>,
@@ -1524,11 +1712,15 @@ fn sync_interface_and_accessibility_overlays(
     frame: Option<Res<LiveBrainPresentationFrameResource>>,
     #[cfg(feature = "gpu-runtime")] conversation: Option<Res<ProductionConversationLineageUiState>>,
     menu: Option<Res<menu::MenuState>>,
-    mut ui_scale: Option<ResMut<UiScale>>,
-    mut vignette: Query<&mut Visibility, With<VignetteOverlay>>,
+    voxel_cameras: Query<(&Camera, &GlobalTransform), With<Fvr03ProductionVoxelCamera>>,
+    creature_roots: Query<(&ProductionCreatureAssemblyRoot, &GlobalTransform)>,
     mut perf: Query<
         (&mut Node, &mut Visibility),
-        (With<PerfOverlayRoot>, Without<VignetteOverlay>),
+        (
+            With<PerfOverlayRoot>,
+            Without<VignetteOverlay>,
+            Without<BrightnessFallbackOverlay>,
+        ),
     >,
     mut perf_text: Query<
         &mut Text,
@@ -1549,6 +1741,7 @@ fn sync_interface_and_accessibility_overlays(
             With<SubtitleBannerRoot>,
             Without<PerfOverlayRoot>,
             Without<VignetteOverlay>,
+            Without<BrightnessFallbackOverlay>,
         ),
     >,
     mut subtitle_text: Query<
@@ -1566,6 +1759,7 @@ fn sync_interface_and_accessibility_overlays(
             Without<PerfOverlayRoot>,
             Without<SubtitleBannerRoot>,
             Without<VignetteOverlay>,
+            Without<BrightnessFallbackOverlay>,
         ),
     >,
     mut urgent_text: Query<
@@ -1583,24 +1777,7 @@ fn sync_interface_and_accessibility_overlays(
         .next()
         .map(|w| Vec2::new(w.width(), w.height()))
         .unwrap_or(Vec2::new(1280.0, 720.0));
-    if let Some(ref mut scale) = ui_scale {
-        let wanted = safe_ui_scale_for_viewport(logical_size, live.interface.ui_scale_percent);
-        if (scale.0 - wanted).abs() > 1e-4 {
-            scale.0 = wanted;
-        }
-    }
-
     let menu_open = menu.as_deref().is_some_and(menu::is_open);
-
-    // Vignette
-    let vig_vis = if live.graphics.vignette {
-        Visibility::Visible
-    } else {
-        Visibility::Hidden
-    };
-    for mut vis in &mut vignette {
-        vis.set_if_neq(vig_vis);
-    }
 
     // Safe area margin offset
     let margin = ((100.0 - f32::from(live.display.safe_area_percent.clamp(85, 100))) * 0.5) * 0.01;
@@ -1766,11 +1943,35 @@ fn sync_interface_and_accessibility_overlays(
     }
 
     // Off-Screen Urgent Need Captions
+    let cam_info = voxel_cameras
+        .iter()
+        .next()
+        .and_then(|(cam, tf)| cam.logical_viewport_rect().map(|rect| (cam, tf, rect)));
     let urgent_msg = if !menu_open && live.accessibility.urgent_need_captions {
         frame.as_deref().and_then(|f| {
             f.current.organisms().find_map(|row| {
                 if row.object.consumed || !row.lifecycle.is_alive() {
                     return Option::None;
+                }
+                if let Some((cam, cam_tf, rect)) = cam_info {
+                    let world_pos = creature_roots
+                        .iter()
+                        .find_map(|(root, tf)| {
+                            (root.stable_id == row.world_entity_id).then(|| tf.translation())
+                        })
+                        .unwrap_or_else(|| {
+                            Vec3::new(
+                                row.object.position.x,
+                                row.object.position.y,
+                                row.object.position.z,
+                            )
+                        });
+                    if cam
+                        .world_to_viewport(cam_tf, world_pos)
+                        .is_ok_and(|vp| rect.contains(vp))
+                    {
+                        return Option::None;
+                    }
                 }
                 let h = &row.biochemistry.homeostasis;
                 let low_energy = 1.0 - row.biochemistry.body.energy;
@@ -1832,10 +2033,12 @@ mod tests {
             launch_profile: ProductionFrontendProfileId::MinSpecComfort1080p,
             recovery_notice: None,
             status_notice: None,
+            save_error_notice: None,
             pending_display_revert: None,
             restart_required_pending: false,
             active_input: ActiveInputKind::KeyboardMouse,
             detected_vendor_style: ControllerPromptStyle::Xbox,
+            vendor_detected: false,
             monitors: vec![],
             detected_monitors_validated: false,
             dirty_display_apply: false,
@@ -1915,5 +2118,81 @@ mod tests {
             1.0
         );
         assert!((safe_ui_scale_for_viewport(Vec2::new(1280.0, 720.0), 125) - 1.25).abs() < 1e-5);
+    }
+
+    #[test]
+    fn atomic_save_failure_preserves_applied_and_display_revert_and_surfaces_error() {
+        let dir =
+            std::env::temp_dir().join(format!("alife-settings-rt-fail-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut state = test_state(&dir);
+        // Occupy settings target path with a directory so save_atomic fails cleanly.
+        let blocking_dir = dir.join("blocked_config");
+        fs::create_dir_all(&blocking_dir).unwrap();
+        state.path = blocking_dir;
+
+        state.draft.audio.master_volume = 42;
+        assert!(state.apply_draft().is_err());
+        assert_eq!(state.applied.audio.master_volume, 100);
+        assert!(state.save_error_notice.is_some());
+
+        // Pending display revert remains intact when confirm_display_changes fails to save.
+        state.pending_display_revert = Some(PendingDisplayRevert {
+            previous: DisplaySettings::default(),
+            remaining_secs: 10.0,
+        });
+        assert!(state.confirm_display_changes().is_err());
+        assert!(state.pending_display_revert.is_some());
+        assert!(state.save_error_notice.is_some());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zero_colorblind_intensity_and_tonemap_none_brightness_fallback_work() {
+        let zero = transform_color_rgb(
+            [0.37, 0.61, 0.29],
+            crate::player_settings::ColorblindMode::Deuteranopia,
+            0.0,
+        );
+        assert!((zero[0] - 0.37).abs() < 1e-6);
+        assert!((zero[1] - 0.61).abs() < 1e-6);
+        assert!((zero[2] - 0.29).abs() < 1e-6);
+
+        let dir = std::env::temp_dir().join(format!("alife-settings-rt-fb-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut state = test_state(&dir);
+        state.applied.graphics.tonemapping = TonemappingMode::None;
+        state.draft.display.brightness_percent = 20;
+
+        let mut app = App::new();
+        app.insert_resource(state)
+            .add_systems(Startup, spawn_settings_overlays)
+            .add_systems(Update, sync_brightness_fallback_and_vignette_overlays);
+        app.update();
+
+        let vis = app
+            .world_mut()
+            .query_filtered::<&Visibility, With<BrightnessFallbackOverlay>>()
+            .single(app.world())
+            .unwrap();
+        assert_eq!(*vis, Visibility::Visible);
+
+        app.world_mut()
+            .resource_mut::<PlayerSettingsState>()
+            .draft
+            .display
+            .brightness_percent = 50;
+        app.update();
+        let vis_neutral = app
+            .world_mut()
+            .query_filtered::<&Visibility, With<BrightnessFallbackOverlay>>()
+            .single(app.world())
+            .unwrap();
+        assert_eq!(*vis_neutral, Visibility::Hidden);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

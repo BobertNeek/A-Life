@@ -1315,39 +1315,43 @@ impl ControllerPromptStyle {
 
     pub const fn confirm_glyph(self) -> &'static str {
         match self {
-            Self::AutoDetect | Self::Xbox | Self::Generic => "A",
+            Self::AutoDetect | Self::Xbox => "A",
             Self::PlayStation => "Cross",
             Self::NintendoSwitch => "B",
+            Self::Generic => "Btn 1",
         }
     }
 
     pub const fn back_glyph(self) -> &'static str {
         match self {
-            Self::AutoDetect | Self::Xbox | Self::Generic => "B",
+            Self::AutoDetect | Self::Xbox => "B",
             Self::PlayStation => "Circle",
             Self::NintendoSwitch => "A",
+            Self::Generic => "Btn 2",
         }
     }
 
     pub const fn apply_glyph(self) -> &'static str {
         match self {
-            Self::AutoDetect | Self::Xbox | Self::Generic => "X",
+            Self::AutoDetect | Self::Xbox => "X",
             Self::PlayStation => "Square",
             Self::NintendoSwitch => "Y",
+            Self::Generic => "Btn 3",
         }
     }
 
     pub const fn reset_glyph(self) -> &'static str {
         match self {
-            Self::AutoDetect | Self::Xbox | Self::Generic => "Y",
+            Self::AutoDetect | Self::Xbox => "Y",
             Self::PlayStation => "Triangle",
             Self::NintendoSwitch => "X",
+            Self::Generic => "Btn 4",
         }
     }
 
     pub const fn tab_prev_glyph(self) -> &'static str {
         match self {
-            Self::PlayStation => "L1",
+            Self::PlayStation | Self::Generic => "L1",
             Self::NintendoSwitch => "L",
             _ => "LB",
         }
@@ -1355,7 +1359,7 @@ impl ControllerPromptStyle {
 
     pub const fn tab_next_glyph(self) -> &'static str {
         match self {
-            Self::PlayStation => "R1",
+            Self::PlayStation | Self::Generic => "R1",
             Self::NintendoSwitch => "R",
             _ => "RB",
         }
@@ -1450,37 +1454,57 @@ impl BindableGamepadButton {
         match (self, style) {
             (Self::South, ControllerPromptStyle::PlayStation) => "Cross",
             (Self::South, ControllerPromptStyle::NintendoSwitch) => "B",
+            (Self::South, ControllerPromptStyle::Generic) => "Btn 1",
             (Self::South, _) => "A",
             (Self::East, ControllerPromptStyle::PlayStation) => "Circle",
             (Self::East, ControllerPromptStyle::NintendoSwitch) => "A",
+            (Self::East, ControllerPromptStyle::Generic) => "Btn 2",
             (Self::East, _) => "B",
             (Self::West, ControllerPromptStyle::PlayStation) => "Square",
             (Self::West, ControllerPromptStyle::NintendoSwitch) => "Y",
+            (Self::West, ControllerPromptStyle::Generic) => "Btn 3",
             (Self::West, _) => "X",
             (Self::North, ControllerPromptStyle::PlayStation) => "Triangle",
             (Self::North, ControllerPromptStyle::NintendoSwitch) => "X",
+            (Self::North, ControllerPromptStyle::Generic) => "Btn 4",
             (Self::North, _) => "Y",
-            (Self::LeftBumper, ControllerPromptStyle::PlayStation) => "L1",
+            (
+                Self::LeftBumper,
+                ControllerPromptStyle::PlayStation | ControllerPromptStyle::Generic,
+            ) => "L1",
             (Self::LeftBumper, ControllerPromptStyle::NintendoSwitch) => "L",
             (Self::LeftBumper, _) => "LB",
-            (Self::RightBumper, ControllerPromptStyle::PlayStation) => "R1",
+            (
+                Self::RightBumper,
+                ControllerPromptStyle::PlayStation | ControllerPromptStyle::Generic,
+            ) => "R1",
             (Self::RightBumper, ControllerPromptStyle::NintendoSwitch) => "R",
             (Self::RightBumper, _) => "RB",
-            (Self::LeftTrigger2, ControllerPromptStyle::PlayStation) => "L2",
+            (
+                Self::LeftTrigger2,
+                ControllerPromptStyle::PlayStation | ControllerPromptStyle::Generic,
+            ) => "L2",
             (Self::LeftTrigger2, ControllerPromptStyle::NintendoSwitch) => "ZL",
             (Self::LeftTrigger2, _) => "LT",
-            (Self::RightTrigger2, ControllerPromptStyle::PlayStation) => "R2",
+            (
+                Self::RightTrigger2,
+                ControllerPromptStyle::PlayStation | ControllerPromptStyle::Generic,
+            ) => "R2",
             (Self::RightTrigger2, ControllerPromptStyle::NintendoSwitch) => "ZR",
             (Self::RightTrigger2, _) => "RT",
             (Self::LeftThumb, ControllerPromptStyle::PlayStation) => "L3",
+            (Self::LeftThumb, ControllerPromptStyle::Generic) => "L-Stick",
             (Self::LeftThumb, _) => "LS",
             (Self::RightThumb, ControllerPromptStyle::PlayStation) => "R3",
+            (Self::RightThumb, ControllerPromptStyle::Generic) => "R-Stick",
             (Self::RightThumb, _) => "RS",
             (Self::Select, ControllerPromptStyle::PlayStation) => "Create",
             (Self::Select, ControllerPromptStyle::NintendoSwitch) => "Minus",
+            (Self::Select, ControllerPromptStyle::Generic) => "Back",
             (Self::Select, _) => "View",
             (Self::Start, ControllerPromptStyle::PlayStation) => "Options",
             (Self::Start, ControllerPromptStyle::NintendoSwitch) => "Plus",
+            (Self::Start, ControllerPromptStyle::Generic) => "Start",
             (Self::Start, _) => "Menu",
             (Self::DPadUp, _) => "D-Pad Up",
             (Self::DPadDown, _) => "D-Pad Down",
@@ -1501,11 +1525,12 @@ pub enum GamepadAction {
     FollowToggle,
     ResetView,
     QuickPet,
+    OpenMap,
     OpenMenu,
 }
 
 impl GamepadAction {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Confirm,
         Self::Back,
         Self::PlayPause,
@@ -1515,6 +1540,7 @@ impl GamepadAction {
         Self::FollowToggle,
         Self::ResetView,
         Self::QuickPet,
+        Self::OpenMap,
         Self::OpenMenu,
     ];
 
@@ -1529,6 +1555,7 @@ impl GamepadAction {
             Self::FollowToggle => "Toggle Follow",
             Self::ResetView => "Reset Camera View",
             Self::QuickPet => "Pet Selected Creature",
+            Self::OpenMap => "Island Map",
             Self::OpenMenu => "Open / Close Menu",
         }
     }
@@ -1544,6 +1571,7 @@ impl GamepadAction {
             Self::FollowToggle => BindableGamepadButton::RightThumb,
             Self::ResetView => BindableGamepadButton::LeftThumb,
             Self::QuickPet => BindableGamepadButton::DPadUp,
+            Self::OpenMap => BindableGamepadButton::Select,
             Self::OpenMenu => BindableGamepadButton::Start,
         }
     }
@@ -1561,6 +1589,8 @@ pub fn default_gamepad_map() -> BTreeMap<GamepadAction, Option<BindableGamepadBu
 pub struct ControllerSettings {
     pub button_prompts: ControllerPromptStyle,
     pub control_scheme: ControllerScheme,
+    #[serde(default)]
+    pub swap_sticks: bool,
     pub stick_sensitivity_x: u8,
     pub stick_sensitivity_y: u8,
     pub invert_stick_x: bool,
@@ -1582,6 +1612,7 @@ impl Default for ControllerSettings {
         Self {
             button_prompts: ControllerPromptStyle::AutoDetect,
             control_scheme: ControllerScheme::Default,
+            swap_sticks: false,
             stick_sensitivity_x: 100,
             stick_sensitivity_y: 100,
             invert_stick_x: false,
@@ -1610,10 +1641,28 @@ impl ControllerSettings {
         self.right_deadzone_outer = self.right_deadzone_outer.clamp(70, 100);
         self.trigger_deadzone = self.trigger_deadzone.min(50);
         self.vibration_intensity = self.vibration_intensity.min(100);
+        if self.control_scheme == ControllerScheme::Southpaw {
+            self.swap_sticks = true;
+        } else if self.control_scheme == ControllerScheme::Default {
+            self.swap_sticks = false;
+        }
         for action in GamepadAction::ALL {
             self.button_map
                 .entry(action)
                 .or_insert_with(|| Some(action.default_button()));
+        }
+    }
+
+    pub fn effective_swap_sticks(&self) -> bool {
+        self.swap_sticks || self.control_scheme == ControllerScheme::Southpaw
+    }
+
+    pub fn set_control_scheme(&mut self, scheme: ControllerScheme) {
+        self.control_scheme = scheme;
+        match scheme {
+            ControllerScheme::Default => self.swap_sticks = false,
+            ControllerScheme::Southpaw => self.swap_sticks = true,
+            ControllerScheme::Custom => {}
         }
     }
 
@@ -1625,6 +1674,8 @@ impl ControllerSettings {
     }
 
     pub fn clear_button(&mut self, action: GamepadAction) {
+        let was_southpaw = self.effective_swap_sticks();
+        self.swap_sticks = was_southpaw;
         self.button_map.insert(action, None);
         self.control_scheme = ControllerScheme::Custom;
     }
@@ -1638,6 +1689,7 @@ impl ControllerSettings {
         if previous == Some(button) {
             return None;
         }
+        let was_southpaw = self.effective_swap_sticks();
         let mut conflict = None;
         for (&other_action, other_btn) in &mut self.button_map {
             if other_action != action && *other_btn == Some(button) {
@@ -1649,6 +1701,7 @@ impl ControllerSettings {
                 ));
             }
         }
+        self.swap_sticks = was_southpaw;
         self.button_map.insert(action, Some(button));
         self.control_scheme = ControllerScheme::Custom;
         conflict
@@ -2792,5 +2845,38 @@ mod tests {
         );
         assert!((StickResponseCurve::Linear.shape_axis(0.95, 0.12, 0.95) - 1.0).abs() < 1e-5);
         assert!((StickResponseCurve::Dynamic.shape_axis(-0.99, 0.12, 0.95) + 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn generic_glyphs_open_map_and_southpaw_swap_persist_across_rebinds() {
+        let generic_face: Vec<&str> = [
+            BindableGamepadButton::South,
+            BindableGamepadButton::East,
+            BindableGamepadButton::West,
+            BindableGamepadButton::North,
+        ]
+        .into_iter()
+        .map(|b| b.label_for(ControllerPromptStyle::Generic))
+        .collect();
+        assert_ne!(generic_face, ["A", "B", "X", "Y"]);
+        let unique: std::collections::BTreeSet<&str> = generic_face.iter().copied().collect();
+        assert_eq!(unique.len(), 4);
+
+        let mut pad = ControllerSettings::default();
+        assert_eq!(
+            pad.button_for(GamepadAction::OpenMap),
+            Some(BindableGamepadButton::Select)
+        );
+        pad.set_control_scheme(ControllerScheme::Southpaw);
+        assert!(pad.effective_swap_sticks());
+        pad.rebind_button(GamepadAction::OpenMap, BindableGamepadButton::RightThumb);
+        assert_eq!(pad.control_scheme, ControllerScheme::Custom);
+        assert!(
+            pad.effective_swap_sticks(),
+            "Southpaw stick swap must persist when rebinding buttons into Custom scheme"
+        );
+        pad.clear_button(GamepadAction::OpenMap);
+        assert_eq!(pad.button_for(GamepadAction::OpenMap), None);
+        assert!(pad.effective_swap_sticks());
     }
 }

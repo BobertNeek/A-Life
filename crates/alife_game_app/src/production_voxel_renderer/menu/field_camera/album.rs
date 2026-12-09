@@ -12,55 +12,11 @@ struct ShutterLamp;
 #[derive(Component)]
 pub(in super::super) struct PlateControl(pub(in super::super) Action);
 
-pub(in super::super) fn shutter_button(world: &mut World, icon: &Handle<Image>) {
-    let id = world
-        .spawn((
-            Name::new("Field camera shutter"),
-            Interaction::None,
-            FocusPolicy::Block,
-            accessible(Role::Button, "Take a field photograph. F5."),
-            MenuButton {
-                screen: Screen::Closed,
-                action: Action::Expose,
-                index: 1,
-            },
-            MenuRoot(Screen::Closed),
-            Node {
-                position_type: PositionType::Absolute,
-                right: Val::Px(72.),
-                top: Val::Px(16.),
-                width: Val::Px(44.),
-                height: Val::Px(48.),
-                align_items: AlignItems::Center,
-                justify_content: JustifyContent::Center,
-                border: UiRect::all(Val::Px(3.)),
-                border_radius: BorderRadius::all(Val::Px(15.)),
-                ..default()
-            },
-            GlobalZIndex(90),
-            BackgroundColor(ink::GLASS),
-            bevel(true),
-        ))
-        .id();
-    world.spawn((
-        ChildOf(id),
-        ImageNode::new(icon.clone()),
-        Node {
-            width: Val::Px(26.),
-            height: Val::Px(26.),
-            ..default()
-        },
-        bevy::picking::Pickable::IGNORE,
-    ));
-    world.entity_mut(id).with_children(|mount| {
-        mount.spawn(status_lamp());
-    });
-}
 fn status_lamp() -> impl Bundle {
     (
         ShutterLamp,
         Visibility::Hidden,
-        BackgroundColor(ink::JADE),
+        BackgroundColor(super::super::paper::SAGE),
         bevy::picking::Pickable::IGNORE,
         Node {
             position_type: PositionType::Absolute,
@@ -87,8 +43,8 @@ pub(in super::super) fn paper(panel: &mut ChildSpawner, icon: &Handle<Image>) {
                 border: UiRect::all(Val::Px(4.)),
                 ..default()
             },
-            BorderColor::all(ink::PORCELAIN),
-            BackgroundColor(ink::WELL),
+            BorderColor::all(super::super::paper::WALNUT),
+            BackgroundColor(super::super::paper::WELL),
         ))
         .with_children(|mount| {
             mount.spawn((
@@ -185,13 +141,13 @@ pub(super) fn display_album(world: &mut World, s: &mut Shelf) {
         });
     }
 }
-pub(super) fn show_lamps(world: &mut World, s: &Shelf) {
+pub(super) fn show_lamps(world: &mut World, s: &Shelf, debug_mode: bool) {
     if s.album_open {
         for (action, mut icon) in world
             .query::<(&PlateControl, &mut ImageNode)>()
             .iter_mut(world)
         {
-            let tint = if s.available(action.0) {
+            let tint = if s.available_in_mode(action.0, debug_mode) {
                 Color::WHITE
             } else {
                 Color::srgba(0.60, 0.70, 0.70, 0.46)
@@ -203,10 +159,10 @@ pub(super) fn show_lamps(world: &mut World, s: &Shelf) {
     }
     let (visible, color, width, height, radius) = if s.failed {
         (true, Color::srgb(0.92, 0.44, 0.29), 10., 10., 1.)
-    } else if !s.available(Action::Expose) {
-        (true, ink::PORCELAIN, 14., 4., 2.)
+    } else if !s.available_in_mode(Action::Expose, debug_mode) {
+        (true, super::super::paper::WALNUT, 14., 4., 2.)
     } else {
-        (s.kept, ink::JADE, 8., 8., 4.)
+        (s.kept, super::super::paper::SAGE, 8., 8., 4.)
     };
     for (mut v, mut fill, mut node) in world
         .query_filtered::<(&mut Visibility, &mut BackgroundColor, &mut Node), With<ShutterLamp>>()

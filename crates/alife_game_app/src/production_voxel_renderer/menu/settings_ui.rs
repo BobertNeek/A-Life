@@ -7,13 +7,14 @@ use bevy::{
     a11y::{AccessibilityNode, ActionRequest},
     ecs::message::MessageCursor,
     input::{
-        gamepad::Gamepad,
+        gamepad::{Gamepad, GamepadButton},
         keyboard::{KeyCode, KeyboardInput},
         mouse::MouseWheel,
         ButtonState,
     },
+    input_focus::InputFocus,
     prelude::*,
-    ui::{ComputedNode, FocusPolicy, ScrollPosition, UiGlobalTransform},
+    ui::{ComputedNode, ComputedUiTargetCamera, FocusPolicy, ScrollPosition, UiGlobalTransform},
     window::{PrimaryWindow, Window},
 };
 
@@ -33,8 +34,8 @@ use crate::{
         sanctuary_audio::{AudioCue, AudioEventQueue},
         sanctuary_ink as ink,
         settings_runtime::{
-            gamepad_button_to_bindable, keycode_to_bindable, ActiveInputKind, DetectedMonitorInfo,
-            PlayerSettingsState,
+            bindable_to_gamepad_button, gamepad_button_to_bindable, keycode_to_bindable,
+            ActiveInputKind, DetectedMonitorInfo, PlayerSettingsState,
         },
     },
     Fvr05ProductionUxStateResource, ProductionFrontendProfileId,
@@ -532,6 +533,9 @@ pub(crate) struct SettingsUiState {
     pub gp_repeat_timer: f32,
     pub last_conflict_notice: Option<String>,
     pub last_panel_size: Vec2,
+    pub exit_after_display_confirm: bool,
+    pub capture_back_hold_secs: f32,
+    pub capture_back_pending: bool,
 }
 
 impl Default for SettingsUiState {
@@ -550,6 +554,9 @@ impl Default for SettingsUiState {
             gp_repeat_timer: 0.0,
             last_conflict_notice: None,
             last_panel_size: Vec2::new(1020.0, 620.0),
+            exit_after_display_confirm: false,
+            capture_back_hold_secs: 0.0,
+            capture_back_pending: false,
         }
     }
 }
@@ -593,6 +600,9 @@ impl SettingsUiState {
         self.dragging_slider = None;
         self.release_gate = true;
         self.last_conflict_notice = None;
+        self.exit_after_display_confirm = false;
+        self.capture_back_hold_secs = 0.0;
+        self.capture_back_pending = false;
     }
 
     pub(crate) fn select_tab(&mut self, tab: SettingsTab) {
@@ -613,7 +623,7 @@ impl SettingsUiState {
 #[derive(Component)]
 pub(crate) struct SettingsRootMarker;
 #[derive(Component)]
-struct SettingsAccessNode;
+pub(super) struct SettingsAccessNode;
 #[derive(Component)]
 struct SettingsRowMember(usize);
 #[derive(Component)]
@@ -732,6 +742,7 @@ fn acc_node(role: Role, label: &str) -> AccessibilityNode {
         Role::Slider => {
             node.add_action(AccessibleAction::Increment);
             node.add_action(AccessibleAction::Decrement);
+            node.add_action(AccessibleAction::SetValue);
         }
         Role::Dialog => {
             node.set_modal();
@@ -852,7 +863,12 @@ pub(super) fn mount(panel: &mut ChildSpawner) {
                         Name::new("Settings Scroll List"),
                         SettingsRowsViewport,
                         SettingsAccessNode,
-                        acc_node(Role::GenericContainer, "Settings Controls"),
+                        {
+                            let mut node = acc_node(Role::GenericContainer, "Settings Controls");
+                            node.add_action(AccessibleAction::ScrollUp);
+                            node.add_action(AccessibleAction::ScrollDown);
+                            node
+                        },
                         ScrollPosition(Vec2::ZERO),
                         Node {
                             flex_grow: 1.8,
@@ -1123,6 +1139,8 @@ pub(super) fn mount(panel: &mut ChildSpawner) {
                 SettingsModalOverlay,
                 SettingsModalNode,
                 SettingsAccessNode,
+                Interaction::None,
+                FocusPolicy::Block,
                 acc_node(Role::GenericContainer, "Confirmation Dialog Overlay"),
                 Node {
                     display: Display::None,
@@ -1565,6 +1583,7 @@ fn resolution_choices(
 
 fn refresh_choices(
     selected_monitor: Option<&DetectedMonitorInfo>,
+    resolution: (u32, u32),
     current: Option<u32>,
 ) -> Vec<Option<u32>> {
     let mut rates = vec![None];
@@ -1572,11 +1591,22 @@ fn refresh_choices(
         let mut detected: Vec<u32> = mon
             .video_modes
             .iter()
-            .map(|m| m.2)
-            .filter(|&hz| hz >= 30)
+            .filter_map(|&(w, h, hz)| ((w, h) == resolution && hz >= 30).then_some(hz))
             .collect();
-        if let Some(native) = mon.native_refresh_hz {
-            detected.push(native);
+        if detected.is_empty() {
+            detected = mon
+                .video_modes
+                .iter()
+                .map(|m| m.2)
+                .filter(|&hz| hz >= 30)
+                .collect();
+            if let Some(native) = mon.native_refresh_hz {
+                detected.push(native);
+            }
+        } else if let Some(native) = mon.native_refresh_hz {
+            if mon.physical_size == UVec2::new(resolution.0, resolution.1) {
+                detected.push(native);
+            }
         }
         detected.sort_unstable();
         detected.dedup();
@@ -1767,6 +1797,182 @@ fn apply_slider_fraction(settings: &mut PlayerSettings, id: SettingId, t: f32) {
     settings.sanitize();
 }
 
+fn slider_numeric_spec(settings: &PlayerSettings, id: SettingId) -> Option<(f64, f64, f64, f64)> {
+    let spec = match id {
+        SettingId::GameplayFpsLimit => {
+            let val = match settings.display.gameplay_fps_limit {
+                FpsLimit::Fixed(fps) => f64::from(fps.clamp(30, 300)),
+                FpsLimit::Unlimited => 305.0,
+            };
+            (val, 30.0, 305.0, 5.0)
+        }
+        SettingId::Brightness => (
+            f64::from(settings.display.brightness_percent.min(100)),
+            0.0,
+            100.0,
+            1.0,
+        ),
+        SettingId::SafeArea => (
+            f64::from(settings.display.safe_area_percent.clamp(85, 100)),
+            85.0,
+            100.0,
+            1.0,
+        ),
+        SettingId::Sharpening => (
+            f64::from(settings.graphics.sharpening_percent.min(100)),
+            0.0,
+            100.0,
+            5.0,
+        ),
+        SettingId::MasterVolume => (
+            f64::from(settings.audio.master_volume.min(100)),
+            0.0,
+            100.0,
+            1.0,
+        ),
+        SettingId::MusicVolume => (
+            f64::from(settings.audio.music_volume.min(100)),
+            0.0,
+            100.0,
+            1.0,
+        ),
+        SettingId::SfxVolume => (
+            f64::from(settings.audio.sfx_volume.min(100)),
+            0.0,
+            100.0,
+            1.0,
+        ),
+        SettingId::VoiceVolume => (
+            f64::from(settings.audio.voice_volume.min(100)),
+            0.0,
+            100.0,
+            1.0,
+        ),
+        SettingId::AmbientVolume => (
+            f64::from(settings.audio.ambient_volume.min(100)),
+            0.0,
+            100.0,
+            1.0,
+        ),
+        SettingId::UiVolume => (
+            f64::from(settings.audio.ui_volume.min(100)),
+            0.0,
+            100.0,
+            1.0,
+        ),
+        SettingId::KbmPanSens => (
+            f64::from(settings.kbm.pan_sensitivity.clamp(20, 300)),
+            20.0,
+            300.0,
+            5.0,
+        ),
+        SettingId::KbmDragSensX => (
+            f64::from(settings.kbm.drag_sensitivity_x.clamp(20, 300)),
+            20.0,
+            300.0,
+            5.0,
+        ),
+        SettingId::KbmDragSensY => (
+            f64::from(settings.kbm.drag_sensitivity_y.clamp(20, 300)),
+            20.0,
+            300.0,
+            5.0,
+        ),
+        SettingId::KbmZoomSens => (
+            f64::from(settings.kbm.zoom_sensitivity.clamp(20, 300)),
+            20.0,
+            300.0,
+            5.0,
+        ),
+        SettingId::PadSensX => (
+            f64::from(settings.controller.stick_sensitivity_x.clamp(10, 200)),
+            10.0,
+            200.0,
+            5.0,
+        ),
+        SettingId::PadSensY => (
+            f64::from(settings.controller.stick_sensitivity_y.clamp(10, 200)),
+            10.0,
+            200.0,
+            5.0,
+        ),
+        SettingId::PadLeftDeadInner => (
+            f64::from(settings.controller.left_deadzone_inner.min(40)),
+            0.0,
+            40.0,
+            1.0,
+        ),
+        SettingId::PadLeftDeadOuter => (
+            f64::from(settings.controller.left_deadzone_outer.clamp(70, 100)),
+            70.0,
+            100.0,
+            1.0,
+        ),
+        SettingId::PadRightDeadInner => (
+            f64::from(settings.controller.right_deadzone_inner.min(40)),
+            0.0,
+            40.0,
+            1.0,
+        ),
+        SettingId::PadRightDeadOuter => (
+            f64::from(settings.controller.right_deadzone_outer.clamp(70, 100)),
+            70.0,
+            100.0,
+            1.0,
+        ),
+        SettingId::PadTriggerDeadzone => (
+            f64::from(settings.controller.trigger_deadzone.min(50)),
+            0.0,
+            50.0,
+            1.0,
+        ),
+        SettingId::PadVibrationIntensity => (
+            f64::from(settings.controller.vibration_intensity.min(100)),
+            0.0,
+            100.0,
+            5.0,
+        ),
+        SettingId::UiScale => (
+            f64::from(settings.interface.ui_scale_percent.clamp(75, 150)),
+            75.0,
+            150.0,
+            5.0,
+        ),
+        SettingId::HudOpacity => (
+            f64::from(settings.interface.hud_opacity_percent.clamp(25, 100)),
+            25.0,
+            100.0,
+            5.0,
+        ),
+        SettingId::SubtitleBgOpacity => (
+            f64::from(settings.interface.subtitle_bg_opacity_percent.min(100)),
+            0.0,
+            100.0,
+            5.0,
+        ),
+        SettingId::ColorblindIntensity => (
+            f64::from(settings.accessibility.colorblind_intensity_percent.min(100)),
+            0.0,
+            100.0,
+            5.0,
+        ),
+        _ => return None,
+    };
+    Some(spec)
+}
+
+fn apply_slider_numeric_value(settings: &mut PlayerSettings, id: SettingId, value: f64) {
+    if !value.is_finite() {
+        return;
+    }
+    let Some((_, min, max, step)) = slider_numeric_spec(settings, id) else {
+        return;
+    };
+    let stepped = (((value.clamp(min, max) - min) / step).round() * step + min).clamp(min, max);
+    let t = ((stepped - min) / (max - min).max(1.0)) as f32;
+    apply_slider_fraction(settings, id, t);
+}
+
 fn value_label(settings_state: &PlayerSettingsState, id: SettingId) -> String {
     let s = &settings_state.draft;
     let bool_str = |v: bool| {
@@ -1783,7 +1989,16 @@ fn value_label(settings_state: &PlayerSettingsState, id: SettingId) -> String {
             .monitor_name
             .clone()
             .unwrap_or_else(|| "Primary Display".to_string()),
-        SettingId::Resolution => format!("{}x{}", s.display.resolution.0, s.display.resolution.1),
+        SettingId::Resolution => {
+            if s.display.display_mode == DisplayMode::BorderlessWindowed {
+                format!(
+                    "{}x{} (Desktop in Borderless)",
+                    s.display.resolution.0, s.display.resolution.1
+                )
+            } else {
+                format!("{}x{}", s.display.resolution.0, s.display.resolution.1)
+            }
+        }
         SettingId::AspectRatio => s.display.aspect_ratio.label().to_string(),
         SettingId::RefreshRate => s
             .display
@@ -1926,7 +2141,7 @@ pub(crate) fn adjust_setting(
     audio: &mut Option<AudioEventQueue>,
 ) {
     let monitors = state.monitors.clone();
-    let sel_mon = state.selected_monitor().cloned();
+    let sel_mon = state.draft_selected_monitor().cloned();
     let d = &mut state.draft;
     match id {
         SettingId::DisplayMode => {
@@ -1944,21 +2159,55 @@ pub(crate) fn adjust_setting(
                 (pos + choices.len() - 1) % choices.len()
             };
             d.display.monitor_name = choices[next].clone();
+            let next_mon = match d.display.monitor_name.as_deref() {
+                Some(name) => monitors.iter().find(|m| m.name == name),
+                None => monitors
+                    .iter()
+                    .find(|m| m.is_primary)
+                    .or_else(|| monitors.first()),
+            };
+            if let Some(mon) = next_mon {
+                let native = (mon.physical_size.x.max(640), mon.physical_size.y.max(360));
+                let valid_res = resolution_choices(Some(mon), native);
+                if !valid_res.contains(&d.display.resolution) {
+                    d.display.resolution = native;
+                }
+                let valid_rates = refresh_choices(Some(mon), d.display.resolution, None);
+                if d.display
+                    .refresh_rate_hz
+                    .is_some_and(|hz| !valid_rates.contains(&Some(hz)))
+                {
+                    d.display.refresh_rate_hz = None;
+                }
+            }
         }
         SettingId::Resolution => {
             let choices = resolution_choices(sel_mon.as_ref(), d.display.resolution);
             d.display.resolution = cycle_slice(&choices, d.display.resolution, dir);
+            if let Some(mon) = sel_mon.as_ref() {
+                let valid_rates = refresh_choices(Some(mon), d.display.resolution, None);
+                if d.display
+                    .refresh_rate_hz
+                    .is_some_and(|hz| !valid_rates.contains(&Some(hz)))
+                {
+                    d.display.refresh_rate_hz = None;
+                }
+            }
         }
         SettingId::AspectRatio => {
             d.display.aspect_ratio = cycle_slice(&AspectRatioMode::ALL, d.display.aspect_ratio, dir)
         }
         SettingId::RefreshRate => {
-            let choices = refresh_choices(sel_mon.as_ref(), d.display.refresh_rate_hz);
+            let choices = refresh_choices(
+                sel_mon.as_ref(),
+                d.display.resolution,
+                d.display.refresh_rate_hz,
+            );
             d.display.refresh_rate_hz = cycle_slice(&choices, d.display.refresh_rate_hz, dir);
         }
         SettingId::Vsync => d.display.vsync = cycle_slice(&VSyncMode::ALL, d.display.vsync, dir),
         SettingId::GameplayFpsLimit => {
-            let presets: [FpsLimit; 8] = [
+            let presets: [FpsLimit; 9] = [
                 FpsLimit::Fixed(30),
                 FpsLimit::Fixed(60),
                 FpsLimit::Fixed(90),
@@ -1966,6 +2215,7 @@ pub(crate) fn adjust_setting(
                 FpsLimit::Fixed(144),
                 FpsLimit::Fixed(165),
                 FpsLimit::Fixed(240),
+                FpsLimit::Fixed(300),
                 FpsLimit::Unlimited,
             ];
             let current = d.display.gameplay_fps_limit;
@@ -1975,6 +2225,21 @@ pub(crate) fn adjust_setting(
                 } else {
                     (found + presets.len() - 1) % presets.len()
                 }];
+            } else if let FpsLimit::Fixed(v) = current {
+                d.display.gameplay_fps_limit = if dir >= 0 {
+                    presets
+                        .iter()
+                        .copied()
+                        .find(|p| matches!(p, FpsLimit::Fixed(fps) if *fps > v))
+                        .unwrap_or(FpsLimit::Unlimited)
+                } else {
+                    presets
+                        .iter()
+                        .rev()
+                        .copied()
+                        .find(|p| matches!(p, FpsLimit::Fixed(fps) if *fps < v))
+                        .unwrap_or(FpsLimit::Unlimited)
+                };
             } else {
                 d.display.gameplay_fps_limit = FpsLimit::Fixed(if dir >= 0 { 120 } else { 60 });
             }
@@ -2162,11 +2427,12 @@ pub(crate) fn adjust_setting(
             )
         }
         SettingId::PadScheme => {
-            d.controller.control_scheme = cycle_slice(
+            let next = cycle_slice(
                 &[ControllerScheme::Default, ControllerScheme::Southpaw],
                 d.controller.control_scheme,
                 dir,
             );
+            d.controller.set_control_scheme(next);
         }
         SettingId::PadSensX => {
             d.controller.stick_sensitivity_x =
@@ -2432,6 +2698,7 @@ pub(super) fn handle_input(world: &mut World) {
             )
         {
             ui.active_modal = None;
+            ui.exit_after_display_confirm = false;
         }
     }
 
@@ -2443,19 +2710,33 @@ pub(super) fn handle_input(world: &mut World) {
                 .map(|m| cursors.nav_key_reader.read(m).cloned().collect())
                 .unwrap_or_default()
         });
-    let acc_reqs: Vec<(u64, AccessibleAction)> =
-        world.resource_scope(|world, mut cursors: Mut<SettingsInputCursors>| {
+    let acc_reqs: Vec<(u64, AccessibleAction, Option<accesskit::ActionData>)> = world
+        .resource_scope(|world, mut cursors: Mut<SettingsInputCursors>| {
             world
                 .get_resource::<bevy::ecs::message::Messages<ActionRequest>>()
                 .map(|m| {
                     cursors
                         .accessible_reader
                         .read(m)
-                        .map(|r| (r.0.target.0, r.0.action))
+                        .map(|r| (r.0.target.0, r.0.action, r.0.data.clone()))
                         .collect()
                 })
                 .unwrap_or_default()
         });
+    let acc_viewport_id = world
+        .query_filtered::<Entity, With<SettingsRowsViewport>>()
+        .iter(world)
+        .next()
+        .map(|e| e.to_bits());
+    let ui_cam_entity = world
+        .query_filtered::<&ComputedUiTargetCamera, With<SettingsRootMarker>>()
+        .iter(world)
+        .next()
+        .and_then(|c| c.get());
+    let viewport_origin_x = ui_cam_entity
+        .and_then(|e| world.get::<Camera>(e))
+        .and_then(|cam| cam.viewport.as_ref())
+        .map_or(0.0, |v| v.physical_position.x as f32);
     let mut enter_pressed_msg = false;
     let mut enter_fresh_msg = false;
     for msg in &key_msgs {
@@ -2571,6 +2852,7 @@ pub(super) fn handle_input(world: &mut World) {
     // Collect gamepad inputs
     let mut gp_confirm = false;
     let mut gp_back = false;
+    let mut gp_back_held = false;
     let mut gp_tab_next = false;
     let mut gp_tab_prev = false;
     let mut gp_apply = false;
@@ -2587,26 +2869,50 @@ pub(super) fn handle_input(world: &mut World) {
     let mut exit_to_main = false;
 
     for pad in world.query::<&Gamepad>().iter(world) {
-        if let Some(ref settings) = settings_opt {
-            gp_confirm |= settings.gamepad_just_pressed(pad, GamepadAction::Confirm);
-            gp_back |= settings.gamepad_just_pressed(pad, GamepadAction::Back);
+        let (confirm_btn, back_btn) = if let Some(ref settings) = settings_opt {
+            (
+                settings
+                    .draft
+                    .controller
+                    .button_for(GamepadAction::Confirm)
+                    .map(bindable_to_gamepad_button)
+                    .unwrap_or(GamepadButton::South),
+                settings
+                    .draft
+                    .controller
+                    .button_for(GamepadAction::Back)
+                    .map(bindable_to_gamepad_button),
+            )
         } else {
-            gp_confirm |= pad.just_pressed(bevy::input::gamepad::GamepadButton::South);
-            gp_back |= pad.just_pressed(bevy::input::gamepad::GamepadButton::East);
+            (GamepadButton::South, Some(GamepadButton::East))
+        };
+        gp_confirm |= pad.just_pressed(confirm_btn);
+        if let Some(b) = back_btn {
+            gp_back |= pad.just_pressed(b);
+            gp_back_held |= pad.pressed(b);
         }
-        gp_tab_next |= pad.just_pressed(bevy::input::gamepad::GamepadButton::RightTrigger);
-        gp_tab_prev |= pad.just_pressed(bevy::input::gamepad::GamepadButton::LeftTrigger);
-        gp_apply |= pad.just_pressed(bevy::input::gamepad::GamepadButton::West);
-        gp_reset_tab |= pad.just_pressed(bevy::input::gamepad::GamepadButton::North);
+        let is_confirm_or_back = |btn: GamepadButton| btn == confirm_btn || back_btn == Some(btn);
+        if !is_confirm_or_back(GamepadButton::RightTrigger) {
+            gp_tab_next |= pad.just_pressed(GamepadButton::RightTrigger);
+        }
+        if !is_confirm_or_back(GamepadButton::LeftTrigger) {
+            gp_tab_prev |= pad.just_pressed(GamepadButton::LeftTrigger);
+        }
+        if !is_confirm_or_back(GamepadButton::West) {
+            gp_apply |= pad.just_pressed(GamepadButton::West);
+        }
+        if !is_confirm_or_back(GamepadButton::North) {
+            gp_reset_tab |= pad.just_pressed(GamepadButton::North);
+        }
 
-        if pad.just_pressed(bevy::input::gamepad::GamepadButton::DPadUp) {
+        if pad.just_pressed(GamepadButton::DPadUp) {
             gp_dpad_y = -1;
-        } else if pad.just_pressed(bevy::input::gamepad::GamepadButton::DPadDown) {
+        } else if pad.just_pressed(GamepadButton::DPadDown) {
             gp_dpad_y = 1;
         }
-        if pad.just_pressed(bevy::input::gamepad::GamepadButton::DPadLeft) {
+        if pad.just_pressed(GamepadButton::DPadLeft) {
             gp_dpad_x = -1;
-        } else if pad.just_pressed(bevy::input::gamepad::GamepadButton::DPadRight) {
+        } else if pad.just_pressed(GamepadButton::DPadRight) {
             gp_dpad_x = 1;
         }
         if gp_dpad_x == 0 && gp_dpad_y == 0 {
@@ -2636,22 +2942,22 @@ pub(super) fn handle_input(world: &mut World) {
             }
         }
         for b in [
-            bevy::input::gamepad::GamepadButton::South,
-            bevy::input::gamepad::GamepadButton::East,
-            bevy::input::gamepad::GamepadButton::West,
-            bevy::input::gamepad::GamepadButton::North,
-            bevy::input::gamepad::GamepadButton::LeftTrigger,
-            bevy::input::gamepad::GamepadButton::RightTrigger,
-            bevy::input::gamepad::GamepadButton::LeftTrigger2,
-            bevy::input::gamepad::GamepadButton::RightTrigger2,
-            bevy::input::gamepad::GamepadButton::LeftThumb,
-            bevy::input::gamepad::GamepadButton::RightThumb,
-            bevy::input::gamepad::GamepadButton::Select,
-            bevy::input::gamepad::GamepadButton::Start,
-            bevy::input::gamepad::GamepadButton::DPadUp,
-            bevy::input::gamepad::GamepadButton::DPadDown,
-            bevy::input::gamepad::GamepadButton::DPadLeft,
-            bevy::input::gamepad::GamepadButton::DPadRight,
+            GamepadButton::South,
+            GamepadButton::East,
+            GamepadButton::West,
+            GamepadButton::North,
+            GamepadButton::LeftTrigger,
+            GamepadButton::RightTrigger,
+            GamepadButton::LeftTrigger2,
+            GamepadButton::RightTrigger2,
+            GamepadButton::LeftThumb,
+            GamepadButton::RightThumb,
+            GamepadButton::Select,
+            GamepadButton::Start,
+            GamepadButton::DPadUp,
+            GamepadButton::DPadDown,
+            GamepadButton::DPadLeft,
+            GamepadButton::DPadRight,
         ] {
             if pad.just_pressed(b) && gp_any_bind.is_none() {
                 gp_any_bind = gamepad_button_to_bindable(b);
@@ -2683,45 +2989,27 @@ pub(super) fn handle_input(world: &mut World) {
 
         let current_rows = rows_for_tab(ui.tab);
 
-        // Handle slider mouse drag
-        if let Some(idx) = slider_pressed_row {
-            if let Some(&id) = current_rows.get(idx) {
-                ui.dragging_slider = Some(id);
-                ui.selected_row = idx;
-                ui.focus_zone = FocusZone::Rows;
-            }
-        }
-        if !left_down {
-            ui.dragging_slider = None;
-        } else if let (Some(drag_id), Some(cur)) = (ui.dragging_slider, cursor) {
-            if let Some(pos) = current_rows.iter().position(|r| *r == drag_id) {
-                if let Some((_, cnode, ctf)) = slider_tracks.iter().find(|t| t.0 == pos) {
-                    let size_x = cnode.size().x.max(1.0);
-                    let left_x = ctf.translation.x - size_x * 0.5;
-                    let t = ((cur.x - left_x) / size_x).clamp(0.0, 1.0);
-                    apply_slider_fraction(&mut settings.draft, drag_id, t);
-                    if let Some(ref mut a) = audio {
-                        if left_pressed {
-                            a.push(AudioCue::UiClick);
-                        }
-                    }
-                }
-            }
-        }
-
-        // Apply scroll wheel
-        if wheel_lines.abs() > 0.1 && ui.active_modal.is_none() {
-            let max_scroll = ((current_rows.len() as f32) * ROW_STRIDE_PX - 220.0).max(0.0);
-            ui.scroll_y = (ui.scroll_y - wheel_lines).clamp(0.0, max_scroll);
-        }
-
         // Active modal takes exclusive priority over normal Settings controls
         if let Some(modal) = ui.active_modal {
+            ui.dragging_slider = None;
             let mut close_modal = false;
-            let modal_acc_hit = acc_reqs.iter().find_map(|&(target, _)| {
-                acc_modal_map
-                    .iter()
-                    .find_map(|&(e, idx)| (e == target).then_some(idx))
+            let modal_acc_focus = acc_reqs.iter().find_map(|&(target, action, _)| {
+                (action == AccessibleAction::Focus)
+                    .then(|| {
+                        acc_modal_map
+                            .iter()
+                            .find_map(|&(e, idx)| (e == target).then_some(idx))
+                    })
+                    .flatten()
+            });
+            let modal_acc_hit = acc_reqs.iter().find_map(|&(target, action, _)| {
+                (action == AccessibleAction::Click)
+                    .then(|| {
+                        acc_modal_map
+                            .iter()
+                            .find_map(|&(e, idx)| (e == target).then_some(idx))
+                    })
+                    .flatten()
             });
             let modal_btn_choice = |selected: usize, cancel_idx: usize| -> Option<usize> {
                 modal_click.or(modal_acc_hit).or_else(|| {
@@ -2765,27 +3053,55 @@ pub(super) fn handle_input(world: &mut World) {
                     }
                 }
                 SettingsModal::CaptureGamepad { action } => {
+                    let back_bind = settings.draft.controller.button_for(GamepadAction::Back);
                     if keyboard.just_pressed(KeyCode::Escape) {
                         close_modal = true;
+                        if let Some(ref mut a) = audio {
+                            a.push(AudioCue::UiBack);
+                        }
                     } else if keyboard.just_pressed(KeyCode::Delete)
                         || keyboard.just_pressed(KeyCode::Backspace)
                     {
                         settings.draft.controller.clear_button(action);
                         ui.last_conflict_notice = Some(format!("Cleared {}", action.label()));
                         close_modal = true;
-                    } else if let Some(btn) = gp_any_bind {
+                    } else if modal_click.is_some() || modal_acc_hit.is_some() {
+                        close_modal = true;
+                    } else if let Some(btn) = gp_any_bind.filter(|&b| Some(b) != back_bind) {
                         ui.last_conflict_notice =
                             settings.draft.controller.rebind_button(action, btn);
                         close_modal = true;
                         if let Some(ref mut a) = audio {
                             a.push(AudioCue::UiConfirm);
                         }
-                    } else if modal_click.is_some() || modal_acc_hit.is_some() {
-                        close_modal = true;
+                    } else if gp_back {
+                        ui.capture_back_pending = true;
+                        ui.capture_back_hold_secs = 0.0;
+                    } else if ui.capture_back_pending {
+                        if gp_back_held {
+                            ui.capture_back_hold_secs += dt;
+                            if ui.capture_back_hold_secs >= 0.45 {
+                                close_modal = true;
+                                if let Some(ref mut a) = audio {
+                                    a.push(AudioCue::UiBack);
+                                }
+                            }
+                        } else {
+                            if let Some(btn) = back_bind {
+                                ui.last_conflict_notice =
+                                    settings.draft.controller.rebind_button(action, btn);
+                                if let Some(ref mut a) = audio {
+                                    a.push(AudioCue::UiConfirm);
+                                }
+                            }
+                            close_modal = true;
+                        }
                     }
                 }
                 SettingsModal::UnsavedChanges { mut selected } => {
-                    if keyboard.just_pressed(KeyCode::ArrowLeft)
+                    if let Some(fidx) = modal_acc_focus.filter(|&i| i < 3) {
+                        selected = fidx;
+                    } else if keyboard.just_pressed(KeyCode::ArrowLeft)
                         || keyboard.just_pressed(KeyCode::KeyA)
                         || gp_dpad_x < 0
                     {
@@ -2800,31 +3116,37 @@ pub(super) fn handle_input(world: &mut World) {
                     match modal_btn_choice(selected, 2) {
                         Some(0) => match settings.apply_draft() {
                             Ok(true) => {
+                                ui.exit_after_display_confirm = true;
                                 ui.active_modal =
                                     Some(SettingsModal::DisplayRevertConfirm { selected: 0 });
                             }
                             Ok(false) => {
+                                ui.exit_after_display_confirm = false;
                                 close_modal = true;
                                 exit_to_main = true;
                             }
-                            Err(err) => {
-                                settings.status_notice = Some(format!("Save failed: {err}"));
+                            Err(_) => {
+                                ui.exit_after_display_confirm = false;
                                 close_modal = true;
                             }
                         },
                         Some(1) => {
+                            ui.exit_after_display_confirm = false;
                             settings.discard_draft();
                             close_modal = true;
                             exit_to_main = true;
                         }
                         Some(2) => {
+                            ui.exit_after_display_confirm = false;
                             close_modal = true;
                         }
                         _ => {}
                     }
                 }
                 SettingsModal::DisplayRevertConfirm { mut selected } => {
-                    if keyboard.just_pressed(KeyCode::ArrowLeft)
+                    if let Some(fidx) = modal_acc_focus.filter(|&i| i < 2) {
+                        selected = fidx;
+                    } else if keyboard.just_pressed(KeyCode::ArrowLeft)
                         || keyboard.just_pressed(KeyCode::ArrowRight)
                         || gp_dpad_x != 0
                     {
@@ -2833,15 +3155,19 @@ pub(super) fn handle_input(world: &mut World) {
                     ui.active_modal = Some(SettingsModal::DisplayRevertConfirm { selected });
                     match modal_btn_choice(selected, 1) {
                         Some(0) => {
-                            if let Err(err) = settings.confirm_display_changes() {
-                                settings.status_notice = Some(format!("Save failed: {err}"));
-                            }
-                            close_modal = true;
-                            if let Some(ref mut a) = audio {
-                                a.push(AudioCue::UiConfirm);
+                            if settings.confirm_display_changes().is_ok() {
+                                close_modal = true;
+                                if ui.exit_after_display_confirm {
+                                    ui.exit_after_display_confirm = false;
+                                    exit_to_main = true;
+                                }
+                                if let Some(ref mut a) = audio {
+                                    a.push(AudioCue::UiConfirm);
+                                }
                             }
                         }
                         Some(1) => {
+                            ui.exit_after_display_confirm = false;
                             settings.revert_display_changes();
                             close_modal = true;
                             if let Some(ref mut a) = audio {
@@ -2852,7 +3178,9 @@ pub(super) fn handle_input(world: &mut World) {
                     }
                 }
                 SettingsModal::ConfirmResetTab { mut selected } => {
-                    if keyboard.just_pressed(KeyCode::ArrowLeft)
+                    if let Some(fidx) = modal_acc_focus.filter(|&i| i < 2) {
+                        selected = fidx;
+                    } else if keyboard.just_pressed(KeyCode::ArrowLeft)
                         || keyboard.just_pressed(KeyCode::ArrowRight)
                         || gp_dpad_x != 0
                     {
@@ -2875,7 +3203,9 @@ pub(super) fn handle_input(world: &mut World) {
                     }
                 }
                 SettingsModal::ConfirmResetAll { mut selected } => {
-                    if keyboard.just_pressed(KeyCode::ArrowLeft)
+                    if let Some(fidx) = modal_acc_focus.filter(|&i| i < 2) {
+                        selected = fidx;
+                    } else if keyboard.just_pressed(KeyCode::ArrowLeft)
                         || keyboard.just_pressed(KeyCode::ArrowRight)
                         || gp_dpad_x != 0
                     {
@@ -2907,11 +3237,122 @@ pub(super) fn handle_input(world: &mut World) {
             }
             if close_modal {
                 ui.active_modal = None;
+                ui.capture_back_pending = false;
+                ui.capture_back_hold_secs = 0.0;
                 ui.release_gate = true;
             }
         } else {
-            // 1. AccessKit clicks/increments
-            for &(target, req_action) in &acc_reqs {
+            // Handle slider mouse drag (only when no modal is open)
+            if let Some(idx) = slider_pressed_row {
+                if let Some(&id) = current_rows.get(idx) {
+                    ui.dragging_slider = Some(id);
+                    ui.selected_row = idx;
+                    ui.focus_zone = FocusZone::Rows;
+                }
+            }
+            if !left_down {
+                ui.dragging_slider = None;
+            } else if let (Some(drag_id), Some(cur)) = (ui.dragging_slider, cursor) {
+                if let Some(pos) = current_rows.iter().position(|r| *r == drag_id) {
+                    if let Some((_, cnode, ctf)) = slider_tracks.iter().find(|t| t.0 == pos) {
+                        let size_x = cnode.size().x.max(1.0);
+                        let left_x = ctf.translation.x - size_x * 0.5;
+                        let t = (((cur.x - viewport_origin_x) - left_x) / size_x).clamp(0.0, 1.0);
+                        apply_slider_fraction(&mut settings.draft, drag_id, t);
+                        if let Some(ref mut a) = audio {
+                            if left_pressed {
+                                a.push(AudioCue::UiClick);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Apply scroll wheel
+            if wheel_lines.abs() > 0.1 {
+                let max_scroll = ((current_rows.len() as f32) * ROW_STRIDE_PX - 220.0).max(0.0);
+                ui.scroll_y = (ui.scroll_y - wheel_lines).clamp(0.0, max_scroll);
+            }
+
+            // 1. AccessKit navigation, scrolling, direct SetValue, and activations
+            for &(target, req_action, ref req_data) in &acc_reqs {
+                if acc_viewport_id == Some(target)
+                    && matches!(
+                        req_action,
+                        AccessibleAction::ScrollUp | AccessibleAction::ScrollDown
+                    )
+                {
+                    let max_scroll = ((current_rows.len() as f32) * ROW_STRIDE_PX - 220.0).max(0.0);
+                    let delta = if req_action == AccessibleAction::ScrollUp {
+                        -ROW_STRIDE_PX * 3.0
+                    } else {
+                        ROW_STRIDE_PX * 3.0
+                    };
+                    ui.scroll_y = (ui.scroll_y + delta).clamp(0.0, max_scroll);
+                    continue;
+                }
+                if req_action == AccessibleAction::Focus {
+                    if let Some(&(_, tab)) = acc_tab_map.iter().find(|&&(e, _)| e == target) {
+                        ui.select_tab(tab);
+                    } else if let Some(&(_, idx, _)) =
+                        acc_step_map.iter().find(|&&(e, _, _)| e == target)
+                    {
+                        if idx < current_rows.len() {
+                            ui.selected_row = idx;
+                            ui.focus_zone = FocusZone::Rows;
+                        }
+                    } else if let Some(&(_, idx)) =
+                        acc_slider_map.iter().find(|&&(e, _)| e == target)
+                    {
+                        if idx < current_rows.len() {
+                            ui.selected_row = idx;
+                            ui.focus_zone = FocusZone::Rows;
+                        }
+                    } else if let Some(&(_, idx)) = acc_mute_map.iter().find(|&&(e, _)| e == target)
+                    {
+                        if idx < current_rows.len() {
+                            ui.selected_row = idx;
+                            ui.focus_zone = FocusZone::Rows;
+                        }
+                    } else if let Some(&(_, idx, slot)) =
+                        acc_bind_map.iter().find(|&&(e, _, _)| e == target)
+                    {
+                        if idx < current_rows.len() {
+                            ui.selected_row = idx;
+                            ui.sub_slot = slot;
+                            ui.focus_zone = FocusZone::Rows;
+                        }
+                    } else if let Some(&(_, _, fidx)) =
+                        acc_footer_map.iter().find(|&&(e, _, _)| e == target)
+                    {
+                        ui.selected_footer = fidx;
+                        ui.focus_zone = FocusZone::Footer;
+                    }
+                    continue;
+                }
+                if req_action == AccessibleAction::SetValue {
+                    if let Some(&(_, idx)) = acc_slider_map.iter().find(|&&(e, _)| e == target) {
+                        if let Some(&id) = current_rows.get(idx) {
+                            if let Some(accesskit::ActionData::NumericValue(v)) = req_data {
+                                apply_slider_numeric_value(&mut settings.draft, id, *v);
+                                ui.selected_row = idx;
+                                ui.focus_zone = FocusZone::Rows;
+                                if let Some(ref mut a) = audio {
+                                    a.push(AudioCue::UiClick);
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if !matches!(
+                    req_action,
+                    AccessibleAction::Click
+                        | AccessibleAction::Increment
+                        | AccessibleAction::Decrement
+                ) {
+                    continue;
+                }
                 if let Some(&(_, tab)) = acc_tab_map.iter().find(|&&(e, _)| e == target) {
                     ui.select_tab(tab);
                     if let Some(ref mut a) = audio {
@@ -2930,6 +3371,7 @@ pub(super) fn handle_input(world: &mut World) {
                         };
                         adjust_setting(&mut settings, &mut ui, id, adj, &mut audio);
                         ui.selected_row = idx;
+                        ui.focus_zone = FocusZone::Rows;
                     }
                 } else if let Some(&(_, idx)) = acc_slider_map.iter().find(|&&(e, _)| e == target) {
                     if let Some(&id) = current_rows.get(idx) {
@@ -2940,10 +3382,16 @@ pub(super) fn handle_input(world: &mut World) {
                         };
                         adjust_setting(&mut settings, &mut ui, id, adj, &mut audio);
                         ui.selected_row = idx;
+                        ui.focus_zone = FocusZone::Rows;
                     }
                 } else if let Some(&(_, idx)) = acc_mute_map.iter().find(|&&(e, _)| e == target) {
                     if let Some(&id) = current_rows.get(idx) {
+                        ui.selected_row = idx;
+                        ui.focus_zone = FocusZone::Rows;
                         toggle_audio_bus_mute(&mut settings.draft, id);
+                        if let Some(ref mut a) = audio {
+                            a.push(AudioCue::UiToggle);
+                        }
                     }
                 } else if let Some(&(_, idx, slot)) =
                     acc_bind_map.iter().find(|&&(e, _, _)| e == target)
@@ -2951,12 +3399,14 @@ pub(super) fn handle_input(world: &mut World) {
                     if let Some(&id) = current_rows.get(idx) {
                         ui.selected_row = idx;
                         ui.sub_slot = slot;
+                        ui.focus_zone = FocusZone::Rows;
                         adjust_setting(&mut settings, &mut ui, id, 1, &mut audio);
                     }
                 } else if let Some(&(_, fact, fidx)) =
                     acc_footer_map.iter().find(|&&(e, _, _)| e == target)
                 {
                     ui.selected_footer = fidx;
+                    ui.focus_zone = FocusZone::Footer;
                     trigger_footer(fact, &mut settings, &mut ui, &mut audio, &mut exit_to_main);
                 }
             }
@@ -3064,6 +3514,8 @@ pub(super) fn handle_input(world: &mut World) {
 
                 match ui.focus_zone {
                     FocusZone::Rows => {
+                        let prev_row = ui.selected_row;
+                        let prev_zone = ui.focus_zone;
                         if down {
                             if ui.selected_row + 1 >= row_count {
                                 ui.focus_zone = FocusZone::Footer;
@@ -3090,49 +3542,84 @@ pub(super) fn handle_input(world: &mut World) {
                             if left || right {
                                 let dir = if right { 1 } else { -1 };
                                 match m.kind {
-                                    ControlKind::Keybind | ControlKind::GamepadBind => {
-                                        let slots = if matches!(m.kind, ControlKind::Keybind) {
-                                            3
-                                        } else {
-                                            2
-                                        };
+                                    ControlKind::Keybind => {
                                         ui.sub_slot = if dir > 0 {
-                                            (ui.sub_slot + 1) % slots
+                                            (ui.sub_slot + 1) % 3
                                         } else {
-                                            (ui.sub_slot + slots - 1) % slots
+                                            (ui.sub_slot + 2) % 3
                                         };
+                                    }
+                                    ControlKind::GamepadBind => {
+                                        ui.sub_slot = if ui.sub_slot == 2 { 0 } else { 2 };
                                     }
                                     _ => {
                                         adjust_setting(&mut settings, &mut ui, id, dir, &mut audio)
                                     }
                                 }
                             } else if enter_fresh || gp_confirm {
-                                adjust_setting(&mut settings, &mut ui, id, 1, &mut audio);
+                                if matches!(m.kind, ControlKind::AudioBus) {
+                                    toggle_audio_bus_mute(&mut settings.draft, id);
+                                    if let Some(ref mut a) = audio {
+                                        a.push(AudioCue::UiToggle);
+                                    }
+                                } else {
+                                    adjust_setting(&mut settings, &mut ui, id, 1, &mut audio);
+                                }
                             } else if matches!(m.kind, ControlKind::AudioBus)
                                 && keyboard.just_pressed(KeyCode::KeyM)
                             {
                                 toggle_audio_bus_mute(&mut settings.draft, id);
-                            } else if matches!(m.kind, ControlKind::Keybind)
-                                && (keyboard.just_pressed(KeyCode::Delete)
-                                    || keyboard.just_pressed(KeyCode::Backspace))
+                                if let Some(ref mut a) = audio {
+                                    a.push(AudioCue::UiToggle);
+                                }
+                            } else if matches!(
+                                m.kind,
+                                ControlKind::Keybind | ControlKind::GamepadBind
+                            ) && (keyboard.just_pressed(KeyCode::Delete)
+                                || keyboard.just_pressed(KeyCode::Backspace))
                             {
-                                if let SettingId::Keybind(act) = id {
-                                    let slot = if ui.sub_slot == 1 {
-                                        BindingSlotIndex::Secondary
-                                    } else {
-                                        BindingSlotIndex::Primary
-                                    };
-                                    settings.draft.kbm.clear_key(act, slot);
+                                match id {
+                                    SettingId::Keybind(act) => {
+                                        if ui.sub_slot == 2 {
+                                            settings
+                                                .draft
+                                                .kbm
+                                                .clear_key(act, BindingSlotIndex::Primary);
+                                            settings
+                                                .draft
+                                                .kbm
+                                                .clear_key(act, BindingSlotIndex::Secondary);
+                                            ui.last_conflict_notice =
+                                                Some(format!("Cleared {} binds", m.title));
+                                        } else {
+                                            let slot = if ui.sub_slot == 1 {
+                                                BindingSlotIndex::Secondary
+                                            } else {
+                                                BindingSlotIndex::Primary
+                                            };
+                                            settings.draft.kbm.clear_key(act, slot);
+                                        }
+                                    }
+                                    SettingId::PadBind(act) => {
+                                        settings.draft.controller.clear_button(act);
+                                        ui.last_conflict_notice =
+                                            Some(format!("Cleared {}", m.title));
+                                    }
+                                    _ => {}
                                 }
                             }
                         }
-                        // Auto-keep focused row scrolled into visible viewport
-                        let row_top = ui.selected_row as f32 * ROW_STRIDE_PX;
-                        let view_h = (ui.last_panel_size.y - 170.0).max(80.0);
-                        if row_top < ui.scroll_y {
-                            ui.scroll_y = row_top;
-                        } else if row_top + ROW_STRIDE_PX > ui.scroll_y + view_h {
-                            ui.scroll_y = (row_top + ROW_STRIDE_PX - view_h).max(0.0);
+                        // Auto-keep focused row scrolled into visible viewport only when selection changes
+                        if ui.focus_zone == FocusZone::Rows
+                            && (ui.selected_row != prev_row || prev_zone != FocusZone::Rows)
+                        {
+                            let row_top = ui.selected_row as f32 * ROW_STRIDE_PX;
+                            let view_h = (ui.last_panel_size.y - 170.0).max(80.0);
+                            if row_top < ui.scroll_y {
+                                ui.scroll_y = row_top;
+                            } else if row_top + ROW_STRIDE_PX > ui.scroll_y + view_h {
+                                ui.scroll_y = (row_top + ROW_STRIDE_PX - view_h).max(0.0);
+                            }
                         }
                     }
                     FocusZone::Footer => {
@@ -3170,10 +3657,11 @@ pub(super) fn handle_input(world: &mut World) {
         if ui.release_gate && !left_down && keyboard.get_pressed().next().is_none() {
             ui.release_gate = false;
         }
-        let back_acc = acc_reqs.iter().any(|&(target, _)| {
-            acc_footer_map
-                .iter()
-                .any(|&(e, fact, _)| e == target && fact == FooterAction::Back)
+        let back_acc = acc_reqs.iter().any(|&(target, action, _)| {
+            action == AccessibleAction::Click
+                && acc_footer_map
+                    .iter()
+                    .any(|&(e, fact, _)| e == target && fact == FooterAction::Back)
         });
         let back_click = footer_click.is_some_and(|(fact, _)| fact == FooterAction::Back);
         if back_acc
@@ -3233,9 +3721,7 @@ fn trigger_footer(
                     a.push(AudioCue::SaveChime);
                 }
             }
-            Err(err) => {
-                settings.status_notice = Some(format!("Save failed: {err}"));
-            }
+            Err(_) => {}
         },
         FooterAction::ResetTab => {
             ui.active_modal = Some(SettingsModal::ConfirmResetTab { selected: 0 });
@@ -3322,7 +3808,7 @@ fn modal_view(
         SettingsModal::CaptureGamepad { action } => (
             "Press Controller Button",
             format!(
-                "Rebinding {}.\nPress Del/Backspace to clear, or click Cancel.",
+                "Rebinding {}.\nHold Back to cancel, press Del/Backspace to clear, or click Cancel.",
                 action.label()
             ),
             [Some("Cancel"), None, None],
@@ -3356,9 +3842,10 @@ pub(super) fn sync_and_adapt(world: &mut World, viewport: Vec2) {
 
     // 1. AccessKit visibility across Settings tree only
     let modal_active = menu_open_settings && ui.active_modal.is_some();
-    let modal_labels = ui.active_modal.map_or([None; 3], |m| {
-        modal_view(m, ui.tab, settings_opt.as_ref()).2
-    });
+    let modal_info = ui
+        .active_modal
+        .map(|m| modal_view(m, ui.tab, settings_opt.as_ref()));
+    let modal_labels = modal_info.as_ref().map_or([None; 3], |info| info.2);
     let rows = rows_for_tab(ui.tab);
     for (
         mut node,
@@ -3369,6 +3856,7 @@ pub(super) fn sync_and_adapt(world: &mut World, viewport: Vec2) {
         mute_opt,
         bind_opt,
         modal_node_opt,
+        modal_box_opt,
         modal_btn_opt,
     ) in world
         .query_filtered::<(
@@ -3380,6 +3868,7 @@ pub(super) fn sync_and_adapt(world: &mut World, viewport: Vec2) {
             Option<&SettingsRowMuteBtn>,
             Option<&SettingsRowBindBtn>,
             Option<&SettingsModalNode>,
+            Option<&SettingsModalBox>,
             Option<&SettingsModalBtn>,
         ), With<SettingsAccessNode>>()
         .iter_mut(world)
@@ -3388,7 +3877,20 @@ pub(super) fn sync_and_adapt(world: &mut World, viewport: Vec2) {
             node.set_hidden();
             continue;
         }
-        if modal_node_opt.is_some() && !modal_active {
+        if modal_active {
+            if modal_node_opt.is_none() {
+                node.set_hidden();
+                continue;
+            }
+            if modal_box_opt.is_some() {
+                node.clear_hidden();
+                if let Some((ref title, ref body, _, _)) = modal_info {
+                    node.set_label(*title);
+                    node.set_description(body.clone());
+                }
+                continue;
+            }
+        } else if modal_node_opt.is_some() {
             node.set_hidden();
             continue;
         }
@@ -3440,6 +3942,15 @@ pub(super) fn sync_and_adapt(world: &mut World, viewport: Vec2) {
                     continue;
                 }
                 node.set_label(m.title);
+                if let Some((val, min, max, step)) = slider_numeric_spec(active_settings, sid) {
+                    node.set_min_numeric_value(min);
+                    node.set_max_numeric_value(max);
+                    node.set_numeric_value(val);
+                    node.set_numeric_value_step(step);
+                }
+                if let Some(ref ps) = settings_opt {
+                    node.set_value(value_label(ps, sid));
+                }
             } else if mute_opt.is_some() {
                 if !matches!(m.kind, ControlKind::AudioBus) {
                     node.set_hidden();
@@ -3447,7 +3958,7 @@ pub(super) fn sync_and_adapt(world: &mut World, viewport: Vec2) {
                 }
                 node.set_label(format!("Mute {}", m.title));
                 if let Some(muted) = audio_bus_muted(active_settings, sid) {
-                    node.set_toggled(if muted { Toggled::False } else { Toggled::True });
+                    node.set_toggled(if muted { Toggled::True } else { Toggled::False });
                 }
             } else if let Some(bb) = bind_opt {
                 let show = match m.kind {
@@ -3591,9 +4102,12 @@ pub(super) fn sync_and_adapt(world: &mut World, viewport: Vec2) {
     }
 
     // 4. Status / recovery / restart / conflict banner
-    let banner_msg = ui
-        .last_conflict_notice
-        .clone()
+    let save_err = settings_opt
+        .as_ref()
+        .and_then(|s| s.save_error_notice.clone());
+    let is_save_err = save_err.is_some();
+    let banner_msg = save_err
+        .or_else(|| ui.last_conflict_notice.clone())
         .or_else(|| {
             settings_opt
                 .as_ref()
@@ -3609,8 +4123,8 @@ pub(super) fn sync_and_adapt(world: &mut World, viewport: Vec2) {
                     })
             })
         });
-    for (mut node, mut txt) in world
-        .query_filtered::<(&mut Node, &mut Text), With<SettingsBannerText>>()
+    for (mut node, mut txt, mut color) in world
+        .query_filtered::<(&mut Node, &mut Text, &mut TextColor), With<SettingsBannerText>>()
         .iter_mut(world)
     {
         if let Some(ref msg) = banner_msg {
@@ -3618,6 +4132,11 @@ pub(super) fn sync_and_adapt(world: &mut World, viewport: Vec2) {
             if txt.0 != *msg {
                 txt.0 = msg.clone();
             }
+            color.0 = if is_save_err {
+                Color::srgb(0.96, 0.45, 0.40)
+            } else {
+                Color::srgb(0.96, 0.80, 0.42)
+            };
         } else {
             node.display = Display::None;
         }
@@ -4038,15 +4557,27 @@ pub(super) fn sync_and_adapt(world: &mut World, viewport: Vec2) {
         .iter_mut(world)
     {
         let next = if active_pad {
-            let a = crate::player_settings::BindableGamepadButton::South.label_for(prompt_style);
-            let b = crate::player_settings::BindableGamepadButton::East.label_for(prompt_style);
+            let confirm = active_settings
+                .controller
+                .button_for(GamepadAction::Confirm)
+                .map_or_else(
+                    || crate::player_settings::BindableGamepadButton::South.label_for(prompt_style),
+                    |b| b.label_for(prompt_style),
+                );
+            let back = active_settings
+                .controller
+                .button_for(GamepadAction::Back)
+                .map_or_else(
+                    || crate::player_settings::BindableGamepadButton::East.label_for(prompt_style),
+                    |b| b.label_for(prompt_style),
+                );
             let x = crate::player_settings::BindableGamepadButton::West.label_for(prompt_style);
             let y = crate::player_settings::BindableGamepadButton::North.label_for(prompt_style);
             let lb =
                 crate::player_settings::BindableGamepadButton::LeftBumper.label_for(prompt_style);
             let rb =
                 crate::player_settings::BindableGamepadButton::RightBumper.label_for(prompt_style);
-            format!("{lb}/{rb} Tabs | {a} Select | {x} Apply | {y} Reset Tab | {b} Back")
+            format!("{lb}/{rb} Tabs | {confirm} Select | {x} Apply | {y} Reset Tab | {back} Back")
         } else if tiny {
             "Q/E Tabs | Enter Act | Esc Back".to_string()
         } else {
@@ -4178,15 +4709,57 @@ pub(super) fn sync_and_adapt(world: &mut World, viewport: Vec2) {
             }
         }
     }
-}
 
-#[cfg(test)]
-pub(super) fn back_footer_entity(world: &mut World) -> Entity {
-    world
-        .query::<(Entity, &SettingsFooterBtn)>()
-        .iter(world)
-        .find_map(|(e, f)| (f.0 == FooterAction::Back).then_some(e))
-        .expect("Settings Back footer button missing")
+    let focus_target = if modal_active {
+        let modal_selected = modal_info.as_ref().map_or(0, |info| info.3);
+        world
+            .query::<(Entity, &SettingsModalBtn)>()
+            .iter(world)
+            .find_map(|(e, b)| (b.0 == modal_selected).then_some(e))
+            .or_else(|| {
+                world
+                    .query_filtered::<Entity, With<SettingsModalBox>>()
+                    .iter(world)
+                    .next()
+            })
+    } else if ui.focus_zone == FocusZone::Footer {
+        world
+            .query::<(Entity, &SettingsFooterBtn)>()
+            .iter(world)
+            .find_map(|(e, f)| (f.1 == ui.selected_footer).then_some(e))
+    } else {
+        match rows.get(ui.selected_row).map(|&sid| meta(sid).kind) {
+            Some(ControlKind::Keybind) => world
+                .query::<(Entity, &SettingsRowBindBtn)>()
+                .iter(world)
+                .find_map(|(e, b)| {
+                    (b.index == ui.selected_row && b.slot == ui.sub_slot).then_some(e)
+                }),
+            Some(ControlKind::GamepadBind) => {
+                let target_slot = if ui.sub_slot == 2 { 2 } else { 0 };
+                world
+                    .query::<(Entity, &SettingsRowBindBtn)>()
+                    .iter(world)
+                    .find_map(|(e, b)| {
+                        (b.index == ui.selected_row && b.slot == target_slot).then_some(e)
+                    })
+            }
+            Some(ControlKind::Slider | ControlKind::AudioBus) => world
+                .query::<(Entity, &SettingsSliderTrack)>()
+                .iter(world)
+                .find_map(|(e, s)| (s.0 == ui.selected_row).then_some(e)),
+            Some(ControlKind::Stepper | ControlKind::Toggle | ControlKind::Action) => world
+                .query::<(Entity, &SettingsRowStepBtn)>()
+                .iter(world)
+                .find_map(|(e, s)| (s.index == ui.selected_row && s.dir == 0).then_some(e)),
+            None => None,
+        }
+    };
+    world.init_resource::<InputFocus>();
+    let mut input_focus = world.resource_mut::<InputFocus>();
+    if input_focus.0 != focus_target {
+        input_focus.0 = focus_target;
+    }
 }
 
 #[cfg(test)]
@@ -4232,10 +4805,12 @@ mod tests {
             launch_profile: ProductionFrontendProfileId::MinSpecComfort1080p,
             recovery_notice: None,
             status_notice: None,
+            save_error_notice: None,
             pending_display_revert: None,
             restart_required_pending: false,
             active_input: ActiveInputKind::KeyboardMouse,
             detected_vendor_style: ControllerPromptStyle::Xbox,
+            vendor_detected: false,
             monitors: vec![DetectedMonitorInfo {
                 entity: Entity::PLACEHOLDER,
                 name: "Primary Test Monitor".to_string(),
@@ -5215,6 +5790,438 @@ mod tests {
             .get::<AccessibilityNode>(external)
             .unwrap()
             .is_hidden());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn accesskit_focus_slider_set_value_and_input_focus_parity() {
+        let dir = temp_dir("a11y_parity");
+        let mut app = settings_test_app(&dir);
+        step_settings_ui(&mut app);
+
+        let before_mode = app
+            .world()
+            .resource::<PlayerSettingsState>()
+            .draft
+            .display
+            .display_mode;
+
+        // Focus on Back footer button moves focus_zone to Footer without exiting Settings.
+        let back_footer = app
+            .world_mut()
+            .query::<(Entity, &SettingsFooterBtn)>()
+            .iter(app.world())
+            .find_map(|(e, f)| (f.0 == FooterAction::Back).then_some((e, f.1)))
+            .unwrap();
+        app.world_mut()
+            .resource_mut::<Messages<ActionRequest>>()
+            .write(ActionRequest(accesskit::ActionRequest {
+                action: AccessibleAction::Focus,
+                target: accesskit::NodeId(back_footer.0.to_bits()),
+                data: None,
+            }));
+        step_settings_ui(&mut app);
+        assert_eq!(app.world().resource::<MenuState>().screen, Screen::Settings);
+        assert_eq!(
+            app.world().resource::<SettingsUiState>().focus_zone,
+            FocusZone::Footer
+        );
+        assert_eq!(
+            app.world().resource::<SettingsUiState>().selected_footer,
+            back_footer.1
+        );
+        assert_eq!(app.world().resource::<InputFocus>().0, Some(back_footer.0));
+
+        // Focus on DisplayMode step button returns focus to Rows without mutating DisplayMode.
+        let disp_btn = app
+            .world_mut()
+            .query::<(Entity, &SettingsRowStepBtn)>()
+            .iter(app.world())
+            .find_map(|(e, b)| (b.index == 0 && b.dir == 0).then_some(e))
+            .unwrap();
+        app.world_mut()
+            .resource_mut::<Messages<ActionRequest>>()
+            .write(ActionRequest(accesskit::ActionRequest {
+                action: AccessibleAction::Focus,
+                target: accesskit::NodeId(disp_btn.to_bits()),
+                data: None,
+            }));
+        step_settings_ui(&mut app);
+        assert_eq!(
+            app.world().resource::<SettingsUiState>().focus_zone,
+            FocusZone::Rows
+        );
+        assert_eq!(
+            app.world()
+                .resource::<PlayerSettingsState>()
+                .draft
+                .display
+                .display_mode,
+            before_mode
+        );
+        assert_eq!(app.world().resource::<InputFocus>().0, Some(disp_btn));
+
+        // Slider exposes numeric AccessKit spec and responds to SetValue.
+        let bright_idx = rows_for_tab(SettingsTab::Display)
+            .iter()
+            .position(|id| *id == SettingId::Brightness)
+            .unwrap();
+        let slider_ent = app
+            .world_mut()
+            .query::<(Entity, &SettingsSliderTrack)>()
+            .iter(app.world())
+            .find_map(|(e, s)| (s.0 == bright_idx).then_some(e))
+            .unwrap();
+        let node = app.world().get::<AccessibilityNode>(slider_ent).unwrap();
+        assert_eq!(node.min_numeric_value(), Some(0.0));
+        assert_eq!(node.max_numeric_value(), Some(100.0));
+        assert_eq!(node.numeric_value_step(), Some(1.0));
+        assert_eq!(node.numeric_value(), Some(50.0));
+
+        app.world_mut()
+            .resource_mut::<Messages<ActionRequest>>()
+            .write(ActionRequest(accesskit::ActionRequest {
+                action: AccessibleAction::SetValue,
+                target: accesskit::NodeId(slider_ent.to_bits()),
+                data: Some(accesskit::ActionData::NumericValue(75.0)),
+            }));
+        step_settings_ui(&mut app);
+        assert_eq!(
+            app.world()
+                .resource::<PlayerSettingsState>()
+                .draft
+                .display
+                .brightness_percent,
+            75
+        );
+        assert_eq!(
+            app.world()
+                .get::<AccessibilityNode>(slider_ent)
+                .unwrap()
+                .numeric_value(),
+            Some(75.0)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audio_mute_toggled_state_and_gamepad_bind_clear_and_fps_300_step() {
+        let dir = temp_dir("audio_fps_gp");
+        let mut app = settings_test_app(&dir);
+        app.world_mut()
+            .resource_mut::<SettingsUiState>()
+            .select_tab(SettingsTab::Audio);
+        step_settings_ui(&mut app);
+
+        let master_vol_before = app
+            .world()
+            .resource::<PlayerSettingsState>()
+            .draft
+            .audio
+            .master_volume;
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::Enter);
+        step_settings_ui(&mut app);
+        assert!(
+            app.world()
+                .resource::<PlayerSettingsState>()
+                .draft
+                .audio
+                .master_muted
+        );
+        assert_eq!(
+            app.world()
+                .resource::<PlayerSettingsState>()
+                .draft
+                .audio
+                .master_volume,
+            master_vol_before
+        );
+        let mute_btn = app
+            .world_mut()
+            .query::<(Entity, &SettingsRowMuteBtn)>()
+            .iter(app.world())
+            .find_map(|(e, m)| (m.0 == 0).then_some(e))
+            .unwrap();
+        assert_eq!(
+            app.world()
+                .get::<AccessibilityNode>(mute_btn)
+                .unwrap()
+                .toggled(),
+            Some(Toggled::True)
+        );
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .reset_all();
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::Enter);
+        step_settings_ui(&mut app);
+        assert!(
+            !app.world()
+                .resource::<PlayerSettingsState>()
+                .draft
+                .audio
+                .master_muted
+        );
+        assert_eq!(
+            app.world()
+                .get::<AccessibilityNode>(mute_btn)
+                .unwrap()
+                .toggled(),
+            Some(Toggled::False)
+        );
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .reset_all();
+
+        // GamepadBind row cycles ArrowRight -> Clr (sub_slot == 2) and Delete clears binding.
+        let pad_rows = rows_for_tab(SettingsTab::Controller);
+        let confirm_idx = pad_rows
+            .iter()
+            .position(|id| *id == SettingId::PadBind(GamepadAction::Confirm))
+            .unwrap();
+        {
+            let mut ui = app.world_mut().resource_mut::<SettingsUiState>();
+            ui.select_tab(SettingsTab::Controller);
+            ui.selected_row = confirm_idx;
+        }
+        step_settings_ui(&mut app);
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::ArrowRight);
+        step_settings_ui(&mut app);
+        assert_eq!(app.world().resource::<SettingsUiState>().sub_slot, 2);
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .reset_all();
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::Delete);
+        step_settings_ui(&mut app);
+        assert_eq!(
+            app.world()
+                .resource::<PlayerSettingsState>()
+                .draft
+                .controller
+                .button_for(GamepadAction::Confirm),
+            None
+        );
+
+        // GameplayFpsLimit includes 300 FPS and steps cleanly from custom values like 75.
+        let mut ps = app.world_mut().resource_mut::<PlayerSettingsState>();
+        let mut ui_dummy = SettingsUiState::default();
+        ps.draft.display.gameplay_fps_limit = FpsLimit::Fixed(240);
+        adjust_setting(
+            &mut ps,
+            &mut ui_dummy,
+            SettingId::GameplayFpsLimit,
+            1,
+            &mut None,
+        );
+        assert_eq!(ps.draft.display.gameplay_fps_limit, FpsLimit::Fixed(300));
+        ps.draft.display.gameplay_fps_limit = FpsLimit::Fixed(75);
+        adjust_setting(
+            &mut ps,
+            &mut ui_dummy,
+            SettingId::GameplayFpsLimit,
+            1,
+            &mut None,
+        );
+        assert_eq!(ps.draft.display.gameplay_fps_limit, FpsLimit::Fixed(90));
+        ps.draft.display.gameplay_fps_limit = FpsLimit::Fixed(75);
+        adjust_setting(
+            &mut ps,
+            &mut ui_dummy,
+            SettingId::GameplayFpsLimit,
+            -1,
+            &mut None,
+        );
+        assert_eq!(ps.draft.display.gameplay_fps_limit, FpsLimit::Fixed(60));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn capture_gamepad_back_hold_cancels_tap_rebinds_and_wheel_scroll_persists() {
+        let dir = temp_dir("gp_hold_scroll");
+        let mut app = settings_test_app(&dir);
+        let pad_id = app.world_mut().spawn(Gamepad::default()).id();
+        let before_pet = app
+            .world()
+            .resource::<PlayerSettingsState>()
+            .draft
+            .controller
+            .button_for(GamepadAction::QuickPet);
+
+        // Holding Back (East) for >= 0.45s cancels without overwriting QuickPet.
+        app.world_mut()
+            .resource_mut::<SettingsUiState>()
+            .active_modal = Some(SettingsModal::CaptureGamepad {
+            action: GamepadAction::QuickPet,
+        });
+        {
+            let mut pad = app.world_mut().get_mut::<Gamepad>(pad_id).unwrap();
+            pad.digital_mut().press(GamepadButton::East);
+        }
+        step_settings_ui(&mut app);
+        assert!(app
+            .world()
+            .resource::<SettingsUiState>()
+            .active_modal
+            .is_some());
+        for _ in 0..2 {
+            app.world_mut()
+                .get_mut::<Gamepad>(pad_id)
+                .unwrap()
+                .digital_mut()
+                .clear_just_pressed(GamepadButton::East);
+            app.world_mut()
+                .resource_mut::<Time>()
+                .advance_by(std::time::Duration::from_secs_f32(0.25));
+            step_settings_ui(&mut app);
+        }
+        assert!(app
+            .world()
+            .resource::<SettingsUiState>()
+            .active_modal
+            .is_none());
+        assert_eq!(
+            app.world()
+                .resource::<PlayerSettingsState>()
+                .draft
+                .controller
+                .button_for(GamepadAction::QuickPet),
+            before_pet
+        );
+        app.world_mut()
+            .get_mut::<Gamepad>(pad_id)
+            .unwrap()
+            .digital_mut()
+            .reset_all();
+        app.world_mut()
+            .resource_mut::<SettingsUiState>()
+            .release_gate = false;
+
+        // Short tap of Back (East) rebinds QuickPet -> East on release.
+        app.world_mut()
+            .resource_mut::<SettingsUiState>()
+            .active_modal = Some(SettingsModal::CaptureGamepad {
+            action: GamepadAction::QuickPet,
+        });
+        app.world_mut()
+            .get_mut::<Gamepad>(pad_id)
+            .unwrap()
+            .digital_mut()
+            .press(GamepadButton::East);
+        step_settings_ui(&mut app);
+        app.world_mut()
+            .get_mut::<Gamepad>(pad_id)
+            .unwrap()
+            .digital_mut()
+            .reset_all();
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_secs_f32(0.05));
+        step_settings_ui(&mut app);
+        assert!(app
+            .world()
+            .resource::<SettingsUiState>()
+            .active_modal
+            .is_none());
+        assert_eq!(
+            app.world()
+                .resource::<PlayerSettingsState>()
+                .draft
+                .controller
+                .button_for(GamepadAction::QuickPet),
+            Some(BindableGamepadButton::East)
+        );
+        app.world_mut()
+            .resource_mut::<SettingsUiState>()
+            .release_gate = false;
+
+        // Wheel scroll updates scroll_y and stays put on idle frame (no snap-back).
+        app.world_mut()
+            .resource_mut::<SettingsUiState>()
+            .select_tab(SettingsTab::Graphics);
+        app.world_mut()
+            .resource_mut::<Messages<MouseWheel>>()
+            .write(MouseWheel {
+                unit: bevy::input::mouse::MouseScrollUnit::Line,
+                x: 0.0,
+                y: -3.0,
+                window: Entity::PLACEHOLDER,
+            });
+        step_settings_ui(&mut app);
+        let scrolled = app.world().resource::<SettingsUiState>().scroll_y;
+        assert!(scrolled > 0.0);
+        app.world_mut()
+            .resource_mut::<Messages<MouseWheel>>()
+            .clear();
+        step_settings_ui(&mut app);
+        assert_eq!(app.world().resource::<SettingsUiState>().scroll_y, scrolled);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn modal_hides_background_access_nodes_and_unsaved_keep_exits() {
+        let dir = temp_dir("modal_a11y_exit");
+        let mut app = settings_test_app(&dir);
+        step_settings_ui(&mut app);
+
+        // Dirty a display setting and press Esc -> opens UnsavedChanges modal.
+        app.world_mut()
+            .resource_mut::<PlayerSettingsState>()
+            .draft
+            .display
+            .resolution = (2560, 1440);
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::Escape);
+        step_settings_ui(&mut app);
+        assert!(matches!(
+            app.world().resource::<SettingsUiState>().active_modal,
+            Some(SettingsModal::UnsavedChanges { selected: 0 })
+        ));
+
+        // Background controls (tabs / rows / footer) must be hidden while modal is open.
+        for (node, modal_node) in app
+            .world_mut()
+            .query_filtered::<(&AccessibilityNode, Option<&SettingsModalNode>), With<SettingsAccessNode>>(
+            )
+            .iter(app.world())
+        {
+            if modal_node.is_none() {
+                assert!(node.is_hidden());
+            }
+        }
+
+        // Apply Changes -> enters DisplayRevertConfirm, then Keep Changes exits back to Main.
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .reset_all();
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::Enter);
+        step_settings_ui(&mut app);
+        assert!(matches!(
+            app.world().resource::<SettingsUiState>().active_modal,
+            Some(SettingsModal::DisplayRevertConfirm { .. })
+        ));
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .reset_all();
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::Enter);
+        step_settings_ui(&mut app);
+        assert_eq!(app.world().resource::<MenuState>().screen, Screen::Main);
+        assert!(app
+            .world()
+            .resource::<PlayerSettingsState>()
+            .pending_display_revert
+            .is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

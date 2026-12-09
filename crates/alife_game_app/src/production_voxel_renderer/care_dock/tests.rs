@@ -2,9 +2,16 @@
 use super::*;
 use alife_core::{BrainCapacityClass, CreatureGenome, FoundationGeneticIdentity};
 use alife_world::{HeadlessScenarioBuilder, HeadlessWorld, WorldOrganismRecord};
+use bevy::app::{HierarchyPropagatePlugin, PostUpdate, PropagateSet};
+use bevy::camera::{ComputedCameraValues, RenderTargetInfo, Viewport};
 use bevy::ecs::message::Messages;
 use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
-use serde_json::json;
+use bevy::ui::update::propagate_ui_target_cameras;
+use bevy::ui::{
+    ui_layout_system, ui_surface::UiSurface, ComputedUiRenderTargetInfo, ComputedUiTargetCamera,
+    UiScale,
+};
+use serde_json::{json, Value};
 
 fn authoritative_world() -> HeadlessWorld {
     let organism = OrganismId(1);
@@ -51,7 +58,8 @@ fn ux() -> Fvr05ProductionUxStateResource {
             active_inspector_tab:Fvr05ProductionInspectorTab::Creature,enabled_overlays:vec![],
             camera_mode:"orbit".into(),paused:false,run_mode:None,simulation_speed:1.0,
             follow_selection:false,show_menu:false,show_settings:false,show_overlays:false,
-            pause_on_focus_loss:true,selected_stable_id:None,source_save_path:String::new(),
+            pause_on_focus_loss:true,
+            preferences: Default::default(),selected_stable_id:None,source_save_path:String::new(),
             runtime_save_path:String::new(),created_world_save_path:String::new(),
             asset_manifest_path:String::new(),backend_descriptor:"UI-only fixture".into(),
             validation_receipt:String::new()},
@@ -91,6 +99,68 @@ fn ux() -> Fvr05ProductionUxStateResource {
         last_action:String::new(),last_error:None,pending_food_move:None,
         #[cfg(feature="gpu-runtime")] last_manual_checkpoint_status:None,
     }
+}
+pub(crate) fn layout_app(size: Vec2) -> App {
+    let mut app = App::new();
+    app.add_plugins(HierarchyPropagatePlugin::<ComputedUiTargetCamera>::new(
+        PostUpdate,
+    ));
+    app.add_plugins(HierarchyPropagatePlugin::<ComputedUiRenderTargetInfo>::new(
+        PostUpdate,
+    ));
+    app.init_resource::<UiScale>()
+        .init_resource::<UiSurface>()
+        .init_resource::<bevy::text::TextPipeline>()
+        .init_resource::<bevy::text::CosmicFontSystem>()
+        .init_resource::<bevy::text::SwashCache>();
+    app.add_systems(
+        PostUpdate,
+        (ApplyDeferred, propagate_ui_target_cameras, ui_layout_system).chain(),
+    );
+    app.configure_sets(
+        PostUpdate,
+        PropagateSet::<ComputedUiTargetCamera>::default()
+            .after(propagate_ui_target_cameras)
+            .before(ui_layout_system),
+    );
+    app.configure_sets(
+        PostUpdate,
+        PropagateSet::<ComputedUiRenderTargetInfo>::default()
+            .after(propagate_ui_target_cameras)
+            .before(ui_layout_system),
+    );
+    app.world_mut().spawn((
+        Camera2d,
+        Camera {
+            computed: ComputedCameraValues {
+                target_info: Some(RenderTargetInfo {
+                    physical_size: size.as_uvec2(),
+                    scale_factor: 1.0,
+                }),
+                ..default()
+            },
+            viewport: Some(Viewport {
+                physical_size: size.as_uvec2(),
+                ..default()
+            }),
+            ..default()
+        },
+    ));
+    app.world_mut().spawn((
+        Window {
+            resolution: (size.x as u32, size.y as u32).into(),
+            ..default()
+        },
+        PrimaryWindow,
+    ));
+    app.insert_resource(ux())
+        .insert_resource(Fvr03ProductionVoxelSelectionResource {
+            hovered: None,
+            selected: None,
+        });
+    spawn(app.world_mut());
+    sync(app.world_mut());
+    app
 }
 #[test]
 fn care_target_uses_current_living_canonical_world_object_position() {

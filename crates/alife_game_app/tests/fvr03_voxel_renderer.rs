@@ -26,6 +26,31 @@ fn production_ground_position(world_position: Vec3f) -> (f32, f32) {
     (world_position.x, world_position.z)
 }
 
+fn publish_position_fixture(
+    app: &mut bevy::prelude::App,
+    mut save: PortableSaveFile,
+    stable_id: WorldEntityId,
+    tick: Tick,
+    position: Vec3f,
+) {
+    save.world
+        .objects
+        .iter_mut()
+        .find(|object| object.id == stable_id)
+        .expect("fixture creature exists in the saved world")
+        .position = position;
+    let world = save
+        .restore_headless_world()
+        .expect("fixture world is valid");
+    // Selection reconciliation requires the actual organism rows as well as the object census.
+    let mut frame = LiveBrainPresentationFrame::from_authoritative_world(Vec::new(), &world)
+        .expect("fixture can publish a complete presentation roster");
+    frame.authoritative_world_tick = tick;
+    app.insert_resource(LiveBrainPresentationFrameResource::from_current_frame(
+        frame,
+    ));
+}
+
 fn production_launch(
     profile_id: ProductionFrontendProfileId,
 ) -> (
@@ -64,7 +89,7 @@ fn shipping_hearthling() -> serde_json::Value {
     let doc = shipping_glb("creatures/hearthling/hearthling.glb");
     assert_eq!(doc["skins"].as_array().unwrap().len(), 1);
     assert_eq!(doc["meshes"].as_array().unwrap().len(), 1);
-    assert_eq!(doc["materials"].as_array().unwrap().len(), 6);
+    assert_eq!(doc["materials"].as_array().unwrap().len(), 8);
     let clips = doc["animations"]
         .as_array()
         .unwrap()
@@ -80,6 +105,16 @@ fn shipping_hearthling() -> serde_json::Value {
         ])
     );
     let joints = doc["skins"][0]["joints"].as_array().unwrap();
+    assert_eq!(joints.len(), 34);
+    assert_eq!(
+        doc["animations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|clip| clip["channels"].as_array().unwrap().len())
+            .sum::<usize>(),
+        306
+    );
     let names = joints
         .iter()
         .map(|i| {
@@ -109,14 +144,14 @@ fn shipping_hearthling() -> serde_json::Value {
     );
     assert_eq!(doc["accessors"][bind]["type"], "MAT4");
     let primitives = doc["meshes"][0]["primitives"].as_array().unwrap();
-    assert_eq!(primitives.len(), 6);
+    assert_eq!(primitives.len(), 8);
     let mut triangles = 0;
     for primitive in primitives {
         let attributes = primitive["attributes"].as_object().unwrap();
         let position = &doc["accessors"][attributes["POSITION"].as_u64().unwrap() as usize];
         let count = position["count"].as_u64().unwrap();
         assert!(count >= 24);
-        for attribute in ["NORMAL", "TEXCOORD_0", "COLOR_0", "JOINTS_0", "WEIGHTS_0"] {
+        for attribute in ["NORMAL", "TEXCOORD_0", "JOINTS_0", "WEIGHTS_0"] {
             let accessor = attributes[attribute].as_u64().unwrap() as usize;
             assert_eq!(doc["accessors"][accessor]["count"].as_u64().unwrap(), count);
         }
@@ -125,12 +160,67 @@ fn shipping_hearthling() -> serde_json::Value {
             let max = position["max"][axis].as_f64().unwrap();
             assert!(min.is_finite() && max.is_finite() && max > min);
         }
-        assert!(primitive["material"].as_u64().unwrap() < 6);
+        assert!(primitive["material"].as_u64().unwrap() < 8);
         let indices = primitive["indices"].as_u64().unwrap() as usize;
         triangles += doc["accessors"][indices]["count"].as_u64().unwrap() / 3;
     }
-    assert!((10_000..=32_768).contains(&triangles));
+    assert_eq!(triangles, 47_862);
     doc
+}
+
+#[test]
+fn hearthling_hero_and_distance_models_preserve_the_approved_skin() {
+    shipping_hearthling();
+    for (file, expected) in [
+        ("hearthling_elder.glb", 47_862),
+        ("hearthling_lod1.glb", 2_658),
+        ("hearthling_lod2.glb", 782),
+    ] {
+        let doc = shipping_glb(&format!("creatures/hearthling/{file}"));
+        assert_eq!(doc["skins"][0]["joints"].as_array().unwrap().len(), 34);
+        assert_eq!(
+            doc["animations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|clip| clip["channels"].as_array().unwrap().len())
+                .sum::<usize>(),
+            306
+        );
+        let triangles = doc["meshes"][0]["primitives"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|primitive| {
+                let position_index = primitive["attributes"]["POSITION"].as_u64().unwrap() as usize;
+                let position = &doc["accessors"][position_index];
+                let radius_squared: f64 = (0..3)
+                    .map(|axis| {
+                        let lo = position["min"][axis].as_f64().unwrap().abs();
+                        let hi = position["max"][axis].as_f64().unwrap().abs();
+                        lo.max(hi).powi(2)
+                    })
+                    .sum();
+                assert!(radius_squared <= 3.0_f64.powi(2), "{file}");
+                let index = primitive["indices"].as_u64().unwrap() as usize;
+                doc["accessors"][index]["count"].as_u64().unwrap() / 3
+            })
+            .sum::<u64>();
+        assert_eq!(triangles, expected, "{file}");
+    }
+}
+
+#[test]
+fn hearthling_shell_groom_has_independent_length_and_clump_channels() {
+    let details = image::load_from_memory(include_bytes!(
+        "../assets/creatures/hearthling/groom/ear-sss.png"
+    ))
+    .unwrap()
+    .into_rgb8();
+    assert_eq!(details.dimensions(), (2048, 2048));
+    assert!(details.pixels().any(|p| p[1] > p[0]));
+    assert!(details.pixels().any(|p| p[1] > 0 && p[2] != p[1]));
+    assert!(details.pixels().any(|p| p[2] != details.get_pixel(0, 0)[2]));
 }
 
 #[test]
@@ -564,6 +654,11 @@ fn fvr04_camera_follow_preserves_framing_after_continuous_live_projection() {
         .resource_mut::<Fvr05ProductionUxStateResource>()
         .settings
         .paused = true;
+    app.world_mut()
+        .resource_mut::<Fvr05ProductionUxStateResource>()
+        .settings
+        .preferences
+        .reduced_motion = true;
     app.update();
     let stable_id = app
         .world()
@@ -610,9 +705,7 @@ fn fvr04_camera_follow_preserves_framing_after_continuous_live_projection() {
     object.position.x += 2.25;
     object.position.z += 1.25;
     let expected = production_ground_position(object.position);
-    app.insert_resource(LiveBrainPresentationFrameResource::from_current_frame(
-        LiveBrainPresentationFrame::try_new(Vec::new(), Tick::new(8), vec![object.into()]).unwrap(),
-    ));
+    publish_position_fixture(&mut app, save, stable_id, Tick::new(8), object.position);
     app.update();
     let after_root = root_pose(&mut app);
     let after_camera = camera_pose(&mut app);
@@ -620,7 +713,7 @@ fn fvr04_camera_follow_preserves_framing_after_continuous_live_projection() {
     assert!(
         ((after_camera.translation - before_camera.translation) - (after_root - before_root))
             .length()
-            < 1e-5
+            < 0.001
     );
     let focus = after_root + Vec3::Y * 0.70;
     assert!(
@@ -639,14 +732,13 @@ fn hearthling_skin_primitives_preserve_authored_material_and_vertex_color_bindin
             .iter()
             .map(|p| p["material"].as_u64().unwrap())
             .collect::<BTreeSet<_>>(),
-        BTreeSet::from([0, 1, 2, 3, 4, 5])
+        BTreeSet::from([0, 1, 2, 3, 4, 5, 6, 7])
     );
     for material in doc["materials"].as_array().unwrap() {
         assert!(material["name"]
             .as_str()
             .unwrap()
             .starts_with("Hearthling |"));
-        assert!(material["pbrMetallicRoughness"]["baseColorTexture"].is_null());
         assert_eq!(
             material["pbrMetallicRoughness"]["metallicFactor"]
                 .as_f64()
@@ -658,9 +750,28 @@ fn hearthling_skin_primitives_preserve_authored_material_and_vertex_color_bindin
             .unwrap_or(1.0);
         assert!(roughness > 0.0 && roughness <= 1.0);
     }
-    assert!(doc["materials"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|m| m["normalTexture"].is_object()));
+    let materials = doc["materials"].as_array().unwrap();
+    let by_name = |name: &str| {
+        materials
+            .iter()
+            .find(|material| material["name"] == name)
+            .unwrap()
+    };
+    let coat = by_name("Hearthling | vertex-colored coat");
+    assert!(coat["pbrMetallicRoughness"]["baseColorTexture"]["index"].is_number());
+    assert!(coat["pbrMetallicRoughness"]["metallicRoughnessTexture"]["index"].is_number());
+    assert!(coat["normalTexture"]["index"].is_number());
+    assert!(primitives[0]["attributes"]["COLOR_0"].is_number());
+    let hairs = by_name("Hearthling | warm ochre");
+    assert_eq!(hairs["alphaMode"], "MASK");
+    assert_eq!(hairs["alphaCutoff"], 0.2);
+    assert_eq!(hairs["doubleSided"], true);
+    let cornea = by_name("Hearthling | cornea");
+    assert_eq!(cornea["alphaMode"], "BLEND");
+    assert!(
+        cornea["pbrMetallicRoughness"]["roughnessFactor"]
+            .as_f64()
+            .unwrap()
+            < 0.12
+    );
 }

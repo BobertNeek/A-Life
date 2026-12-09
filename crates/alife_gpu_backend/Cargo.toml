@@ -24,3 +24,35 @@ test-support = []
 gpu-tests = ["test-support"]
 training-rollout = []
 hot-weight-workbench = ["training-rollout", "dep:thiserror"]
+
+[[test]]
+name = "closed_loop_checkpoint"
+required-features = ["gpu-tests"]
+
+[[test]]
+name = "closed_loop_eligibility"
+required-features = ["gpu-tests"]
+
+[[test]]
+name = "closed_loop_fast_plasticity"
+required-features = ["gpu-tests"]
+
+[[test]]
+name = "closed_loop_gpu_behavior"
+required-features = ["gpu-tests"]
+
+[[test]]
+name = "closed_loop_sleep"
+required-features = ["gpu-tests"]
+
+[[test]]
+name = "joint_action_eligibility"
+required-features = ["gpu-tests"]
+
+[[test]]
+name = "training_capture_batch"
+required-features = ["training-rollout", "gpu-tests"]
+
+[[test]]
+name = "v11_dendritic_structural_dispatch"
+required-features = ["gpu-tests"]

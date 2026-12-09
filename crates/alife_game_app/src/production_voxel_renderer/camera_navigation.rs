@@ -75,6 +75,9 @@ pub(super) fn zoom_camera(
         return;
     }
     for mut projection in &mut cameras {
+        if let Projection::Perspective(camera) = &mut *projection {
+            camera.fov = (camera.fov * (-delta * 0.09).exp()).clamp(0.55, 1.36);
+        }
         if let Projection::Orthographic(camera) = &mut *projection {
             let height = if terrain.is_some() {
                 match camera.scaling_mode {

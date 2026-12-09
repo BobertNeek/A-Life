@@ -192,16 +192,17 @@ pub(in crate::production_voxel_renderer) fn frame_hand_focus(
     surface: Res<creature_grounding::RenderedTerrainSurface>,
     scene: Res<Fvr03ProductionVoxelSceneResource>,
     runtime: Option<NonSend<ProductionGpuBrainRuntimeResource>>,
+    committed_climate: Option<Res<crate::bevy_shell::LastCommittedIslandClimate>>,
     mut camera: Query<(&Fvr03ProductionVoxelCamera, &mut Transform, &mut Projection)>,
 ) {
-    let new_target = dock.hand_focus.take();
-    if settings.as_deref().is_some_and(|s| {
-        let live = s.live_preview();
-        !live.gameplay.smooth_portrait_camera || live.accessibility.reduced_motion
-    }) {
-        dock.framing = None;
+    if runtime.is_none() && committed_climate.is_some() {
         return;
     }
+    let new_target = dock.hand_focus.take();
+    let instant = settings.as_deref().is_some_and(|s| {
+        let live = s.live_preview();
+        !live.gameplay.smooth_portrait_camera || live.accessibility.reduced_motion
+    });
     let wheel = scroll.read().count() > 0;
     if let Some(tile) = new_target {
         dock.framing = Some((tile, 0.));
@@ -236,7 +237,7 @@ pub(in crate::production_voxel_renderer) fn frame_hand_focus(
             .then_some((focus, age + dt));
         return;
     }
-    let settle = age + dt >= 0.85;
+    let settle = instant || age + dt >= 0.85;
     let blend = if settle { 1. } else { 1. - (-7.5 * dt).exp() };
     let point = if let Some(id) = focus.gift {
         let Some(point) = runtime
@@ -267,5 +268,9 @@ pub(in crate::production_voxel_renderer) fn frame_hand_focus(
             }
         }
     }
-    dock.framing = (!settle || focus.gift.is_some()).then_some((focus, age + dt));
+    dock.framing = if instant {
+        focus.gift.map(|_| (focus, 0.85))
+    } else {
+        (!settle || focus.gift.is_some()).then_some((focus, age + dt))
+    };
 }
