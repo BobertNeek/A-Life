@@ -70,7 +70,7 @@
     {
       "asset_id": "approved-hearthling",
       "author": "A-Life approved Blender art",
-      "digest": "fnv1a64:160f31e60e2c8b7d",
+      "digest": "fnv1a64:f12feb5ee98ddd6c",
       "external": false,
       "final_art": false,
       "generated": true,
@@ -85,7 +85,7 @@
       "local_path": "crates/alife_game_app/assets/creatures/hearthling/hearthling.glb",
       "placeholder": false,
       "replacement_policy": "edit-blender-source-and-refresh-manifest",
-      "size_bytes": 2675164,
+      "size_bytes": 3964224,
       "source": "generated:hearthling-fur-sculpt",
       "usage_category": "creatures"
     },
@@ -3018,7 +3018,7 @@
     {
       "asset_id": "approved-hearthling-lod1",
       "author": "A-Life approved Blender art",
-      "digest": "fnv1a64:23287c33db971b3b",
+      "digest": "fnv1a64:74634dbf0e72f70a",
       "external": false,
       "final_art": false,
       "generated": true,
@@ -3033,14 +3033,14 @@
       "local_path": "crates/alife_game_app/assets/creatures/hearthling/hearthling_lod1.glb",
       "placeholder": false,
       "replacement_policy": "regenerate-from-authored-creature-source",
-      "size_bytes": 230728,
+      "size_bytes": 487436,
       "source": "generated:hearthling-fur-sculpt",
       "usage_category": "creatures"
     },
     {
       "asset_id": "approved-hearthling-lod2",
       "author": "A-Life approved Blender art",
-      "digest": "fnv1a64:ab1a7eb4fa086b38",
+      "digest": "fnv1a64:a757bfa93cd1695d",
       "external": false,
       "final_art": false,
       "generated": true,
@@ -3055,14 +3055,14 @@
       "local_path": "crates/alife_game_app/assets/creatures/hearthling/hearthling_lod2.glb",
       "placeholder": false,
       "replacement_policy": "regenerate-from-authored-creature-source",
-      "size_bytes": 155060,
+      "size_bytes": 393560,
       "source": "generated:hearthling-fur-sculpt",
       "usage_category": "creatures"
     },
     {
       "asset_id": "approved-hearthling-elder",
       "author": "A-Life approved Blender art",
-      "digest": "fnv1a64:7bd7a0ad980dfbd5",
+      "digest": "fnv1a64:0dc62cefa6ea4040",
       "external": false,
       "final_art": false,
       "generated": true,
@@ -3077,7 +3077,7 @@
       "local_path": "crates/alife_game_app/assets/creatures/hearthling/hearthling_elder.glb",
       "placeholder": false,
       "replacement_policy": "regenerate-from-authored-creature-source",
-      "size_bytes": 2675176,
+      "size_bytes": 3964236,
       "source": "generated:hearthling-fur-sculpt",
       "usage_category": "creatures"
     },
@@ -8232,7 +8232,7 @@
     {
       "asset_id": "approved-hearthling-life-stages",
       "author": "A-Life approved Blender art",
-      "digest": "fnv1a64:664d90f753b970db",
+      "digest": "fnv1a64:273522fd658cfba9",
       "external": false,
       "final_art": false,
       "generated": true,
@@ -8247,14 +8247,14 @@
       "local_path": "crates/alife_game_app/assets/creatures/hearthling/life-stages.json",
       "placeholder": false,
       "replacement_policy": "edit-blender-source-and-refresh-manifest",
-      "size_bytes": 1908,
+      "size_bytes": 1899,
       "source": "generated:hearthling-fur-sculpt",
       "usage_category": "creatures"
     },
     {
       "asset_id": "approved-hearthling-albedo",
       "author": "A-Life approved Blender art",
-      "digest": "fnv1a64:fecbc3caf410727c",
+      "digest": "fnv1a64:c1053cef95d9e056",
       "external": false,
       "final_art": false,
       "generated": true,
@@ -8269,14 +8269,14 @@
       "local_path": "crates/alife_game_app/assets/creatures/hearthling/groom/albedo.png",
       "placeholder": false,
       "replacement_policy": "edit-blender-source-and-refresh-manifest",
-      "size_bytes": 5436560,
+      "size_bytes": 2780947,
       "source": "generated:hearthling-fur-sculpt",
       "usage_category": "creatures"
     },
     {
       "asset_id": "approved-hearthling-ear-sss",
       "author": "A-Life approved Blender art",
-      "digest": "fnv1a64:623991bb9c8c6b8b",
+      "digest": "fnv1a64:324ec8b39f63e9cb",
       "external": false,
       "final_art": false,
       "generated": true,
@@ -8291,14 +8291,14 @@
       "local_path": "crates/alife_game_app/assets/creatures/hearthling/groom/ear-sss.png",
       "placeholder": false,
       "replacement_policy": "edit-blender-source-and-refresh-manifest",
-      "size_bytes": 3939673,
+      "size_bytes": 1774887,
       "source": "generated:hearthling-fur-sculpt",
       "usage_category": "creatures"
     },
     {
       "asset_id": "approved-hearthling-elder-albedo",
       "author": "A-Life approved Blender art",
-      "digest": "fnv1a64:656f95e2cee63de6",
+      "digest": "fnv1a64:8ec697f2564f26d0",
       "external": false,
       "final_art": false,
       "generated": true,
@@ -8313,7 +8313,7 @@
       "local_path": "crates/alife_game_app/assets/creatures/hearthling/groom/elder-albedo.png",
       "placeholder": false,
       "replacement_policy": "edit-blender-source-and-refresh-manifest",
-      "size_bytes": 5539608,
+      "size_bytes": 2972393,
       "source": "generated:hearthling-fur-sculpt",
       "usage_category": "creatures"
     },
@@ -8342,7 +8342,7 @@
     {
       "asset_id": "approved-hearthling-fur-flow",
       "author": "A-Life approved Blender art",
-      "digest": "fnv1a64:3961091eb609b84d",
+      "digest": "fnv1a64:446f722c2f1d7b0e",
       "external": false,
       "final_art": false,
       "generated": true,
@@ -8357,14 +8357,14 @@
       "local_path": "crates/alife_game_app/assets/creatures/hearthling/groom/fur-flow.png",
       "placeholder": false,
       "replacement_policy": "edit-blender-source-and-refresh-manifest",
-      "size_bytes": 385074,
+      "size_bytes": 1636314,
       "source": "generated:hearthling-fur-sculpt",
       "usage_category": "creatures"
     },
     {
       "asset_id": "approved-hearthling-fur-normal",
       "author": "A-Life approved Blender art",
-      "digest": "fnv1a64:417857301dce023b",
+      "digest": "fnv1a64:00fb4988d5ca6b6c",
       "external": false,
       "final_art": false,
       "generated": true,
@@ -8379,14 +8379,14 @@
       "local_path": "crates/alife_game_app/assets/creatures/hearthling/groom/fur-normal.png",
       "placeholder": false,
       "replacement_policy": "edit-blender-source-and-refresh-manifest",
-      "size_bytes": 3985318,
+      "size_bytes": 3097251,
       "source": "generated:hearthling-fur-sculpt",
       "usage_category": "creatures"
     },
     {
       "asset_id": "approved-hearthling-guard-hairs",
       "author": "A-Life approved Blender art",
-      "digest": "fnv1a64:26d043c6c070bb9b",
+      "digest": "fnv1a64:765d18bf3b29904e",
       "external": false,
       "final_art": false,
       "generated": true,
@@ -8401,7 +8401,7 @@
       "local_path": "crates/alife_game_app/assets/creatures/hearthling/groom/guard-hairs.png",
       "placeholder": false,
       "replacement_policy": "edit-blender-source-and-refresh-manifest",
-      "size_bytes": 250929,
+      "size_bytes": 953940,
       "source": "generated:hearthling-fur-sculpt",
       "usage_category": "creatures"
     },
@@ -8430,7 +8430,7 @@
     {
       "asset_id": "approved-hearthling-roughness-ao",
       "author": "A-Life approved Blender art",
-      "digest": "fnv1a64:781c4d3bf53beee7",
+      "digest": "fnv1a64:d8c38cd1399bc743",
       "external": false,
       "final_art": false,
       "generated": true,
@@ -8445,7 +8445,7 @@
       "local_path": "crates/alife_game_app/assets/creatures/hearthling/groom/roughness-ao.png",
       "placeholder": false,
       "replacement_policy": "edit-blender-source-and-refresh-manifest",
-      "size_bytes": 2500327,
+      "size_bytes": 1463024,
       "source": "generated:hearthling-fur-sculpt",
       "usage_category": "creatures"
     },
@@ -8469,6 +8469,28 @@
       "replacement_policy": "edit-blender-source-and-refresh-manifest",
       "size_bytes": 175967,
       "source": "generated:image2-material-study",
+      "usage_category": "creatures"
+    },
+    {
+      "asset_id": "approved-hearthling-guard-hairs-normal",
+      "author": "A-Life approved Blender art",
+      "digest": "fnv1a64:7bb1dd48910aaef5",
+      "external": false,
+      "final_art": false,
+      "generated": true,
+      "generator": {
+        "config_path": "scripts/build_hearthling_groom.py",
+        "date": "2026-12-08",
+        "seed": "guard-hairs-normal",
+        "tool": "Hearthling sculpt and groom bake"
+      },
+      "license": "A-Life-Generated-Source",
+      "license_ref": "README.md",
+      "local_path": "crates/alife_game_app/assets/creatures/hearthling/groom/guard-hairs-normal.png",
+      "placeholder": false,
+      "replacement_policy": "edit-blender-source-and-refresh-manifest",
+      "size_bytes": 717363,
+      "source": "generated:hearthling-fur-sculpt",
       "usage_category": "creatures"
     }
   ],

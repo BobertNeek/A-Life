@@ -13,6 +13,9 @@ pub struct NornFur {
     pub simulate: bool,
 }
 
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub struct NornFurSystems;
+
 pub struct NornFurPlugin;
 
 impl Plugin for NornFurPlugin {
@@ -20,6 +23,7 @@ impl Plugin for NornFurPlugin {
         app.add_observer(bind_locks).add_systems(
             PostUpdate,
             follow_locks
+                .in_set(NornFurSystems)
                 .after(AnimationSystems)
                 .before(TransformSystems::Propagate),
         );
@@ -48,6 +52,7 @@ struct Locks {
     chest: Entity,
     pelvis: Entity,
     last_origin: Option<Vec3>,
+    was_simulating: bool,
 }
 
 fn bind_locks(
@@ -115,6 +120,9 @@ fn bind_locks(
             joints,
         });
     }
+    if chains.is_empty() {
+        return;
+    }
     commands.entity(event.entity).insert(Locks {
         chains,
         head,
@@ -122,6 +130,7 @@ fn bind_locks(
         chest,
         pelvis,
         last_origin: None,
+        was_simulating: false,
     });
 }
 
@@ -238,6 +247,29 @@ fn follow_locks(
 ) {
     let elapsed = time.delta_secs().clamp(0.0, 1.0 / 15.0);
     for (settings, mut locks) in &mut roots {
+        if !settings.simulate {
+            if !locks.was_simulating {
+                // O(1) fast path: inactive or distant scenes skip TransformHelper completely.
+                continue;
+            }
+            let mut locals = transforms.p1();
+            for chain in &mut locks.chains {
+                for j in &mut chain.joints {
+                    if let (Some(last), Ok(mut local)) = (j.last_rotation, locals.get_mut(j.entity))
+                    {
+                        if last.dot(local.rotation).abs() > 0.9999999 {
+                            local.rotation = j.sampled_rotation;
+                        }
+                    }
+                    j.tip = None;
+                    j.velocity = Vec3::ZERO;
+                    j.last_rotation = None;
+                }
+            }
+            locks.last_origin = None;
+            locks.was_simulating = false;
+            continue;
+        }
         let (head, jaw, chest, hips, attachments) = {
             let helper = transforms.p0();
             let point = |e| {
@@ -261,6 +293,7 @@ fn follow_locks(
                 .collect();
             (head, jaw, chest, hips, attachments)
         };
+        locks.was_simulating = true;
         let scale = (chest.distance(hips) / 0.18).clamp(0.02, 100.0);
         let capsules = [
             Capsule {
@@ -375,6 +408,7 @@ mod tests {
                 chest,
                 pelvis: hips,
                 last_origin: None,
+                was_simulating: false,
             },
         ));
         app.world_mut()

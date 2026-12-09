@@ -83,8 +83,8 @@ fn filter_images(
 
 pub(super) fn role(name: &str) -> Option<bool> {
     match name.strip_suffix(" - elder").unwrap_or(name) {
-        "Hearthling | vertex-colored coat" | "Hearthling | cream" => Some(false),
-        "Hearthling | warm ochre" => Some(true),
+        "Norn Panda | Furred skin" => Some(false),
+        "Norn Panda | Masked fur" => Some(true),
         _ => None,
     }
 }

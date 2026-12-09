@@ -154,8 +154,10 @@ impl Source {
 #[require(NotShadowCaster)]
 struct Layer;
 
-pub(super) fn accepts_primitive(lod: usize, name: &str) -> bool {
-    lod == 0 && name == COAT_MATERIAL_NAMES[0]
+pub(super) fn accepts_primitive(_lod: usize, _name: &str) -> bool {
+    // Norn Panda carries sculpted, rigged, spring-driven alpha-cutout fur cards
+    // ("Norn Panda | Masked fur"), so layered fur shells are unnecessary overdraw.
+    false
 }
 
 pub(super) fn install(app: &mut App, flow: Handle<Image>, thinness_and_length: Handle<Image>) {
@@ -328,25 +330,22 @@ fn shell_tags_keep_wetness_layer_and_fade_independent() {
 
 #[cfg(test)]
 #[test]
-fn shell_layers_cannot_cast_shadows_and_only_hero_coat_can_spawn_them() {
+fn shell_layers_cannot_cast_shadows_and_stay_off_when_masked_fur_cards_are_used() {
     let mut world = World::new();
     assert!(world.spawn(Layer).contains::<NotShadowCaster>());
     assert!(!ShellExtension::enable_shadows());
     assert!(!ShellExtension::enable_prepass());
-    assert!(accepts_primitive(0, COAT_MATERIAL_NAMES[0]));
-    for lod in [1, 2] {
-        assert!(!accepts_primitive(lod, COAT_MATERIAL_NAMES[0]));
-    }
-    for name in [
-        "Hearthling | warm ochre",
-        "Hearthling | cream",
-        details::NOSE,
-        details::CORNEA,
-        "Hearthling | mouth and nose",
-        "Hearthling | spherical eyes",
-        "Hearthling | whiskers",
-    ] {
-        assert!(!accepts_primitive(0, name), "{name}");
+    for lod in [0, 1, 2] {
+        for name in [
+            COAT_MATERIAL_NAMES[0],
+            COAT_MATERIAL_NAMES[1],
+            details::NOSE,
+            details::CORNEA,
+            "Norn Panda | Mouth and ivory",
+            "Norn Panda | Whiskers",
+        ] {
+            assert!(!accepts_primitive(lod, name), "lod {lod} {name}");
+        }
     }
 }
 

@@ -1,84 +1,84 @@
 {
   "adult_reference_height_m": 1.0,
-  "source_rest_height_m": 2.046718,
+  "source_rest_height_m": 1.0,
   "lod_switch_distance_m": [
-    25,
-    85
+    22,
+    52
   ],
   "bone_scale_space": "rest-local XYZ, composed with animation",
-  "ear_roll_space": "Blender bone-local Z, positive on ear.L and negative on ear.R",
+  "ear_roll_space": "Blender bone-local Z, positive on Ear.L and negative on Ear.R",
   "stages": {
     "Baby": {
-      "scale": 0.55,
+      "scale": 0.56,
       "head": [
-        1.15,
-        1.115,
-        1.14
+        1.14,
+        1.11,
+        1.13
       ],
       "ears": [
+        1.08,
         1.1,
-        1.12,
-        1.1
+        1.08
       ],
-      "ear_roll_deg": 12,
-      "verified_reference_height_m": 0.57182,
+      "ear_roll_deg": 10,
+      "verified_reference_height_m": 0.58,
       "spine": [
-        1.09,
-        0.97,
-        1.07
+        1.08,
+        0.96,
+        1.06
       ]
     },
     "Child": {
-      "scale": 0.65,
+      "scale": 0.68,
       "head": [
-        1.085,
-        1.065,
-        1.08
+        1.08,
+        1.06,
+        1.07
       ],
       "ears": [
+        1.05,
         1.06,
-        1.08,
-        1.06
+        1.05
       ],
-      "ear_roll_deg": 7,
-      "verified_reference_height_m": 0.66734,
+      "ear_roll_deg": 6,
+      "verified_reference_height_m": 0.69,
       "spine": [
-        1.045,
-        0.985,
-        1.045
+        1.04,
+        0.98,
+        1.04
       ]
     },
     "Adolescent": {
-      "scale": 0.85,
+      "scale": 0.86,
       "head": [
-        0.98,
-        1,
-        0.98
+        0.99,
+        1.0,
+        0.99
       ],
       "ears": [
         1.02,
-        1.03,
+        1.02,
         1.02
       ],
       "ear_roll_deg": 2,
+      "verified_reference_height_m": 0.87,
       "spine": [
-        0.97,
-        1.04,
-        0.97
-      ],
-      "verified_reference_height_m": 0.87571
+        0.98,
+        1.03,
+        0.98
+      ]
     },
     "Adult": {
-      "scale": 1,
+      "scale": 1.0,
       "head": [
-        1,
-        1,
-        1
+        1.0,
+        1.0,
+        1.0
       ],
       "ears": [
-        1,
-        1,
-        1
+        1.0,
+        1.0,
+        1.0
       ],
       "ear_roll_deg": 0,
       "verified_reference_height_m": 1.0
@@ -86,20 +86,20 @@
     "Elder": {
       "scale": 0.99,
       "head": [
-        1,
-        1,
-        1
+        1.0,
+        1.0,
+        1.0
       ],
       "ears": [
-        1,
-        1,
-        1
+        1.0,
+        1.0,
+        1.0
       ],
       "ear_roll_deg": 2,
       "near_model": "hearthling_elder.glb",
       "distance_material_variant": "Elder",
-      "verified_reference_height_m": 0.98853
+      "verified_reference_height_m": 0.99
     }
   },
-  "scale_basis": "Multiply the existing adult actor scale by stage.scale. The one-metre reference is for comparing heights across stages."
+  "scale_basis": "Multiply the existing adult actor scale by stage.scale. The Norn Panda rest mesh is natively 1.0 m tall."
 }

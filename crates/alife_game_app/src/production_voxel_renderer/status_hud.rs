@@ -1371,7 +1371,7 @@ pub(super) fn spawn_portrait(world: &mut World) {
         Projection::Perspective(PerspectiveProjection {
             fov: 32_f32.to_radians(),
             near: 0.08,
-            far: 2.2,
+            far: 2.6,
             ..default()
         }),
         AmbientLight {
@@ -1399,8 +1399,8 @@ fn sync_portrait(world: &mut World, selected: Option<WorldEntityId>) {
             .get::<super::hearthling::HearthlingVisual>(entity)
             .map_or(1.0, super::hearthling::HearthlingVisual::portrait_scale);
         (root.stable_id == id).then(|| {
-            let center = transform.translation + Vec3::Y * (0.74 * scale);
-            let offset = transform.rotation * (Vec3::new(0.32, 0.10, 0.94) * scale);
+            let center = transform.translation + Vec3::Y * (0.92 * scale);
+            let offset = transform.rotation * (Vec3::new(0.24, 0.08, 1.15) * scale);
             Transform::from_translation(center + offset).looking_at(center, Vec3::Y)
         })
     });

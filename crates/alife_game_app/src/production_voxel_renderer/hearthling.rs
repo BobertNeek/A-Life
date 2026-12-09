@@ -10,9 +10,11 @@ use bevy::{
 mod details;
 mod fur;
 mod shells;
+mod spring_fur;
 
 pub(super) fn install_fur(app: &mut App) {
     fur::install(app);
+    spring_fur::install(app);
     app.init_resource::<SharedHearthlingAssets>();
     let world = app.world_mut();
     let roughness = world
@@ -74,14 +76,29 @@ pub(super) fn stage_name(
 
 const SKINNED_BOUND_HALF_EXTENT: f32 = 3.0;
 pub(super) const LOCAL_BOUNDS: CreatureVisualBounds =
-    CreatureVisualBounds::new([-0.85, 0.0, -0.45], [0.85, 2.61, 0.9]);
+    CreatureVisualBounds::new([-0.45, 0.0, -0.35], [0.45, 1.05, 0.45]);
 
-// export_hearthling.py: each foot travels from -0.36 to +0.36 model units.
-// Two steps cover 1.44 units per 24-frame cycle. The GLB contains three cycles,
-// sampled at 24 fps starting at frame 1, rather than at time zero.
-const WALK_CYCLE_DISTANCE: f32 = 1.44;
-const WALK_CLIP_START: f32 = 1.0 / 24.0;
-const WALK_CLIP_SECONDS: f32 = 3.0;
+// Norn Panda Walk cycle: half=0.074, contact=0.60 -> 0.2467 model units per 28-frame (24 fps) cycle.
+const WALK_CYCLE_DISTANCE: f32 = 0.2467;
+const WALK_CLIP_START: f32 = 0.0;
+const WALK_CLIP_SECONDS: f32 = 28.0 / 24.0;
+const CLIP_NAMES: [&str; 15] = [
+    "Easy breathing",
+    "Walk",
+    "Sleep curled",
+    "Joy",
+    "Fear",
+    "Sadness",
+    "Fatigue",
+    "Eat and chew",
+    "Drink",
+    "Disgust",
+    "Wave right",
+    "Celebrate",
+    "Swim freestyle",
+    "Affection",
+    "Curiosity",
+];
 const INGESTION_FEEDBACK_SECONDS: f32 = 0.60;
 const SPEECH_FEEDBACK_SECONDS: f32 = 0.45;
 // One smooth, bounded acknowledgement of a player-care dose, as short as
@@ -147,17 +164,14 @@ impl HungryEars {
     }
 }
 const COAT_TINTS: [[f32; 3]; 6] = [
-    [1.0, 1.0, 1.0],
-    [0.76, 1.06, 1.28],
-    [1.18, 0.86, 0.76],
-    [0.87, 0.86, 1.24],
-    [0.86, 1.13, 0.83],
-    [1.16, 1.03, 0.78],
+    [1.00, 1.00, 1.00],
+    [1.14, 0.90, 0.72],
+    [1.12, 1.04, 0.80],
+    [0.92, 0.90, 1.12],
+    [0.88, 1.06, 0.86],
+    [0.86, 1.00, 1.14],
 ];
-const COAT_MATERIAL_NAMES: [&str; 2] = [
-    "Hearthling | vertex-colored coat",
-    "Hearthling | warm ochre",
-];
+const COAT_MATERIAL_NAMES: [&str; 2] = ["Norn Panda | Furred skin", "Norn Panda | Masked fur"];
 
 #[derive(Default)]
 struct OutcomeFeedback {
@@ -263,7 +277,8 @@ fn emitted_utterance_id(
 }
 
 fn advance_walk(distance: f32, forward_scale: f32, seconds: f32) -> f32 {
-    (seconds + distance / (WALK_CYCLE_DISTANCE * forward_scale)).rem_euclid(WALK_CLIP_SECONDS)
+    (seconds + (distance / (WALK_CYCLE_DISTANCE * forward_scale)) * WALK_CLIP_SECONDS)
+        .rem_euclid(WALK_CLIP_SECONDS)
 }
 
 #[derive(Resource, Default)]
@@ -317,6 +332,8 @@ pub(super) struct HearthlingVisual {
     hungry_ears: HungryEars,
     hungry_ears_eligible: bool,
     water_pose: Vec2,
+    drinking_fresh: bool,
+    salt_recoiling: bool,
     stage: &'static str,
     clip_phase: Option<(usize, f32)>,
 }
@@ -333,6 +350,8 @@ impl HearthlingVisual {
             hungry_ears: HungryEars::default(),
             hungry_ears_eligible: false,
             water_pose: Vec2::ZERO,
+            drinking_fresh: false,
+            salt_recoiling: false,
             stage: "Adult",
             clip_phase: None,
         }
@@ -398,6 +417,7 @@ pub(super) fn spawn(world: &mut World, root: Entity, appearance: CreatureAppeara
                 elder: false,
                 stage: "Adult",
             },
+            spring_fur::NornFur::default(),
             Transform::default(),
             ChildOf(root),
         ))
@@ -462,26 +482,55 @@ pub(super) fn update_models(
         let stage = visual.stage;
         let elder = stage == "Elder";
         let distance = eye.distance(root.translation);
-        let target = if distance >= far {
-            2
-        } else if distance >= mid {
-            1
-        } else if elder {
+        // 3.0 m hysteresis band prevents SceneRoot despawn/respawn thrashing as creatures walk past thresholds.
+        let current_lod = model.lod();
+        let target_lod = match current_lod {
+            0 => {
+                if distance >= far + 1.5 {
+                    2
+                } else if distance >= mid + 1.5 {
+                    1
+                } else {
+                    0
+                }
+            }
+            1 => {
+                if distance >= far + 1.5 {
+                    2
+                } else if distance < mid - 1.5 {
+                    0
+                } else {
+                    1
+                }
+            }
+            _ => {
+                if distance < mid - 1.5 {
+                    0
+                } else if distance < far - 1.5 {
+                    1
+                } else {
+                    2
+                }
+            }
+        };
+        let target = if target_lod == 0 && elder {
             3
         } else {
-            0
+            target_lod
         };
         pose.scale = Vec3::splat(stage_art().stages[stage].scale);
-        if (model.model, model.elder, model.stage) != (target, elder, stage) {
+        if (model.model, model.elder) != (target, elder) {
             if !server.is_loaded_with_dependencies(handles[target].0.id()) {
                 continue;
             }
             model.gltf = handles[target].0.clone();
             scene.0 = handles[target].1.clone();
-            // A stage can change the bone modifier even when its GLB stays the same.
-            // Those modifiers read the root's current stage on every sampled pose.
             model.model = target;
             model.elder = elder;
+            model.stage = stage;
+        } else if model.stage != stage {
+            // Non-Elder stage transitions share the exact same GLB; bone modifiers
+            // read the root's stage on every sampled pose without respawning SceneRoot.
             model.stage = stage;
         }
     }
@@ -523,6 +572,7 @@ impl HearthlingPoseBone {
 enum ExpressionBone {
     Head,
     Ear(f32),
+    #[allow(dead_code)]
     Lid(f32),
 }
 
@@ -712,7 +762,8 @@ pub(super) fn apply_inherited_proportions(
 pub(super) fn scale(appearance: CreatureAppearanceGenome) -> Vec3 {
     let mass = f32::from(appearance.body_mass_trait)
         / f32::from(alife_world::CREATURE_APPEARANCE_GENE_BUCKETS - 1);
-    Vec3::new(0.60 + mass * 0.14, 0.67 + mass * 0.08, 0.62 + mass * 0.10)
+    // Norn Panda rest height is 1.000 m; scale adults into the cozy ~1.25..1.40 m world silhouette.
+    Vec3::new(1.18 + mass * 0.22, 1.24 + mass * 0.16, 1.18 + mass * 0.20)
 }
 
 pub(super) fn hand_scale(appearance: CreatureAppearanceGenome) -> Vec3 {
@@ -781,18 +832,14 @@ fn ready(
         .entry(model.gltf.id())
         .or_insert_with(|| {
             let (graph, clips) = AnimationGraph::from_clips(
-                [
-                    "Hearthling_CuriousIdle",
-                    "Hearthling_Walk",
-                    "Hearthling_Sleep",
-                ]
-                .map(|name| gltf.named_animations[name].clone()),
+                CLIP_NAMES.map(|name| gltf.named_animations[name].clone()),
             );
             (graphs.add(graph), clips)
         })
         .clone();
     let (state, seek) = visual
         .clip_phase
+        .filter(|(idx, _)| *idx < clips.len())
         .unwrap_or((clip(marker.animation), marker.phase % 3.0));
     let hero = model.lod() == 0;
     let mesh_for_material = |name| {
@@ -812,12 +859,9 @@ fn ready(
     for entity in children.iter_descendants(event.entity) {
         if let Ok(name) = names.get(entity) {
             let part = match name.as_str() {
-                "head" => Some(ExpressionBone::Head),
-                "ear.L" => Some(ExpressionBone::Ear(1.0)),
-                "ear.R" => Some(ExpressionBone::Ear(-1.0)),
-                // Closure angles are authored in scripts/hearthling_eyes.py.
-                "lid_upper.L" | "lid_upper.R" => Some(ExpressionBone::Lid(1.07)),
-                "lid_lower.L" | "lid_lower.R" => Some(ExpressionBone::Lid(-1.02)),
+                "Head" => Some(ExpressionBone::Head),
+                "Ear.L" => Some(ExpressionBone::Ear(1.0)),
+                "Ear.R" => Some(ExpressionBone::Ear(-1.0)),
                 _ => None,
             };
             if let (Some(part), Ok(transform)) = (part, transforms.get(entity)) {
@@ -830,18 +874,18 @@ fn ready(
             let ear = f32::from(visual.appearance.ear_muzzle_trait) / 15.0;
             let tail = f32::from(visual.appearance.tail_trait) / 15.0;
             let scale = match name.as_str() {
-                "ear.L" | "ear.R" => Some(Vec3::new(1.0, 0.85 + ear * 0.30, 1.0)),
-                "head" => Some(Vec3::new(0.94 + ear * 0.12, 1.0, 1.0)),
-                "tail.00" => Some(Vec3::splat(0.90 + tail * 0.20)),
-                "spine" => Some(Vec3::ONE),
-                "hand.L" | "hand.R" if inherited_hands != Vec3::ONE => Some(inherited_hands),
+                "Ear.L" | "Ear.R" => Some(Vec3::new(1.0, 0.85 + ear * 0.30, 1.0)),
+                "Head" => Some(Vec3::new(0.94 + ear * 0.12, 1.0, 1.0)),
+                "Tail.01" => Some(Vec3::splat(0.90 + tail * 0.20)),
+                "Spine" => Some(Vec3::ONE),
+                "Palm.L" | "Palm.R" if inherited_hands != Vec3::ONE => Some(inherited_hands),
                 _ => None,
             };
             if let Some(scale) = scale {
                 let stage_bone = match name.as_str() {
-                    "head" => StageBone::Head,
-                    "ear.L" | "ear.R" => StageBone::Ear,
-                    "spine" => StageBone::Spine,
+                    "Head" => StageBone::Head,
+                    "Ear.L" | "Ear.R" => StageBone::Ear,
+                    "Spine" => StageBone::Spine,
                     _ => StageBone::Other,
                 };
                 commands.entity(entity).insert(InheritedBoneScale {
@@ -868,19 +912,21 @@ fn ready(
         }
         if let Ok((handle, _)) = mesh_materials.get(entity) {
             mesh_count += 1;
-            // Authored translation/scale limits plus inherited proportions bound
-            // the skin within radius 2.815, even with unrestricted bone rotations.
-            // Keep margin without the old oversized box; see test_hearthling_skin_bounds.py.
             commands.entity(entity).insert(Aabb::from_min_max(
                 Vec3::splat(-SKINNED_BOUND_HALF_EXTENT),
                 Vec3::splat(SKINNED_BOUND_HALF_EXTENT),
             ));
-            let elder_variant = (visual.stage == "Elder" && gltf.materials.len() == 12)
+            // LOD1 & LOD2 bundle regular materials followed by matching `- elder` variants.
+            let elder_variant = (visual.stage == "Elder"
+                && !hero
+                && gltf.materials.len() >= 2
+                && gltf.materials.len() % 2 == 0)
                 .then(|| {
-                    gltf.materials[..6]
+                    let half = gltf.materials.len() / 2;
+                    gltf.materials[..half]
                         .iter()
                         .position(|source| source == &handle.0)
-                        .map(|index| gltf.materials[index + 6].clone())
+                        .map(|index| gltf.materials[index + half].clone())
                 })
                 .flatten();
             let name = gltf
@@ -897,8 +943,8 @@ fn ready(
                 }
             });
             if let Some(detail) = name.and_then(details::Detail::named) {
+                details::apply_detail_entity_flags(&mut commands, entity, detail);
                 if let Some(visibility) = detail.visibility() {
-                    // The original cornea still locates the fur clearance on both eyes.
                     commands.entity(entity).insert(visibility);
                     continue;
                 }
@@ -987,6 +1033,8 @@ pub(super) fn animate(
             .advance(time.delta_secs(), ux.settings.paused);
         if new_frame {
             visual.water_pose = Vec2::ZERO;
+            visual.drinking_fresh = false;
+            visual.salt_recoiling = false;
             if let Some(frame) = frame.as_ref().filter(|frame| {
                 frame.current.organism(marker.stable_id).is_some_and(|row| {
                     row.world_entity_id == marker.stable_id
@@ -1014,11 +1062,13 @@ pub(super) fn animate(
                     if let Some(taste) = vitals.salt_tasted_at.filter(|_| vitals.salt_recoil) {
                         let progress =
                             (tick.saturating_sub(taste.raw()) as f32 / 12.).clamp(0., 1.);
+                        visual.salt_recoiling = progress < 1.0;
                         visual.water_pose = Vec2::new(
                             -0.29 * (progress * std::f32::consts::PI).sin(),
                             0.30 * (progress * std::f32::consts::TAU * 2.).sin() * (1. - progress),
                         );
                     } else if vitals.drinking == Some(alife_world::IslandWater::Fresh) {
+                        visual.drinking_fresh = true;
                         visual.water_pose.x = 0.28 + 0.055 * (tick as f32 * 0.49).sin();
                     }
                 }
@@ -1127,13 +1177,43 @@ pub(super) fn animate(
             model.state
         } else if visual.moved {
             1
+        } else if marker.animation == CreatureAnimationState::Sleeping {
+            2
         } else if marker.animation == CreatureAnimationState::Moving {
             // A blocked Move is not a walking pose, and inter-tick frames must
             // not restart idle while the displayed creature is still moving.
             0
+        } else if visual.salt_recoiling {
+            9
+        } else if visual.drinking_fresh {
+            8
+        } else if visual.feedback.ingestion_remaining > 0.0 {
+            7
+        } else if visual.feedback.care_remaining > 0.0 {
+            match visual.feedback.last_care_kind {
+                Some(kind) if kind.is_negative() => 4,
+                _ => 11,
+            }
+        } else if visual.feedback.speech_remaining > 0.0 {
+            10
         } else {
-            clip(marker.animation)
+            match marker.expression {
+                CreatureExpressionState::Afraid => 4,
+                CreatureExpressionState::Pained => 5,
+                CreatureExpressionState::Tired => 6,
+                CreatureExpressionState::Hungry => 0,
+                CreatureExpressionState::Curious => 14,
+                CreatureExpressionState::Energized => 3,
+                CreatureExpressionState::Neutral => {
+                    if visual.familiarity.is_some_and(|v| v > 0.45) {
+                        13
+                    } else {
+                        0
+                    }
+                }
+            }
         };
+        let next = if next < model.clips.len() { next } else { 0 };
         // Pause can retain a walking clip after the marker has returned to Idle.
         // Only the ordinary idle clip may display this ear cue.
         visual.hungry_ears_eligible &= next == 0;
@@ -1215,11 +1295,7 @@ mod tests {
         let glb = include_bytes!("../../assets/creatures/hearthling/hearthling.glb");
         let json_bytes = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
         let gltf: serde_json::Value = serde_json::from_slice(&glb[20..20 + json_bytes]).unwrap();
-        for clip_name in [
-            "Hearthling_CuriousIdle",
-            "Hearthling_Walk",
-            "Hearthling_Sleep",
-        ] {
+        for clip_name in CLIP_NAMES {
             let animation = gltf["animations"]
                 .as_array()
                 .unwrap()
@@ -1238,7 +1314,7 @@ mod tests {
                 .collect::<BTreeSet<_>>();
             // A missing track would let the post-animation multiplier accumulate,
             // including while a paused player resamples its current pose.
-            for bone in ["head", "ear.L", "ear.R", "tail.00", "hand.L", "hand.R"] {
+            for bone in ["Head", "Ear.L", "Ear.R", "Tail.01", "Palm.L", "Palm.R"] {
                 assert!(
                     scaled_bones.contains(bone),
                     "{clip_name} must resample {bone} scale"

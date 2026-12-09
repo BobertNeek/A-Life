@@ -11,7 +11,9 @@ use bevy::ui::{
     ui_layout_system, ui_surface::UiSurface, ComputedUiRenderTargetInfo, ComputedUiTargetCamera,
     UiScale,
 };
-use serde_json::{json, Value};
+use serde_json::json;
+#[cfg(not(feature = "gpu-runtime"))]
+use serde_json::Value;
 
 fn authoritative_world() -> HeadlessWorld {
     let organism = OrganismId(1);
