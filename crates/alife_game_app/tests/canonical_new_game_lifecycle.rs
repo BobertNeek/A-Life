@@ -331,9 +331,13 @@ fn production_new_game_source_builds_exact_runtime_before_scene_construction() {
         repeat: false,
         window: Entity::PLACEHOLDER,
     });
-    app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Enter);
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .press(KeyCode::Enter);
     app.world_mut().run_schedule(Update);
-    app.world_mut().resource_mut::<ButtonInput<KeyCode>>().reset_all();
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .reset_all();
     let expected_causal_stages = vec![
         LiveBrainCausalStage::EvaluateSleep,
         LiveBrainCausalStage::AdvanceSleep,

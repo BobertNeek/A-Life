@@ -19,7 +19,10 @@ mod plates;
 pub(super) use album::{paper, PlateControl};
 
 pub(super) fn latest_near_save(folder: &Path) -> Option<image::DynamicImage> {
-    let latest = plates::index(&folder.join("field-photographs")).ok()?.into_iter().next()?;
+    let latest = plates::index(&folder.join("field-photographs"))
+        .ok()?
+        .into_iter()
+        .next()?;
     image::open(latest).ok()
 }
 
@@ -173,11 +176,15 @@ fn develop(world: &mut World) {
         let ux = world.resource::<Fvr05ProductionUxStateResource>();
         let save = Path::new(&ux.settings.runtime_save_path);
         let managed = super::sanctuary::directory(ux);
-        let root = if save.starts_with(&managed) { save } else { &ux.ui_settings_path };
+        let root = if save.starts_with(&managed) {
+            save
+        } else {
+            &ux.ui_settings_path
+        };
         let folder = root
-                .parent()
-                .unwrap_or(Path::new("."))
-                .join("field-photographs");
+            .parent()
+            .unwrap_or(Path::new("."))
+            .join("field-photographs");
         if s.folder != folder && s.flight.is_none() && s.write.is_none() {
             s.folder = folder;
             s.failed = refresh(&mut s).is_err();

@@ -45,7 +45,9 @@ pub enum NewGameFounderSelection {
     RenderBenchmarkNano512,
     ScaledChoiceNociceptiveV1,
     #[cfg(feature = "gpu-runtime")]
-    DurableLearnedFounder { manifest_path: PathBuf },
+    DurableLearnedFounder {
+        manifest_path: PathBuf,
+    },
     N2048Candidate {
         asset_path: PathBuf,
     },
@@ -290,11 +292,8 @@ fn stage_review_family(game: &mut alife_world::CanonicalNewGame) -> Result<(), G
             .ok_or_else(|| invalid_launch("review family is incomplete"))
     };
     let baby = parent(1)?;
-    let child = CreatureGenome::reproduce(
-        parent(2)?.genome(),
-        parent(3)?.genome(),
-        game.world.seed(),
-    )?;
+    let child =
+        CreatureGenome::reproduce(parent(2)?.genome(), parent(3)?.genome(), game.world.seed())?;
     let phenotype = child.express()?;
     let record = WorldOrganismRecord::newborn(
         baby.organism_id(),
@@ -392,7 +391,8 @@ fn create_canonical_new_game_runtime_using_backend(
     };
     let promotion = match &founder {
         NewGameFounderSelection::DurableLearnedFounder { manifest_path } => Some((
-            manifest_path.clone(), crate::founder_promotion::read(manifest_path)?,
+            manifest_path.clone(),
+            crate::founder_promotion::read(manifest_path)?,
         )),
         _ => None,
     };
@@ -424,9 +424,15 @@ fn create_canonical_new_game_runtime_using_backend(
             create_backend().map_err(|error| GameAppShellError::NeuralBackendUnavailable {
                 message: error.to_string(),
             })?;
-        let promotion_backends = promotion.as_ref().map(|_| {
-            Ok::<_, GameAppShellError>((backend.new_staging_like_live()?, backend.new_staging_like_live()?))
-        }).transpose()?;
+        let promotion_backends = promotion
+            .as_ref()
+            .map(|_| {
+                Ok::<_, GameAppShellError>((
+                    backend.new_staging_like_live()?,
+                    backend.new_staging_like_live()?,
+                ))
+            })
+            .transpose()?;
         let mut runtime = GpuLiveBrainRuntime::new_profiled_archived(
             backend,
             staged.world,
@@ -456,11 +462,22 @@ fn create_canonical_new_game_runtime_using_backend(
             (promotion.as_ref(), promotion_backends)
         {
             let world = runtime.world_snapshot();
-            runtime.attach_durable_checkpoint_boundary(&staging_path, &asset_root, base_save.clone())?;
+            runtime.attach_durable_checkpoint_boundary(
+                &staging_path,
+                &asset_root,
+                base_save.clone(),
+            )?;
             let newborn = runtime.capture_portable_checkpoint()?;
             drop(runtime);
             runtime = crate::founder_promotion::restore(
-                world, &mut base_save, &newborn, &asset_root, breed_path, breed, clone_backend, restore_backend,
+                world,
+                &mut base_save,
+                &newborn,
+                &asset_root,
+                breed_path,
+                breed,
+                clone_backend,
+                restore_backend,
             )?;
         }
         runtime.attach_durable_checkpoint_boundary(&staging_path, &asset_root, base_save)?;

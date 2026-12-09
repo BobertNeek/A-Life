@@ -230,7 +230,11 @@ impl Fvr05ProductionUxSettings {
         if self.schema != FVR05_PRODUCTION_UX_SCHEMA
             || self.schema_version != FVR05_PRODUCTION_UX_SCHEMA_VERSION
             || !self.simulation_speed.is_finite()
-            || self.preferences.volumes.iter().any(|volume| !(0.0..=1.0).contains(volume))
+            || self
+                .preferences
+                .volumes
+                .iter()
+                .any(|volume| !(0.0..=1.0).contains(volume))
             || !(0.10..=5.0).contains(&self.simulation_speed)
             || self.camera_mode.trim().is_empty()
             || self.source_save_path.trim().is_empty()

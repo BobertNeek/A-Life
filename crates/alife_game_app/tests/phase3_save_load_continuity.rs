@@ -91,7 +91,11 @@ fn step_paused(app: &mut App) {
         .resource_mut::<ProductionVoxelFrontendResource>()
         .summary
         .developer_overlay = true;
-    if !app.world().resource::<Fvr05ProductionUxStateResource>().debug_mode {
+    if !app
+        .world()
+        .resource::<Fvr05ProductionUxStateResource>()
+        .debug_mode
+    {
         press_key(app, KeyCode::F3);
     }
     let tick = |app: &App| {
@@ -107,7 +111,11 @@ fn step_paused(app: &mut App) {
         run_render_updates(app, 1);
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert_eq!(tick(app), Tick::new(before.raw() + 1), "developer step must commit exactly one tick");
+    assert_eq!(
+        tick(app),
+        Tick::new(before.raw() + 1),
+        "developer step must commit exactly one tick"
+    );
 }
 
 fn set_runtime_save_path(app: &mut App, path: &Path) {
@@ -117,11 +125,7 @@ fn set_runtime_save_path(app: &mut App, path: &Path) {
         .runtime_save_path = path.display().to_string();
 }
 
-fn save_runtime(
-    app: &mut App,
-    path: &Path,
-    asset_root: &Path,
-) -> (PortableSaveFile, Duration) {
+fn save_runtime(app: &mut App, path: &Path, asset_root: &Path) -> (PortableSaveFile, Duration) {
     set_runtime_save_path(app, path);
     let tick_before = app
         .world()
@@ -204,7 +208,13 @@ fn tamper_required_embodiment(source: &Path, target: &Path) {
 fn paused_sanctuary(
     label: &str,
     population: u16,
-) -> (App, PathBuf, PathBuf, bevy::prelude::Entity, PortableSaveFile) {
+) -> (
+    App,
+    PathBuf,
+    PathBuf,
+    bevy::prelude::Entity,
+    PortableSaveFile,
+) {
     let root = isolated_root(label);
     let asset_root = root.join("assets");
     fs::create_dir_all(&asset_root).expect("create isolated asset root");
@@ -323,8 +333,16 @@ fn paused_worker_publishes_and_reloads_an_exact_checkpoint() {
     let ux = app.world().resource::<Fvr05ProductionUxStateResource>();
     assert!(ux.settings.paused);
     assert!(ux.last_error.is_none(), "{:?}", ux.last_error);
-    assert!(ux.last_action.starts_with("Loaded authoritative production runtime:"), "{}", ux.last_action);
-    let frame = &app.world().resource::<LiveBrainPresentationFrameResource>().current;
+    assert!(
+        ux.last_action
+            .starts_with("Loaded authoritative production runtime:"),
+        "{}",
+        ux.last_action
+    );
+    let frame = &app
+        .world()
+        .resource::<LiveBrainPresentationFrameResource>()
+        .current;
     assert_eq!(frame.authoritative_world_tick, saved.world.tick);
     assert_eq!(frame.organism_count(), saved.creatures.len());
     drop(app);
@@ -424,7 +442,11 @@ fn production_save_load_restores_every_authority_and_rejects_missing_embodiment_
         let forward = camera.rotation * bevy::math::Vec3::NEG_Z;
         let focus = surface
             .ray_hit(
-                alife_core::Vec3f::new(camera.translation.x, camera.translation.y, camera.translation.z),
+                alife_core::Vec3f::new(
+                    camera.translation.x,
+                    camera.translation.y,
+                    camera.translation.z,
+                ),
                 alife_core::Vec3f::new(forward.x, forward.y, forward.z),
                 1500.0,
             )
@@ -443,7 +465,10 @@ fn production_save_load_restores_every_authority_and_rejects_missing_embodiment_
                 .len(),
         );
     }
-    assert!(visited.len() >= 3, "camera must visit distinct island areas: {visited:?}");
+    assert!(
+        visited.len() >= 3,
+        "camera must visit distinct island areas: {visited:?}"
+    );
     assert!(
         mesh_counts.iter().max().unwrap() - mesh_counts.iter().min().unwrap() < 100,
         "terrain mesh assets must remain bounded: {mesh_counts:?}"

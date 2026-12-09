@@ -181,8 +181,10 @@ impl GpuLiveBrainRuntime {
         });
         let index_started = self.performance_measurement_enabled.then(Instant::now);
         let perception_index = self.world.build_perception_batch_index()?;
-        self.performance_metrics.perception_index_wall_ns = self.performance_metrics
-            .perception_index_wall_ns.saturating_add(index_started.map_or(0, elapsed_ns));
+        self.performance_metrics.perception_index_wall_ns = self
+            .performance_metrics
+            .perception_index_wall_ns
+            .saturating_add(index_started.map_or(0, elapsed_ns));
         let mut perception_timing = alife_world::HeadlessPerceptionTiming::default();
         self.performance_metrics.tick_preamble_wall_ns = self
             .performance_metrics
@@ -560,12 +562,19 @@ impl GpuLiveBrainRuntime {
                 preparation_stage = "grounded draft";
                 let (draft, candidate_binding) = if measure_preparation {
                     self.world.perception_frame_draft_profiled(
-                        OrganismId(raw), tick_before, self.sensor_profile, resident.homeostasis,
-                        &perception_index, &mut perception_timing,
+                        OrganismId(raw),
+                        tick_before,
+                        self.sensor_profile,
+                        resident.homeostasis,
+                        &perception_index,
+                        &mut perception_timing,
                     )?
                 } else {
                     self.world.perception_frame_draft_indexed_with_bindings(
-                        OrganismId(raw), tick_before, self.sensor_profile, resident.homeostasis,
+                        OrganismId(raw),
+                        tick_before,
+                        self.sensor_profile,
+                        resident.homeostasis,
                         &perception_index,
                     )?
                 };
@@ -669,12 +678,18 @@ impl GpuLiveBrainRuntime {
                 )?;
             }
         }
-        self.performance_metrics.perception_visibility_wall_ns = self.performance_metrics
-            .perception_visibility_wall_ns.saturating_add(perception_timing.visibility_ns);
-        self.performance_metrics.candidate_enumeration_wall_ns = self.performance_metrics
-            .candidate_enumeration_wall_ns.saturating_add(perception_timing.candidates_ns);
-        self.performance_metrics.perception_terrain_vision_wall_ns = self.performance_metrics
-            .perception_terrain_vision_wall_ns.saturating_add(perception_timing.terrain_vision_ns);
+        self.performance_metrics.perception_visibility_wall_ns = self
+            .performance_metrics
+            .perception_visibility_wall_ns
+            .saturating_add(perception_timing.visibility_ns);
+        self.performance_metrics.candidate_enumeration_wall_ns = self
+            .performance_metrics
+            .candidate_enumeration_wall_ns
+            .saturating_add(perception_timing.candidates_ns);
+        self.performance_metrics.perception_terrain_vision_wall_ns = self
+            .performance_metrics
+            .perception_terrain_vision_wall_ns
+            .saturating_add(perception_timing.terrain_vision_ns);
         self.performance_metrics
             .perception_sleep_preparation_wall_ns = self
             .performance_metrics

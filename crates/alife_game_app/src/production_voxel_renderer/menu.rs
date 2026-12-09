@@ -3,8 +3,6 @@ mod field_camera;
 mod garden_survey;
 pub(super) mod island_map;
 pub(super) mod sanctuary;
-#[cfg(feature = "gpu-runtime")]
-pub(crate) use sanctuary::{breed_eligible, promote_breed};
 use super::{
     parchment as paper,
     status_hud::{Control, HudInput},
@@ -17,6 +15,8 @@ use bevy::input::{keyboard::KeyboardInput, ButtonState};
 use bevy::prelude::*;
 use bevy::ui::BorderColor;
 use bevy::ui::{BorderRadius, FocusPolicy, UiRect};
+#[cfg(feature = "gpu-runtime")]
+pub(crate) use sanctuary::{breed_eligible, promote_breed};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum Screen {
@@ -323,7 +323,8 @@ impl MenuState {
     }
 
     fn busy(&self) -> bool {
-        if self.sanctuary_busy || matches!(self.load_phase, LoadPhase::Queued | LoadPhase::Applying) {
+        if self.sanctuary_busy || matches!(self.load_phase, LoadPhase::Queued | LoadPhase::Applying)
+        {
             return true;
         }
         #[cfg(feature = "gpu-runtime")]
@@ -447,15 +448,17 @@ impl MenuState {
             let horizontal_control = self.rows().get(self.selected).is_some_and(|row| {
                 matches!(row.0, Action::Sanctuary(sanctuary::Control::Volume(_)))
             });
-            if count != 0 && (keyboard.just_pressed(KeyCode::ArrowDown)
-                || (!horizontal_control && keyboard.just_pressed(KeyCode::ArrowRight))
-                || (tab && !reverse))
+            if count != 0
+                && (keyboard.just_pressed(KeyCode::ArrowDown)
+                    || (!horizontal_control && keyboard.just_pressed(KeyCode::ArrowRight))
+                    || (tab && !reverse))
             {
                 self.selected = (self.selected + 1) % count;
             }
-            if count != 0 && (keyboard.just_pressed(KeyCode::ArrowUp)
-                || (!horizontal_control && keyboard.just_pressed(KeyCode::ArrowLeft))
-                || (tab && reverse))
+            if count != 0
+                && (keyboard.just_pressed(KeyCode::ArrowUp)
+                    || (!horizontal_control && keyboard.just_pressed(KeyCode::ArrowLeft))
+                    || (tab && reverse))
             {
                 self.selected = (self.selected + count - 1) % count;
             }
@@ -469,7 +472,10 @@ impl MenuState {
                         .map(Action::MapPin)
                 });
             }
-            if matches!(self.screen, Screen::Main | Screen::Speed | Screen::Photos | Screen::Garden) {
+            if matches!(
+                self.screen,
+                Screen::Main | Screen::Speed | Screen::Photos | Screen::Garden
+            ) {
                 if keyboard.just_pressed(KeyCode::KeyS) {
                     action = Some(Action::Save);
                 }
@@ -1056,15 +1062,29 @@ fn handle_input_with_availability(world: &mut World, availability: LoadAvailabil
             // Drain the whole batch even when blocked. Only controls on the
             // page visible before this batch can activate, never the next page.
             for request in state.accessible_reader.read(messages) {
-                if focused && !conversation_open && screen_before == Screen::Settings
-                    && matches!(request.0.action, AccessibleAction::Increment | AccessibleAction::Decrement)
+                if focused
+                    && !conversation_open
+                    && screen_before == Screen::Settings
+                    && matches!(
+                        request.0.action,
+                        AccessibleAction::Increment | AccessibleAction::Decrement
+                    )
                 {
                     volume = controls.iter().find_map(|(entity, screen, action)| {
                         if *entity != request.0.target.0 || *screen != screen_before {
                             return None;
                         }
-                        let Action::Sanctuary(sanctuary::Control::Volume(bus)) = *action else { return None; };
-                        Some((bus, if request.0.action == AccessibleAction::Increment { 0.05 } else { -0.05 }))
+                        let Action::Sanctuary(sanctuary::Control::Volume(bus)) = *action else {
+                            return None;
+                        };
+                        Some((
+                            bus,
+                            if request.0.action == AccessibleAction::Increment {
+                                0.05
+                            } else {
+                                -0.05
+                            },
+                        ))
                     });
                 }
                 if focused
@@ -1147,7 +1167,10 @@ fn handle_input_with_availability(world: &mut World, availability: LoadAvailabil
     }
     #[cfg(feature = "gpu-runtime")]
     if before != world.resource::<MenuState>().screen
-        && matches!(world.resource::<MenuState>().screen, Screen::Map | Screen::Photos)
+        && matches!(
+            world.resource::<MenuState>().screen,
+            Screen::Map | Screen::Photos
+        )
         && world.contains_resource::<bevy::ecs::message::Messages<spatial_audio::Cue>>()
     {
         world.write_message(spatial_audio::Cue::interface(spatial_audio::Sound::Paper));
@@ -1385,7 +1408,10 @@ fn sync_ui(
     ux: Res<Fvr05ProductionUxStateResource>,
     mut roots: Query<(&MenuRoot, &mut Node)>,
     mut buttons: Query<(
-        &MenuButton, &Interaction, &mut BackgroundColor, &mut BorderColor,
+        &MenuButton,
+        &Interaction,
+        &mut BackgroundColor,
+        &mut BorderColor,
         Option<&sanctuary::SettingSelected>,
     )>,
     glyphs: Res<MenuGlyphs>,
@@ -1559,11 +1585,18 @@ fn apply_layout(world: &mut World, size: Vec2) {
                 node.padding.bottom = Val::Px(bottom);
             }
         } else if let Some(panel) = panel {
-            if matches!(panel.0, Screen::Worlds | Screen::NewWorld | Screen::Settings | Screen::ConfirmDelete) {
+            if matches!(
+                panel.0,
+                Screen::Worlds | Screen::NewWorld | Screen::Settings | Screen::ConfirmDelete
+            ) {
                 let padding = UiRect::all(Val::Px(if size.y < 300. { 7. } else { 21. }));
                 let row_gap = Val::Px(if size.y < 300. { 6. } else { 14. });
-                if node.padding != padding { node.padding = padding; }
-                if node.row_gap != row_gap { node.row_gap = row_gap; }
+                if node.padding != padding {
+                    node.padding = padding;
+                }
+                if node.row_gap != row_gap {
+                    node.row_gap = row_gap;
+                }
                 continue;
             }
             if panel.0.illustrated() {
@@ -1589,8 +1622,12 @@ fn apply_layout(world: &mut World, size: Vec2) {
             if wide {
                 let padding = UiRect::all(Val::Px(if size.y < 300. { 3. } else { 14. }));
                 let row_gap = Val::Px(if size.y < 300. { 2. } else { 10. });
-                if node.padding != padding { node.padding = padding; }
-                if node.row_gap != row_gap { node.row_gap = row_gap; }
+                if node.padding != padding {
+                    node.padding = padding;
+                }
+                if node.row_gap != row_gap {
+                    node.row_gap = row_gap;
+                }
             }
             let width: f32 = if wide {
                 344.
@@ -1623,10 +1660,18 @@ fn apply_layout(world: &mut World, size: Vec2) {
                 node.column_gap = Val::Px(10.0);
             }
         } else if let Some(button) = button {
-            if matches!(button.screen, Screen::Worlds | Screen::NewWorld | Screen::Settings | Screen::ConfirmDelete) {
-                if !matches!(button.action, Action::Sanctuary(sanctuary::Control::Volume(_))) {
+            if matches!(
+                button.screen,
+                Screen::Worlds | Screen::NewWorld | Screen::Settings | Screen::ConfirmDelete
+            ) {
+                if !matches!(
+                    button.action,
+                    Action::Sanctuary(sanctuary::Control::Volume(_))
+                ) {
                     let height = Val::Px(if size.y < 300. { 29. } else { 36. });
-                    if node.height != height { node.height = height; }
+                    if node.height != height {
+                        node.height = height;
+                    }
                 }
                 continue;
             }
@@ -1960,9 +2005,12 @@ mod tests {
                 ));
                 spawn_ui(app.world_mut());
                 if screen == Screen::Settings {
-                    app.insert_resource(MenuState { screen, ..default() })
-                        .insert_resource(load_tests::ux())
-                        .init_resource::<sanctuary::Shelf>();
+                    app.insert_resource(MenuState {
+                        screen,
+                        ..default()
+                    })
+                    .insert_resource(load_tests::ux())
+                    .init_resource::<sanctuary::Shelf>();
                     sanctuary::prepare(app.world_mut());
                 }
                 apply_layout(app.world_mut(), size);
@@ -2024,7 +2072,10 @@ mod tests {
                         Screen::Map => MAP.len(),
                         Screen::Settings => 8,
                         Screen::ConfirmLoad => 2,
-                        Screen::Closed | Screen::Worlds | Screen::NewWorld | Screen::ConfirmDelete => 0,
+                        Screen::Closed
+                        | Screen::Worlds
+                        | Screen::NewWorld
+                        | Screen::ConfirmDelete => 0,
                     }
                 );
                 receipts.push(serde_json::json!({"viewport":[size.x,size.y],"screen":format!("{:?}",screen),"buttons":rows}));

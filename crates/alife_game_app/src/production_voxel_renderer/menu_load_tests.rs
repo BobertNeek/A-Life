@@ -1159,7 +1159,11 @@ mod accessible_input {
         activate(&mut app, Screen::Speed, Action::Back);
         activate(&mut app, Screen::Main, Action::Settings);
         assert_eq!(app.world().resource::<MenuState>().screen, Screen::Settings);
-        activate(&mut app, Screen::Settings, Action::Sanctuary(sanctuary::Control::Tab(2)));
+        activate(
+            &mut app,
+            Screen::Settings,
+            Action::Sanctuary(sanctuary::Control::Tab(2)),
+        );
         activate(&mut app, Screen::Settings, Action::Focus);
         assert_eq!(
             app.world_mut().resource_mut::<MenuState>().pending.take(),
@@ -1262,7 +1266,11 @@ mod accessible_input {
             .unwrap()
             .is_hidden());
         activate(&mut app, Screen::Main, Action::Settings);
-        activate(&mut app, Screen::Settings, Action::Sanctuary(sanctuary::Control::Tab(2)));
+        activate(
+            &mut app,
+            Screen::Settings,
+            Action::Sanctuary(sanctuary::Control::Tab(2)),
+        );
         let focus = button(app.world_mut(), Screen::Settings, Action::Focus);
         assert_eq!(
             app.world()
@@ -1452,9 +1460,13 @@ mod accessible_input {
                 // between the control and its dialog must participate.
                 let mut ancestor = parent.parent();
                 let dialog = loop {
-                    let node = app.world().get::<AccessibilityNode>(ancestor)
+                    let node = app
+                        .world()
+                        .get::<AccessibilityNode>(ancestor)
                         .expect("menu rows must not be orphaned from their dialog");
-                    if node.role() == Role::Dialog { break node; }
+                    if node.role() == Role::Dialog {
+                        break node;
+                    }
                     assert_eq!(node.role(), Role::Group);
                     ancestor = app.world().get::<ChildOf>(ancestor).unwrap().parent();
                 };

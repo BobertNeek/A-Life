@@ -21,7 +21,11 @@ pub fn authoritative_persistence_diagnostics_for_test(app: &bevy::prelude::App) 
         .get_non_send_resource::<ProductionGpuBrainRuntimeResource>()
         .map(|owner| owner.runtime.persistence_shutdown_diagnostics())
         .unwrap_or_else(|| "runtime in authoritative worker".into());
-    format!("paused={}, failed={}, {diagnostics}", schedule.is_paused(), schedule.failed)
+    format!(
+        "paused={}, failed={}, {diagnostics}",
+        schedule.is_paused(),
+        schedule.failed
+    )
 }
 #[cfg(feature = "gpu-runtime")]
 pub(crate) use live_tick_worker::LastCommittedIslandClimate;
@@ -770,7 +774,9 @@ fn tick_production_gpu_brain(
     }
 
     let desktop = worker.as_mut().filter(|worker| worker.dispatch_enabled);
-    let frame_delta = desktop.as_ref().map_or(time.delta_secs(), |worker| worker.elapsed);
+    let frame_delta = desktop
+        .as_ref()
+        .map_or(time.delta_secs(), |worker| worker.elapsed);
     if desktop.as_ref().is_none_or(|worker| !worker.published) {
         schedule.animation_speed = 0.0;
     }
@@ -827,9 +833,13 @@ fn tick_production_gpu_brain(
     if ticks_to_run == 1 && rate == Some(1) && !consume_step {
         if let Some(worker) = desktop {
             schedule.scheduler_attempts = schedule.scheduler_attempts.saturating_add(1);
-            worker.queued = Some(live_tick_worker::PendingWork::Tick(live_tick_worker::TickAttempt {
-                step: false, paced: true, unspent: 1,
-            }));
+            worker.queued = Some(live_tick_worker::PendingWork::Tick(
+                live_tick_worker::TickAttempt {
+                    step: false,
+                    paced: true,
+                    unspent: 1,
+                },
+            ));
             return;
         }
     }
@@ -865,7 +875,10 @@ fn tick_production_gpu_brain(
 }
 
 #[cfg(feature = "gpu-runtime")]
-#[allow(clippy::too_many_arguments, reason = "Foreground and worker ticks share one publication boundary.")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Foreground and worker ticks share one publication boundary."
+)]
 fn finish_gpu_tick(
     result: live_tick_worker::TickOutcome,
     attempt: live_tick_worker::TickAttempt,
@@ -874,7 +887,9 @@ fn finish_gpu_tick(
     authority: &mut ProductionGpuBrainAuthorityResource,
     schedule: &mut ProductionGpuBrainTickScheduleResource,
     presentation: &mut LiveBrainPresentationFrameResource,
-    mut performance: Option<&mut crate::production_voxel_renderer::Phase31PerformanceMetricsResource>,
+    mut performance: Option<
+        &mut crate::production_voxel_renderer::Phase31PerformanceMetricsResource,
+    >,
     commands: &mut Commands,
     map: &mut BevyEntityMap,
     profile: &mut ProductionTickProfile,
@@ -907,8 +922,7 @@ fn finish_gpu_tick(
         Ok(crate::GpuLiveTickOutcome::NoProgress(
             crate::GpuLiveNoProgressReason::CheckpointFailed,
         )) => {
-            schedule.checkpoint_failed_waits =
-                schedule.checkpoint_failed_waits.saturating_add(1);
+            schedule.checkpoint_failed_waits = schedule.checkpoint_failed_waits.saturating_add(1);
             schedule.failed = true;
             mark_production_gpu_authority_unavailable(
                 authority,
@@ -943,8 +957,7 @@ fn finish_gpu_tick(
         }
     }
     let publication_started = Instant::now();
-    let cognitive_snapshots = runtime
-        .live_cognitive_presentation_snapshots(&tick_summaries);
+    let cognitive_snapshots = runtime.live_cognitive_presentation_snapshots(&tick_summaries);
     if let Err(error) = schedule.scheduler.record_executed_ticks(1) {
         schedule.failed = true;
         mark_production_gpu_authority_unavailable(

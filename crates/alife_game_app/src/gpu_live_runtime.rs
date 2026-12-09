@@ -914,11 +914,7 @@ fn advance_and_synchronize_authority(
     let world_advance_started = Instant::now();
     let mut ecology_ns = 0;
     let advanced_tick = world
-        .advance_selected_body_contacts(
-            body_events,
-            sleeping_body_contacts,
-            Some(&mut ecology_ns),
-        )?
+        .advance_selected_body_contacts(body_events, sleeping_body_contacts, Some(&mut ecology_ns))?
         .outcome_tick;
     let world_advance_ns = elapsed_ns(world_advance_started);
     if advanced_tick != tick_after {
@@ -4599,8 +4595,13 @@ fn seal_prepared_selection_core(
     prepared: PreparedSealInput,
 ) -> Result<SealedWorldSelection, GameAppShellError> {
     seal_selection_in_world(
-        &mut MotorSealWorld::Single(world), residents, sealed_patch_count,
-        cognitive_work_cost_policy, schedule_sleep, rollback, prepared,
+        &mut MotorSealWorld::Single(world),
+        residents,
+        sealed_patch_count,
+        cognitive_work_cost_policy,
+        schedule_sleep,
+        rollback,
+        prepared,
     )
 }
 
@@ -7435,7 +7436,10 @@ impl GpuLiveBrainRuntime {
 
     #[cfg(feature = "bevy-app")]
     pub(crate) fn player_lineage_archive(&self) -> Option<(&LineageLibrary, &str)> {
-        Some((self.lineage_library.as_ref()?, self.lineage_run_id.as_deref()?))
+        Some((
+            self.lineage_library.as_ref()?,
+            self.lineage_run_id.as_deref()?,
+        ))
     }
 
     pub fn take_presentation_retirements(&mut self) -> Vec<WorldEntityId> {
@@ -9141,17 +9145,21 @@ impl GpuLiveBrainRuntime {
         let seal_started = Instant::now();
         let mut sealed = Vec::with_capacity(prepared.len());
         let seal_result = (|| -> Result<(), GameAppShellError> {
-            let mut world = if prepared.len() > 1
-                && rollback == WorldMutationRollback::EnclosingStagedTick
-            {
-                MotorSealWorld::Batch(self.world.begin_registered_motor_batch()?)
-            } else {
-                MotorSealWorld::Single(&mut self.world)
-            };
+            let mut world =
+                if prepared.len() > 1 && rollback == WorldMutationRollback::EnclosingStagedTick {
+                    MotorSealWorld::Batch(self.world.begin_registered_motor_batch()?)
+                } else {
+                    MotorSealWorld::Single(&mut self.world)
+                };
             for selection in prepared {
                 sealed.push(Self::seal_prepared_selection(
-                    &mut world, &mut self.residents, self.sealed_patch_count,
-                    self.cognitive_work_cost_policy, self.schedule_sleep, selection, rollback,
+                    &mut world,
+                    &mut self.residents,
+                    self.sealed_patch_count,
+                    self.cognitive_work_cost_policy,
+                    self.schedule_sleep,
+                    selection,
+                    rollback,
                 )?);
             }
             Ok(())

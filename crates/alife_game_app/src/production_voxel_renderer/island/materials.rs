@@ -1,6 +1,6 @@
 //! Display-only sky and water driven by the island's authoritative climate.
 use super::*;
-use alife_world::{ISLAND_DAY_TICKS, IslandClimate, IslandWeather};
+use alife_world::{IslandClimate, IslandWeather, ISLAND_DAY_TICKS};
 use bevy::{
     asset::RenderAssetUsages,
     camera::visibility::NoFrustumCulling,
@@ -187,7 +187,11 @@ impl IslandMaterials {
 }
 
 impl Water {
-    pub(super) fn bind_surface_detail(&mut self, edge: Option<Handle<Image>>, detail: Option<Handle<Image>>) {
+    pub(super) fn bind_surface_detail(
+        &mut self,
+        edge: Option<Handle<Image>>,
+        detail: Option<Handle<Image>>,
+    ) {
         self.edge = edge;
         self.has_detail = u32::from(detail.is_some());
         self.detail = detail;
@@ -372,7 +376,9 @@ fn update_glow(
                 continue;
             };
             let intensity = recipe.daylight + dark * (recipe.evening - recipe.daylight);
-            let Some(material) = materials.get(id) else { continue; };
+            let Some(material) = materials.get(id) else {
+                continue;
+            };
             let original = authored.entry(id.id()).or_insert(material.emissive);
             let glow = LinearRgba::rgb(
                 original.red * intensity,

@@ -162,7 +162,14 @@ fn spawn_mist_falls_cliff_rocks(
     // without altering authoritative `alife_world` layout or save digests.
     let surface = terrain.surface();
     let boulders = [
-        ("mossy_boulder_b", 7.2_f32, -156.2_f32, 1.15_f32, 1.25_f32, 0.68_f32),
+        (
+            "mossy_boulder_b",
+            7.2_f32,
+            -156.2_f32,
+            1.15_f32,
+            1.25_f32,
+            0.68_f32,
+        ),
         ("mossy_boulder_a", 9.6, -155.6, 0.45, 1.45, 0.72),
         ("mossy_boulder_b", 12.8, -156.2, 1.72, 1.55, 0.78),
         ("mossy_boulder_a", 16.0, -153.4, 2.85, 1.35, 0.62),
