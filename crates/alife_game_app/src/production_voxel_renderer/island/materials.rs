@@ -166,8 +166,8 @@ const GLOW_ART: &[(&str, &[Emission])] = &[
         "props/egg_incubator_cradle",
         &[Emission {
             material: "AmberGlass",
-            daylight: 0.55,
-            evening: 1.2,
+            daylight: 0.32,
+            evening: 0.42,
         }],
     ),
     (

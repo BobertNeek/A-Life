@@ -338,6 +338,16 @@ impl HearthlingVisual {
         }
     }
 
+    pub(super) fn portrait_scale(&self) -> f32 {
+        match self.stage {
+            "Baby" => 0.58,
+            "Child" => 0.68,
+            "Adolescent" => 0.88,
+            "Elder" => 0.99,
+            _ => 1.0,
+        }
+    }
+
     pub(super) fn capture_feedback(&self) -> serde_json::Value {
         serde_json::json!({
             "last_confirmed_ingestion_tick": self.feedback.last_ingestion_tick,

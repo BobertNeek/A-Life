@@ -75,34 +75,52 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
     let p = world_pos.xz / 4.7;
     let dx = dpdx(p);
     let dy = dpdy(p);
-    let footprint = 4.7 * max(length(dx), length(dy));
-    let strength = 1.0 - smoothstep(0.025, 0.22, footprint);
+    let cliff = smoothstep(0.22, 0.58, 1.0 - n.y);
+    let horiz = (world_pos.x * abs(n.z) + world_pos.z * abs(n.x)) / (abs(n.x) + abs(n.z) + 1e-4);
+    let p_wall = vec2(horiz, world_pos.y * 1.15) / 4.7;
+    let dx_wall = dpdx(p_wall);
+    let dy_wall = dpdy(p_wall);
+    let p_rock = mix(p, p_wall, cliff);
+    let dx_rock = mix(dx, dx_wall, cliff);
+    let dy_rock = mix(dy, dy_wall, cliff);
+    let foot_xz = 4.7 * max(length(dx), length(dy));
+    let foot_wall = 4.7 * max(length(dx_wall), length(dy_wall));
+    let footprint = mix(foot_xz, foot_wall, cliff);
+    let strength = 1.0 - smoothstep(0.025, 0.24, footprint);
     let greenery = max(geographic.g - geographic.r, 0.0);
     let rock = smoothstep(0.10, 0.30, 1.0 - n.y - greenery * 0.6);
-    let broad_roughness = mix(0.84, 0.65, rock);
+    let broad_roughness = mix(0.84, 0.68, rock);
     let weather_roughness = surface.material.perceptual_roughness;
     surface.material.perceptual_roughness = weather_roughness * broad_roughness;
+    // Subtle world-space geological rock strata on steep cliffs so vertical faces
+    // stay crisp and banded even beyond close-detail fade range.
+    let strata_wave = sin(world_pos.y * 1.65 + sin(world_pos.x * 0.19 + world_pos.z * 0.17) * 1.45)
+        + 0.45 * sin(world_pos.y * 3.7 + world_pos.x * 0.11 - world_pos.z * 0.13);
+    let strata = mix(1.0, clamp(0.92 + 0.11 * strata_wave, 0.78, 1.12), cliff * rock);
     if strength > 0.0 {
         let noise = sin(dot(world_pos.xz, vec2(0.141, 0.063))
                         + 0.7 * sin(dot(world_pos.xz, vec2(0.058, -0.091))));
         let weight = 0.5 + 0.35 * noise;
         // Slope and geographic pigment are continuous across triangles. Blend
-        // the two substrates independently of the flat per-face atlas ID.
+        // the two substrates independently of the flat per-face atlas ID, using
+        // single-tap wall projection on steep cliff faces to avoid UV stretching.
         var detail: Contact;
         if rock <= 0.0 {
             detail = contact_pair(vec2(0.0, 0.0), vec2(2.0, 0.0), p, dx, dy, weight);
         } else if rock >= 1.0 {
-            detail = contact_pair(vec2(3.0, 1.0), vec2(0.0, 2.0), p, dx, dy, weight);
+            detail = contact_pair(vec2(3.0, 1.0), vec2(0.0, 2.0), p_rock, dx_rock, dy_rock, weight);
         } else {
             detail = blend_contact(
                 contact_pair(vec2(0.0, 0.0), vec2(2.0, 0.0), p, dx, dy, weight),
-                contact_pair(vec2(3.0, 1.0), vec2(0.0, 2.0), p, dx, dy, weight), rock);
+                contact_pair(vec2(3.0, 1.0), vec2(0.0, 2.0), p_rock, dx_rock, dy_rock, weight), rock);
         }
-        surface.material.base_color = vec4(geographic * mix(1.0, detail.contrast, strength * 0.64), 1.0);
+        surface.material.base_color = vec4(geographic * strata * mix(1.0, detail.contrast, strength * 0.64), 1.0);
         surface.material.perceptual_roughness = weather_roughness * mix(broad_roughness, detail.orm.g, strength);
         surface.diffuse_occlusion *= mix(1.0, detail.orm.r, strength * 0.65);
         surface.N = normalize(broad_normal + strength * 0.48
             * (east * detail.slope.x + south * detail.slope.y));
+    } else if cliff * rock > 0.0 {
+        surface.material.base_color = vec4(geographic * strata, 1.0);
     }
 #endif
     var out: FragmentOutput;

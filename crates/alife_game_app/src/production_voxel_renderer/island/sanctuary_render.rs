@@ -106,7 +106,7 @@ pub(super) fn start(world: &mut World, terrain: &alife_world::WorldTerrain) {
             let offset = if emberstone {
                 Vec3::new(0., 0.83, 0.)
             } else {
-                Vec3::new(0., 0.86, -2.01)
+                Vec3::new(0., 1.04, -1.48)
             };
             let source = pose.transform_point(offset);
             world.spawn((
@@ -118,25 +118,30 @@ pub(super) fn start(world: &mut World, terrain: &alife_world::WorldTerrain) {
                 Transform::from_translation(source),
                 HearthLight { emberstone },
                 PointLight {
-                    intensity: 180.,
-                    color: Color::srgb(1., 0.66, 0.32),
-                    range: if emberstone { 5.5 } else { 13.5 },
-                    radius: 0.24,
+                    intensity: 1400.,
+                    color: Color::srgb(1., 0.56, 0.20),
+                    range: if emberstone { 5.8 } else { 14.5 },
+                    radius: if emberstone { 0.24 } else { 0.36 },
                     shadows_enabled: !emberstone,
                     ..default()
                 },
                 Fvr04ProductionRuntimeSceneRoot,
             ));
+            let mote_source = pose.transform_point(if emberstone {
+                Vec3::new(0., 0.83, 0.)
+            } else {
+                Vec3::new(0., 0.86, -2.01)
+            });
             for index in 0..10 {
                 world.spawn((
                     EmberMote {
-                        source,
+                        source: mote_source,
                         index,
                         emberstone,
                     },
                     Mesh3d(mote_mesh.clone()),
                     MeshMaterial3d(mote_material.clone()),
-                    Transform::from_translation(source),
+                    Transform::from_translation(mote_source),
                     Visibility::Hidden,
                     NotShadowCaster,
                     bevy::picking::Pickable::IGNORE,
@@ -144,6 +149,43 @@ pub(super) fn start(world: &mut World, terrain: &alife_world::WorldTerrain) {
                 ));
             }
         }
+    }
+    spawn_mist_falls_cliff_rocks(world, terrain, &server);
+}
+
+fn spawn_mist_falls_cliff_rocks(
+    world: &mut World,
+    terrain: &alife_world::WorldTerrain,
+    server: &AssetServer,
+) {
+    // Visual-only rocky crag outcrops dressing Mist Falls' steep heightfield rims
+    // without altering authoritative `alife_world` layout or save digests.
+    let surface = terrain.surface();
+    let boulders = [
+        ("mossy_boulder_b", 7.2_f32, -156.2_f32, 1.15_f32, 1.25_f32, 0.68_f32),
+        ("mossy_boulder_a", 9.6, -155.6, 0.45, 1.45, 0.72),
+        ("mossy_boulder_b", 12.8, -156.2, 1.72, 1.55, 0.78),
+        ("mossy_boulder_a", 16.0, -153.4, 2.85, 1.35, 0.62),
+        ("mossy_boulder_b", 10.6, -152.6, 0.95, 1.15, 0.58),
+        ("mossy_boulder_a", -9.2, -155.8, 2.10, 1.35, 0.68),
+        ("mossy_boulder_b", -12.6, -153.6, 0.30, 1.25, 0.58),
+    ];
+    for (asset, x, z, yaw, scale, sink) in boulders {
+        let Some(y) = surface.bed_height(x, z) else {
+            continue;
+        };
+        let path = format!("landscape/island-v2/sanctuary/{asset}.glb");
+        let scene: Handle<Scene> = server.load(GltfAssetLabel::Scene(0).from_asset(path));
+        let mut root = world.spawn((
+            Name::new(format!("Mist Falls cliff {asset}")),
+            SceneRoot(scene),
+            Transform::from_xyz(x, y - sink, z)
+                .with_rotation(Quat::from_rotation_y(yaw))
+                .with_scale(Vec3::splat(scale)),
+            Fvr04ProductionRuntimeSceneRoot,
+            bevy::picking::Pickable::IGNORE,
+        ));
+        root.observe(configure_scene);
     }
 }
 
@@ -327,11 +369,11 @@ pub(in crate::production_voxel_renderer) fn update(world: &mut World) {
         .iter_mut(world)
     {
         let base = if hearth.emberstone {
-            2400.
+            2800.
         } else if evening {
-            6800.
+            34_000.
         } else {
-            220.
+            1400.
         };
         light.intensity =
             base * (1. + (elapsed * 11.3).sin() * 0.085 + (elapsed * 20.7).sin() * 0.055);

@@ -4615,33 +4615,43 @@ fn spawn_fvr03_selection_marker(
 }
 
 fn spawn_creature_focus_lantern(app: &mut App) {
-    use bevy::prelude::Meshable;
     let world = app.world_mut();
-    // A small pendant, not a nameplate: it stays clear of the eyes and ears.
-    let mesh = world.resource_mut::<Assets<Mesh>>().add(
-        bevy::math::primitives::Sphere::new(1.0)
-            .mesh()
-            .ico(0)
-            .expect("valid icosahedron"),
-    );
+    // Subtle translucent golden ring at the creature's feet rather than a
+    // floating diamond over its head. The parent keeps the +1.55 m anchor
+    // expected by selection-tracking invariants while the ring sits at ground level.
+    let ring = world
+        .resource_mut::<Assets<Mesh>>()
+        .add(bevy::math::primitives::Annulus::new(0.43, 0.48));
     let material = world
         .resource_mut::<Assets<StandardMaterial>>()
         .add(StandardMaterial {
-            base_color: Color::srgb(0.93, 0.78, 0.44),
-            emissive: bevy::color::LinearRgba::rgb(0.35, 0.19, 0.04),
-            perceptual_roughness: 0.4,
+            base_color: Color::srgba(0.97, 0.82, 0.44, 0.48),
+            unlit: true,
+            alpha_mode: bevy::render::alpha::AlphaMode::Blend,
+            cull_mode: None,
             ..default()
         });
-    world.spawn((
-        Name::new("Creature focus lantern"),
-        Mesh3d(mesh),
-        MeshMaterial3d(material),
-        Transform::from_scale(Vec3::new(0.085, 0.125, 0.085)),
-        Visibility::Hidden,
-        bevy::light::NotShadowCaster,
-        Fvr04ProductionCreatureWorldLabel,
-        crate::terrain_lighting::player_guide_layer(),
-    ));
+    world
+        .spawn((
+            Name::new("Creature focus lantern"),
+            Transform::default(),
+            Visibility::Hidden,
+            Fvr04ProductionCreatureWorldLabel,
+            crate::terrain_lighting::player_guide_layer(),
+        ))
+        .with_children(|parent| {
+            parent.spawn((
+                Name::new("Creature focus ground ring"),
+                Mesh3d(ring),
+                MeshMaterial3d(material),
+                Transform::from_xyz(0.0, -1.50, 0.0)
+                    .with_rotation(Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2)),
+                Visibility::Inherited,
+                bevy::light::NotShadowCaster,
+                bevy::picking::Pickable::IGNORE,
+                crate::terrain_lighting::player_guide_layer(),
+            ));
+        });
 }
 
 fn spawn_fvr05_production_ux_ui(app: &mut App) {

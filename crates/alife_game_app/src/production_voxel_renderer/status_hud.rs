@@ -1148,8 +1148,8 @@ pub(super) fn spawn_portrait(world: &mut World) {
     let texture = world
         .resource_mut::<Assets<Image>>()
         .add(Image::new_target_texture(
-            96,
-            96,
+            128,
+            128,
             TextureFormat::Rgba8UnormSrgb,
             None,
         ));
@@ -1165,14 +1165,14 @@ pub(super) fn spawn_portrait(world: &mut World) {
         },
         RenderTarget::Image(texture.clone().into()),
         Projection::Perspective(PerspectiveProjection {
-            fov: 38_f32.to_radians(),
-            near: 0.12,
-            far: 6.,
+            fov: 32_f32.to_radians(),
+            near: 0.08,
+            far: 2.2,
             ..default()
         }),
         AmbientLight {
             color: paper::PAPER,
-            brightness: 600.,
+            brightness: 720.,
             ..default()
         },
         Msaa::Off,
@@ -1191,9 +1191,12 @@ fn sync_portrait(world: &mut World, selected: Option<WorldEntityId>) {
         let entity = world.get_resource::<BevyEntityMap>()?.bevy_entity(id)?;
         let root = world.get::<ProductionCreatureAssemblyRoot>(entity)?;
         let transform = world.get::<Transform>(entity)?;
+        let scale = world
+            .get::<super::hearthling::HearthlingVisual>(entity)
+            .map_or(1.0, super::hearthling::HearthlingVisual::portrait_scale);
         (root.stable_id == id).then(|| {
-            let center = transform.translation + Vec3::Y * 0.81;
-            let offset = transform.rotation * Vec3::new(1.45, 0.66, 1.14);
+            let center = transform.translation + Vec3::Y * (0.74 * scale);
+            let offset = transform.rotation * (Vec3::new(0.32, 0.10, 0.94) * scale);
             Transform::from_translation(center + offset).looking_at(center, Vec3::Y)
         })
     });

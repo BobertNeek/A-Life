@@ -70,7 +70,7 @@ fn vertex(in: Vertex) -> VertexOutput {
     let fur_clearance = min(protected_clearance(in.position, face_clearance[0]),
         min(protected_clearance(in.position, face_clearance[1]),
             protected_clearance(in.position, face_clearance[2])));
-    let loft = 0.083 * fur_length * layer * fade * fur_clearance * (1.0 - 0.73 * wet);
+    let loft = 0.050 * fur_length * layer * fade * fur_clearance * (1.0 - 0.73 * wet);
     let pattern = flow.rg * 2.0 - 1.0;
     let axis = select(vec3(0.0, 1.0, 0.0), vec3(1.0, 0.0, 0.0), abs(n.y) > 0.98);
     var t = unit(cross(axis, n));
@@ -119,20 +119,21 @@ fn fragment(in: VertexOutput) -> FragmentOutput {
     let length_mask = select(groom.b * 0.75, details.g, authored_lengths != 0u);
     let clump = select(0.5, details.b, authored_lengths != 0u);
     let flow = unit2(groom.rg * 2.0 - 1.0 + vec2(0.0001, 0.0));
-    let uv = in.uv - flow * layer * mix(0.0020, 0.0033, wet);
-    let grid = uv * mix(246.0, 168.0, wet);
+    let uv = in.uv - flow * layer * mix(0.0018, 0.0030, wet);
+    let grid = uv * mix(188.0, 140.0, wet);
     let cell = floor(grid);
     let rand = jitter(cell);
-    let offset = vec2(rand, jitter(cell + vec2(17.7, 41.3))) * 0.43 - 0.215;
+    let offset = vec2(rand, jitter(cell + vec2(17.7, 41.3))) * 0.41 - 0.205;
     let strand = fract(grid) - 0.5 - offset;
     let narrow = dot(strand, vec2(-flow.y, flow.x));
     let along = dot(strand, flow);
-    let tapered = mix(0.34, 0.054, layer) * mix(1.0, 1.38, wet);
-    let hair = length(vec2(narrow, along * mix(0.40, 0.23, wet)));
-    let smooth_edge = clamp(fwidth(hair), 0.012, 0.22);
+    let tapered = mix(0.42, 0.135, layer) * mix(1.0, 1.32, wet);
+    let hair = length(vec2(narrow, along * mix(0.24, 0.16, wet)));
+    let smooth_edge = clamp(fwidth(hair) * 1.15, 0.028, 0.26);
     let strand_mask = 1.0 - smoothstep(tapered - smooth_edge, tapered + smooth_edge, hair);
-    let tip = mix(rand, clump, 0.33);
-    let uneven_tips = 1.0 - smoothstep(0.57 + tip * 0.4, 0.69 + tip * 0.4, layer);
+    let tip = mix(rand, clump, 0.35);
+    let uneven_tips = (1.0 - smoothstep(0.50 + tip * 0.34, 0.88 + tip * 0.20, layer))
+        * (1.0 - 0.32 * layer * layer);
     let grow = smoothstep(0.035, 0.40, min(groom.b, length_mask * 1.35));
     var coverage = strand_mask * uneven_tips * grow * fade;
     var albedo = textureSample(dye, dye_sampler, in.uv).rgb * pigment.rgb;
@@ -145,8 +146,8 @@ fn fragment(in: VertexOutput) -> FragmentOutput {
     let v = unit(view.world_position - in.world_position.xyz);
     let facing = max(dot(n, v), 0.0);
     let rim = pow(1.0 - facing, 2.0);
-    let edge = mix(0.26, 1.0, smoothstep(0.0, 0.19, facing));
-    let alpha = coverage * mix(0.23, 0.37, rim) * edge * mix(1.0, 0.71, wet);
+    let edge = mix(0.32, 1.0, smoothstep(0.0, 0.22, facing));
+    let alpha = coverage * mix(0.26, 0.35, rim) * edge * mix(1.0, 0.72, wet);
     if alpha < 0.010 {
         discard;
     }
@@ -176,8 +177,8 @@ fn fragment(in: VertexOutput) -> FragmentOutput {
         let window = max(0.0, 1.0 - pow(d2 * fire.color_inverse_square_range.w, 2.0));
         let energy = fire.color_inverse_square_range.rgb * (view.exposure * window * window / d2);
         let l = unit(towards);
-        light += energy * (0.11 + 0.24 * max(0.0, dot(l, n)));
-        tip_light += energy * max(0.0, dot(-v, l));
+        light += energy * (0.16 + 0.36 * max(0.0, dot(l, n)));
+        tip_light += energy * (0.35 + 0.85 * max(0.0, dot(-v, l)));
     }
     let tips = tip_light * mix(albedo, vec3(0.72, 0.52, 0.32), 0.33)
         * rim * mix(0.1, 0.38, layer) * (1.0 - wet * 0.77);

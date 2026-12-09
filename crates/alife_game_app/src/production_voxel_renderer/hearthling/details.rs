@@ -86,12 +86,14 @@ impl DetailAssets {
                 }
             }
             Detail::Iris => {
+                material.base_color = Color::srgb(1.18, 1.12, 1.04);
                 material.alpha_mode = AlphaMode::Opaque;
                 material.specular_transmission = 0.0;
                 material.diffuse_transmission = 0.0;
+                material.reflectance = 0.5;
                 material.clearcoat = 1.0;
-                material.clearcoat_perceptual_roughness = 0.03;
-                material.perceptual_roughness = 0.05;
+                material.clearcoat_perceptual_roughness = 0.035;
+                material.perceptual_roughness = 0.04;
             }
             Detail::Cornea => return base.clone(),
         }
@@ -178,9 +180,10 @@ mod tests {
         assert_eq!(material.alpha_mode, AlphaMode::Opaque);
         assert_eq!(material.specular_transmission, 0.0);
         assert_eq!(material.diffuse_transmission, 0.0);
+        assert_eq!(material.reflectance, 0.5);
         assert_eq!(material.clearcoat, 1.0);
-        assert_eq!(material.clearcoat_perceptual_roughness, 0.03);
-        assert_eq!(material.perceptual_roughness, 0.05);
+        assert_eq!(material.clearcoat_perceptual_roughness, 0.035);
+        assert_eq!(material.perceptual_roughness, 0.04);
         assert!(iris.visibility().is_none());
         assert_eq!(
             Detail::named(CORNEA).unwrap().visibility(),
