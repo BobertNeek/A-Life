@@ -64,14 +64,20 @@ fn groom_light(
 @fragment
 fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOutput {
     var surface = pbr_input_from_standard_material(in, front);
-    let groom = textureSample(flow_map, flow_sampler, in.uv).rgb;
-    let coverage = select(smoothstep(0.065, 0.67, groom.b), 1.0, coat.y > 0.5);
+    surface.material.base_color = alpha_discard(surface.material, surface.material.base_color);
+    let guard_hair = coat.y > 0.5;
+    // Cutout cards already carry authored strand pigment. Leave the detailed
+    // groom and extra light/shadow evaluations to the underlying smooth skin.
+    var groom = vec3(0.5, 0.5, 1.0);
+    if !guard_hair {
+        groom = textureSample(flow_map, flow_sampler, in.uv).rgb;
+    }
+    let coverage = smoothstep(0.065, 0.67, groom.b);
     let wet = f32(get_tag(in.instance_index) & 255u) / 255.0;
     let damp = wet * coverage;
     let n = unit(surface.world_normal);
     let v = surface.V;
     let rim = pow(1.0 - clamp(dot(n, v), 0.0, 1.0), 3.0);
-    surface.material.base_color = alpha_discard(surface.material, surface.material.base_color);
     surface.material.base_color = vec4(surface.material.base_color.rgb * (1.0 - 0.25 * damp), surface.material.base_color.a);
     surface.material.perceptual_roughness = mix(surface.material.perceptual_roughness, 0.30, damp * 0.91);
     surface.N = unit(mix(surface.N, n, damp * 0.43));
@@ -80,9 +86,40 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
     var diffuse_rim = mix(dye, vec3(0.7, 0.6, 0.48), 0.30)
         * lights.ambient_color.rgb * view.exposure * rim * 0.13 * (1.0 - wet * 0.8);
 
-    if coat.x > 0.5 {
-        let thin = textureSample(ear_map, ear_sampler, in.uv).r * select(1.0, 0.0, coat.y > 0.5);
+    let hero_coat = coat.x > 0.5 && !guard_hair;
+    let camera_offset = view.world_position - in.world_position.xyz;
+    let detail = select(0.0, 1.0 - smoothstep(144.0, 324.0, dot(camera_offset, camera_offset)), hero_coat);
+    if lights.n_directional_lights > 0u {
+        let key = lights.directional_lights[0];
+        let back = max(dot(-v, key.direction_to_light), 0.0);
+        diffuse_rim += mix(dye, vec3(0.75, 0.65, 0.48), 0.40) * key.color.rgb
+            * (view.exposure * rim * back * 0.09 * (1.0 - 0.72 * wet) * (1.0 - detail));
+    }
+    if hero_coat {
+        // Keep sampling and derivatives uniform across each primitive. Only
+        // the costly extra per-light work fades out from 12 to 18 metres.
+        let thin = textureSample(ear_map, ear_sampler, in.uv).r;
         let t = strand_direction(in.world_position.xyz, in.uv, surface.N, groom.rg * 2.0 - 1.0);
+        diffuse_rim += detail * detailed_scatter(
+            in, surface.frag_coord.xy, surface.is_orthographic, n, v, t, dye, rim, wet, thin, detail,
+        );
+    }
+
+    // Compress only the additional scattering so close firelight remains warm.
+    let peak = max(diffuse_rim.r, max(diffuse_rim.g, diffuse_rim.b));
+    lit = vec4(lit.rgb + diffuse_rim * coverage / (1.0 + peak * 0.75), lit.a);
+    var out: FragmentOutput;
+    out.color = main_pass_post_lighting_processing(surface, lit);
+    return out;
+}
+
+fn detailed_scatter(
+    in: VertexOutput, frag_coord: vec2<f32>, orthographic: bool,
+    n: vec3<f32>, v: vec3<f32>, t: vec3<f32>, dye: vec3<f32>,
+    rim: f32, wet: f32, thin: f32, detail: f32,
+) -> vec3<f32> {
+    var scatter = vec3(0.0);
+    if detail > 0.0 {
         let view_z = (view.view_from_world * in.world_position).z;
         for (var i = 0u; i < lights.n_directional_lights; i += 1u) {
             let light = lights.directional_lights[i];
@@ -92,10 +129,10 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
                 let receiver = in.world_position + vec4(light.direction_to_light * (0.012 + thin * 0.04), 0.0);
                 shadow = fetch_directional_shadow(i, receiver, n, view_z);
             }
-            diffuse_rim += groom_light(n, v, t, light.direction_to_light, dye,
+            scatter += groom_light(n, v, t, light.direction_to_light, dye,
                 light.color.rgb * (view.exposure * shadow), rim, wet, thin);
         }
-        let cluster = clustering::fragment_cluster_index(surface.frag_coord.xy, view_z, surface.is_orthographic);
+        let cluster = clustering::fragment_cluster_index(frag_coord, view_z, orthographic);
         let range = clustering::unpack_clusterable_object_index_ranges(cluster);
         let end = min(range.first_point_light_index_offset + 6u, range.first_spot_light_index_offset);
         for (var j = range.first_point_light_index_offset; j < end; j += 1u) {
@@ -110,23 +147,10 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
             if (light.flags & POINT_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u {
                 shadow = fetch_point_shadow(id, in.world_position + vec4(l * (0.012 + thin * 0.04), 0.0), n);
             }
-            diffuse_rim += groom_light(n, v, t, l, dye,
+            scatter += groom_light(n, v, t, l, dye,
                 light.color_inverse_square_range.rgb * (view.exposure * attenuation * shadow),
                 rim, wet, thin);
         }
-    } else if lights.n_directional_lights > 0u {
-        // The distance rigs retain wetness and a soft sky rim without a tangent
-        // frame, SSS fetch or per-light strand and shadow loops.
-        let key = lights.directional_lights[0];
-        let back = max(dot(-v, key.direction_to_light), 0.0);
-        diffuse_rim += mix(dye, vec3(0.75, 0.65, 0.48), 0.40) * key.color.rgb
-            * (view.exposure * rim * back * 0.09 * (1.0 - 0.72 * wet));
     }
-
-    // Compress only the additional scattering so close firelight remains warm.
-    let peak = max(diffuse_rim.r, max(diffuse_rim.g, diffuse_rim.b));
-    lit = vec4(lit.rgb + diffuse_rim * coverage / (1.0 + peak * 0.75), lit.a);
-    var out: FragmentOutput;
-    out.color = main_pass_post_lighting_processing(surface, lit);
-    return out;
+    return scatter;
 }
