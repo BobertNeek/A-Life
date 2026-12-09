@@ -10,6 +10,7 @@ use bevy::{
 };
 
 const SHORE_SIZE: u32 = 1024;
+const SDF_SIZE: u32 = 256;
 const RIPPLE_SIZE: u32 = 128;
 const SHORE_PADDING: f32 = 80.0;
 const RIPPLE_METRES: f32 = 32.0;
@@ -168,11 +169,22 @@ fn image_with_mips(size: u32, mut pixels: Vec<[f32; 4]>, normal: bool, repeat: b
     image
 }
 
-pub(super) fn island_water(
+pub(super) struct IslandWaterBundle {
+    pub mesh: Mesh,
+    pub base_material: StandardMaterial,
+    pub shore_color: Image,
+    pub ripple_normal: Image,
+    pub shore_sdf: Image,
+    pub origin: bevy::prelude::Vec2,
+    pub span: bevy::prelude::Vec2,
+    pub ripple_metres: f32,
+}
+
+pub(super) fn island_water_bundle(
     surface: &alife_world::TerrainSurface,
     size: bevy::prelude::Vec2,
     center: Vec3,
-) -> (Mesh, StandardMaterial, [Image; 2]) {
+) -> IslandWaterBundle {
     let span = bevy::prelude::Vec2::new(
         (surface.width - 1) as f32 * surface.spacing,
         (surface.depth - 1) as f32 * surface.spacing,
@@ -188,6 +200,8 @@ pub(super) fn island_water(
         }
     }
     let distances = distances_to_dry_land(&ground, SHORE_SIZE as usize, span / SHORE_SIZE as f32);
+    let shore_sdf =
+        terrain_shaders::build_water_sdf_image(&ground, &distances, SHORE_SIZE as usize, SDF_SIZE);
     let shore = ground
         .iter()
         .zip(distances)
@@ -240,18 +254,34 @@ pub(super) fn island_water(
     mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uv0);
     mesh.insert_attribute(Mesh::ATTRIBUTE_UV_1, uv1);
     mesh.generate_tangents().expect("valid water plane UVs");
-    (
+    IslandWaterBundle {
         mesh,
-        StandardMaterial {
-            perceptual_roughness: 0.38,
-            reflectance: 0.35,
+        base_material: StandardMaterial {
+            perceptual_roughness: 0.34,
+            reflectance: 0.42,
             normal_map_channel: UvChannel::Uv1,
             ..default()
         },
-        [
-            image_with_mips(SHORE_SIZE, shore, false, false),
-            image_with_mips(RIPPLE_SIZE, normals, true, true),
-        ],
+        shore_color: image_with_mips(SHORE_SIZE, shore, false, false),
+        ripple_normal: image_with_mips(RIPPLE_SIZE, normals, true, true),
+        shore_sdf,
+        origin,
+        span,
+        ripple_metres: RIPPLE_METRES,
+    }
+}
+
+#[cfg(test)]
+pub(super) fn island_water(
+    surface: &alife_world::TerrainSurface,
+    size: bevy::prelude::Vec2,
+    center: Vec3,
+) -> (Mesh, StandardMaterial, [Image; 2]) {
+    let bundle = island_water_bundle(surface, size, center);
+    (
+        bundle.mesh,
+        bundle.base_material,
+        [bundle.shore_color, bundle.ripple_normal],
     )
 }
 

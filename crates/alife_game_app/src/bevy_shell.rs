@@ -1033,6 +1033,7 @@ fn build_production_voxel_frontend_app_shell_inner(
         #[cfg(feature = "vfx-hanabi")]
         app.add_plugins(bevy_hanabi::prelude::HanabiPlugin);
     }
+    crate::production_voxel_renderer::terrain_shaders::install_plugins(&mut app, launch.dry_run);
     app.init_resource::<BevyEntityMap>()
         .insert_resource(WinitSettings::continuous())
         .insert_resource(ClearColor(Color::srgb(0.065, 0.105, 0.090)))

@@ -90,6 +90,7 @@ mod phase31_performance_health;
 mod phase31_slow_frame_ranking;
 pub(crate) mod sanctuary_ink;
 pub(crate) mod status_hud;
+pub(crate) mod terrain_shaders;
 mod terrain_water;
 #[cfg(any(feature = "gpu-runtime", test))]
 mod toy_play;
@@ -6728,6 +6729,7 @@ mod tests {
             );
         }
     }
+    #[cfg(feature = "gpu-runtime")]
     #[test]
     fn care_feedback_requires_confirmed_consequences() {
         use alife_core::{
