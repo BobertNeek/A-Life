@@ -4,7 +4,6 @@
 //! owns the one authoritative device, fixed class arenas, generation-checked
 //! capabilities, bounded selection readback, and fail-stop transaction state.
 
-#[cfg(feature = "training-rollout")]
 #[cfg(feature = "hot-weight-workbench")]
 mod hot_weight_workbench;
 #[cfg(feature = "hot-weight-workbench")]
@@ -1182,6 +1181,14 @@ impl<'a> GpuClosedLoopMemoryTickInput<'a> {
         memory_upload: &'a GpuMemoryContextUpload,
     ) -> Result<Self, ScaffoldContractError> {
         frame.validate()?;
+        Self::try_new_runtime(handle, frame, memory_upload)
+    }
+
+    pub fn try_new_runtime(
+        handle: GpuBrainHandle,
+        frame: &'a PerceptionFrame,
+        memory_upload: &'a GpuMemoryContextUpload,
+    ) -> Result<Self, ScaffoldContractError> {
         if handle.organism_id != frame.organism_id()
             || memory_upload.header.class_id != u32::from(handle.class_id.raw())
             || memory_upload.header.slot != handle.slot
@@ -2824,6 +2831,11 @@ fn compile_v11_slot_upload(
     let mut upload =
         plan.prepare_slot_upload(slot.record().slot, slot.record().slot_generation, phenotype)?;
     upload = upload.with_dendritic_branches(state.dendritic_branches())?;
+    upload = upload.with_vnext_state(
+        state.vnext_config(),
+        state.vnext_sparse_edges(),
+        state.vnext_kv_scratchpad(),
+    )?;
     for span in state.sparse_spans() {
         for edge in &span.edges {
             upload = upload.with_added_lifetime_synapse(&AddLifetimeSynapse {
@@ -3416,6 +3428,17 @@ impl GpuClosedLoopBackend {
         handle: GpuBrainHandle,
         evidence: &alife_core::sleep::SleepReplayEvidence,
     ) -> Result<(), ScaffoldContractError> {
+        self.apply_v11_sleep_structural_phase_with_reserve_scope(handle, evidence, false)
+    }
+
+    /// Restrict replay-supported recruitment to the flexible reserve. Existing
+    /// founder routing and base genetic synapses are preserved.
+    pub fn apply_v11_sleep_structural_phase_with_reserve_scope(
+        &mut self,
+        handle: GpuBrainHandle,
+        evidence: &alife_core::sleep::SleepReplayEvidence,
+        reserve_only: bool,
+    ) -> Result<(), ScaffoldContractError> {
         self.require_production()?;
         evidence.validate_contract()?;
         if evidence
@@ -3433,10 +3456,26 @@ impl GpuClosedLoopBackend {
             .phenotype
             .clone();
         let replay = &evidence.batch;
+        let reserve = if reserve_only {
+            Some(
+                phenotype
+                    .lobe_layout()
+                    .region(alife_core::LobeKind::FlexibleReserve)
+                    .filter(|region| region.enabled && region.len >= 2)
+                    .ok_or(ScaffoldContractError::PhenotypeCompile)?,
+            )
+        } else {
+            None
+        };
+        let live_topology = self.checkpoint_live_topology(handle)?;
+        let live_synapses = bytemuck::try_cast_slice::<u32, crate::GpuSynapseLearningMetadata>(
+            &live_topology.synapse_learning_metadata_words,
+        )
+        .map_err(|_| ScaffoldContractError::InvalidSparseProjectionSchema)?;
         replay.validate_contract(
             phenotype.replay_capture_plan().event_capacity(),
             phenotype.replay_capture_plan().sample_capacity(),
-            phenotype.budgets().global.total_synapses,
+            live_topology.total_synapse_count,
         )?;
         let base_pairs = phenotype
             .synapses()
@@ -3460,10 +3499,14 @@ impl GpuClosedLoopBackend {
                 if eligibility == 0 {
                     return None;
                 }
-                let synapse = phenotype
-                    .synapses()
-                    .get(usize::try_from(span.local_synapse_id).ok()?)?;
-                Some((synapse.source(), synapse.target(), eligibility))
+                // Replay names the packed live coordinate. Phenotype ordering
+                // and live structural insertions can give that index a
+                // different source and target in the immutable scaffold.
+                let synapse = live_synapses.get(usize::try_from(span.local_synapse_id).ok()?)?;
+                if reserve.is_some_and(|region| !region.contains_neuron(synapse.target_neuron)) {
+                    return None;
+                }
+                Some((synapse.source_neuron, synapse.target_neuron, eligibility))
             })
             .take(32)
             .collect::<Vec<_>>();
@@ -3485,7 +3528,7 @@ impl GpuClosedLoopBackend {
                 concept_gap_support: 0,
             });
         }
-        if structural_evidence.is_empty() {
+        if structural_evidence.is_empty() && !reserve_only {
             if let Some((source, target, eligibility)) = active.first().copied() {
                 for offset in 1..=8_u32 {
                     let candidate_target = (target % phenotype.neuron_count()).wrapping_add(offset)
@@ -3506,6 +3549,9 @@ impl GpuClosedLoopBackend {
                     break;
                 }
             }
+        }
+        if reserve_only && structural_evidence.is_empty() {
+            return Ok(());
         }
         self.apply_v11_structural_phase(handle, &structural_evidence)?;
         Ok(())
@@ -3679,7 +3725,12 @@ impl GpuClosedLoopBackend {
             poll_wait_ns,
             map_receive_wait_ns,
         );
-        let v11_checkpoint = resident.v11.checkpoint();
+        let mut v11_checkpoint = resident.v11.checkpoint();
+        if resident.v11.vnext_config().kv_scratchpad_enabled {
+            v11_checkpoint.vnext_kv_scratchpad = actual_upload
+                .read_vnext_kv_scratchpad()
+                .map_err(map_gpu_contract_error)?;
+        }
         let expected = expected_upload
             .live_topology_checkpoint(resident.phenotype.phenotype_hash(), v11_checkpoint.clone())
             .map_err(map_gpu_contract_error)?;
@@ -3951,6 +4002,15 @@ impl GpuClosedLoopBackend {
         canonical_brain_atp: f32,
     ) -> Result<u32, ScaffoldContractError> {
         self.require_production()?;
+        self.bind_canonical_brain_atp(handle, world_tick, canonical_brain_atp)
+    }
+
+    fn bind_canonical_brain_atp(
+        &mut self,
+        handle: GpuBrainHandle,
+        world_tick: u64,
+        canonical_brain_atp: f32,
+    ) -> Result<u32, ScaffoldContractError> {
         self.ensure_ready()?;
         self.validate_handle_backend(handle)?;
         if !canonical_brain_atp.is_finite() {
@@ -4464,8 +4524,17 @@ impl GpuClosedLoopBackend {
         &mut self,
         batch: &[(GpuBrainHandle, &ExperiencePatch, &NeuralReceptorFrame)],
     ) -> Result<Vec<GpuLearningReceipt>, ScaffoldContractError> {
+        self.apply_sealed_outcome_batch_internal_with_trust(batch, false)
+    }
+
+    fn apply_sealed_outcome_batch_internal_with_trust(
+        &mut self,
+        batch: &[(GpuBrainHandle, &ExperiencePatch, &NeuralReceptorFrame)],
+        trusted_validated: bool,
+    ) -> Result<Vec<GpuLearningReceipt>, ScaffoldContractError> {
         let mut published = false;
-        let result = self.apply_sealed_outcome_batch_inner(batch, &mut published);
+        let result =
+            self.apply_sealed_outcome_batch_inner(batch, trusted_validated, &mut published);
         if result.is_err() && published {
             self.mark_device_lost();
             return Err(ScaffoldContractError::NeuralBackendUnavailable);
@@ -4473,9 +4542,22 @@ impl GpuClosedLoopBackend {
         result
     }
 
+    /// Applies sealed outcomes whose `ExperiencePatch` values were freshly
+    /// constructed and validated in-memory by the live runtime, skipping
+    /// redundant recursive patch re-validation while preserving all handle,
+    /// replay-key, eligibility, and receipt checks.
+    pub fn apply_sealed_outcome_batch_runtime(
+        &mut self,
+        batch: &[(GpuBrainHandle, &ExperiencePatch, &NeuralReceptorFrame)],
+    ) -> Result<Vec<GpuLearningReceipt>, ScaffoldContractError> {
+        self.require_production()?;
+        self.apply_sealed_outcome_batch_internal_with_trust(batch, true)
+    }
+
     fn apply_sealed_outcome_batch_inner(
         &mut self,
         batch: &[(GpuBrainHandle, &ExperiencePatch, &NeuralReceptorFrame)],
+        trusted_validated: bool,
         published: &mut bool,
     ) -> Result<Vec<GpuLearningReceipt>, ScaffoldContractError> {
         self.last_apply_fast_plasticity_failure = None;
@@ -4498,8 +4580,12 @@ impl GpuClosedLoopBackend {
             {
                 return Err(ScaffoldContractError::LearningEvidenceMismatch);
             }
-            let packet = OutcomeCreditPacket::from_sealed_patch(patch)?
-                .with_biochemical_receptors(receptors)?;
+            let packet = if trusted_validated {
+                OutcomeCreditPacket::from_sealed_patch_runtime(patch)?
+            } else {
+                OutcomeCreditPacket::from_sealed_patch(patch)?
+            }
+            .with_biochemical_receptors(receptors)?;
             let mut outcome = GpuOutcomeCreditRecord::try_from(&packet)?;
             let pool = self
                 .class_buckets
@@ -5344,8 +5430,15 @@ impl GpuClosedLoopBackend {
                     .max_hot_brains
                     .checked_sub(self.admission.live_brains)
                     .ok_or(ScaffoldContractError::NeuralBackendUnavailable)?;
-                let slot_capacity =
-                    u32::from(self.runtime_profile.growth_chunk_slots).min(remaining_hot);
+                // Research growth admits an individual life. A production
+                // cohort-sized N4096 arena can exceed a single storage binding
+                // even when the individual slot fits the device.
+                let chunk_slots = if allow_research {
+                    1
+                } else {
+                    u32::from(self.runtime_profile.growth_chunk_slots)
+                };
+                let slot_capacity = chunk_slots.min(remaining_hot);
                 if slot_capacity == 0 {
                     return Err(ScaffoldContractError::NeuralBackendUnavailable);
                 }

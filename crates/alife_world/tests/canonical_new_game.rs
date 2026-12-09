@@ -1176,6 +1176,42 @@ fn canonical_new_game_rejects_population_outside_phase3_bounds() {
 }
 
 #[test]
+fn rendered_performance_cohort_admits_distinct_founders_on_the_shared_island() {
+    let foundation =
+        FoundationWeightAsset::builtin_nano512_v1(SensorProfile::GroundedObjectSlotsV1).unwrap();
+    for population in [1, 10, 25, 50] {
+        let config = CanonicalNewGameConfig::rendered_performance(11, population).unwrap();
+        let mut game =
+            alife_world::create_canonical_rendered_performance_cohort(&config, &foundation, None)
+                .unwrap();
+        if population > 8 {
+            assert!(create_canonical_new_game(&config, &foundation).is_err());
+        }
+        game.world.enable_island_for_new_game().unwrap();
+        assert_eq!(game.creatures.len(), usize::from(population));
+        assert_eq!(
+            game.world.organism_registry().len(),
+            usize::from(population)
+        );
+        let mut positions: Vec<alife_core::Vec3f> = Vec::new();
+        for founder in &game.receipt.founders {
+            let position = game.world.entity(founder.world_entity_id).unwrap().position;
+            assert!(game
+                .world
+                .terrain()
+                .unwrap()
+                .walkable(position.x, position.z));
+            assert!(positions.iter().all(|other| {
+                (other.x - position.x).powi(2) + (other.z - position.z).powi(2) >= 1.0
+            }));
+            positions.push(position);
+        }
+        assert_eq!(positions.len(), usize::from(population));
+    }
+    assert!(CanonicalNewGameConfig::rendered_performance(11, 51).is_err());
+}
+
+#[test]
 fn canonical_new_game_binds_every_subsystem_before_admission() {
     let game = phase3_game(6);
 

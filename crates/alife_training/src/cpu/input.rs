@@ -148,6 +148,33 @@ pub fn encode_cpu_frame(
         candidates,
     })
 }
+
+/// CPU twin of `VNEXT_FLAG_SEMANTIC_ROLE_SUMMARY` in `closed_loop_encode.wgsl`.
+/// Writes shift-invariant semantic role summary into `encoded[2016..2048]` when enabled.
+pub fn apply_vnext_semantic_role_summary_cpu(
+    encoded: &mut [f32],
+    frame: &PerceptionFrame,
+    effects: &NeuralReceptorEffects,
+    vnext_cfg: &VNextNeuralConfig,
+) {
+    if !vnext_cfg.semantic_role_summary_enabled || encoded.len() < 2048 {
+        return;
+    }
+    let language = frame.sensory().language_prior_neural_lanes();
+    let mut heard_lanes = [0.0_f32; 128];
+    heard_lanes.copy_from_slice(&language[..128]);
+    let summary = alife_core::compute_semantic_role_summary_32(&heard_lanes);
+    let gate =
+        (effects.structural_growth_gate + effects.sleep_gate + effects.consolidation_gate) / 3.0;
+    for lane in 0..32 {
+        let s = summary[lane];
+        if s != 0.0 {
+            let value = (vnext_cfg.semantic_role_gain * s) * effects.regional_excitability
+                + (gate - 0.5) * 0.05;
+            encoded[2016 + lane] = value.clamp(-1.0, 1.0);
+        }
+    }
+}
 fn motor_slot(kind: ActionKind) -> Option<u8> {
     match kind {
         ActionKind::Move => Some(0),

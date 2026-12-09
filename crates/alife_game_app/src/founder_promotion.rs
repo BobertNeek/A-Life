@@ -313,6 +313,7 @@ pub(crate) fn stage(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn restore(
     world: alife_world::HeadlessWorld,
     save: &mut alife_world::PortableSaveFile,
@@ -442,7 +443,10 @@ fn promoted_adult_becomes_an_exact_healthy_founder_in_another_world() {
     app.insert_non_send_resource(crate::bevy_shell::ProductionGpuBrainRuntimeResource { runtime });
     crate::bevy_shell::enable_authoritative_worker_for_test(&mut app);
     crate::bevy_shell::run_authoritative_command(app.world_mut(), move |runtime| {
-        assert_eq!(std::thread::current().name(), Some("alife-authoritative-tick"));
+        assert_eq!(
+            std::thread::current().name(),
+            Some("alife-authoritative-tick")
+        );
         promote(runtime, OrganismId(2), "Meadow Line", &directory, None)
     })
     .unwrap();

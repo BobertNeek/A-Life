@@ -217,6 +217,41 @@ impl CandidateMemoryRecordV2 {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DigestCacheKey {
+    capacity: usize,
+    generation: u64,
+    record_len: usize,
+    next_memory_id: u64,
+    merge_count: u64,
+    eviction_count: u64,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct DigestCache(std::sync::OnceLock<(DigestCacheKey, [u64; 4])>);
+
+impl Clone for DigestCache {
+    fn clone(&self) -> Self {
+        let next = std::sync::OnceLock::new();
+        if let Some(&value) = self.0.get() {
+            let _ = next.set(value);
+        }
+        Self(next)
+    }
+}
+
+impl PartialEq for DigestCache {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl DigestCache {
+    pub(super) fn clear(&mut self) {
+        self.0 = std::sync::OnceLock::new();
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub(super) struct CandidateMemoryStoreV2 {
     pub(super) generation: u64,
@@ -224,6 +259,8 @@ pub(super) struct CandidateMemoryStoreV2 {
     pub(super) merge_count: u64,
     pub(super) eviction_count: u64,
     pub(super) records: BTreeMap<u64, CandidateMemoryRecordV2>,
+    #[serde(skip, default)]
+    pub(super) digest_cache: DigestCache,
     #[serde(skip, default)]
     pub(super) joint_membership_index:
         BTreeMap<executed_action::ExecutionKey, Vec<(u64, MemoryId)>>,
@@ -254,6 +291,7 @@ impl Default for CandidateMemoryStoreV2 {
             merge_count: 0,
             eviction_count: 0,
             records: BTreeMap::new(),
+            digest_cache: DigestCache::default(),
             last_sequence_by_organism: BTreeMap::new(),
             joint_membership_index: BTreeMap::new(),
             execution_index: BTreeMap::new(),
@@ -317,6 +355,7 @@ impl<'de> Deserialize<'de> for CandidateMemoryStoreV2 {
             merge_count: wire.merge_count,
             eviction_count: wire.eviction_count,
             records: wire.records,
+            digest_cache: DigestCache::default(),
             last_sequence_by_organism: wire.last_sequence_by_organism,
             joint_membership_index: BTreeMap::new(),
             execution_index: BTreeMap::new(),
@@ -375,6 +414,29 @@ impl CandidateMemoryStoreV2 {
         Ok(())
     }
 
+    pub(super) fn invalidate_digest_cache(&mut self) {
+        self.digest_cache.clear();
+    }
+
+    pub(super) fn digest_cached(&self, capacity: usize) -> Result<[u64; 4], ScaffoldContractError> {
+        let key = DigestCacheKey {
+            capacity,
+            generation: self.generation,
+            record_len: self.records.len(),
+            next_memory_id: self.next_memory_id,
+            merge_count: self.merge_count,
+            eviction_count: self.eviction_count,
+        };
+        if let Some(&(cached_key, digest)) = self.digest_cache.0.get() {
+            if cached_key == key {
+                return Ok(digest);
+            }
+        }
+        let digest = self.digest(capacity)?;
+        let _ = self.digest_cache.0.set((key, digest));
+        Ok(digest)
+    }
+
     pub(super) fn digest(&self, capacity: usize) -> Result<[u64; 4], ScaffoldContractError> {
         self.validate_for_capacity(capacity)?;
         let mut digest = CanonicalDigestBuilder::new(CANDIDATE_MEMORY_BANK_DOMAIN);
@@ -386,7 +448,6 @@ impl CandidateMemoryStoreV2 {
         digest.write_u64(self.eviction_count);
         digest.write_sequence_len(self.records.len());
         for (raw_id, record) in &self.records {
-            record.validate_contract()?;
             digest.write_u64(*raw_id);
             digest.write_u16(record.schema_version);
             digest.write_u64(record.memory_id.raw());

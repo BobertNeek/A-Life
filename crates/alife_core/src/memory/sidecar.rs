@@ -1516,6 +1516,7 @@ fn memory_bank_from_portable(
         merge_count: asset.merge_count,
         eviction_count: asset.eviction_count,
         records,
+        digest_cache: candidate_index::DigestCache::default(),
         last_sequence_by_organism,
         joint_membership_index: std::collections::BTreeMap::new(),
         execution_index: std::collections::BTreeMap::new(),

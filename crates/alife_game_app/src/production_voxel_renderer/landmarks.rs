@@ -10,12 +10,14 @@ use bevy::{
 enum Form {
     Boulder,
     Emberstone,
+    PressurePlate,
 }
 impl Form {
     fn of(kind: WorldObjectKind) -> Option<Self> {
         match kind {
             WorldObjectKind::Obstacle => Some(Self::Boulder),
             WorldObjectKind::Hazard => Some(Self::Emberstone),
+            WorldObjectKind::PressurePlate => Some(Self::PressurePlate),
             _ => None,
         }
     }
@@ -23,6 +25,7 @@ impl Form {
         match self {
             Self::Boulder => "Grounded mossy boulder",
             Self::Emberstone => "Grounded emberstone",
+            Self::PressurePlate => "Grounded pressure plate",
         }
     }
 }
@@ -43,7 +46,7 @@ impl Models {
     }
     fn get(&self, form: Form) -> Handle<Mesh> {
         self.0[match form {
-            Form::Boulder => 0,
+            Form::Boulder | Form::PressurePlate => 0,
             Form::Emberstone => 1,
         }]
         .clone()
@@ -100,13 +103,18 @@ fn body(
     let origin =
         live_food_projection::grounded_object_origin(object.position, terrain_bound, surface);
     let r = object.radius;
+    let height = if form == Form::PressurePlate {
+        r * 0.12
+    } else {
+        r * (0.80 + 0.36 * physical.shape[1])
+    };
     Some(Body {
         form,
         // The authored footprint has unit radius. The physical shape changes
         // height, never the horizontal boundary that stops a rolling ball.
         pose: Transform::from_translation(origin)
             .with_rotation(Quat::from_rotation_y(object.body_yaw))
-            .with_scale(Vec3::new(r, r * (0.80 + 0.36 * physical.shape[1]), r)),
+            .with_scale(Vec3::new(r, height, r)),
         finish: Finish {
             tint: physical.color.map(|c| 0.62 + 0.38 * c.clamp(0.0, 1.0)),
             roughness: 0.50 + 0.42 * physical.material[0].clamp(0.0, 1.0),

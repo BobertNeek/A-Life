@@ -201,6 +201,7 @@ impl MemoryRecallReceipt {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PreparedMemoryRecall {
+    blockage_support: Option<Vec<f32>>,
     executed_actions: Vec<Option<ExecutedActionRecallV1>>,
     family_sources: Option<Vec<MemoryFamilySourcesV1>>,
     context: EpisodicRetrievalContextV1,
@@ -237,6 +238,27 @@ impl PreparedMemoryRecall {
         Ok(evidence)
     }
 
+    /// Derive predecision attention evidence from a draft that already produced
+    /// this recall, avoiding duplicate query re-encoding and base-digest hashing.
+    pub fn attention_evidence_for_validated_draft(
+        &self,
+        draft: &PerceptionFrameDraft,
+    ) -> Result<Vec<crate::FinalizedMemoryAttentionEvidence>, ScaffoldContractError> {
+        if self.base_frame_digest != draft.base_digest()
+            || self.candidate_queries.len() != draft.candidates().len()
+            || self.context.candidates.len() != draft.candidates().len()
+        {
+            return Err(ScaffoldContractError::InvalidMemoryQuery);
+        }
+        let mut evidence = Vec::with_capacity(self.candidate_queries.len());
+        for (query, candidate) in self.candidate_queries.iter().zip(&self.context.candidates) {
+            evidence.push(
+                crate::memory_query::memory_attention_evidence_for_candidate(query, candidate)?,
+            );
+        }
+        Ok(evidence)
+    }
+
     pub fn finalize(
         self,
         draft: PerceptionFrameDraft,
@@ -244,10 +266,10 @@ impl PreparedMemoryRecall {
         self.validate_for_draft(&draft)?;
         self.context.validate_contract()?;
         let context_block = self.encoded_context;
-        if context_block.canonical_digest() != self.receipt.context_digest {
+        let context_digest = context_block.canonical_digest();
+        if context_digest != self.receipt.context_digest {
             return Err(ScaffoldContractError::InvalidMemoryQuery);
         }
-        let context_digest = context_block.canonical_digest();
         let frame = draft.finalize(context_block)?;
         let final_frame_digest = frame.frame_digest();
         let candidate_keys = self
@@ -256,6 +278,7 @@ impl PreparedMemoryRecall {
             .map(|query| EpisodicDecisionKeyV2::try_new(query, context_digest, final_frame_digest))
             .collect::<Result<Vec<_>, _>>()?;
         let finalized = FinalizedMemoryRecall {
+            blockage_support: self.blockage_support,
             executed_actions: self.executed_actions,
             family_sources: self.family_sources,
             context: self.context,
@@ -274,6 +297,50 @@ impl PreparedMemoryRecall {
         Ok((frame, finalized))
     }
 
+    /// Finalizes a recall that was freshly derived from `draft` in the same
+    /// preparation pass, preserving bit-exact outputs without re-encoding all
+    /// candidate queries or re-hashing the draft base digest.
+    pub fn finalize_validated(
+        self,
+        draft: PerceptionFrameDraft,
+    ) -> Result<(PerceptionFrame, FinalizedMemoryRecall), ScaffoldContractError> {
+        if self.base_frame_digest != draft.base_digest()
+            || self.candidate_queries.len() != draft.candidates().len()
+            || self.context.candidates.len() != draft.candidates().len()
+        {
+            return Err(ScaffoldContractError::InvalidMemoryQuery);
+        }
+        let context_block = self.encoded_context;
+        let context_digest = self.receipt.context_digest;
+        #[cfg(debug_assertions)]
+        if context_block.canonical_digest() != context_digest {
+            return Err(ScaffoldContractError::InvalidMemoryQuery);
+        }
+        let frame = draft.finalize(context_block)?;
+        let final_frame_digest = frame.frame_digest();
+        let candidate_keys = self
+            .candidate_queries
+            .into_iter()
+            .map(|query| EpisodicDecisionKeyV2::try_new(query, context_digest, final_frame_digest))
+            .collect::<Result<Vec<_>, _>>()?;
+        let finalized = FinalizedMemoryRecall {
+            blockage_support: self.blockage_support,
+            executed_actions: self.executed_actions,
+            family_sources: self.family_sources,
+            context: self.context,
+            base_frame_digest: self.base_frame_digest,
+            context_digest,
+            final_frame_digest,
+            candidate_keys,
+            receipt: self.receipt,
+            cognitive_context: self.cognitive_context,
+            social_recognition: self.social_recognition,
+        };
+        #[cfg(debug_assertions)]
+        finalized.validate_for_frame(&frame)?;
+        Ok((frame, finalized))
+    }
+
     pub fn validate_for_draft(
         &self,
         draft: &PerceptionFrameDraft,
@@ -281,6 +348,10 @@ impl PreparedMemoryRecall {
         executed_action::validate_projection(
             &self.executed_actions,
             &self.candidate_queries.iter().collect::<Vec<_>>(),
+        )?;
+        executed_action::validate_blockage_support(
+            self.blockage_support.as_deref(),
+            self.candidate_queries.len(),
         )?;
         if self.receipt.runtime_approximate {
             return self.validate_runtime_binding(draft);
@@ -404,6 +475,7 @@ impl PreparedMemoryRecall {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct FinalizedMemoryRecall {
+    blockage_support: Option<Vec<f32>>,
     executed_actions: Vec<Option<ExecutedActionRecallV1>>,
     family_sources: Option<Vec<MemoryFamilySourcesV1>>,
     context: EpisodicRetrievalContextV1,
@@ -417,6 +489,11 @@ pub struct FinalizedMemoryRecall {
 }
 
 impl FinalizedMemoryRecall {
+    /// Transient choice support aligned to this frame's candidate order.
+    pub fn blockage_support(&self) -> Option<&[f32]> {
+        self.blockage_support.as_deref()
+    }
+
     /// Measured per-channel facts from an explicitly requested cognitive lookup.
     /// Ordinary scalar recall returns aligned None entries without factual work.
     pub fn executed_actions(&self) -> &[Option<ExecutedActionRecallV1>] {
@@ -457,6 +534,10 @@ impl FinalizedMemoryRecall {
                 .iter()
                 .map(|k| k.query())
                 .collect::<Vec<_>>(),
+        )?;
+        executed_action::validate_blockage_support(
+            self.blockage_support(),
+            self.candidate_keys.len(),
         )?;
         if self.receipt.runtime_approximate {
             if self.receipt.organism_id_raw != frame.organism_id().raw()
@@ -1074,6 +1155,28 @@ impl MemoryBank {
         Ok(prepared)
     }
 
+    /// Append the native game choice readout to an already routed recall.
+    pub fn populate_blockage_support(
+        &self,
+        prepared: &mut PreparedMemoryRecall,
+    ) -> Result<(), ScaffoldContractError> {
+        if prepared.blockage_support.is_some() {
+            return Err(ScaffoldContractError::InvalidMemoryQuery);
+        }
+        let (support, work) =
+            executed_action::blockage_support(&self.candidate_store, &prepared.candidate_queries);
+        executed_action::validate_blockage_support(
+            Some(&support),
+            prepared.candidate_queries.len(),
+        )?;
+        prepared.blockage_support = Some(support);
+        prepared.receipt.execution_evidence_work = prepared
+            .receipt
+            .execution_evidence_work
+            .saturating_add(work);
+        Ok(())
+    }
+
     fn populate_execution_evidence(
         &self,
         prepared: &mut PreparedMemoryRecall,
@@ -1384,7 +1487,7 @@ impl MemoryBank {
             schema_version: MEMORY_RECALL_SCHEMA_VERSION,
             organism_id_raw: draft.organism_id().raw(),
             input_generation: self.candidate_store.generation,
-            bank_digest: self.candidate_store.digest(self.capacity())?,
+            bank_digest: self.candidate_store.digest_cached(self.capacity())?,
             base_frame_digest: draft.base_digest(),
             context_digest,
             candidate_count: u16::try_from(draft.candidates().len())
@@ -1399,6 +1502,7 @@ impl MemoryBank {
         };
         receipt.validate_contract()?;
         let prepared = PreparedMemoryRecall {
+            blockage_support: None,
             executed_actions,
             family_sources,
             context,
@@ -1515,6 +1619,8 @@ impl MemoryBank {
             .filter(|_| joint_membership)
             .map_or(0, |e| e.admission_work());
         let (target_key, family_key) = keys_for_query(query);
+        let reversed_block =
+            executed_action::reversed_block(&self.candidate_store, &candidate_record);
 
         let mut merge_id: Option<MemoryId> = None;
         let mut contradiction_id: Option<MemoryId> = None;
@@ -1595,99 +1701,101 @@ impl MemoryBank {
             },
         }
 
-        let (kind, plan) =
-            if !meaningful_memory_event(patch, &candidate_record, first_matching_event) {
-                (
-                    MemoryUpdateKind::IgnoredLowInformation,
-                    MutationPlan::Ignore,
-                )
-            } else if let Some(memory_id) = merge_id {
-                let old = self.candidate_store.records[&memory_id.raw()].clone();
-                let mut merged = merge_candidate_records(&old, &candidate_record)?;
-                // Measured agreement with evidence actually present before this
-                // decision refreshes retention, never belief confidence/value.
-                if corroborated_retrieval(patch, &candidate_record) {
-                    merged.salience_q16 = old
-                        .salience_q16
-                        .max(candidate_record.salience_q16)
-                        .saturating_add(u16::MAX / 16);
-                }
-                let merge_count = self
-                    .candidate_store
-                    .merge_count
-                    .checked_add(1)
-                    .ok_or(ScaffoldContractError::ScalarOutOfRange)?;
-                (
-                    MemoryUpdateKind::Merged { into: memory_id },
-                    MutationPlan::Merge {
-                        memory_id,
-                        old,
-                        merged,
-                        merge_count,
-                    },
-                )
-            } else {
-                let next_memory_id = self
-                    .candidate_store
-                    .next_memory_id
-                    .checked_add(1)
-                    .ok_or(ScaffoldContractError::ScalarOutOfRange)?;
-                if self.candidate_store.records.len() == self.config.capacity {
-                    // A direct reversal at capacity replaces its own earlier
-                    // conflicting episode; unrelated strong memories keep their
-                    // protection. Below capacity both exceptions remain stored.
-                    let removed = contradiction_id
-                        .and_then(|id| self.candidate_store.records.get(&id.raw()))
-                        .or_else(|| {
-                            self.candidate_store.records.values().min_by_key(|record| {
-                                (
-                                    retention_priority(record, query.tick()),
-                                    record.last_tick.raw(),
-                                    record.memory_id.raw(),
-                                )
-                            })
+        let (kind, plan) = if reversed_block.is_none()
+            && !meaningful_memory_event(patch, &candidate_record, first_matching_event)
+        {
+            (
+                MemoryUpdateKind::IgnoredLowInformation,
+                MutationPlan::Ignore,
+            )
+        } else if let Some(memory_id) = merge_id {
+            let old = self.candidate_store.records[&memory_id.raw()].clone();
+            let mut merged = merge_candidate_records(&old, &candidate_record)?;
+            // Measured agreement with evidence actually present before this
+            // decision refreshes retention, never belief confidence/value.
+            if corroborated_retrieval(patch, &candidate_record) {
+                merged.salience_q16 = old
+                    .salience_q16
+                    .max(candidate_record.salience_q16)
+                    .saturating_add(u16::MAX / 16);
+            }
+            let merge_count = self
+                .candidate_store
+                .merge_count
+                .checked_add(1)
+                .ok_or(ScaffoldContractError::ScalarOutOfRange)?;
+            (
+                MemoryUpdateKind::Merged { into: memory_id },
+                MutationPlan::Merge {
+                    memory_id,
+                    old,
+                    merged,
+                    merge_count,
+                },
+            )
+        } else {
+            let next_memory_id = self
+                .candidate_store
+                .next_memory_id
+                .checked_add(1)
+                .ok_or(ScaffoldContractError::ScalarOutOfRange)?;
+            if self.candidate_store.records.len() == self.config.capacity {
+                // A direct reversal at capacity replaces its own earlier
+                // conflicting episode; unrelated strong memories keep their
+                // protection. Below capacity both exceptions remain stored.
+                let contradiction_id = reversed_block.or(contradiction_id);
+                let removed = contradiction_id
+                    .and_then(|id| self.candidate_store.records.get(&id.raw()))
+                    .or_else(|| {
+                        self.candidate_store.records.values().min_by_key(|record| {
+                            (
+                                retention_priority(record, query.tick()),
+                                record.last_tick.raw(),
+                                record.memory_id.raw(),
+                            )
                         })
-                        .cloned()
-                        .ok_or(ScaffoldContractError::InvalidMemoryQuery)?;
-                    let eviction_count = self
-                        .candidate_store
-                        .eviction_count
-                        .checked_add(1)
-                        .ok_or(ScaffoldContractError::ScalarOutOfRange)?;
-                    if contradiction_id != Some(removed.memory_id)
-                        && retention_priority(&candidate_record, query.tick())
-                            < retention_priority(&removed, query.tick())
-                    {
-                        (
-                            MemoryUpdateKind::IgnoredLowerRetention,
-                            MutationPlan::Ignore,
-                        )
-                    } else {
-                        (
-                            MemoryUpdateKind::Evicted {
-                                removed: removed.memory_id,
-                                inserted: candidate_memory_id,
-                            },
-                            MutationPlan::EvictAndInsert {
-                                removed,
-                                record: candidate_record,
-                                next_memory_id,
-                                eviction_count,
-                            },
-                        )
-                    }
+                    })
+                    .cloned()
+                    .ok_or(ScaffoldContractError::InvalidMemoryQuery)?;
+                let eviction_count = self
+                    .candidate_store
+                    .eviction_count
+                    .checked_add(1)
+                    .ok_or(ScaffoldContractError::ScalarOutOfRange)?;
+                if contradiction_id != Some(removed.memory_id)
+                    && retention_priority(&candidate_record, query.tick())
+                        < retention_priority(&removed, query.tick())
+                {
+                    (
+                        MemoryUpdateKind::IgnoredLowerRetention,
+                        MutationPlan::Ignore,
+                    )
                 } else {
                     (
-                        MemoryUpdateKind::Inserted {
+                        MemoryUpdateKind::Evicted {
+                            removed: removed.memory_id,
                             inserted: candidate_memory_id,
                         },
-                        MutationPlan::Insert {
+                        MutationPlan::EvictAndInsert {
+                            removed,
                             record: candidate_record,
                             next_memory_id,
+                            eviction_count,
                         },
                     )
                 }
-            };
+            } else {
+                (
+                    MemoryUpdateKind::Inserted {
+                        inserted: candidate_memory_id,
+                    },
+                    MutationPlan::Insert {
+                        record: candidate_record,
+                        next_memory_id,
+                    },
+                )
+            }
+        };
 
         let record_count_after = match &plan {
             MutationPlan::Ignore
@@ -1765,6 +1873,7 @@ impl MemoryBank {
         self.candidate_store
             .last_sequence_by_organism
             .insert(organism_id_raw, sequence_raw);
+        self.candidate_store.invalidate_digest_cache();
 
         let digest_result = if runtime {
             Ok(self.runtime_generation_binding(OrganismId(organism_id_raw)))
@@ -1810,6 +1919,7 @@ impl MemoryBank {
                     }
                 }
                 self.candidate_store.rebuild_indices();
+                self.candidate_store.invalidate_digest_cache();
                 return Err(error);
             }
         };
@@ -1975,6 +2085,7 @@ impl MemoryBank {
             .ok_or(ScaffoldContractError::ScalarOutOfRange)?;
         self.candidate_store.generation = output_generation;
         self.candidate_store.rebuild_indices();
+        self.candidate_store.invalidate_digest_cache();
         let output_digest = self.candidate_store.digest(self.config.capacity)?;
         Ok(MemoryCompactionReceipt {
             identity,

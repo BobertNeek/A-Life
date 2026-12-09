@@ -122,10 +122,14 @@ impl GpuClosedLoopBackend {
         slot.ownership.phenotype_hash = new_handle.phenotype_hash;
         slot.phenotype = transition.next_phenotype().clone();
         slot.brain_slot = after.brain_slot().clone();
-        slot.training_phenotype = None;
+        #[cfg(feature = "training-rollout")]
+        {
+            slot.training_phenotype = None;
+        }
         slot.learning_sequence_guard = rebound_guard;
         slot.last_activity = rebound_activity;
         self.organisms.insert(handle.organism_id.raw(), new_handle);
+        #[cfg(feature = "training-rollout")]
         self.training_structural_cache.retain(|key, _| {
             !(key.0 == class && key.1 == handle.slot && key.2 == handle.generation)
         });

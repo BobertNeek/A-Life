@@ -767,6 +767,7 @@ impl GpuLiveBrainRuntime {
         self.persistence_idle_for_shutdown() || self.persistence_failed_for_shutdown()
     }
 
+    #[cfg_attr(not(feature = "bevy-app"), allow(dead_code))]
     pub(crate) fn persistence_shutdown_diagnostics(&self) -> String {
         format!(
             "checkpoint={:?}; sleep_worker_active={}; pending_sleep_entries={}; exact_waiting_for_sleep_journal={}; manual_waiting={}",
@@ -778,6 +779,7 @@ impl GpuLiveBrainRuntime {
         )
     }
 
+    #[cfg_attr(not(feature = "bevy-app"), allow(dead_code))]
     pub(crate) fn poll_persistence_for_shutdown(&mut self) -> Result<(), GameAppShellError> {
         // A paused owner has no next tick to start a buffered journal batch.
         // Preserve the existing publication order when an exact capture owns the durable base.

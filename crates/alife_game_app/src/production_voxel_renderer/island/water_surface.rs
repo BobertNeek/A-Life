@@ -110,9 +110,10 @@ pub(super) fn feathered_waterfall_edges(mesh: &Mesh) -> Option<Image> {
     let VertexAttributeValues::Float32x2(uv) = mesh.attribute(Mesh::ATTRIBUTE_UV_0)? else {
         return None;
     };
-    let indices: Vec<_> = mesh
-        .indices()
-        .map_or_else(|| (0..uv.len()).collect(), |indices| indices.iter().collect());
+    let indices: Vec<_> = mesh.indices().map_or_else(
+        || (0..uv.len()).collect(),
+        |indices| indices.iter().collect(),
+    );
     let mut outline = [(1.0_f32, 0.0_f32); ROWS];
     for face in indices.chunks_exact(3) {
         let [a, b, c] = [uv[face[0]], uv[face[1]], uv[face[2]]];
@@ -142,18 +143,26 @@ pub(super) fn feathered_waterfall_edges(mesh: &Mesh) -> Option<Image> {
             borders.1 = borders.1.min(high);
         }
     }
-    let bytes = inset.iter().enumerate().flat_map(|(row, &(low, high))| {
-        let left = inset[row.saturating_sub(2)];
-        let right = inset[(row + 2).min(ROWS - 1)];
-        let smooth_low = ((low * 2.0 + left.0 + right.0) * 0.25).max(outline[row].0);
-        let smooth_high = ((high * 2.0 + left.1 + right.1) * 0.25).min(outline[row].1);
-        let pack = |x: f32| ((x.clamp(0.0, 1.0) * 65535.0).round() as u16).to_be_bytes();
-        let [lo_h, lo_l] = pack(smooth_low);
-        let [hi_h, hi_l] = pack(smooth_high);
-        [lo_h, lo_l, hi_h, hi_l]
-    }).collect();
+    let bytes = inset
+        .iter()
+        .enumerate()
+        .flat_map(|(row, &(low, high))| {
+            let left = inset[row.saturating_sub(2)];
+            let right = inset[(row + 2).min(ROWS - 1)];
+            let smooth_low = ((low * 2.0 + left.0 + right.0) * 0.25).max(outline[row].0);
+            let smooth_high = ((high * 2.0 + left.1 + right.1) * 0.25).min(outline[row].1);
+            let pack = |x: f32| ((x.clamp(0.0, 1.0) * 65535.0).round() as u16).to_be_bytes();
+            let [lo_h, lo_l] = pack(smooth_low);
+            let [hi_h, hi_l] = pack(smooth_high);
+            [lo_h, lo_l, hi_h, hi_l]
+        })
+        .collect();
     let mut image = Image::new(
-        Extent3d { width: 1, height: ROWS as u32, depth_or_array_layers: 1 },
+        Extent3d {
+            width: 1,
+            height: ROWS as u32,
+            depth_or_array_layers: 1,
+        },
         TextureDimension::D2,
         bytes,
         TextureFormat::Rgba8Unorm,

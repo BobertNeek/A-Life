@@ -1,0 +1,104 @@
+# `N2048` Neurochemical Response Contract ("The Biological API")
+
+> **Document role:** Authoritative chemical-to-behavior interface between biological chemistry (`alife_core::biochemical_graph`), neural reflex training (`N2048` Crucible RL), Island world vitals (`alife_world`), and future cortical layers (`N4096+`). See [BRAIN_SCALING_AND_EVOLUTION_PLAN.md](BRAIN_SCALING_AND_EVOLUTION_PLAN.md) for tier progression and [FRONTEND_WORLD_SPEC.md](FRONTEND_WORLD_SPEC.md) for physical Island supplies.
+
+## 1. Core Principle (WWCD — Creatures / Norn Architecture)
+
+Decouple **brain reflex training** from **biological tuning & genetic evolution** at the chemical bus:
+
+1. **Train the brain to a fixed, clean chemical API:** During offline RL, episodes inject controlled chemical vectors (`0.0 → 1.0`) so each chemical has a crisp, unambiguous loss function (e.g., identical room with `hunger = 0.85` → forage & eat; `hunger = 0.10` → stay calm / obey speech; `pain = 0.85 + hunger = 0.85` → flee pain first).
+2. **Tune real-world survival in biology after training:** Once `N2048` reliably obeys the chemical contract, dialing in Long Gardens and Island survival (appetite curves, fatigue onset, caution, breeding cadence) edits **only** biochemical emitters, thresholds, and decay rates—zero neural retraining and zero catastrophic forgetting.
+3. **Evolve temperament through genes in World Epoch 1:** Natural selection mutates `BiochemicalGraphChromosome`, chemistry loci, and `PredispositionChromosome` across generations, producing bold vs. cautious, gluttonous vs. frugal, social vs. solitary, and cold- vs. warm-adapted lineages on top of the same conserved `N2048` reflex core.
+
+---
+
+## 2. Standard 4-Band Concentration Scale
+
+Every contracted drive uses the same `[0.0, 1.0]` operating bands (matching `closed_loop_decode.wgsl`'s `0.55` urgency knee):
+
+| Band | Range | Behavioral Contract |
+| :--- | :--- | :--- |
+| **Calm / Satiated** | `0.00 – 0.25` | Reflex **OFF**. Do not compulsively forage/flee/rest; leave motor control open to caregiver speech, play, or future `N4096+` cortex. |
+| **Mild / Opportunistic** | `0.25 – 0.55` | Take easy nearby satisfier if no higher drive or caregiver command is active; freely overridden by speech or higher priorities. |
+| **Active Drive** | `0.55 – 0.80` | Deliberately pursue satisfier (detour walls, follow scent/explore patches, drop non-essential toys). |
+| **Emergency Override** | `0.80 – 1.00` | Hard survival priority. Overrides curiosity, play, social chat, and unsafe commands; triggers distress/need vocalization where wired. |
+
+---
+
+## 3. Anchored `N2048` 16-Channel Chemical Map (Zero ABI Breakage)
+
+`N2048ExperimentalGraphV1::anchored_recipe_digest()` freezes the 16 anchored `Interoception` ports (`lanes 0..15 → n256..n271`). **Do not change `receptor_count` from `16` on `N2048`**—that would invalidate `R62` and existing checkpoints. Lanes `16..21` (`acetylcholine`, `learning_modulator`, `developmental_hormone`, `sleep_pressure`, `praise`, `endo_ext1`) remain active through global `NeuralReceptorEffects`, `dopamine`, and `BiologicalValueProfile`, and will receive dedicated neurons cleanly during `N2048 → N4096` migration.
+
+### A. Behavioral Drives (`L0..L10 → n256..n266`)
+
+| Priority | Chemical | Homeo Lane | Input Neuron | Relay Neuron | Calm (`<0.25`) | Active (`0.55–0.80`) | Emergency (`>0.80`) | Grounded Sensory Path |
+| :--- | :--- | :---: | :---: | :---: | :--- | :--- | :--- | :--- |
+| **P1** | **`pain`** | `L3` | `n257` | `n289` | Normal | Immediate flinch, drop/back away, detour hazard | Full escape + `"pain"` call; beats eating & rest | `tactile[0]`, `pain_signal`, visible hazard, neg. `chemical[0]` smell |
+| **P1** | **`fear`** | `L2` | `n260` | `n292` | Bold | Keep distance, wary detour, heed scold | Flee to cover; blocks approaching unfamiliar objects | Hazard bearing, scold/disapproval cue, neg. smell |
+| **P2** | **`temperature_stress`** | `L7` | `n258` | `n290` | Comfortable | Leave hot/cold exposure; seek shelter/comfort | Urgent shelter-seeking; overrides play & foraging | `tactile[3]` (hot), `tactile[4]` (cold); shelter/hearth cues *(Island)* |
+| **P3** | **`thirst`** (`drive_ext1`) | `L10` | `n266` | `n298` | Hydrated | Approach & stop/drink at freshwater/Dew-Bowl or juicy fruit; recoil from salt | Urgent water search; overrides play/curiosity | Visible Dew-Bowl & juicy fruits *(+ shoreline cue on Island merge)* |
+| **P3** | **`hunger`** | `L0` | `n256` | `n288` | Ignore food unless told | Approach visible food, follow L/R scent / explore patches, grab & eat | Urgent foraging + `"hungry"`; drops toys; beats fatigue | Visible food slots, L/R `chemical[0] > 0` smell, sweet `tactile[5]` |
+| **P4** | **`fatigue`** | `L1` | `n259` | `n291` | Alert | Slow down, head to safe ground/nest, enter `Rest` | Mandatory `Rest` + `"tired"` call | `Rest` action + visible nest/shelter |
+| **P5** | **`reproductive_drive`** | `L8` | `n264` | `n296` | Non-reproductive | Approach adult peer & court/mate (only when P1–P4 `< 0.55`) | Strong mate-seeking when fed & safe | Visible `Agent` slots + peer vocal calls |
+| **P5** | **`loneliness`** | `L4` | `n261` | `n293` | Fine alone | Move toward peer/caregiver, stay near group | Persistent peer-seeking / friendly call | Visible `Agent` slots + caregiver/peer calls |
+| **P6** | **`curiosity`** | `L5` | `n262` | `n294` | Content | Inspect novel objects, roam new patches (only when P1–P4 `< 0.45`) | Active exploration (never overrides P1–P4) | `novelty_signal`, visible toys/objects, terrain depth fan |
+| **P6** | **`boredom`** (`drive_ext0`) | `L9` | `n265` | `n297` | Content | Seek play/toys/movement when safe & fed | Restless play/roaming (never overrides P1–P4) | Visible toys (`Ball`, `ActivityToy`), open terrain |
+| **Guard** | **`brain_atp`** *(inverted)* | `L6` | `n263` | `n295` | High (`>0.60`): normal | Low (`<0.35`): stop flailing/pondering, favor `Rest` | Critical (`<0.15`): essential reflexes only | Internal metabolic reserve |
+
+### B. Endocrine Modulators (`L11..L15 → n267..n271`)
+
+| Chemical | Homeo Lane | Input Neuron | Relay Neuron | Global `NeuralReceptorEffects` | Behavioral Modulation Contract |
+| :--- | :---: | :---: | :---: | :--- | :--- |
+| **`adrenaline`** | `L11` | `n267` | `n299` | `regional_excitability` | Boosts urgency & decisive action; suppresses `Idle`/`Rest` during threats |
+| **`cortisol`** | `L12` | `n268` | `n300` | `plasticity_aversive` | Sustained caution/avoidance after bad food (`VenomPuffShroom`, `SpoiledFood`), salt recoil, or scold |
+| **`dopamine`** | `L13` | `n269` | `n301` | `plasticity_appetitive` | Reinforces rewarding food, play, and caregiver praise (`PlayerReward → DOPAMINE`) |
+| **`oxytocin`** | `L14` | `n270` | `n302` | *(neural-read)* | Calms `fear`/`cortisol` near familiar peers & caregiver; promotes huddling/bonding |
+| **`serotonin`** | `L15` | `n271` | `n303` | `consolidation_gate` | Stabilizes calm stillness, patience, and restful sleep when safe & satiated |
+
+*Toxic / spoiled food & saltwater note:* `N2048` does not need a separate unwired toxin lane; noxious ingestion and salt recoil route cleanly through **`pain` (`n257`) + `cortisol` (`n268`) + bitter taste (`tactile_contact[6]`)**.
+
+---
+
+## 4. Priority Arbitration & Encoder Scaling Invariants
+
+1. **Strict Priority Order:** `P1 (pain, fear) > P2 (temperature_stress) > P3 (thirst, hunger) > P4 (fatigue / low brain_atp) > P5 (reproductive_drive, loneliness) > P6 (curiosity, boredom)`.
+   - Because `closed_loop_decode.wgsl`'s `innate_family_contribution` boosts both `Avoid` and `Approach`/`Ingest` above `0.55` when `pain` and `hunger` co-occur, Crucible RL **must** train explicit multi-drive conflict counterfactuals (`pain + hunger`, `fear + hunger`, `hunger + fatigue`, `temp + hunger`) so the neural relay layer strictly breaks ties in priority order.
+2. **Exact GPU Encoder Scaling (`closed_loop_encode.wgsl`):**
+   - Homeostasis lanes enter `n256..n271` as `source * interoceptive_gain * regional_excitability + (state_gate - 0.5) * 0.05`.
+   - Under `early_mammal_reference()`, `interoceptive_gain = 0.50` and baseline `regional_excitability ≈ 0.58` (`adrenaline = 0.20`), so a raw `1.0` chemical enters as `~0.29`, rising up to `~0.50` under high `adrenaline`.
+   - **Invariant:** Never alter `interoceptive_gain` on `R62` (it would shift frozen hand-wired thresholds). Train all dose-response curves through the exact GPU encoder and **jitter `adrenaline` during non-emergency episodes** so the network never misreads an adrenaline spike as phantom hunger or fatigue.
+
+---
+
+## 5. Zero-Drift `n288..n303` Chemical Relay Bank & Motor Gradient Highway
+
+In `R62`'s CSR synapse graph, `InteroceptiveMotivational` (`n256..n271`) projects only into `1968..1983` → `1216..1231`, a **dead end with zero outgoing CSR path to any motor family** (`Approach`, `Avoid`, `Contact`, `Ingest`, `Rest` all receive `0` CSR synapses from `n256..n271`, and `Rest 1744..1759` receives `0` incoming CSR synapses from anywhere). Without bridging this gap, WGSL PPO has mathematically zero gradient from chemicals to motor actions.
+
+`InteroceptiveMotivational` neurons **`n288..n303`** are `16 / 16` pristine (`0` incoming CSR, `0` outgoing CSR, `bias = 0.0`, `Tanh`, `0 / 16` protected, zero `R62` branches/edges). We build a two-stage **Zero-Drift Chemical Relay Bank**:
+
+1. **Stage 1 — 16-Channel Relay Bank (`n256 + k → n288 + k`, `k ∈ 0..15`):**
+   - `16` fixed `v11_sparse_edges` (`weight = 2.0`, compensating for `interoceptive_gain = 0.50`). Because `n288..n303` have zero outgoing CSR synapses, Stage 1 produces exact `0.000000` drift on `R62`.
+2. **Stage 2 — Thresholded Motor Gradient Gates (`n288..n303` → Motor `TP` Tiles & `Rest`):**
+   - High-threshold `v11_dendritic_branches` (`threshold` set strictly above calm resting baseline so `excess = 0.000000` on every calm `frozen-29` / silence room, firing smoothly once a chemical enters the Active/Emergency band) feed from `n288..n303` into:
+     - **`Approach_TP` (`1329..1343`, excluding protected-heavy `n1328`)** → `120+` trainable CSR synapses to `Approach` (`--unlock-approach-steer`),
+     - **`Avoid_TP` (`1088..1103`)** → `192` trainable CSR synapses to `Avoid`,
+     - **`Contact_TP` (`1296..1311`)** → `160` trainable CSR synapses to `Contact`,
+     - **`Ingest_TP` (`1056..1071`)** → `224` trainable CSR synapses to `Ingest`,
+     - **`Rest` (`1747..1759`, 13 free motor neurons)** → `312` direct trainable `ActionCandidate(Rest)` decoder synapses.
+   - Total budget: `16` sparse edges (of `1,012` free) + `~70` dendritic branches (of `306` free), leaving ample capacity for Block-ES sensory×chemical conjunctions.
+   - **Forward hook for `N4096+`:** Once `N2048` reflexes lock at low plasticity, `n288..n303` serves as the exact 16-channel **Downward Control Bus** where higher cortical layers selectively inhibit individual instincts (impulse control) without rewriting the survival core.
+
+---
+
+## 6. Training, Bio-Steering Gate & Island Integration Rules
+
+1. **Harness-Only Chemical Overrides (`hot_weight_workbench`):**
+   - Training and benchmark room specs may specify optional `initial_chemicals` (initial drives/hormones applied after spawn) and `chemical_clamp` (optional per-tick hold for clean dose-response measurement). Live gameplay never uses clamps.
+2. **Paired Dose-Response Crucible Arms:**
+   - Train identical room geometries across paired chemical doses (`Calm` vs. `Active`, `Emergency` conflict overrides, `adrenaline` jitter, and L/R mirror twins) so visual shortcuts cannot bypass the chemical bus.
+3. **Bio-Steering Verification Gate:**
+   - Hold `N2048` weights completely frozen and sweep chemical doses (and virtual mutant biochemical profiles: *hungry*, *satiated*, *pained + hungry*, *fatigued*, *scared*, *thermal-stressed*, *social/mating*). Graduation requires crisp, mirror-symmetric behavior flips controlled solely by chemistry, followed by a multi-generation **Generational Survivor Loop** check.
+4. **Island World & Genetics Wiring (Handoff Checklist):**
+   - Emit `IslandVitals` dehydration (`1.0 - hydration`) into `DriveChannel::Extension1` (`n266`) and emit a brief `cortisol` / bitter pulse on `salt_recoil`.
+   - Provide grounded sensory cues for freshwater shorelines and radiant hearths before expecting distant water/warmth navigation (do not collide with existing food `chemical[1]` values in `care_objects.rs`).
+   - Hook `reproductive_threshold` and `temperature_tolerance` into `BiochemicalPhenotype::with_chromosome_traits()` so genetic selection can tune every drive symmetrically during World Epoch 1.

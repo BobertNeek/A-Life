@@ -357,6 +357,21 @@ fn target_prior_residual(
 pub type ObjectTopologyEvidence =
     BTreeMap<alife_core::TrackedObjectId, (NormalizedScalar, NormalizedScalar)>;
 
+pub fn bound_alias_evidence(
+    draft: &PerceptionFrameDraft,
+    ledger: &LanguageGroundingLedger,
+) -> BTreeMap<TrackedObjectId, NormalizedScalar> {
+    let words = &draft.sensory().language_context;
+    draft
+        .grounded_object_slots()
+        .iter()
+        .filter_map(|slot| {
+            let confidence = ledger.alias_material_match(words, slot, draft.tick());
+            (confidence > 0.0).then_some((slot.tracked_object_id, NormalizedScalar(confidence)))
+        })
+        .collect()
+}
+
 pub fn topology_evidence_for_draft(
     draft: &PerceptionFrameDraft,
     topology: &TopologySidecar,
@@ -482,6 +497,7 @@ pub fn cognitive_projection_for_draft(
             tracked_object_id,
             prediction,
             forecast_available,
+            continuation: None,
             concept_match,
             gap_match,
             prior_residual,
@@ -509,6 +525,60 @@ pub fn cognitive_projection_for_draft(
     };
     projection.validate_contract()?;
     Ok(projection)
+}
+
+fn extend_candidate_continuations(
+    projection: &mut alife_core::cognitive_context::CognitiveProjectionFrame,
+    draft: &PerceptionFrameDraft,
+    predictor: &GroundedSuccessorPredictor,
+) -> Result<(), ScaffoldContractError> {
+    if !predictor.has_acquired_state() {
+        return Ok(());
+    }
+    let proposals = draft
+        .candidates()
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| {
+            c.kind == ActionKind::Move && c.action_id == alife_world::HeadlessActionIds::APPROACH
+        })
+        .filter_map(|(first, c)| {
+            let target = c.target.entity?;
+            let second = draft.candidates().iter().position(|other| {
+                other.kind == ActionKind::Inspect && other.target.entity == Some(target)
+            })?;
+            Some((first, second))
+        })
+        .take(4)
+        .collect::<Vec<_>>();
+    for (first, second) in proposals {
+        let current = &projection.candidates[first];
+        let following = &projection.candidates[second];
+        let predicted = SemanticStateVector::new(current.prediction.predicted_successor.clone())?;
+        let mut prediction =
+            predictor.predict(&predicted, &following.prediction.motor_condition)?;
+        prediction.source_digest = predicted.canonical_digest()?;
+        let uncertainty = |coverage: alife_core::predictive::PredictionCategoryCoverage| {
+            let count = coverage.modelled_categories + coverage.unmodelled_categories;
+            if count == 0 {
+                1.0
+            } else {
+                f32::from(coverage.unmodelled_categories) / f32::from(count)
+            }
+        };
+        let uncertainty = NormalizedScalar::new(
+            uncertainty(current.prediction.category_coverage)
+                .max(uncertainty(prediction.category_coverage)),
+        )?;
+        projection.candidates[first].continuation =
+            Some(alife_core::cognitive_context::CognitiveContinuationV1 {
+                candidate_index: following.candidate_index,
+                candidate_feature_digest: following.candidate_feature_digest,
+                prediction,
+                uncertainty,
+            });
+    }
+    projection.validate_contract()
 }
 
 fn bounded_successor_scalar(value: f32) -> Result<f32, ScaffoldContractError> {
@@ -658,6 +728,8 @@ pub fn sleep_consolidation_config_for(
 
 #[derive(Debug, Clone)]
 pub struct CanonicalPreparationInput {
+    pub lookahead_enabled: bool,
+    pub alias_evidence: BTreeMap<TrackedObjectId, NormalizedScalar>,
     pub draft: PerceptionFrameDraft,
     pub candidate_binding: Option<GroundedCandidateBinding>,
     pub sequence_id: ExperienceSequenceId,
@@ -744,7 +816,18 @@ pub fn prepare_canonical_frame(
     predictor: &GroundedSuccessorPredictor,
     measure: bool,
 ) -> CanonicalPreparationOutcome {
-    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 0)
+    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 0, false)
+}
+
+/// Authoritative gameplay preparation, with scoped recall of executed locomotion.
+pub fn prepare_canonical_game_frame(
+    input: &CanonicalPreparationInput,
+    memory: &MemorySidecarState,
+    topology: &TopologySidecar,
+    predictor: &GroundedSuccessorPredictor,
+    measure: bool,
+) -> CanonicalPreparationOutcome {
+    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 0, true)
 }
 
 /// Research annotation of the existing routed recall, without another query or
@@ -756,7 +839,7 @@ pub fn prepare_canonical_frame_with_family_sources(
     predictor: &GroundedSuccessorPredictor,
     measure: bool,
 ) -> CanonicalPreparationOutcome {
-    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, true, 0)
+    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, true, 0, false)
 }
 
 /// Explicit CPU research preparation. First-pass attention remains ordinary;
@@ -769,7 +852,7 @@ pub fn prepare_canonical_frame_with_joint_membership(
     predictor: &GroundedSuccessorPredictor,
     measure: bool,
 ) -> CanonicalPreparationOutcome {
-    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 1)
+    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 1, false)
 }
 
 /// Equal-work CPU research comparison, applied family route.
@@ -780,7 +863,7 @@ pub fn prepare_canonical_frame_joint_applied(
     predictor: &GroundedSuccessorPredictor,
     measure: bool,
 ) -> CanonicalPreparationOutcome {
-    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 2)
+    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 2, false)
 }
 
 /// Equal-work CPU research comparison, withheld family route.
@@ -791,7 +874,7 @@ pub fn prepare_canonical_frame_joint_withheld(
     predictor: &GroundedSuccessorPredictor,
     measure: bool,
 ) -> CanonicalPreparationOutcome {
-    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 3)
+    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 3, false)
 }
 
 /// Fresh Contact-only CPU candidate, same all-family query and comparison tariff.
@@ -802,7 +885,7 @@ pub fn prepare_canonical_frame_joint_contact_applied2266(
     predictor: &GroundedSuccessorPredictor,
     measure: bool,
 ) -> CanonicalPreparationOutcome {
-    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 4)
+    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 4, false)
 }
 
 /// Cost-matched Contact-only candidate control, all readout replacement withheld.
@@ -813,7 +896,7 @@ pub fn prepare_canonical_frame_joint_contact_withheld2266(
     predictor: &GroundedSuccessorPredictor,
     measure: bool,
 ) -> CanonicalPreparationOutcome {
-    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 5)
+    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 5, false)
 }
 
 /// Fresh Contact-only CPU candidate, Contact-only membership queries.
@@ -824,7 +907,7 @@ pub fn prepare_canonical_frame_joint_contact_query_applied2273(
     predictor: &GroundedSuccessorPredictor,
     measure: bool,
 ) -> CanonicalPreparationOutcome {
-    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 6)
+    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 6, false)
 }
 
 /// Cost-matched Contact-only candidate control, Contact queries with replacement withheld.
@@ -835,7 +918,7 @@ pub fn prepare_canonical_frame_joint_contact_query_withheld2273(
     predictor: &GroundedSuccessorPredictor,
     measure: bool,
 ) -> CanonicalPreparationOutcome {
-    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 7)
+    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 7, false)
 }
 
 /// Full-query Contact application with an independent ordinary success basis.
@@ -847,7 +930,7 @@ pub fn prepare_canonical_frame_joint_contact_success2275(
     predictor: &GroundedSuccessorPredictor,
     measure: bool,
 ) -> CanonicalPreparationOutcome {
-    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 8)
+    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 8, false)
 }
 
 /// Full-query all-but-Ingest applied/withheld route, without success projection.
@@ -858,7 +941,9 @@ pub fn prepare_canonical_frame_joint_non_ingest_applied2278(
     predictor: &GroundedSuccessorPredictor,
     measure: bool,
 ) -> CanonicalPreparationOutcome {
-    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 10)
+    prepare_canonical_frame_impl(
+        input, memory, topology, predictor, measure, false, 10, false,
+    )
 }
 pub fn prepare_canonical_frame_joint_non_ingest_withheld2278(
     input: &CanonicalPreparationInput,
@@ -867,7 +952,9 @@ pub fn prepare_canonical_frame_joint_non_ingest_withheld2278(
     predictor: &GroundedSuccessorPredictor,
     measure: bool,
 ) -> CanonicalPreparationOutcome {
-    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 11)
+    prepare_canonical_frame_impl(
+        input, memory, topology, predictor, measure, false, 11, false,
+    )
 }
 
 /// Full global joint context with bounded ordinary Ingest outcome evidence.
@@ -878,7 +965,9 @@ pub fn prepare_canonical_frame_joint_ingest_outcome2286(
     predictor: &GroundedSuccessorPredictor,
     measure: bool,
 ) -> CanonicalPreparationOutcome {
-    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 12)
+    prepare_canonical_frame_impl(
+        input, memory, topology, predictor, measure, false, 12, false,
+    )
 }
 
 /// Direct global lookup with fresh work identity.
@@ -889,9 +978,12 @@ pub fn prepare_canonical_frame_joint_ingest_direct2295(
     predictor: &GroundedSuccessorPredictor,
     measure: bool,
 ) -> CanonicalPreparationOutcome {
-    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 14)
+    prepare_canonical_frame_impl(
+        input, memory, topology, predictor, measure, false, 14, false,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_canonical_frame_impl(
     input: &CanonicalPreparationInput,
     memory: &MemorySidecarState,
@@ -900,6 +992,7 @@ fn prepare_canonical_frame_impl(
     measure: bool,
     family_sources: bool,
     joint_membership: u8,
+    game_choice: bool,
 ) -> CanonicalPreparationOutcome {
     let draft = &input.draft;
     let receptor_effects = input.receptor_effects;
@@ -935,8 +1028,7 @@ fn prepare_canonical_frame_impl(
         let baseline_context_ns = leaf_started.map_or(0, elapsed_ns);
         preparation_stage = "baseline attention evidence";
         let leaf_started = measure.then(std::time::Instant::now);
-        let baseline_prepared = prepared_recall.with_cognitive_context(baseline_context.clone())?;
-        let memory_evidence = baseline_prepared.attention_evidence_for_draft(draft)?;
+        let memory_evidence = prepared_recall.attention_evidence_for_validated_draft(draft)?;
         if measure {
             timing.baseline_recall_wall_ns = baseline_recall_ns;
             timing.baseline_context_wall_ns = baseline_context_ns;
@@ -948,7 +1040,16 @@ fn prepare_canonical_frame_impl(
         let attention_context_started = measure.then(std::time::Instant::now);
         let mut peripheral_summaries =
             grounded_peripheral_summaries(draft.grounded_object_slots())?;
-        let topology_evidence = topology_evidence_for_draft(draft, topology)?;
+        let mut topology_evidence = topology_evidence_for_draft(draft, topology)?;
+        for (object, &confidence) in &input.alias_evidence {
+            NormalizedScalar::new(confidence.raw())?;
+            let (concept, _) = topology_evidence
+                .get_mut(object)
+                .ok_or(ScaffoldContractError::InvalidPerceptionFrame)?;
+            if confidence.raw() > concept.raw() {
+                *concept = confidence;
+            }
+        }
         let body_need = input
             .homeostasis
             .drives
@@ -1050,6 +1151,8 @@ fn prepare_canonical_frame_impl(
             memory.recall_frame_with_joint_membership(&routed_draft)?
         } else if family_sources {
             memory.recall_frame_with_family_sources(&routed_draft)?
+        } else if routed_draft.base_digest() == draft.base_digest() {
+            prepared_recall
         } else {
             memory.recall_frame(&routed_draft)?
         };
@@ -1068,22 +1171,31 @@ fn prepare_canonical_frame_impl(
         let routed_context_ns = leaf_started.map_or(0, elapsed_ns);
         preparation_stage = "cognitive projection";
         let leaf_started = measure.then(std::time::Instant::now);
-        let cognitive_projection = cognitive_projection_for_draft(
+        let mut cognitive_projection = cognitive_projection_for_draft(
             &routed_draft,
             &routed_recall,
             sequence_id,
             predictor,
             &topology_evidence,
         )?;
+        if input.lookahead_enabled {
+            extend_candidate_continuations(&mut cognitive_projection, &routed_draft, predictor)?;
+        }
         let cognitive_context =
             cognitive_context_with_projection(cognitive_context, cognitive_projection)?;
         let cognitive_projection_ns = leaf_started.map_or(0, elapsed_ns);
         preparation_stage = "routed finalization";
         let leaf_started = measure.then(std::time::Instant::now);
-        let prepared_recall = routed_recall.with_cognitive_context(cognitive_context)?;
-        let (frame, memory_recall) = prepared_recall.finalize(routed_draft)?;
+        let mut prepared_recall = routed_recall.with_cognitive_context(cognitive_context)?;
+        if game_choice {
+            memory
+                .bank()
+                .populate_blockage_support(&mut prepared_recall)?;
+        }
+        let (frame, memory_recall) = prepared_recall.finalize_validated(routed_draft)?;
         let routed_finalize_ns = leaf_started.map_or(0, elapsed_ns);
         let leaf_started = measure.then(std::time::Instant::now);
+        #[cfg(debug_assertions)]
         memory_recall.validate_for_frame(&frame)?;
         if measure {
             timing.routed_recall_wall_ns = routed_recall_ns;

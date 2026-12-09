@@ -826,7 +826,11 @@ pub(super) fn retention_factor(record: &CandidateMemoryRecordV2, tick: Tick) -> 
     if consequence_strength(record) >= 0.5 {
         return 1.0;
     }
-    let age = tick.raw().saturating_sub(record.last_tick.raw()) as f32;
+    low_value_retention(record.last_tick, tick)
+}
+
+pub(super) fn low_value_retention(event_tick: Tick, tick: Tick) -> f32 {
+    let age = tick.raw().saturating_sub(event_tick.raw()) as f32;
     (1.0 / (1.0 + age / LOW_VALUE_RETENTION_HALF_LIFE_TICKS)).max(0.05)
 }
 

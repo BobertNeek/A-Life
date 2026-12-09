@@ -5,8 +5,8 @@ use std::{fs, path::PathBuf};
 #[cfg(feature = "gpu-runtime")]
 use alife_archive::LineageLibraryConfig;
 #[cfg(feature = "gpu-runtime")]
-use alife_core::ArchiveLearnedCapturePolicy;
-use alife_core::{BrainScaleTier, FoundationWeightAsset, PolicyBackend, SensorProfile};
+use alife_core::{ArchiveLearnedCapturePolicy, SensorProfile};
+use alife_core::{BrainScaleTier, FoundationWeightAsset, PolicyBackend};
 #[cfg(feature = "gpu-runtime")]
 use alife_gpu_backend::{GpuClosedLoopBackend, GpuRuntimeProfile};
 use alife_world::{
@@ -45,7 +45,9 @@ pub enum NewGameFounderSelection {
     RenderBenchmarkNano512,
     ScaledChoiceNociceptiveV1,
     #[cfg(feature = "gpu-runtime")]
-    DurableLearnedFounder { manifest_path: PathBuf },
+    DurableLearnedFounder {
+        manifest_path: PathBuf,
+    },
     N2048Candidate {
         asset_path: PathBuf,
     },
@@ -124,17 +126,30 @@ pub fn stage_phase3_new_game_with_founder(
     request: CanonicalNewGameLaunchRequest,
     founder: NewGameFounderSelection,
 ) -> Result<StagedCanonicalNewGame, GameAppShellError> {
-    let benchmark = founder == NewGameFounderSelection::RenderBenchmarkNano512;
-    validate_stage_request(&request, benchmark)?;
+    stage_new_game(request, founder, false)
+}
 
-    let mut config = CanonicalNewGameConfig::phase3(
-        request.world_seed,
-        if benchmark {
-            alife_world::PHASE3_DEFAULT_POPULATION
-        } else {
-            request.population
-        },
-    )?;
+fn stage_new_game(
+    request: CanonicalNewGameLaunchRequest,
+    founder: NewGameFounderSelection,
+    rendered_cohort: bool,
+) -> Result<StagedCanonicalNewGame, GameAppShellError> {
+    let benchmark = founder == NewGameFounderSelection::RenderBenchmarkNano512;
+    validate_stage_request(&request, rendered_cohort, benchmark)?;
+
+    let mut config = if rendered_cohort {
+        CanonicalNewGameConfig::rendered_performance(request.world_seed, request.population)?
+    } else {
+        CanonicalNewGameConfig::phase3(
+            request.world_seed,
+            if benchmark {
+                alife_world::PHASE3_DEFAULT_POPULATION
+            } else {
+                request.population
+            },
+        )?
+    };
+    let nano512 = |profile| FoundationWeightAsset::builtin_nano512_v1(profile);
     #[cfg(feature = "gpu-runtime")]
     let promoted = match &founder {
         NewGameFounderSelection::DurableLearnedFounder { manifest_path } => {
@@ -143,37 +158,53 @@ pub fn stage_phase3_new_game_with_founder(
         _ => None,
     };
     let mut game = match founder {
-        NewGameFounderSelection::BuiltinNano512 => create_canonical_new_game(
-            &config,
-            &FoundationWeightAsset::builtin_nano512_v1(SensorProfile::GroundedObjectSlotsV1)?,
-        )?,
+        NewGameFounderSelection::BuiltinNano512
+        | NewGameFounderSelection::ScaledChoiceNociceptiveV1 => {
+            let candidate = matches!(founder, NewGameFounderSelection::ScaledChoiceNociceptiveV1)
+                .then(scaled_choice_candidate)
+                .transpose()?;
+            if rendered_cohort {
+                alife_world::create_canonical_rendered_performance_cohort(
+                    &config,
+                    &nano512(config.sensor_profile)?,
+                    candidate.as_ref(),
+                )?
+            } else if let Some(candidate) = &candidate {
+                alife_world::create_canonical_new_game_with_nociceptive_candidate(
+                    &config, candidate,
+                )?
+            } else {
+                create_canonical_new_game(&config, &nano512(config.sensor_profile)?)?
+            }
+        }
         #[cfg(feature = "gpu-runtime")]
-        NewGameFounderSelection::DurableLearnedFounder { .. } => create_canonical_new_game(
-            &config,
-            &FoundationWeightAsset::builtin_nano512_v1(SensorProfile::GroundedObjectSlotsV1)?,
-        )?,
+        NewGameFounderSelection::DurableLearnedFounder { .. } => {
+            create_canonical_new_game(&config, &nano512(config.sensor_profile)?)?
+        }
         NewGameFounderSelection::RenderBenchmarkNano512 => {
             alife_world::create_canonical_render_benchmark(request.world_seed)?
         }
-        NewGameFounderSelection::ScaledChoiceNociceptiveV1 => {
-            alife_world::create_canonical_new_game_with_nociceptive_candidate(
-                &config,
-                &scaled_choice_candidate()?,
-            )?
-        }
-        NewGameFounderSelection::N2048ExperimentalCandidate { asset_path } => {
+        NewGameFounderSelection::N2048Candidate { ref asset_path }
+        | NewGameFounderSelection::N2048ExperimentalCandidate { ref asset_path } => {
             config.brain_class = BrainScaleTier::Standard2048;
             let asset = FoundationWeightAsset::decode_canonical(&fs::read(asset_path)?)?;
             config.sensor_profile = asset.manifest().sensor_profile();
-            alife_world::create_canonical_new_game_with_n2048_experimental_candidate(
-                &config, &asset,
-            )?
-        }
-        NewGameFounderSelection::N2048Candidate { asset_path } => {
-            config.brain_class = BrainScaleTier::Standard2048;
-            let asset = FoundationWeightAsset::decode_canonical(&fs::read(asset_path)?)?;
-            config.sensor_profile = asset.manifest().sensor_profile();
-            alife_world::create_canonical_new_game_with_n2048_candidate(&config, &asset)?
+            let experimental = matches!(
+                founder,
+                NewGameFounderSelection::N2048ExperimentalCandidate { .. }
+            );
+            if rendered_cohort {
+                if experimental != asset.is_n2048_experimental_graph() {
+                    return Err(alife_core::ScaffoldContractError::PhenotypeCompile.into());
+                }
+                alife_world::create_canonical_rendered_performance_cohort(&config, &asset, None)?
+            } else if experimental {
+                alife_world::create_canonical_new_game_with_n2048_experimental_candidate(
+                    &config, &asset,
+                )?
+            } else {
+                alife_world::create_canonical_new_game_with_n2048_candidate(&config, &asset)?
+            }
         }
     };
     // Review captures can start at an actual saved world-clock phase. Normal
@@ -290,11 +321,8 @@ fn stage_review_family(game: &mut alife_world::CanonicalNewGame) -> Result<(), G
             .ok_or_else(|| invalid_launch("review family is incomplete"))
     };
     let baby = parent(1)?;
-    let child = CreatureGenome::reproduce(
-        parent(2)?.genome(),
-        parent(3)?.genome(),
-        game.world.seed(),
-    )?;
+    let child =
+        CreatureGenome::reproduce(parent(2)?.genome(), parent(3)?.genome(), game.world.seed())?;
     let phenotype = child.express()?;
     let record = WorldOrganismRecord::newborn(
         baby.organism_id(),
@@ -328,14 +356,27 @@ pub fn create_canonical_new_game_runtime_with_founder(
     request: CanonicalNewGameLaunchRequest,
     founder: NewGameFounderSelection,
 ) -> Result<CanonicalNewGameLaunchResult, GameAppShellError> {
-    create_canonical_new_game_runtime_inner(request, founder, false)
+    create_canonical_new_game_runtime_inner(request, founder, false, false)
+}
+
+#[cfg(all(feature = "gpu-runtime", feature = "bevy-app"))]
+pub(crate) fn create_rendered_performance_cohort_runtime(
+    request: CanonicalNewGameLaunchRequest,
+    founder: NewGameFounderSelection,
+) -> Result<CanonicalNewGameLaunchResult, GameAppShellError> {
+    create_canonical_new_game_runtime_inner(request, founder, false, true)
 }
 
 #[cfg(feature = "gpu-tests")]
 pub fn create_canonical_new_game_runtime_with_forced_late_failure_for_test(
     request: CanonicalNewGameLaunchRequest,
 ) -> Result<CanonicalNewGameLaunchResult, GameAppShellError> {
-    create_canonical_new_game_runtime_inner(request, NewGameFounderSelection::default(), true)
+    create_canonical_new_game_runtime_inner(
+        request,
+        NewGameFounderSelection::default(),
+        true,
+        false,
+    )
 }
 
 #[cfg(feature = "gpu-runtime")]
@@ -343,6 +384,7 @@ fn create_canonical_new_game_runtime_inner(
     request: CanonicalNewGameLaunchRequest,
     founder: NewGameFounderSelection,
     force_late_failure_for_test: bool,
+    rendered_cohort: bool,
 ) -> Result<CanonicalNewGameLaunchResult, GameAppShellError> {
     let mut profile = GpuRuntimeProfile::production_v1();
     if founder == NewGameFounderSelection::RenderBenchmarkNano512 {
@@ -354,6 +396,7 @@ fn create_canonical_new_game_runtime_inner(
         request,
         founder,
         force_late_failure_for_test,
+        rendered_cohort,
         || GpuClosedLoopBackend::new_required(profile),
     )
 }
@@ -368,6 +411,7 @@ pub(crate) fn create_canonical_new_game_software_runtime_test(
         request,
         NewGameFounderSelection::default(),
         false,
+        false,
         || {
             GpuClosedLoopBackend::new_software_vulkan_runtime_test(
                 GpuRuntimeProfile::production_v1(),
@@ -381,6 +425,7 @@ fn create_canonical_new_game_runtime_using_backend(
     request: CanonicalNewGameLaunchRequest,
     founder: NewGameFounderSelection,
     force_late_failure_for_test: bool,
+    rendered_cohort: bool,
     create_backend: impl FnOnce() -> Result<GpuClosedLoopBackend, alife_core::ScaffoldContractError>,
 ) -> Result<CanonicalNewGameLaunchResult, GameAppShellError> {
     let brain_class = match &founder {
@@ -392,11 +437,12 @@ fn create_canonical_new_game_runtime_using_backend(
     };
     let promotion = match &founder {
         NewGameFounderSelection::DurableLearnedFounder { manifest_path } => Some((
-            manifest_path.clone(), crate::founder_promotion::read(manifest_path)?,
+            manifest_path.clone(),
+            crate::founder_promotion::read(manifest_path)?,
         )),
         _ => None,
     };
-    let staged = stage_phase3_new_game_with_founder(request, founder)?;
+    let staged = stage_new_game(request, founder, rendered_cohort)?;
     let sensor_profile = staged
         .world
         .organism_registry()
@@ -424,9 +470,15 @@ fn create_canonical_new_game_runtime_using_backend(
             create_backend().map_err(|error| GameAppShellError::NeuralBackendUnavailable {
                 message: error.to_string(),
             })?;
-        let promotion_backends = promotion.as_ref().map(|_| {
-            Ok::<_, GameAppShellError>((backend.new_staging_like_live()?, backend.new_staging_like_live()?))
-        }).transpose()?;
+        let promotion_backends = promotion
+            .as_ref()
+            .map(|_| {
+                Ok::<_, GameAppShellError>((
+                    backend.new_staging_like_live()?,
+                    backend.new_staging_like_live()?,
+                ))
+            })
+            .transpose()?;
         let mut runtime = GpuLiveBrainRuntime::new_profiled_archived(
             backend,
             staged.world,
@@ -456,11 +508,22 @@ fn create_canonical_new_game_runtime_using_backend(
             (promotion.as_ref(), promotion_backends)
         {
             let world = runtime.world_snapshot();
-            runtime.attach_durable_checkpoint_boundary(&staging_path, &asset_root, base_save.clone())?;
+            runtime.attach_durable_checkpoint_boundary(
+                &staging_path,
+                &asset_root,
+                base_save.clone(),
+            )?;
             let newborn = runtime.capture_portable_checkpoint()?;
             drop(runtime);
             runtime = crate::founder_promotion::restore(
-                world, &mut base_save, &newborn, &asset_root, breed_path, breed, clone_backend, restore_backend,
+                world,
+                &mut base_save,
+                &newborn,
+                &asset_root,
+                breed_path,
+                breed,
+                clone_backend,
+                restore_backend,
             )?;
         }
         runtime.attach_durable_checkpoint_boundary(&staging_path, &asset_root, base_save)?;
@@ -534,19 +597,24 @@ fn create_canonical_new_game_runtime_using_backend(
 
 fn validate_stage_request(
     request: &CanonicalNewGameLaunchRequest,
+    rendered_cohort: bool,
     benchmark: bool,
 ) -> Result<(), GameAppShellError> {
+    let max_population = if rendered_cohort {
+        alife_world::RENDERED_PERFORMANCE_MAX_POPULATION
+    } else {
+        alife_world::PHASE3_MAX_POPULATION
+    };
     if benchmark && request.population != 50 {
         return Err(invalid_launch("renderer benchmark requires 50 creatures"));
     }
     if !benchmark
-        && !(alife_world::PHASE3_MIN_POPULATION..=alife_world::PHASE3_MAX_POPULATION)
-            .contains(&request.population)
+        && !(alife_world::PHASE3_MIN_POPULATION..=max_population).contains(&request.population)
     {
         return Err(invalid_launch(&format!(
             "New Game requires {} to {} creatures; requested {}",
             alife_world::PHASE3_MIN_POPULATION,
-            alife_world::PHASE3_MAX_POPULATION,
+            max_population,
             request.population,
         )));
     }
@@ -919,6 +987,7 @@ mod tests {
                 asset_path: candidate_path,
             },
             false,
+            false,
             || {
                 let backend = GpuClosedLoopBackend::new_software_vulkan_runtime_test(
                     GpuRuntimeProfile::production_v1(),
@@ -984,6 +1053,7 @@ mod tests {
             NewGameFounderSelection::N2048ExperimentalCandidate {
                 asset_path: candidate_path,
             },
+            false,
             false,
             || {
                 let backend = GpuClosedLoopBackend::new_software_vulkan_runtime_test(

@@ -171,10 +171,7 @@ const COAT_TINTS: [[f32; 3]; 6] = [
     [0.88, 1.06, 0.86],
     [0.86, 1.00, 1.14],
 ];
-const COAT_MATERIAL_NAMES: [&str; 2] = [
-    "Norn Panda | Furred skin",
-    "Norn Panda | Masked fur",
-];
+const COAT_MATERIAL_NAMES: [&str; 2] = ["Norn Panda | Furred skin", "Norn Panda | Masked fur"];
 
 #[derive(Default)]
 struct OutcomeFeedback {
@@ -437,7 +434,11 @@ pub(super) struct HearthlingModel {
 
 impl HearthlingModel {
     pub(super) fn lod(&self) -> usize {
-        if self.model == 3 { 0 } else { self.model }
+        if self.model == 3 {
+            0
+        } else {
+            self.model
+        }
     }
 }
 
@@ -512,7 +513,11 @@ pub(super) fn update_models(
                 }
             }
         };
-        let target = if target_lod == 0 && elder { 3 } else { target_lod };
+        let target = if target_lod == 0 && elder {
+            3
+        } else {
+            target_lod
+        };
         pose.scale = Vec3::splat(stage_art().stages[stage].scale);
         if (model.model, model.elder) != (target, elder) {
             if !server.is_loaded_with_dependencies(handles[target].0.id()) {
@@ -912,7 +917,10 @@ fn ready(
                 Vec3::splat(SKINNED_BOUND_HALF_EXTENT),
             ));
             // LOD1 & LOD2 bundle regular materials followed by matching `- elder` variants.
-            let elder_variant = (visual.stage == "Elder" && !hero && gltf.materials.len() >= 2 && gltf.materials.len() % 2 == 0)
+            let elder_variant = (visual.stage == "Elder"
+                && !hero
+                && gltf.materials.len() >= 2
+                && gltf.materials.len() % 2 == 0)
                 .then(|| {
                     let half = gltf.materials.len() / 2;
                     gltf.materials[..half]
@@ -1733,6 +1741,7 @@ mod tests {
             addressee: None,
             source_position: alife_core::Vec3f::ZERO,
             tokens: vec![alife_core::LanguageTokenId::new(7).unwrap()],
+            speech_act: None,
             confidence: alife_core::Confidence::new(1.0).unwrap(),
             teacher_channel: None,
             emitted_tick: Tick::new(10),
@@ -1889,7 +1898,11 @@ mod tests {
                 ..Default::default()
             };
             let forward_scale = scale(appearance).z;
-            let seconds = advance_walk(0.5 * WALK_CYCLE_DISTANCE * forward_scale, forward_scale, 0.0);
+            let seconds = advance_walk(
+                0.5 * WALK_CYCLE_DISTANCE * forward_scale,
+                forward_scale,
+                0.0,
+            );
             assert!((seconds - 0.5 * WALK_CLIP_SECONDS).abs() < 1e-5);
         }
     }

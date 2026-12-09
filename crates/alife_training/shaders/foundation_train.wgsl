@@ -1,7 +1,7 @@
 // Offline-only exact sparse-graph truncated BPTT and AdamW.
 
 struct TrainingHeader {
-  words: array<vec4<u32>, 16>,
+  words: array<vec4<u32>, 32>,
 }
 
 @group(0) @binding(0) var<uniform> header: TrainingHeader;
@@ -22,6 +22,11 @@ const SYNAPSE_RECURRENT:u32 = 1u;
 const SYNAPSE_DECODER:u32 = 2u;
 const DECODER_ACTION_CANDIDATE:u32 = 1u;
 const DECODER_SPEECH_PAYLOAD:u32 = 3u;
+const VNEXT_FLAG_SILENT_INNER_SPEECH:u32 = 2u;
+const VNEXT_FLAG_KV_SCRATCHPAD:u32 = 4u;
+const VNEXT_FLAG_SPARSE_EDGES:u32 = 16u;
+const VNEXT_FLAG_LEXICAL_MIRROR:u32 = 64u;
+const VNEXT_KV_LEN:u32 = 256u;
 
 fn h(index:u32) -> u32 {
   return header.words[index / 4u][index % 4u];
@@ -128,6 +133,11 @@ fn microstep_active(tick:u32, step:u32) -> bool {
   if (h(41u) == 0u) { return true; }
   return step < training_words[context_base(tick) + 2u];
 }
+fn tick_microsteps(tick:u32) -> u32 {
+  if (h(41u) == 0u) { return h(4u); }
+  return min(training_words[context_base(tick) + 2u], h(4u));
+}
+fn vnext_flags() -> u32 { return h(64u); }
 fn route_enabled(tick:u32, synapse:u32) -> bool {
   if (h(41u) == 0u) { return true; }
   let route = meta_words[h(16u) + synapse * SYNAPSE_STRIDE + 2u] >> 8u;
@@ -174,6 +184,9 @@ fn initialize_replay_state(@builtin(global_invocation_id) gid:vec3<u32>) {
   store_state_f32(h(22u) + n, load_training_f32(h(49u) + n));
   store_state_f32(h(23u) + n, load_training_f32(h(49u) + h(1u) + n));
   store_state_f32(h(50u) + n, load_training_f32(h(49u) + 2u * h(1u) + n));
+  if ((vnext_flags() & VNEXT_FLAG_KV_SCRATCHPAD) != 0u && n < VNEXT_KV_LEN) {
+    store_state_f32(h(76u) + n, load_training_f32(h(77u) + n));
+  }
 }
 
 fn loss_denominator() -> f32 {
@@ -218,6 +231,68 @@ fn forward_microstep(@builtin(global_invocation_id) gid:vec3<u32>) {
       recurrent_sum += load_state_f32(h(22u) + previous_state + training_words[at])
         * bitcast<f32>(training_words[at + 4u]);
     }
+    let vf = vnext_flags();
+    if (vf != 0u) {
+      if ((vf & VNEXT_FLAG_SPARSE_EDGES) != 0u) {
+        let s_begin = meta_words[h(72u) + neuron];
+        let s_end = meta_words[h(72u) + neuron + 1u];
+        for (var cursor = s_begin; cursor < s_end; cursor++) {
+          let src = meta_words[h(73u) + cursor * 2u];
+          let w = bitcast<f32>(meta_words[h(73u) + cursor * 2u + 1u]);
+          recurrent_sum += load_state_f32(h(22u) + previous_state + src) * w;
+        }
+      }
+      let t_steps = tick_microsteps(tick);
+      if ((vf & VNEXT_FLAG_SILENT_INNER_SPEECH) != 0u
+          && local_step >= 1u
+          && local_step + 1u < t_steps
+          && neuron >= 1632u
+          && neuron < 1648u
+          && neuron_count >= 1648u) {
+        let lane = neuron - 1632u;
+        var social_sum = 0.0;
+        for (var k = 0u; k < 16u; k++) {
+          social_sum += load_state_f32(h(22u) + previous_state + 384u + lane * 16u + k);
+        }
+        recurrent_sum += bitcast<f32>(h(65u)) * (social_sum * 0.0625);
+      }
+      if ((vf & VNEXT_FLAG_LEXICAL_MIRROR) != 0u
+          && local_step >= 1u
+          && local_step + 1u < t_steps
+          && neuron_count >= 1872u) {
+        let mirror_gain = bitcast<f32>(h(66u));
+        if (neuron >= 1632u && neuron < 1648u) {
+          let lane = neuron - 1632u;
+          let vocal_excess = max(load_state_f32(h(22u) + previous_state + 1856u + lane) - 0.55, 0.0);
+          recurrent_sum -= mirror_gain * vocal_excess;
+        } else if (neuron >= 1864u && neuron < 1872u) {
+          var vocal_gate = 0.0;
+          for (var k = 0u; k < 8u; k++) {
+            vocal_gate = max(vocal_gate, max(load_state_f32(h(22u) + previous_state + 1856u + k) - 0.55, 0.0));
+          }
+          if (vocal_gate > 0.0) {
+            let lane = neuron - 1864u;
+            let readout = 0.5 * (
+              load_state_f32(h(22u) + previous_state + 1664u + lane * 2u)
+              + load_state_f32(h(22u) + previous_state + 1664u + lane * 2u + 1u)
+            );
+            recurrent_sum += mirror_gain * vocal_gate * readout;
+          }
+        }
+      }
+      if ((vf & VNEXT_FLAG_KV_SCRATCHPAD) != 0u
+          && neuron >= 1664u
+          && neuron < 1680u
+          && neuron_count >= 1680u) {
+        let row_i = neuron - 1664u;
+        let kv_base = h(76u) + tick * VNEXT_KV_LEN + row_i * 16u;
+        var kv_dot = 0.0;
+        for (var col_j = 0u; col_j < 16u; col_j++) {
+          kv_dot += load_state_f32(kv_base + col_j) * load_state_f32(h(22u) + previous_state + 1632u + col_j);
+        }
+        recurrent_sum += bitcast<f32>(h(69u)) * kv_dot;
+      }
+    }
   }
   var dendritic_sum = 0.0;
   for (var branch = meta_words[h(44u) + neuron]; branch < meta_words[h(44u) + neuron + 1u]; branch++) {
@@ -249,6 +324,28 @@ fn forward_microstep(@builtin(global_invocation_id) gid:vec3<u32>) {
   store_state_f32(h(50u) + next_state + neuron, clamp(ema, 0.0, 1.0));
 }
 
+@compute @workgroup_size(64)
+fn forward_kv_tick_update(@builtin(global_invocation_id) gid:vec3<u32>) {
+  let idx = gid.x;
+  if (idx >= VNEXT_KV_LEN || (vnext_flags() & VNEXT_FLAG_KV_SCRATCHPAD) == 0u) { return; }
+  let tick = h(9u);
+  let final_state = (tick + 1u) * h(4u) * h(1u);
+  let reset_act = load_state_f32(h(22u) + final_state + h(71u));
+  let dst = h(76u) + (tick + 1u) * VNEXT_KV_LEN + idx;
+  if (reset_act > 0.5) {
+    store_state_f32(dst, 0.0);
+    return;
+  }
+  let row_i = idx / 16u;
+  let col_j = idx % 16u;
+  let write_g = max(load_state_f32(h(22u) + final_state + h(70u)) - 0.25, 0.0) * bitcast<f32>(h(68u));
+  let v_i = load_state_f32(h(22u) + final_state + 1616u + row_i);
+  let k_j = load_state_f32(h(22u) + final_state + 1600u + col_j);
+  let prev_kv = load_state_f32(h(76u) + tick * VNEXT_KV_LEN + idx);
+  let next_kv = clamp(prev_kv * bitcast<f32>(h(67u)) + write_g * v_i * k_j, -2.0, 2.0);
+  store_state_f32(dst, next_kv);
+}
+
 @compute @workgroup_size(32)
 fn forward_candidate_logits(@builtin(global_invocation_id) gid:vec3<u32>) {
   let tick = gid.y;
@@ -271,11 +368,11 @@ fn forward_candidate_logits(@builtin(global_invocation_id) gid:vec3<u32>) {
     let head = synapse_word(synapse, 4u);
     let lane = synapse_word(synapse, 6u);
     let feature = candidate_input(tick, candidate, lane);
-    let weighted = feature * effective_weight(tick, synapse);
+    let eff = effective_weight(tick, synapse);
     if (head == 1u) {
-      logit += load_state_f32(h(22u) + final_state + synapse_word(synapse, 0u)) * weighted;
-    } else if (h(41u) != 0u && head == 2u) { memory += weighted;
-    } else if (h(41u) != 0u && head == 4u) { cognitive += weighted; }
+      logit += load_state_f32(h(22u) + final_state + synapse_word(synapse, 0u)) * feature * eff;
+    } else if (h(41u) != 0u && head == 2u) { memory += feature * eff;
+    } else if (h(41u) != 0u && head == 4u) { cognitive += feature * eff; }
   }
   let limit = bitcast<f32>(h(56u));
   store_output_f32(h(58u) + output_index, memory);
@@ -551,14 +648,98 @@ fn backward_recurrent_sources(@builtin(global_invocation_id) gid:vec3<u32>) {
   }
   if (h(41u) != 0u) {
     let tick = h(9u);
+    let local_step = h(8u);
+    let pgain = projection_gain(tick);
     for (var edge = 0u; edge < structural_edge_count(tick); edge++) {
       let at = structural_edge_base(tick) + edge * 5u;
       if (training_words[at] != source) { continue; }
       let route = training_words[at + 2u];
       if (training_words[context_base(tick) + 4u + route] == 0u
-          || !route_fires(training_words[at + 3u], h(8u))) { continue; }
+          || !route_fires(training_words[at + 3u], local_step)) { continue; }
       gradient += load_gradient_f32(h(26u) + step * neurons + training_words[at + 1u])
-        * bitcast<f32>(training_words[at + 4u]) * projection_gain(tick);
+        * bitcast<f32>(training_words[at + 4u]) * pgain;
+    }
+    let vf = vnext_flags();
+    if (vf != 0u) {
+      if ((vf & VNEXT_FLAG_SPARSE_EDGES) != 0u) {
+        let s_begin = meta_words[h(74u) + source];
+        let s_end = meta_words[h(74u) + source + 1u];
+        for (var cursor = s_begin; cursor < s_end; cursor++) {
+          let tgt = meta_words[h(75u) + cursor * 2u];
+          let w = bitcast<f32>(meta_words[h(75u) + cursor * 2u + 1u]);
+          gradient += load_gradient_f32(h(26u) + step * neurons + tgt) * w * pgain;
+        }
+      }
+      let t_steps = tick_microsteps(tick);
+      if ((vf & VNEXT_FLAG_SILENT_INNER_SPEECH) != 0u
+          && local_step >= 1u
+          && local_step + 1u < t_steps
+          && source >= 384u
+          && source < 640u
+          && neurons >= 1648u) {
+        let lane = (source - 384u) / 16u;
+        gradient += load_gradient_f32(h(26u) + step * neurons + 1632u + lane)
+          * bitcast<f32>(h(65u)) * 0.0625 * pgain;
+      }
+      if ((vf & VNEXT_FLAG_LEXICAL_MIRROR) != 0u
+          && local_step >= 1u
+          && local_step + 1u < t_steps
+          && neurons >= 1872u) {
+        let mirror_gain = bitcast<f32>(h(66u));
+        let prev_state = step * neurons;
+        if (source >= 1856u && source < 1872u) {
+          let lane = source - 1856u;
+          if (load_state_f32(h(22u) + prev_state + source) > 0.55) {
+            gradient -= load_gradient_f32(h(26u) + step * neurons + 1632u + lane)
+              * mirror_gain * pgain;
+          }
+          if (source < 1864u) {
+            var best_val = 0.0;
+            var best_k = 8u;
+            for (var k = 0u; k < 8u; k++) {
+              let ve = max(load_state_f32(h(22u) + prev_state + 1856u + k) - 0.55, 0.0);
+              if (ve > best_val) {
+                best_val = ve;
+                best_k = k;
+              }
+            }
+            if (best_val > 0.0 && source == 1856u + best_k) {
+              var mirror_adj = 0.0;
+              for (var ml = 0u; ml < 8u; ml++) {
+                let readout = 0.5 * (
+                  load_state_f32(h(22u) + prev_state + 1664u + ml * 2u)
+                  + load_state_f32(h(22u) + prev_state + 1664u + ml * 2u + 1u)
+                );
+                mirror_adj += load_gradient_f32(h(26u) + step * neurons + 1864u + ml) * readout;
+              }
+              gradient += mirror_adj * mirror_gain * pgain;
+            }
+          }
+        } else if (source >= 1664u && source < 1680u) {
+          var vocal_gate = 0.0;
+          for (var k = 0u; k < 8u; k++) {
+            vocal_gate = max(vocal_gate, max(load_state_f32(h(22u) + prev_state + 1856u + k) - 0.55, 0.0));
+          }
+          if (vocal_gate > 0.0) {
+            let ml = (source - 1664u) / 2u;
+            gradient += load_gradient_f32(h(26u) + step * neurons + 1864u + ml)
+              * mirror_gain * vocal_gate * 0.5 * pgain;
+          }
+        }
+      }
+      if ((vf & VNEXT_FLAG_KV_SCRATCHPAD) != 0u
+          && source >= 1632u
+          && source < 1648u
+          && neurons >= 1680u) {
+        let col_j = source - 1632u;
+        let kv_tick_base = h(76u) + tick * VNEXT_KV_LEN;
+        var kv_grad_q = 0.0;
+        for (var row_i = 0u; row_i < 16u; row_i++) {
+          kv_grad_q += load_gradient_f32(h(26u) + step * neurons + 1664u + row_i)
+            * load_state_f32(kv_tick_base + row_i * 16u + col_j);
+        }
+        gradient += kv_grad_q * bitcast<f32>(h(69u)) * pgain;
+      }
     }
   }
   let branch_begin = meta_words[h(47u) + source];
@@ -576,6 +757,118 @@ fn backward_recurrent_sources(@builtin(global_invocation_id) gid:vec3<u32>) {
   }
   let index = h(24u) + step * neurons + source;
   store_gradient_f32(index, load_gradient_f32(index) + gradient);
+}
+
+@compute @workgroup_size(64)
+fn backward_kv_reads(@builtin(global_invocation_id) gid:vec3<u32>) {
+  let idx = gid.x;
+  if (idx >= VNEXT_KV_LEN || (vnext_flags() & VNEXT_FLAG_KV_SCRATCHPAD) == 0u) { return; }
+  let tick = h(9u);
+  if (!microstep_active(tick, h(8u))) { return; }
+  let step = h(7u);
+  let neurons = h(1u);
+  let row_i = idx / 16u;
+  let col_j = idx % 16u;
+  let delta_i = load_gradient_f32(h(26u) + step * neurons + 1664u + row_i);
+  let q_j = load_state_f32(h(22u) + step * neurons + 1632u + col_j);
+  let g_idx = h(78u) + tick * VNEXT_KV_LEN + idx;
+  let contrib = delta_i * bitcast<f32>(h(69u)) * q_j * projection_gain(tick);
+  store_gradient_f32(g_idx, load_gradient_f32(g_idx) + contrib);
+}
+
+var<workgroup> kv_v_grad:array<f32,16>;
+var<workgroup> kv_k_grad:array<f32,16>;
+@compute @workgroup_size(64)
+fn backward_kv_tick_update(@builtin(local_invocation_index) lane:u32) {
+  if ((vnext_flags() & VNEXT_FLAG_KV_SCRATCHPAD) == 0u) { return; }
+  let tick = h(9u);
+  let neurons = h(1u);
+  let final_state = (tick + 1u) * h(4u) * neurons;
+  let reset_act = load_state_f32(h(22u) + final_state + h(71u));
+  if (reset_act > 0.5) { return; }
+  let kv_decay = bitcast<f32>(h(67u));
+  let kv_write_gain = bitcast<f32>(h(68u));
+  let wg_act = load_state_f32(h(22u) + final_state + h(70u));
+  let write_g = max(wg_act - 0.25, 0.0) * kv_write_gain;
+
+  // Step 1: propagate dL/dKV[tick+1] -> dL/dKV[tick] across all 256 entries (64 lanes x 4)
+  for (var m = 0u; m < 4u; m++) {
+    let idx = lane + m * 64u;
+    let row_i = idx / 16u;
+    let col_j = idx % 16u;
+    let prev_kv = load_state_f32(h(76u) + tick * VNEXT_KV_LEN + idx);
+    let v_i = load_state_f32(h(22u) + final_state + 1616u + row_i);
+    let k_j = load_state_f32(h(22u) + final_state + 1600u + col_j);
+    let raw = prev_kv * kv_decay + write_g * v_i * k_j;
+    if (raw > -2.0 && raw < 2.0) {
+      let g_next = load_gradient_f32(h(78u) + (tick + 1u) * VNEXT_KV_LEN + idx);
+      let g_prev_idx = h(78u) + tick * VNEXT_KV_LEN + idx;
+      store_gradient_f32(g_prev_idx, load_gradient_f32(g_prev_idx) + g_next * kv_decay);
+    }
+  }
+  workgroupBarrier();
+
+  // Step 2: compute activation gradients for values (1616..1632) and keys (1600..1616)
+  if (lane < 16u) {
+    let row_i = lane;
+    let v_i = load_state_f32(h(22u) + final_state + 1616u + row_i);
+    var acc_v = 0.0;
+    for (var col_j = 0u; col_j < 16u; col_j++) {
+      let idx = row_i * 16u + col_j;
+      let prev_kv = load_state_f32(h(76u) + tick * VNEXT_KV_LEN + idx);
+      let k_j = load_state_f32(h(22u) + final_state + 1600u + col_j);
+      let raw = prev_kv * kv_decay + write_g * v_i * k_j;
+      if (raw > -2.0 && raw < 2.0) {
+        let g_next = load_gradient_f32(h(78u) + (tick + 1u) * VNEXT_KV_LEN + idx);
+        acc_v += g_next * write_g * k_j;
+      }
+    }
+    kv_v_grad[row_i] = acc_v;
+  } else if (lane < 32u) {
+    let col_j = lane - 16u;
+    let k_j = load_state_f32(h(22u) + final_state + 1600u + col_j);
+    var acc_k = 0.0;
+    for (var row_i = 0u; row_i < 16u; row_i++) {
+      let idx = row_i * 16u + col_j;
+      let prev_kv = load_state_f32(h(76u) + tick * VNEXT_KV_LEN + idx);
+      let v_i = load_state_f32(h(22u) + final_state + 1616u + row_i);
+      let raw = prev_kv * kv_decay + write_g * v_i * k_j;
+      if (raw > -2.0 && raw < 2.0) {
+        let g_next = load_gradient_f32(h(78u) + (tick + 1u) * VNEXT_KV_LEN + idx);
+        acc_k += g_next * write_g * v_i;
+      }
+    }
+    kv_k_grad[col_j] = acc_k;
+  }
+  workgroupBarrier();
+
+  // Step 3: deterministic race-free scatter-add into activation gradients (handles arbitrary write_gate ID!)
+  if (lane == 0u) {
+    for (var i = 0u; i < 16u; i++) {
+      let av_idx = h(24u) + final_state + 1616u + i;
+      store_gradient_f32(av_idx, load_gradient_f32(av_idx) + kv_v_grad[i]);
+      let ak_idx = h(24u) + final_state + 1600u + i;
+      store_gradient_f32(ak_idx, load_gradient_f32(ak_idx) + kv_k_grad[i]);
+    }
+    if (wg_act > 0.25) {
+      var acc_wg = 0.0;
+      for (var row_i = 0u; row_i < 16u; row_i++) {
+        let v_i = load_state_f32(h(22u) + final_state + 1616u + row_i);
+        for (var col_j = 0u; col_j < 16u; col_j++) {
+          let idx = row_i * 16u + col_j;
+          let prev_kv = load_state_f32(h(76u) + tick * VNEXT_KV_LEN + idx);
+          let k_j = load_state_f32(h(22u) + final_state + 1600u + col_j);
+          let raw = prev_kv * kv_decay + write_g * v_i * k_j;
+          if (raw > -2.0 && raw < 2.0) {
+            let g_next = load_gradient_f32(h(78u) + (tick + 1u) * VNEXT_KV_LEN + idx);
+            acc_wg += g_next * kv_write_gain * v_i * k_j;
+          }
+        }
+      }
+      let awg_idx = h(24u) + final_state + h(70u);
+      store_gradient_f32(awg_idx, load_gradient_f32(awg_idx) + acc_wg);
+    }
+  }
 }
 
 @compute @workgroup_size(64)

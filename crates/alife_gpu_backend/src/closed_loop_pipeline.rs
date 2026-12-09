@@ -638,6 +638,7 @@ pub struct GpuActiveBatchUpload {
     activity_headers: Vec<GpuActivityDispatchHeader>,
     pending_templates: Vec<GpuPendingEligibilityRecord>,
     candidate_exploration_identities: Vec<Vec<[u32; crate::GAME_EXPLORATION_IDENTITY_WORDS]>>,
+    frame_payload_row_ends: Vec<usize>,
     dispatch_header_words: Vec<u32>,
     frame_payload_words: Vec<u32>,
     bucket_ownership_token: u64,
@@ -740,6 +741,7 @@ impl GpuActiveBatchUpload {
         }
         let mut dispatch_header_words = vec![0_u32; dispatch_words];
         let mut frame_payload_words = vec![0_u32; frame_base_words as usize];
+        let mut frame_payload_row_ends = Vec::with_capacity(entries.len());
         let mut headers = Vec::with_capacity(entries.len());
         let mut learning_headers = Vec::with_capacity(entries.len());
         let mut activity_headers = Vec::with_capacity(entries.len());
@@ -828,6 +830,9 @@ impl GpuActiveBatchUpload {
             } else {
                 0
             };
+            let blockage_words = memory_upload
+                .as_ref()
+                .map_or(0, |memory| memory.blockage_support.len());
             let cognitive_record_words = memory_upload
                 .as_ref()
                 .map(|memory| {
@@ -853,6 +858,7 @@ impl GpuActiveBatchUpload {
                 .and_then(|value| value.checked_add(memory_record_words))
                 .and_then(|value| value.checked_add(cognitive_record_words))
                 .and_then(|value| value.checked_add(neural_receptor_effects_words))
+                .and_then(|value| value.checked_add(blockage_words))
                 .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
             if payload_end > GPU_REQUIRED_MAX_BUFFER_WORDS
                 || payload_end > frame_payload_capacity_words
@@ -973,6 +979,7 @@ impl GpuActiveBatchUpload {
                         .ok_or(GpuClosedLoopError::MalformedUpload)?,
                 )?;
                 frame_payload_words.extend_from_slice(receptor_record.words());
+                frame_payload_words.extend(memory.blockage_support.iter().map(|p| p.to_bits()));
                 (Some(memory), Some(receipt))
             } else {
                 (None, None)
@@ -1063,6 +1070,7 @@ impl GpuActiveBatchUpload {
             dispatch_header_words
                 [activity_start..activity_start + crate::GPU_ACTIVITY_DISPATCH_HEADER_WORDS]
                 .copy_from_slice(activity_header.words());
+            frame_payload_row_ends.push(payload_end);
             headers.push(upload.header);
             learning_headers.push(learning_header);
             activity_headers.push(activity_header);
@@ -1101,6 +1109,7 @@ impl GpuActiveBatchUpload {
             activity_headers,
             pending_templates,
             candidate_exploration_identities,
+            frame_payload_row_ends,
             dispatch_header_words,
             frame_payload_words,
             bucket_ownership_token,
@@ -1495,11 +1504,13 @@ impl GpuRecurrentDispatchReceipt {
 pub(crate) struct GpuClosedLoopKernelSet {
     bind_group_layout: wgpu::BindGroupLayout,
     encode_pipeline: wgpu::ComputePipeline,
-    recurrent_pipelines: [wgpu::ComputePipeline; 4],
+    recurrent_pipelines: [wgpu::ComputePipeline; 8],
+    update_kv_scratchpad_pipeline: wgpu::ComputePipeline,
     clear_v11_work_pipeline: wgpu::ComputePipeline,
     clear_diagnostics_pipeline: wgpu::ComputePipeline,
     decode_pipeline: wgpu::ComputePipeline,
     memory_context_pipeline: wgpu::ComputePipeline,
+    consequence_rollout_top2_pipeline: wgpu::ComputePipeline,
     select_pipeline: wgpu::ComputePipeline,
     speech_decode_pipeline: wgpu::ComputePipeline,
     prevalidate_eligibility_pipeline: wgpu::ComputePipeline,
@@ -1649,7 +1660,7 @@ impl GpuClosedLoopKernelSet {
             "encode_perception",
             &[],
         );
-        let recurrent_pipelines = [0_u32, 1, 2, 3].map(|step| {
+        let recurrent_pipelines = [0_u32, 1, 2, 3, 4, 5, 6, 7].map(|step| {
             create_compute_pipeline(
                 device,
                 &pipeline_layout,
@@ -1658,6 +1669,13 @@ impl GpuClosedLoopKernelSet {
                 &[("microstep_index", step as f64)],
             )
         });
+        let update_kv_scratchpad_pipeline = create_compute_pipeline(
+            device,
+            &pipeline_layout,
+            &recurrent_shader,
+            "update_kv_scratchpad",
+            &[],
+        );
         let clear_v11_work_pipeline = create_compute_pipeline(
             device,
             &pipeline_layout,
@@ -1684,6 +1702,13 @@ impl GpuClosedLoopKernelSet {
             &pipeline_layout,
             &memory_context_shader,
             "add_candidate_memory_context",
+            &[],
+        );
+        let consequence_rollout_top2_pipeline = create_compute_pipeline(
+            device,
+            &pipeline_layout,
+            &decode_shader,
+            "consequence_rollout_top2",
             &[],
         );
         let select_pipeline = create_compute_pipeline(
@@ -1823,10 +1848,12 @@ impl GpuClosedLoopKernelSet {
             bind_group_layout: layout,
             encode_pipeline,
             recurrent_pipelines,
+            update_kv_scratchpad_pipeline,
             clear_v11_work_pipeline,
             clear_diagnostics_pipeline,
             decode_pipeline,
             memory_context_pipeline,
+            consequence_rollout_top2_pipeline,
             select_pipeline,
             speech_decode_pipeline,
             prevalidate_eligibility_pipeline,
@@ -2124,7 +2151,7 @@ impl GpuClosedLoopPipelines {
             let record = entry.slot.record();
             if record.neuron_count != self.max_neurons
                 || record.microstep_count < 2
-                || record.microstep_count > 4
+                || record.microstep_count > 8
             {
                 return Err(GpuClosedLoopError::MalformedUpload);
             }
@@ -2155,7 +2182,7 @@ impl GpuClosedLoopPipelines {
         if entries.iter().any(|entry| {
             entry.slot.record().slot != entry.slot.brain_slot_index()
                 || entry.slot.record().neuron_count != self.max_neurons
-                || !(2..=4).contains(&entry.slot.record().microstep_count)
+                || !(2..=8).contains(&entry.slot.record().microstep_count)
         }) {
             return Err(GpuClosedLoopError::MalformedUpload);
         }
@@ -2297,7 +2324,7 @@ impl GpuClosedLoopPipelines {
     }
 
     pub fn validate_microstep_count(microsteps: u32) -> Result<(), GpuClosedLoopError> {
-        if (2..=4).contains(&microsteps) {
+        if (2..=8).contains(&microsteps) {
             Ok(())
         } else {
             Err(GpuClosedLoopError::MalformedUpload)
@@ -3929,6 +3956,9 @@ impl GpuClosedLoopPipelines {
         pass.set_pipeline(&self.kernels.memory_context_pipeline);
         pass.set_bind_group(0, &self.bind_group, &[]);
         pass.dispatch_workgroups(1, rows, 1);
+        pass.set_pipeline(&self.kernels.consequence_rollout_top2_pipeline);
+        pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.dispatch_workgroups(1, rows, 1);
         pass.set_pipeline(&self.kernels.select_pipeline);
         pass.set_bind_group(0, &self.bind_group, &[]);
         pass.dispatch_workgroups(1, rows, 1);
@@ -4277,6 +4307,13 @@ impl GpuClosedLoopPipelines {
                 1,
             );
         }
+        pass.set_pipeline(&self.kernels.update_kv_scratchpad_pipeline);
+        pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.dispatch_workgroups(
+            4,
+            u32::try_from(batch.row_count()).map_err(|_| GpuClosedLoopError::CapacityExceeded)?,
+            1,
+        );
         Ok(max_microsteps)
     }
 
@@ -4403,6 +4440,7 @@ fn validate_dispatch(
         || batch.speech_payload_offsets.len() != batch.headers.len()
         || batch.selector_diagnostic_offsets.len() != batch.headers.len()
         || batch.memory_context_bindings.len() != batch.headers.len()
+        || batch.frame_payload_row_ends.len() != batch.headers.len()
         || batch.object_input_counts.len() != batch.headers.len()
         || batch.object_input_counts.iter().any(|&n| {
             n != 0 && n != alife_core::visible_object_neural::NEURAL_VISIBLE_OBJECT_LANES as u32
@@ -4518,6 +4556,45 @@ fn validate_dispatch(
         if learning.outcome_offset != expected_outcome_offset {
             return Err(GpuClosedLoopError::MalformedUpload);
         }
+        let row_payload_end = batch.frame_payload_row_ends[row];
+        if row_payload_end > batch.frame_payload_words.len()
+            || batch
+                .headers
+                .get(row + 1)
+                .is_some_and(|next| next.sensory_offset as usize != row_payload_end)
+            || header.sensory_offset > learning.outcome_offset
+        {
+            return Err(GpuClosedLoopError::MalformedUpload);
+        }
+        let pending_start = usize::try_from(learning.outcome_offset)
+            .map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?;
+        let pending_end = pending_start
+            .checked_add(crate::GPU_PENDING_ELIGIBILITY_WORDS)
+            .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
+        if pending_end > row_payload_end
+            || batch.frame_payload_words[pending_start..pending_end] != *pending.words()
+        {
+            return Err(GpuClosedLoopError::MalformedUpload);
+        }
+        let identities = &batch.candidate_exploration_identities[row];
+        let identity_end = pending_end
+            .checked_add(
+                candidate_count
+                    .checked_mul(crate::GAME_EXPLORATION_IDENTITY_WORDS)
+                    .ok_or(GpuClosedLoopError::ArithmeticOverflow)?,
+            )
+            .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
+        if identities.len() != candidate_count || identity_end > row_payload_end {
+            return Err(GpuClosedLoopError::MalformedUpload);
+        }
+        for (index, identity) in identities.iter().enumerate() {
+            let start = pending_end + index * crate::GAME_EXPLORATION_IDENTITY_WORDS;
+            if batch.frame_payload_words[start..start + crate::GAME_EXPLORATION_IDENTITY_WORDS]
+                != *identity
+            {
+                return Err(GpuClosedLoopError::MalformedUpload);
+            }
+        }
         let row_base = row
             .checked_mul(GPU_ACTIVE_DISPATCH_ROW_WORDS)
             .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
@@ -4538,7 +4615,9 @@ fn validate_dispatch(
             &batch.dispatch_header_words[memory_header_start..memory_header_end];
         match memory_binding {
             None => {
-                if memory_header_words.iter().any(|word| *word != 0) {
+                if identity_end != row_payload_end
+                    || memory_header_words.iter().any(|word| *word != 0)
+                {
                     return Err(GpuClosedLoopError::MalformedUpload);
                 }
             }
@@ -4591,7 +4670,7 @@ fn validate_dispatch(
                 let memory_record_end = memory_record_start
                     .checked_add(memory_record_words)
                     .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-                if memory_record_start == 0 || memory_record_end > batch.frame_payload_words.len() {
+                if memory_record_start != identity_end || memory_record_end > row_payload_end {
                     return Err(GpuClosedLoopError::MalformedUpload);
                 }
                 for candidate_index in 0..memory_header.candidate_count {
@@ -4625,7 +4704,7 @@ fn validate_dispatch(
                 let cognitive_record_end = cognitive_record_start
                     .checked_add(cognitive_record_words)
                     .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-                if cognitive_record_end > batch.frame_payload_words.len() {
+                if cognitive_record_end > row_payload_end {
                     return Err(GpuClosedLoopError::MalformedUpload);
                 }
                 for candidate_index in 0..memory_header.candidate_count {
@@ -4658,9 +4737,10 @@ fn validate_dispatch(
                 let receptor_end = receptor_start
                     .checked_add(crate::GPU_NEURAL_RECEPTOR_EFFECTS_WORDS)
                     .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-                if receptor_start != cognitive_record_end
-                    || receptor_end > batch.frame_payload_words.len()
-                {
+                let blockage_end = receptor_end
+                    .checked_add(candidate_count)
+                    .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
+                if receptor_start != cognitive_record_end || blockage_end != row_payload_end {
                     return Err(GpuClosedLoopError::MalformedUpload);
                 }
                 let receptor = GpuNeuralReceptorEffectsRecord::from_words(
@@ -4678,6 +4758,12 @@ fn validate_dispatch(
                 {
                     return Err(GpuClosedLoopError::MalformedUpload);
                 }
+                if batch.frame_payload_words[receptor_end..blockage_end]
+                    .iter()
+                    .any(|word| !(0.0..=1.0).contains(&f32::from_bits(*word)))
+                {
+                    return Err(GpuClosedLoopError::NonFinitePayload);
+                }
             }
         }
         let activity_start = memory_header_end;
@@ -4688,35 +4774,6 @@ fn validate_dispatch(
             || batch.dispatch_header_words[activity_start..activity_end] != *activity.words()
         {
             return Err(GpuClosedLoopError::MalformedUpload);
-        }
-        let pending_start = usize::try_from(learning.outcome_offset)
-            .map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?;
-        let pending_end = pending_start
-            .checked_add(crate::GPU_PENDING_ELIGIBILITY_WORDS)
-            .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-        if pending_end > batch.frame_payload_words.len()
-            || batch.frame_payload_words[pending_start..pending_end] != *pending.words()
-        {
-            return Err(GpuClosedLoopError::MalformedUpload);
-        }
-        let identities = &batch.candidate_exploration_identities[row];
-        let identity_end = pending_end
-            .checked_add(
-                candidate_count
-                    .checked_mul(crate::GAME_EXPLORATION_IDENTITY_WORDS)
-                    .ok_or(GpuClosedLoopError::ArithmeticOverflow)?,
-            )
-            .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-        if identities.len() != candidate_count || identity_end > batch.frame_payload_words.len() {
-            return Err(GpuClosedLoopError::MalformedUpload);
-        }
-        for (index, identity) in identities.iter().enumerate() {
-            let start = pending_end + index * crate::GAME_EXPLORATION_IDENTITY_WORDS;
-            if batch.frame_payload_words[start..start + crate::GAME_EXPLORATION_IDENTITY_WORDS]
-                != *identity
-            {
-                return Err(GpuClosedLoopError::MalformedUpload);
-            }
         }
     }
     Ok(())
@@ -4983,6 +5040,7 @@ mod lifecycle_tests {
             activity_headers: Vec::new(),
             pending_templates: Vec::new(),
             candidate_exploration_identities: Vec::new(),
+            frame_payload_row_ends: Vec::new(),
             dispatch_header_words: header.words().to_vec(),
             frame_payload_words: Vec::new(),
             bucket_ownership_token: 1,

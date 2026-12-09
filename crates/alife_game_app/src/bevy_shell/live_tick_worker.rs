@@ -40,6 +40,7 @@ enum WorkerMessage {
 struct CompletedJob {
     job: WorkerJob,
     outcome: Result<Option<crate::GpuLiveTickOutcome>, GameAppShellError>,
+    tick_elapsed: Duration,
 }
 
 pub(super) struct LiveTickWorker {
@@ -70,18 +71,30 @@ pub(super) fn install(app: &mut App) {
                         continue;
                     }
                 };
-                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    match job.work {
+                let tick_started = Instant::now();
+                let outcome =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match job.work {
                         PendingWork::Tick(_) => job.runtime.runtime.tick_outcome().map(Some),
-                        PendingWork::Persistence => job.runtime.runtime.poll_persistence_for_shutdown().map(|()| None),
-                    }
-                }))
-                .unwrap_or_else(|_| {
-                    Err(GameAppShellError::InvalidProductionFrontend {
-                        message: "authoritative tick worker failed".to_string(),
+                        PendingWork::Persistence => job
+                            .runtime
+                            .runtime
+                            .poll_persistence_for_shutdown()
+                            .map(|()| None),
+                    }))
+                    .unwrap_or_else(|_| {
+                        Err(GameAppShellError::InvalidProductionFrontend {
+                            message: "authoritative tick worker failed".to_string(),
+                        })
+                    });
+                let tick_elapsed = tick_started.elapsed();
+                if done
+                    .send(CompletedJob {
+                        job,
+                        outcome,
+                        tick_elapsed,
                     })
-                });
-                if done.send(CompletedJob { job, outcome }).is_err() {
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -165,15 +178,27 @@ fn drive_desktop_update(world: &mut World) {
             None
         }
     };
-    if let Some(CompletedJob { job, outcome }) = completed {
+    if let Some(CompletedJob {
+        job,
+        outcome,
+        tick_elapsed,
+    }) = completed
+    {
         world.insert_non_send_resource(job.runtime);
         match job.work {
             PendingWork::Tick(attempt) => {
                 let elapsed = world.non_send_resource::<LiveTickWorker>().elapsed;
-                world.run_system_cached_with(
-                    publish_outcome,
-                    (attempt, outcome.map(|tick| tick.expect("ordinary tick outcome")), elapsed),
-                ).expect("desktop tick publication system");
+                world
+                    .run_system_cached_with(
+                        publish_outcome,
+                        (
+                            attempt,
+                            outcome.map(|tick| tick.expect("ordinary tick outcome")),
+                            tick_elapsed,
+                            elapsed,
+                        ),
+                    )
+                    .expect("desktop tick publication system");
             }
             PendingWork::Persistence => {
                 if let Err(error) = outcome {
@@ -184,9 +209,13 @@ fn drive_desktop_update(world: &mut World) {
     }
     // Runtime readers and writers run only while the owner holds the live world.
     // PreUpdate, PostUpdate and Bevy's render sub-app still run on every frame.
-    world.non_send_resource_mut::<LiveTickWorker>().dispatch_enabled = true;
+    world
+        .non_send_resource_mut::<LiveTickWorker>()
+        .dispatch_enabled = true;
     world.run_schedule(Update);
-    world.non_send_resource_mut::<LiveTickWorker>().dispatch_enabled = false;
+    world
+        .non_send_resource_mut::<LiveTickWorker>()
+        .dispatch_enabled = false;
 }
 
 fn dispatch_pending_work(world: &mut World) {
@@ -204,7 +233,10 @@ fn dispatch_pending_work(world: &mut World) {
         .expect("desktop update retains the authoritative runtime");
     world.resource_mut::<LastCommittedIslandClimate>().0 = runtime.runtime.world().island_climate();
     let mut worker = world.non_send_resource_mut::<LiveTickWorker>();
-    match worker.send.send(WorkerMessage::Job(WorkerJob { runtime, work })) {
+    match worker
+        .send
+        .send(WorkerMessage::Job(WorkerJob { runtime, work }))
+    {
         Ok(()) => worker.busy = true,
         Err(error) => {
             if let WorkerMessage::Job(job) = error.0 {
@@ -234,26 +266,32 @@ fn fail_authority(world: &mut World, message: String) {
 pub(crate) fn run_command<T: Send + 'static>(
     world: &mut World,
     command: impl FnOnce(&mut crate::GpuLiveBrainRuntime) -> Result<T, GameAppShellError>
-        + Send + 'static,
+        + Send
+        + 'static,
 ) -> Result<T, GameAppShellError> {
     let unavailable = || GameAppShellError::InvalidProductionFrontend {
         message: "Authoritative worker unavailable".into(),
     };
     let Some(worker) = world.get_non_send_resource::<LiveTickWorker>() else {
-        let mut owner = world.get_non_send_resource_mut::<ProductionGpuBrainRuntimeResource>()
+        let mut owner = world
+            .get_non_send_resource_mut::<ProductionGpuBrainRuntimeResource>()
             .ok_or_else(unavailable)?;
         return command(&mut owner.runtime);
     };
     let sender = worker.send.clone();
-    let owner = world.remove_non_send_resource::<ProductionGpuBrainRuntimeResource>()
+    let owner = world
+        .remove_non_send_resource::<ProductionGpuBrainRuntimeResource>()
         .ok_or_else(unavailable)?;
     let (reply, result) = mpsc::sync_channel(1);
-    let work = WorkerMessage::Command(owner, Box::new(move |mut owner| {
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            command(&mut owner.runtime)
-        }));
-        let _ = reply.send((owner, outcome));
-    }));
+    let work = WorkerMessage::Command(
+        owner,
+        Box::new(move |mut owner| {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                command(&mut owner.runtime)
+            }));
+            let _ = reply.send((owner, outcome));
+        }),
+    );
     if let Err(error) = sender.send(work) {
         if let WorkerMessage::Command(owner, _) = error.0 {
             world.insert_non_send_resource(owner);
@@ -276,7 +314,12 @@ pub(crate) fn run_command<T: Send + 'static>(
 }
 
 fn publish_outcome(
-    bevy::prelude::In((attempt, outcome, elapsed)): bevy::prelude::In<(TickAttempt, TickOutcome, f32)>,
+    bevy::prelude::In((attempt, outcome, tick_elapsed, elapsed)): bevy::prelude::In<(
+        TickAttempt,
+        TickOutcome,
+        Duration,
+        f32,
+    )>,
     mut runtime: NonSendMut<ProductionGpuBrainRuntimeResource>,
     mut authority: ResMut<ProductionGpuBrainAuthorityResource>,
     mut schedule: ResMut<ProductionGpuBrainTickScheduleResource>,
@@ -291,6 +334,7 @@ fn publish_outcome(
     schedule.animation_speed = 0.;
     if finish_gpu_tick(
         outcome,
+        tick_elapsed,
         attempt,
         elapsed,
         &mut runtime.runtime,

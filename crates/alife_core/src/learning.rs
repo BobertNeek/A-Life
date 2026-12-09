@@ -256,6 +256,13 @@ impl OutcomeCreditPacket {
         patch
             .validate_contract()
             .map_err(|_| ScaffoldContractError::LearningEvidenceMismatch)?;
+        Self::from_sealed_patch_runtime(patch)
+    }
+
+    /// Derive credit from an already-validated in-memory sealed patch.
+    pub fn from_sealed_patch_runtime(
+        patch: &ExperiencePatch,
+    ) -> Result<Self, ScaffoldContractError> {
         if patch.header().phase != ExperiencePatchPhase::Sealed {
             return Err(ScaffoldContractError::LearningEvidenceMismatch);
         }

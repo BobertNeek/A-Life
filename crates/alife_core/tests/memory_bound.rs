@@ -77,6 +77,36 @@ fn extended_genome_and_phenotype_roundtrip_and_reject_changed_bound() {
 }
 
 #[test]
+fn gain_is_pinned_by_decoder_and_phenotype_digests() {
+    let (_, old) = compiled(2, None);
+    let old_plan = old.candidate_decoder().memory_channel().unwrap();
+    let mut edited = serde_json::to_value(old_plan).unwrap();
+    edited["max_candidate_gain"] = 1.0.into();
+    assert!(serde_json::from_value::<MemoryChannelPlan>(edited).is_err());
+
+    let (genome_a, a) = compiled(2, Some(1.0));
+    let (genome_b, b) = compiled(2, Some(2.0));
+    let decoder_a = a.candidate_decoder();
+    let decoder_b = b.candidate_decoder();
+    assert_ne!(
+        decoder_a.memory_channel().unwrap().canonical_digest(),
+        decoder_b.memory_channel().unwrap().canonical_digest()
+    );
+    assert_ne!(decoder_a.canonical_digest(), decoder_b.canonical_digest());
+    assert_ne!(a.phenotype_hash(), b.phenotype_hash());
+    assert_eq!(a.route_abi_digest(), b.route_abi_digest());
+    assert_eq!(a.plasticity_abi_digest(), b.plasticity_abi_digest());
+    for (genome, phenotype) in [(genome_a, a), (genome_b, b)] {
+        let genome_bytes = serde_json::to_vec(&genome).unwrap();
+        let cold: BrainGenome = serde_json::from_slice(&genome_bytes).unwrap();
+        assert_eq!(serde_json::to_vec(&cold).unwrap(), genome_bytes);
+        let phenotype_bytes = serde_json::to_vec(&phenotype).unwrap();
+        let cold: BrainPhenotype = serde_json::from_slice(&phenotype_bytes).unwrap();
+        assert_eq!(serde_json::to_vec(&cold).unwrap(), phenotype_bytes);
+    }
+}
+
+#[test]
 fn public_creature_expression_keeps_paternal_and_maternal_bound_alleles() {
     let original = CreatureGenome::early_mammal_founder(
         2242,

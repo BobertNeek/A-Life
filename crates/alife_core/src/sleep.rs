@@ -580,6 +580,7 @@ pub struct ConceptConsolidationReport {
 pub enum SleepWorkStatus {
     SkippedLowPressure = 1,
     Consolidated = 2,
+    NoRetainedMemories = 3,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -683,8 +684,9 @@ impl Validate for SleepWorkReceipt {
             }
         }
         match self.status {
-            SleepWorkStatus::SkippedLowPressure => {
-                if self.replay_digest != [0; 4]
+            SleepWorkStatus::SkippedLowPressure | SleepWorkStatus::NoRetainedMemories => {
+                let needs_replay = self.status == SleepWorkStatus::NoRetainedMemories;
+                if (self.replay_digest != [0; 4]) != needs_replay
                     || self.replay_event_count != 0
                     || self.replay_eligibility_sample_count != 0
                     || !self.promoted_memory_ids.is_empty()
@@ -941,7 +943,19 @@ impl SleepConsolidator {
             eligible_memory_ids.push(memory_id);
         }
         if eligible_events.is_empty() {
-            return Err(ScaffoldContractError::MissingPhaseData);
+            return SleepWorkReceipt::new(
+                tick,
+                SleepWorkStatus::NoRetainedMemories,
+                fatigue,
+                sleep_pressure,
+                evidence.canonical_digest,
+                0,
+                0,
+                Vec::new(),
+                0,
+                None,
+                0,
+            );
         }
         let source_sequences = eligible_events
             .iter()

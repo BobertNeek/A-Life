@@ -372,8 +372,10 @@ fn register_water(
                 if let Some(material) = waters.get_mut(&material) {
                     let edge = waterfall
                         .then(|| water_surface::feathered_waterfall_edges(mesh))
-                        .flatten().map(|image| images.add(image));
-                    let detail = art_materials.get(art_material)
+                        .flatten()
+                        .map(|image| images.add(image));
+                    let detail = art_materials
+                        .get(art_material)
                         .and_then(|art| art.normal_map_texture.clone());
                     material.bind_surface_detail(edge, detail);
                 }

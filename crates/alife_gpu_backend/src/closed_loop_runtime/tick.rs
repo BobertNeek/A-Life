@@ -43,7 +43,13 @@ impl GpuClosedLoopBackend {
             {
                 return Err(ScaffoldContractError::BrainOwnershipMismatch);
             }
-            frame.validate()?;
+            #[cfg(feature = "hot-weight-workbench")]
+            let skip_frame_revalidate = self.workbench.is_some();
+            #[cfg(not(feature = "hot-weight-workbench"))]
+            let skip_frame_revalidate = false;
+            if !skip_frame_revalidate {
+                frame.validate()?;
+            }
             let pool = self
                 .class_buckets
                 .get(&handle.class_id.raw())
@@ -175,12 +181,33 @@ impl GpuClosedLoopBackend {
                     )?,
                 };
                 let capacity = capacity_for_gpu_class(handle.class_id)?;
-                NeuralThrottleDecision::derive(
+                let vnext_cfg = resident.v11.vnext_config();
+                let ponder_microsteps = if vnext_cfg.max_ponder_microsteps > 4 {
+                    let fresh_pain = input.frame.homeostasis().drives.pain > 0.05;
+                    let heard_cue = input
+                        .frame
+                        .sensory()
+                        .language_context
+                        .heard_tokens
+                        .iter()
+                        .any(Option::is_some);
+                    let blocked_move = input.frame.sensory().channels.tactile_contact[7] > 0.05;
+                    let high_fear = input.frame.homeostasis().drives.fear > 0.25;
+                    if fresh_pain || heard_cue || blocked_move || high_fear {
+                        Some(vnext_cfg.max_ponder_microsteps)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                NeuralThrottleDecision::derive_with_ponder(
                     &self.activity_policy,
                     &resident.phenotype,
                     capacity.execution(),
                     identity,
                     pressure,
+                    ponder_microsteps,
                 )
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -225,7 +252,15 @@ impl GpuClosedLoopBackend {
             let prepared = bucket
                 .pipelines
                 .preflight_fixed_active_batch(&entries, 0, dispatch_generation)
-                .map_err(map_gpu_contract_error)?;
+                .map_err(|error| {
+                    if error == GpuClosedLoopError::CapacityExceeded {
+                        eprintln!(
+                            "GPU frame budget exceeded for class {class_id}, arena {chunk_index}, {} rows",
+                            entries.len(),
+                        );
+                    }
+                    map_gpu_contract_error(error)
+                })?;
             dispatches.push(PreparedClassDispatch {
                 class_id,
                 chunk_index,

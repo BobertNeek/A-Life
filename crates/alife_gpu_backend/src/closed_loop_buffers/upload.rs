@@ -14,8 +14,8 @@ use super::{
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct GpuPhenotypeUpload {
-    /// Offline capture conversion must undo the production target-major packing.
-    #[cfg(feature = "training-rollout")]
+    /// Translate stable phenotype coordinates into the executable device order.
+    #[cfg(any(feature = "training-rollout", feature = "hot-weight-workbench"))]
     pub canonical_to_local_synapse: Vec<u32>,
     pub joint_motor_mode: u32,
     pub class_id: u32,
@@ -553,7 +553,7 @@ impl GpuPhenotypeUpload {
             sleep_parameters: vec![sleep_parameter],
             genetic_weights,
             alpha,
-            #[cfg(feature = "training-rollout")]
+            #[cfg(any(feature = "training-rollout", feature = "hot-weight-workbench"))]
             canonical_to_local_synapse: canonical_to_local,
             decoder_weight_index_word_base,
             extension_record_offset: GPU_NO_EXTENSION_SENTINEL,

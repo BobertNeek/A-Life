@@ -1,7 +1,11 @@
 //! Opt-in, saved-life calibration and independent GPU evaluation rooms.
+pub(crate) mod flat_fixture;
 mod patch;
 mod protocol;
-mod scenario;
+mod published_rooms;
+pub use flat_fixture::FlatFixture;
+pub(crate) mod scenario;
+mod vnext_ppo;
 
 use crate::foundation_training_cycle::current::{life, read_current_training_checkpoint};
 use crate::gpu_live_runtime::{
@@ -13,13 +17,13 @@ use alife_core::{
     CandidateActionFamilyDto, DecoderHeadDto, DendriticBranchSet, FoundationWeightAsset,
     LobeKindDto, N2048LivePolicyTransition, PhenotypeCompiler, PhenotypeCompilerInputs,
     ProjectionTypeDto, SignPolicyDto, SynapseAddressInfo, SynapseKindDto, SynapseWeightEdit,
-    WeightEditGuardrails, WeightEditScope,
+    VNextNeuralConfig, WeightEditGuardrails, WeightEditScope,
 };
 use alife_gpu_backend::{
     GpuBrainHandle, GpuClosedLoopBackend, GpuHardwareReceipt, GpuRuntimeProfile,
-    GpuSameSlotHotSnapshot, GpuTypedCutSnapshot, PreselectedGpuAdapter, SnapshotCacheBacking,
-    WorkbenchAdapterSelector, WorkbenchGpuError, WorkbenchPlasticity, WorkbenchPressureControl,
-    WorkbenchSubmissionTelemetry,
+    GpuSameSlotHotSnapshot, GpuTypedCutSnapshot, GpuV11SparseEdge, PreselectedGpuAdapter,
+    SnapshotCacheBacking, WorkbenchAdapterSelector, WorkbenchGpuError, WorkbenchPlasticity,
+    WorkbenchPressureControl, WorkbenchSubmissionTelemetry,
 };
 use alife_runtime::{GpuCheckpointAssetStore, GpuDurableSaveManifest};
 use alife_training::CurrentTrainingCheckpointV1;
@@ -31,7 +35,7 @@ pub use protocol::{run_daemon, run_daemon_with_io};
 pub use scenario::{
     MarginMask, MovePropSpec, NavigationTaskSpec, RoomEvaluationOutcome, RoomScenarioSpec,
     ScenarioAssertion, ScenarioSetup, ScenarioSpawnPropSpec, ScheduledUtteranceSpec,
-    WorldObjectKindDto,
+    TerrainRoomSpec, WorldObjectKindDto,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -42,11 +46,16 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc,
 };
+pub use vnext_ppo::{
+    PpoCollectArgs, PpoCollectResult, PpoInitArgs, PpoInitResult, PpoRollbackResult, PpoUpdateArgs,
+    PpoUpdateResult,
+};
 
 const MAX_ROOMS: usize = 64;
-const MAX_CUTS: usize = 16;
+const MAX_DECISIONS: usize = 1024;
+const MAX_CUTS: usize = 128;
 const MAX_EDITS: usize = 32_768;
-const MAX_CACHE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_CACHE_BYTES: u64 = 2048 * 1024 * 1024;
 const DEFAULT_GPU_TIME_NS: u64 = 1_000_000;
 type Result<T> = std::result::Result<T, Error>;
 
@@ -156,9 +165,11 @@ impl Default for HotWeightWorkbenchConfig {
 }
 
 struct Policy {
-    inputs: PhenotypeCompilerInputs,
-    phenotype: BrainPhenotype,
+    inputs: Arc<PhenotypeCompilerInputs>,
+    phenotype: Arc<BrainPhenotype>,
     branches: DendriticBranchSet,
+    vnext_config: VNextNeuralConfig,
+    vnext_sparse_edges: Vec<GpuV11SparseEdge>,
     edits: Vec<SynapseWeightEdit>,
     scope: WeightEditScope,
     guardrails: WeightEditGuardrails,
@@ -172,6 +183,8 @@ struct Cut {
 
 struct PinnedCut {
     id: String,
+    exact_source_slots: bool,
+    policy_uniform: bool,
     policy: Arc<Policy>,
     handles: Vec<GpuBrainHandle>,
     snapshots: Vec<GpuSameSlotHotSnapshot>,
@@ -198,6 +211,7 @@ struct Session {
     pressure: WorkbenchPressureControl,
     max_cache_bytes: u64,
     cuts: BTreeMap<String, Cut>,
+    ppo: Option<vnext_ppo::PpoSessionState>,
 }
 
 pub struct HotWeightWorkbench {
@@ -302,15 +316,20 @@ pub struct CaptureCutArgs {
     pub pre_step_ticks: Option<usize>,
     pub pre_step_plasticity: Option<WorkbenchPlasticity>,
     pub controlled_gpu_time_ns: Option<DecimalU64>,
+    /// Bind native body chemistry each awake tick instead of continuous-wake recovery.
+    #[serde(default)]
+    pub biochemical_atp: bool,
 }
 
 #[derive(Debug, Serialize)]
 pub struct CaptureCutResult {
     pub cut_id: String,
     pub captured_at_revision: DecimalU64,
+    pub biochemical_atp: bool,
     pub room_count: usize,
     pub room_ticks: BTreeMap<String, DecimalU64>,
     pub pin_eligible: bool,
+    pub published_openings: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -333,10 +352,63 @@ struct ActivationTrace {
     decision_index: usize,
     world_tick: DecimalU64,
     active_activation_side: u8,
+    brain_atp_q16: u32,
+    microsteps: u8,
     active_weight_bank: u8,
     active_weight_generation: DecimalU64,
     transport_dispatch_generation: DecimalU64,
     activations: Vec<f32>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PopulationCandidateSpec {
+    #[serde(default)]
+    pub v11_dendritic_branches: Option<DendriticBranchSet>,
+    #[serde(default)]
+    pub vnext_config: Option<VNextNeuralConfig>,
+    #[serde(default)]
+    pub v11_sparse_edges: Option<Vec<GpuV11SparseEdge>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EvaluatePopulationArgs {
+    pub cut_id: String,
+    #[serde(default)]
+    pub room_ids: Option<Vec<String>>,
+    pub plasticity_mode: WorkbenchPlasticity,
+    pub max_decisions: usize,
+    pub max_world_ticks: usize,
+    pub controlled_gpu_time_ns: Option<DecimalU64>,
+    #[serde(default)]
+    pub capture_activations: bool,
+    #[serde(default)]
+    pub include_decision_traces: bool,
+    pub candidates: Vec<PopulationCandidateSpec>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PopulationCandidateResult {
+    pub candidate_index: usize,
+    pub all_passed: bool,
+    pub passed_count: usize,
+    pub total_rooms: usize,
+    pub rooms: Vec<scenario::RoomEvaluationOutcome>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct EvaluatePopulationResult {
+    pub cut_id: String,
+    pub revision: DecimalU64,
+    pub plasticity_mode: WorkbenchPlasticity,
+    pub admitted_wave_slots: usize,
+    pub wave_count: usize,
+    pub candidate_count: usize,
+    pub measured_gpu_wall_ns: DecimalU64,
+    memory_accounting: MemoryAccounting,
+    submission_telemetry: SubmissionTelemetry,
+    pub results: Vec<PopulationCandidateResult>,
 }
 
 #[derive(Debug, Serialize)]
@@ -347,6 +419,7 @@ pub struct EvaluateResult {
     pub admitted_wave_slots: usize,
     pub wave_count: usize,
     pub pinned_same_slot: bool,
+    pub reused_source_slots_across_cuts: bool,
     pub all_passed: bool,
     pub passed_count: usize,
     pub total_rooms: usize,
@@ -542,15 +615,20 @@ impl HotWeightWorkbench {
                 import, &temp.path, sampling,
             )
             .map_err(|error| Error::new("backend_lost", error))?;
-            let (base_room, base_cut) = runtime
+            let (mut base_room, base_cut) = runtime
                 .workbench_import_cut(organism)
                 .map_err(|error| Error::new("backend_lost", error))?;
             let pressure = runtime.workbench_pressure(DEFAULT_GPU_TIME_NS);
             drop(runtime);
+            let inputs = Arc::new(inputs);
+            let phenotype = Arc::new(phenotype);
+            let _ = base_room.install_policy_arc(&inputs, &phenotype);
             let base = Arc::new(Policy {
                 inputs,
                 phenotype,
                 branches: base_cut.topology.v11_checkpoint.dendritic_branches.clone(),
+                vnext_config: base_cut.topology.v11_checkpoint.vnext_config,
+                vnext_sparse_edges: base_cut.topology.v11_checkpoint.vnext_sparse_edges.clone(),
                 edits: Vec::new(),
                 scope: WeightEditScope::RecurrentAndDecoder,
                 guardrails: Default::default(),
@@ -597,6 +675,7 @@ impl HotWeightWorkbench {
                     pressure,
                     max_cache_bytes,
                     cuts: BTreeMap::new(),
+                    ppo: None,
                 },
                 result,
             ))
@@ -632,6 +711,14 @@ impl HotWeightWorkbench {
                 .hardware_receipt()
                 .into(),
         })
+    }
+
+    pub fn clear_cuts(&mut self) -> Result<serde_json::Value> {
+        let session = self.session_mut()?;
+        session.unpin()?;
+        let cleared = session.cuts.len();
+        session.cuts.clear();
+        Ok(serde_json::json!({ "cleared_cuts": cleared, "cut_count": 0 }))
     }
 
     pub fn list_synapses(&self, args: ListSynapsesArgs) -> Result<ListSynapsesResult> {
@@ -702,9 +789,11 @@ impl HotWeightWorkbench {
                 return Err(Error::request("room IDs must be unique and 1 to 128 bytes")
                     .room(&spec.room_id));
             }
+            let mut room = session.base_room.clone();
+            room.biochemical_atp = args.biochemical_atp;
             rooms.push(scenario::RoomCut::new(
                 spec,
-                session.base_room.clone(),
+                room,
                 session.base_cut.clone(),
                 &session.current.phenotype,
                 ticks,
@@ -791,6 +880,7 @@ impl HotWeightWorkbench {
         }
         let result = CaptureCutResult {
             cut_id: args.cut_id.clone(),
+            biochemical_atp: args.biochemical_atp,
             captured_at_revision: DecimalU64(cut.revision),
             room_count: cut.rooms.len(),
             room_ticks: cut
@@ -804,13 +894,20 @@ impl HotWeightWorkbench {
                 })
                 .collect(),
             pin_eligible: cut.rooms.len() <= session.admitted_slots,
+            published_openings: cut
+                .rooms
+                .iter()
+                .filter_map(|r| r.opening.clone().map(|o| (r.spec.room_id.clone(), o)))
+                .collect(),
         };
         session.cuts.insert(args.cut_id, cut);
         Ok(result)
     }
 
     pub fn evaluate(&mut self, args: EvaluateArgs) -> Result<EvaluateResult> {
-        if !(1..=256).contains(&args.max_decisions) || !(1..=8192).contains(&args.max_world_ticks) {
+        if !(1..=MAX_DECISIONS).contains(&args.max_decisions)
+            || !(1..=8192).contains(&args.max_world_ticks)
+        {
             return Err(Error::request(
                 "decision or world tick limit is out of range",
             ));
@@ -844,6 +941,15 @@ impl HotWeightWorkbench {
             })
             .map(scenario::RoomCut::run)
             .collect();
+        // Independent zero-step worlds share precisely the same pre-decision GPU
+        // state. Only the host world differs. Lived cuts own distinct snapshots.
+        let exact_source_slots =
+            cut.revision == 0 && runs.iter().all(|r| Arc::ptr_eq(&r.gpu, &session.base_cut));
+        let reused_source_slots_across_cuts = pin_eligible
+            && exact_source_slots
+            && session.pinned.as_ref().is_some_and(|pin| {
+                pin.id != args.cut_id && pin.exact_source_slots && pin.handles.len() >= runs.len()
+            });
         let pressure = session.pressure(args.controlled_gpu_time_ns);
         let current = session.current.clone();
         let revision = session.revision;
@@ -869,6 +975,9 @@ impl HotWeightWorkbench {
         };
         if pin_eligible {
             let cache_limit = session.max_cache_bytes;
+            if reused_source_slots_across_cuts {
+                session.pinned.as_mut().expect("checked source slots").id = args.cut_id.clone();
+            }
             if session
                 .pinned
                 .as_ref()
@@ -881,6 +990,8 @@ impl HotWeightWorkbench {
                     match capture_hot_cache(backend, &handles, cache_limit) {
                         Ok((snapshots, backing)) => Ok(PinnedCut {
                             id: args.cut_id.clone(),
+                            exact_source_slots,
+                            policy_uniform: true,
                             policy: current.clone(),
                             handles,
                             snapshots,
@@ -904,21 +1015,58 @@ impl HotWeightWorkbench {
                 .collect();
             let prepared = (|| {
                 let backend = session.backend_mut()?;
-                if !Arc::ptr_eq(&pin.policy, &current) {
-                    let snapshots: Vec<_> = pin.snapshots.iter().collect();
-                    backend.restore_same_slot_hot_snapshots_batch(&pin.handles, &snapshots)?;
+                if !pin.policy_uniform || !Arc::ptr_eq(&pin.policy, &current) {
                     let transition = calibration_transition(&pin.policy, &current)?;
-                    if transition.is_some() || pin.policy.branches != current.branches {
-                        pin.handles = backend.install_workbench_policy_and_branches_batch(
-                            &pin.handles,
-                            transition.as_ref(),
-                            Some(&current.branches),
-                        )?;
-                        pin.snapshots.clear();
-                        (pin.snapshots, pin.backing) =
-                            capture_hot_cache(backend, &pin.handles, cache_limit)?;
+                    let vnext_changed = !pin.policy_uniform
+                        || pin.policy.branches != current.branches
+                        || pin.policy.vnext_config != current.vnext_config
+                        || pin.policy.vnext_sparse_edges != current.vnext_sparse_edges;
+                    let kv_toggled = pin.policy.vnext_config.kv_scratchpad_enabled
+                        != current.vnext_config.kv_scratchpad_enabled;
+                    if transition.is_none() && !kv_toggled {
+                        if vnext_changed {
+                            if !pin.policy_uniform {
+                                backend.install_workbench_per_group_vnext_policies(&[(
+                                    &pin.handles,
+                                    &current.branches,
+                                    &current.vnext_config,
+                                    &current.vnext_sparse_edges,
+                                )])?;
+                            } else {
+                                pin.handles = backend.install_workbench_policy_and_vnext_batch(
+                                    &pin.handles,
+                                    None,
+                                    Some(&current.branches),
+                                    Some(&current.vnext_config),
+                                    Some(&current.vnext_sparse_edges),
+                                )?;
+                            }
+                            for snap in &mut pin.snapshots {
+                                snap.update_v11_policy_in_place(
+                                    Some(&current.branches),
+                                    Some(&current.vnext_config),
+                                    Some(&current.vnext_sparse_edges),
+                                )?;
+                            }
+                        }
+                    } else {
+                        let snapshots: Vec<_> = pin.snapshots.iter().collect();
+                        backend.restore_same_slot_hot_snapshots_batch(&pin.handles, &snapshots)?;
+                        if transition.is_some() || vnext_changed {
+                            pin.handles = backend.install_workbench_policy_and_vnext_batch(
+                                &pin.handles,
+                                transition.as_ref(),
+                                Some(&current.branches),
+                                Some(&current.vnext_config),
+                                Some(&current.vnext_sparse_edges),
+                            )?;
+                            pin.snapshots.clear();
+                            (pin.snapshots, pin.backing) =
+                                capture_hot_cache(backend, &pin.handles, cache_limit)?;
+                        }
                     }
                     pin.policy = current.clone();
+                    pin.policy_uniform = true;
                 }
                 let handles: Vec<_> = positions.iter().map(|&i| pin.handles[i]).collect();
                 let snapshots: Vec<_> = positions.iter().map(|&i| &pin.snapshots[i]).collect();
@@ -944,7 +1092,7 @@ impl HotWeightWorkbench {
             let result: Result<()> = (|| {
                 for run in &mut runs {
                     run.room
-                        .install_policy(&current.inputs, &current.phenotype)
+                        .install_policy_arc(&current.inputs, &current.phenotype)
                         .map_err(Error::request)?;
                 }
                 tick_wave(session.backend_mut()?, &mut runs, &handles)
@@ -996,10 +1144,397 @@ impl HotWeightWorkbench {
             admitted_wave_slots: slots,
             wave_count: outcomes.len().div_ceil(slots),
             pinned_same_slot: pin_eligible,
+            reused_source_slots_across_cuts,
             all_passed: passed_count == outcomes.len(),
             passed_count,
             total_rooms: outcomes.len(),
             rooms: outcomes,
+            measured_gpu_wall_ns: DecimalU64(after.gpu_wall_ns.saturating_sub(before.gpu_wall_ns)),
+            submission_telemetry: SubmissionTelemetry::since(after, before),
+            memory_accounting: session.memory_accounting(),
+        })
+    }
+
+    /// Evaluates a population of distinct dendritic/vNext policy candidates
+    /// against the same cut in mega-batched GPU waves (`K * R <= admitted_slots`),
+    /// producing bit-exact outcomes identical to sequential `patch_weights` + `evaluate`.
+    pub fn evaluate_population(
+        &mut self,
+        args: EvaluatePopulationArgs,
+    ) -> Result<EvaluatePopulationResult> {
+        if !(1..=MAX_DECISIONS).contains(&args.max_decisions)
+            || !(1..=8192).contains(&args.max_world_ticks)
+        {
+            return Err(Error::request(
+                "decision or world tick limit is out of range",
+            ));
+        }
+        if args.candidates.is_empty() || args.candidates.len() > 256 {
+            return Err(Error::request("population must contain 1..=256 candidates"));
+        }
+        let session = self.session_mut()?;
+        let cut = session
+            .cuts
+            .get(&args.cut_id)
+            .ok_or_else(|| Error::request("unknown cut ID"))?;
+        let selected: BTreeSet<_> = args.room_ids.iter().flatten().cloned().collect();
+        if args
+            .room_ids
+            .as_ref()
+            .is_some_and(|ids| ids.is_empty() || ids.len() != selected.len())
+            || selected
+                .iter()
+                .any(|id| !cut.rooms.iter().any(|room| room.spec.room_id == *id))
+        {
+            return Err(Error::request(
+                "room IDs must identify a unique nonempty subset",
+            ));
+        }
+        let current = session.current.clone();
+        let neuron_count = current.phenotype.neuron_count();
+        let branch_cap = usize::from(
+            current
+                .phenotype
+                .cognitive_architecture()
+                .dendritic_branch_capacity(),
+        );
+        let mut validated_candidates = Vec::with_capacity(args.candidates.len());
+        for cand in args.candidates {
+            let branches = cand
+                .v11_dendritic_branches
+                .unwrap_or_else(|| current.branches.clone());
+            branches
+                .validate_for_neuron_count(neuron_count)
+                .map_err(Error::request)?;
+            if branches.branches().len() > branch_cap {
+                return Err(Error::request(
+                    "dendritic branches exceed phenotype capacity",
+                ));
+            }
+            let vnext_config = cand.vnext_config.unwrap_or(current.vnext_config);
+            vnext_config
+                .validate_for_neuron_count(neuron_count)
+                .map_err(Error::request)?;
+            if vnext_config.kv_scratchpad_enabled != current.vnext_config.kv_scratchpad_enabled {
+                return Err(Error::request(
+                    "evaluate_population requires uniform kv_scratchpad_enabled",
+                ));
+            }
+            let mut vnext_sparse_edges = cand
+                .v11_sparse_edges
+                .unwrap_or_else(|| current.vnext_sparse_edges.clone());
+            if vnext_sparse_edges.len() > alife_core::MAX_VNEXT_SPARSE_EDGES
+                || vnext_sparse_edges.iter().any(|e| {
+                    e.source >= neuron_count
+                        || e.target >= neuron_count
+                        || e.route > u16::MAX as u32
+                        || !e.weight.is_finite()
+                })
+            {
+                return Err(Error::request("invalid v11_sparse_edges"));
+            }
+            vnext_sparse_edges.sort_by_key(|edge| (edge.target, edge.source, edge.route));
+            validated_candidates.push((branches, vnext_config, vnext_sparse_edges));
+        }
+
+        let template_rooms: Vec<_> = cut
+            .rooms
+            .iter()
+            .filter(|room| selected.is_empty() || selected.contains(&room.spec.room_id))
+            .collect();
+        let r_count = template_rooms.len();
+        if r_count == 0 {
+            return Err(Error::request("no rooms selected"));
+        }
+        let slots = session.admitted_slots;
+        let prior = cut.policy.clone();
+        let exact_source_slots = cut.revision == 0
+            && template_rooms
+                .iter()
+                .all(|room| Arc::ptr_eq(&room.gpu, &session.base_cut));
+        let pressure = session.pressure(args.controlled_gpu_time_ns);
+        let revision = session.revision;
+        let cache_limit = session.max_cache_bytes;
+        let max_steps = args.max_decisions.min(args.max_world_ticks);
+        let base_cut = session.base_cut.clone();
+        let base_policy = session.base.clone();
+        let before = session.backend_mut()?.workbench_submission_telemetry();
+
+        let mut results = Vec::with_capacity(validated_candidates.len());
+        let mut wave_count = 0usize;
+
+        if exact_source_slots && r_count <= slots {
+            let cands_per_wave = (slots / r_count).max(1);
+            let needed_slots = validated_candidates.len().min(cands_per_wave) * r_count;
+
+            // Ensure a reusable pinned pool of >= needed_slots exact base_cut clones.
+            let need_repin = session
+                .pinned
+                .as_ref()
+                .is_none_or(|pin| !pin.exact_source_slots || pin.handles.len() < needed_slots);
+            if need_repin {
+                session.unpin()?;
+                let pool_slots = slots.max(needed_slots);
+                let result = (|| {
+                    let backend = session.backend_mut()?;
+                    let transition = calibration_transition(&base_policy, &current)?;
+                    let mut handles = Vec::with_capacity(pool_slots);
+                    let admit_res = (|| {
+                        for _ in 0..pool_slots {
+                            handles
+                                .push(backend.restore_workbench_clone_from_typed_cut(&base_cut)?);
+                        }
+                        if transition.is_some()
+                            || base_policy.branches != current.branches
+                            || base_policy.vnext_config != current.vnext_config
+                            || base_policy.vnext_sparse_edges != current.vnext_sparse_edges
+                        {
+                            handles = backend.install_workbench_policy_and_vnext_batch(
+                                &handles,
+                                transition.as_ref(),
+                                Some(&current.branches),
+                                Some(&current.vnext_config),
+                                Some(&current.vnext_sparse_edges),
+                            )?;
+                        }
+                        Ok(())
+                    })();
+                    if let Err(err) = admit_res {
+                        finish_wave(backend, &handles, Err(err))?;
+                        unreachable!("failed population pool admit");
+                    }
+                    match capture_hot_cache(backend, &handles, cache_limit) {
+                        Ok((snapshots, backing)) => Ok(PinnedCut {
+                            id: args.cut_id.clone(),
+                            exact_source_slots: true,
+                            policy_uniform: true,
+                            policy: current.clone(),
+                            handles,
+                            snapshots,
+                            backing,
+                        }),
+                        Err(error) => {
+                            finish_wave(backend, &handles, Err(error))?;
+                            unreachable!("failed population pool pin");
+                        }
+                    }
+                })();
+                session.pinned = Some(session.track_backend_failure(result)?);
+            }
+
+            let mut pin = session.pinned.take().expect("population pool pinned");
+            // If synapse weights or KV mode diverged from pin.policy, sync weights first.
+            let sync_res = (|| {
+                let backend = session.backend_mut()?;
+                let transition = calibration_transition(&pin.policy, &current)?;
+                let kv_toggled = pin.policy.vnext_config.kv_scratchpad_enabled
+                    != current.vnext_config.kv_scratchpad_enabled;
+                if transition.is_some() || kv_toggled {
+                    let snapshots: Vec<_> = pin.snapshots.iter().collect();
+                    backend.restore_same_slot_hot_snapshots_batch(&pin.handles, &snapshots)?;
+                    pin.handles = backend.install_workbench_policy_and_vnext_batch(
+                        &pin.handles,
+                        transition.as_ref(),
+                        Some(&current.branches),
+                        Some(&current.vnext_config),
+                        Some(&current.vnext_sparse_edges),
+                    )?;
+                    pin.snapshots.clear();
+                    (pin.snapshots, pin.backing) =
+                        capture_hot_cache(backend, &pin.handles, cache_limit)?;
+                    pin.policy = current.clone();
+                    pin.policy_uniform = true;
+                }
+                Ok(())
+            })();
+            if let Err(error) = sync_res {
+                session.pinned = Some(pin);
+                let error = session.track_backend_failure::<()>(Err(error)).unwrap_err();
+                if session
+                    .pinned
+                    .as_ref()
+                    .is_some_and(|p| p.snapshots.is_empty())
+                {
+                    session.unpin()?;
+                }
+                return Err(error);
+            }
+
+            let wave_result: Result<()> = (|| {
+                for (wave_idx, chunk) in validated_candidates.chunks(cands_per_wave).enumerate() {
+                    wave_count += 1;
+                    let k = chunk.len();
+                    let n_active = k * r_count;
+                    let active_handles = &pin.handles[..n_active];
+                    let active_snaps: Vec<_> = pin.snapshots[..n_active].iter().collect();
+                    let backend = session.backend_mut()?;
+                    backend.restore_same_slot_hot_snapshots_batch(active_handles, &active_snaps)?;
+                    let groups: Vec<_> = chunk
+                        .iter()
+                        .enumerate()
+                        .map(|(ci, (branches, cfg, edges))| {
+                            (
+                                &active_handles[ci * r_count..(ci + 1) * r_count],
+                                branches,
+                                cfg,
+                                edges.as_slice(),
+                            )
+                        })
+                        .collect();
+                    backend.install_workbench_per_group_vnext_policies(&groups)?;
+                    pin.policy_uniform = false;
+
+                    let cut_rooms = &session.cuts.get(&args.cut_id).expect("cut validated").rooms;
+                    let mut wave_runs = Vec::with_capacity(n_active);
+                    for _ in 0..k {
+                        for room in cut_rooms {
+                            if selected.is_empty() || selected.contains(&room.spec.room_id) {
+                                let mut run = room.run();
+                                run.room
+                                    .install_policy_arc(&current.inputs, &current.phenotype)
+                                    .map_err(Error::request)?;
+                                wave_runs.push(run);
+                            }
+                        }
+                    }
+
+                    let backend = session.backend_mut()?;
+                    for _ in 0..max_steps {
+                        if !advance_wave(
+                            backend,
+                            &mut wave_runs,
+                            active_handles,
+                            revision,
+                            pressure,
+                            args.plasticity_mode,
+                            true,
+                            args.capture_activations,
+                        )? {
+                            break;
+                        }
+                    }
+
+                    let mut all_outcomes = wave_runs
+                        .into_iter()
+                        .map(|run| {
+                            run.outcome(args.include_decision_traces, args.capture_activations)
+                        })
+                        .collect::<Result<Vec<_>>>()?
+                        .into_iter();
+                    for ci in 0..k {
+                        let cand_rooms: Vec<_> = all_outcomes.by_ref().take(r_count).collect();
+                        let passed_count = cand_rooms.iter().filter(|r| r.passed).count();
+                        results.push(PopulationCandidateResult {
+                            candidate_index: wave_idx * cands_per_wave + ci,
+                            all_passed: passed_count == cand_rooms.len(),
+                            passed_count,
+                            total_rooms: cand_rooms.len(),
+                            rooms: cand_rooms,
+                        });
+                    }
+                }
+                Ok(())
+            })();
+
+            match wave_result {
+                Ok(()) => {
+                    session.pinned = Some(pin);
+                }
+                Err(error) if error.code == "backend_lost" => {
+                    drop(pin);
+                    return session.track_backend_failure(Err(error));
+                }
+                Err(error) => {
+                    let PinnedCut {
+                        handles, snapshots, ..
+                    } = pin;
+                    drop(snapshots);
+                    let cleanup = session
+                        .backend_mut()?
+                        .cleanup_failed_workbench_wave(&handles)
+                        .map_err(Error::from);
+                    session.track_backend_failure(cleanup)?;
+                    return Err(error);
+                }
+            }
+        } else {
+            // Non-exact or oversized-cut fallback: evaluate each candidate sequentially.
+            session.unpin()?;
+            let result = (|| {
+                for (cand_idx, (branches, vnext_config, vnext_sparse_edges)) in
+                    validated_candidates.into_iter().enumerate()
+                {
+                    let cand_policy = Policy {
+                        inputs: Arc::clone(&current.inputs),
+                        phenotype: Arc::clone(&current.phenotype),
+                        branches,
+                        vnext_config,
+                        vnext_sparse_edges,
+                        edits: current.edits.clone(),
+                        scope: current.scope,
+                        guardrails: current.guardrails,
+                    };
+                    let mut runs: Vec<_> = session
+                        .cuts
+                        .get(&args.cut_id)
+                        .expect("cut validated")
+                        .rooms
+                        .iter()
+                        .filter(|room| selected.is_empty() || selected.contains(&room.spec.room_id))
+                        .map(scenario::RoomCut::run)
+                        .collect();
+                    let backend = session.backend_mut()?;
+                    for wave in runs.chunks_mut(slots) {
+                        wave_count += 1;
+                        let handles = admit_wave(backend, wave, &prior, &cand_policy)?;
+                        let run = (|| {
+                            for _ in 0..max_steps {
+                                if !advance_wave(
+                                    backend,
+                                    wave,
+                                    &handles,
+                                    revision,
+                                    pressure,
+                                    args.plasticity_mode,
+                                    true,
+                                    args.capture_activations,
+                                )? {
+                                    break;
+                                }
+                            }
+                            Ok(())
+                        })();
+                        finish_wave(backend, &handles, run)?;
+                    }
+                    let cand_rooms = runs
+                        .into_iter()
+                        .map(|run| {
+                            run.outcome(args.include_decision_traces, args.capture_activations)
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    let passed_count = cand_rooms.iter().filter(|r| r.passed).count();
+                    results.push(PopulationCandidateResult {
+                        candidate_index: cand_idx,
+                        all_passed: passed_count == cand_rooms.len(),
+                        passed_count,
+                        total_rooms: cand_rooms.len(),
+                        rooms: cand_rooms,
+                    });
+                }
+                Ok(())
+            })();
+            session.track_backend_failure(result)?;
+        }
+
+        let after = session.backend_mut()?.workbench_submission_telemetry();
+        Ok(EvaluatePopulationResult {
+            cut_id: args.cut_id,
+            revision: DecimalU64(revision),
+            plasticity_mode: args.plasticity_mode,
+            admitted_wave_slots: slots,
+            wave_count,
+            candidate_count: results.len(),
+            results,
             measured_gpu_wall_ns: DecimalU64(after.gpu_wall_ns.saturating_sub(before.gpu_wall_ns)),
             submission_telemetry: SubmissionTelemetry::since(after, before),
             memory_accounting: session.memory_accounting(),
@@ -1119,7 +1654,7 @@ fn calibration_transition(
     prior: &Policy,
     current: &Policy,
 ) -> Result<Option<N2048LivePolicyTransition>> {
-    if prior.inputs == current.inputs {
+    if Arc::ptr_eq(&prior.inputs, &current.inputs) || prior.inputs == current.inputs {
         return Ok(None);
     }
     Ok(Some(
@@ -1155,11 +1690,17 @@ fn admit_wave(
                 .map_err(Error::request)?;
             handles.push(backend.restore_workbench_clone_from_typed_cut(&room.gpu)?);
         }
-        if transition.is_some() || prior.branches != current.branches {
-            handles = backend.install_workbench_policy_and_branches_batch(
+        if transition.is_some()
+            || prior.branches != current.branches
+            || prior.vnext_config != current.vnext_config
+            || prior.vnext_sparse_edges != current.vnext_sparse_edges
+        {
+            handles = backend.install_workbench_policy_and_vnext_batch(
                 &handles,
                 transition.as_ref(),
                 Some(&current.branches),
+                Some(&current.vnext_config),
+                Some(&current.vnext_sparse_edges),
             )?;
         }
         Ok(())
@@ -1199,6 +1740,8 @@ fn advance_wave(
     emit: bool,
     capture_activations: bool,
 ) -> Result<bool> {
+    let prof = crate::gpu_live_runtime::workbench::workbench_profile_enabled();
+    let tb = prof.then(std::time::Instant::now);
     let mut active = Vec::new();
     let mut active_handles = Vec::new();
     for (run, &handle) in wave.iter_mut().zip(handles) {
@@ -1207,6 +1750,11 @@ fn advance_wave(
             active.push(run);
             active_handles.push(handle);
         }
+    }
+    if let Some(tb) = tb {
+        crate::gpu_live_runtime::workbench::WORKBENCH_PROFILE
+            .before_tick_ns
+            .fetch_add(tb.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
     if active.is_empty() {
         return Ok(false);
@@ -1222,8 +1770,14 @@ fn advance_wave(
         capture_activations,
     )
     .map_err(room_error)?;
+    let ta = prof.then(std::time::Instant::now);
     for (run, row) in active.into_iter().zip(evidence) {
         run.after_tick(row)?;
+    }
+    if let Some(ta) = ta {
+        crate::gpu_live_runtime::workbench::WORKBENCH_PROFILE
+            .after_tick_ns
+            .fetch_add(ta.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
     Ok(true)
 }

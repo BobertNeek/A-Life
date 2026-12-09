@@ -27,7 +27,7 @@ fn hot_weight_workbench_daemon_bounds_and_drains_lines() {
     assert!(rows[2]["id"].is_null());
     assert_eq!(
         rows[3]["result"]["supported_ops"].as_array().unwrap().len(),
-        11
+        17
     );
     assert_eq!(rows[4]["result"]["status"], "shutting_down");
 }

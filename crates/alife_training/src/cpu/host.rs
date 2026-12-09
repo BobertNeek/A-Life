@@ -2892,6 +2892,11 @@ impl CpuCanonicalHost {
             };
             let preparation = prepare_frame(
                 &CanonicalPreparationInput {
+                    lookahead_enabled: false,
+                    alias_evidence: alife_runtime::canonical_preparation::bound_alias_evidence(
+                        &draft,
+                        &r.language_grounding,
+                    ),
                     draft,
                     candidate_binding,
                     sequence_id: sequence,
@@ -3022,6 +3027,12 @@ impl CpuCanonicalHost {
                     })
                     .collect(),
             )?;
+            super::input::apply_vnext_semantic_role_summary_cpu(
+                &mut context.encoded_inputs,
+                &frame,
+                &effects,
+                r.v11.vnext_config(),
+            );
             if let Some((ordinary_frame, ordinary)) = prepared.joint_ordinary_success2275 {
                 let projection = project_joint_contact_success2275(
                     &frame,

@@ -21,7 +21,11 @@ pub fn authoritative_persistence_diagnostics_for_test(app: &bevy::prelude::App) 
         .get_non_send_resource::<ProductionGpuBrainRuntimeResource>()
         .map(|owner| owner.runtime.persistence_shutdown_diagnostics())
         .unwrap_or_else(|| "runtime in authoritative worker".into());
-    format!("paused={}, failed={}, {diagnostics}", schedule.is_paused(), schedule.failed)
+    format!(
+        "paused={}, failed={}, {diagnostics}",
+        schedule.is_paused(),
+        schedule.failed
+    )
 }
 #[cfg(feature = "gpu-runtime")]
 pub(crate) use live_tick_worker::LastCommittedIslandClimate;
@@ -770,7 +774,9 @@ fn tick_production_gpu_brain(
     }
 
     let desktop = worker.as_mut().filter(|worker| worker.dispatch_enabled);
-    let frame_delta = desktop.as_ref().map_or(time.delta_secs(), |worker| worker.elapsed);
+    let frame_delta = desktop
+        .as_ref()
+        .map_or(time.delta_secs(), |worker| worker.elapsed);
     if desktop.as_ref().is_none_or(|worker| !worker.published) {
         schedule.animation_speed = 0.0;
     }
@@ -827,9 +833,13 @@ fn tick_production_gpu_brain(
     if ticks_to_run == 1 && rate == Some(1) && !consume_step {
         if let Some(worker) = desktop {
             schedule.scheduler_attempts = schedule.scheduler_attempts.saturating_add(1);
-            worker.queued = Some(live_tick_worker::PendingWork::Tick(live_tick_worker::TickAttempt {
-                step: false, paced: true, unspent: 1,
-            }));
+            worker.queued = Some(live_tick_worker::PendingWork::Tick(
+                live_tick_worker::TickAttempt {
+                    step: false,
+                    paced: true,
+                    unspent: 1,
+                },
+            ));
             return;
         }
     }
@@ -837,10 +847,13 @@ fn tick_production_gpu_brain(
     let frame_started = Instant::now();
     for attempt_index in 0..ticks_to_run {
         schedule.scheduler_attempts = schedule.scheduler_attempts.saturating_add(1);
+        let tick_started = Instant::now();
         let outcome = runtime.runtime.tick_outcome();
+        let tick_elapsed = tick_started.elapsed();
         profile.runtime = runtime.runtime.performance_metrics();
         if !finish_gpu_tick(
             outcome,
+            tick_elapsed,
             live_tick_worker::TickAttempt {
                 step: consume_step,
                 paced: rate.is_some(),
@@ -865,16 +878,22 @@ fn tick_production_gpu_brain(
 }
 
 #[cfg(feature = "gpu-runtime")]
-#[allow(clippy::too_many_arguments, reason = "Foreground and worker ticks share one publication boundary.")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Foreground and worker ticks share one publication boundary."
+)]
 fn finish_gpu_tick(
     result: live_tick_worker::TickOutcome,
+    tick_elapsed: Duration,
     attempt: live_tick_worker::TickAttempt,
     frame_delta: f32,
     runtime: &mut crate::GpuLiveBrainRuntime,
     authority: &mut ProductionGpuBrainAuthorityResource,
     schedule: &mut ProductionGpuBrainTickScheduleResource,
     presentation: &mut LiveBrainPresentationFrameResource,
-    mut performance: Option<&mut crate::production_voxel_renderer::Phase31PerformanceMetricsResource>,
+    mut performance: Option<
+        &mut crate::production_voxel_renderer::Phase31PerformanceMetricsResource,
+    >,
     commands: &mut Commands,
     map: &mut BevyEntityMap,
     profile: &mut ProductionTickProfile,
@@ -907,8 +926,7 @@ fn finish_gpu_tick(
         Ok(crate::GpuLiveTickOutcome::NoProgress(
             crate::GpuLiveNoProgressReason::CheckpointFailed,
         )) => {
-            schedule.checkpoint_failed_waits =
-                schedule.checkpoint_failed_waits.saturating_add(1);
+            schedule.checkpoint_failed_waits = schedule.checkpoint_failed_waits.saturating_add(1);
             schedule.failed = true;
             mark_production_gpu_authority_unavailable(
                 authority,
@@ -925,6 +943,9 @@ fn finish_gpu_tick(
     let phase31 = performance
         .as_deref()
         .is_some_and(|metrics| metrics.measuring());
+    if let Some(metrics) = performance.as_deref_mut().filter(|_| phase31) {
+        metrics.record_completed_tick(tick_elapsed, runtime);
+    }
     if phase31 || crate::production_voxel_renderer::renderer_benchmark::enabled() {
         if let Some(sample) = runtime.take_completed_neural_timing_sample() {
             use crate::production_voxel_renderer::gpu_timestamp_ns;
@@ -937,14 +958,13 @@ fn finish_gpu_tick(
                 sample.plasticity_timestamp_ticks,
                 sample.timestamp_period_ns_q24,
             ));
-            if let Some(metrics) = performance.as_deref_mut().filter(|_| phase31) {
+            if let Some(metrics) = performance.filter(|_| phase31) {
                 metrics.record_gpu_sample(sample);
             }
         }
     }
     let publication_started = Instant::now();
-    let cognitive_snapshots = runtime
-        .live_cognitive_presentation_snapshots(&tick_summaries);
+    let cognitive_snapshots = runtime.live_cognitive_presentation_snapshots(&tick_summaries);
     if let Err(error) = schedule.scheduler.record_executed_ticks(1) {
         schedule.failed = true;
         mark_production_gpu_authority_unavailable(
@@ -1009,6 +1029,11 @@ fn prepare_production_runtime(
     GameAppShellError,
 > {
     if let crate::ProductionWorldSource::NewGame { seed } = launch.world_source {
+        let population = launch.effective_population();
+        crate::production_voxel_frontend::validate_production_population_budget(
+            launch.profile_id,
+            population,
+        )?;
         let save_path = launch.canonical_new_game_save_path()?;
         let save_directory =
             save_path
@@ -1021,10 +1046,18 @@ fn prepare_production_runtime(
             alife_world::AssetManifest::from_json_file(&launch.app_launch.asset_manifest_path)?;
         assets.validate_with_root(&launch.app_launch.asset_root)?;
         let config = crate::new_game_lifecycle::gpu_new_game_config(seed);
-        let created = crate::create_canonical_new_game_runtime_with_founder(
+        let create = if launch.record_performance
+            && launch.run_mode != Some(crate::ProductionRunMode::HeadlessMaxSpeed)
+            && population > alife_world::PHASE3_MAX_POPULATION
+        {
+            crate::new_game_lifecycle::create_rendered_performance_cohort_runtime
+        } else {
+            crate::create_canonical_new_game_runtime_with_founder
+        };
+        let created = create(
             crate::CanonicalNewGameLaunchRequest {
                 world_seed: seed,
-                population: launch.effective_population(),
+                population,
                 disable_age_death: launch.organ_aging_disabled_for_new_game(),
                 save_path,
                 asset_root: launch.app_launch.asset_root.clone(),

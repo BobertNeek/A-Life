@@ -969,6 +969,62 @@ fn indexed_nonvisual_reused_index_reads_current_player_care() {
 }
 
 #[test]
+fn simulated_body_without_hearing_leaves_no_lexical_input() {
+    let (mut world, _) = live_read_world();
+    let position = world.agent_for(OBSERVER).unwrap().position;
+    let utterance = world
+        .emit_player_tokens(
+            Some(OBSERVER),
+            position,
+            vec![LanguageTokenId::new(7).unwrap()],
+        )
+        .unwrap();
+    let index = world.build_perception_batch_index().unwrap();
+    let before = live_read_assert_packet_matches(&world, &index);
+    assert!(before
+        .sensory()
+        .language_context
+        .heard_tokens
+        .iter()
+        .flatten()
+        .any(|word| word.utterance_id == utterance.utterance_id));
+
+    let original = world
+        .organism_registry
+        .get(OBSERVER)
+        .unwrap()
+        .embodiment()
+        .clone();
+    let mut adapted = original.clone();
+    adapted
+        .bind_simulated_adapter_without_sensor(721, world.tick(), SensorCapability::Hearing)
+        .unwrap();
+    assert_eq!(
+        adapted.sensor_gain(SensorCapability::Vision),
+        original.sensor_gain(SensorCapability::Vision)
+    );
+    assert_eq!(adapted.effectors(), original.effectors());
+    assert_eq!(
+        adapted.effector_controllability(),
+        original.effector_controllability()
+    );
+    world.bind_simulated_embodiment(OBSERVER, adapted).unwrap();
+
+    let after = live_read_assert_packet_matches(&world, &index);
+    assert!(after
+        .sensory()
+        .language_context
+        .heard_tokens
+        .iter()
+        .all(Option::is_none));
+    assert_eq!(after.sensory().channels.auditory_acoustic[0], 0.0);
+    assert!(world
+        .audible_utterances()
+        .iter()
+        .any(|row| row.utterance_id == utterance.utterance_id));
+}
+
+#[test]
 fn indexed_nonvisual_reused_index_reads_current_ingestion_sample_and_removal() {
     let (mut world, _) = live_read_world();
     let index = world.build_perception_batch_index().unwrap();

@@ -453,6 +453,17 @@ impl NeuralThrottleDecision {
         identity: BrainDispatchIdentity,
         pressure: GpuPressureSample,
     ) -> Result<Self, ScaffoldContractError> {
+        Self::derive_with_ponder(policy, phenotype, execution, identity, pressure, None)
+    }
+
+    pub fn derive_with_ponder(
+        policy: &BrainActivityPolicyV1,
+        phenotype: &BrainPhenotype,
+        execution: &BrainExecutionBudget,
+        identity: BrainDispatchIdentity,
+        pressure: GpuPressureSample,
+        ponder_microsteps: Option<u8>,
+    ) -> Result<Self, ScaffoldContractError> {
         policy.validate_contract()?;
         pressure.validate_for(policy)?;
         if identity != pressure.dispatch_identity()
@@ -460,7 +471,14 @@ impl NeuralThrottleDecision {
         {
             return Err(ScaffoldContractError::BrainActivitySequenceMismatch);
         }
-        Self::derive_unchecked(policy, phenotype, execution, identity, pressure)
+        Self::derive_unchecked(
+            policy,
+            phenotype,
+            execution,
+            identity,
+            pressure,
+            ponder_microsteps,
+        )
     }
 
     pub const fn route_is_mandatory(route: &CompiledProjection) -> bool {
@@ -514,8 +532,22 @@ impl NeuralThrottleDecision {
             frame_digest: self.frame_digest,
         };
         identity.validate_contract()?;
-        let expected =
-            Self::derive_unchecked(&policy, phenotype, execution, identity, self.pressure)?;
+        let requested_ponder = if self.level == NeuralThrottleLevel::Full
+            && self.microsteps > phenotype.microstep_count()
+            && self.microsteps <= crate::VNEXT_MAX_MICROSTEPS
+        {
+            Some(self.microsteps)
+        } else {
+            None
+        };
+        let expected = Self::derive_unchecked(
+            &policy,
+            phenotype,
+            execution,
+            identity,
+            self.pressure,
+            requested_ponder,
+        )?;
         if self.schema_version != policy.schema_version
             || self.policy_version != policy.policy_version
             || self.class_id_raw != phenotype.brain_class_id().raw()
@@ -540,6 +572,7 @@ impl NeuralThrottleDecision {
         execution: &BrainExecutionBudget,
         identity: BrainDispatchIdentity,
         pressure: GpuPressureSample,
+        ponder_microsteps: Option<u8>,
     ) -> Result<Self, ScaffoldContractError> {
         let level = pressure.throttle_level();
         let (min_microsteps, max_microsteps) = execution.microstep_range();
@@ -548,7 +581,15 @@ impl NeuralThrottleDecision {
             return Err(ScaffoldContractError::BrainActivityPolicyMismatch);
         }
         let microsteps = match level {
-            NeuralThrottleLevel::Full => configured,
+            NeuralThrottleLevel::Full => match ponder_microsteps {
+                Some(ponder) if ponder > configured => {
+                    if ponder > crate::VNEXT_MAX_MICROSTEPS {
+                        return Err(ScaffoldContractError::BrainActivityPolicyMismatch);
+                    }
+                    ponder
+                }
+                _ => configured,
+            },
             NeuralThrottleLevel::Reduced => configured.saturating_sub(1).max(min_microsteps),
             NeuralThrottleLevel::EssentialOnly => min_microsteps,
         };

@@ -220,3 +220,114 @@ fn unaided_and_assisted_language_scores_never_mix() {
     assert_eq!(scores.assisted_trials, 1);
     assert_eq!(scores.assisted_successes, 1);
 }
+
+#[test]
+fn creature_english_natural_player_text_normalizes_to_canonical_and_novel_tokens() {
+    use alife_core::{creature_english_vocabulary_bindings, SpeechActKind, SpeechMotorPayload};
+    use alife_semantic::{normalize_creature_english_words, render_creature_english_payload};
+
+    let bindings = creature_english_vocabulary_bindings();
+    assert_eq!(bindings.len(), 191);
+    assert!(bindings
+        .iter()
+        .all(|b| !(129..=192).contains(&b.token.raw())));
+
+    let norm = normalize_creature_english_words("Hey buddy, please grab those berries!");
+    assert_eq!(norm, vec!["friend", "get", "berry"]);
+
+    let neg = normalize_creature_english_words("Don't touch the hot fire!");
+    assert_eq!(neg, vec!["no", "touch", "hot", "fire"]);
+
+    let translator =
+        BoundedSpeechTranslator::new("alife-creature-english-v2", TranslationAssistance::Disabled)
+            .unwrap();
+    let req = SpeechTranslationRequest::try_new(
+        UtteranceId::new(201).unwrap(),
+        Some(OrganismId(7)),
+        SpeechTranslationInput::PlayerText {
+            text: "Please pick up the glimmer berries!".to_string(),
+        },
+        bindings.clone(),
+    )
+    .unwrap();
+    let receipt = translator.translate_natural_english(&req).unwrap();
+    assert_eq!(receipt.literal_tokens[0], LanguageTokenId::new(9).unwrap()); // get
+    assert_eq!(receipt.novel_tokens.len(), 1);
+    assert_eq!(receipt.novel_tokens[0].surface, "glimmer");
+    assert!((129..=192).contains(&receipt.novel_tokens[0].token.raw()));
+
+    // Honest rendering: known words -> English, unknown/babble -> phonetic symbol, no hallucination
+    let babble = SpeechMotorPayload::try_new(
+        SpeechActKind::Declare,
+        vec![LanguageTokenId::new(150).unwrap()],
+        alife_core::Confidence::new(0.6).unwrap(),
+    )
+    .unwrap();
+    let rendered_babble = render_creature_english_payload(&babble, &bindings);
+    assert!(!rendered_babble.contains("food"));
+
+    let query = SpeechMotorPayload::try_new(
+        SpeechActKind::QueryWhat,
+        vec![
+            LanguageTokenId::new(126).unwrap(), // what
+            LanguageTokenId::new(1).unwrap(),   // food
+        ],
+        alife_core::Confidence::new(0.85).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        render_creature_english_payload(&query, &bindings),
+        "what food?"
+    );
+
+    let refuse = SpeechMotorPayload::try_new(
+        SpeechActKind::Refuse,
+        vec![
+            LanguageTokenId::new(123).unwrap(), // no
+            LanguageTokenId::new(52).unwrap(),  // hot
+        ],
+        alife_core::Confidence::new(0.9).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        render_creature_english_payload(&refuse, &bindings),
+        "no hot!"
+    );
+}
+
+#[test]
+fn creature_english_semantic_role_summary_is_shift_invariant_and_zero_when_silent() {
+    use alife_core::compute_semantic_role_summary_32;
+
+    let silent = [0.0_f32; 128];
+    assert_eq!(compute_semantic_role_summary_32(&silent), [0.0_f32; 32]);
+
+    let pack = |tids: &[u16]| -> [f32; 128] {
+        let mut lanes = [0.0_f32; 128];
+        for (slot, &tid) in tids.iter().enumerate() {
+            for bit in 0..8 {
+                lanes[slot * 8 + bit] = if (tid & (1 << bit)) != 0 { 1.0 } else { -1.0 };
+            }
+        }
+        lanes
+    };
+
+    // "get berry" (9, 82) vs "berry get" (82, 9): shift-invariant max-pool & role mask!
+    let s1 = compute_semantic_role_summary_32(&pack(&[9, 82]));
+    let s2 = compute_semantic_role_summary_32(&pack(&[82, 9]));
+    assert!(s1[0] > 0.8, "berry must strongly activate edible lane 0");
+    assert!(s1[4] > 0.8, "get must strongly activate action lane 4");
+    assert!((s1[24] - 1.0).abs() < 1e-5, "ROLE_GET_TAKE must be 1.0");
+    for k in 0..8 {
+        assert!((s1[k] - s2[k]).abs() < 1e-5);
+        assert!((s1[24 + k] - s2[24 + k]).abs() < 1e-5);
+    }
+
+    // "no hot" (123, 52): negation veto + hazard lane
+    let s_neg = compute_semantic_role_summary_32(&pack(&[123, 52]));
+    assert!(s_neg[1] > 0.7, "hot must activate hazard lane 1");
+    assert!(
+        (s_neg[28] - 1.0).abs() < 1e-5,
+        "no must activate ROLE_NEGATION_VETO lane 28"
+    );
+}

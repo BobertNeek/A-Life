@@ -320,6 +320,7 @@ impl HeadlessWorld {
                 && Some(other.id) != acquiring
                 && !other.consumed
                 && other.kind != WorldObjectKind::Obstacle
+                && other.kind != WorldObjectKind::PressurePlate
                 && distance(other.position, position) <= other.radius + object.radius
         }) {
             return None;

@@ -181,8 +181,10 @@ impl GpuLiveBrainRuntime {
         });
         let index_started = self.performance_measurement_enabled.then(Instant::now);
         let perception_index = self.world.build_perception_batch_index()?;
-        self.performance_metrics.perception_index_wall_ns = self.performance_metrics
-            .perception_index_wall_ns.saturating_add(index_started.map_or(0, elapsed_ns));
+        self.performance_metrics.perception_index_wall_ns = self
+            .performance_metrics
+            .perception_index_wall_ns
+            .saturating_add(index_started.map_or(0, elapsed_ns));
         let mut perception_timing = alife_world::HeadlessPerceptionTiming::default();
         self.performance_metrics.tick_preamble_wall_ns = self
             .performance_metrics
@@ -274,6 +276,8 @@ impl GpuLiveBrainRuntime {
                         handle,
                         sleep_config: Some(sleep_config),
                         context: Some(AuthoritativeSleepContext {
+                            structural_edits_enabled: self.sleep_structural_edits_enabled,
+                            reserve_structural_edits: self.reserve_structural_edits,
                             memory: self
                                 .memories
                                 .get_mut(&raw)
@@ -560,12 +564,19 @@ impl GpuLiveBrainRuntime {
                 preparation_stage = "grounded draft";
                 let (draft, candidate_binding) = if measure_preparation {
                     self.world.perception_frame_draft_profiled(
-                        OrganismId(raw), tick_before, self.sensor_profile, resident.homeostasis,
-                        &perception_index, &mut perception_timing,
+                        OrganismId(raw),
+                        tick_before,
+                        self.sensor_profile,
+                        resident.homeostasis,
+                        &perception_index,
+                        &mut perception_timing,
                     )?
                 } else {
                     self.world.perception_frame_draft_indexed_with_bindings(
-                        OrganismId(raw), tick_before, self.sensor_profile, resident.homeostasis,
+                        OrganismId(raw),
+                        tick_before,
+                        self.sensor_profile,
+                        resident.homeostasis,
                         &perception_index,
                     )?
                 };
@@ -580,12 +591,19 @@ impl GpuLiveBrainRuntime {
                 };
                 grounded_perception_wall_ns = grounded_perception_wall_ns
                     .saturating_add(grounded_perception_started.map_or(0, elapsed_ns));
+                let alias_evidence = alife_runtime::canonical_preparation::bound_alias_evidence(
+                    &draft,
+                    &resident.language_grounding,
+                );
                 Ok(CapturedLivePreparation {
                     handle,
                     world_entity_id,
                     input: CapturedCpuPreparation {
-                        approximate_cache: (!audited_cognition)
+                        forecast_enabled: self.candidate_forecasts_enabled,
+                        lookahead_enabled: self.candidate_lookahead_enabled,
+                        approximate_cache: (!audited_cognition && alias_evidence.is_empty())
                             .then(|| resident.approximate_cache.clone()),
+                        alias_evidence,
                         draft,
                         candidate_binding,
                         sequence_id: ExperienceSequenceId(resident.next_sequence),
@@ -669,12 +687,18 @@ impl GpuLiveBrainRuntime {
                 )?;
             }
         }
-        self.performance_metrics.perception_visibility_wall_ns = self.performance_metrics
-            .perception_visibility_wall_ns.saturating_add(perception_timing.visibility_ns);
-        self.performance_metrics.candidate_enumeration_wall_ns = self.performance_metrics
-            .candidate_enumeration_wall_ns.saturating_add(perception_timing.candidates_ns);
-        self.performance_metrics.perception_terrain_vision_wall_ns = self.performance_metrics
-            .perception_terrain_vision_wall_ns.saturating_add(perception_timing.terrain_vision_ns);
+        self.performance_metrics.perception_visibility_wall_ns = self
+            .performance_metrics
+            .perception_visibility_wall_ns
+            .saturating_add(perception_timing.visibility_ns);
+        self.performance_metrics.candidate_enumeration_wall_ns = self
+            .performance_metrics
+            .candidate_enumeration_wall_ns
+            .saturating_add(perception_timing.candidates_ns);
+        self.performance_metrics.perception_terrain_vision_wall_ns = self
+            .performance_metrics
+            .perception_terrain_vision_wall_ns
+            .saturating_add(perception_timing.terrain_vision_ns);
         self.performance_metrics
             .perception_sleep_preparation_wall_ns = self
             .performance_metrics
@@ -953,6 +977,11 @@ impl GpuLiveBrainRuntime {
                 training_rows.push((
                     prepared.frame.clone(),
                     prepared.memory_upload.clone(),
+                    if self.capture_foundation_recall_sources {
+                        prepared.memory_recall.context().candidates.clone()
+                    } else {
+                        Vec::new()
+                    },
                     before,
                     after,
                     behavior,
@@ -976,6 +1005,19 @@ impl GpuLiveBrainRuntime {
                 return Err(ScaffoldContractError::InvalidDecisionEvidence.into());
             }
             self.record_gpu_tick_metrics(&gpu_ticks)?;
+            #[cfg(feature = "hot-weight-workbench")]
+            if let Some(uploads) = &mut self.qualia_candidate_uploads {
+                for (prepared, gpu_tick) in batch.iter().zip(&gpu_ticks) {
+                    if gpu_tick.frame_digest != prepared.frame.frame_digest() {
+                        return Err(ScaffoldContractError::InvalidDecisionEvidence.into());
+                    }
+                    uploads.push((
+                        prepared.frame.organism_id(),
+                        gpu_tick.frame_digest,
+                        prepared.memory_upload.cognitive_records().to_vec(),
+                    ));
+                }
+            }
             // These inputs were accepted by the authoritative GPU dispatch.
             // A prepared packet or a setup-only prime is not a delivery receipt.
             if let Some(prior) = self.semantic_prior.as_mut() {
@@ -1004,8 +1046,16 @@ impl GpuLiveBrainRuntime {
                     message: format!("selected action processing failed: {error}"),
                 })?;
             #[cfg(feature = "foundation-training")]
-            for (frame, memory_upload, before, after_inference, behavior, work, throttle) in
-                training_rows
+            for (
+                frame,
+                memory_upload,
+                memory_sources,
+                before,
+                after_inference,
+                behavior,
+                work,
+                throttle,
+            ) in training_rows
             {
                 let patch = self
                     .last_sealed_patches
@@ -1045,6 +1095,7 @@ impl GpuLiveBrainRuntime {
                         activity_evidence,
                         frame,
                         memory_upload,
+                        memory_sources,
                         before,
                         after_inference,
                         behavior,

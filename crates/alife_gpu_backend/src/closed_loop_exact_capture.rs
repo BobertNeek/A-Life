@@ -292,6 +292,25 @@ impl GpuExactPopulationCaptureTicketV1 {
 }
 
 impl GpuClosedLoopBackend {
+    /// A restored Completed sleep permit occupies a checkpoint transaction
+    /// even though its capture already resides on disk.
+    pub fn reserve_restored_recommit_generation(
+        &mut self,
+        generation: u64,
+    ) -> Result<(), ScaffoldContractError> {
+        self.require_production()?;
+        self.ensure_ready()?;
+        if generation != self.next_exact_population_capture_generation
+            || !self.sleep_jobs.values().any(|job| job.restored_completed)
+        {
+            return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
+        }
+        self.next_exact_population_capture_generation = generation
+            .checked_add(1)
+            .ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?;
+        Ok(())
+    }
+
     pub fn exact_population_capture_metrics(&self) -> GpuExactPopulationCaptureMetricsV1 {
         self.exact_population_capture_metrics
     }

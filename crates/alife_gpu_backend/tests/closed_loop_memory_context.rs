@@ -504,6 +504,43 @@ fn memory_shader_exposes_only_candidate_local_decoder_authority() {
 }
 
 #[test]
+fn blockage_tail_uses_the_existing_decode_bindings_and_memory_header() {
+    let source = alife_gpu_backend::CLOSED_LOOP_DECODE_WGSL;
+    let module = naga::front::wgsl::parse_str(source)
+        .unwrap_or_else(|error| panic!("{}", error.emit_to_string(source)));
+    naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::empty(),
+    )
+    .validate(&module)
+    .unwrap();
+    let memory = module
+        .types
+        .iter()
+        .find_map(|(_, ty)| {
+            (ty.name.as_deref() == Some("GpuMemoryContextHeader")).then_some(&ty.inner)
+        })
+        .unwrap();
+    let naga::TypeInner::Struct { members, span } = memory else {
+        panic!("memory header must be a struct");
+    };
+    assert_eq!(*span, (GPU_MEMORY_CONTEXT_HEADER_WORDS * 4) as u32);
+    assert_eq!(
+        members.last().unwrap().name.as_deref(),
+        Some("neural_receptor_effects_offset")
+    );
+    assert_eq!(members.last().unwrap().offset, 60);
+    assert_eq!(
+        module
+            .global_variables
+            .iter()
+            .filter(|(_, v)| v.binding.is_some())
+            .count(),
+        7
+    );
+}
+
+#[test]
 fn shared_frame_payload_is_writable_only_for_candidate_local_context_materialization() {
     let binding = GpuClassBucketBuffers::neural_binding_manifest()
         .into_iter()
@@ -812,6 +849,7 @@ fn populated_projected_memory(
                         tracked_object_id: None,
                         prediction: prediction.clone(),
                         forecast_available: true,
+                        continuation: None,
                         concept_match: NormalizedScalar::new(0.2).unwrap(),
                         gap_match: NormalizedScalar::new(0.3).unwrap(),
                         prior_residual: NormalizedScalar::new(0.4).unwrap(),

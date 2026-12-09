@@ -14,6 +14,7 @@ pub const PHASE3_NEW_GAME_SCHEMA_VERSION: u16 = 1;
 pub const PHASE3_DEFAULT_POPULATION: u16 = 6;
 pub const PHASE3_MIN_POPULATION: u16 = 1;
 pub const PHASE3_MAX_POPULATION: u16 = 8;
+pub const RENDERED_PERFORMANCE_MAX_POPULATION: u16 = 50;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CanonicalNewGameConfig {
@@ -29,9 +30,26 @@ pub struct CanonicalNewGameConfig {
 
 impl CanonicalNewGameConfig {
     pub fn phase3(world_seed: u64, founder_count: u16) -> Result<Self, ScaffoldContractError> {
-        if world_seed == 0
-            || !(PHASE3_MIN_POPULATION..=PHASE3_MAX_POPULATION).contains(&founder_count)
-        {
+        Self::with_population_limit(world_seed, founder_count, PHASE3_MAX_POPULATION)
+    }
+
+    pub fn rendered_performance(
+        world_seed: u64,
+        founder_count: u16,
+    ) -> Result<Self, ScaffoldContractError> {
+        Self::with_population_limit(
+            world_seed,
+            founder_count,
+            RENDERED_PERFORMANCE_MAX_POPULATION,
+        )
+    }
+
+    fn with_population_limit(
+        world_seed: u64,
+        founder_count: u16,
+        maximum: u16,
+    ) -> Result<Self, ScaffoldContractError> {
+        if world_seed == 0 || !(PHASE3_MIN_POPULATION..=maximum).contains(&founder_count) {
             return Err(ScaffoldContractError::InvalidId);
         }
         Ok(Self {
@@ -165,6 +183,14 @@ fn create_n2048_candidate_inner(
     config: &CanonicalNewGameConfig,
     foundation: &FoundationWeightAsset,
 ) -> Result<CanonicalNewGame, ScaffoldContractError> {
+    validate_n2048_inputs(config, foundation)?;
+    create_new_game_inner(config, foundation, None, false)
+}
+
+fn validate_n2048_inputs(
+    config: &CanonicalNewGameConfig,
+    foundation: &FoundationWeightAsset,
+) -> Result<(), ScaffoldContractError> {
     let mut expected = CanonicalNewGameConfig::phase3(config.world_seed, config.founder_count)?;
     expected.brain_class = BrainScaleTier::Standard2048;
     expected.founder_seed_base = config.founder_seed_base;
@@ -177,7 +203,36 @@ fn create_n2048_candidate_inner(
         return Err(ScaffoldContractError::PhenotypeCompile);
     }
     foundation.encode_canonical()?;
-    create_new_game_inner(config, foundation, None, false)
+    Ok(())
+}
+
+/// Explicit production-rendered workload with ordinary shared ecology and
+/// independently initialized residents. Normal New Game keeps its own cap.
+pub fn create_canonical_rendered_performance_cohort(
+    config: &CanonicalNewGameConfig,
+    foundation: &FoundationWeightAsset,
+    candidate: Option<&alife_core::Nano512ActionCreditCandidateV2>,
+) -> Result<CanonicalNewGame, ScaffoldContractError> {
+    CanonicalNewGameConfig::rendered_performance(config.world_seed, config.founder_count)?;
+    let single = CanonicalNewGameConfig {
+        founder_count: 1,
+        ..*config
+    };
+    match config.brain_class {
+        BrainScaleTier::Nano512 => {
+            validate_phase3_inputs(&single, foundation)?;
+            if candidate
+                .is_some_and(|asset| asset.source().sensor_profile() != config.sensor_profile)
+            {
+                return Err(ScaffoldContractError::PhenotypeCompile);
+            }
+        }
+        BrainScaleTier::Standard2048 if candidate.is_none() => {
+            validate_n2048_inputs(&single, foundation)?;
+        }
+        _ => return Err(ScaffoldContractError::PhenotypeCompile),
+    }
+    create_new_game_inner(config, foundation, candidate, false)
 }
 
 /// Explicit offline group of fifty newborns sharing one inherited neural policy.
@@ -635,8 +690,13 @@ fn validate_phase3_inputs(
 }
 
 fn founder_position(slot: u16) -> Vec3f {
-    let angle = f32::from(slot) * core::f32::consts::TAU / f32::from(PHASE3_MAX_POPULATION);
-    Vec3f::new(angle.cos() * 3.0, angle.sin() * 3.0, 0.0)
+    let (within_ring, ring_capacity, radius) = match slot {
+        0..=7 => (slot, PHASE3_MAX_POPULATION, 3.0),
+        8..=23 => (slot - 8, 16, 6.0),
+        _ => (slot - 24, 26, 9.0),
+    };
+    let angle = f32::from(within_ring) * core::f32::consts::TAU / f32::from(ring_capacity);
+    Vec3f::new(angle.cos() * radius, angle.sin() * radius, 0.0)
 }
 
 fn initial_creature_save(

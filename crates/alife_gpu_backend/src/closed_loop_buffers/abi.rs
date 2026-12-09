@@ -19,10 +19,18 @@ pub const GPU_SLEEP_PARAMETER_SCHEMA_VERSION: u32 = 1;
 pub const GPU_NO_EXTENSION_SENTINEL: u32 = u32::MAX;
 pub const GPU_DENDRITIC_BRANCH_RECORD_WORDS: u32 = 8;
 pub const GPU_DENDRITIC_INPUT_RECORD_WORDS: u32 = 4;
+pub const GPU_VNEXT_MAGIC_V1: u32 = 0x564e_0001;
+pub const GPU_VNEXT_CONFIG_WORDS: u32 = 16;
+pub const GPU_VNEXT_SPARSE_EDGE_WORDS: u32 = 4;
+pub const GPU_VNEXT_MAX_SPARSE_EDGES: u32 = alife_core::MAX_VNEXT_SPARSE_EDGES as u32;
+pub const GPU_VNEXT_KV_WORDS: u32 = alife_core::VNEXT_KV_LEN as u32;
+pub const GPU_VNEXT_SCRATCH_WORDS: u32 = 16;
+pub const GPU_VNEXT_STATE_WORDS: u32 = GPU_VNEXT_KV_WORDS + GPU_VNEXT_SCRATCH_WORDS;
 pub const CLOSED_LOOP_ABI_WGSL: &str = include_str!("../../shaders/closed_loop_abi.wgsl");
 
 macro_rules! gpu_record {
-    ($name:ident { $($field:ident : $ty:ty),+ $(,)? }) => {
+    ($(#[$meta:meta])* $name:ident { $($field:ident : $ty:ty),+ $(,)? }) => {
+        $(#[$meta])*
         #[repr(C, align(16))]
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Pod, Zeroable)]
         pub struct $name { $(pub $field: $ty),+ }
@@ -262,6 +270,29 @@ gpu_record!(GpuDendriticInputRecord {
     reserved0: u32,
     reserved1: u32
 });
+gpu_record!(GpuVNextConfigRecord {
+    magic_version: u32,
+    flags: u32,
+    max_ponder_microsteps: u32,
+    ponder_conflict_margin_bits: u32,
+    inner_speech_gain_bits: u32,
+    kv_decay_bits: u32,
+    kv_write_gain_bits: u32,
+    kv_read_gain_bits: u32,
+    kv_write_gate_neuron: u32,
+    kv_reset_gate_neuron: u32,
+    consequence_rollout_gain_bits: u32,
+    sparse_edge_count: u32,
+    semantic_role_gain_bits: u32,
+    lexical_mirror_gain_bits: u32,
+    reserved: [u32; 2]
+});
+gpu_record!(GpuVNextSparseEdgeRecord {
+    source: u32,
+    target: u32,
+    weight_bits: u32,
+    route: u32
+});
 gpu_record!(GpuSynapseLearningMetadata {
     global_synapse_id: u32,
     kind: u32,
@@ -309,7 +340,7 @@ pub struct GpuSleepParameterRecord {
 }
 
 #[repr(C, align(16))]
-#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable, serde::Serialize, serde::Deserialize)]
 pub struct GpuReplayEventRecord {
     pub sequence_id: [u32; 2],
     pub originating_tick: [u32; 2],
@@ -385,12 +416,15 @@ pub struct GpuConsolidationRequestRecord {
     pub reserved_tail: [u32; 2],
 }
 
-gpu_record!(GpuReplaySynapseSpanRecord {
-    local_synapse_id: u32,
-    sample_start: u32,
-    sample_count: u32,
-    reserved: u32
-});
+gpu_record!(
+    #[derive(serde::Serialize, serde::Deserialize)]
+    GpuReplaySynapseSpanRecord {
+        local_synapse_id: u32,
+        sample_start: u32,
+        sample_count: u32,
+        reserved: u32
+    }
+);
 gpu_record!(GpuSlotLearningStateRecord {
     schema_version: u32,
     active_weight_bank: u32,
@@ -433,7 +467,6 @@ impl GpuBrainSlotRecord {
     pub fn validate_slice_a(&self) -> Result<(), GpuClosedLoopError> {
         if self.schema_version != GPU_CLOSED_LOOP_LAYOUT_VERSION
             || !valid_joint_motor_mode(self.reserved[0])
-            || self.reserved[1..] != [0; 2]
             || self.extension_record_offset == GPU_NO_EXTENSION_SENTINEL
             || self.slot_generation == 0
             || self.microstep_count == 0

@@ -7,7 +7,7 @@ use std::{
     collections::BTreeMap,
     fs,
     io::Write,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const MAX_TRACE_BYTES: usize = 16 * 1024 * 1024;
@@ -317,10 +317,68 @@ pub fn evaluate_saved_life_retention(
     output: &Path,
     request: SavedLifeRetentionRequest,
 ) -> Result<serde_json::Value> {
+    evaluate_with_observer(source, output, request, None)
+}
+
+pub(crate) trait StageObserver {
+    #[cfg(feature = "hot-weight-workbench")]
+    fn controlled_gpu_time_ns(&self) -> Option<u64> {
+        None
+    }
+    fn semantic_prior_backend(&self) -> Option<&'static str>;
+    fn real_time_cadence(&self) -> bool;
+    fn observe_recall_sources(&self) -> bool;
+    fn sleep_structural_edits_enabled(&self) -> bool;
+    fn sleep_reserve_recruitment(&self) -> bool;
+    fn candidate_forecasts_enabled(&self) -> bool;
+    fn candidate_lookahead_enabled(&self) -> bool;
+    fn open(
+        &mut self,
+        world: &mut alife_world::HeadlessWorld,
+        actor: alife_core::OrganismId,
+    ) -> Result<serde_json::Value>;
+    fn before(&mut self, world: &mut alife_world::HeadlessWorld) -> Result<()>;
+    fn after(
+        &mut self,
+        runtime: &GpuLiveBrainRuntime,
+        step: Option<&crate::gpu_live_runtime::FoundationTrainingStep>,
+    ) -> Result<()>;
+    fn finish(&mut self) -> Result<serde_json::Value>;
+}
+
+pub(crate) fn evaluate_with_observer(
+    source: &Path,
+    output: &Path,
+    request: SavedLifeRetentionRequest,
+    observer: Option<&mut dyn StageObserver>,
+) -> Result<serde_json::Value> {
+    evaluate_with_observer_and_backend(source, output, request, observer, None)
+}
+
+pub(crate) fn evaluate_with_observer_and_backend(
+    source: &Path,
+    output: &Path,
+    request: SavedLifeRetentionRequest,
+    mut observer: Option<&mut dyn StageObserver>,
+    precreated_backend: Option<GpuClosedLoopBackend>,
+) -> Result<serde_json::Value> {
     request.validate(now()?)?;
-    if std::env::var("ALIFE_SLM_PRIOR").ok().as_deref() != Some("off")
-        || std::env::var("ALIFE_SLM_PRIOR_BACKEND").ok().as_deref() != Some("off")
-    {
+    let prior_backend = observer
+        .as_deref()
+        .and_then(StageObserver::semantic_prior_backend);
+    let real_time_cadence = observer
+        .as_deref()
+        .is_some_and(StageObserver::real_time_cadence);
+    let tick_duration = Duration::from_secs(1) / alife_world::WORLD_TICKS_PER_SECOND;
+    let backend_mode = std::env::var("ALIFE_SLM_PRIOR_BACKEND").ok();
+    let disabled = std::env::var("ALIFE_SLM_PRIOR").ok().as_deref() == Some("off");
+    if let Some(backend) = prior_backend {
+        if disabled || backend_mode.as_deref() != Some(backend) {
+            return Err(
+                format!("semantic probe requires ALIFE_SLM_PRIOR_BACKEND={backend}").into(),
+            );
+        }
+    } else if !disabled || backend_mode.as_deref() != Some("off") {
         return Err(
             "saved-life retention requires ALIFE_SLM_PRIOR=off and ALIFE_SLM_PRIOR_BACKEND=off"
                 .into(),
@@ -411,9 +469,20 @@ pub fn evaluate_saved_life_retention(
         .iter()
         .filter_map(|c| c.gpu_brain.clone())
         .collect::<Vec<_>>();
-    let backend = GpuClosedLoopBackend::new_required(GpuRuntimeProfile::production_v1())?;
+    let backend = match precreated_backend {
+        Some(backend) => backend,
+        None => GpuClosedLoopBackend::new_required(GpuRuntimeProfile::production_v1())?,
+    };
     receipt["hardware"] = serde_json::to_value(backend.hardware_receipt())?;
-    let mut runtime = GpuLiveBrainRuntime::restore_foundation_observation(
+    // The frozen observer suspends the provider checkpoint byte for byte. The
+    // live arm uses the ordinary provider-aware restore and retains its saved
+    // developmental controller when the provider identity changes.
+    let restore = if prior_backend.is_some() {
+        GpuLiveBrainRuntime::restore_foundation_rehearsal
+    } else {
+        GpuLiveBrainRuntime::restore_foundation_observation
+    };
+    let mut runtime = restore(
         backend,
         world,
         world_seed,
@@ -440,8 +509,22 @@ pub fn evaluate_saved_life_retention(
                 .into(),
         );
     }
-    if !prior_off(runtime.semantic_prior_metrics()) {
-        return Err("retention prior is not dormant and off".into());
+    let prior_matches = |runtime: &GpuLiveBrainRuntime| {
+        let metrics = runtime.semantic_prior_metrics();
+        match prior_backend {
+            Some("recorded") => metrics.is_some_and(|m| {
+                m.backend == "recorded" && m.recorded_bank_digest.is_some() && m.requests == 0
+            }),
+            Some(backend) => metrics.is_some_and(|m| m.backend == backend),
+            None => prior_off(metrics),
+        }
+    };
+    if !prior_matches(&runtime) {
+        let error = runtime
+            .semantic_prior_metrics()
+            .and_then(|m| m.last_error.as_deref())
+            .unwrap_or("retention prior differs from the declared stage mode");
+        return Err(error.to_owned().into());
     }
     if let Some(edit) = &request.direct_weights {
         let (next, bytes, calibration) = retained_direct_weights::install_and_seal_direct_weights(
@@ -469,6 +552,15 @@ pub fn evaluate_saved_life_retention(
     receipt["navigation_task_setup"] = serde_json::to_value(&task)?;
     receipt["sampling_before"] =
         serde_json::to_value(runtime.foundation_training_sampling_state())?;
+    if let Some(stage) = observer.as_deref_mut() {
+        runtime.capture_foundation_recall_sources(stage.observe_recall_sources());
+        runtime.set_saved_life_structural_edits(stage.sleep_structural_edits_enabled());
+        runtime.set_saved_life_reserve_structural_edits(stage.sleep_reserve_recruitment());
+        runtime.set_saved_life_candidate_forecasts(stage.candidate_forecasts_enabled());
+        runtime.set_saved_life_candidate_lookahead(stage.candidate_lookahead_enabled());
+        receipt["kind"] = serde_json::json!("qualia-v3-native-stage");
+        receipt["stage"] = stage.open(runtime.world_mut(), id)?;
+    }
     let rows_path = output.join("rows.jsonl");
     let rows_file = fs::OpenOptions::new()
         .create_new(true)
@@ -485,6 +577,7 @@ pub fn evaluate_saved_life_retention(
     let mut error = None;
     let mut outcomes = BTreeMap::<u64, crate::FoundationFoodOutcome>::new();
     let stop = loop {
+        let iteration_started = real_time_cadence.then(Instant::now);
         let alive = runtime
             .world()
             .organism_registry()
@@ -524,6 +617,9 @@ pub fn evaluate_saved_life_retention(
             cue_free = false;
             break "teacher_cue_observed";
         }
+        if let Some(stage) = observer.as_deref_mut() {
+            stage.before(runtime.world_mut())?;
+        }
         let before_tick = runtime.world().tick();
         let before_pose = runtime
             .world()
@@ -552,6 +648,13 @@ pub fn evaluate_saved_life_retention(
             return Err("retention food observation bound exceeded".into());
         }
         calls += 1;
+        #[cfg(feature = "hot-weight-workbench")]
+        if let Some(ns) = observer
+            .as_deref()
+            .and_then(StageObserver::controlled_gpu_time_ns)
+        {
+            runtime.set_stage_gpu_time(ns);
+        }
         let tick_error = runtime.tick_outcome().err().map(|e| e.to_string());
         let after_tick = runtime.world().tick();
         let after_pose = runtime
@@ -573,6 +676,9 @@ pub fn evaluate_saved_life_retention(
             return Err("retention observed a non-canonical tick/row boundary".into());
         }
         if after_tick != before_tick {
+            if let Some(stage) = observer.as_deref_mut() {
+                stage.after(&runtime, steps.last())?;
+            }
             if let Some(state) = &mut task {
                 let observation = retained_navigation_tasks::advance_after_actual_tick(
                     runtime.world_mut(),
@@ -643,25 +749,29 @@ pub fn evaluate_saved_life_retention(
             }
             // Read only the CPU snapshot already captured for this inference boundary.
             // No additional GPU dispatch/readback or sampler advancement is performed.
-            let motor_snapshot = &step.after_inference;
-            let activation = crate::foundation_training::snapshot_activation(motor_snapshot)?;
-            let decoder = motor_snapshot.phenotype.candidate_decoder();
-            let motor_start = usize::try_from(decoder.motor_start())
-                .map_err(|_| "retention motor start conversion overflow")?;
-            let motor_width = usize::from(decoder.motor_width());
-            let motor_end = motor_start
-                .checked_add(motor_width)
-                .ok_or("retention motor range overflow")?;
-            let motor_activations = activation
-                .get(motor_start..motor_end)
-                .ok_or("retention motor range outside captured activation bank")?;
-            // Observer-only copies of already captured GPU behavior and native candidates.
-            // This adds no dispatch, sampling, selection, or biological work. The receipt
-            // contains logits, candidate-major decoder inputs/stride, masks, factor log
-            // probabilities, sampling identity, and representative/motor indices. Invalid
-            // logits serialize as null; the receipt's masks identify eligible candidates.
-            // Keep this inside the existing cumulative MAX_TRACE_BYTES check below.
-            let row = serde_json::json!({"row":rows,"organism":id.raw(),"decision_tick":before_tick.raw(),
+            let row = if observer.is_some() {
+                serde_json::json!({"row": rows, "organism":id.raw(), "decision_tick":before_tick.raw(),
+                    "outcome_tick":after_tick.raw(), "food_events":events, "teacher_heard":heard})
+            } else {
+                let motor_snapshot = &step.after_inference;
+                let activation = crate::foundation_training::snapshot_activation(motor_snapshot)?;
+                let decoder = motor_snapshot.phenotype.candidate_decoder();
+                let motor_start = usize::try_from(decoder.motor_start())
+                    .map_err(|_| "retention motor start conversion overflow")?;
+                let motor_width = usize::from(decoder.motor_width());
+                let motor_end = motor_start
+                    .checked_add(motor_width)
+                    .ok_or("retention motor range overflow")?;
+                let motor_activations = activation
+                    .get(motor_start..motor_end)
+                    .ok_or("retention motor range outside captured activation bank")?;
+                // Observer-only copies of already captured GPU behavior and native candidates.
+                // This adds no dispatch, sampling, selection, or biological work. The receipt
+                // contains logits, candidate-major decoder inputs/stride, masks, factor log
+                // probabilities, sampling identity, and representative/motor indices. Invalid
+                // logits serialize as null; the receipt's masks identify eligible candidates.
+                // Keep this inside the existing cumulative MAX_TRACE_BYTES check below.
+                serde_json::json!({"row":rows,"organism":id.raw(),"decision_tick":before_tick.raw(),
                 "outcome_tick":after_tick.raw(),"frame_digest":step.frame.frame_digest(),
                 "selected_action":step.patch.decision().selected_action,"selected_bundle":step.patch.selected_bundle(),
                 "physical":step.patch.outcome().physical,"joint_physical":step.patch.outcome().joint,
@@ -695,7 +805,8 @@ pub fn evaluate_saved_life_retention(
                 },
                 "cognitive_work":step.patch.cognitive_work(),"full_outcome":step.patch.outcome(),
                 "observer_pose_before":before_pose,"observer_pose_after":after_pose,
-                "observer_diagnostics_not_biologically_charged":true});
+                "observer_diagnostics_not_biologically_charged":true})
+            };
             let mut bytes = serde_json::to_vec(&row)?;
             bytes.push(b'\n');
             rows_bytes = rows_bytes
@@ -722,15 +833,22 @@ pub fn evaluate_saved_life_retention(
         if !cue_free {
             break "teacher_cue_observed";
         }
-        if !prior_off(runtime.semantic_prior_metrics()) {
-            error = Some("prior delivery observed".into());
+        if !prior_matches(&runtime) {
+            error = Some("prior differs from the declared stage mode".into());
             break "prior_error";
         }
         if after_tick == before_tick {
             // External GPU polling backoff: this is not organism rest or a world tick.
-            std::thread::sleep(std::time::Duration::from_millis(1));
+            std::thread::sleep(Duration::from_millis(1));
+        } else if let Some(started) = iteration_started {
+            // Stage-local wall pacing leaves the ordinary biological cadence
+            // and decision budget intact while an optional provider works.
+            std::thread::sleep(tick_duration.saturating_sub(started.elapsed()));
         }
     };
+    if let Some(stage) = observer {
+        receipt["interval_evidence"] = stage.finish()?;
+    }
     rows_writer.flush()?;
     sync_rows.sync_all()?;
     drop(rows_writer);
@@ -741,7 +859,7 @@ pub fn evaluate_saved_life_retention(
         .is_some_and(|r| r.lifecycle().is_alive());
     let mut base_unchanged =
         alive && runtime.live_foundation_compiler_inputs(id)? == &baseline.handoff.compiler_inputs;
-    let prior_clear = prior_off(runtime.semantic_prior_metrics());
+    let prior_valid = prior_matches(&runtime);
     let unchanged = fs::read(&source)? == original
         && actor_sha == digest(&serde_json::to_vec(&baseline.handoff.actor)?)
         && value_sha == digest(&serde_json::to_vec(&baseline.handoff.value)?);
@@ -761,7 +879,10 @@ pub fn evaluate_saved_life_retention(
     receipt["cue_free"] = serde_json::json!(cue_free);
     receipt["source_unchanged"] = serde_json::json!(unchanged);
     receipt["saved_policy_base_unchanged"] = serde_json::json!(base_unchanged);
-    receipt["prior_remained_off"] = serde_json::json!(prior_clear);
+    receipt["prior_remained_off"] = serde_json::json!(prior_off(runtime.semantic_prior_metrics()));
+    if let Some(backend) = prior_backend {
+        receipt["prior_mode"] = serde_json::json!(backend);
+    }
     receipt["prior_metrics"] = serde_json::to_value(runtime.semantic_prior_metrics())?;
     receipt["sampling_after"] = serde_json::to_value(runtime.foundation_training_sampling_state())?;
     receipt["nourished_meals"] = serde_json::json!(meals);
@@ -770,6 +891,15 @@ pub fn evaluate_saved_life_retention(
     receipt["rows_sha256"] = serde_json::json!(format!("{:x}", rows_hash.finalize()));
     // Release the pre-reserved capacity only for final durable publication.
     drop(final_headroom);
+    let request_digest = if let Some(stage) = receipt.get("stage") {
+        digest(&serde_json::to_vec(&(
+            &request,
+            &stage["recipe"],
+            &receipt["interval_evidence"],
+        ))?)
+    } else {
+        digest(&serde_json::to_vec(&request)?)
+    };
     let endpoint = preserve_endpoint(
         &mut runtime,
         &baseline,
@@ -782,7 +912,7 @@ pub fn evaluate_saved_life_retention(
         source_world_tick,
         request.evaluation_nonce,
         sampling_temperature,
-        &digest(&serde_json::to_vec(&request)?),
+        &request_digest,
         endpoint_seeds,
         request
             .finalization_deadline_unix_seconds
@@ -806,7 +936,7 @@ pub fn evaluate_saved_life_retention(
     receipt["measurement_valid"] = serde_json::json!(
         error.is_none()
             && base_unchanged
-            && prior_clear
+            && prior_valid
             && unchanged
             && cue_free
             && endpoint_preserved
@@ -817,7 +947,7 @@ pub fn evaluate_saved_life_retention(
         "decision_limit" | "world_tick_limit" | "natural_death" | "restore_only"
     ) && error.is_none()
         && base_unchanged
-        && prior_clear;
+        && prior_valid;
     receipt["qualified"] =
         serde_json::json!(qualified(complete, unchanged, cue_free, endpoint_preserved));
     receipt["retention_demonstrated"] = serde_json::json!(

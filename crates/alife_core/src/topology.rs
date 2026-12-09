@@ -1140,7 +1140,10 @@ impl TopologicalMap {
         Ok(contribution)
     }
 
-    pub fn decay_active_state(&mut self, elapsed_ticks: u64) -> Result<(), ScaffoldContractError> {
+    fn decay_active_state_unchecked(
+        &mut self,
+        elapsed_ticks: u64,
+    ) -> Result<(), ScaffoldContractError> {
         let elapsed = elapsed_ticks.min(u64::from(u32::MAX)) as f32;
         let amount = validate_finite(
             self.config.edge_decay_per_tick.raw() * elapsed * ACTIVE_STATE_DECAY_SCALE,
@@ -1153,6 +1156,11 @@ impl TopologicalMap {
         for gap in &mut self.unresolved_gaps {
             gap.decay(amount)?;
         }
+        Ok(())
+    }
+
+    pub fn decay_active_state(&mut self, elapsed_ticks: u64) -> Result<(), ScaffoldContractError> {
+        self.decay_active_state_unchecked(elapsed_ticks)?;
         self.validate_contract()
     }
 
@@ -2044,6 +2052,108 @@ impl TopologySidecar {
 
     pub fn observe_sealed_patch(&mut self, patch: &ExperiencePatch) -> TopologyObservationReceipt {
         self.observe_patch(patch, true)
+    }
+
+    /// Fused bit-exact `observe_sealed_patch` + `advance_lifecycle` avoiding double cloning,
+    /// double patch validation, and double full-map BLAKE3 hashing on every tick.
+    pub fn observe_sealed_patch_and_advance_lifecycle(
+        &mut self,
+        patch: &ExperiencePatch,
+        tick: Tick,
+    ) -> Result<(), ScaffoldContractError> {
+        let sequence = patch.header().sequence_id;
+        let key = match patch.decision().episodic_key() {
+            Some(key) if key.query().organism_id() == self.organism_id => key,
+            _ => {
+                self.observe_sealed_patch(patch);
+                return self.advance_lifecycle(tick);
+            }
+        };
+        if patch.header().organism_id != self.organism_id
+            || patch.header().sensor_profile.identity() != self.profile
+            || self
+                .last_observed_sequence_id
+                .is_some_and(|last| sequence.raw() <= last.raw())
+        {
+            self.observe_sealed_patch(patch);
+            return self.advance_lifecycle(tick);
+        }
+        let key_digest = key.canonical_digest();
+        let observation_bindings = bindings_from_patch(patch)?;
+        let primary_signature = primary_signature(patch);
+        let action_signature = ConceptSignature::Action {
+            family: key.query().action_family(),
+            action_id: patch.decision().selected_action.action_id,
+        };
+        let salience = patch_salience(patch)?;
+        let outcome_tick = patch.outcome().outcome_tick;
+        let mut degradations = Vec::new();
+
+        let primary_concept_id = self.map.ensure_concept(
+            primary_signature,
+            observation_bindings.primary_bindings.clone(),
+            outcome_tick,
+            salience,
+            TopologyDegradationKind::PrimaryBindingTruncated,
+            &mut degradations,
+        )?;
+        let action_concept_id = self.map.ensure_concept(
+            action_signature,
+            observation_bindings.action_bindings,
+            outcome_tick,
+            salience,
+            TopologyDegradationKind::ActionBindingTruncated,
+            &mut degradations,
+        )?;
+        self.map.observe_split_children(
+            primary_concept_id,
+            &observation_bindings.primary_bindings,
+            outcome_tick,
+            salience,
+        )?;
+        let _ = self.map.ensure_edge(
+            primary_concept_id,
+            action_concept_id,
+            EdgeRelationKind::CoOccurs,
+            salience,
+            outcome_tick,
+            &mut degradations,
+        )?;
+        let _ = self.map.push_simplex(
+            vec![primary_concept_id, action_concept_id],
+            patch.outcome().experienced_valence(),
+            patch.outcome().prediction_error,
+            salience,
+            outcome_tick,
+            &mut degradations,
+        )?;
+        let _ = self.map.detect_or_update_gap(
+            primary_concept_id,
+            action_concept_id,
+            patch,
+            salience,
+            outcome_tick,
+            &mut degradations,
+        )?;
+        self.last_observed_sequence_id = Some(sequence);
+        self.last_observed_key_digest = Some(key_digest);
+        self.diagnostics.observations = self.diagnostics.observations.saturating_add(1);
+        self.diagnostics.degradations = self
+            .diagnostics
+            .degradations
+            .saturating_add(u64::try_from(degradations.len()).unwrap_or(u64::MAX));
+
+        // Advance lifecycle in-place (exact same operations as advance_lifecycle)
+        self.map.decay_active_state_unchecked(1)?;
+        if let Some((source_id, split_salience)) = self.map.lifecycle_split_candidate() {
+            let _ = self.map.split_concept(source_id, tick, split_salience);
+        }
+        if let Some((survivor_id, absorbed_id)) = self.map.lifecycle_merge_candidate() {
+            let _ = self.map.merge_concepts(survivor_id, absorbed_id, tick);
+        }
+        // Single canonical digest (replaces 2 full-map digests + 2 full-map clones + 2 validations!)
+        self.diagnostics.canonical_digest = self.map.canonical_digest()?;
+        Ok(())
     }
 
     pub(crate) fn observe_legacy_patch(

@@ -4,6 +4,9 @@ use alife_gpu_backend::{GpuBrainSlot, GpuClosedLoopError};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 pub(super) struct CapturedCpuPreparation {
+    pub forecast_enabled: bool,
+    pub lookahead_enabled: bool,
+    pub alias_evidence: BTreeMap<alife_core::TrackedObjectId, NormalizedScalar>,
     pub approximate_cache:
         Option<std::sync::Arc<super::approximate_cognition::ApproximateCognitionCache>>,
     pub draft: PerceptionFrameDraft,
@@ -83,6 +86,8 @@ fn prepare_cpu_row(job: &CpuPreparationJob<'_>, measure: bool) -> CpuPreparation
     }
     let input = job.input;
     let shared = alife_runtime::canonical_preparation::CanonicalPreparationInput {
+        lookahead_enabled: input.lookahead_enabled,
+        alias_evidence: input.alias_evidence.clone(),
         draft: input.draft.clone(),
         candidate_binding: input.candidate_binding.clone(),
         sequence_id: input.sequence_id,
@@ -119,7 +124,7 @@ fn prepare_cpu_row(job: &CpuPreparationJob<'_>, measure: bool) -> CpuPreparation
             timing: Default::default(),
         };
     };
-    let outcome = alife_runtime::canonical_preparation::prepare_canonical_frame(
+    let outcome = alife_runtime::canonical_preparation::prepare_canonical_game_frame(
         &shared, memory, topology, predictor, measure,
     );
     let mut timing = outcome.timing;
@@ -134,11 +139,12 @@ fn prepare_cpu_row(job: &CpuPreparationJob<'_>, measure: bool) -> CpuPreparation
             .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
         let perception = alife_gpu_backend::GpuPerceptionUpload::try_from_frame(&frame, slot, 0)
             .map_err(upload_error)?;
-        let memory_upload = GpuMemoryContextUpload::try_from_finalized(
+        let memory_upload = GpuMemoryContextUpload::try_from_finalized_with_forecasts(
             &frame,
             &memory_recall,
             perception.frame_binding,
             slot,
+            input.forecast_enabled,
         )
         .map_err(upload_error)?
         .bind_neural_receptor_effects(input.receptor_effects)

@@ -344,23 +344,28 @@ pub(super) fn prepare(world: &mut World) {
                             }
                             Screen::NewWorld => {
                                 panel
-                                    .spawn((Node {
-                                        column_gap: Val::Px(21.),
-                                        align_items: AlignItems::Start,
-                                        ..default()
-                                    }, group()))
+                                    .spawn((
+                                        Node {
+                                            column_gap: Val::Px(21.),
+                                            align_items: AlignItems::Start,
+                                            ..default()
+                                        },
+                                        group(),
+                                    ))
                                     .with_children(|split| {
-                                        split.spawn((column(54.), group())).with_children(|worlds| {
-                                            worlds.spawn(paper::text("Worlds", 20.));
-                                            mount_worlds(
-                                                worlds,
-                                                &mut controls,
-                                                &shelf,
-                                                &settings,
-                                                &plates,
-                                                true,
-                                            );
-                                        });
+                                        split.spawn((column(54.), group())).with_children(
+                                            |worlds| {
+                                                worlds.spawn(paper::text("Worlds", 20.));
+                                                mount_worlds(
+                                                    worlds,
+                                                    &mut controls,
+                                                    &shelf,
+                                                    &settings,
+                                                    &plates,
+                                                    true,
+                                                );
+                                            },
+                                        );
                                         split.spawn((column(45.), group())).with_children(|new| {
                                             mount_new(new, &mut controls, &shelf);
                                         });
@@ -684,15 +689,22 @@ fn mount_worlds(
     inline: bool,
 ) {
     panel
-        .spawn((Node {
-            flex_wrap: FlexWrap::Wrap,
-            row_gap: Val::Px(10.),
-            ..row()
-        }, group()))
+        .spawn((
+            Node {
+                flex_wrap: FlexWrap::Wrap,
+                row_gap: Val::Px(10.),
+                ..row()
+            },
+            group(),
+        ))
         .with_children(|grid| {
             for (index, slot) in shelf.slots.iter().enumerate() {
                 let mut card_label = group();
-                card_label.set_label(format!("Day {}, {} living Hearthlings", slot.day, slot.residents.len()));
+                card_label.set_label(format!(
+                    "Day {}, {} living Hearthlings",
+                    slot.day,
+                    slot.residents.len()
+                ));
                 grid.spawn((
                     Node {
                         width: Val::Percent(if inline { 47. } else { 31.8 }),
@@ -703,7 +715,8 @@ fn mount_worlds(
                         border_radius: BorderRadius::all(Val::Px(8.)),
                         ..default()
                     },
-                    BackgroundColor(paper::WELL), card_label,
+                    BackgroundColor(paper::WELL),
+                    card_label,
                     BorderColor::all(paper::STONE),
                 ))
                 .with_children(|card| {
@@ -1149,7 +1162,8 @@ pub(crate) fn promote_breed(
             (id, Some(digest))
         } else {
             (
-                breed_eligible(runtime, stable).ok_or_else(|| invalid("Individual is ineligible"))?,
+                breed_eligible(runtime, stable)
+                    .ok_or_else(|| invalid("Individual is ineligible"))?,
                 None,
             )
         };
@@ -1163,5 +1177,6 @@ pub(crate) fn promote_breed(
         crate::founder_promotion::promote(runtime, id, &name, &pending, source)?;
         fs::rename(pending, root.join(format!("breed-{token}")))?;
         Ok(())
-    }).map_err(|error| error.to_string())
+    })
+    .map_err(|error| error.to_string())
 }

@@ -230,7 +230,11 @@ impl Fvr05ProductionUxSettings {
         if self.schema != FVR05_PRODUCTION_UX_SCHEMA
             || self.schema_version != FVR05_PRODUCTION_UX_SCHEMA_VERSION
             || !self.simulation_speed.is_finite()
-            || self.preferences.volumes.iter().any(|volume| !(0.0..=1.0).contains(volume))
+            || self
+                .preferences
+                .volumes
+                .iter()
+                .any(|volume| !(0.0..=1.0).contains(volume))
             || !(0.10..=5.0).contains(&self.simulation_speed)
             || self.camera_mode.trim().is_empty()
             || self.source_save_path.trim().is_empty()
@@ -990,15 +994,7 @@ pub fn run_production_voxel_frontend_preflight(
             message: "production population must be nonzero".to_string(),
         });
     }
-    if population > budget.maximum_profile_population {
-        return Err(GameAppShellError::InvalidProductionFrontend {
-            message: format!(
-                "profile {} allows up to {} creatures in FVR01 plumbing, got {population}",
-                launch.profile_id.label(),
-                budget.maximum_profile_population
-            ),
-        });
-    }
+    validate_production_population_budget(launch.profile_id, population)?;
 
     let mut trace = ProductionAppStateTrace::default();
     let graphics_backend = launch.effective_graphics_backend()?;
@@ -1175,6 +1171,22 @@ pub fn validate_production_voxel_save(
     launch: &ProductionVoxelLaunchConfig,
 ) -> Result<ProductionVoxelLaunchSummary, GameAppShellError> {
     run_production_voxel_frontend_dry_run(launch)
+}
+
+pub(crate) fn validate_production_population_budget(
+    profile: ProductionFrontendProfileId,
+    population: u16,
+) -> Result<(), GameAppShellError> {
+    let maximum = profile.budget().maximum_profile_population;
+    if population > maximum {
+        return Err(GameAppShellError::InvalidProductionFrontend {
+            message: format!(
+                "profile {} allows up to {maximum} creatures in FVR01 plumbing, got {population}",
+                profile.label(),
+            ),
+        });
+    }
+    Ok(())
 }
 
 fn validate_exact_canonical_new_game_save(

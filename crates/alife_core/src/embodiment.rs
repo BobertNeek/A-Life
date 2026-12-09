@@ -271,6 +271,62 @@ impl EmbodimentState {
         }
         Ok(())
     }
+
+    /// Rebind the same port contract to a different simulated body. Calibration
+    /// values belong to the new embodiment and are supplied in port order.
+    pub fn bind_simulated_adapter(
+        &mut self,
+        adapter_id: u64,
+        source_tick: Tick,
+        sensor_calibration: Vec<f32>,
+        effector_controllability: Vec<f32>,
+        body_schema: Vec<f32>,
+    ) -> Result<(), ScaffoldContractError> {
+        if adapter_id == 0 || adapter_id == self.adapter_id {
+            return Err(ScaffoldContractError::InvalidId);
+        }
+        self.replace_calibration(
+            source_tick,
+            sensor_calibration,
+            effector_controllability,
+            body_schema,
+        )?;
+        self.adapter_id = adapter_id;
+        Ok(())
+    }
+
+    /// Rebind a simulated body with one unavailable sensor and keep all other
+    /// calibration, including the retained sensor lanes, in port order.
+    pub fn bind_simulated_adapter_without_sensor(
+        &mut self,
+        adapter_id: u64,
+        source_tick: Tick,
+        capability: SensorCapability,
+    ) -> Result<(), ScaffoldContractError> {
+        let index = self
+            .sensors
+            .iter()
+            .position(|port| port.capability == capability)
+            .ok_or(ScaffoldContractError::InvalidId)?;
+        let offset: usize = self.sensors[..index]
+            .iter()
+            .map(|port| usize::from(port.value_lanes))
+            .sum();
+        let width = usize::from(self.sensors[index].value_lanes);
+        let mut candidate = self.clone();
+        candidate.sensors.remove(index);
+        let mut calibration = self.sensor_calibration.clone();
+        calibration.drain(offset..offset + width);
+        candidate.bind_simulated_adapter(
+            adapter_id,
+            source_tick,
+            calibration,
+            self.effector_controllability.clone(),
+            self.proprioceptive_body_schema.clone(),
+        )?;
+        *self = candidate;
+        Ok(())
+    }
 }
 
 impl Validate for EmbodimentState {

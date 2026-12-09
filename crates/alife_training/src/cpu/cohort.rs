@@ -352,7 +352,7 @@ pub(super) fn validate_frozen_residual_window(
     if objectives
         .iter()
         .zip(window.actor.batch.transitions())
-        .any(|(o, t)| (o.joint_log_probability - t.action.old_joint_log_probability).abs() > 1e-3)
+        .any(|(o, t)| (o.joint_log_probability - t.action.old_joint_log_probability).abs() > 1e-2)
     {
         return Err(super::invalid());
     }

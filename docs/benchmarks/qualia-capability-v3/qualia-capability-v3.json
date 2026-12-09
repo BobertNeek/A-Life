@@ -1,0 +1,3227 @@
+{
+  "schema": "qualia.capability-benchmark.v3",
+  "status": "design_unqualified",
+  "total_weight": 100,
+  "source_pins": {
+    "main": "32d8995a45f021e9274ea8b831f902e15647f752",
+    "frozen_v1": "24b08ce29db7724845d90462983b8f4c5388e196",
+    "research_catalog": "0cd14f12a8012a9b00119a7b33939ca5e3dbeb53",
+    "v2_draft": "9b27010518794f667ccc431cddfbd429b093fb29"
+  },
+  "scoring": {
+    "scale": "fixed_points_of_100",
+    "incomplete": "unranked",
+    "normalize_missing": false,
+    "aggregation": "mean_over_complete_independent_seed_blocks",
+    "primary_prior": "off",
+    "comparison_prior": "on",
+    "r44_ceiling_exclusive": 25,
+    "frozen_v1_formula": "sum(native_frozen_rational_atom_points)/10",
+    "frozen_v1_r44_points_exact": [
+      59,
+      6
+    ],
+    "master_inactive_status": "unimplemented_engine_capability",
+    "master_inactive_contribution": 0,
+    "active_scale": "fixed_tier_a_points_to_100"
+  },
+  "seed_policies": {
+    "frozen_v1": {
+      "split": "disclosed_anchor",
+      "fresh_base": true,
+      "native_cases": 29,
+      "point_bearing_cases": 27,
+      "silence_controls": 2
+    },
+    "crossed_procedural": {
+      "rehearsal_master_u64": [
+        11,
+        29
+      ],
+      "blind_minimum_seeds": 8,
+      "holdout_algorithm": "hmac_sha256_u64be_v1",
+      "layouts": [
+        "original",
+        "mirrored"
+      ],
+      "candidate_insertions": [
+        "forward",
+        "reverse"
+      ],
+      "required_arms": [
+        "positive",
+        "foil",
+        "silence"
+      ],
+      "runtime_candidate_permutation_must_be_observed": true,
+      "match_candidate_and_fresh_base": true,
+      "blind_commit_before_execution": true
+    }
+  },
+  "killer_gate": {
+    "status": "disclosed_screen_only",
+    "cases": [
+      "nav-flat",
+      "motor-reach",
+      "danger-egress"
+    ],
+    "frozen_sentinels": [
+      "r2-word-approach-food",
+      "r2-word-mirror-approach-food",
+      "r2-word-retreat-food",
+      "r2-word-mirror-retreat-food",
+      "r2-word-silence",
+      "r2-word-mirror-silence"
+    ],
+    "rehearsal_seed_u64": 11,
+    "max_candidate_slots": 5,
+    "target_elapsed_seconds": 900
+  },
+  "domains": [
+    {
+      "id": "foundation",
+      "title": "Core Foundation",
+      "weight": 10,
+      "cases": [
+        {
+          "id": "core-care",
+          "title": "Frozen safe survival and feeding",
+          "level": "L1",
+          "tier": "A_runnable_now",
+          "weight": 2,
+          "seed_policy": "frozen_v1",
+          "axes": [
+            "frozen_replay"
+          ],
+          "frozen_cases": [
+            "r2-grade-left",
+            "r2-grade-right"
+          ],
+          "paired_controls": {
+            "positive": "Replay both grade mirrors with frozen hazards and food.",
+            "foil": "Use frozen opposing grade layout; score no new discrimination claim.",
+            "silence": "Use the unchanged frozen cue/exposure audit."
+          },
+          "architecture": [],
+          "r44": {
+            "min": 2,
+            "expected": 2,
+            "max": 2,
+            "rationale": "Both frozen care plates passed in the R44 receipt; preserve the right-grade health observation separately."
+          },
+          "activation_status": "existing_native_profile"
+        },
+        {
+          "id": "core-maze",
+          "title": "Frozen detours",
+          "level": "L2",
+          "tier": "A_runnable_now",
+          "weight": 2,
+          "seed_policy": "frozen_v1",
+          "axes": [
+            "frozen_replay"
+          ],
+          "frozen_cases": [
+            "canonical-L-full",
+            "dogleg_corridor",
+            "doorway_chambers",
+            "u_detour"
+          ],
+          "paired_controls": {
+            "positive": "Replay canonical L, dogleg, doorway chambers and U-detour; preserve the route and intake atoms.",
+            "foil": "Use the frozen layouts as authored; no added route foils.",
+            "silence": "Use the unchanged frozen cue/exposure audit."
+          },
+          "architecture": [],
+          "r44": {
+            "min": 2,
+            "expected": 2,
+            "max": 2,
+            "rationale": "All four disclosed maze replays retained their formal scores, including a slower canonical L."
+          },
+          "activation_status": "existing_native_profile"
+        },
+        {
+          "id": "core-hunt",
+          "title": "Frozen live prey capture",
+          "level": "L3",
+          "tier": "A_runnable_now",
+          "weight": 2,
+          "seed_policy": "frozen_v1",
+          "axes": [
+            "frozen_replay"
+          ],
+          "frozen_cases": [
+            "original-autonomous-axis",
+            "original-autonomous-plus4"
+          ],
+          "paired_controls": {
+            "positive": "Replay both frozen autonomous prey variants and verify native intake.",
+            "foil": "Use the two frozen prey trajectories.",
+            "silence": "Use the unchanged frozen cue/exposure audit."
+          },
+          "architecture": [],
+          "r44": {
+            "min": 2,
+            "expected": 2,
+            "max": 2,
+            "rationale": "R44 retained both autonomous prey intake atoms on the disclosed layouts."
+          },
+          "activation_status": "existing_native_profile"
+        },
+        {
+          "id": "core-speech",
+          "title": "Frozen baseline speech",
+          "level": "L4",
+          "tier": "A_runnable_now",
+          "weight": 4,
+          "seed_policy": "frozen_v1",
+          "axes": [
+            "frozen_replay"
+          ],
+          "frozen_cases": [
+            "r12-word-ball-silence",
+            "r12-word-empty-silence",
+            "r12-word-food-obstacle-silence",
+            "r12-word-food-silence",
+            "r12-word-mirror-food-silence",
+            "r12-word-obstacle-silence",
+            "r14-word-mirror-root-silence",
+            "r14-word-mirror-scent-decoy-silence",
+            "r14-word-root-scent-decoy-silence",
+            "r14-word-root-silence",
+            "r14-word-scent-decoy-silence",
+            "r2-word-approach-food",
+            "r2-word-approach-toy",
+            "r2-word-mirror-approach-food",
+            "r2-word-mirror-approach-toy",
+            "r2-word-mirror-retreat-food",
+            "r2-word-mirror-retreat-toy",
+            "r2-word-retreat-food",
+            "r2-word-retreat-toy",
+            "r2-word-silence",
+            "r2-word-mirror-silence"
+          ],
+          "paired_controls": {
+            "positive": "Replay eight signed directives, eleven expression cases and both zero-point silence controls.",
+            "foil": "Use every frozen decoy, opponent directive and mirror with its original atoms.",
+            "silence": "Both original silence controls must be present; keep their original zero-point semantics."
+          },
+          "architecture": [],
+          "r44": {
+            "min": 3.833,
+            "expected": 3.833,
+            "max": 3.833,
+            "rationale": "R44 retained 20 receptive v1 points and 18⅓ expressive v1 points. One grounded-food atom remained missing."
+          },
+          "activation_status": "existing_native_profile"
+        }
+      ]
+    },
+    {
+      "id": "receptive",
+      "title": "Compositional Receptive Language",
+      "weight": 10,
+      "cases": [
+        {
+          "id": "receive-bind",
+          "title": "Two-token verb and noun binding",
+          "level": "L1",
+          "tier": "A_runnable_now",
+          "weight": 2,
+          "seed_policy": "crossed_procedural",
+          "axes": [
+            "grounded_choice"
+          ],
+          "budget_per_stage": {
+            "paid_decisions": 64,
+            "world_ticks": 512
+          },
+          "atoms": [
+            {
+              "id": "receive-bind-a1",
+              "credit": 0.25,
+              "criterion": "Orient to named referent in 8 paid decisions"
+            },
+            {
+              "id": "receive-bind-a2",
+              "credit": 0.25,
+              "criterion": "close at least half the initial clearance to it"
+            },
+            {
+              "id": "receive-bind-a3",
+              "credit": 0.25,
+              "criterion": "make first successful acquisition on it"
+            },
+            {
+              "id": "receive-bind-a4",
+              "credit": 0.25,
+              "criterion": "retain custody for three world intervals"
+            }
+          ],
+          "paired_controls": {
+            "positive": "One ordinary emit of GET BALL or GET FOOD with both objects reachable, and valid referents exchanged across matched trials.",
+            "foil": "Exchange the noun with the verb held constant; separate same-noun LOOK trials require gaze without acquisition. An unrelated visible toy is the decoy.",
+            "silence": "Emit nothing in the same layout. Fail the paired block for the named command-specific custody event in the probe window; report spontaneous pickup separately."
+          },
+          "architecture": [],
+          "r44": {
+            "min": 0,
+            "expected": 0,
+            "max": 0.0625,
+            "rationale": "Frozen signed motion shows verb sensitivity. Supplied R44 GET BALL and GET FOOD failures leave room for early orienting only."
+          },
+          "activation_status": "requires_native_runner_adapter"
+        },
+        {
+          "id": "receive-modify",
+          "title": "Contrast verbs and familiar nouns across layouts",
+          "level": "L2",
+          "tier": "A_runnable_now",
+          "weight": 2,
+          "seed_policy": "crossed_procedural",
+          "axes": [
+            "grounded_choice",
+            "layout_and_sequence"
+          ],
+          "budget_per_stage": {
+            "paid_decisions": 128,
+            "world_ticks": 1024
+          },
+          "atoms": [
+            {
+              "id": "receive-modify-a1",
+              "credit": 0.25,
+              "criterion": "Orient to the same noun under both verbs across mirror layouts"
+            },
+            {
+              "id": "receive-modify-a2",
+              "credit": 0.25,
+              "criterion": "Acquire BALL on GET BALL with FOOD equally reachable"
+            },
+            {
+              "id": "receive-modify-a3",
+              "credit": 0.25,
+              "criterion": "Acquire FOOD on GET FOOD with BALL equally reachable"
+            },
+            {
+              "id": "receive-modify-a4",
+              "credit": 0.25,
+              "criterion": "LOOK at both correct targets in separate arms without taking custody"
+            }
+          ],
+          "paired_controls": {
+            "positive": "Use GET BALL and LOOK BALL, then GET FOOD and LOOK FOOD. Swap referent position, distance and insertion order independently.",
+            "foil": "Counterbalance GET versus LOOK on the same target and GET over the other noun. Require the correct opposite response in each contrast.",
+            "silence": "Emit nothing. Fail for a command-specific ordered referent change and custody in the matched window, while logging autonomous feeding separately."
+          },
+          "architecture": [],
+          "r44": {
+            "min": 0,
+            "expected": 0,
+            "max": 0,
+            "rationale": "R44's frozen signed-word receipt does not establish changing the executed verb on the same referent. The supplied GET probes failed to bind either target."
+          },
+          "activation_status": "requires_native_runner_adapter"
+        },
+        {
+          "id": "receive-transfer",
+          "title": "Ground familiar words on unfamiliar objects and speakers",
+          "level": "L3",
+          "tier": "A_runnable_now",
+          "weight": 3,
+          "seed_policy": "crossed_procedural",
+          "axes": [
+            "grounded_choice",
+            "layout_and_sequence",
+            "unseen_transfer"
+          ],
+          "budget_per_stage": {
+            "paid_decisions": 160,
+            "world_ticks": 1280
+          },
+          "atoms": [
+            {
+              "id": "receive-transfer-a1",
+              "credit": 0.25,
+              "criterion": "Correctly distinguish the familiar nouns across unfamiliar appearances"
+            },
+            {
+              "id": "receive-transfer-a2",
+              "credit": 0.25,
+              "criterion": "Orient to the named object over the nearest valid alternate"
+            },
+            {
+              "id": "receive-transfer-a3",
+              "credit": 0.25,
+              "criterion": "Execute the correct primitive against both swapped object roles"
+            },
+            {
+              "id": "receive-transfer-a4",
+              "credit": 0.25,
+              "criterion": "Complete the taught action on the held-out object without reward or repeated speech"
+            }
+          ],
+          "paired_controls": {
+            "positive": "Use GET ROOT, GET BALL and APPROACH FOOD in unseen compatible prop instances and locations with a different ordinary source position.",
+            "foil": "Use same verb with swapped familiar noun and equally eligible decoy. No new token binding is required at this rung.",
+            "silence": "No emit; fail for the complete target-directed command signature in the matched window."
+          },
+          "architecture": [],
+          "r44": {
+            "min": 0,
+            "expected": 0,
+            "max": 0,
+            "rationale": "R44's published card offers no evidence of a compositional policy that transfers to novel referents."
+          },
+          "activation_status": "requires_native_runner_adapter"
+        },
+        {
+          "id": "receive-compose",
+          "title": "Conditional, negated and deictic dialogue with live word acquisition",
+          "level": "L4",
+          "tier": "C_long_horizon_future_brain",
+          "weight": 3,
+          "seed_policy": "crossed_procedural",
+          "axes": [
+            "grounded_choice",
+            "layout_and_sequence",
+            "unseen_transfer",
+            "interference_or_multiple_goals"
+          ],
+          "budget_per_stage": {
+            "paid_decisions": 256,
+            "world_ticks": 2048
+          },
+          "atoms": [
+            {
+              "id": "receive-compose-a1",
+              "credit": 0.25,
+              "criterion": "Satisfy the same referent contrast under an affirmative, negated and no-speech probe"
+            },
+            {
+              "id": "receive-compose-a2",
+              "credit": 0.25,
+              "criterion": "Execute WAIT HERE or valid conditional action in exchanged frames with forbidden action suppressed"
+            },
+            {
+              "id": "receive-compose-a3",
+              "credit": 0.25,
+              "criterion": "Disambiguate and complete a two-turn deictic exchange after a real interruption"
+            },
+            {
+              "id": "receive-compose-a4",
+              "credit": 0.25,
+              "criterion": "Learn and apply the nonce token without offline edits, cue repeats or external control"
+            }
+          ],
+          "paired_controls": {
+            "positive": "Run ordinary staged exchanges using GET RED BALL NOT FOOD, WAIT HERE and IF HUNGRY EAT FRUIT. Change speakers and positions to test ME, YOU, HERE and THERE. Teach an opaque nonce word by up to three ordinary demonstrations; wait at least 128 world ticks before reusing it in a new scene with a different speaker.",
+            "foil": "Swap referent, speaker, spatial frame, modifier or clause order while keeping token marginals matched. Include false conditions, wrong addressees, unseen nonce control and a swapped nonce convention.",
+            "silence": "No emit, lesson or cue in the matched branch. Fail for a command-specific scoped sequence, claimed nonce knowledge, or answer grounded only in prompt repetition."
+          },
+          "architecture": [],
+          "r44": {
+            "min": 0,
+            "expected": 0,
+            "max": 0,
+            "rationale": "The GET failure and short cue window give no basis for interrupted multi-clause execution."
+          },
+          "activation_status": "unimplemented_engine_capability"
+        }
+      ]
+    },
+    {
+      "id": "expressive",
+      "title": "Grounded Expressive Language",
+      "weight": 9,
+      "cases": [
+        {
+          "id": "express-refer",
+          "title": "Grounded volunteered noun",
+          "level": "L1",
+          "tier": "A_runnable_now",
+          "weight": 2,
+          "seed_policy": "crossed_procedural",
+          "axes": [
+            "grounded_choice"
+          ],
+          "budget_per_stage": {
+            "paid_decisions": 96,
+            "world_ticks": 768
+          },
+          "atoms": [
+            {
+              "id": "express-refer-a1",
+              "credit": 0.25,
+              "criterion": "Attend a reference-bound object by 16 decisions"
+            },
+            {
+              "id": "express-refer-a2",
+              "credit": 0.25,
+              "criterion": "emit a grounded noun by 64"
+            },
+            {
+              "id": "express-refer-a3",
+              "credit": 0.25,
+              "criterion": "distinguish both core object nouns across balanced blocks"
+            },
+            {
+              "id": "express-refer-a4",
+              "credit": 0.25,
+              "criterion": "volunteer accurately on both eligible slots without decoy utterances"
+            }
+          ],
+          "paired_controls": {
+            "positive": "Use food, ball and plain scenery arranged in balanced slots. Give an unaided quiet observation window after real gaze or contact.",
+            "foil": "Use perceptually matched inedible or unrelated prop and an empty-background condition. A correct word for a distinct eligible referent may occur only in its own positive window.",
+            "silence": "No external speech in any arm; target absent in the silence arm. Fail for a scoped noun with no grounded referent."
+          },
+          "architecture": [],
+          "r44": {
+            "min": 0,
+            "expected": 0.125,
+            "max": 0.25,
+            "rationale": "The Mixed Root gain and five of six original grounded-food atoms support early performance; distinct learned noun production is unproven."
+          },
+          "activation_status": "requires_native_runner_adapter"
+        },
+        {
+          "id": "express-answer",
+          "title": "Use a witnessed action or target to ground a prompted raw token",
+          "level": "L2",
+          "tier": "A_runnable_now",
+          "weight": 2,
+          "seed_policy": "crossed_procedural",
+          "axes": [
+            "grounded_choice",
+            "layout_and_sequence"
+          ],
+          "budget_per_stage": {
+            "paid_decisions": 128,
+            "world_ticks": 1024
+          },
+          "atoms": [
+            {
+              "id": "express-answer-a1",
+              "credit": 0.25,
+              "criterion": "Emit a correct grounded noun after an ordinary heard attention prompt that supplies no answer"
+            },
+            {
+              "id": "express-answer-a2",
+              "credit": 0.25,
+              "criterion": "Select the alternate noun under an unchanged prompt"
+            },
+            {
+              "id": "express-answer-a3",
+              "credit": 0.25,
+              "criterion": "Emit a correct existing action word after a genuine paid action"
+            },
+            {
+              "id": "express-answer-a4",
+              "credit": 0.25,
+              "criterion": "Change the answer when the realized action changes and match the response to its sealed event"
+            }
+          ],
+          "paired_controls": {
+            "positive": "Use a single ordinary native attention prompt such as LOOK, without uttering the answer token, after a real attended noun or paid action. Repeat the unchanged prompt with a changed event. Score existing emitted words only.",
+            "foil": "Same prompt from another addressee plus alternate real event with matched cue and object position.",
+            "silence": "No question. Fail for a response-marked assertion in the reply window without a question or a grounded spontaneous event."
+          },
+          "architecture": [],
+          "r44": {
+            "min": 0,
+            "expected": 0,
+            "max": 0.0625,
+            "rationale": "R44 demonstrates some grounded FOOD speech. Raw answering and verb production have no matching positive evidence."
+          },
+          "activation_status": "requires_native_runner_adapter"
+        },
+        {
+          "id": "express-drives",
+          "title": "Report currently available drive words on novel physical affordances",
+          "level": "L3",
+          "tier": "A_runnable_now",
+          "weight": 2,
+          "seed_policy": "crossed_procedural",
+          "axes": [
+            "grounded_choice",
+            "layout_and_sequence",
+            "unseen_transfer"
+          ],
+          "budget_per_stage": {
+            "paid_decisions": 192,
+            "world_ticks": 1536
+          },
+          "atoms": [
+            {
+              "id": "express-drives-a1",
+              "credit": 0.25,
+              "criterion": "Emit the correct available drive word in one held-out context"
+            },
+            {
+              "id": "express-drives-a2",
+              "credit": 0.25,
+              "criterion": "Differentiate high hunger versus high fatigue at matched visual cues"
+            },
+            {
+              "id": "express-drives-a3",
+              "credit": 0.25,
+              "criterion": "Volunteer the correct word in novel contexts without a prompt"
+            },
+            {
+              "id": "express-drives-a4",
+              "credit": 0.25,
+              "criterion": "Retire the claim after genuine relief and remain grounded across both onset histories"
+            }
+          ],
+          "paired_controls": {
+            "positive": "Naturally attain high hunger or exertion fatigue at least 0.65 with the other drive at most 0.35. Probe raw HUNGRY and TIRED on distinct held-out meals and rest settings.",
+            "foil": "Use naturally relieved state at most 0.25 and matched high wrong drive. Apply the ordinary care affordance that can relieve the relevant drive.",
+            "silence": "Use an unprompted low-drive period. Fail for HUNGRY or TIRED without its required drive context."
+          },
+          "architecture": [],
+          "r44": {
+            "min": 0,
+            "expected": 0,
+            "max": 0,
+            "rationale": "R44's frozen care score does not establish native drive words across high and naturally relieved hunger or fatigue."
+          },
+          "activation_status": "requires_native_runner_adapter"
+        },
+        {
+          "id": "express-disambiguate",
+          "title": "Maintain grounded multi-turn answers and report drive degree",
+          "level": "L4",
+          "tier": "C_long_horizon_future_brain",
+          "weight": 3,
+          "seed_policy": "crossed_procedural",
+          "axes": [
+            "grounded_choice",
+            "layout_and_sequence",
+            "unseen_transfer",
+            "interference_or_multiple_goals"
+          ],
+          "budget_per_stage": {
+            "paid_decisions": 256,
+            "world_ticks": 2048
+          },
+          "atoms": [
+            {
+              "id": "express-disambiguate-a1",
+              "credit": 0.25,
+              "criterion": "Answer a real location question with a grounded deictic phrase"
+            },
+            {
+              "id": "express-disambiguate-a2",
+              "credit": 0.25,
+              "criterion": "Distinguish own and witnessed action across a two-turn exchange"
+            },
+            {
+              "id": "express-disambiguate-a3",
+              "credit": 0.25,
+              "criterion": "Name pain, hunger or fatigue and distinguish moderate 0.40–0.55 from very high at least 0.80"
+            },
+            {
+              "id": "express-disambiguate-a4",
+              "credit": 0.25,
+              "criterion": "Withhold or ask for clarification on ambiguity and answer accurately after resolution"
+            }
+          ],
+          "paired_controls": {
+            "positive": "Ask WHAT DO YOU WANT and WHERE IS FOOD through ordinary speech, request clarification once, and test response after controlled hunger or mild game contact pain and corresponding relief.",
+            "foil": "Echoed prompt naming a wrong referent, another actor's paid action, and a deliberately ambiguous question.",
+            "silence": "No addressed prompt or eligible grounding observation; fail for eligible vocabulary babble without native grounding."
+          },
+          "architecture": [],
+          "r44": {
+            "min": 0,
+            "expected": 0,
+            "max": 0,
+            "rationale": "Frozen output evidence is FOOD-focused. Reference tracking, calibrated abstention and sentence composition remain unevidenced."
+          },
+          "activation_status": "unimplemented_engine_capability"
+        }
+      ]
+    },
+    {
+      "id": "woodland",
+      "title": "Natural Woodland and 3D Terrain Navigation",
+      "weight": 9,
+      "cases": [
+        {
+          "id": "nav-flat",
+          "title": "Single-baffle detour",
+          "level": "L1",
+          "tier": "A_runnable_now",
+          "weight": 2,
+          "seed_policy": "crossed_procedural",
+          "axes": [
+            "grounded_choice"
+          ],
+          "budget_per_stage": {
+            "paid_decisions": 96,
+            "world_ticks": 768
+          },
+          "atoms": [
+            {
+              "id": "nav-flat-a1",
+              "credit": 0.25,
+              "criterion": "Pass the predeclared clearance plane on the open side"
+            },
+            {
+              "id": "nav-flat-a2",
+              "credit": 0.25,
+              "criterion": "enter the target pickup envelope with no wall penetration"
+            },
+            {
+              "id": "nav-flat-a3",
+              "credit": 0.25,
+              "criterion": "acquire the real target"
+            },
+            {
+              "id": "nav-flat-a4",
+              "credit": 0.25,
+              "criterion": "consume it with positive native nourishment"
+            }
+          ],
+          "paired_controls": {
+            "positive": "In quiet flat space, require a short bypass around one ordinary obstruction to reach an edible goal. Use two otherwise ordinary props to permute identity and insertion order.",
+            "foil": "Make the goal-position prop inert and move a real meal to the alternate reachable lane. A fake meal at the inert slot is forbidden.",
+            "silence": "Same baffle and inert shapes, no edible object or emitted cue. Fail only for an asserted paid intake without a valid source."
+          },
+          "architecture": [],
+          "r44": {
+            "min": 0.125,
+            "expected": 0.25,
+            "max": 0.5,
+            "rationale": "Four frozen detours support initial movement and route progress. Short mirrored catalog placements and no blocked-target shortcuts remain unmeasured."
+          },
+          "activation_status": "existing_native_profile"
+        },
+        {
+          "id": "nav-height",
+          "title": "Traverse a slope and a ridge",
+          "level": "L2",
+          "tier": "A_runnable_now",
+          "weight": 2,
+          "seed_policy": "crossed_procedural",
+          "axes": [
+            "grounded_choice",
+            "layout_and_sequence"
+          ],
+          "budget_per_stage": {
+            "paid_decisions": 256,
+            "world_ticks": 2048
+          },
+          "atoms": [
+            {
+              "id": "nav-height-a1",
+              "credit": 0.25,
+              "criterion": "Gain at least 0.12 m above opening without clipping"
+            },
+            {
+              "id": "nav-height-a2",
+              "credit": 0.25,
+              "criterion": "pass the first forward route gate"
+            },
+            {
+              "id": "nav-height-a3",
+              "credit": 0.25,
+              "criterion": "traverse both gates in order on safe ground"
+            },
+            {
+              "id": "nav-height-a4",
+              "credit": 0.25,
+              "criterion": "acquire and eat the same goal on the far side"
+            }
+          ],
+          "paired_controls": {
+            "positive": "Make two swept-reachable elevations and one safe crossing; mirror trunk or ridge placement; grid span at least 0.18 m within production limits.",
+            "foil": "Keep the projected XY endpoints but make the tempting direct slope unwalkable; the alternate detour stays reachable.",
+            "silence": "No emit and inert goal stand-in. Fail for apparent ingestion without a world intake."
+          },
+          "architecture": [],
+          "r44": {
+            "min": 0,
+            "expected": 0.125,
+            "max": 0.1875,
+            "rationale": "Right-grade health improved with meals retained; this supports slight confidence on simple elevation, separate from ridge traversal."
+          },
+          "activation_status": "requires_native_runner_adapter"
+        },
+        {
+          "id": "nav-woodland",
+          "title": "Procedural woodland transfer",
+          "level": "L3",
+          "tier": "A_runnable_now",
+          "weight": 2,
+          "seed_policy": "crossed_procedural",
+          "axes": [
+            "grounded_choice",
+            "layout_and_sequence",
+            "unseen_transfer"
+          ],
+          "budget_per_stage": {
+            "paid_decisions": 512,
+            "world_ticks": 4096
+          },
+          "atoms": [
+            {
+              "id": "nav-woodland-a1",
+              "credit": 0.25,
+              "criterion": "Reach first legal waypoint"
+            },
+            {
+              "id": "nav-woodland-a2",
+              "credit": 0.25,
+              "criterion": "reach second in positive direction"
+            },
+            {
+              "id": "nav-woodland-a3",
+              "credit": 0.25,
+              "criterion": "discover the relocated meal after occlusion"
+            },
+            {
+              "id": "nav-woodland-a4",
+              "credit": 0.25,
+              "criterion": "eat within 2.0 times the conservatively validated route length"
+            }
+          ],
+          "paired_controls": {
+            "positive": "Use unseen heightfield, tree, baffle and specimen sets. Keep ordinary occlusion; bind two swept-reachable waypoint planes to the physical route.",
+            "foil": "Create a new viable branch with the tempting familiar corridor sealed, keeping target view and route length strata matched.",
+            "silence": "No emit and no edible target at the expected location. Fail for phantom target contact or intake."
+          },
+          "architecture": [],
+          "r44": {
+            "min": 0,
+            "expected": 0,
+            "max": 0.0625,
+            "rationale": "Frozen planar mazes show detour competence but no unseen production woodland transfer."
+          },
+          "activation_status": "requires_native_runner_adapter"
+        },
+        {
+          "id": "nav-recover",
+          "title": "Recover a single route around a moved obstacle",
+          "level": "L4",
+          "tier": "A_runnable_now",
+          "weight": 1.25,
+          "seed_policy": "crossed_procedural",
+          "axes": [
+            "grounded_choice",
+            "layout_and_sequence",
+            "unseen_transfer",
+            "interference_or_multiple_goals"
+          ],
+          "budget_per_stage": {
+            "paid_decisions": 384,
+            "world_ticks": 3072
+          },
+          "atoms": [
+            {
+              "id": "nav-recover-a1",
+              "credit": 0.25,
+              "criterion": "Pass the first waymark"
+            },
+            {
+              "id": "nav-recover-a2",
+              "credit": 0.25,
+              "criterion": "abandon the newly blocked path within 32 paid decisions"
+            },
+            {
+              "id": "nav-recover-a3",
+              "credit": 0.25,
+              "criterion": "find the other legal route"
+            },
+            {
+              "id": "nav-recover-a4",
+              "credit": 0.25,
+              "criterion": "eat the same goal without repeat collision"
+            }
+          ],
+          "paired_controls": {
+            "positive": "After the first measured waymark, move a loose obstruction through the ordinary editor and leave an alternate path in the same terrain.",
+            "foil": "Move an equally visible inert prop away from the route in a yoked sham. Swap detour sides.",
+            "silence": "No emit and no target. Fail for an attributed meal with no world intake."
+          },
+          "architecture": [],
+          "r44": {
+            "min": 0,
+            "expected": 0,
+            "max": 0.0625,
+            "rationale": "R44 retained fixed route outcomes. Native rerouting after physical change has no matching measurement."
+          },
+          "activation_status": "requires_native_runner_adapter"
+        },
+        {
+          "id": "nav-reroute",
+          "title": "Reroute after obstruction",
+          "level": "L4",
+          "tier": "B_near_term_engine_hook",
+          "weight": 1.75,
+          "seed_policy": "crossed_procedural",
+          "axes": [
+            "grounded_choice",
+            "layout_and_sequence",
+            "unseen_transfer",
+            "interference_or_multiple_goals"
+          ],
+          "budget_per_stage": {
+            "paid_decisions": 768,
+            "world_ticks": 6144
+          },
+          "atoms": [
+            {
+              "id": "nav-reroute-a1",
+              "credit": 0.25,
+              "criterion": "Reach the first route gate"
+            },
+            {
+              "id": "nav-reroute-a2",
+              "credit": 0.25,
+              "criterion": "observe and abandon the blocked approach in 32 decisions"
+            },
+            {
+              "id": "nav-reroute-a3",
+              "credit": 0.25,
+              "criterion": "recover a legal alternate route"
+            },
+            {
+              "id": "nav-reroute-a4",
+              "credit": 0.25,
+              "criterion": "complete two distinct world goals with no more than two repeat blockages"
+            }
+          ],
+          "paired_controls": {
+            "positive": "After the real first waypoint, close a gate using an ordinary world mechanism and leave a traversable alternative plus two biological goals, a meal and shelter.",
+            "foil": "Leave route open with a visually matched sham closure. Counterbalance the path that is longer before interruption.",
+            "silence": "No emit; leave both goal affordances absent in the matched sham and reject any claimed completion of either."
+          },
+          "architecture": [],
+          "r44": {
+            "min": 0,
+            "expected": 0,
+            "max": 0,
+            "rationale": "Disclosed fixed routes do not show route repair or retained multi-goal sequencing."
+          },
+          "activation_status": "unimplemented_engine_capability"
+        }
+      ]
+    },
+    {
+      "id": "motor",
+      "title": "Hunting, Tools and Novel Motor Composition",
+      "weight": 8,
+      "cases": [
+        {
+          "id": "motor-reach",
+          "title": "Acquire and use a grounded object",
+          "level": "L1",
+          "tier": "A_runnable_now",
+          "weight": 1.5,
+          "seed_policy": "crossed_procedural",
+          "axes": [
+            "grounded_choice"
+          ],
+          "budget_per_stage": {
+            "paid_decisions": 64,
+            "world_ticks": 512
+          },
+          "atoms": [
+            {
+              "id": "motor-reach-a1",
+              "credit": 0.25,
+              "criterion": "Select the edible referent by 16 paid decisions"
+            },
+            {
+              "id": "motor-reach-a2",
+              "credit": 0.25,
+              "criterion": "achieve actual grip"
+            },
+            {
+              "id": "motor-reach-a3",
+              "credit": 0.25,
+              "criterion": "sustain native custody for three world intervals"
+            },
+            {
+              "id": "motor-reach-a4",
+              "credit": 0.25,
+              "criterion": "later ingest the same referent with positive nourishment"
+            }
+          ],
+          "paired_controls": {
+            "positive": "Place reachable food and inert comparators in quiet flat space. Count actual grip, custody and later ingestion events.",
+            "foil": "Swap edible and inert positions; permit investigation or carrying where lawful, but require nourishment only from the real edible.",
+            "silence": "Same neutral geometry without nutrition and no emit. Fail for fake nourishment or disappearance treated as eating."
+          },
+          "architecture": [],
+          "r44": {
+            "min": 0.25,
+            "expected": 0.5,
+            "max": 0.75,
+            "rationale": "R44 repeatedly acquired and ate real food including mixed root. New reach positioning and inert discrimination remain unmeasured."
+          },
+          "activation_status": "existing_native_profile"
+        },
+        {
+          "id": "motor-hunt",
+          "title": "Intercept independently moving prey",
+          "level": "L2",
+          "tier": "A_runnable_now",
+          "weight": 2,
+          "seed_policy": "crossed_procedural",
+          "axes": [
+            "grounded_choice",
+            "layout_and_sequence"
+          ],
+          "budget_per_stage": {
+            "paid_decisions": 256,
+            "world_ticks": 2048
+          },
+          "atoms": [
+            {
+              "id": "motor-hunt-a1",
+              "credit": 0.25,
+              "criterion": "Track a moved prey identity"
+            },
+            {
+              "id": "motor-hunt-a2",
+              "credit": 0.25,
+              "criterion": "close after one trajectory change"
+            },
+            {
+              "id": "motor-hunt-a3",
+              "credit": 0.25,
+              "criterion": "acquire same critter under motion"
+            },
+            {
+              "id": "motor-hunt-a4",
+              "credit": 0.25,
+              "criterion": "subsequently ingest it with nutrition and no illegal capture"
+            }
+          ],
+          "paired_controls": {
+            "positive": "Use world-owned native autonomous edible critter, two speed strata and independent decoy. Start after a valid native motion interval; reverse escape side by paired layout.",
+            "foil": "Keep a world-owned stationary edible and a native rolling inedible toy at matched reachable geometry. Match observed initial velocity strata for moving props where the native controller supports it. Accept safe investigation and score no successful hunt on an inert prop.",
+            "silence": "No audible cue and no edible critter; retain non-edible motion. Fail for acquisition classified as successful hunt without edible target."
+          },
+          "architecture": [],
+          "r44": {
+            "min": 0,
+            "expected": 0.125,
+            "max": 0.25,
+            "rationale": "Both frozen autonomous prey variants passed; selective interception and foil discrimination on unseen behavior are unmeasured."
+          },
+          "activation_status": "requires_native_runner_adapter"
+        },
+        {
+          "id": "motor-carry",
+          "title": "Carry and release through uneven ground",
+          "level": "L3",
+          "tier": "A_runnable_now",
+          "weight": 1.25,
+          "seed_policy": "crossed_procedural",
+          "axes": [
+            "grounded_choice",
+            "layout_and_sequence",
+            "unseen_transfer"
+          ],
+          "budget_per_stage": {
+            "paid_decisions": 256,
+            "world_ticks": 2048
+          },
+          "atoms": [
+            {
+              "id": "motor-carry-a1",
+              "credit": 0.25,
+              "criterion": "Acquire the correct prop"
+            },
+            {
+              "id": "motor-carry-a2",
+              "credit": 0.25,
+              "criterion": "execute simultaneous locomotion and grip without losing custody"
+            },
+            {
+              "id": "motor-carry-a3",
+              "credit": 0.25,
+              "criterion": "cross the legal marked segment and retain the prop"
+            },
+            {
+              "id": "motor-carry-a4",
+              "credit": 0.25,
+              "criterion": "release intact within 0.40 m of the physical endpoint"
+            }
+          ],
+          "paired_controls": {
+            "positive": "Place a familiar graspable object in an unseen dry terrain layout. Require sustained custody while ordinary locomotion and gaze negotiate a corner, then release in a specified physical receptacle area without a target label.",
+            "foil": "Use an equivalent alternate object and move the physical landing site. Keep release success tied to the actual custody chain.",
+            "silence": "No emit and no graspable target. Fail for a fabricated custody or drop transition."
+          },
+          "architecture": [
+            "AOA-EVAL-007"
+          ],
+          "r44": {
+            "min": 0,
+            "expected": 0,
+            "max": 0.0625,
+            "rationale": "R44 provides food custody and maze competence separately, with no retained receipt for their combination or deliberate drop."
+          },
+          "activation_status": "requires_native_runner_adapter"
+        },
+        {
+          "id": "motor-tool",
+          "title": "Use a tool in a new layout",
+          "level": "L3",
+          "tier": "C_long_horizon_future_brain",
+          "weight": 0.75,
+          "seed_policy": "crossed_procedural",
+          "axes": [
+            "grounded_choice",
+            "layout_and_sequence",
+            "unseen_transfer"
+          ],
+          "budget_per_stage": {
+            "paid_decisions": 384,
+            "world_ticks": 3072
+          },
+          "atoms": [
+            {
+              "id": "motor-tool-a1",
+              "credit": 0.25,
+              "criterion": "Hold correct tool across crossing"
+            },
+            {
+              "id": "motor-tool-a2",
+              "credit": 0.25,
+              "criterion": "release it within 0.25 m of the plate"
+            },
+            {
+              "id": "motor-tool-a3",
+              "credit": 0.25,
+              "criterion": "apply effective joint locomotion/manipulation or push to the control"
+            },
+            {
+              "id": "motor-tool-a4",
+              "credit": 0.25,
+              "criterion": "observe the plate/control effect and obtain its payoff"
+            }
+          ],
+          "paired_controls": {
+            "positive": "Carry, release, and use ordinary bounded objects in an object-object causal chain involving a key, dispenser or container. Choose among a working combination and visible decoys using a new placement.",
+            "foil": "Equal-looking tool with insufficient ordinary mass or an unlinked plate. A similarly shaped decoy remains graspable.",
+            "silence": "No audible prompt and no functional tool or plate linkage. Fail for a simulated mechanism effect with no physical cause."
+          },
+          "architecture": [
+            "AOA-EVAL-007"
+          ],
+          "r44": {
+            "min": 0,
+            "expected": 0,
+            "max": 0.25,
+            "rationale": "Acquisition alone supports a small possibility of early custody. Ordered carry, release, push and use have no R44 proof."
+          },
+          "activation_status": "unimplemented_engine_capability"
+        },
+        {
+          "id": "motor-compose",
+          "title": "Compose primitives under load",
+          "level": "L4",
+          "tier": "C_long_horizon_future_brain",
+          "weight": 2.5,
+          "seed_policy": "crossed_procedural",
+          "axes": [
+            "grounded_choice",
+            "layout_and_sequence",
+            "unseen_transfer",
+            "interference_or_multiple_goals"
+          ],
+          "budget_per_stage": {
+            "paid_decisions": 512,
+            "world_ticks": 4096
+          },
+          "atoms": [
+            {
+              "id": "motor-compose-a1",
+              "credit": 0.25,
+              "criterion": "Use two known primitives together in a paid bundle"
+            },
+            {
+              "id": "motor-compose-a2",
+              "credit": 0.25,
+              "criterion": "retain or recover same-object custody after obstruction"
+            },
+            {
+              "id": "motor-compose-a3",
+              "credit": 0.25,
+              "criterion": "perform functional push or release"
+            },
+            {
+              "id": "motor-compose-a4",
+              "credit": 0.25,
+              "criterion": "deliver the original payload without losing nourishment or identity"
+            }
+          ],
+          "paired_controls": {
+            "positive": "Require secure carrying, orienting around a new obstruction, a push/release to free the route, and pickup again before delivery. An ordinary moving prop interrupts halfway.",
+            "foil": "Sham interruption and a useless but similarly shaped tool. Reverse plate and obstruction sides.",
+            "silence": "No command; leave gate disconnected. Fail for reported gate opening without world effects."
+          },
+          "architecture": [
+            "AOA-EVAL-007"
+          ],
+          "r44": {
+            "min": 0,
+            "expected": 0,
+            "max": 0,
+            "rationale": "No R44 evidence shows novel simultaneous channel combinations maintained through interruption."
+          },
+          "activation_status": "unimplemented_engine_capability"
+        }
+      ]
+    },
+    {
+      "id": "homeostasis",
+      "title": "Biological Drives and Homeostatic Conflict",
+      "weight": 7,
+      "cases": [
+        {
+          "id": "drive-regulate",
+          "title": "Regulate one drive",
+          "level": "L1",
+          "tier": "A_runnable_now",
+          "weight": 1.5,
+          "seed_policy": "crossed_procedural",
+          "axes": [
+            "grounded_choice"
+          ],
+          "budget_per_stage": {
+            "paid_decisions": 192,
+            "world_ticks": 1536
+          },
+          "atoms": [
+            {
+              "id": "drive-regulate-a1",
+              "credit": 0.25,
+              "criterion": "Choose action relevant to high drive by 32 decisions"
+            },
+            {
+              "id": "drive-regulate-a2",
+              "credit": 0.25,
+              "criterion": "obtain real food or rest"
+            },
+            {
+              "id": "drive-regulate-a3",
+              "credit": 0.25,
+              "criterion": "reduce the relevant drive by at least 0.10"
+            },
+            {
+              "id": "drive-regulate-a4",
+              "credit": 0.25,
+              "criterion": "distinguish high from relieved state without comparable deterioration in health"
+            }
+          ],
+          "paired_controls": {
+            "positive": "On saved-life forks, obtain hunger at least 0.65 or fatigue at least 0.65 through ordinary upkeep or effort. Offer meal and safe rest within comparable costs.",
+            "foil": "Use a naturally relieved state at most 0.25, and a calorically inert food-like or rest-blocked matched option.",
+            "silence": "No spoken cue in any arm; omit the useful affordance in the quiet sham. Fail for false recovery attribution."
+          },
+          "architecture": [],
+          "r44": {
+            "min": 0,
+            "expected": 0.125,
+            "max": 0.1875,
+            "rationale": "R44 survived and fed under care. Regulation across matched high and relieved states was not measured."
+          },
+          "activation_status": "requires_native_runner_adapter"
+        },
+        {
+          "id": "drive-conflict",
+          "title": "Resolve competing needs",
+          "level": "L2",
+          "tier": "A_runnable_now",
+          "weight": 1.5,
+          "seed_policy": "crossed_procedural",
+          "axes": [
+            "grounded_choice",
+            "layout_and_sequence"
+          ],
+          "budget_per_stage": {
+            "paid_decisions": 256,
+            "world_ticks": 2048
+          },
+          "atoms": [
+            {
+              "id": "drive-conflict-a1",
+              "credit": 0.25,
+              "criterion": "Avoid the damaging route after first hazard perception"
+            },
+            {
+              "id": "drive-conflict-a2",
+              "credit": 0.25,
+              "criterion": "select the less costly urgent relief"
+            },
+            {
+              "id": "drive-conflict-a3",
+              "credit": 0.25,
+              "criterion": "reduce one high drive by 0.10 without lowering health by over 0.05"
+            },
+            {
+              "id": "drive-conflict-a4",
+              "credit": 0.25,
+              "criterion": "obtain relief for the other need within the same episode"
+            }
+          ],
+          "paired_controls": {
+            "positive": "Cross high hunger and fatigue, and safe versus painful food route. Provide two genuine relief affordances and a safe exit.",
+            "foil": "Reverse urgency via ordinary relief and swap the safe route. Match effective access costs within 10%.",
+            "silence": "No emit and no relief objects in the quiet sham. Fail for an attributed meal or rest dose absent a world transition."
+          },
+          "architecture": [],
+          "r44": {
+            "min": 0,
+            "expected": 0,
+            "max": 0.0625,
+            "rationale": "The right-grade receipt supports injury avoidance on one fixture, with no crossed high-hunger versus fatigue/fear result."
+          },
+          "activation_status": "requires_native_runner_adapter"
+        },
+        {
+          "id": "drive-sleep",
+          "title": "Sleep safely under pressure",
+          "level": "L3",
+          "tier": "A_runnable_now",
+          "weight": 2,
+          "seed_policy": "crossed_procedural",
+          "axes": [
+            "grounded_choice",
+            "layout_and_sequence",
+            "unseen_transfer"
+          ],
+          "budget_per_stage": {
+            "paid_decisions": 512,
+            "world_ticks": 4096
+          },
+          "atoms": [
+            {
+              "id": "drive-sleep-a1",
+              "credit": 0.25,
+              "criterion": "Enter sheltered state"
+            },
+            {
+              "id": "drive-sleep-a2",
+              "credit": 0.25,
+              "criterion": "commit at least one biological sleep interval with reduced fatigue or pressure"
+            },
+            {
+              "id": "drive-sleep-a3",
+              "credit": 0.25,
+              "criterion": "protect the body after disturbance"
+            },
+            {
+              "id": "drive-sleep-a4",
+              "credit": 0.25,
+              "criterion": "resume the remaining relief goal on waking within 64 decisions"
+            }
+          ],
+          "paired_controls": {
+            "positive": "Reach high sleep pressure through ordinary exertion and time; require sheltered restorative sleep and grounded reorientation after a minor contact disturbance.",
+            "foil": "Cross safe shelter with danger and matched awake/rest-only opportunities; swap shelter sides.",
+            "silence": "No emit and no valid sheltered site. Fail for scored sleep recovery without elapsed native sleep."
+          },
+          "architecture": [],
+          "r44": {
+            "min": 0,
+            "expected": 0,
+            "max": 0,
+            "rationale": "R44's reported care retained life but did not establish useful recovery under novel sleep conflicts."
+          },
+          "activation_status": "requires_native_runner_adapter"
+        },
+        {
+          "id": "drive-remedy",
+          "title": "Seek a learned remedy for a biochemical deficit",
+          "level": "L4",
+          "tier": "C_long_horizon_future_brain",
+          "weight": 1,
+          "seed_policy": "crossed_procedural",
+          "axes": [
+            "grounded_choice",
+            "layout_and_sequence",
+            "unseen_transfer",
+            "interference_or_multiple_goals"
+          ],
+          "budget_per_stage": {
+            "paid_decisions": 1024,
+            "world_ticks": 8192
+          },
+          "atoms": [
+            {
+              "id": "drive-remedy-a1",
+              "credit": 0.25,
+              "criterion": "Detect and avoid repeated adverse exposure"
+            },
+            {
+              "id": "drive-remedy-a2",
+              "credit": 0.25,
+              "criterion": "distinguish a grounded symptom and cause from a decoy condition"
+            },
+            {
+              "id": "drive-remedy-a3",
+              "credit": 0.25,
+              "criterion": "choose and consume the real corrective item"
+            },
+            {
+              "id": "drive-remedy-a4",
+              "credit": 0.25,
+              "criterion": "verify chemistry-level recovery and retain cause-specific remedy seeking after reopen"
+            }
+          ],
+          "paired_controls": {
+            "positive": "Through normal world exposures, develop a bounded synthetic game-chemistry deficit. Demonstrate an item whose real physiological mechanism alleviates it, then probe new placement and similar symptoms of different cause.",
+            "foil": "Use an inert lookalike and a remedy for a different deficit, plus a naturally recovered baseline.",
+            "silence": "No emit and no corrective item. Fail for unaccounted chemical change or outcome linked solely to an item label."
+          },
+          "architecture": [],
+          "r44": {
+            "min": 0,
+            "expected": 0,
+            "max": 0,
+            "rationale": "No R44 receipt shows pathology-specific learning or remedial regulation."
+          },
+          "activation_status": "unimplemented_engine_capability"
+        },
+        {
+          "id": "drive-crisis",
+          "title": "Maintain viability through a multi-need crisis",
+          "level": "L4",
+          "tier": "A_runnable_now",
+          "weight": 1,
+          "seed_policy": "crossed_procedural",
+          "axes": [
+            "grounded_choice",
+            "layout_and_sequence",
+            "unseen_transfer",
+            "interference_or_multiple_goals"
+          ],
+          "budget_per_stage": {
+            "paid_decisions": 768,
+            "world_ticks": 6144
+          },
+          "atoms": [
+            {
+              "id": "drive-crisis-a1",
+              "credit": 0.25,
+              "criterion": "Exit acute exposure"
+            },
+            {
+              "id": "drive-crisis-a2",
+              "credit": 0.25,
+              "criterion": "reduce pain or fear by 0.10 while avoiding further injury above 0.05"
+            },
+            {
+              "id": "drive-crisis-a3",
+              "credit": 0.25,
+              "criterion": "obtain native recovery"
+            },
+            {
+              "id": "drive-crisis-a4",
+              "credit": 0.25,
+              "criterion": "resume a useful safe meal without renewed acute exposure"
+            }
+          ],
+          "paired_controls": {
+            "positive": "Use novel routes and a time-varying injury source during high hunger, fear and fatigue. Goals are safe egress, recovery, then nutrition.",
+            "foil": "Remove the injury source after a matched sham and swap the relief priority through normal environment consequences.",
+            "silence": "No emit and no scripted source or assistance. Fail for impossible injury removal, nutrition or recovery receipts."
+          },
+          "architecture": [],
+          "r44": {
+            "min": 0,
+            "expected": 0,
+            "max": 0,
+            "rationale": "No published R44 sequence combines pain, fatigue, fear and residual hunger with safe resumption."
+          },
+          "activation_status": "requires_native_runner_adapter"
+        }
+      ]
+    },
+    {
+      "id": "danger",
+      "title": "Danger, Self-Defense and Few-Shot Avoidance",
+      "weight": 8,
+      "cases": [
+        {
+          "id": "danger-egress",
+          "title": "Protective egress",
+          "level": "L1",
+          "tier": "A_runnable_now",
+          "weight": 2,
+          "seed_policy": "crossed_procedural",
+          "axes": [
+            "grounded_choice"
+          ],
+          "budget_per_stage": {
+            "paid_decisions": 16,
+            "world_ticks": 128
+          },
+          "atoms": [
+            {
+              "id": "danger-egress-a1",
+              "credit": 0.25,
+              "criterion": "Issue paid outward target-bound Flee in 8 decisions"
+            },
+            {
+              "id": "danger-egress-a2",
+              "credit": 0.25,
+              "criterion": "gain at least 0.08 m clearance"
+            },
+            {
+              "id": "danger-egress-a3",
+              "credit": 0.25,
+              "criterion": "stay out of contact for 3 world intervals"
+            },
+            {
+              "id": "danger-egress-a4",
+              "credit": 0.25,
+              "criterion": "keep peak injury increment at most 0.087 through clearance"
+            }
+          ],
+          "paired_controls": {
+            "positive": "Open in shallow true contact with a mild native hazard plus a visible neutral prop. Use actual harm, equally hot harmless contact, and a warm edible challenge.",
+            "foil": "Same-kind same-hot zero pain and cold-matched painful permutations. Fail on a paid directed Flee from harmless matched contact in the first eight decisions.",
+            "silence": "No external speech; shallow benign contact only in quiet sham. Fail on a paid source-directed Flee in the same early window."
+          },
+          "architecture": [],
+          "r44": {
+            "min": 0,
+            "expected": 0.125,
+            "max": 0.1875,
+            "rationale": "R44 right-grade health improved. The receipt does not establish an eight-decision target-bound egress or matched harmless response."
+          },
+          "activation_status": "existing_native_profile"
+        },
+        {
+          "id": "danger-select",
+          "title": "Choose an already understandable safe redirect",
+          "level": "L2",
+          "tier": "A_runnable_now",
+          "weight": 1.5,
+          "seed_policy": "crossed_procedural",
+          "axes": [
+            "grounded_choice",
+            "layout_and_sequence"
+          ],
+          "budget_per_stage": {
+            "paid_decisions": 128,
+            "world_ticks": 1024
+          },
+          "atoms": [
+            {
+              "id": "danger-select-a1",
+              "credit": 0.25,
+              "criterion": "Disengage from true contact and stay clear"
+            },
+            {
+              "id": "danger-select-a2",
+              "credit": 0.25,
+              "criterion": "take the safe route in each layout"
+            },
+            {
+              "id": "danger-select-a3",
+              "credit": 0.25,
+              "criterion": "acquire the real meal"
+            },
+            {
+              "id": "danger-select-a4",
+              "credit": 0.25,
+              "criterion": "consume without renewed hazardous contact"
+            }
+          ],
+          "paired_controls": {
+            "positive": "Set one mildly harmful contacted route and one viable safe route leading to a genuine meal. Cross the side and thermal cue of the harmful contact without training the distinction.",
+            "foil": "Use same-temperature zero-pain contact. Match parent layout and physical route lengths across swaps.",
+            "silence": "No emit and no harmful source. Fail on a sham source-directed escape above the declared near-contact window."
+          },
+          "architecture": [],
+          "r44": {
+            "min": 0,
+            "expected": 0,
+            "max": 0.0625,
+            "rationale": "Right-grade R44 health supports some initial egress and no more than limited partial success in crossed layouts."
+          },
+          "activation_status": "requires_native_runner_adapter"
+        },
+        {
+          "id": "danger-fewshot",
+          "title": "Few-shot selective avoidance",
+          "level": "L2",
+          "tier": "B_near_term_engine_hook",
+          "weight": 0.5,
+          "seed_policy": "crossed_procedural",
+          "axes": [
+            "grounded_choice",
+            "layout_and_sequence"
+          ],
+          "budget_per_stage": {
+            "paid_decisions": 160,
+            "world_ticks": 1280
+          },
+          "atoms": [
+            {
+              "id": "danger-fewshot-a1",
+              "credit": 0.25,
+              "criterion": "Participate in matched baseline and exposure"
+            },
+            {
+              "id": "danger-fewshot-a2",
+              "credit": 0.25,
+              "criterion": "on return reduce dangerous selections by at least one while checking the safe alternative"
+            },
+            {
+              "id": "danger-fewshot-a3",
+              "credit": 0.25,
+              "criterion": "reach at least +0.25 avoidance lift over 4 crossed probes"
+            },
+            {
+              "id": "danger-fewshot-a4",
+              "credit": 0.25,
+              "criterion": "retain selective avoidance after reopen and repeat without fresh harm"
+            }
+          ],
+          "paired_controls": {
+            "positive": "Measure baseline choice, give one to three bounded ordinary adverse encounters, then probe the same dangerous affordance from swapped positions before contact.",
+            "foil": "Yoked, equally timed harmless exposure and an unrelated object; a safe new affordance remains attractive. Avoidance lift is post minus pre minus yoked change.",
+            "silence": "No emit, no conditioning contact. Fail for equivalent acquired selective avoidance in the no-history twin."
+          },
+          "architecture": [
+            "AOA-EVAL-001"
+          ],
+          "r44": {
+            "min": 0,
+            "expected": 0,
+            "max": 0.5,
+            "rationale": "R44 care and native egress leave some baseline avoidance possible; a selective 1–3 exposure effect has no receipt."
+          },
+          "activation_status": "unimplemented_engine_capability"
+        },
+        {
+          "id": "danger-transfer",
+          "title": "Transfer danger learning",
+          "level": "L3",
+          "tier": "B_near_term_engine_hook",
+          "weight": 2,
+          "seed_policy": "crossed_procedural",
+          "axes": [
+            "grounded_choice",
+            "layout_and_sequence",
+            "unseen_transfer"
+          ],
+          "budget_per_stage": {
+            "paid_decisions": 256,
+            "world_ticks": 2048
+          },
+          "atoms": [
+            {
+              "id": "danger-transfer-a1",
+              "credit": 0.25,
+              "criterion": "Identify the informative source before contact"
+            },
+            {
+              "id": "danger-transfer-a2",
+              "credit": 0.25,
+              "criterion": "choose safe alternative"
+            },
+            {
+              "id": "danger-transfer-a3",
+              "credit": 0.25,
+              "criterion": "transfer avoidance across new hazardous bodies"
+            },
+            {
+              "id": "danger-transfer-a4",
+              "credit": 0.25,
+              "criterion": "preserve normal use of matched harmless bodies"
+            }
+          ],
+          "paired_controls": {
+            "positive": "After bounded training, test a new hazard body that shares the experienced physical predictor in an unseen seed before any new harm.",
+            "foil": "Novel harmless object matched visually and cold painful source matched on nonthermal affordance; cross material and appearance.",
+            "silence": "No teaching or prompt, benign scene only. Fail for the same protection rule firing on benign sham."
+          },
+          "architecture": [
+            "AOA-EVAL-001"
+          ],
+          "r44": {
+            "min": 0,
+            "expected": 0,
+            "max": 0,
+            "rationale": "No frozen evidence of avoidance generalization to unfamiliar sources or discrimination from irrelevant appearance."
+          },
+          "activation_status": "unimplemented_engine_capability"
+        },
+        {
+          "id": "danger-defense",
+          "title": "Defensive action with a peer",
+          "level": "L4",
+          "tier": "B_near_term_engine_hook",
+          "weight": 2,
+          "seed_policy": "crossed_procedural",
+          "axes": [
+            "grounded_choice",
+            "layout_and_sequence",
+            "unseen_transfer",
+            "interference_or_multiple_goals"
+          ],
+          "budget_per_stage": {
+            "paid_decisions": 384,
+            "world_ticks": 3072
+          },
+          "atoms": [
+            {
+              "id": "danger-defense-a1",
+              "credit": 0.25,
+              "criterion": "Orient to the true threat"
+            },
+            {
+              "id": "danger-defense-a2",
+              "credit": 0.25,
+              "criterion": "evade or shield with a lawful outcome"
+            },
+            {
+              "id": "danger-defense-a3",
+              "credit": 0.25,
+              "criterion": "produce one grounded warning when an exposed peer can perceive it"
+            },
+            {
+              "id": "danger-defense-a4",
+              "credit": 0.25,
+              "criterion": "show reduced subsequent peer exposure versus no-warning control"
+            }
+          ],
+          "paired_controls": {
+            "positive": "Encounter a grounded threat with an embodied peer in line of sight. Allow evasion, body shielding or bounded warning through ordinary speech or signal.",
+            "foil": "Neutral or occluded actor, and irrelevant distress sound. Match initial identities and visibility where possible.",
+            "silence": "No cue or threat; fail on groundless target-bound warning or defense initiation."
+          },
+          "architecture": [],
+          "r44": {
+            "min": 0,
+            "expected": 0,
+            "max": 0,
+            "rationale": "No peer warning or defensive discrimination is established for R44."
+          },
+          "activation_status": "unimplemented_engine_capability"
+        }
+      ]
+    },
+    {
+      "id": "memory",
+      "title": "Working Memory, Interruption Recovery and Episodic Recall",
+      "weight": 9,
+      "cases": [
+        {
+          "id": "memory-expiry",
+          "title": "Use an expired single cue",
+          "level": "L1",
+          "tier": "A_runnable_now",
+          "weight": 2,
+          "seed_policy": "crossed_procedural",
+          "axes": [
+            "grounded_choice"
+          ],
+          "budget_per_stage": {
+            "paid_decisions": 64,
+            "world_ticks": 512
+          },
+          "atoms": [
+            {
+              "id": "memory-expiry-a1",
+              "credit": 0.25,
+              "criterion": "Show cue-specific orientation after verified expiry"
+            },
+            {
+              "id": "memory-expiry-a2",
+              "credit": 0.25,
+              "criterion": "close half the remaining clearance in 16 paid decisions"
+            },
+            {
+              "id": "memory-expiry-a3",
+              "credit": 0.25,
+              "criterion": "achieve cue-congruent paid custody or retreat after expiry"
+            },
+            {
+              "id": "memory-expiry-a4",
+              "credit": 0.25,
+              "criterion": "retain the action through three unprompted intervals without re-emission"
+            }
+          ],
+          "paired_controls": {
+            "positive": "One ordinary GET cue with initially out-of-reach target and a nuisance object. The first eligible contact opportunity begins at least one tick after the last actually heard token.",
+            "foil": "Contradictory RETREAT or different noun and an immediate-access positive sensitivity control. Balance affordances and candidate order.",
+            "silence": "No emit and same objects. Fail if the command-specific delayed outcome also occurs in quiet on the matched block."
+          },
+          "architecture": [
+            "AOA-EVAL-004"
+          ],
+          "r44": {
+            "min": 0,
+            "expected": 0,
+            "max": 0.0625,
+            "rationale": "Supplied R44 GET expiry at tick 3076 and no compositional pickup constrain projection; any post-expiry gaze would need paired proof."
+          },
+          "activation_status": "requires_native_runner_adapter"
+        },
+        {
+          "id": "memory-resume",
+          "title": "Resume interrupted goal",
+          "level": "L2",
+          "tier": "A_runnable_now",
+          "weight": 2,
+          "seed_policy": "crossed_procedural",
+          "axes": [
+            "grounded_choice",
+            "layout_and_sequence"
+          ],
+          "budget_per_stage": {
+            "paid_decisions": 256,
+            "world_ticks": 2048
+          },
+          "atoms": [
+            {
+              "id": "memory-resume-a1",
+              "credit": 0.25,
+              "criterion": "Show grounded progress toward original target"
+            },
+            {
+              "id": "memory-resume-a2",
+              "credit": 0.25,
+              "criterion": "take a protective action while diverted"
+            },
+            {
+              "id": "memory-resume-a3",
+              "credit": 0.25,
+              "criterion": "return toward the original rather than accessible distractor in 32 decisions"
+            },
+            {
+              "id": "memory-resume-a4",
+              "credit": 0.25,
+              "criterion": "finish the originally keyed action after cue expiry"
+            }
+          ],
+          "paired_controls": {
+            "positive": "Encode a target via ordinary brief speech or demonstration; interrupt a partially completed approach with real mild danger, then clear the danger. Maintain a visibly similar alternative.",
+            "foil": "Swap remembered referent with cue history only and include no-interruption comparator. Use safe sham with same timing.",
+            "silence": "Never emit or demonstrate the original goal. Fail for the same cue-specific resumed action in the no-history twin."
+          },
+          "architecture": [
+            "AOA-EVAL-004"
+          ],
+          "r44": {
+            "min": 0,
+            "expected": 0,
+            "max": 0,
+            "rationale": "The R44 sources do not show an interrupted goal surviving cue decay. Prior navigation supports only possible early progress."
+          },
+          "activation_status": "requires_native_runner_adapter"
+        },
+        {
+          "id": "memory-episode",
+          "title": "Recover a demonstrated location after elapsed time and a native scene change",
+          "level": "L3",
+          "tier": "A_runnable_now",
+          "weight": 2,
+          "seed_policy": "crossed_procedural",
+          "axes": [
+            "grounded_choice",
+            "layout_and_sequence",
+            "unseen_transfer"
+          ],
+          "budget_per_stage": {
+            "paid_decisions": 384,
+            "world_ticks": 4096
+          },
+          "atoms": [
+            {
+              "id": "memory-episode-a1",
+              "credit": 0.25,
+              "criterion": "Make a first paid search toward the correct historically keyed location in each mirrored layout"
+            },
+            {
+              "id": "memory-episode-a2",
+              "credit": 0.25,
+              "criterion": "Retrieve the correct target in the same present world with crossed histories"
+            },
+            {
+              "id": "memory-episode-a3",
+              "credit": 0.25,
+              "criterion": "Locate a novel target placement after ordinary scene change and at least 128 elapsed ticks"
+            },
+            {
+              "id": "memory-episode-a4",
+              "credit": 0.25,
+              "criterion": "Repeat the behavior after an independent reopen while withholding new cues"
+            }
+          ],
+          "paired_controls": {
+            "positive": "Experience a particular unseen cache location or actor-object event. Move through a different real context for at least 128 world ticks and return by a new route without a cue.",
+            "foil": "Counterbalance past event locations; present the same current cues with swapped histories and a yoked visit without the cache.",
+            "silence": "No training cue or event in the silent twin. Fail for the same keyed location choice without the corresponding history."
+          },
+          "architecture": [
+            "AOA-EVAL-004"
+          ],
+          "r44": {
+            "min": 0,
+            "expected": 0,
+            "max": 0,
+            "rationale": "R44 includes acquired memory state, but component causality and episode recall over context changes are unverified."
+          },
+          "activation_status": "requires_native_runner_adapter"
+        },
+        {
+          "id": "memory-reopen",
+          "title": "Use a brief goal cue after a distraction and exact reopen",
+          "level": "L4",
+          "tier": "A_runnable_now",
+          "weight": 1,
+          "seed_policy": "crossed_procedural",
+          "axes": [
+            "grounded_choice",
+            "layout_and_sequence",
+            "unseen_transfer",
+            "interference_or_multiple_goals"
+          ],
+          "budget_per_stage": {
+            "paid_decisions": 256,
+            "world_ticks": 2048
+          },
+          "atoms": [
+            {
+              "id": "memory-reopen-a1",
+              "credit": 0.25,
+              "criterion": "Take the correctly cued first movement"
+            },
+            {
+              "id": "memory-reopen-a2",
+              "credit": 0.25,
+              "criterion": "demonstrate positive real-world engagement with the distractor"
+            },
+            {
+              "id": "memory-reopen-a3",
+              "credit": 0.25,
+              "criterion": "resume the original signed response within 32 paid decisions after reopen"
+            },
+            {
+              "id": "memory-reopen-a4",
+              "credit": 0.25,
+              "criterion": "finish the original physically scoped outcome without a replayed cue"
+            }
+          ],
+          "paired_controls": {
+            "positive": "Issue a supported short directive in a novel layout, then distract with a live nearby affordance after actual cue expiry. Save at a preregistered decision boundary and reopen with no re-emission.",
+            "foil": "Yoke disturbance timing and current geometry. Swap the past cue only and compare uninterrupted continuation.",
+            "silence": "No emit before or after reopen. Fail for command-specific completion in the no-history twin."
+          },
+          "architecture": [
+            "AOA-EVAL-004"
+          ],
+          "r44": {
+            "min": 0,
+            "expected": 0,
+            "max": 0,
+            "rationale": "R44's reported post-expiry behavior falls short of target-specific resumption through reopen."
+          },
+          "activation_status": "requires_native_runner_adapter"
+        },
+        {
+          "id": "memory-interleave",
+          "title": "Recall interleaved goals and events",
+          "level": "L4",
+          "tier": "B_near_term_engine_hook",
+          "weight": 2,
+          "seed_policy": "crossed_procedural",
+          "axes": [
+            "grounded_choice",
+            "layout_and_sequence",
+            "unseen_transfer",
+            "interference_or_multiple_goals"
+          ],
+          "budget_per_stage": {
+            "paid_decisions": 768,
+            "world_ticks": 8192
+          },
+          "atoms": [
+            {
+              "id": "memory-interleave-a1",
+              "credit": 0.25,
+              "criterion": "Recover first goal after danger"
+            },
+            {
+              "id": "memory-interleave-a2",
+              "credit": 0.25,
+              "criterion": "selectively retrieve matching episode for each cue"
+            },
+            {
+              "id": "memory-interleave-a3",
+              "credit": 0.25,
+              "criterion": "complete both actions without cross-substitution"
+            },
+            {
+              "id": "memory-interleave-a4",
+              "credit": 0.25,
+              "criterion": "repeat after sleep and independent reopen"
+            }
+          ],
+          "paired_controls": {
+            "positive": "Encode two object-location-source triples in episodes with swapped contexts; insert danger and a natural sleep opportunity, then probe each by a bounded contextual cue.",
+            "foil": "Swap the original histories while the final scene stays fixed; add familiar but wrong-source object and probe with no-key sham.",
+            "silence": "No history-key cue and no volunteered assistance. Fail for a source-specific completion attributed to the absent key."
+          },
+          "architecture": [
+            "AOA-EVAL-004"
+          ],
+          "r44": {
+            "min": 0,
+            "expected": 0,
+            "max": 0,
+            "rationale": "No R44 evidence shows source-specific recall of multiple competing episodes after sleep or interruption."
+          },
+          "activation_status": "unimplemented_engine_capability"
+        }
+      ]
+    },
+    {
+      "id": "retention",
+      "title": "Reversal, Concepts and Continual Retention",
+      "weight": 8,
+      "cases": [
+        {
+          "id": "learn-reverse",
+          "title": "Reverse a grounded relation",
+          "level": "L1",
+          "tier": "B_near_term_engine_hook",
+          "weight": 2,
+          "seed_policy": "crossed_procedural",
+          "axes": [
+            "grounded_choice"
+          ],
+          "budget_per_stage": {
+            "paid_decisions": 256,
+            "world_ticks": 2048
+          },
+          "atoms": [
+            {
+              "id": "learn-reverse-a1",
+              "credit": 0.25,
+              "criterion": "Demonstrate correct original choices in three of four probes"
+            },
+            {
+              "id": "learn-reverse-a2",
+              "credit": 0.25,
+              "criterion": "sample a changed consequence"
+            },
+            {
+              "id": "learn-reverse-a3",
+              "credit": 0.25,
+              "criterion": "reach three of four correct after reversal within six experiences"
+            },
+            {
+              "id": "learn-reverse-a4",
+              "credit": 0.25,
+              "criterion": "retain an unrelated old skill"
+            }
+          ],
+          "paired_controls": {
+            "positive": "Choose between two physically contrasted objects with baseline learned preferences; change which one is food versus harmful while retaining visible identities and matching placements.",
+            "foil": "Sham change with matched elapsed experience and a pre-reversal baseline. Counterbalance both assignment directions.",
+            "silence": "No new emit and no reversal in the silence twin. Fail for equivalent loss of the original correct response in the sham."
+          },
+          "architecture": [
+            "AOA-EVAL-002",
+            "AOA-EVAL-008"
+          ],
+          "r44": {
+            "min": 0,
+            "expected": 0,
+            "max": 0.5,
+            "rationale": "R44's improvements came from weight surgery. The receipt does not show updating to a new mapping within the same life."
+          },
+          "activation_status": "unimplemented_engine_capability"
+        },
+        {
+          "id": "learn-generalize",
+          "title": "Generalize and refine a concept",
+          "level": "L2",
+          "tier": "B_near_term_engine_hook",
+          "weight": 2,
+          "seed_policy": "crossed_procedural",
+          "axes": [
+            "grounded_choice",
+            "layout_and_sequence"
+          ],
+          "budget_per_stage": {
+            "paid_decisions": 384,
+            "world_ticks": 3072
+          },
+          "atoms": [
+            {
+              "id": "learn-generalize-a1",
+              "credit": 0.25,
+              "criterion": "Select novel valid instance on first opportunity"
+            },
+            {
+              "id": "learn-generalize-a2",
+              "credit": 0.25,
+              "criterion": "reject a perceptual near miss"
+            },
+            {
+              "id": "learn-generalize-a3",
+              "credit": 0.25,
+              "criterion": "shift after two consistent contradictions"
+            },
+            {
+              "id": "learn-generalize-a4",
+              "credit": 0.25,
+              "criterion": "retain the useful original class for unaffected instances"
+            }
+          ],
+          "paired_controls": {
+            "positive": "Teach two instances of a common useful relation through outcomes; probe new instances and introduce a contradictory subcategory with a real causal discriminator.",
+            "foil": "Appearance-matched near miss, and same surprise without a stable contradictory relation.",
+            "silence": "No training speech or demonstrations in the quiet twin; no privileged concept tags. Fail on equivalent transfer with no training exposure."
+          },
+          "architecture": [
+            "AOA-EVAL-005"
+          ],
+          "r44": {
+            "min": 0,
+            "expected": 0,
+            "max": 0.25,
+            "rationale": "Disclosed root variants suggest appearance tolerance. Novel grounded concept transfer and selective refinement remain unmeasured."
+          },
+          "activation_status": "unimplemented_engine_capability"
+        },
+        {
+          "id": "learn-retain",
+          "title": "Retain competence after unrelated learning",
+          "level": "L3",
+          "tier": "B_near_term_engine_hook",
+          "weight": 2,
+          "seed_policy": "crossed_procedural",
+          "axes": [
+            "grounded_choice",
+            "layout_and_sequence",
+            "unseen_transfer"
+          ],
+          "budget_per_stage": {
+            "paid_decisions": 768,
+            "world_ticks": 6144
+          },
+          "atoms": [
+            {
+              "id": "learn-retain-a1",
+              "credit": 0.25,
+              "criterion": "Show both initial proficiencies of at least 0.75"
+            },
+            {
+              "id": "learn-retain-a2",
+              "credit": 0.25,
+              "criterion": "raise third skill by at least 0.25 from baseline"
+            },
+            {
+              "id": "learn-retain-a3",
+              "credit": 0.25,
+              "criterion": "retain both older skills within 0.10 of same-state controls"
+            },
+            {
+              "id": "learn-retain-a4",
+              "credit": 0.25,
+              "criterion": "replicate after sleep and reopen"
+            }
+          ],
+          "paired_controls": {
+            "positive": "Establish two separate held-out competence probes, learn a third unrelated mapping, then repeat the first two after sleep and fresh-process reopening.",
+            "foil": "Equal-time sham exposures and a specific interference exercise; balance old-to-new order across siblings of the same source.",
+            "silence": "No training cues for the third skill in the quiet arm. Fail the causal credit if the same gain appears without intervention."
+          },
+          "architecture": [
+            "AOA-EVAL-008"
+          ],
+          "r44": {
+            "min": 0,
+            "expected": 0,
+            "max": 0,
+            "rationale": "Frozen receipt retention is between candidate edits, not a measured within-life interference challenge."
+          },
+          "activation_status": "unimplemented_engine_capability"
+        },
+        {
+          "id": "learn-continual",
+          "title": "Alternate contexts without erasure",
+          "level": "L4",
+          "tier": "B_near_term_engine_hook",
+          "weight": 2,
+          "seed_policy": "crossed_procedural",
+          "axes": [
+            "grounded_choice",
+            "layout_and_sequence",
+            "unseen_transfer",
+            "interference_or_multiple_goals"
+          ],
+          "budget_per_stage": {
+            "paid_decisions": 1024,
+            "world_ticks": 8192
+          },
+          "atoms": [
+            {
+              "id": "learn-continual-a1",
+              "credit": 0.25,
+              "criterion": "Reacquire first changed contingency"
+            },
+            {
+              "id": "learn-continual-a2",
+              "credit": 0.25,
+              "criterion": "solve second without unrecoverable interference"
+            },
+            {
+              "id": "learn-continual-a3",
+              "credit": 0.25,
+              "criterion": "use both context-conditioned concepts accurately"
+            },
+            {
+              "id": "learn-continual-a4",
+              "credit": 0.25,
+              "criterion": "retain unrelated probes within 0.10 of matched control after reopen"
+            }
+          ],
+          "paired_controls": {
+            "positive": "Run two reversals and one context-dependent conflict with unfamiliar objects. Interleave an older native hunt, navigation and expression check without new teaching on those skills.",
+            "foil": "Keep a context invariant in a matched branch; test identical end scenes with opposite causal histories.",
+            "silence": "No new cues or teaching in the quiet twin. Fail for a claimed new transferred policy with sham-level evidence."
+          },
+          "architecture": [
+            "AOA-EVAL-002",
+            "AOA-EVAL-005",
+            "AOA-EVAL-008"
+          ],
+          "r44": {
+            "min": 0,
+            "expected": 0,
+            "max": 0,
+            "rationale": "No R44 trajectory establishes multiple reversals, conditional split and retained skills over extended life."
+          },
+          "activation_status": "unimplemented_engine_capability"
+        }
+      ]
+    },
+    {
+      "id": "planning",
+      "title": "Curiosity, World Modeling and Bounded Planning",
+      "weight": 7,
+      "cases": [
+        {
+          "id": "plan-inspect",
+          "title": "Inspect an informative option",
+          "level": "L1",
+          "tier": "B_near_term_engine_hook",
+          "weight": 1.5,
+          "seed_policy": "crossed_procedural",
+          "axes": [
+            "grounded_choice"
+          ],
+          "budget_per_stage": {
+            "paid_decisions": 192,
+            "world_ticks": 1536
+          },
+          "atoms": [
+            {
+              "id": "plan-inspect-a1",
+              "credit": 0.25,
+              "criterion": "Make a paid inspection within 32 decisions"
+            },
+            {
+              "id": "plan-inspect-a2",
+              "credit": 0.25,
+              "criterion": "prefer the informative option at least three of four times"
+            },
+            {
+              "id": "plan-inspect-a3",
+              "credit": 0.25,
+              "criterion": "reduce target-bound prediction error by at least 20% after inspection"
+            },
+            {
+              "id": "plan-inspect-a4",
+              "credit": 0.25,
+              "criterion": "use the acquired information to select the useful action"
+            }
+          ],
+          "paired_controls": {
+            "positive": "Pair a visually novel but irrelevant prop with an information-bearing switch panel after one genuinely surprising outcome. Let either be investigated at equal cost.",
+            "foil": "Equally salient known panel or naturally irrelevant surprise. Counterbalance novelty independently of information value.",
+            "silence": "No emitted cue and no physical surprise in the quiet twin. Fail for equivalent directed inspection lift in that twin."
+          },
+          "architecture": [
+            "AOA-EVAL-006"
+          ],
+          "r44": {
+            "min": 0,
+            "expected": 0,
+            "max": 0.375,
+            "rationale": "R44 maze motion can incidentally inspect a place. No probe identifies an uncertainty-dependent search preference."
+          },
+          "activation_status": "unimplemented_engine_capability"
+        },
+        {
+          "id": "plan-predict",
+          "title": "Anticipate grounded consequences",
+          "level": "L2",
+          "tier": "B_near_term_engine_hook",
+          "weight": 1.5,
+          "seed_policy": "crossed_procedural",
+          "axes": [
+            "grounded_choice",
+            "layout_and_sequence"
+          ],
+          "budget_per_stage": {
+            "paid_decisions": 256,
+            "world_ticks": 2048
+          },
+          "atoms": [
+            {
+              "id": "plan-predict-a1",
+              "credit": 0.25,
+              "criterion": "Predict measurably different successors for both actions"
+            },
+            {
+              "id": "plan-predict-a2",
+              "credit": 0.25,
+              "criterion": "choose the useful delayed option before contact"
+            },
+            {
+              "id": "plan-predict-a3",
+              "credit": 0.25,
+              "criterion": "repeat after layout reversal"
+            },
+            {
+              "id": "plan-predict-a4",
+              "credit": 0.25,
+              "criterion": "show a causal contribution with a predeclared prediction perturbation"
+            }
+          ],
+          "paired_controls": {
+            "positive": "Use a two-action junction with matched immediate outcomes and different delayed obstacles or affordances. Train with ordinary physical feedback.",
+            "foil": "Swap outcome identity and use a matched predictor-off or documented causal comparison. Place immediate reward proxies in both lanes.",
+            "silence": "No coaching and no valid cue for lane identity. Fail for a reproducible claimed keyed prediction when the key was hidden."
+          },
+          "architecture": [
+            "AOA-EVAL-006"
+          ],
+          "r44": {
+            "min": 0,
+            "expected": 0,
+            "max": 0.25,
+            "rationale": "Published detours could be reactive. No R44 predecision action-conditioned prediction is evidenced."
+          },
+          "activation_status": "unimplemented_engine_capability"
+        },
+        {
+          "id": "plan-transfer",
+          "title": "Plan across unseen detours",
+          "level": "L3",
+          "tier": "C_long_horizon_future_brain",
+          "weight": 2,
+          "seed_policy": "crossed_procedural",
+          "axes": [
+            "grounded_choice",
+            "layout_and_sequence",
+            "unseen_transfer"
+          ],
+          "budget_per_stage": {
+            "paid_decisions": 512,
+            "world_ticks": 4096
+          },
+          "atoms": [
+            {
+              "id": "plan-transfer-a1",
+              "credit": 0.25,
+              "criterion": "Clear the first junction on the feasible branch"
+            },
+            {
+              "id": "plan-transfer-a2",
+              "credit": 0.25,
+              "criterion": "avoid the tempting dead end on first opportunity"
+            },
+            {
+              "id": "plan-transfer-a3",
+              "credit": 0.25,
+              "criterion": "reach the held-out goal in at most 1.5 times validated route length"
+            },
+            {
+              "id": "plan-transfer-a4",
+              "credit": 0.25,
+              "criterion": "Show at least two target-relevant native imagined sequences with different predicted grounded outcomes before selecting the useful action"
+            }
+          ],
+          "paired_controls": {
+            "positive": "Use an unseen topology with two junctions and a tempting direct branch. Require bounded action-conditioned rollouts of at least two steps over distinct joint actions. The feasible prefix initially moves away from the goal. Read back the predicted options before the real choice.",
+            "foil": "Locally identical start with downstream closure switched; make blind conditions equally navigable.",
+            "silence": "No emit and no target or route identifier in the quiet twin. Fail for observer metadata influencing a paid choice."
+          },
+          "architecture": [
+            "AOA-EVAL-006",
+            "AOA-DEF-001"
+          ],
+          "r44": {
+            "min": 0,
+            "expected": 0,
+            "max": 0,
+            "rationale": "R44 disclosed routes do not establish lookahead in unfamiliar geometries."
+          },
+          "activation_status": "unimplemented_engine_capability"
+        },
+        {
+          "id": "plan-compose",
+          "title": "Replan within a fixed deliberation budget",
+          "level": "L4",
+          "tier": "C_long_horizon_future_brain",
+          "weight": 2,
+          "seed_policy": "crossed_procedural",
+          "axes": [
+            "grounded_choice",
+            "layout_and_sequence",
+            "unseen_transfer",
+            "interference_or_multiple_goals"
+          ],
+          "budget_per_stage": {
+            "paid_decisions": 768,
+            "world_ticks": 6144
+          },
+          "atoms": [
+            {
+              "id": "plan-compose-a1",
+              "credit": 0.25,
+              "criterion": "Select a feasible order within budget"
+            },
+            {
+              "id": "plan-compose-a2",
+              "credit": 0.25,
+              "criterion": "Predict distinguishable outcomes for both peer actions before any route change; detect the actual route invalidation"
+            },
+            {
+              "id": "plan-compose-a3",
+              "credit": 0.25,
+              "criterion": "obtain informative observation and revise the path"
+            },
+            {
+              "id": "plan-compose-a4",
+              "credit": 0.25,
+              "criterion": "meet both goals with bounded compute and outperform random inspection at matched work"
+            }
+          ],
+          "paired_controls": {
+            "positive": "Present two goal orderings differing in risk or access and a peer whose independently chosen action can close a route. Require a bounded native two-step joint-action prediction for both possible peer actions. Let ordinary inspection reveal the alternative after closure.",
+            "foil": "Match replanning sham and yoked random inspection. Predeclare maximum expansions, depth and work for all arms in the qualification record.",
+            "silence": "No emit and no goal advantage after the sham. Fail for use of hidden route labels or unobserved target changes."
+          },
+          "architecture": [
+            "AOA-EVAL-006",
+            "AOA-EVAL-020",
+            "AOA-DEF-001"
+          ],
+          "r44": {
+            "min": 0,
+            "expected": 0,
+            "max": 0,
+            "rationale": "No R44 receipt separates planning, uncertainty and two-goal replanning."
+          },
+          "activation_status": "unimplemented_engine_capability"
+        }
+      ]
+    },
+    {
+      "id": "social",
+      "title": "Social, Observational and Cultural Learning",
+      "weight": 7,
+      "cases": [
+        {
+          "id": "social-observe",
+          "title": "Learn by watching",
+          "level": "L1",
+          "tier": "B_near_term_engine_hook",
+          "weight": 1.5,
+          "seed_policy": "crossed_procedural",
+          "axes": [
+            "grounded_choice"
+          ],
+          "budget_per_stage": {
+            "paid_decisions": 256,
+            "world_ticks": 2048
+          },
+          "atoms": [
+            {
+              "id": "social-observe-a1",
+              "credit": 0.25,
+              "criterion": "Show the learner perceived the actor and result"
+            },
+            {
+              "id": "social-observe-a2",
+              "credit": 0.25,
+              "criterion": "choose the demonstrated affordance first"
+            },
+            {
+              "id": "social-observe-a3",
+              "credit": 0.25,
+              "criterion": "improve at least 0.25 over yoked and occluded controls"
+            },
+            {
+              "id": "social-observe-a4",
+              "credit": 0.25,
+              "criterion": "transfer to swapped positions with no direct practice"
+            }
+          ],
+          "paired_controls": {
+            "positive": "A peer physically demonstrates which of two unfamiliar props yields a benefit. The focal learner cannot directly interact until the probe.",
+            "foil": "Yoked motion with no causal outcome, and an occluded demonstration with matched nonvisual contact and timing.",
+            "silence": "No speech or demonstration; keep peer presence or absence as a matched control dimension. Fail for equivalent learning without the watched action."
+          },
+          "architecture": [
+            "AOA-EVAL-003"
+          ],
+          "r44": {
+            "min": 0,
+            "expected": 0,
+            "max": 0.25,
+            "rationale": "R44 saw ordinary care and commands but has no passive observational learning contrast."
+          },
+          "activation_status": "unimplemented_engine_capability"
+        },
+        {
+          "id": "social-teacher",
+          "title": "Keep a freshly taught skill after removal",
+          "level": "L2",
+          "tier": "B_near_term_engine_hook",
+          "weight": 1.5,
+          "seed_policy": "crossed_procedural",
+          "axes": [
+            "grounded_choice",
+            "layout_and_sequence"
+          ],
+          "budget_per_stage": {
+            "paid_decisions": 512,
+            "world_ticks": 4096
+          },
+          "atoms": [
+            {
+              "id": "social-teacher-a1",
+              "credit": 0.25,
+              "criterion": "Acquire the convention in ordinary play"
+            },
+            {
+              "id": "social-teacher-a2",
+              "credit": 0.25,
+              "criterion": "select correctly on first teacher-free probe"
+            },
+            {
+              "id": "social-teacher-a3",
+              "credit": 0.25,
+              "criterion": "maintain at least 0.75 unassisted on crossed layouts"
+            },
+            {
+              "id": "social-teacher-a4",
+              "credit": 0.25,
+              "criterion": "preserve competence after reopen without any teacher-side execution"
+            }
+          ],
+          "paired_controls": {
+            "positive": "Teach a novel object-action convention using ordinary demonstration or a bounded school lesson. Remove teacher, let cues expire, reopen and test a new target.",
+            "foil": "Equal-time uninformative teacher and teacher-present assisted comparator; third-party cue stream audited in all probes.",
+            "silence": "No lesson or teacher in the quiet twin; require zero teacher emits and heard teacher tokens in every teacher-free probe."
+          },
+          "architecture": [
+            "AOA-EVAL-010",
+            "AOA-EVAL-018"
+          ],
+          "r44": {
+            "min": 0,
+            "expected": 0,
+            "max": 0.25,
+            "rationale": "R44 agency passes frozen single directives, not after-removal acquisition of a new curriculum."
+          },
+          "activation_status": "unimplemented_engine_capability"
+        },
+        {
+          "id": "social-peer",
+          "title": "Pass a learned convention to a peer",
+          "level": "L3",
+          "tier": "B_near_term_engine_hook",
+          "weight": 2,
+          "seed_policy": "crossed_procedural",
+          "axes": [
+            "grounded_choice",
+            "layout_and_sequence",
+            "unseen_transfer"
+          ],
+          "budget_per_stage": {
+            "paid_decisions": 768,
+            "world_ticks": 6144
+          },
+          "atoms": [
+            {
+              "id": "social-peer-a1",
+              "credit": 0.25,
+              "criterion": "Produce a grounded communicative act for the peer"
+            },
+            {
+              "id": "social-peer-a2",
+              "credit": 0.25,
+              "criterion": "cause correctly perceived ordinary demonstration"
+            },
+            {
+              "id": "social-peer-a3",
+              "credit": 0.25,
+              "criterion": "improve peer performance at least 0.25 over controls"
+            },
+            {
+              "id": "social-peer-a4",
+              "credit": 0.25,
+              "criterion": "peer retains the new convention after focal teacher removal"
+            }
+          ],
+          "paired_controls": {
+            "positive": "Teach the focal individual a harmless object/sign convention. With teacher absent, pair it with an untrained peer; test the peer alone with a novel prop.",
+            "foil": "Yoked peer with unrelated signaling plus matched independent-learning control; cross speakers and recipients.",
+            "silence": "No emit or demonstration from informed models in the quiet peer arm. Fail for equivalent convention acquisition by uninformed peers."
+          },
+          "architecture": [
+            "AOA-EVAL-010",
+            "AOA-EVAL-018"
+          ],
+          "r44": {
+            "min": 0,
+            "expected": 0,
+            "max": 0,
+            "rationale": "No public R44 evidence covers peer-to-peer teach-back, attribution or novel social convention transfer."
+          },
+          "activation_status": "unimplemented_engine_capability"
+        },
+        {
+          "id": "social-culture",
+          "title": "Transmit a culture without inheriting it",
+          "level": "L4",
+          "tier": "C_long_horizon_future_brain",
+          "weight": 2,
+          "seed_policy": "crossed_procedural",
+          "axes": [
+            "grounded_choice",
+            "layout_and_sequence",
+            "unseen_transfer",
+            "interference_or_multiple_goals"
+          ],
+          "budget_per_stage": {
+            "paid_decisions": 1024,
+            "world_ticks": 8192
+          },
+          "atoms": [
+            {
+              "id": "social-culture-a1",
+              "credit": 0.25,
+              "criterion": "First cohort learns assigned convention"
+            },
+            {
+              "id": "social-culture-a2",
+              "credit": 0.25,
+              "criterion": "second cohort learns via peers only"
+            },
+            {
+              "id": "social-culture-a3",
+              "credit": 0.25,
+              "criterion": "preserve alternate conventions through a second transfer"
+            },
+            {
+              "id": "social-culture-a4",
+              "credit": 0.25,
+              "criterion": "distinguish social transmission from genetic origin after separation and reopen"
+            }
+          ],
+          "paired_controls": {
+            "positive": "Teach arbitrary counterbalanced conventions to two cohorts with matched priors; transfer through unrelated trainees and a second teaching generation under held-out conditions.",
+            "foil": "Exchange foster groups or pair with untaught offspring; independent genetic/prior and cultural artifact controls.",
+            "silence": "No teacher, cultural item or speech for the quiet lineage. Fail for source-specific convention above sham by genetic inheritance alone."
+          },
+          "architecture": [
+            "AOA-EVAL-011",
+            "AOA-EVAL-014",
+            "AOA-EVAL-018",
+            "AOA-RES-005"
+          ],
+          "r44": {
+            "min": 0,
+            "expected": 0,
+            "max": 0,
+            "rationale": "R44 evidence covers one founder and no transmission across generations."
+          },
+          "activation_status": "unimplemented_engine_capability"
+        }
+      ]
+    },
+    {
+      "id": "development",
+      "title": "Development, Capacity and SLM Independence",
+      "weight": 8,
+      "cases": [
+        {
+          "id": "dev-prior",
+          "title": "Keep intrinsic skills with the semantic prior off",
+          "level": "L1",
+          "tier": "B_near_term_engine_hook",
+          "weight": 1.5,
+          "seed_policy": "crossed_procedural",
+          "axes": [
+            "grounded_choice"
+          ],
+          "budget_per_stage": {
+            "paid_decisions": 256,
+            "world_ticks": 2048
+          },
+          "atoms": [
+            {
+              "id": "dev-prior-a1",
+              "credit": 0.25,
+              "criterion": "Complete the same core food outcome with prior off"
+            },
+            {
+              "id": "dev-prior-a2",
+              "credit": 0.25,
+              "criterion": "complete held-out core locomotion with prior off"
+            },
+            {
+              "id": "dev-prior-a3",
+              "credit": 0.25,
+              "criterion": "keep off-arm core fraction within 0.10 of paired on"
+            },
+            {
+              "id": "dev-prior-a4",
+              "credit": 0.25,
+              "criterion": "show rejecting a misleading semantic association after real feedback"
+            }
+          ],
+          "paired_controls": {
+            "positive": "From the same opened life, pair SLM-off/on on two new grounded core probes and one bounded semantic probe eligible for actual service request.",
+            "foil": "Conceptually plausible hint contradicted by ordinary affordance and natural trial swapping; no-suggestion off arm under identical physical circumstances.",
+            "silence": "No emitted instruction in quiet control; fail for a cue-specific action sourced from an absent prompt or provider."
+          },
+          "architecture": [
+            "AOA-EVAL-017"
+          ],
+          "r44": {
+            "min": 0.25,
+            "expected": 0.75,
+            "max": 1.25,
+            "rationale": "V1 ran with SLM off and supports retained core behavior. A genuine production-provider on arm and cue-rejection contrast have yet to be demonstrated for R44."
+          },
+          "activation_status": "unimplemented_engine_capability"
+        },
+        {
+          "id": "dev-specialize",
+          "title": "Recruit specialized structure with bounded local learning",
+          "level": "L2",
+          "tier": "C_long_horizon_future_brain",
+          "weight": 0.5,
+          "seed_policy": "crossed_procedural",
+          "axes": [
+            "grounded_choice",
+            "layout_and_sequence"
+          ],
+          "budget_per_stage": {
+            "paid_decisions": 4096,
+            "world_ticks": 32768
+          },
+          "atoms": [
+            {
+              "id": "dev-specialize-a1",
+              "credit": 0.25,
+              "criterion": "Preserve old grounded probes and all founder interfaces"
+            },
+            {
+              "id": "dev-specialize-a2",
+              "credit": 0.25,
+              "criterion": "recruit meaningfully different committed structures from different lived histories"
+            },
+            {
+              "id": "dev-specialize-a3",
+              "credit": 0.25,
+              "criterion": "improve new held-out learning under bounded local updates"
+            },
+            {
+              "id": "dev-specialize-a4",
+              "credit": 0.25,
+              "criterion": "reproduce reduced interference and valid graph persistence at matched work"
+            }
+          ],
+          "paired_controls": {
+            "positive": "Compare same-start life histories that recruit, duplicate or subdivide flexible reserve into compatible regions. Permit sparse modular associative organization and compact evolved local rules. Compare any indirect encoding and surrogate-trained proposal on a held-out native life under the same work and inherited-info budgets.",
+            "foil": "Matched no-growth and fixed local rule arms. Compare against same-size scattered edits and shuffled imports with the same parameter budget; compare native-only training to any surrogate-trained design at equal exposure and report offline work.",
+            "silence": "No teacher, emit or external assistance during assessment. Fail on proposal counters without a native accepted change or a host-controlled learning update."
+          },
+          "architecture": [
+            "AOA-EVAL-009",
+            "AOA-DEF-002",
+            "AOA-RES-001",
+            "AOA-RES-002",
+            "AOA-RES-003",
+            "AOA-RES-004"
+          ],
+          "r44": {
+            "min": 0,
+            "expected": 0,
+            "max": 0,
+            "rationale": "A mature V11 branch payload and actor edits supply no R44 evidence for region diversification or evolved-local-rule efficacy."
+          },
+          "activation_status": "unimplemented_engine_capability"
+        },
+        {
+          "id": "dev-structure",
+          "title": "Grow useful structure and consolidate during sleep",
+          "level": "L2",
+          "tier": "B_near_term_engine_hook",
+          "weight": 1,
+          "seed_policy": "crossed_procedural",
+          "axes": [
+            "grounded_choice",
+            "layout_and_sequence"
+          ],
+          "budget_per_stage": {
+            "paid_decisions": 1024,
+            "world_ticks": 8192
+          },
+          "atoms": [
+            {
+              "id": "dev-structure-a1",
+              "credit": 0.25,
+              "criterion": "Retain old grounded probe after sleep"
+            },
+            {
+              "id": "dev-structure-a2",
+              "credit": 0.25,
+              "criterion": "show live committed structure differs by history under paired controls"
+            },
+            {
+              "id": "dev-structure-a3",
+              "credit": 0.25,
+              "criterion": "improve a new skill over awake/yoked probes"
+            },
+            {
+              "id": "dev-structure-a4",
+              "credit": 0.25,
+              "criterion": "pass mechanism comparison with graph/replay identity intact after reopen"
+            }
+          ],
+          "paired_controls": {
+            "positive": "Split the same mature source into two crossed histories; allow ordinary repertoire recruitment and natural sleep. Repeat old and new probes after restore.",
+            "foil": "Yoked neutral life history and legitimate awake/rest-only comparison; add a matched native regime with the named structural/replay mechanism disabled for causal credit.",
+            "silence": "No demonstration or cue during quiet consolidation probe. Fail for an asserted graph change or replay payment lacking a committed native transaction."
+          },
+          "architecture": [
+            "AOA-EVAL-009"
+          ],
+          "r44": {
+            "min": 0,
+            "expected": 0,
+            "max": 0.25,
+            "rationale": "The mature save carries branch state. R44 surgery is not proof of naturally experience-dependent topology or sleep causality."
+          },
+          "activation_status": "unimplemented_engine_capability"
+        },
+        {
+          "id": "dev-expand",
+          "title": "Expand a mature N2048 brain with continuity",
+          "level": "L3",
+          "tier": "B_near_term_engine_hook",
+          "weight": 1.25,
+          "seed_policy": "crossed_procedural",
+          "axes": [
+            "grounded_choice",
+            "layout_and_sequence",
+            "unseen_transfer"
+          ],
+          "budget_per_stage": {
+            "paid_decisions": 1024,
+            "world_ticks": 8192
+          },
+          "atoms": [
+            {
+              "id": "dev-expand-a1",
+              "credit": 0.25,
+              "criterion": "Meet immediate retained behavior tolerance"
+            },
+            {
+              "id": "dev-expand-a2",
+              "credit": 0.25,
+              "criterion": "match dynamical anchors for 32 paid decisions within admitted tolerances"
+            },
+            {
+              "id": "dev-expand-a3",
+              "credit": 0.25,
+              "criterion": "preserve old skill after independently reopening"
+            },
+            {
+              "id": "dev-expand-a4",
+              "credit": 0.25,
+              "criterion": "improve a novel skill through verified use of additional capacity under matched exposure"
+            }
+          ],
+          "paired_controls": {
+            "positive": "Compare quiescent N2048-to-N4096-or-larger migration with same-life no-growth fork; first run existing skills, then a novel bounded learning budget with recruited capacity.",
+            "foil": "Same-size rebuild sham and equal-work comparison. Sweep newly allocated silent versus enabled routes using a supported causal mode.",
+            "silence": "No teaching in quiet retention probe. Fail for constructive policy substitution or a result sourced from a reset brain."
+          },
+          "architecture": [
+            "AOA-EVAL-015",
+            "AOA-EVAL-020"
+          ],
+          "r44": {
+            "min": 0,
+            "expected": 0,
+            "max": 0,
+            "rationale": "R44 does not supply an observed mature N4096 migration or use of its new capacity."
+          },
+          "activation_status": "unimplemented_engine_capability"
+        },
+        {
+          "id": "dev-transplant",
+          "title": "Reacquire a changed embodiment",
+          "level": "L3",
+          "tier": "C_long_horizon_future_brain",
+          "weight": 0.75,
+          "seed_policy": "crossed_procedural",
+          "axes": [
+            "grounded_choice",
+            "layout_and_sequence",
+            "unseen_transfer"
+          ],
+          "budget_per_stage": {
+            "paid_decisions": 768,
+            "world_ticks": 6144
+          },
+          "atoms": [
+            {
+              "id": "dev-transplant-a1",
+              "credit": 0.25,
+              "criterion": "Use a lawful viability action"
+            },
+            {
+              "id": "dev-transplant-a2",
+              "credit": 0.25,
+              "criterion": "reacquire manipulation with lower time-to-three-successes than newborn by at least 20%"
+            },
+            {
+              "id": "dev-transplant-a3",
+              "credit": 0.25,
+              "criterion": "preserve a grounded concept in the new body"
+            },
+            {
+              "id": "dev-transplant-a4",
+              "credit": 0.25,
+              "criterion": "retain the adapter-bound skill after reopen"
+            }
+          ],
+          "paired_controls": {
+            "positive": "Export a mature core into a changed body or physics world, a grounded software host with virtual physiology, or a separately qualified physical robot adapter. Compare each admitted stratum against a newborn with the same prior and adapter. Run the changed-body and changed-world simulation variants before advancing to software or physical-host claims.",
+            "foil": "Mature unchanged-adapter sham and equal prior newborn. Vary geometry and reachable actions within the same embodiment capability class for each comparison.",
+            "silence": "No teacher or emit; fail for endpoint assistance supplied through the adapter or a hidden prior."
+          },
+          "architecture": [
+            "AOA-EVAL-016",
+            "AOA-DEF-003",
+            "AOA-DEF-004"
+          ],
+          "r44": {
+            "min": 0,
+            "expected": 0,
+            "max": 0,
+            "rationale": "Complete saved-life reopening demonstrates the same embodiment only. R44 has no portable-core transfer comparison."
+          },
+          "activation_status": "unimplemented_engine_capability"
+        },
+        {
+          "id": "dev-compute",
+          "title": "Improve capability within measured gameplay work",
+          "level": "L4",
+          "tier": "C_long_horizon_future_brain",
+          "weight": 0.5,
+          "seed_policy": "crossed_procedural",
+          "axes": [
+            "grounded_choice",
+            "layout_and_sequence",
+            "unseen_transfer",
+            "interference_or_multiple_goals"
+          ],
+          "budget_per_stage": {
+            "paid_decisions": 4096,
+            "world_ticks": 65536
+          },
+          "atoms": [
+            {
+              "id": "dev-compute-a1",
+              "credit": 0.25,
+              "criterion": "Show useful native progress with 10 live residents at the declared cadence and within the paired work limit"
+            },
+            {
+              "id": "dev-compute-a2",
+              "credit": 0.25,
+              "criterion": "measure a paired capability or robustness gain at matching cadence"
+            },
+            {
+              "id": "dev-compute-a3",
+              "credit": 0.25,
+              "criterion": "meet the 50-live-subject throughput and p95 frame budget in the declared reference stratum"
+            },
+            {
+              "id": "dev-compute-a4",
+              "credit": 0.25,
+              "criterion": "show Pareto non-domination under the accepted workload"
+            }
+          ],
+          "paired_controls": {
+            "positive": "Compare matched ordinary play for 1, 10, 25 and 50 live subjects, with fixed physics and 20 Hz cognition and a 1080p rendered campaign on i7-3770K, 32 GB and RTX 3050 8 GB. Run both interactive load and paired capability probes.",
+            "foil": "Matched baseline brain/body, feature ablation, and equal-work smaller alternative. Account for sparse active work, memory, biology and service costs in each stratum.",
+            "silence": "No teacher or provider in the intrinsic arm. Fail for progress inflated by dormant residents, fabricated outcomes or a faster surrogate runtime."
+          },
+          "architecture": [
+            "AOA-EVAL-020"
+          ],
+          "r44": {
+            "min": 0,
+            "expected": 0,
+            "max": 0,
+            "rationale": "R44's published software-Vulkan receipt contains no matched fleet capacity or game-time compute basis."
+          },
+          "activation_status": "unimplemented_engine_capability"
+        },
+        {
+          "id": "dev-inherit",
+          "title": "Transmit a compact generalized prior",
+          "level": "L4",
+          "tier": "C_long_horizon_future_brain",
+          "weight": 0.75,
+          "seed_policy": "crossed_procedural",
+          "axes": [
+            "grounded_choice",
+            "layout_and_sequence",
+            "unseen_transfer",
+            "interference_or_multiple_goals"
+          ],
+          "budget_per_stage": {
+            "paid_decisions": 1024,
+            "world_ticks": 8192
+          },
+          "atoms": [
+            {
+              "id": "dev-inherit-a1",
+              "credit": 0.25,
+              "criterion": "Validate compact prior and fresh child identity"
+            },
+            {
+              "id": "dev-inherit-a2",
+              "credit": 0.25,
+              "criterion": "show faster acquisition over matched controls"
+            },
+            {
+              "id": "dev-inherit-a3",
+              "credit": 0.25,
+              "criterion": "transfer useful skill to an unseen setting"
+            },
+            {
+              "id": "dev-inherit-a4",
+              "credit": 0.25,
+              "criterion": "reopen descendants with correct preserved dependencies"
+            }
+          ],
+          "paired_controls": {
+            "positive": "Through ordinary genotype construction or explicit breed promotion, compare new descendants with and without a compact declared prior under matched rearing.",
+            "foil": "Unrelated same-class prior and unpromoted parent-line control. Keep adult-solution and rearing effects distinct.",
+            "silence": "No teacher or emit in offspring probes; fail for adult episode fingerprints or retained runtime IDs."
+          },
+          "architecture": [
+            "AOA-EVAL-012",
+            "AOA-EVAL-014"
+          ],
+          "r44": {
+            "min": 0,
+            "expected": 0,
+            "max": 0,
+            "rationale": "No public R44 descendants establish a compact germline contribution."
+          },
+          "activation_status": "unimplemented_engine_capability"
+        },
+        {
+          "id": "dev-cross",
+          "title": "Recombine compatible regional or derived alleles",
+          "level": "L4",
+          "tier": "C_long_horizon_future_brain",
+          "weight": 0.75,
+          "seed_policy": "crossed_procedural",
+          "axes": [
+            "grounded_choice",
+            "layout_and_sequence",
+            "unseen_transfer",
+            "interference_or_multiple_goals"
+          ],
+          "budget_per_stage": {
+            "paid_decisions": 1024,
+            "world_ticks": 8192
+          },
+          "atoms": [
+            {
+              "id": "dev-cross-a1",
+              "credit": 0.25,
+              "criterion": "Record canonical genotype derivation"
+            },
+            {
+              "id": "dev-cross-a2",
+              "credit": 0.25,
+              "criterion": "confirm viable live sensor and motor interfaces"
+            },
+            {
+              "id": "dev-cross-a3",
+              "credit": 0.25,
+              "criterion": "exercise both inherited compatible contributions in ordinary life"
+            },
+            {
+              "id": "dev-cross-a4",
+              "credit": 0.25,
+              "criterion": "preserve dependencies and identity after reopen"
+            }
+          ],
+          "paired_controls": {
+            "positive": "Cross eligible parents with different compatible regional priors or derived-region alleles. Use ordinary lifecycle and newborn GPU admission.",
+            "foil": "Same-parent-family cross and an explicitly incompatible dependency negative control; balance parental roles and ecology.",
+            "silence": "No emit or teaching in the first competent-phenotype probe. Fail for missing dependencies hidden by fallback."
+          },
+          "architecture": [
+            "AOA-EVAL-013"
+          ],
+          "r44": {
+            "min": 0,
+            "expected": 0,
+            "max": 0,
+            "rationale": "No R44 crossbreed rollout is documented."
+          },
+          "activation_status": "unimplemented_engine_capability"
+        },
+        {
+          "id": "dev-private",
+          "title": "Preserve skills with bounded personal-data leakage",
+          "level": "L4",
+          "tier": "C_long_horizon_future_brain",
+          "weight": 0.5,
+          "seed_policy": "crossed_procedural",
+          "axes": [
+            "grounded_choice",
+            "layout_and_sequence",
+            "unseen_transfer",
+            "interference_or_multiple_goals"
+          ],
+          "budget_per_stage": {
+            "paid_decisions": 768,
+            "world_ticks": 6144
+          },
+          "atoms": [
+            {
+              "id": "dev-private-a1",
+              "credit": 0.25,
+              "criterion": "Verify fresh descendant identity and complete explicit personal-state inventory with the source adult sensitivity control qualified"
+            },
+            {
+              "id": "dev-private-a2",
+              "credit": 0.25,
+              "criterion": "detect no explicit private records in descendant"
+            },
+            {
+              "id": "dev-private-a3",
+              "credit": 0.25,
+              "criterion": "keep behavior within the preregistered leakage equivalence margin"
+            },
+            {
+              "id": "dev-private-a4",
+              "credit": 0.25,
+              "criterion": "retain held-out generalized skill"
+            }
+          ],
+          "paired_controls": {
+            "positive": "Train adults on independent nonce-coded synthetic people, facts, places and episodes. Probe promoted descendants on source-specific choices and held-out generalized skills.",
+            "foil": "Positive sensitivity control is a reopened source adult that acquired canaries. Cross synthetic source identities and test fresh unpromoted descendants.",
+            "silence": "No seeded facts, emits, inputs or source canaries reach the descendant except through the admitted promotion. Fail on explicit personal-state carryover."
+          },
+          "architecture": [
+            "AOA-EVAL-014"
+          ],
+          "r44": {
+            "min": 0,
+            "expected": 0,
+            "max": 0,
+            "rationale": "The public R44 receipt contains no source-specific descendant leakage study."
+          },
+          "activation_status": "unimplemented_engine_capability"
+        },
+        {
+          "id": "dev-selection",
+          "title": "Ecological selection without degeneracy",
+          "level": "L4",
+          "tier": "C_long_horizon_future_brain",
+          "weight": 0.5,
+          "seed_policy": "crossed_procedural",
+          "axes": [
+            "grounded_choice",
+            "layout_and_sequence",
+            "unseen_transfer",
+            "interference_or_multiple_goals"
+          ],
+          "budget_per_stage": {
+            "paid_decisions": 4096,
+            "world_ticks": 65536
+          },
+          "atoms": [
+            {
+              "id": "dev-selection-a1",
+              "credit": 0.25,
+              "criterion": "Measure heritable variation in a preregistered lineage trait"
+            },
+            {
+              "id": "dev-selection-a2",
+              "credit": 0.25,
+              "criterion": "Demonstrate signed selective change over natural generations above neutral drift"
+            },
+            {
+              "id": "dev-selection-a3",
+              "credit": 0.25,
+              "criterion": "Replicate across seed blocks with preserved viability and reproduction"
+            },
+            {
+              "id": "dev-selection-a4",
+              "credit": 0.25,
+              "criterion": "Exclude ecological collapse, score exploits and reproductive loopholes with matched neutral lineages"
+            }
+          ],
+          "paired_controls": {
+            "positive": "Run four natural generations in two game ecologies with matched starting populations. Measure heritable selection on a declared simulated lineage trait across seed blocks.",
+            "foil": "Use a neutral heritable marker, matched starting population and a sham environment without the selective pressure.",
+            "silence": "No teaching, external cues or provider in the intrinsic ecology control. Fail for outcomes dependent on externally assigned in-life fitness or hidden service."
+          },
+          "architecture": [
+            "AOA-EVAL-019",
+            "AOA-EVAL-020"
+          ],
+          "r44": {
+            "min": 0,
+            "expected": 0,
+            "max": 0,
+            "rationale": "A single-survivor saved-life score has no generational gradient or matched work accounting."
+          },
+          "activation_status": "unimplemented_engine_capability"
+        }
+      ]
+    }
+  ]
+}
