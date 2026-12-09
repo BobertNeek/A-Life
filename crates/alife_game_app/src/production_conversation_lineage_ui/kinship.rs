@@ -1,13 +1,14 @@
-//! Read-only, wordless family album. Genome links are evidence, not a license
+//! Compact family album. Genome links are evidence, not a license
 //! to invent the individual behind an ambiguous or absent genome.
 use super::*;
 use crate::production_voxel_renderer::{
-    menu, sanctuary_ink as ink, ProductionVoxelPresentationSet,
+    menu, parchment as paper, sanctuary_ink as ink, spatial_audio, ProductionVoxelPresentationSet,
 };
 use accesskit::{Action as A11yAction, Role};
 use bevy::{
     a11y::{AccessibilityNode, ActionRequest},
     ecs::message::MessageCursor,
+    input::{keyboard::KeyboardInput, ButtonState},
     input_focus::InputFocus,
     prelude::*,
     ui::{FocusPolicy, RelativeCursorPosition},
@@ -17,10 +18,10 @@ use bevy::{
 mod art;
 mod pedigree;
 mod view;
-pub(crate) use art::open_button;
 use art::{a11y, button, image, signs, Signs};
 use pedigree::{Album, Member, Relative, PAGE};
 use view::draw;
+type ArchivedSelection = (alife_core::OrganismId, alife_core::Blake3Digest);
 
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
 enum Control {
@@ -30,6 +31,10 @@ enum Control {
     Visit(u64),
     Earlier,
     Later,
+    Promote,
+    BreedName,
+    KeepBreed,
+    CancelBreed,
 }
 #[derive(Resource, Default)]
 struct State {
@@ -40,39 +45,113 @@ struct State {
     reader: MessageCursor<ActionRequest>,
     held: bool,
     controls: Vec<Entity>,
+    promotion_name: Option<String>,
+    promotion_status: Option<&'static str>,
+    edit_focus: Option<Control>,
+    name_reader: MessageCursor<KeyboardInput>,
+    archived: std::collections::BTreeMap<u64, ArchivedSelection>,
+    #[cfg(debug_assertions)]
+    review_scene: bool,
 }
 pub(super) fn install(app: &mut App) {
-    app.init_resource::<State>()
-        .add_systems(
-            Update,
-            input
-                .before(crate::production_voxel_renderer::care_dock::collect_input)
-                .in_set(ProductionVoxelPresentationSet::Input),
-        )
-        .add_systems(
-            Update,
-            (draw, focus_appearance)
-                .chain()
-                .in_set(ProductionVoxelPresentationSet::RootReaders),
-        );
+    app.init_resource::<State>();
+    #[cfg(debug_assertions)]
+    if std::env::var_os("ALIFE_GRAPHICS_CAPTURE_DIR").is_some()
+        && std::env::var("ALIFE_GRAPHICS_CAPTURE_MENU").as_deref() == Ok("kinship")
+    {
+        app.world_mut().resource_mut::<State>().review_scene = true;
+    }
+    app.add_systems(
+        Update,
+        input
+            .after(crate::production_voxel_renderer::status_hud::collect_input)
+            .before(crate::production_voxel_renderer::care_dock::collect_input)
+            .in_set(ProductionVoxelPresentationSet::Input),
+    )
+    .add_systems(
+        Update,
+        (draw, focus_appearance)
+            .chain()
+            .in_set(ProductionVoxelPresentationSet::RootReaders),
+    );
 }
 fn input(world: &mut World) {
+    #[cfg(debug_assertions)]
+    if world.resource::<State>().review_scene {
+        if world.resource::<State>().album.is_none() {
+            let adult = world
+                .get_non_send_resource::<ProductionGpuBrainRuntimeResource>()
+                .and_then(|runtime| {
+                    runtime
+                        .runtime
+                        .world()
+                        .organism_registry()
+                        .iter()
+                        .find(|record| crate::founder_promotion::adult(record))
+                        .map(|record| record.world_entity_id().raw())
+                });
+            if adult.is_some() {
+                open_album(world, adult);
+            }
+        }
+        return;
+    }
+
+    use crate::production_voxel_renderer::status_hud::{Control as HudControl, HudInput};
+    let family = world
+        .get_resource::<HudInput>()
+        .is_some_and(|input| input.action == Some(HudControl::Family));
     let was_open = world.resource::<State>().album.is_some();
+    let naming = world.resource::<State>().promotion_name.is_some();
+    let editing_name = naming
+        && world
+            .get_resource::<InputFocus>()
+            .and_then(|focus| focus.0)
+            .and_then(|entity| world.get::<Control>(entity))
+            == Some(&Control::BreedName);
+    world.resource_scope(|world, mut state: Mut<State>| {
+        let Some(input) = world.get_resource::<Messages<KeyboardInput>>() else {
+            return;
+        };
+        let mut next = state.promotion_name.clone().unwrap_or_default();
+        for key in state.name_reader.read(input) {
+            if !editing_name || key.state != ButtonState::Pressed {
+                continue;
+            }
+            if key.key_code == KeyCode::Backspace {
+                next.pop();
+            }
+            if let Some(text) = &key.text {
+                let remaining = 26usize.saturating_sub(next.chars().count());
+                next.extend(text.chars().filter(|c| !c.is_control()).take(remaining));
+            }
+        }
+        if editing_name && state.promotion_name.as_ref() != Some(&next) {
+            state.promotion_name = Some(next);
+            state.edit_focus = Some(Control::BreedName);
+            state.dirty = true;
+        }
+    });
     let keys = world.resource::<ButtonInput<KeyCode>>();
     let tab = keys.just_pressed(KeyCode::Tab);
     let reverse = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
-    let activate = keys.just_pressed(KeyCode::Enter) || keys.just_pressed(KeyCode::Space);
+    let activate =
+        keys.just_pressed(KeyCode::Enter) || (!editing_name && keys.just_pressed(KeyCode::Space));
     let up = keys.just_pressed(KeyCode::ArrowUp);
     let down = keys.just_pressed(KeyCode::ArrowDown);
     let mut key = if keys.just_pressed(KeyCode::Escape) {
-        Some(Control::Close)
-    } else if keys.just_pressed(KeyCode::KeyY) {
+        Some(if naming {
+            Control::CancelBreed
+        } else {
+            Control::Close
+        })
+    } else if !naming && (keys.just_pressed(KeyCode::KeyY) || family) {
         Some(Control::Open)
-    } else if keys.just_pressed(KeyCode::Backspace) {
+    } else if !naming && keys.just_pressed(KeyCode::Backspace) {
         Some(Control::Back)
-    } else if keys.just_pressed(KeyCode::ArrowLeft) {
+    } else if !naming && keys.just_pressed(KeyCode::ArrowLeft) {
         Some(Control::Earlier)
-    } else if keys.just_pressed(KeyCode::ArrowRight) {
+    } else if !naming && keys.just_pressed(KeyCode::ArrowRight) {
         Some(Control::Later)
     } else {
         None
@@ -97,7 +176,7 @@ fn input(world: &mut World) {
                 .and_then(|e| world.get::<Control>(e))
                 .copied()
                 .filter(|c| *c != Control::Open);
-        } else if (up || down) && key.is_none() {
+        } else if !naming && (up || down) && key.is_none() {
             let a = world.resource::<State>().album.as_ref().unwrap();
             let me = &a.members[&a.focus];
             let id = if up {
@@ -169,17 +248,71 @@ fn input(world: &mut World) {
     if was_open && (blocked || matches!(action, Some(Control::Close | Control::Open))) {
         let mut s = world.resource_mut::<State>();
         s.album = None;
+        s.promotion_name = None;
+        s.promotion_status = None;
+        s.archived.clear();
         s.dirty = true;
         s.held = any_down;
         let mut ui = world.resource_mut::<ProductionConversationLineageUiState>();
         ui.family_open = false;
         ui.family_capture = any_down;
     } else if was_open {
-        if let Some(a) = action {
-            let mut s = world.resource_mut::<State>();
-            if s.album.as_mut().unwrap().activate(a) {
-                s.dirty = true;
+        match action {
+            Some(Control::Promote) => {
+                let mut state = world.resource_mut::<State>();
+                let album = state.album.as_ref().unwrap();
+                let name = album.members[&album.focus].name.chars().take(26).collect();
+                state.promotion_name = Some(name);
+                state.promotion_status = None;
+                state.edit_focus = Some(Control::BreedName);
+                state.dirty = true;
             }
+            Some(Control::BreedName) => {
+                let field = world.query::<(Entity, &Control)>().iter(world).find_map(
+                    |(entity, &control)| (control == Control::BreedName).then_some(entity),
+                );
+                if let (Some(entity), Some(mut focus)) =
+                    (field, world.get_resource_mut::<InputFocus>())
+                {
+                    focus.set(entity);
+                }
+            }
+            Some(Control::KeepBreed) if naming => {
+                let state = world.resource::<State>();
+                let name = state.promotion_name.clone().unwrap();
+                let stable = state.album.as_ref().unwrap().focus;
+                let archived = state.archived.get(&stable).copied();
+                let result = menu::promote_breed(world, stable, &name, archived);
+                let mut state = world.resource_mut::<State>();
+                state.promotion_status = Some(if result.is_ok() {
+                    "Promoted"
+                } else {
+                    "Unavailable"
+                });
+                if result.is_ok() {
+                    state.promotion_name = None;
+                }
+                state.dirty = true;
+                if let Err(error) = result {
+                    eprintln!("Breed promotion: {error}");
+                }
+            }
+            Some(Control::CancelBreed) => {
+                let mut state = world.resource_mut::<State>();
+                state.promotion_name = None;
+                state.promotion_status = None;
+                state.dirty = true;
+            }
+            Some(a) if !naming => {
+                let mut state = world.resource_mut::<State>();
+                if state.album.as_mut().unwrap().activate(a) {
+                    state.promotion_status = None;
+                    state.dirty = true;
+                    drop(state);
+                    rustle(world);
+                }
+            }
+            _ => {}
         }
     } else if !blocked
         && action == Some(Control::Open)
@@ -197,17 +330,58 @@ fn input(world: &mut World) {
         if selected.is_none() && key != Some(Control::Open) {
             return;
         }
-        let album = world
-            .get_non_send_resource::<ProductionGpuBrainRuntimeResource>()
-            .and_then(|r| Album::from_world(r.runtime.world(), selected));
-        if let Some(album) = album {
-            let mut s = world.resource_mut::<State>();
-            s.album = Some(album);
-            s.dirty = true;
-            world
-                .resource_mut::<ProductionConversationLineageUiState>()
-                .family_open = true;
-        }
+        open_album(world, selected);
+    }
+}
+
+fn open_album(world: &mut World, selected: Option<u64>) -> bool {
+    let snapshot = world
+        .get_non_send_resource::<ProductionGpuBrainRuntimeResource>()
+        .and_then(|r| {
+            let mut members = Album::living_members(r.runtime.world());
+            let mut archived = std::collections::BTreeMap::new();
+            let mut key = u64::MAX;
+            for member in crate::founder_promotion::archived(&r.runtime) {
+                while members.iter().any(|live| live.id == key) {
+                    key -= 1;
+                }
+                archived.insert(key, (member.organism, member.digest));
+                members.push(Member {
+                    id: key,
+                    genome: member.genome.id.raw(),
+                    parents: member
+                        .genome
+                        .parent_genome_ids
+                        .iter()
+                        .map(|id| id.raw())
+                        .collect(),
+                    founder: !member.genome.provenance.ordinary_birth,
+                    born: member.born.raw(),
+                    alive: false,
+                    name: format!("Archived {}", member.organism.raw()),
+                });
+                key -= 1;
+            }
+            Album::new(members, selected).map(|album| (album, archived))
+        });
+    if let Some((album, archived)) = snapshot {
+        let mut s = world.resource_mut::<State>();
+        s.album = Some(album);
+        s.archived = archived;
+        s.dirty = true;
+        world
+            .resource_mut::<ProductionConversationLineageUiState>()
+            .family_open = true;
+        rustle(world);
+        true
+    } else {
+        false
+    }
+}
+
+fn rustle(world: &mut World) {
+    if world.contains_resource::<Messages<spatial_audio::Cue>>() {
+        world.write_message(spatial_audio::Cue::interface(spatial_audio::Sound::Paper));
     }
 }
 
@@ -224,9 +398,9 @@ fn focus_appearance(
             continue;
         }
         color.set_if_neq(BackgroundColor(if active {
-            Color::srgb(0.20, 0.38, 0.38)
+            paper::HOVER
         } else {
-            ink::WELL
+            paper::WELL
         }));
     }
 }

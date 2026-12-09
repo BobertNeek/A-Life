@@ -680,7 +680,7 @@ fn ux() -> Fvr05ProductionUxStateResource {
             active_inspector_tab: Fvr05ProductionInspectorTab::Creature, enabled_overlays: vec![],
             camera_mode: "orbit".into(), paused: false, run_mode: None, simulation_speed: 1.0,
             follow_selection: false, show_menu: false, show_settings: false, show_overlays: false,
-            pause_on_focus_loss: true, selected_stable_id: None, source_save_path: String::new(),
+            pause_on_focus_loss: true, preferences: Default::default(), selected_stable_id: None, source_save_path: String::new(),
             runtime_save_path: String::new(), created_world_save_path: String::new(),
             asset_manifest_path: String::new(), backend_descriptor: "CPU sleep fixture".into(),
             validation_receipt: String::new(),

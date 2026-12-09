@@ -193,7 +193,11 @@ impl WorldTerrain {
         };
         binding.validate()?;
         let state = state.ok_or(ScaffoldContractError::InvalidId)?;
-        if let Some(island) = crate::island::cached_island_terrain().filter(|island| {
+        let cached = [
+            crate::island::cached_island_terrain(),
+            crate::island::cached_island_v2_terrain(),
+        ];
+        if let Some(island) = cached.into_iter().flatten().find(|island| {
             binding == island.binding && island.surface.matches_data_bits(&state.data)
         }) {
             // The saved data matches a previously validated surface bit for bit.

@@ -39,11 +39,6 @@ fn requested_speed(keyboard: &ButtonInput<KeyCode>) -> Option<crate::ProductionR
     .find_map(|(key, mode)| keyboard.just_pressed(key).then_some(mode))
 }
 
-#[cfg(feature = "gpu-runtime")]
-fn requested_fieldglass(keyboard: &ButtonInput<KeyCode>, clicked: bool) -> bool {
-    clicked || keyboard.just_pressed(KeyCode::KeyZ)
-}
-
 #[allow(
     clippy::too_many_arguments,
     reason = "Bevy injects independent ECS system parameters."
@@ -63,6 +58,7 @@ pub(super) fn handle_fvr05_production_ux_input(
     mut ux: ResMut<Fvr05ProductionUxStateResource>,
     mut menu_state: ResMut<menu::MenuState>,
     mut dock: ResMut<care_dock::State>,
+    hud: Option<Res<status_hud::HudInput>>,
     #[cfg(feature = "gpu-runtime")] hand: Option<Res<god_hand::HandInteraction>>,
     #[cfg(feature = "gpu-runtime")] mut gpu_runtime: Option<
         bevy::prelude::NonSendMut<crate::bevy_shell::ProductionGpuBrainRuntimeResource>,
@@ -72,6 +68,7 @@ pub(super) fn handle_fvr05_production_ux_input(
     >,
     #[cfg(feature = "gpu-runtime")] mut load_request: ResMut<ProductionRuntimeLoadRequest>,
 ) {
+    let hud_action = hud.as_ref().and_then(|input| input.action);
     let toggle_playback = playback_toggle_requested(
         &keyboard,
         key_events.read(),
@@ -80,7 +77,7 @@ pub(super) fn handle_fvr05_production_ux_input(
             .ok()
             .filter(|(_, window)| window.focused)
             .map(|(entity, _)| entity),
-    );
+    ) || hud_action == Some(status_hud::Control::Pause);
     let selected_stable_id = selection
         .selected
         .and_then(|selected| selected.stable_id.map(|stable_id| stable_id.raw()));
@@ -157,18 +154,21 @@ pub(super) fn handle_fvr05_production_ux_input(
                     ux.last_action = "Load unavailable".into();
                 }
             }
-            menu::Action::OneX | menu::Action::Max => menu::speed(
-                if action == menu::Action::OneX {
-                    crate::ProductionRunMode::OneX
-                } else {
-                    crate::ProductionRunMode::MaxSpeed
-                },
-                &mut ux,
-                #[cfg(feature = "gpu-runtime")]
-                schedule.as_deref_mut(),
-                frontend.summary.record_performance,
-                true,
-            ),
+            menu::Action::OneX | menu::Action::TwoX | menu::Action::FourX | menu::Action::Max => {
+                menu::speed(
+                    match action {
+                        menu::Action::OneX => crate::ProductionRunMode::OneX,
+                        menu::Action::TwoX => crate::ProductionRunMode::TwoX,
+                        menu::Action::FourX => crate::ProductionRunMode::FourX,
+                        _ => crate::ProductionRunMode::MaxSpeed,
+                    },
+                    &mut ux,
+                    #[cfg(feature = "gpu-runtime")]
+                    schedule.as_deref_mut(),
+                    frontend.summary.record_performance,
+                    menu::is_open(&menu_state),
+                )
+            }
             menu::Action::Focus => {
                 ux.settings.pause_on_focus_loss = !ux.settings.pause_on_focus_loss;
                 ux.persist_ui_settings();
@@ -206,12 +206,8 @@ pub(super) fn handle_fvr05_production_ux_input(
         ux.last_error = None;
         ux.last_action = "Food move cancelled".to_string();
     }
-    if keyboard.just_pressed(KeyCode::F1) {
-        if ux.debug_mode {
-            ux.show_help = !ux.show_help;
-        } else {
-            dock.recall_invitation();
-        }
+    if keyboard.just_pressed(KeyCode::F1) && ux.debug_mode {
+        ux.show_help = !ux.show_help;
     }
     if frontend.summary.developer_overlay && keyboard.just_pressed(KeyCode::F3) {
         ux.debug_mode = !ux.debug_mode;
@@ -268,7 +264,22 @@ pub(super) fn handle_fvr05_production_ux_input(
         ux.settings.show_overlays = !ux.settings.show_overlays;
         ux.last_action = format!("Overlays visible: {}", ux.settings.show_overlays);
     }
-    if let Some(mode) = requested_speed(&keyboard) {
+    let player_speed = if ux.debug_mode {
+        requested_speed(&keyboard)
+    } else if let Some(status_hud::Control::Speed(mode)) = hud_action {
+        Some(mode)
+    } else if !fvr05_overlay_modifier_pressed(&keyboard) {
+        [
+            (KeyCode::Digit1, crate::ProductionRunMode::OneX),
+            (KeyCode::Digit2, crate::ProductionRunMode::TwoX),
+            (KeyCode::Digit4, crate::ProductionRunMode::FourX),
+        ]
+        .into_iter()
+        .find_map(|(key, mode)| keyboard.just_pressed(key).then_some(mode))
+    } else {
+        None
+    };
+    if let Some(mode) = player_speed {
         menu::speed(
             mode,
             &mut ux,
@@ -280,7 +291,7 @@ pub(super) fn handle_fvr05_production_ux_input(
     }
     #[cfg(feature = "gpu-runtime")]
     if !ux.debug_mode {
-        if requested_fieldglass(&keyboard, dock.fieldglass_pending) {
+        if keyboard.just_pressed(KeyCode::KeyZ) {
             if let Some(runtime) = gpu_runtime.as_ref() {
                 field_signs::glass::look(
                     runtime.runtime.world(),
@@ -305,17 +316,21 @@ pub(super) fn handle_fvr05_production_ux_input(
     }
     dock.observe_selection(selection.selected);
     let pointer_action = dock.take_pending();
+    let feed = dock.take_feed_choice();
     for action in care_dock::ACTIONS
         .into_iter()
         .filter(|a| *a != care_dock::Action::Speech)
     {
+        let feed = feed.filter(|_| action == care_dock::Action::Food);
         if care_dock::requested(action, pointer_action, &keyboard, ux.debug_mode) {
             #[cfg(feature = "gpu-runtime")]
             let target = gpu_runtime.as_ref().and_then(|r| {
                 care_dock::contextual_target(
                     action,
                     selection.selected,
-                    if pointer_action.is_some() {
+                    if let Some((_, aim)) = feed {
+                        aim
+                    } else if pointer_action.is_some() {
                         None
                     } else {
                         selection.hovered
@@ -326,9 +341,10 @@ pub(super) fn handle_fvr05_production_ux_input(
             });
             #[cfg(not(feature = "gpu-runtime"))]
             let target = selection.selected;
-            let evidence = care_dock::dispatch(
+            let evidence = care_dock::dispatch_with_feed(
                 action,
                 target,
+                feed.map(|(variety, _)| variety),
                 &mut ux,
                 #[cfg(feature = "gpu-runtime")]
                 gpu_runtime.as_deref_mut().map(|r| &mut r.runtime),

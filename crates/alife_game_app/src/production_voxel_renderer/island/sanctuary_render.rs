@@ -1,0 +1,539 @@
+//! Render the world-owned sanctuary layout using its authored glTF scenes.
+use super::*;
+use alife_world::island_dressing::island_dressing;
+use alife_world::sanctuary::{sanctuary_placements, SanctuaryModel};
+use bevy::camera::primitives::Aabb;
+use bevy::gltf::GltfAssetLabel;
+use bevy::math::bounding::{Aabb3d, RayCast3d};
+
+#[derive(Component)]
+struct SanctuaryLod {
+    scenes: [Handle<Scene>; 3],
+    active: usize,
+}
+
+#[derive(Component)]
+struct CanopyLeaf(Entity);
+
+#[derive(Component)]
+struct DressingRange(bool);
+
+#[derive(Component)]
+struct DressingShadow(Entity);
+
+#[derive(Resource)]
+struct Dressing {
+    active: BTreeMap<usize, (Entity, usize)>,
+    models: BTreeMap<String, [Handle<Scene>; 3]>,
+    next_update: f32,
+}
+
+#[derive(Component)]
+struct SmallDressing;
+
+#[derive(Component)]
+struct HearthLight {
+    emberstone: bool,
+}
+
+#[derive(Component)]
+struct RainPuddle;
+
+#[derive(Component)]
+struct EmberMote {
+    source: Vec3,
+    index: u8,
+    emberstone: bool,
+}
+
+pub(super) fn start(world: &mut World, terrain: &alife_world::WorldTerrain) {
+    let server = world.resource::<AssetServer>().clone();
+    let mote_mesh = world
+        .resource_mut::<Assets<Mesh>>()
+        .add(Sphere::new(0.031).mesh().uv(8, 4));
+    let mote_material = world
+        .resource_mut::<Assets<StandardMaterial>>()
+        .add(StandardMaterial {
+            base_color: Color::srgb(1.0, 0.57, 0.16),
+            emissive: LinearRgba::rgb(13.0, 4.6, 0.28),
+            ..default()
+        });
+    spawn_puddles(world, terrain);
+    #[cfg(feature = "gpu-runtime")]
+    let dressed = world
+        .get_non_send_resource::<ProductionGpuBrainRuntimeResource>()
+        .is_some_and(|runtime| runtime.runtime.world().island_dressing_state().is_some());
+    #[cfg(not(feature = "gpu-runtime"))]
+    let dressed = false;
+    if dressed {
+        world.insert_resource(Dressing {
+            active: BTreeMap::new(),
+            models: BTreeMap::new(),
+            next_update: 0.,
+        });
+    } else {
+        world.remove_resource::<Dressing>();
+    }
+    for placement in sanctuary_placements(terrain) {
+        let model = placement.model;
+        let path = format!("landscape/island-v2/sanctuary/{}.glb", model.asset());
+        let load = |lod| server.load::<Scene>(GltfAssetLabel::Scene(lod).from_asset(path.clone()));
+        let pose = Transform::from_xyz(
+            placement.position.x,
+            placement.position.y,
+            placement.position.z,
+        )
+        .with_rotation(Quat::from_rotation_y(placement.yaw))
+        .with_scale(Vec3::splat(placement.scale));
+        if !dressed || model == SanctuaryModel::Emberstone {
+            let mut root = world.spawn((
+                Name::new(model.asset()),
+                SceneRoot(load(0)),
+                pose,
+                Fvr04ProductionRuntimeSceneRoot,
+                bevy::picking::Pickable::IGNORE,
+            ));
+            root.observe(configure_scene);
+            if model.has_lod() {
+                root.insert(SanctuaryLod {
+                    scenes: std::array::from_fn(load),
+                    active: 0,
+                });
+            }
+        }
+        if matches!(model, SanctuaryModel::Pavilion | SanctuaryModel::Emberstone) {
+            let emberstone = model == SanctuaryModel::Emberstone;
+            let offset = if emberstone {
+                Vec3::new(0., 0.83, 0.)
+            } else {
+                Vec3::new(0., 1.04, -1.48)
+            };
+            let source = pose.transform_point(offset);
+            world.spawn((
+                Name::new(if emberstone {
+                    "Volcanic glow"
+                } else {
+                    "Pavilion firelight"
+                }),
+                Transform::from_translation(source),
+                HearthLight { emberstone },
+                PointLight {
+                    intensity: 1400.,
+                    color: Color::srgb(1., 0.56, 0.20),
+                    range: if emberstone { 5.8 } else { 14.5 },
+                    radius: if emberstone { 0.24 } else { 0.36 },
+                    shadows_enabled: !emberstone,
+                    ..default()
+                },
+                Fvr04ProductionRuntimeSceneRoot,
+            ));
+            let mote_source = pose.transform_point(if emberstone {
+                Vec3::new(0., 0.83, 0.)
+            } else {
+                Vec3::new(0., 0.86, -2.01)
+            });
+            for index in 0..10 {
+                world.spawn((
+                    EmberMote {
+                        source: mote_source,
+                        index,
+                        emberstone,
+                    },
+                    Mesh3d(mote_mesh.clone()),
+                    MeshMaterial3d(mote_material.clone()),
+                    Transform::from_translation(mote_source),
+                    Visibility::Hidden,
+                    NotShadowCaster,
+                    bevy::picking::Pickable::IGNORE,
+                    Fvr04ProductionRuntimeSceneRoot,
+                ));
+            }
+        }
+    }
+    spawn_mist_falls_cliff_rocks(world, terrain, &server);
+}
+
+fn spawn_mist_falls_cliff_rocks(
+    world: &mut World,
+    terrain: &alife_world::WorldTerrain,
+    server: &AssetServer,
+) {
+    // Visual-only rocky crag outcrops dressing Mist Falls' steep heightfield rims
+    // without altering authoritative `alife_world` layout or save digests.
+    let surface = terrain.surface();
+    let boulders = [
+        (
+            "mossy_boulder_b",
+            7.2_f32,
+            -156.2_f32,
+            1.15_f32,
+            1.25_f32,
+            0.68_f32,
+        ),
+        ("mossy_boulder_a", 9.6, -155.6, 0.45, 1.45, 0.72),
+        ("mossy_boulder_b", 12.8, -156.2, 1.72, 1.55, 0.78),
+        ("mossy_boulder_a", 16.0, -153.4, 2.85, 1.35, 0.62),
+        ("mossy_boulder_b", 10.6, -152.6, 0.95, 1.15, 0.58),
+        ("mossy_boulder_a", -9.2, -155.8, 2.10, 1.35, 0.68),
+        ("mossy_boulder_b", -12.6, -153.6, 0.30, 1.25, 0.58),
+    ];
+    for (asset, x, z, yaw, scale, sink) in boulders {
+        let Some(y) = surface.bed_height(x, z) else {
+            continue;
+        };
+        let path = format!("landscape/island-v2/sanctuary/{asset}.glb");
+        let scene: Handle<Scene> = server.load(GltfAssetLabel::Scene(0).from_asset(path));
+        let mut root = world.spawn((
+            Name::new(format!("Mist Falls cliff {asset}")),
+            SceneRoot(scene),
+            Transform::from_xyz(x, y - sink, z)
+                .with_rotation(Quat::from_rotation_y(yaw))
+                .with_scale(Vec3::splat(scale)),
+            Fvr04ProductionRuntimeSceneRoot,
+            bevy::picking::Pickable::IGNORE,
+        ));
+        root.observe(configure_scene);
+    }
+}
+
+fn spawn_puddles(world: &mut World, terrain: &alife_world::WorldTerrain) {
+    let mesh = world.resource_mut::<Assets<Mesh>>().add(Circle::new(1.));
+    let material = world
+        .resource_mut::<Assets<StandardMaterial>>()
+        .add(StandardMaterial {
+            base_color: Color::srgba(0.25, 0.39, 0.49, 0.36),
+            alpha_mode: AlphaMode::Blend,
+            perceptual_roughness: 0.18,
+            reflectance: 0.66,
+            cull_mode: None,
+            ..default()
+        });
+    for ([x, z], radius) in alife_world::sanctuary::RAIN_PUDDLES {
+        if let Some((y, [dx, dz])) = terrain.surface().sample(x, z) {
+            let normal = Vec3::new(-dx, 1., -dz).normalize();
+            world.spawn((
+                RainPuddle,
+                Mesh3d(mesh.clone()),
+                MeshMaterial3d(material.clone()),
+                Transform::from_xyz(x, y + 0.04, z)
+                    .with_rotation(Quat::from_rotation_arc(Vec3::Z, normal))
+                    .with_scale(Vec3::splat(radius)),
+                Visibility::Hidden,
+                NotShadowCaster,
+                bevy::picking::Pickable::IGNORE,
+                Fvr04ProductionRuntimeSceneRoot,
+            ));
+        }
+    }
+}
+
+fn configure_scene(
+    ready: On<bevy::scene::SceneInstanceReady>,
+    children: Query<&Children>,
+    names: Query<&Name>,
+    parents: Query<&ChildOf>,
+    meshes: Query<(), With<Mesh3d>>,
+    small: Query<(), With<SmallDressing>>,
+    mut commands: Commands,
+) {
+    for child in children.iter_descendants(ready.entity) {
+        let mut entity = commands.entity(child);
+        entity.insert(bevy::picking::Pickable::IGNORE);
+        if small.contains(ready.entity) {
+            entity.insert(NotShadowCaster);
+        } else if meshes.contains(child) {
+            entity.insert(DressingShadow(ready.entity));
+        }
+        if let Ok(name) = names.get(child) {
+            if name.as_str().starts_with("Canopy_") {
+                entity.insert(CanopyLeaf(ready.entity));
+            } else if ["Fruit_", "Ripe_berries_", "Body_Melon_L"]
+                .iter()
+                .any(|prefix| name.as_str().starts_with(prefix))
+            {
+                // The `alife_world` food objects supply the fruit a Hearthling can take.
+                entity.insert(Visibility::Hidden);
+            }
+        }
+        if meshes.contains(child) {
+            let is_foliage = std::iter::once(child)
+                .chain(
+                    parents
+                        .iter_ancestors(child)
+                        .take_while(|ancestor| *ancestor != ready.entity),
+                )
+                .filter_map(|ancestor| names.get(ancestor).ok())
+                .any(|name| {
+                    let name = name.as_str();
+                    [
+                        "Canopy_", "Leaves", "Leaf_", "Fern_", "Reed_", "Frond_", "Petal_",
+                    ]
+                    .iter()
+                    .any(|part| name.contains(part))
+                });
+            if is_foliage {
+                entity.insert(foliage::WindSurface::Leaves);
+            }
+        }
+    }
+}
+
+pub(in crate::production_voxel_renderer) fn update(world: &mut World) {
+    let Some(climate) = atmosphere::world_climate(world) else {
+        return;
+    };
+    let puddles = if climate.weather == alife_world::IslandWeather::Rain {
+        Visibility::Inherited
+    } else {
+        Visibility::Hidden
+    };
+    for mut visibility in world
+        .query_filtered::<&mut Visibility, With<RainPuddle>>()
+        .iter_mut(world)
+    {
+        visibility.set_if_neq(puddles);
+    }
+    let Some(camera) = world
+        .query_filtered::<&Transform, With<Fvr03ProductionVoxelCamera>>()
+        .iter(world)
+        .next()
+        .copied()
+    else {
+        return;
+    };
+    let focus = world
+        .get_resource::<IslandAssets>()
+        .map(|terrain| focus_on_surface(&camera, &terrain.surface))
+        .unwrap_or(camera.translation);
+    update_dressing(world, focus);
+    for (pose, mut scene, mut lod) in world
+        .query::<(&Transform, &mut SceneRoot, &mut SanctuaryLod)>()
+        .iter_mut(world)
+    {
+        let distance = pose.translation.xz().distance(focus.xz());
+        let level = if distance < 50. {
+            0
+        } else if distance < 150. {
+            1
+        } else {
+            2
+        };
+        if lod.active != level {
+            scene.0 = lod.scenes[level].clone();
+            lod.active = level;
+        }
+    }
+    let creatures: Vec<_> = world
+        .query_filtered::<&Transform, With<ProductionCreatureAssemblyRoot>>()
+        .iter(world)
+        .map(|pose| pose.translation + Vec3::Y * 0.8)
+        .filter(|at| at.distance_squared(focus) < 40.0_f32.powi(2))
+        .collect();
+    let mut blocked = std::collections::HashSet::new();
+    for (pose, bounds, canopy) in world
+        .query::<(&GlobalTransform, &Aabb, &CanopyLeaf)>()
+        .iter(world)
+    {
+        let center = pose.transform_point(bounds.center.into());
+        if center.distance_squared(focus) < 65.0_f32.powi(2)
+            && !blocked.contains(&canopy.0)
+            && canopy_blocks_view(pose, bounds, camera.translation, &creatures)
+        {
+            blocked.insert(canopy.0);
+        }
+    }
+    for (entity, range, mut visibility) in world
+        .query::<(Entity, &DressingRange, &mut Visibility)>()
+        .iter_mut(world)
+    {
+        let show = range.0 && !blocked.contains(&entity);
+        visibility.set_if_neq(if show {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        });
+    }
+    let landmarks: Vec<_> = world
+        .query_filtered::<Entity, With<SanctuaryLod>>()
+        .iter(world)
+        .collect();
+    for entity in landmarks {
+        if let Some(mut visibility) = world.get_mut::<Visibility>(entity) {
+            visibility.set_if_neq(if blocked.contains(&entity) {
+                Visibility::Hidden
+            } else {
+                Visibility::Inherited
+            });
+        }
+    }
+    let evening = matches!(
+        climate.phase(),
+        alife_world::DayPhase::Dusk | alife_world::DayPhase::Night
+    );
+    let elapsed = world.resource::<Time>().elapsed_secs();
+    for (hearth, mut light) in world
+        .query::<(&HearthLight, &mut PointLight)>()
+        .iter_mut(world)
+    {
+        let base = if hearth.emberstone {
+            2800.
+        } else if evening {
+            34_000.
+        } else {
+            1400.
+        };
+        light.intensity =
+            base * (1. + (elapsed * 11.3).sin() * 0.085 + (elapsed * 20.7).sin() * 0.055);
+    }
+    for (mote, mut pose, mut visibility) in world
+        .query::<(&EmberMote, &mut Transform, &mut Visibility)>()
+        .iter_mut(world)
+    {
+        let active = (mote.emberstone || evening) && focus.distance(mote.source) < 85.;
+        if active {
+            let index = f32::from(mote.index);
+            let t = (elapsed * (0.41 + index * 0.009) + index * 0.173).fract();
+            let angle = 2.399_96 * index + t * 2.;
+            let drift = 0.11 + 0.20 * t;
+            pose.translation =
+                mote.source + Vec3::new(angle.cos() * drift, t * 1.65, angle.sin() * drift);
+            pose.scale = Vec3::splat((1. - t).sqrt() * (0.49 + 0.065 * index));
+        }
+        visibility.set_if_neq(if active {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        });
+    }
+}
+
+fn canopy_blocks_view(
+    pose: &GlobalTransform,
+    bounds: &Aabb,
+    eye: Vec3,
+    creatures: &[Vec3],
+) -> bool {
+    let to_local = pose.affine().inverse();
+    let origin = to_local.transform_point3(eye);
+    let local_bounds = Aabb3d::new(bounds.center, bounds.half_extents);
+    creatures.iter().any(|&creature| {
+        let delta = to_local.transform_point3(creature) - origin;
+        Dir3::new(delta).is_ok_and(|direction| {
+            // Include a camera already inside the canopy and exclude anything behind the creature.
+            RayCast3d::new(origin, direction, delta.length() * 0.99)
+                .aabb_intersection_at(&local_bounds)
+                .is_some()
+        })
+    })
+}
+
+fn update_dressing(world: &mut World, focus: Vec3) {
+    let elapsed = world.resource::<Time>().elapsed_secs();
+    let Some(dressing) = world.get_resource::<Dressing>() else {
+        return;
+    };
+    if elapsed < dressing.next_update {
+        return;
+    }
+    let server = world.resource::<AssetServer>().clone();
+    world.resource_scope(|world, mut dressing: Mut<Dressing>| {
+        dressing.next_update = elapsed + 0.22;
+        let mut added = 0;
+        for (index, row) in island_dressing().iter().enumerate() {
+            if row.care().is_some() || row.food().is_some() || row.garden() {
+                continue;
+            }
+            let position = Vec3::from_array(row.position);
+            let distance = position.xz().distance(focus.xz());
+            let tree = row.asset.contains("/sanctuary/")
+                && (row.kind.contains("tree")
+                    || matches!(
+                        row.kind.as_str(),
+                        "hearth_oak"
+                            | "autumn_maple"
+                            | "silver_birch"
+                            | "highland_pine"
+                            | "river_willow"
+                            | "coastal_cypress"
+                    ));
+            let small = row.asset.contains("/props/") && row.kind != "celestial_sundial_ring";
+            let limit = if small {
+                62.
+            } else if tree {
+                245.
+            } else {
+                165.
+            };
+            if distance > limit {
+                if let Some(&(entity, _)) = dressing.active.get(&index) {
+                    // Keep the parent alive while Bevy may still be attaching
+                    // asynchronous glTF children. The hidden instance can be reused.
+                    if let Some(mut range) = world.get_mut::<DressingRange>(entity) {
+                        range.0 = false;
+                    }
+                }
+                continue;
+            }
+            let has_lods = small || tree || row.kind == "bramble_thicket";
+            let lod = if !has_lods || distance < 38. {
+                0
+            } else if distance < 92. {
+                1
+            } else {
+                2
+            };
+            if let Some(&(entity, active)) = dressing.active.get(&index) {
+                if let Some(mut range) = world.get_mut::<DressingRange>(entity) {
+                    range.0 = true;
+                }
+                if active != lod {
+                    let scenes = &dressing.models[&row.asset];
+                    world
+                        .entity_mut(entity)
+                        .insert(SceneRoot(scenes[lod].clone()));
+                    dressing.active.insert(index, (entity, lod));
+                }
+            } else if added < 128 {
+                let scenes = dressing.models.entry(row.asset.clone()).or_insert_with(|| {
+                    std::array::from_fn(|level| {
+                        let level = if has_lods { level } else { 0 };
+                        server.load(GltfAssetLabel::Scene(level).from_asset(row.asset.clone()))
+                    })
+                });
+                let mut root = world.spawn((
+                    Name::new(row.kind.clone()),
+                    SceneRoot(scenes[lod].clone()),
+                    Transform::from_translation(position)
+                        .with_rotation(Quat::from_rotation_y(row.yaw))
+                        .with_scale(Vec3::splat(row.scale)),
+                    Fvr04ProductionRuntimeSceneRoot,
+                    DressingRange(true),
+                    bevy::picking::Pickable::IGNORE,
+                ));
+                if small {
+                    root.insert(SmallDressing);
+                }
+                root.observe(configure_scene);
+                dressing.active.insert(index, (root.id(), lod));
+                added += 1;
+            }
+        }
+        let changes: Vec<_> = world
+            .query::<(Entity, &DressingShadow, Has<NotShadowCaster>)>()
+            .iter(world)
+            .filter_map(|(entity, owner, disabled)| {
+                let pose = world.get::<Transform>(owner.0)?;
+                let hide = pose.translation.xz().distance_squared(focus.xz()) > 55.0 * 55.0;
+                (hide != disabled).then_some((entity, hide))
+            })
+            .collect();
+        for (entity, hide) in changes {
+            let mut entity = world.entity_mut(entity);
+            if hide {
+                entity.insert(NotShadowCaster);
+            } else {
+                entity.remove::<NotShadowCaster>();
+            }
+        }
+    });
+}

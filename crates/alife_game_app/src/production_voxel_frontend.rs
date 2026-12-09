@@ -108,6 +108,8 @@ pub struct Fvr05ProductionUxSettings {
     pub show_settings: bool,
     pub show_overlays: bool,
     pub pause_on_focus_loss: bool,
+    #[serde(default)]
+    pub preferences: ProductionPlayerPreferences,
     pub selected_stable_id: Option<u64>,
     pub source_save_path: String,
     pub runtime_save_path: String,
@@ -115,6 +117,29 @@ pub struct Fvr05ProductionUxSettings {
     pub asset_manifest_path: String,
     pub backend_descriptor: String,
     pub validation_receipt: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProductionPlayerPreferences {
+    /// Master, ambience, creatures, and foley.
+    pub volumes: [f32; 4],
+    pub mute_on_unfocus: bool,
+    pub high_contrast: bool,
+    pub captions: bool,
+    pub reduced_motion: bool,
+}
+
+impl Default for ProductionPlayerPreferences {
+    fn default() -> Self {
+        Self {
+            volumes: [0.8, 0.65, 0.78, 0.70],
+            mute_on_unfocus: false,
+            high_contrast: false,
+            captions: false,
+            reduced_motion: false,
+        }
+    }
 }
 
 impl Fvr05ProductionUxSettings {
@@ -167,6 +192,7 @@ impl Fvr05ProductionUxSettings {
             show_settings: false,
             show_overlays: false,
             pause_on_focus_loss: true,
+            preferences: ProductionPlayerPreferences::default(),
             selected_stable_id: None,
             source_save_path: launch.app_launch.save_path.display().to_string(),
             runtime_save_path: runtime_save.display().to_string(),
@@ -204,6 +230,11 @@ impl Fvr05ProductionUxSettings {
         if self.schema != FVR05_PRODUCTION_UX_SCHEMA
             || self.schema_version != FVR05_PRODUCTION_UX_SCHEMA_VERSION
             || !self.simulation_speed.is_finite()
+            || self
+                .preferences
+                .volumes
+                .iter()
+                .any(|volume| !(0.0..=1.0).contains(volume))
             || !(0.10..=5.0).contains(&self.simulation_speed)
             || self.camera_mode.trim().is_empty()
             || self.source_save_path.trim().is_empty()
@@ -1673,6 +1704,8 @@ mod tests {
         assert_eq!(migrated.playback_mode(), crate::ProductionRunMode::MaxSpeed);
         for mode in [
             crate::ProductionRunMode::OneX,
+            crate::ProductionRunMode::TwoX,
+            crate::ProductionRunMode::FourX,
             crate::ProductionRunMode::MaxSpeed,
             crate::ProductionRunMode::HeadlessMaxSpeed,
         ] {

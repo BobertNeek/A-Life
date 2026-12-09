@@ -12,6 +12,7 @@ fn row(world: &mut World, parent: Entity, height: f32, gap: f32) -> Entity {
                 column_gap: Val::Px(gap),
                 ..default()
             },
+            AccessibilityNode(accesskit::Node::new(Role::Group)),
             ChildOf(parent),
         ))
         .id()
@@ -87,8 +88,8 @@ fn person(world: &mut World, parent: Entity, member: &Member, portrait_height: O
             ..default()
         },
         a11y(if focal { Role::Image } else { Role::Button }, &label),
-        BorderColor::all(if focal { ink::JADE } else { ink::WELL }),
-        BackgroundColor(ink::WELL),
+        BorderColor::all(if focal { paper::SAGE } else { paper::WALNUT }),
+        BackgroundColor(paper::WELL),
         ChildOf(parent),
     ));
     if !focal {
@@ -184,6 +185,15 @@ pub(super) fn draw(world: &mut World) {
         return;
     }
     let art = signs(world);
+    let state = world.resource::<State>();
+    let can_promote = state.album.as_ref().is_some_and(|album| {
+        state.archived.contains_key(&album.focus)
+            || world
+                .get_non_send_resource::<ProductionGpuBrainRuntimeResource>()
+                .is_some_and(|runtime| {
+                    menu::breed_eligible(&runtime.runtime, album.focus).is_some()
+                })
+    });
     let root = world.spawn((
         Name::new("Family album"),
         a11y(Role::Dialog, "Family album. A snapshot of this world. Select a relative to explore. Escape closes."),
@@ -199,22 +209,25 @@ pub(super) fn draw(world: &mut World) {
         RelativeCursorPosition::default(),
         FocusPolicy::Block,
         GlobalZIndex(95),
-        BackgroundColor(Color::srgba(0.035, 0.070, 0.085, 0.63)),
+        BackgroundColor(Color::srgba_u8(46, 35, 26, 95)),
     )).id();
     let portrait_height = if compact { 49. } else { 84. };
     let panel = world
         .spawn((
             Node {
                 width: Val::Percent(91.),
-                max_width: Val::Px(358.),
-                height: Val::Px(if compact { 224. } else { 272. }),
-                padding: UiRect::all(Val::Px(6.)),
+                max_width: Val::Px(420.),
+                height: Val::Auto,
+                padding: UiRect::all(Val::Px(12.)),
+                border: UiRect::all(Val::Px(2.)),
                 flex_direction: FlexDirection::Column,
                 align_items: AlignItems::Center,
-                border_radius: BorderRadius::all(Val::Px(22.)),
+                border_radius: BorderRadius::all(Val::Px(12.)),
                 ..default()
             },
-            BackgroundColor(ink::GLASS),
+            BackgroundColor(paper::PAPER.with_alpha(1.)),
+            BorderColor::all(paper::WALNUT),
+            AccessibilityNode(accesskit::Node::new(Role::Group)),
             ChildOf(root),
         ))
         .id();
@@ -236,7 +249,7 @@ pub(super) fn draw(world: &mut World) {
                 31.,
             );
         }
-        quiet_sign(w, head, &art, "family", "Recorded family", 25.);
+        w.spawn((paper::text("Kinship Album", 17.), ChildOf(head)));
         let close = button(
             w,
             head,
@@ -331,14 +344,71 @@ pub(super) fn draw(world: &mut World) {
                 );
             }
         }
-        if let Some(mut focus) = w.get_resource_mut::<InputFocus>() {
-            focus.set(close);
+        if can_promote {
+            let promote = row(w, panel, 41., 7.);
+            if let Some(name) = &state.promotion_name {
+                promotion_control(
+                    w,
+                    promote,
+                    Control::BreedName,
+                    if name.is_empty() { "Breed Name" } else { name },
+                );
+                promotion_control(w, promote, Control::KeepBreed, "Keep");
+                promotion_control(w, promote, Control::CancelBreed, "Cancel");
+            } else {
+                promotion_control(w, promote, Control::Promote, "Promote");
+            }
+            if let Some(status) = state.promotion_status {
+                w.spawn((paper::text(status, 13.), ChildOf(panel)));
+            }
         }
         // Entity indices are recycled; walk the actual rendered tree in reading order.
         state.controls.clear();
         tab_order(w, panel, &mut state.controls);
+        let desired = state
+            .edit_focus
+            .take()
+            .and_then(|control| {
+                state
+                    .controls
+                    .iter()
+                    .copied()
+                    .find(|entity| w.get::<Control>(*entity) == Some(&control))
+            })
+            .unwrap_or(close);
+        if let Some(mut focus) = w.get_resource_mut::<InputFocus>() {
+            focus.set(desired);
+        }
         state.root = Some(root);
     });
+}
+
+fn promotion_control(world: &mut World, parent: Entity, action: Control, text: &str) {
+    let access = if action == Control::BreedName {
+        let mut node = a11y(Role::TextInput, "Breed name");
+        node.set_value(text);
+        node.add_action(A11yAction::Click);
+        node
+    } else {
+        a11y(Role::Button, text)
+    };
+    world
+        .spawn((
+            action,
+            access,
+            FocusPolicy::Block,
+            Interaction::None,
+            ChildOf(parent),
+            Node {
+                padding: UiRect::axes(Val::Px(12.), Val::Px(6.)),
+                border: UiRect::all(Val::Px(1.5)),
+                border_radius: BorderRadius::all(Val::Px(8.)),
+                ..default()
+            },
+            BackgroundColor(paper::WELL),
+            BorderColor::all(paper::WALNUT),
+        ))
+        .with_child(paper::text(text, 15.));
 }
 
 fn tab_order(world: &World, root: Entity, controls: &mut Vec<Entity>) {

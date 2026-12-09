@@ -1,11 +1,15 @@
 //! Island chunk and prop rendering for the playable world.
-mod groundcover;
+pub(super) mod atmosphere;
+mod foliage;
+pub(super) mod materials;
 mod nursery;
+pub(super) mod sanctuary_render;
+mod terrain_layers;
+pub(super) mod water_surface;
 use super::*;
 use bevy::{
     gltf::{Gltf, GltfMesh},
     light::NotShadowCaster,
-    pbr::ExtendedMaterial,
     prelude::*,
 };
 
@@ -19,17 +23,27 @@ fn placements() -> &'static [Prop] {
     })
 }
 pub(super) fn has_baked_art(terrain: Option<&alife_world::WorldTerrain>) -> bool {
-    terrain.is_some_and(|terrain| terrain.binding() == alife_world::island_terrain().binding())
+    terrain.is_some_and(|terrain| {
+        terrain.binding() == alife_world::island_terrain().binding() || is_v2(terrain)
+    })
+}
+
+pub(super) fn is_v2(terrain: &alife_world::WorldTerrain) -> bool {
+    terrain.binding() == alife_world::island_v2_terrain().binding()
 }
 
 #[derive(Resource)]
 pub(super) struct IslandAssets {
     terrain: Handle<Gltf>,
     props: BTreeMap<String, Handle<Gltf>>,
+    v2: bool,
     surface: std::sync::Arc<alife_world::TerrainSurface>,
-    spawned: bool,
+    pub(super) spawned: bool,
     bootstrap_ground: Option<Entity>,
     next_update: f64,
+    terrain_roughness: Vec<(Handle<StandardMaterial>, f32)>,
+    terrain_textures: Vec<Handle<Image>>,
+    wet: bool,
 }
 #[derive(Component)]
 pub(super) struct TerrainLod {
@@ -37,17 +51,6 @@ pub(super) struct TerrainLod {
     meshes: [Handle<Mesh>; 3],
     center: Vec3,
     current: usize,
-}
-#[derive(Component)]
-pub(super) struct TerrainExtendedLod {
-    materials: [Handle<terrain_shaders::IslandTerrainMaterial>; 3],
-}
-#[derive(Resource)]
-struct IslandTerrainShaderAssets {
-    terrain_ao: Handle<Image>,
-    fallback_white: Handle<Image>,
-    fallback_normal: Handle<Image>,
-    origin_span: Vec4,
 }
 #[derive(Component)]
 pub(super) struct PropRange {
@@ -85,10 +88,6 @@ pub(super) struct ShadowConfigCache {
     current: Option<CachedShadowConfig>,
 }
 
-const SHADOW_OVERLAP_PROPORTION: f32 = 0.12;
-const SHADOW_TREE_HEADROOM_M: f32 = 22.0;
-const SHADOW_VALLEY_MARGIN_M: f32 = 6.0;
-
 impl ShadowConfigCache {
     fn desired(&mut self, inputs: ShadowCascadeInputs) -> &bevy::light::CascadeShadowConfig {
         if self.current.as_ref().is_none_or(|c| c.inputs != inputs) {
@@ -99,7 +98,7 @@ impl ShadowConfigCache {
                     minimum_distance: inputs.near,
                     maximum_distance: inputs.far,
                     first_cascade_far_bound: inputs.near + (inputs.far - inputs.near) * 0.55,
-                    overlap_proportion: SHADOW_OVERLAP_PROPORTION,
+                    overlap_proportion: 0.18,
                 }
                 .build(),
             });
@@ -110,52 +109,6 @@ impl ShadowConfigCache {
             .expect("desired cascade config")
             .config
     }
-}
-
-/// Computes tight orthographic shadow near/far bounds by sampling the actual terrain
-/// elevation inside the visible ground footprint and projecting the resulting relief
-/// box (plus tree canopy headroom) along the camera forward axis.
-pub(super) fn tight_shadow_depth_bounds(
-    camera: &Transform,
-    height: f32,
-    focus: Vec3,
-    surface: &alife_world::TerrainSurface,
-) -> (f32, f32) {
-    let forward = camera.rotation * Vec3::NEG_Z;
-    let half_extent = (height * 0.90).clamp(6.0, 260.0);
-
-    let mut min_h = focus.y;
-    let mut max_h = focus.y;
-    for iz in -2..=2 {
-        let wz = focus.z + (iz as f32 * 0.5) * half_extent;
-        for ix in -2..=2 {
-            let wx = focus.x + (ix as f32 * 0.5) * half_extent;
-            if let Some(h) = surface.height(wx, wz) {
-                min_h = min_h.min(h);
-                max_h = max_h.max(h);
-            }
-        }
-    }
-
-    let min_y = min_h - SHADOW_VALLEY_MARGIN_M;
-    let max_y = max_h + SHADOW_TREE_HEADROOM_M;
-
-    let mut min_depth = f32::INFINITY;
-    let mut max_depth = f32::NEG_INFINITY;
-    for sx in [-1.0_f32, 1.0] {
-        for sz in [-1.0_f32, 1.0] {
-            for y in [min_y, max_y] {
-                let corner = Vec3::new(focus.x + sx * half_extent, y, focus.z + sz * half_extent);
-                let depth = (corner - camera.translation).dot(forward);
-                min_depth = min_depth.min(depth);
-                max_depth = max_depth.max(depth);
-            }
-        }
-    }
-
-    let near = (min_depth - 6.0).max(0.1);
-    let far = (max_depth + 10.0).max(near + 16.0);
-    (near, far)
 }
 
 fn cascade_configs_equal(
@@ -221,12 +174,20 @@ fn prop_view_state(
 }
 
 pub(super) fn stop(world: &mut World) {
-    world.remove_resource::<IslandAssets>();
-    world.remove_resource::<IslandTerrainShaderAssets>();
-    if let Some(mut phases) = world.get_resource_mut::<terrain_shaders::IslandShaderPhaseState>() {
-        phases.water = None;
-        phases.groundcover = None;
+    if let Some(island) = world.remove_resource::<IslandAssets>() {
+        if island.wet {
+            let mut materials = world.resource_mut::<Assets<StandardMaterial>>();
+            for (handle, dry) in island.terrain_roughness {
+                if let Some(material) = materials.get_mut(&handle) {
+                    material.perceptual_roughness = dry;
+                }
+            }
+        }
     }
+    atmosphere::restore_camera(world);
+    world.remove_resource::<water_surface::BakedWater>();
+    world.remove_resource::<materials::IslandMaterials>();
+    world.remove_resource::<foliage::WindMaterials>();
 }
 pub(super) fn start(world: &mut World) {
     let Some(selected) = world.get_resource::<creature_grounding::SelectedTerrain>() else {
@@ -235,7 +196,10 @@ pub(super) fn start(world: &mut World) {
     if !has_baked_art(Some(&selected.0)) {
         return;
     }
+    let v2 = is_v2(&selected.0);
+    let sanctuary = v2.then(|| selected.0.clone());
     let surface = selected.0.surface().clone();
+    stop(world);
     world.insert_resource(IslandActive);
     let mut lights = world.query_filtered::<(
         Entity,
@@ -261,12 +225,32 @@ pub(super) fn start(world: &mut World) {
         return;
     };
     let mut handles = BTreeMap::new();
-    for p in placements() {
-        handles
-            .entry(p.kind.clone())
-            .or_insert_with(|| server.load(format!("landscape/island/{}.glb", p.kind)));
+    if !v2 {
+        for p in placements() {
+            handles
+                .entry(p.kind.clone())
+                .or_insert_with(|| server.load(format!("landscape/island/{}.glb", p.kind)));
+        }
     }
-    let terrain = server.load("landscape/island/terrain-chunks.glb");
+    let terrain = server.load(if v2 {
+        "landscape/island-v2/terrain-chunks.glb"
+    } else {
+        "landscape/island/terrain-chunks.glb"
+    });
+    let details: Vec<(String, Handle<Scene>)> = if v2 {
+        ["inland-water", "surface-detail"]
+            .into_iter()
+            .map(|name| {
+                let scene = server.load(
+                    bevy::gltf::GltfAssetLabel::Scene(0)
+                        .from_asset(format!("landscape/island-v2/{name}.glb")),
+                );
+                (name.to_owned(), scene)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let size = Vec2::splat(10000.0);
     let center = Vec3::new(
         surface.origin_x + (surface.width - 1) as f32 * surface.spacing * 0.5,
@@ -293,112 +277,155 @@ pub(super) fn start(world: &mut World) {
             Fvr04ProductionRuntimeSceneRoot,
         ))
         .id();
-    let (terrain_origin, terrain_span) = terrain_shaders::surface_world_bounds(&surface);
-    let terrain_ao = world
-        .resource_mut::<Assets<Image>>()
-        .add(terrain_shaders::bake_terrain_ao_image(&surface));
-    let fallback_white =
-        world
-            .resource_mut::<Assets<Image>>()
-            .add(terrain_shaders::fallback_pixel_image(
-                [255, 255, 255, 255],
-                true,
-            ));
-    let fallback_normal =
-        world
-            .resource_mut::<Assets<Image>>()
-            .add(terrain_shaders::fallback_pixel_image(
-                [128, 128, 255, 255],
-                false,
-            ));
-    world.insert_resource(IslandTerrainShaderAssets {
-        terrain_ao,
-        fallback_white,
-        fallback_normal,
-        origin_span: Vec4::new(
-            terrain_origin.x,
-            terrain_origin.y,
-            terrain_span.x,
-            terrain_span.y,
-        ),
-    });
     world.insert_resource(IslandAssets {
         terrain,
         props: handles,
+        v2,
         surface: surface.clone(),
         spawned: false,
         bootstrap_ground: Some(bootstrap_ground),
         next_update: 0.0,
+        terrain_roughness: Vec::new(),
+        terrain_textures: Vec::new(),
+        wet: false,
     });
-    nursery::plant(world, &surface);
-    let water_bundle = terrain_water::island_water_bundle(&surface, size, center);
-    let (shore, ripple, shore_sdf) = {
-        let mut images = world.resource_mut::<Assets<Image>>();
-        (
-            images.add(water_bundle.shore_color),
-            images.add(water_bundle.ripple_normal),
-            images.add(water_bundle.shore_sdf),
-        )
-    };
-    let mesh = world.resource_mut::<Assets<Mesh>>().add(water_bundle.mesh);
-    if world.contains_resource::<Assets<terrain_shaders::IslandWaterMaterial>>() {
-        let mut base = water_bundle.base_material;
-        base.base_color_texture = Some(shore);
-        // Ripple normals are sampled via 3-tap hexagonal stochastic tiling in island_water.wgsl.
-        base.normal_map_texture = None;
-        let water_mat = world
-            .resource_mut::<Assets<terrain_shaders::IslandWaterMaterial>>()
-            .add(ExtendedMaterial {
-                base,
-                extension: terrain_shaders::IslandWaterExtension {
-                    params: terrain_shaders::IslandWaterUniform {
-                        origin_span: Vec4::new(
-                            water_bundle.origin.x,
-                            water_bundle.origin.y,
-                            water_bundle.span.x,
-                            water_bundle.span.y,
-                        ),
-                        wave_params: Vec4::new(0.0, 0.22, 0.85, 1.0 / water_bundle.ripple_metres),
-                        foam_color: Vec4::new(0.84, 0.90, 0.87, 0.72),
-                        field_params: Vec4::new(
-                            terrain_shaders::WATER_SDF_MAX_DEPTH_M,
-                            terrain_shaders::WATER_SDF_MAX_DIST_M,
-                            0.045,
-                            0.0,
-                        ),
-                    },
-                    shore_sdf,
-                    ripple_normal: ripple,
-                },
-            });
-        if let Some(mut phases) =
-            world.get_resource_mut::<terrain_shaders::IslandShaderPhaseState>()
-        {
-            phases.water = Some(water_mat.clone());
+    if v2 {
+        materials::spawn(world, &surface, size, center);
+        if let Some(terrain) = sanctuary.as_ref() {
+            sanctuary_render::start(world, terrain);
         }
-        world.spawn((
-            Name::new("Approved terrain water"),
-            Mesh3d(mesh),
-            MeshMaterial3d(water_mat),
-            Transform::from_translation(center),
-            NotShadowCaster,
-            Fvr04ProductionRuntimeSceneRoot,
-        ));
+        atmosphere::spawn_particles(world, &surface);
+        for (name, scene) in details {
+            let is_water = name == "inland-water";
+            let mut root = world.spawn((
+                Name::new(name),
+                SceneRoot(scene),
+                Fvr04ProductionRuntimeSceneRoot,
+                bevy::picking::Pickable::IGNORE,
+            ));
+            if is_water {
+                root.observe(register_water);
+            } else {
+                root.observe(light_ground_cover);
+            }
+        }
+        return;
+    }
+    nursery::plant(world, &surface);
+    let (mesh, mut material, images) = terrain_water::island_water(&surface, size, center);
+    let [shore, ripple] = images.map(|image| world.resource_mut::<Assets<Image>>().add(image));
+    material.base_color_texture = Some(shore);
+    material.normal_map_texture = Some(ripple);
+    let mesh = world.resource_mut::<Assets<Mesh>>().add(mesh);
+    let water = world
+        .resource_mut::<Assets<StandardMaterial>>()
+        .add(material);
+    world.spawn((
+        Name::new("Approved terrain water"),
+        Mesh3d(mesh),
+        MeshMaterial3d(water),
+        Transform::from_translation(center),
+        NotShadowCaster,
+        Fvr04ProductionRuntimeSceneRoot,
+    ));
+}
+
+fn register_water(
+    ready: On<bevy::scene::SceneInstanceReady>,
+    children: Query<&Children>,
+    geometry: Query<(&Mesh3d, &MeshMaterial3d<StandardMaterial>)>,
+    parents: Query<&ChildOf>,
+    names: Query<&Name>,
+    transforms: bevy::transform::helper::TransformHelper,
+    meshes: Res<Assets<Mesh>>,
+    island: Res<IslandAssets>,
+    materials: Res<materials::IslandMaterials>,
+    art_materials: Res<Assets<StandardMaterial>>,
+    mut waters: ResMut<Assets<materials::Water>>,
+    mut images: ResMut<Assets<Image>>,
+    mut commands: Commands,
+) {
+    let mut water = water_surface::BakedWater::new(&island.surface);
+    for entity in children.iter_descendants(ready.entity) {
+        commands
+            .entity(entity)
+            .insert((NotShadowCaster, bevy::picking::Pickable::IGNORE));
+        if let (Ok((handle, art_material)), Ok(pose)) = (
+            geometry.get(entity),
+            transforms.compute_global_transform(entity),
+        ) {
+            let waterfall = names
+                .get(entity)
+                .is_ok_and(|name| name.contains("Mist_Falls"))
+                || parents.get(entity).is_ok_and(|parent| {
+                    names
+                        .get(parent.parent())
+                        .is_ok_and(|name| name.contains("Mist_Falls"))
+                });
+            let material = materials.freshwater(waterfall);
+            commands
+                .entity(entity)
+                .remove::<MeshMaterial3d<StandardMaterial>>()
+                .insert(MeshMaterial3d(material.clone()));
+            if let Some(mesh) = meshes.get(&handle.0) {
+                water.mesh(mesh, &pose);
+                if let Some(material) = waters.get_mut(&material) {
+                    let edge = waterfall
+                        .then(|| water_surface::feathered_waterfall_edges(mesh))
+                        .flatten()
+                        .map(|image| images.add(image));
+                    let detail = art_materials
+                        .get(art_material)
+                        .and_then(|art| art.normal_map_texture.clone());
+                    material.bind_surface_detail(edge, detail);
+                }
+            }
+        }
+    }
+    let wet_cells = water.covered_cells();
+    if wet_cells == 0 {
+        warn!("Island water scene has no projectable surface");
     } else {
-        let mut material = water_bundle.base_material;
-        material.base_color_texture = Some(shore);
-        material.normal_map_texture = Some(ripple);
-        let water = world
-            .resource_mut::<Assets<StandardMaterial>>()
-            .add(material);
-        world.spawn((
-            Name::new("Approved terrain water"),
-            Mesh3d(mesh),
-            MeshMaterial3d(water),
-            Transform::from_translation(center),
-            NotShadowCaster,
-            Fvr04ProductionRuntimeSceneRoot,
-        ));
+        info!("Island water: {wet_cells} projected cells");
+        commands.insert_resource(water);
+    }
+}
+
+fn light_ground_cover(
+    ready: On<bevy::scene::SceneInstanceReady>,
+    children: Query<&Children>,
+    geometry: Query<(&Mesh3d, &MeshMaterial3d<StandardMaterial>)>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut commands: Commands,
+) {
+    let mut adjusted_meshes = std::collections::HashSet::new();
+    let mut adjusted_materials = std::collections::HashSet::new();
+    for entity in children.iter_descendants(ready.entity) {
+        commands
+            .entity(entity)
+            .insert((NotShadowCaster, bevy::picking::Pickable::IGNORE));
+        if let Ok((handle, material)) = geometry.get(entity) {
+            commands
+                .entity(entity)
+                .insert(foliage::WindSurface::AuthoredGroundCover);
+            if adjusted_meshes.insert(handle.id()) {
+                if let Some(mesh) = meshes.get_mut(&handle.0) {
+                    mesh.insert_attribute(
+                        Mesh::ATTRIBUTE_NORMAL,
+                        vec![[0., 1., 0.]; mesh.count_vertices()],
+                    );
+                }
+            }
+            if adjusted_materials.insert(material.id()) {
+                if let Some(material) = materials.get_mut(&material.0) {
+                    // Both card faces are visible and use the same upward lighting normal.
+                    material.cull_mode = None;
+                    material.double_sided = false;
+                    material.perceptual_roughness = 1.;
+                }
+            }
+        }
     }
 }
 /// The real island is immediately visible, even while the authored glTF is
@@ -459,6 +486,13 @@ pub(super) fn view_height(projection: &Projection) -> f32 {
         _ => 30.0,
     }
 }
+
+pub(super) const FIELD_FOV: f32 = 1.10;
+
+pub(super) fn field_view(target: Vec3) -> Transform {
+    let focus = target + Vec3::Y * 0.70;
+    Transform::from_translation(focus + Vec3::new(2.0, 4.65, 23.7)).looking_at(focus, Vec3::Y)
+}
 pub(super) fn focus_on_surface(camera: &Transform, surface: &alife_world::TerrainSurface) -> Vec3 {
     let d = camera.rotation * Vec3::NEG_Z;
     surface
@@ -474,16 +508,23 @@ pub(super) fn focus_on_surface(camera: &Transform, surface: &alife_world::Terrai
         .map(|p| Vec3::new(p.x, p.y, p.z))
         .unwrap_or_else(|| camera.translation + d * (-camera.translation.y / d.y.min(-0.01)))
 }
-#[derive(bevy::ecs::system::SystemParam)]
-pub(super) struct IslandSpawnResources<'w> {
-    meshes: Option<ResMut<'w, Assets<Mesh>>>,
-    standard_materials: Option<Res<'w, Assets<StandardMaterial>>>,
-    terrain_materials: Option<ResMut<'w, Assets<terrain_shaders::IslandTerrainMaterial>>>,
-    groundcover_materials: Option<ResMut<'w, Assets<terrain_shaders::GroundcoverWindMaterial>>>,
-    terrain_shader_assets: Option<Res<'w, IslandTerrainShaderAssets>>,
-    phase_state: Option<ResMut<'w, terrain_shaders::IslandShaderPhaseState>>,
-}
 
+/// Orthographic eye placement backs far away to keep terrain below its near
+/// plane. The viewing footprint, rather than that synthetic origin, controls LOD.
+pub(super) fn viewing_eye(
+    camera: &Transform,
+    projection: &Projection,
+    surface: Option<&alife_world::TerrainSurface>,
+) -> Vec3 {
+    let (Projection::Orthographic(view), Some(surface)) = (projection, surface) else {
+        return camera.translation;
+    };
+    let height = match view.scaling_mode {
+        ScalingMode::FixedVertical { viewport_height } => viewport_height * view.scale,
+        _ => view.area.height(),
+    };
+    focus_on_surface(camera, surface) + camera.rotation * Vec3::Z * height
+}
 #[allow(
     clippy::too_many_arguments,
     clippy::type_complexity,
@@ -495,14 +536,15 @@ pub(super) fn update(
     assets: Option<ResMut<IslandAssets>>,
     gltfs: Option<Res<Assets<Gltf>>>,
     gltf_meshes: Option<Res<Assets<GltfMesh>>>,
-    mut spawn_resources: IslandSpawnResources,
+    standard_materials: Option<Res<Assets<StandardMaterial>>>,
+    mut images: Option<ResMut<Assets<Image>>>,
     mut chunks: Query<
         (
             &mut Mesh3d,
             Option<&mut MeshMaterial3d<StandardMaterial>>,
-            Option<&mut MeshMaterial3d<terrain_shaders::IslandTerrainMaterial>>,
-            Option<&TerrainExtendedLod>,
             &mut TerrainLod,
+            Entity,
+            Has<NotShadowCaster>,
         ),
         Without<PropRange>,
     >,
@@ -533,14 +575,9 @@ pub(super) fn update(
             return;
         }
         let surface = &assets.surface;
+        let mut material_handles = BTreeMap::new();
         let nx = (surface.width - 1).div_ceil(32);
         let nz = (surface.depth - 1).div_ceil(32);
-
-        let mut extended_terrain_cache: BTreeMap<
-            bevy::asset::AssetId<StandardMaterial>,
-            Handle<terrain_shaders::IslandTerrainMaterial>,
-        > = BTreeMap::new();
-
         for z in 0..nz {
             for x in 0..nx {
                 let mesh_for = |level| {
@@ -557,102 +594,45 @@ pub(super) fn update(
                         .clone()
                         .expect("approved terrain material")
                 });
-                let extended_materials = if let (
-                    Some(std_mats),
-                    Some(ext_mats),
-                    Some(shader_assets),
-                ) = (
-                    spawn_resources.standard_materials.as_deref(),
-                    spawn_resources.terrain_materials.as_deref_mut(),
-                    spawn_resources.terrain_shader_assets.as_deref(),
-                ) {
-                    let mut wrapped = Vec::with_capacity(3);
-                    for handle in &materials {
-                        let id = handle.id();
-                        if let Some(cached) = extended_terrain_cache.get(&id) {
-                            wrapped.push(cached.clone());
-                            continue;
-                        }
-                        if let Some(src) = std_mats.get(handle) {
-                            let mut base = src.clone();
-                            let detail_albedo = base.base_color_texture.take();
-                            let detail_normal = base.normal_map_texture.take();
-                            let flags = u32::from(detail_albedo.is_some())
-                                | (u32::from(detail_normal.is_some()) << 1);
-                            let ext_handle = ext_mats.add(ExtendedMaterial {
-                                base,
-                                extension: terrain_shaders::IslandTerrainExtension {
-                                    params: terrain_shaders::IslandTerrainUniform {
-                                        origin_span: shader_assets.origin_span,
-                                        detail_params: Vec4::new(
-                                            1.0 / 6.0,
-                                            0.82,
-                                            0.085,
-                                            flags as f32,
-                                        ),
-                                    },
-                                    terrain_ao: shader_assets.terrain_ao.clone(),
-                                    detail_albedo: detail_albedo
-                                        .unwrap_or_else(|| shader_assets.fallback_white.clone()),
-                                    detail_normal: detail_normal
-                                        .unwrap_or_else(|| shader_assets.fallback_normal.clone()),
-                                },
-                            });
-                            extended_terrain_cache.insert(id, ext_handle.clone());
-                            wrapped.push(ext_handle);
-                        }
-                    }
-                    <[Handle<terrain_shaders::IslandTerrainMaterial>; 3]>::try_from(wrapped).ok()
-                } else {
-                    None
-                };
-
+                for handle in &materials {
+                    material_handles
+                        .entry(handle.id())
+                        .or_insert_with(|| handle.clone());
+                }
                 let cx = surface.origin_x
                     + (x * 32 + 16).min(surface.width - 1) as f32 * surface.spacing;
                 let cz = surface.origin_z
                     + (z * 32 + 16).min(surface.depth - 1) as f32 * surface.spacing;
                 let center = Vec3::new(cx, surface.height(cx, cz).unwrap_or(0.0), cz);
-                if let Some(ext_mats) = extended_materials {
-                    commands.spawn((
-                        Name::new(format!("Island chunk {x}/{z}")),
-                        Mesh3d(levels[0].clone()),
-                        MeshMaterial3d(ext_mats[0].clone()),
-                        Transform::default(),
-                        TerrainLod {
-                            meshes: levels,
-                            materials,
-                            center,
-                            current: 0,
-                        },
-                        TerrainExtendedLod {
-                            materials: ext_mats,
-                        },
-                        Fvr04ProductionRuntimeSceneRoot,
-                    ));
-                } else {
-                    commands.spawn((
-                        Name::new(format!("Island chunk {x}/{z}")),
-                        Mesh3d(levels[0].clone()),
-                        MeshMaterial3d(materials[0].clone()),
-                        Transform::default(),
-                        TerrainLod {
-                            meshes: levels,
-                            materials,
-                            center,
-                            current: 0,
-                        },
-                        Fvr04ProductionRuntimeSceneRoot,
-                    ));
-                }
+                commands.spawn((
+                    Name::new(format!("Island chunk {x}/{z}")),
+                    Mesh3d(levels[0].clone()),
+                    MeshMaterial3d(materials[0].clone()),
+                    Transform::default(),
+                    TerrainLod {
+                        meshes: levels,
+                        materials,
+                        center,
+                        current: 0,
+                    },
+                    Fvr04ProductionRuntimeSceneRoot,
+                ));
             }
         }
         let mut shared_prop_material = None;
-        let mut groundcover_sources: BTreeMap<String, [Handle<Mesh>; 3]> = BTreeMap::new();
-        let mut groundcover_placements = Vec::new();
-        let mut solid_and_tree_count = 0usize;
-        for p in placements() {
+        let prop_placements = if assets.v2 { &[] } else { placements() };
+        for p in prop_placements {
             let gltf = gltfs.get(&assets.props[&p.kind]).unwrap();
             let position = grounded_prop_position(&p.kind, p.position, surface);
+            let tree = matches!(p.kind.as_str(), "Broadleaf" | "Conifer" | "Sapling");
+            let small = matches!(p.kind.as_str(), "Grass" | "Fern" | "Flowers");
+            let distance = if small {
+                45.0
+            } else if tree {
+                360.0
+            } else {
+                SOLID_PROP_DRAW_DISTANCE
+            };
             let primitive = &gltf_meshes
                 .get(&gltf.named_meshes[format!("{}_L0", p.kind).as_str()])
                 .unwrap()
@@ -668,25 +648,7 @@ pub(super) fn update(
             let material = shared_prop_material
                 .get_or_insert_with(|| primitive.material.clone().unwrap())
                 .clone();
-
-            if groundcover::is_groundcover_kind(&p.kind) {
-                groundcover_sources.entry(p.kind.clone()).or_insert(levels);
-                groundcover_placements.push(groundcover::GroundcoverPlacement {
-                    kind: p.kind.as_str(),
-                    position,
-                    scale: p.scale,
-                    yaw: p.yaw,
-                });
-                continue;
-            }
-
-            let tree = matches!(p.kind.as_str(), "Broadleaf" | "Conifer" | "Sapling");
-            let distance = if tree {
-                360.0
-            } else {
-                SOLID_PROP_DRAW_DISTANCE
-            };
-            commands.spawn((
+            let mut entity = commands.spawn((
                 Name::new(format!("Island {}", p.kind)),
                 Mesh3d(levels[0].clone()),
                 MeshMaterial3d(material),
@@ -703,95 +665,55 @@ pub(super) fn update(
                 Visibility::Hidden,
                 Fvr04ProductionRuntimeSceneRoot,
             ));
-            solid_and_tree_count += 1;
-        }
-
-        let groundcover_instance_count = groundcover_placements.len();
-        let groundcover_batches = if let Some(meshes) = spawn_resources.meshes.as_deref_mut() {
-            groundcover::build_groundcover_batches(
-                groundcover_placements,
-                &groundcover_sources,
-                meshes,
-            )
-        } else {
-            Vec::new()
-        };
-        let groundcover_wind_material =
-            if let (Some(base_handle), Some(std_mats), Some(wind_mats)) = (
-                shared_prop_material.as_ref(),
-                spawn_resources.standard_materials.as_deref(),
-                spawn_resources.groundcover_materials.as_deref_mut(),
-            ) {
-                std_mats.get(base_handle).map(|src| {
-                    let handle = wind_mats.add(ExtendedMaterial {
-                        base: src.clone(),
-                        extension: terrain_shaders::GroundcoverWindExtension {
-                            params: terrain_shaders::GroundcoverWindUniform {
-                                params: Vec4::new(0.0, 0.055, 0.14, 0.0),
-                            },
-                        },
-                    });
-                    if let Some(phases) = spawn_resources.phase_state.as_deref_mut() {
-                        phases.groundcover = Some(handle.clone());
-                    }
-                    handle
-                })
-            } else {
-                None
-            };
-
-        let batch_count = groundcover_batches.len();
-        for batch in groundcover_batches {
-            if let Some(wind_mat) = groundcover_wind_material.as_ref() {
-                commands.spawn((
-                    Name::new(format!(
-                        "Island groundcover cell {}/{} ({})",
-                        batch.cell.0, batch.cell.1, batch.instance_count
-                    )),
-                    Mesh3d(batch.meshes[0].clone()),
-                    MeshMaterial3d(wind_mat.clone()),
-                    Transform::from_translation(batch.origin),
-                    PropRange {
-                        position: batch.origin,
-                        distance: batch.draw_distance,
-                        meshes: batch.meshes,
-                        current: 0,
-                        tree: false,
-                    },
-                    Visibility::Hidden,
-                    NotShadowCaster,
-                    Fvr04ProductionRuntimeSceneRoot,
-                ));
-            } else if let Some(prop_mat) = shared_prop_material.as_ref() {
-                commands.spawn((
-                    Name::new(format!(
-                        "Island groundcover cell {}/{} ({})",
-                        batch.cell.0, batch.cell.1, batch.instance_count
-                    )),
-                    Mesh3d(batch.meshes[0].clone()),
-                    MeshMaterial3d(prop_mat.clone()),
-                    Transform::from_translation(batch.origin),
-                    PropRange {
-                        position: batch.origin,
-                        distance: batch.draw_distance,
-                        meshes: batch.meshes,
-                        current: 0,
-                        tree: false,
-                    },
-                    Visibility::Hidden,
-                    NotShadowCaster,
-                    Fvr04ProductionRuntimeSceneRoot,
-                ));
+            if small {
+                entity.insert(NotShadowCaster);
             }
         }
-
-        info!(
-            "Island loaded: {nx}x{nz} terrain chunks, {solid_and_tree_count} trees/props, {batch_count} batched groundcover cells ({groundcover_instance_count} plants)"
-        );
+        info!("Island loaded: {nx}x{nz} terrain chunks, shared prop meshes, 3 LODs");
+        if let Some(materials) = standard_materials.as_deref() {
+            if assets.v2 {
+                let mut textures = BTreeMap::new();
+                for material in material_handles
+                    .values()
+                    .filter_map(|handle| materials.get(handle))
+                {
+                    for image in [
+                        &material.base_color_texture,
+                        &material.normal_map_texture,
+                        &material.metallic_roughness_texture,
+                        &material.occlusion_texture,
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        textures.entry(image.id()).or_insert_with(|| image.clone());
+                    }
+                }
+                assets.terrain_textures.extend(textures.into_values());
+            }
+            assets.terrain_roughness = material_handles
+                .into_values()
+                .filter_map(|handle| {
+                    Some((handle.clone(), materials.get(&handle)?.perceptual_roughness))
+                })
+                .collect();
+        }
         if let Some(ground) = assets.bootstrap_ground.take() {
             commands.entity(ground).despawn();
         }
         assets.spawned = true;
+    }
+    if let Some(images) = images.as_deref_mut() {
+        if let Some(index) = assets
+            .terrain_textures
+            .iter()
+            .position(|handle| images.contains(handle))
+        {
+            let handle = assets.terrain_textures.swap_remove(index);
+            if let Some(image) = images.get_mut(&handle) {
+                materials::filter_terrain_texture(image);
+            }
+        }
     }
     if time.elapsed_secs_f64() < assets.next_update {
         return;
@@ -805,7 +727,14 @@ pub(super) fn update(
             light.shadows_enabled = shadows_enabled;
         }
         if shadows_enabled {
-            let (near, far) = tight_shadow_depth_bounds(camera, height, focus, &assets.surface);
+            let distance = camera.translation.distance(focus);
+            let (near_padding, far_padding) = if assets.v2 {
+                (58.0, 58.0)
+            } else {
+                (90.0, 130.0)
+            };
+            let near = (distance - height * 0.5 - near_padding).max(0.1);
+            let far = distance + height * 0.5 + far_padding;
             let desired = shadow_configs.desired(ShadowCascadeInputs {
                 count: sun.cascades,
                 near,
@@ -819,8 +748,21 @@ pub(super) fn update(
             }
         }
     }
-    for (mut mesh, mut std_material, mut ext_material, ext_lod, mut lod) in &mut chunks {
+    for (mut mesh, material, mut lod, entity, no_shadow) in &mut chunks {
         let distance = Vec2::new(lod.center.x - focus.x, lod.center.z - focus.z).length();
+        if assets.v2 {
+            let offset = (lod.center.xz() - focus.xz()).abs();
+            let half_chunk = 16. * assets.surface.spacing;
+            let outside = (offset - Vec2::splat(half_chunk)).max(Vec2::ZERO);
+            let disable = outside.length_squared() > 55. * 55.;
+            if disable != no_shadow {
+                if disable {
+                    commands.entity(entity).insert(NotShadowCaster);
+                } else {
+                    commands.entity(entity).remove::<NotShadowCaster>();
+                }
+            }
+        }
         let occupied = creatures.iter().any(|c| {
             (c.translation.x - lod.center.x).abs() < assets.surface.spacing * 16.5
                 && (c.translation.z - lod.center.z).abs() < assets.surface.spacing * 16.5
@@ -834,14 +776,9 @@ pub(super) fn update(
         };
         if target != lod.current {
             mesh.0 = lod.meshes[target].clone();
-            if let Some(material) = std_material.as_deref_mut() {
+            if let Some(mut material) = material {
                 if material.0 != lod.materials[target] {
                     material.0 = lod.materials[target].clone();
-                }
-            }
-            if let (Some(material), Some(ext_lod)) = (ext_material.as_deref_mut(), ext_lod) {
-                if material.0 != ext_lod.materials[target] {
-                    material.0 = ext_lod.materials[target].clone();
                 }
             }
             lod.current = target;
@@ -868,7 +805,19 @@ pub(super) fn constrain_camera(
     let Some(active) = active else {
         return;
     };
+    let field_terrain = is_v2(&active.0);
     for (mut camera, mut projection) in &mut cameras {
+        if field_terrain && matches!(&*projection, Projection::Perspective(_)) {
+            let surface = active.0.surface();
+            let ground = surface
+                .height(camera.translation.x, camera.translation.z)
+                .unwrap_or(0.);
+            let floor = ground.max(active.0.water_level().unwrap_or(0.)) + 2.;
+            if camera.translation.y < floor {
+                camera.translation.y = floor;
+            }
+            continue;
+        }
         let height = view_height(&projection);
         if matches!(
             &*projection,

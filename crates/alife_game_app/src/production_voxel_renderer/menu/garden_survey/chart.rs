@@ -5,8 +5,8 @@ use alife_world::{orchard::OrchardStage, TerrainSurface};
 use image::{Rgba, RgbaImage};
 const W: u32 = 288;
 const H: u32 = 216;
-const PAPER: [u8; 3] = [46, 74, 74];
-const INK: [u8; 3] = [24, 47, 51];
+const PAPER: [u8; 3] = [245, 239, 225];
+const INK: [u8; 3] = [90, 70, 52];
 const PORCELAIN: [u8; 3] = [253, 237, 194];
 #[derive(Clone, Copy)]
 struct MapBounds {
@@ -85,38 +85,16 @@ pub(super) fn draw(
     selected: Option<VoxelTileCoord>,
 ) -> Image {
     let survey = MapBounds::new(plots);
-    let mut im = RgbaImage::from_fn(W, H, |x, y| {
-        let p = survey.position(x as f32, y as f32);
-        let (tone, relief) =
-            surface
-                .and_then(|s| s.sample(p.x, p.y))
-                .map_or((PAPER, 0.), |(h, g)| {
-                    // Spaced contour intervals express actual elevation, not walkability.
-                    let interval = (survey.units * 18.).max(0.22);
-                    let edge = (h / interval).rem_euclid(1.);
-                    let contour = (1. - (edge - 0.5).abs() * 13.).max(0.);
-                    (
-                        [67, 99, 92],
-                        (-g[0] - g[1] * 0.55).clamp(-1., 1.) * 13. - contour * 13.,
-                    )
-                });
-        let (gx, gy) = ((x + 20) % 28, (y + 22) % 28);
-        let grid = if (gx == 0 && gy < 3) || (gy == 0 && gx < 3) {
-            13.
-        } else {
-            0.
-        };
-        rgba(shade(tone, relief + grid))
-    });
+    let mut im = relief(surface, survey);
     // North needle and a fine instrument border. Neither implies an unobserved path.
     for y in 6..H - 6 {
         for x in [7, W - 8] {
-            im.put_pixel(x, y, rgba([110, 141, 124]));
+            im.put_pixel(x, y, rgba([184, 173, 155]));
         }
     }
     for x in 7..W - 7 {
         for y in [6, H - 7] {
-            im.put_pixel(x, y, rgba([110, 141, 124]));
+            im.put_pixel(x, y, rgba([184, 173, 155]));
         }
     }
     for y in 0_i32..14 {
@@ -211,4 +189,44 @@ mod tests {
         assert_eq!(pick(&plots, Vec2::splat(-0.49)), None);
         assert!(MapBounds::new(&[]).position(0., 0.).is_finite());
     }
+}
+
+fn relief(surface: Option<&TerrainSurface>, survey: MapBounds) -> RgbaImage {
+    RgbaImage::from_fn(W, H, |x, y| {
+        let p = survey.position(x as f32, y as f32);
+        let (tone, relief) =
+            surface
+                .and_then(|s| s.sample(p.x, p.y))
+                .map_or((PAPER, 0.), |(h, g)| {
+                    // Spaced contour intervals express actual elevation, not walkability.
+                    let interval = (survey.units * 18.).max(0.22);
+                    let edge = (h / interval).rem_euclid(1.);
+                    let contour = (1. - (edge - 0.5).abs() * 13.).max(0.);
+                    (
+                        [180, 191, 147],
+                        (-g[0] - g[1] * 0.55).clamp(-1., 1.) * 13. - contour * 13.,
+                    )
+                });
+        let (gx, gy) = ((x + 20) % 28, (y + 22) % 28);
+        let grid = if (gx == 0 && gy < 3) || (gy == 0 && gx < 3) {
+            13.
+        } else {
+            0.
+        };
+        rgba(shade(tone, relief + grid))
+    })
+}
+
+#[cfg(feature = "gpu-runtime")]
+pub(in crate::production_voxel_renderer::menu) fn overview(surface: &TerrainSurface) -> Image {
+    let span = Vec2::new((surface.width - 1) as f32, (surface.depth - 1) as f32) * surface.spacing;
+    let survey = MapBounds {
+        center: Vec2::new(surface.origin_x, surface.origin_z) + span * 0.5,
+        units: (span.x / (W - 16) as f32).max(span.y / (H - 16) as f32),
+    };
+    Image::from_dynamic(
+        image::DynamicImage::ImageRgba8(relief(Some(surface), survey)),
+        true,
+        RenderAssetUsages::default(),
+    )
 }

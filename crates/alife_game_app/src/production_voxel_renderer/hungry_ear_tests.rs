@@ -142,6 +142,9 @@ fn hungry_ears_ecs_fresh_samples_leave_gaze_markers_and_feedback_intact() {
         familiarity: None,
         hungry_ears: HungryEars { blend: 1.0 },
         hungry_ears_eligible: true,
+        water_pose: Vec2::ZERO,
+        stage: "Adult",
+        clip_phase: None,
     };
     visual.feedback.observe(Some(8), Some(9), None);
     visual.feedback.advance(0.15, false);
@@ -270,7 +273,8 @@ fn ux() -> Fvr05ProductionUxStateResource {
             active_inspector_tab:Fvr05ProductionInspectorTab::Creature,enabled_overlays:vec![],
             camera_mode:"orbit".into(),paused:false,run_mode:None,simulation_speed:1.0,
             follow_selection:false,show_menu:false,show_settings:false,show_overlays:false,
-            pause_on_focus_loss:true,selected_stable_id:None,source_save_path:String::new(),
+            pause_on_focus_loss:true,
+            preferences: Default::default(),selected_stable_id:None,source_save_path:String::new(),
             runtime_save_path:String::new(),created_world_save_path:String::new(),
             asset_manifest_path:String::new(),backend_descriptor:"UI-only fixture".into(),
             validation_receipt:String::new()},
@@ -336,6 +340,9 @@ fn hungry_ears_pause_retained_walk_clip_is_suppressed_until_idle_resumes() {
                 familiarity: None,
                 hungry_ears: HungryEars { blend: 1.0 },
                 hungry_ears_eligible: true,
+                water_pose: Vec2::ZERO,
+                stage: "Adult",
+                clip_phase: None,
             },
         ))
         .id();

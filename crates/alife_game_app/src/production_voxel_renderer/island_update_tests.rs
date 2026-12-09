@@ -56,10 +56,14 @@ fn fixture() -> (App, Entity) {
         .insert_resource(IslandAssets {
             terrain: Handle::default(),
             props: BTreeMap::new(),
+            v2: false,
             surface: std::sync::Arc::new(flat_surface()),
             spawned: true,
             bootstrap_ground: None,
             next_update: 0.0,
+            terrain_roughness: Vec::new(),
+            terrain_textures: Vec::new(),
+            wet: false,
         })
         .add_systems(Update, (update, record_changes).chain());
     let camera = app
@@ -154,14 +158,17 @@ fn expected_cascades(app: &App, camera: Entity, count: usize) -> bevy::light::Ca
     let camera_transform = app.world().get::<Transform>(camera).unwrap();
     let surface = &app.world().resource::<IslandAssets>().surface;
     let height = view_height(app.world().get::<Projection>(camera).unwrap());
-    let focus = focus_on_surface(camera_transform, surface);
-    let (near, far) = tight_shadow_depth_bounds(camera_transform, height, focus, surface);
+    let distance = camera_transform
+        .translation
+        .distance(focus_on_surface(camera_transform, surface));
+    let near = (distance - height * 0.5 - 90.0).max(0.1);
+    let far = distance + height * 0.5 + 130.0;
     bevy::light::CascadeShadowConfigBuilder {
         num_cascades: count,
         minimum_distance: near,
         maximum_distance: far,
         first_cascade_far_bound: near + (far - near) * 0.55,
-        overlap_proportion: SHADOW_OVERLAP_PROPORTION,
+        overlap_proportion: 0.18,
     }
     .build()
 }
@@ -220,7 +227,7 @@ fn cascade_cache_reuses_bounds_and_matches_the_existing_builder() {
             minimum_distance: inputs.near,
             maximum_distance: inputs.far,
             first_cascade_far_bound: inputs.near + (inputs.far - inputs.near) * 0.55,
-            overlap_proportion: SHADOW_OVERLAP_PROPORTION,
+            overlap_proportion: 0.18,
         }
         .build();
         let desired = cache.desired(inputs);
@@ -574,15 +581,7 @@ fn deferred_initial_population_is_reconciled_then_stops_visibility_writes() {
     assert!(app.world().resource::<IslandAssets>().spawned);
     let world = app.world_mut();
     let mut props = world.query::<(&PropRange, &Visibility)>();
-    let prop_count = props.iter(world).count();
-    let non_groundcover_count = placements()
-        .iter()
-        .filter(|p| !groundcover::is_groundcover_kind(&p.kind))
-        .count();
-    assert!(
-        prop_count > non_groundcover_count && prop_count < 2600,
-        "expected chunk-batched groundcover to reduce 3716 placements to <2600 entities, got {prop_count}"
-    );
+    assert_eq!(props.iter(world).count(), 3716);
     assert!(props
         .iter(world)
         .all(|(_, visibility)| *visibility == Visibility::Hidden));
@@ -603,29 +602,4 @@ fn deferred_initial_population_is_reconciled_then_stops_visibility_writes() {
     assert!(visible > 0);
     advance(&mut app, 201);
     assert_quiet(&app);
-}
-
-#[test]
-fn tight_shadow_bounds_shrink_flat_meadow_depth_and_cover_mountain_relief() {
-    let terrain = alife_world::island_terrain();
-    let surface = terrain.surface();
-    let nursery_focus = Vec3::new(80.0, surface.height(80.0, 250.0).unwrap(), 250.0);
-    let nursery_cam = Transform::from_translation(nursery_focus + Vec3::new(150.0, 260.0, 220.0))
-        .looking_at(nursery_focus, Vec3::Y);
-    let (near, far) = tight_shadow_depth_bounds(&nursery_cam, 20.0, nursery_focus, surface);
-    let meadow_span = far - near;
-    assert!(
-        meadow_span < 120.0,
-        "expected tightened meadow shadow depth span <120m (was ~240m), got {meadow_span}"
-    );
-    let focus_depth =
-        (nursery_focus - nursery_cam.translation).dot(nursery_cam.rotation * Vec3::NEG_Z);
-    assert!(near < focus_depth && far > focus_depth);
-
-    // On a steep mountain peak, the relief box widens automatically so terrain is not clipped.
-    let peak_focus = Vec3::new(28.0, surface.height(28.0, -275.0).unwrap(), -275.0);
-    let peak_cam = Transform::from_translation(peak_focus + Vec3::new(220.0, 320.0, 260.0))
-        .looking_at(peak_focus, Vec3::Y);
-    let (peak_near, peak_far) = tight_shadow_depth_bounds(&peak_cam, 120.0, peak_focus, surface);
-    assert!(peak_far - peak_near > meadow_span);
 }

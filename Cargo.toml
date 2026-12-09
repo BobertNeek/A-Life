@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/alife_storage", "crates/alife_core", "crates/alife_world", "crates/alife_gpu_backend", "crates/alife_runtime", "crates/alife_training", "crates/alife_archive", "crates/alife_school", "crates/alife_semantic", "crates/alife_tools", "crates/alife_game_app"]
+members = ["crates/alife_storage", "crates/alife_core", "crates/alife_world", "crates/alife_gpu_backend", "crates/alife_runtime", "crates/alife_training", "crates/alife_archive", "crates/alife_school", "crates/alife_semantic", "crates/alife_tools", "crates/alife_game_app", "crates/norn_fur"]
 resolver = "2"
 
 [workspace.package]
@@ -48,6 +48,9 @@ opt-level = 2
 # Optimize test hashing while keeping debug assertions and overflow checks.
 [profile.test.package.sha2]
 opt-level = 2
+
+[profile.dev.package."*"]
+opt-level = 3
 
 # Rust 1.96/LLVM 22 on Windows failed code generation with full symbols in
 # these large crates. Keep debug assertions; omit only their debug symbols.

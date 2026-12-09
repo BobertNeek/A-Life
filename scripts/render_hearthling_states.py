@@ -1,6 +1,8 @@
 """Import the shipping GLB, check grounding, and render state/face previews."""
 import bpy
 import os
+import sys
+import numpy as np
 from pathlib import Path
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -58,7 +60,8 @@ assert all(indices.values()), 'Missing expected skin regions'
 # knee. Test the two separated skin regions, not adjacent wrist/forearm faces.
 merged.data.calc_loop_triangles()
 weights = [{groups[g.group]: g.weight for g in v.groups} for v in merged.data.vertices]
-triangles = [tuple(t.vertices) for t in merged.data.loop_triangles]
+triangles = [tuple(t.vertices) for t in merged.data.loop_triangles
+             if 'vertex-colored coat' in merged.data.materials[t.material_index].name]
 sleep_surfaces = {}
 for side in ['L', 'R']:
     hand_name = 'hand.' + side
@@ -90,15 +93,28 @@ tail_faces = [t for t in triangles if any(
     for i in t)]
 assert tail_faces, 'Missing tail surface'
 tail_tree = surface_tree(points, tail_faces)
+upper_tail = [points[i] for i, w in enumerate(weights) if w.get('tail.03', 0) > .85]
+ray_center = sum(upper_tail, Vector((0,0,0))) / len(upper_tail)
 for side in (-1, 1):
     for x_offset in range(-5, 6):
         for z_offset in range(-5, 6):
-            origin = Vector((.6406 + x_offset * .002, side * 10,
-                             1.3754 + z_offset * .002))
+            origin = Vector((ray_center.x + x_offset * .002, side * 10,
+                             ray_center.z + z_offset * .002))
             location, _, _, _ = tail_tree.ray_cast(origin, Vector((0, -side, 0)), 20)
             assert location is not None, ('Tail tunnel visible', side, x_offset, z_offset)
 print('Tail aperture: 121 rays per side PASS', flush=True)
 
+pose_buffer = np.empty(3 * len(merged.data.vertices), dtype=np.float32)
+def local_faces(faces):
+    indices, local = np.unique(faces, return_inverse=True)
+    return indices, local.reshape(-1,3).tolist()
+
+def posed_tree(points, region):
+    indices, faces = region
+    return BVHTree.FromPolygons(points[indices].tolist(), faces, all_triangles=True)
+
+sleep_regions = {side: (local_faces(hand), local_faces(leg))
+                 for side, (hand, leg) in sleep_surfaces.items()}
 for profile, hand_scale in [('compact', (.95, .94, .98)),
                             ('neutral', (1, 1, 1)),
                             ('broad', (1.07, 1.02, 1.06))]:
@@ -115,20 +131,22 @@ for profile, hand_scale in [('compact', (.95, .94, .98)),
             bpy.context.view_layer.update()
             deps = bpy.context.evaluated_depsgraph_get()
             evaluated = merged.evaluated_get(deps)
-            points = [evaluated.matrix_world @ v.co for v in evaluated.data.vertices]
-            low = min(p.z for p in points)
-            support = min(points[i].z for i in indices['feet'])
+            evaluated.data.vertices.foreach_get('co', pose_buffer)
+            world = np.asarray(evaluated.matrix_world)
+            points = pose_buffer.reshape(-1,3) @ world[:3,:3].T + world[:3,3]
+            low = points[:,2].min()
+            support = points[indices['feet'],2].min()
             if 'Sleep' in name:
-                support = min(support, min(points[i].z for i in indices['hindquarters']))
-                for side, (hand_faces, leg_faces) in sleep_surfaces.items():
-                    assert not surface_tree(points, hand_faces).overlap(surface_tree(points, leg_faces)), (
+                support = min(support, points[indices['hindquarters'],2].min())
+                for side, (hand_faces, leg_faces) in sleep_regions.items():
+                    assert not posed_tree(points, hand_faces).overlap(posed_tree(points, leg_faces)), (
                         profile, name, frame, side, 'Hand intersects folded knee/thigh')
-            hand = min(points[i].z for i in indices['hands'])
-            ear = min(points[i].z for i in indices['ears'])
+            hand = points[indices['hands'],2].min()
+            ear = points[indices['ears'],2].min()
             assert abs(low) < .03 and support <= low + .01, (profile, name, frame, low, support)
             assert hand > low + .05 and ear > low + .10, (profile, name, frame, hand, ear)
             lowest_hand = min(lowest_hand, hand)
-            radius = max(radius, max(p.length for p in points))
+            radius = max(radius, np.linalg.norm(points, axis=1).max())
     # Sampled radius is a quick sanity check only; the separate skin-bounds
     # regression proves the conservative runtime envelope under its assumptions.
     assert radius < 3, (profile, radius)
@@ -147,7 +165,8 @@ for name in ['Hearthling_CuriousIdle', 'Hearthling_Walk', 'Hearthling_Sleep']:
     assert abs(low) < .03, (name, low)
     print(name, 'ground contact', low, flush=True)
     scene.render.filepath = str(OUT / (name + '.png'))
-    bpy.ops.render.render(write_still=True)
+    if '--check-only' not in sys.argv:
+        bpy.ops.render.render(write_still=True)
 rig.animation_data.action = next(a for a in bpy.data.actions if a.name.startswith('Hearthling_CuriousIdle'))
 scene.render.resolution_x = scene.render.resolution_y = 900
 for name, position, frame in [('face-front', (0,-6,1.82), 1),
@@ -159,7 +178,8 @@ for name, position, frame in [('face-front', (0,-6,1.82), 1),
     camera.rotation_euler = (Vector((0,0,1.73))-camera.location).to_track_quat('-Z','Y').to_euler()
     camera.data.ortho_scale = 1.85
     scene.render.filepath = str(OUT / (name + '.png'))
-    bpy.ops.render.render(write_still=True)
+    if '--check-only' not in sys.argv:
+        bpy.ops.render.render(write_still=True)
     if name in ['face-front','face-blink']:
         deps=bpy.context.evaluated_depsgraph_get()
         for side in ['L','R']:
@@ -171,7 +191,8 @@ for name, position, frame in [('face-front', (0,-6,1.82), 1),
             center=Vector([(min(p[k] for p in points)+max(p[k] for p in points))/2 for k in range(3)])
             hit,_,_,face,ob,_=scene.ray_cast(deps,camera.location,(center-camera.location).normalized())
             def is_eye(ob,face):
-                return 'spherical eyes' in ob.data.materials[ob.data.polygons[face].material_index].name
+                material = ob.data.materials[ob.data.polygons[face].material_index].name
+                return 'spherical eyes' in material or 'Hearthling | cornea' in material
             assert hit and is_eye(ob,face)==(name=='face-front'), (name,side,'incorrect eye occlusion')
             if name=='face-blink':
                 for dx in [-.085,0,.085]:
@@ -198,5 +219,6 @@ for profile, hand_scale, clip, frame in [
     camera.rotation_euler = (target - camera.location).to_track_quat('-Z', 'Y').to_euler()
     camera.data.ortho_scale = .56
     scene.render.filepath = str(OUT / ('paw-' + profile + '.png'))
-    bpy.ops.render.render(write_still=True)
+    if '--check-only' not in sys.argv:
+        bpy.ops.render.render(write_still=True)
 print('SHIPPING_GLB_RENDER_CHECK_COMPLETE', flush=True)

@@ -1,0 +1,105 @@
+{
+  "adult_reference_height_m": 1.0,
+  "source_rest_height_m": 2.046718,
+  "lod_switch_distance_m": [
+    25,
+    85
+  ],
+  "bone_scale_space": "rest-local XYZ, composed with animation",
+  "ear_roll_space": "Blender bone-local Z, positive on ear.L and negative on ear.R",
+  "stages": {
+    "Baby": {
+      "scale": 0.55,
+      "head": [
+        1.15,
+        1.115,
+        1.14
+      ],
+      "ears": [
+        1.1,
+        1.12,
+        1.1
+      ],
+      "ear_roll_deg": 12,
+      "verified_reference_height_m": 0.57182,
+      "spine": [
+        1.09,
+        0.97,
+        1.07
+      ]
+    },
+    "Child": {
+      "scale": 0.65,
+      "head": [
+        1.085,
+        1.065,
+        1.08
+      ],
+      "ears": [
+        1.06,
+        1.08,
+        1.06
+      ],
+      "ear_roll_deg": 7,
+      "verified_reference_height_m": 0.66734,
+      "spine": [
+        1.045,
+        0.985,
+        1.045
+      ]
+    },
+    "Adolescent": {
+      "scale": 0.85,
+      "head": [
+        0.98,
+        1,
+        0.98
+      ],
+      "ears": [
+        1.02,
+        1.03,
+        1.02
+      ],
+      "ear_roll_deg": 2,
+      "spine": [
+        0.97,
+        1.04,
+        0.97
+      ],
+      "verified_reference_height_m": 0.87571
+    },
+    "Adult": {
+      "scale": 1,
+      "head": [
+        1,
+        1,
+        1
+      ],
+      "ears": [
+        1,
+        1,
+        1
+      ],
+      "ear_roll_deg": 0,
+      "verified_reference_height_m": 1.0
+    },
+    "Elder": {
+      "scale": 0.99,
+      "head": [
+        1,
+        1,
+        1
+      ],
+      "ears": [
+        1,
+        1,
+        1
+      ],
+      "ear_roll_deg": 2,
+      "near_model": "hearthling_elder.glb",
+      "distance_material_variant": "Elder",
+      "verified_reference_height_m": 0.98853
+    }
+  },
+  "scale_basis": "Multiply the existing adult actor scale by stage.scale. The one-metre reference is for comparing heights across stages."
+}

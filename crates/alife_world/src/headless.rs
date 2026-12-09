@@ -2019,6 +2019,8 @@ pub struct HeadlessWorld {
     disable_age_death: bool,
     thermal_contact_candidate: Option<ThermalContactCandidate>,
     terrain: Option<crate::WorldTerrain>,
+    island_climate: Option<crate::IslandClimate>,
+    island_life: Option<IslandLife>,
     tick: Tick,
     next_entity_id: u64,
     next_organism_id: u64,
@@ -2055,6 +2057,14 @@ pub struct HeadlessWorld {
 
 mod awake_rest_research;
 pub use awake_rest_research::{AwakeRestReceiptV1, AwakeRestRequestV1};
+mod island_dressing;
+mod island_life;
+pub use island_dressing::{
+    IslandCare, IslandDressingState, IslandEgg, Wildlife, WildlifeKind, WildlifeMode,
+};
+pub use island_life::{
+    island_shelter_at, FoodStage, IslandFood, IslandLife, IslandShelter, IslandVitals,
+};
 mod thermal_contact_candidate;
 pub use thermal_contact_candidate::ThermalContactCandidate;
 
@@ -2133,9 +2143,23 @@ impl GroundedTeacherActor {
     }
 }
 
-/// Opaque, immutable lookup built once for one same-snapshot perception batch.
-/// It contains world IDs and conservative physical bounds; semantic
-/// observations are still assembled by the canonical world sensing paths.
+/// Wall times of the existing indexed observation and candidate stages.
+#[derive(Default)]
+pub struct HeadlessPerceptionTiming {
+    pub visibility_ns: u64,
+    pub candidates_ns: u64,
+    pub terrain_vision_ns: u64,
+}
+
+impl HeadlessPerceptionTiming {
+    fn add(total: &mut u64, started: std::time::Instant) {
+        *total =
+            total.saturating_add(u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX));
+    }
+}
+
+/// Immutable lookup built once for one same-snapshot perception batch.
+/// Canonical world sensing assembles the observations from these physical bounds.
 #[derive(Debug, Clone)]
 pub struct HeadlessPerceptionBatchIndex {
     world_seed: u64,
@@ -2147,6 +2171,46 @@ pub struct HeadlessPerceptionBatchIndex {
     max_contact_radius: f32,
     carried_entities: BTreeMap<u64, Vec<u64>>,
     nonvisual_requires_full_scan: bool,
+}
+
+/// Holds a validated cohort for the ordered motor portion of one staged tick.
+/// Its mutation methods preserve organism-to-entity bindings. The caller owns rollback.
+#[doc(hidden)]
+pub struct HeadlessMotorBatch<'a>(&'a mut HeadlessWorld);
+
+impl std::ops::Deref for HeadlessMotorBatch<'_> {
+    type Target = HeadlessWorld;
+
+    fn deref(&self) -> &Self::Target {
+        self.0
+    }
+}
+
+impl HeadlessMotorBatch<'_> {
+    pub fn apply_with_perceived_novelty(
+        &mut self,
+        bundle: &MotorCommandBundle,
+        entity: WorldEntityId,
+        neural: &NeuralEmissionFrame,
+        novelty: f32,
+        object_novelty: &[(WorldEntityId, f32)],
+    ) -> Result<HeadlessMotorTransactionReceipt, HeadlessMotorTransactionError> {
+        self.0.apply_motor_with_perceived_novelty(
+            bundle,
+            entity,
+            neural,
+            novelty,
+            object_novelty,
+            true,
+        )
+    }
+
+    pub fn replace_organism_record_exact(
+        &mut self,
+        replacement: WorldOrganismRecord,
+    ) -> Result<(), ScaffoldContractError> {
+        self.0.replace_organism_record_exact(replacement)
+    }
 }
 
 const HEADLESS_MATING_RADIUS: f32 = 1.0;
@@ -2289,6 +2353,114 @@ impl HeadlessWorld {
         self.enable_terrain_for_new_game(crate::island_terrain(), Vec3f::new(80.0, 0.0, 250.0))
     }
 
+    pub fn enable_island_v2_for_new_game(&mut self) -> Result<(), ScaffoldContractError> {
+        self.enable_island_v2_at_for_new_game(0)
+    }
+
+    /// Set the initial island clock without advancing organism or ecology ticks.
+    pub fn enable_island_v2_at_for_new_game(
+        &mut self,
+        start_offset: u32,
+    ) -> Result<(), ScaffoldContractError> {
+        if u64::from(start_offset) >= crate::ISLAND_DAY_TICKS {
+            return Err(ScaffoldContractError::InvalidId);
+        }
+        let mut candidate = self.clone();
+        let terrain = crate::island_v2_terrain();
+        let zones = crate::island_climate::zones(&terrain)?;
+        for label in ["hazard-01", "obstacle-01", "obstacle-02"] {
+            if let Some(id) = candidate.entity_id(label) {
+                candidate.editor_remove_object(id)?;
+            }
+        }
+        let mut origin = crate::NURSERY_CENTER;
+        if let Some(founder) = candidate
+            .entity_id("founder-01")
+            .and_then(|id| candidate.entity(id))
+        {
+            origin.x -= founder.position.x;
+            origin.z -= founder.position.y;
+        }
+        candidate.enable_terrain_for_new_game(terrain, origin)?;
+        candidate.ecology.config.max_zones = candidate.ecology.config.max_zones.max(zones.len());
+        candidate.ecology.config.max_world_objects =
+            candidate.ecology.config.max_world_objects.max(1600);
+        candidate.ecology.zones = zones;
+        candidate.ecology.validate()?;
+        candidate.rebuild_ecology_metrics();
+        candidate.island_climate = Some(crate::IslandClimate::at(
+            candidate.seed,
+            candidate.tick,
+            start_offset,
+        ));
+        candidate.start_island_life()?;
+        *self = candidate;
+        Ok(())
+    }
+
+    pub fn island_climate(&self) -> Option<crate::IslandClimate> {
+        self.island_climate
+    }
+
+    pub fn island_water_at(&self, x: f32, z: f32) -> Option<crate::IslandWater> {
+        let climate = self.island_climate?;
+        let terrain = self.terrain.as_ref()?;
+        crate::island_climate::water_at(terrain, x, z).or_else(|| {
+            (climate.weather == crate::IslandWeather::Rain
+                && crate::sanctuary::RAIN_PUDDLES
+                    .iter()
+                    .any(|(center, radius)| {
+                        crate::sanctuary::within(Vec3f::new(x, 0., z), *center, *radius)
+                    }))
+            .then_some(crate::IslandWater::Fresh)
+        })
+    }
+
+    pub fn island_microclimate_at(&self, x: f32, z: f32) -> Option<&crate::ZoneMicroclimate> {
+        self.island_climate?;
+        let distance =
+            |zone: &TerrainZone| crate::island_climate::horizontal_distance(zone.center, x, z);
+        if crate::island_climate::water_at(self.terrain.as_ref()?, x, z)
+            == Some(crate::IslandWater::Fresh)
+        {
+            if let Some(zone) = self
+                .ecology
+                .zones
+                .iter()
+                .filter(|zone| {
+                    zone.microclimate
+                        .as_ref()
+                        .is_some_and(|climate| climate.water == Some(crate::IslandWater::Fresh))
+                        && distance(zone) <= zone.radius
+                })
+                .min_by(|a, b| distance(a).total_cmp(&distance(b)))
+            {
+                return zone.microclimate.as_ref();
+            }
+            return self.ecology.zone(EcologyZoneId(4))?.microclimate.as_ref();
+        }
+        self.ecology
+            .zones
+            .iter()
+            .filter(|zone| distance(zone) <= zone.radius)
+            .min_by(|a, b| distance(a).total_cmp(&distance(b)))?
+            .microclimate
+            .as_ref()
+    }
+
+    fn advance_island_climate(&mut self) {
+        let start = self
+            .island_climate
+            .map_or(0, |climate| climate.start_offset);
+        let climate = crate::IslandClimate::at(self.seed, self.tick, start);
+        self.island_climate = Some(climate);
+        if climate.weather == crate::IslandWeather::Rain {
+            for bed in &mut self.ecology.orchard_beds {
+                bed.watered = true;
+            }
+        }
+    }
+
     /// Convert the existing flat scenario's X/Y layout into this heightfield's
     /// X/Z plane. Placement is transactional; movement never searches for routes.
     pub fn enable_terrain_for_new_game(
@@ -2352,6 +2524,8 @@ impl HeadlessWorld {
             disable_age_death: false,
             thermal_contact_candidate: None,
             terrain: None,
+            island_climate: None,
+            island_life: None,
             tick: Tick::ZERO,
             next_entity_id: DEFAULT_ENTITY_ID_START,
             next_organism_id: DEFAULT_ORGANISM_ID_START,
@@ -2678,7 +2852,7 @@ impl HeadlessWorld {
         &mut self,
         body_events: &BTreeMap<u64, BodyEventDelta>,
     ) -> Result<Tick, ScaffoldContractError> {
-        self.advance_body_events_with_contact_mode(body_events, None, None)
+        self.advance_body_events_with_contact_mode(body_events, None, None, None)
     }
 
     /// Explicit body-only candidate. A real contact dose can withdraw the body
@@ -2701,8 +2875,12 @@ impl HeadlessWorld {
         body_events: &BTreeMap<u64, BodyEventDelta>,
     ) -> Result<BodyOnlyContactIntervalReceipt, ScaffoldContractError> {
         let mut responses = Vec::new();
-        let outcome_tick =
-            self.advance_body_events_with_contact_mode(body_events, None, Some(&mut responses))?;
+        let outcome_tick = self.advance_body_events_with_contact_mode(
+            body_events,
+            None,
+            Some(&mut responses),
+            None,
+        )?;
         Ok(BodyOnlyContactIntervalReceipt {
             schema_version: 1,
             outcome_tick,
@@ -2722,6 +2900,17 @@ impl HeadlessWorld {
         body_events: &BTreeMap<u64, BodyEventDelta>,
         contact_organisms: &BTreeSet<u64>,
     ) -> Result<BodyOnlyContactIntervalReceipt, ScaffoldContractError> {
+        self.advance_selected_body_contacts(body_events, contact_organisms, None)
+    }
+
+    /// Measures ecology and autonomous world updates inside the same body interval.
+    #[doc(hidden)]
+    pub fn advance_selected_body_contacts(
+        &mut self,
+        body_events: &BTreeMap<u64, BodyEventDelta>,
+        contact_organisms: &BTreeSet<u64>,
+        ecology_ns: Option<&mut u64>,
+    ) -> Result<BodyOnlyContactIntervalReceipt, ScaffoldContractError> {
         for &raw in contact_organisms {
             let id = OrganismId(raw);
             id.validate()?;
@@ -2738,6 +2927,7 @@ impl HeadlessWorld {
             body_events,
             Some(contact_organisms),
             Some(&mut responses),
+            ecology_ns,
         )?;
         Ok(BodyOnlyContactIntervalReceipt {
             schema_version: 1,
@@ -2751,6 +2941,7 @@ impl HeadlessWorld {
         body_events: &BTreeMap<u64, BodyEventDelta>,
         contact_organisms: Option<&BTreeSet<u64>>,
         mut contact_responses: Option<&mut Vec<BodyOnlyContactResponse>>,
+        ecology_ns: Option<&mut u64>,
     ) -> Result<Tick, ScaffoldContractError> {
         let candidate = self;
         let current_tick = candidate.tick;
@@ -2870,6 +3061,8 @@ impl HeadlessWorld {
                     // Match voluntary intervals: sample both endpoints and dose
                     // at most once, without erasing a contact just left behind.
                     let final_position = candidate.objects[&entity.raw()].position;
+                    let body_event =
+                        candidate.island_body_interval(organism_id, final_position, body_event);
                     let thermal = candidate
                         .thermal_contact_severity_at(entity, position)
                         .max(candidate.thermal_contact_severity_at(entity, final_position));
@@ -3047,6 +3240,10 @@ impl HeadlessWorld {
         // staged world's causal clock before admitting a next-tick newborn or
         // its habitat membership. The transaction still publishes atomically.
         candidate.tick = next_tick;
+        if candidate.island_climate.is_some() {
+            candidate.advance_island_climate();
+            candidate.advance_island_food()?;
+        }
         candidate.prune_ingestion_observations();
 
         if let Some((pair, child_position)) = conception_pair {
@@ -3096,65 +3293,101 @@ impl HeadlessWorld {
                 Err(error) => return Err(error),
             };
             if let Some((child_genome, child_phenotype)) = conception {
-                let child_id = OrganismId(candidate.next_organism_id);
-                child_id.validate()?;
-                candidate.next_organism_id = child_id
-                    .raw()
-                    .checked_add(1)
-                    .ok_or(ScaffoldContractError::InvalidId)?;
-                let child_label = format!("organism-{}", child_id.raw());
-                let child_entity_id =
-                    candidate.spawn_social_agent(&child_label, child_id, child_position, 0.0)?;
-                let mut child_record = WorldOrganismRecord::newborn(
-                    child_id,
-                    child_entity_id,
-                    child_genome,
-                    child_phenotype,
-                    next_tick,
-                )
-                .map_err(map_organism_registry_error)?;
-                // Investment transfers actual reserves from parents into the newborn.
-                // It does not instruct either brain to perform parental care.
-                let mut provision = 0.0;
-                for parent_id in [maternal_id, paternal_id] {
-                    let parent = candidate
-                        .organism_registry
-                        .get(parent_id)
+                if candidate.island_dressing_state().is_some() {
+                    let mut provision = 0.;
+                    for parent_id in [maternal_id, paternal_id] {
+                        let parent = candidate.organism_registry.get(parent_id).unwrap();
+                        let requested = (0.20
+                            + 0.30 * parent.phenotype().reproduction.parental_investment)
+                            .min((parent.biochemistry().body.energy - 0.20).max(0.0));
+                        provision += candidate
+                            .organism_registry
+                            .with_biology_mut(parent_id, |biology| {
+                                biology
+                                    .body
+                                    .debit_energy_pro_rata(requested)
+                                    .map_err(OrganismRegistryError::InvalidRecord)
+                            })
+                            .map_err(map_organism_registry_error)?;
+                    }
+                    candidate.lay_island_egg(
+                        child_position,
+                        habitat_id,
+                        child_genome,
+                        provision.min(1.0),
+                    )?;
+                } else {
+                    let child_id = OrganismId(candidate.next_organism_id);
+                    child_id.validate()?;
+                    candidate.next_organism_id = child_id
+                        .raw()
+                        .checked_add(1)
                         .ok_or(ScaffoldContractError::InvalidId)?;
-                    let requested = (0.20
-                        + 0.30 * parent.phenotype().reproduction.parental_investment)
-                        .min((parent.biochemistry().body.energy - 0.20).max(0.0));
-                    provision += candidate
-                        .organism_registry
-                        .with_biology_mut(parent_id, |biology| {
-                            biology
-                                .body
-                                .debit_energy_pro_rata(requested)
-                                .map_err(OrganismRegistryError::InvalidRecord)
-                        })
-                        .map_err(map_organism_registry_error)?;
-                }
-                // Newborn chemistry is initialized from its genes, not parent's state.
-                child_record
-                    .set_birth_energy(provision.min(1.0))
+                    let child_label = format!("organism-{}", child_id.raw());
+                    let child_entity_id = candidate.spawn_social_agent(
+                        &child_label,
+                        child_id,
+                        child_position,
+                        0.0,
+                    )?;
+                    let mut child_record = WorldOrganismRecord::newborn(
+                        child_id,
+                        child_entity_id,
+                        child_genome,
+                        child_phenotype,
+                        next_tick,
+                    )
                     .map_err(map_organism_registry_error)?;
-                candidate.register_organism_record(child_record)?;
-                let mut child_habitats = candidate.habitats.clone();
-                child_habitats
-                    .register_creature(child_id, habitat_id, next_tick)
-                    .map_err(|_| ScaffoldContractError::InvalidId)?;
-                candidate
-                    .replace_habitat_authority(child_habitats)
-                    .map_err(|_| ScaffoldContractError::InvalidId)?;
-                candidate.validate_complete_organism_bindings(true)?;
+                    // Investment transfers actual reserves from parents into the newborn.
+                    // It does not instruct either brain to perform parental care.
+                    let mut provision = 0.0;
+                    for parent_id in [maternal_id, paternal_id] {
+                        let parent = candidate
+                            .organism_registry
+                            .get(parent_id)
+                            .ok_or(ScaffoldContractError::InvalidId)?;
+                        let requested = (0.20
+                            + 0.30 * parent.phenotype().reproduction.parental_investment)
+                            .min((parent.biochemistry().body.energy - 0.20).max(0.0));
+                        provision += candidate
+                            .organism_registry
+                            .with_biology_mut(parent_id, |biology| {
+                                biology
+                                    .body
+                                    .debit_energy_pro_rata(requested)
+                                    .map_err(OrganismRegistryError::InvalidRecord)
+                            })
+                            .map_err(map_organism_registry_error)?;
+                    }
+                    // Newborn chemistry is initialized from its genes, not parent's state.
+                    child_record
+                        .set_birth_energy(provision.min(1.0))
+                        .map_err(map_organism_registry_error)?;
+                    candidate.register_organism_record(child_record)?;
+                    let mut child_habitats = candidate.habitats.clone();
+                    child_habitats
+                        .register_creature(child_id, habitat_id, next_tick)
+                        .map_err(|_| ScaffoldContractError::InvalidId)?;
+                    candidate
+                        .replace_habitat_authority(child_habitats)
+                        .map_err(|_| ScaffoldContractError::InvalidId)?;
+                    candidate.validate_complete_organism_bindings(true)?;
+                }
             }
         }
 
+        let ecology_started = ecology_ns.as_ref().map(|_| std::time::Instant::now());
         candidate.advance_autonomous_critters();
         candidate.advance_toy_rolls();
         candidate.advance_pressure_gates();
+        if candidate.island_climate.is_some() {
+            candidate.advance_island_dressing()?;
+        }
         candidate.speech.retire_expired(candidate.tick);
         let _ = candidate.advance_ecology();
+        if let (Some(started), Some(total)) = (ecology_started, ecology_ns) {
+            *total = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        }
         Ok(next_tick)
     }
 
@@ -3751,6 +3984,18 @@ impl HeadlessWorld {
         if self.disable_age_death {
             digest.write_bytes(b"alife.world.disable-age-death.v1");
         }
+        if let Some(climate) = self.island_climate {
+            digest.write_bytes(b"alife.world.island-climate.v1");
+            digest.write_bytes(
+                &serde_json::to_vec(&climate).map_err(|_| ScaffoldContractError::InvalidId)?,
+            );
+        }
+        if let Some(life) = &self.island_life {
+            digest.write_bytes(b"alife.world.island-life.v1");
+            digest.write_bytes(
+                &serde_json::to_vec(life).map_err(|_| ScaffoldContractError::InvalidId)?,
+            );
+        }
         Ok(HeadlessWorldSignatureDigest {
             schema_version,
             words: digest.finish256(),
@@ -4190,7 +4435,7 @@ impl HeadlessWorld {
         }
 
         self.organism_registry
-            .replace_existing_exact(replacement)
+            .replace_existing_validated(replacement)
             .map_err(map_organism_registry_error)?;
         self.prune_ingestion_observations();
         Ok(())
@@ -4386,6 +4631,10 @@ impl HeadlessWorld {
             .ok_or(ScaffoldContractError::InvalidId)?;
         self.toy_rolls.remove(&id.raw());
         self.detach_pressure_gate_for(id);
+        self.remove_island_care(id);
+        if let Some(life) = &mut self.island_life {
+            life.foods.remove(&id.raw());
+        }
         self.labels.remove(&object.label);
         self.last_touched_entities.retain(|touched| *touched != id);
         if self
@@ -4615,6 +4864,8 @@ impl HeadlessWorld {
             disable_age_death: self.disable_age_death,
             terrain: self.terrain_binding(),
             terrain_state: self.terrain.as_ref().map(crate::WorldTerrain::state),
+            island_climate: self.island_climate,
+            island_life: self.island_life.clone(),
             tick: self.tick,
             next_entity_id: self.next_entity_id,
             next_organism_id,
@@ -4673,6 +4924,15 @@ impl HeadlessWorld {
             }
         }
         let terrain = crate::WorldTerrain::restore(state.terrain, state.terrain_state.as_ref())?;
+        if state.island_climate.is_some_and(|climate| {
+            terrain
+                .as_ref()
+                .is_none_or(|terrain| terrain.binding() != crate::island_v2_terrain().binding())
+                || u64::from(climate.start_offset) >= crate::ISLAND_DAY_TICKS
+                || climate != crate::IslandClimate::at(state.seed, state.tick, climate.start_offset)
+        }) {
+            return Err(ScaffoldContractError::InvalidId);
+        }
         let max_present_organism_id = state
             .objects
             .iter()
@@ -4818,6 +5078,8 @@ impl HeadlessWorld {
             seed: state.seed,
             disable_age_death: state.disable_age_death,
             terrain,
+            island_climate: state.island_climate,
+            island_life: state.island_life.clone(),
             tick: state.tick,
             next_entity_id: state.next_entity_id,
             next_organism_id: state.next_organism_id,
@@ -4858,6 +5120,7 @@ impl HeadlessWorld {
         }
         world.validate_ingestion_observations()?;
         world.validate_player_hold()?;
+        world.validate_island_life()?;
         Ok(world)
     }
 
@@ -4915,6 +5178,29 @@ impl HeadlessWorld {
         self.perception_frame_draft_with_index(organism_id, tick, profile, homeostasis, Some(index))
     }
 
+    pub fn perception_frame_draft_profiled(
+        &mut self,
+        organism_id: OrganismId,
+        tick: Tick,
+        profile: SensorProfile,
+        homeostasis: HomeostaticSnapshot,
+        index: &HeadlessPerceptionBatchIndex,
+        timing: &mut HeadlessPerceptionTiming,
+    ) -> Result<(PerceptionFrameDraft, Option<GroundedCandidateBinding>), ScaffoldContractError>
+    {
+        self.perception_frame_draft_with_availability_and_coverage(
+            organism_id,
+            tick,
+            profile,
+            homeostasis,
+            Some(index),
+            None,
+            None,
+            false,
+            Some(timing),
+        )
+    }
+
     fn perception_frame_draft_with_index(
         &mut self,
         organism_id: OrganismId,
@@ -4955,6 +5241,7 @@ impl HeadlessWorld {
             None,
             Some(crate::CandidateOpportunityCoveragePlan::new(phase)),
             false,
+            None,
         )
     }
     pub fn perception_frame_draft_with_maze_heading2346(
@@ -4978,6 +5265,7 @@ impl HeadlessWorld {
             None,
             Some(crate::CandidateOpportunityCoveragePlan::new(phase)),
             true,
+            None,
         )
     }
     #[allow(clippy::too_many_arguments)]
@@ -5000,6 +5288,7 @@ impl HeadlessWorld {
             availability,
             None,
             false,
+            None,
         )
     }
 
@@ -5014,6 +5303,7 @@ impl HeadlessWorld {
         availability: Option<&mut Vec<GroundedSourceAvailabilityV1>>,
         coverage: Option<crate::CandidateOpportunityCoveragePlan>,
         maze_heading2346: bool,
+        mut timing: Option<&mut HeadlessPerceptionTiming>,
     ) -> Result<(PerceptionFrameDraft, Option<GroundedCandidateBinding>), ScaffoldContractError>
     {
         homeostasis
@@ -5054,6 +5344,7 @@ impl HeadlessWorld {
             | SensorProfile::GroundedTerrainVisionV1
             | SensorProfile::GroundedTerrainObjectPortsV2 => {
                 let terrain_vision = profile.has_terrain_vision();
+                let started = timing.as_ref().map(|_| std::time::Instant::now());
                 let snapshot = match (index, terrain_vision) {
                     (Some(index), true) => {
                         let observer = self.indexed_agent_for(organism_id, index)?;
@@ -5094,6 +5385,9 @@ impl HeadlessWorld {
                         sink, &snapshot, &grounded, embodiment,
                     )?;
                 }
+                if let (Some(timing), Some(started)) = (timing.as_deref_mut(), started) {
+                    HeadlessPerceptionTiming::add(&mut timing.visibility_ns, started);
+                }
                 // Possession is a real grip contact. Nominate only a target
                 // already present in this visual snapshot, after calibration;
                 // the enumerator independently requires its contact evidence.
@@ -5123,6 +5417,7 @@ impl HeadlessWorld {
                     profile == SensorProfile::GroundedObjectSlotsV1
                         && a.grounded_orientation_repertoire()
                 });
+                let started = timing.as_ref().map(|_| std::time::Instant::now());
                 let (candidates, opportunity_receipt) = if maze_heading2346 {
                     crate::enumerate_maze_heading2346(
                         &grounded,
@@ -5158,6 +5453,9 @@ impl HeadlessWorld {
                         None,
                     )
                 };
+                if let (Some(timing), Some(started)) = (timing.as_deref_mut(), started) {
+                    HeadlessPerceptionTiming::add(&mut timing.candidates_ns, started);
+                }
                 let binding = GroundedCandidateBinding::new(
                     grounded.clone(),
                     profile,
@@ -5214,6 +5512,7 @@ impl HeadlessWorld {
                     }
                 }
                 if terrain_vision {
+                    let started = timing.as_ref().map(|_| std::time::Instant::now());
                     let observer = self.agent_for(organism_id)?;
                     // Occluders are complete, independent of the source query.
                     // Resolve them once per observer, never once per contact.
@@ -5257,6 +5556,9 @@ impl HeadlessWorld {
                             self.objects.values(),
                             &obstacles,
                         )?;
+                    }
+                    if let (Some(timing), Some(started)) = (timing, started) {
+                        HeadlessPerceptionTiming::add(&mut timing.terrain_vision_ns, started);
                     }
                 }
                 // Explicit inherited self-proprioception. This reports occupancy of
@@ -6098,6 +6400,33 @@ impl HeadlessWorld {
         novelty: f32,
         object_novelty: &[(WorldEntityId, f32)],
     ) -> Result<HeadlessMotorTransactionReceipt, HeadlessMotorTransactionError> {
+        self.apply_motor_with_perceived_novelty(
+            bundle,
+            world_entity_id,
+            neural,
+            novelty,
+            object_novelty,
+            false,
+        )
+    }
+
+    #[doc(hidden)]
+    pub fn begin_registered_motor_batch(
+        &mut self,
+    ) -> Result<HeadlessMotorBatch<'_>, ScaffoldContractError> {
+        self.validate_organism_bindings()?;
+        Ok(HeadlessMotorBatch(self))
+    }
+
+    fn apply_motor_with_perceived_novelty(
+        &mut self,
+        bundle: &MotorCommandBundle,
+        world_entity_id: WorldEntityId,
+        neural: &NeuralEmissionFrame,
+        novelty: f32,
+        object_novelty: &[(WorldEntityId, f32)],
+        cohort_validated: bool,
+    ) -> Result<HeadlessMotorTransactionReceipt, HeadlessMotorTransactionError> {
         if !novelty.is_finite()
             || !(0.0..=1.0).contains(&novelty)
             || object_novelty.len() > bundle.channels.len()
@@ -6107,13 +6436,14 @@ impl HeadlessWorld {
         {
             return Err(ScaffoldContractError::ScalarOutOfRange.into());
         }
-        self.apply_registered_motor_bundle_inner(
+        self.execute_registered_motor_bundle(
             bundle,
             world_entity_id,
             Some(neural),
             Some((novelty, object_novelty)),
             None,
             None,
+            cohort_validated,
         )
     }
 
@@ -6123,14 +6453,40 @@ impl HeadlessWorld {
         world_entity_id: WorldEntityId,
         neural: Option<&NeuralEmissionFrame>,
         novelty: Option<(f32, &[(WorldEntityId, f32)])>,
+        translation: Option<&mut awake_translation::AwakeTranslationState>,
+        awake_rest: Option<&mut alife_core::AwakeRestEventV1>,
+    ) -> Result<HeadlessMotorTransactionReceipt, HeadlessMotorTransactionError> {
+        self.execute_registered_motor_bundle(
+            bundle,
+            world_entity_id,
+            neural,
+            novelty,
+            translation,
+            awake_rest,
+            false,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The checked cohort and evidence are independent."
+    )]
+    fn execute_registered_motor_bundle(
+        &mut self,
+        bundle: &MotorCommandBundle,
+        world_entity_id: WorldEntityId,
+        neural: Option<&NeuralEmissionFrame>,
+        novelty: Option<(f32, &[(WorldEntityId, f32)])>,
         mut translation: Option<&mut awake_translation::AwakeTranslationState>,
         awake_rest: Option<&mut alife_core::AwakeRestEventV1>,
+        cohort_validated: bool,
     ) -> Result<HeadlessMotorTransactionReceipt, HeadlessMotorTransactionError> {
         // No unqualified composition with the separate reflex experiment.
         if awake_rest.is_some() && translation.is_some() {
             return Err(ScaffoldContractError::InvalidDecisionEvidence.into());
         }
-        let outcome_tick = self.validate_registered_motor_bundle(bundle, world_entity_id)?;
+        let outcome_tick =
+            self.validate_motor_subject(bundle, world_entity_id, cohort_validated)?;
         let embodiment = self
             .organism_registry
             .get(bundle.organism_id)
@@ -6357,6 +6713,7 @@ impl HeadlessWorld {
         let final_thermal = self
             .thermal_contact_severity_at(world_entity_id, final_position)
             .max(translation.as_ref().map_or(0.0, |state| state.thermal_peak));
+        let body_event = self.island_body_interval(bundle.organism_id, final_position, body_event);
         let (body_event, relief) =
             self.thermal_interval_event(body_event, initial_thermal.max(final_thermal));
         body_event.validate_contract()?;
@@ -6502,9 +6859,20 @@ impl HeadlessWorld {
         bundle: &MotorCommandBundle,
         world_entity_id: WorldEntityId,
     ) -> Result<Tick, HeadlessMotorTransactionError> {
+        self.validate_motor_subject(bundle, world_entity_id, false)
+    }
+
+    fn validate_motor_subject(
+        &self,
+        bundle: &MotorCommandBundle,
+        world_entity_id: WorldEntityId,
+        cohort_validated: bool,
+    ) -> Result<Tick, HeadlessMotorTransactionError> {
         bundle.validate_contract()?;
         world_entity_id.validate()?;
-        self.validate_organism_bindings()?;
+        if !cohort_validated {
+            self.validate_organism_bindings()?;
+        }
         if bundle.tick != self.tick {
             return Err(HeadlessMotorTransactionError::Contract(
                 ScaffoldContractError::NonMonotonicTick,
@@ -6643,6 +7011,11 @@ impl HeadlessWorld {
             .remove(&command.organism_id.raw())
             .unwrap_or_else(BodyEventDelta::zero);
         action_result.body_event = combine_body_event(action_result.body_event, applied_care);
+        action_result.body_event = self.island_body_interval(
+            command.organism_id,
+            final_position,
+            action_result.body_event,
+        );
         let final_thermal = self.thermal_contact_severity_at(world_entity_id, final_position);
         let (body_event, relief) = self
             .thermal_interval_event(action_result.body_event, initial_thermal.max(final_thermal));
@@ -7541,6 +7914,9 @@ impl HeadlessWorld {
                 touched,
             );
         }
+        let (fraction, finished) = self
+            .island_bite(command.organism_id, target)
+            .unwrap_or((1., true));
         let object = self
             .objects
             .get_mut(&target.raw())
@@ -7549,9 +7925,11 @@ impl HeadlessWorld {
         let pain = object.hazard_pain;
         let repair = object.ingested_repair_v1;
         let taste = object.grounded_physical.chemical[2];
-        object.consumed = true;
-        object.carried_by = None;
-        object.activity_hold = false;
+        if finished {
+            object.consumed = true;
+            object.carried_by = None;
+            object.activity_hold = false;
+        }
         self.ingestion_observations.insert(
             command.organism_id.raw(),
             IngestionObservation {
@@ -7559,10 +7937,12 @@ impl HeadlessWorld {
                 taste,
             },
         );
-        self.ecology.record_consumed(target, self.tick);
-        self.rebuild_ecology_metrics();
-        let mut profile = OutcomeProfile::food(nutrition, pain);
-        profile.body_event.ingested_repair_v1 = repair;
+        if finished {
+            self.ecology.record_consumed(target, self.tick);
+            self.rebuild_ecology_metrics();
+        }
+        let mut profile = OutcomeProfile::food(nutrition * fraction, pain * fraction);
+        profile.body_event.ingested_repair_v1 = repair * fraction;
         let mut result = self.finish_action(
             command,
             true,
@@ -7576,14 +7956,16 @@ impl HeadlessWorld {
             profile,
             vec![target],
         )?;
-        result.grip_transfers.push(GripTransfer {
-            object: target,
-            previous_owner: Some(command.organism_id),
-            new_owner: None,
-            previous_position: target_position,
-            new_position: target_position,
-            kind: GripTransferKind::Consumed,
-        });
+        if finished {
+            result.grip_transfers.push(GripTransfer {
+                object: target,
+                previous_owner: Some(command.organism_id),
+                new_owner: None,
+                previous_position: target_position,
+                new_position: target_position,
+                kind: GripTransferKind::Consumed,
+            });
+        }
         Ok(result)
     }
 
@@ -8371,6 +8753,9 @@ impl HeadlessWorld {
             .map(|resource| resource.object_id)
             .collect::<Vec<_>>();
         for object_id in resource_ids {
+            if self.island_food(object_id).is_some() {
+                continue;
+            }
             let Some(object) = self.objects.get_mut(&object_id.raw()) else {
                 report.cap_rejections = report.cap_rejections.saturating_add(1);
                 continue;

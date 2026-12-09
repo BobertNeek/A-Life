@@ -786,9 +786,14 @@ fn leaf_measurement_accumulation_and_deltas_saturate() {
 
 #[test]
 fn worker_policy_bounds_workers_after_serial_hint_capture() {
-    for rows in [8, 16, 50, 1_000] {
+    for rows in [8, 16] {
         for available in [2, 4, 64] {
             assert_eq!(preparation_worker_count(rows, available), 2);
+        }
+    }
+    for rows in [32, 50, 1_000] {
+        for (available, expected) in [(2, 2), (3, 3), (4, 4), (64, 4)] {
+            assert_eq!(preparation_worker_count(rows, available), expected);
         }
     }
     for rows in 0..8 {
@@ -800,7 +805,7 @@ fn worker_policy_bounds_workers_after_serial_hint_capture() {
 }
 
 #[test]
-fn legacy_serial_and_two_workers_preserve_learned_owner_traces_across_mixed_skips() {
+fn legacy_serial_and_parallel_rows_preserve_learned_owner_traces_across_mixed_skips() {
     // Dispatched owners are deliberately noncontiguous in canonical order.
     // Sleep, checkpoint hold, and retained-learning owners supply no CPU job;
     // scheduler decisions themselves belong to the live integration tests.
@@ -834,6 +839,10 @@ fn legacy_serial_and_two_workers_preserve_learned_owner_traces_across_mixed_skip
     let serial = prepare_cpu_rows(&jobs, 1, false).unwrap();
     let faults = visits(jobs.len());
     let parallel = prepare_cpu_rows_inner(&jobs, 2, false, &faults).unwrap();
+    let four_workers = prepare_cpu_rows(&jobs, 4, false).unwrap();
+    for (expected, actual) in serial.iter().zip(&four_workers) {
+        assert_same_trace(expected, actual);
+    }
     assert_once(&faults);
     for ((job, serial), parallel) in jobs.iter().zip(&serial).zip(&parallel) {
         assert!(serial.result.is_ok());

@@ -1,46 +1,15 @@
 //! Care objects follow canonical physical appearance, placement and carrying.
 use super::*;
-use bevy::{
-    gltf::GltfAssetLabel,
-    prelude::{AssetServer, Query},
-};
+use alife_world::{island_dressing::IslandCareKind, FoodVariety};
+use bevy::gltf::GltfAssetLabel;
+use bevy::prelude::*;
 
 #[derive(Component)]
 pub(super) struct LiveCareObject(pub(super) WorldEntityId);
 
-/// One canonical body, tinted by its own physical color. The shared art only
-/// changes the silhouette; it cannot move the item or decide what it does.
-pub(super) struct Keepsakes([Handle<Mesh>; 3]);
-
-impl Keepsakes {
-    fn load(assets: &AssetServer) -> Self {
-        Self(
-            [
-                "care/orchard-fruit.glb",
-                "care/orbital-rattle.glb",
-                "care/chime-table.glb",
-            ]
-            .map(|path| {
-                assets.load(
-                    GltfAssetLabel::Primitive {
-                        mesh: 0,
-                        primitive: 0,
-                    }
-                    .from_asset(path),
-                )
-            }),
-        )
-    }
-
-    fn mesh(&self, kind: WorldObjectKind) -> Option<Handle<Mesh>> {
-        let i = match kind {
-            WorldObjectKind::Food => 0,
-            WorldObjectKind::Ball => 1,
-            WorldObjectKind::ActivityToy => 2,
-            _ => return None,
-        };
-        Some(self.0[i].clone())
-    }
+#[derive(Component)]
+pub(super) struct CareArt {
+    asset: &'static str,
 }
 
 /// Care-object geometry, picking and hand contact share this presentation center.
@@ -91,19 +60,18 @@ pub(super) fn grounded_object_origin(
     ground + Vec3::Y * height
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Bevy injects independent ECS system parameters."
-)]
 pub(super) fn sync_care_objects(
     mut commands: Commands,
     highlands: Option<Res<creature_grounding::SelectedTerrain>>,
     frame: Option<Res<LiveBrainPresentationFrameResource>>,
     surface: Res<creature_grounding::RenderedTerrainSurface>,
     server: Option<Res<AssetServer>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-    mut assets: Local<Option<Keepsakes>>,
-    mut object_entities: Query<(Entity, &LiveCareObject, &mut Transform)>,
+    #[cfg(feature = "gpu-runtime")] runtime: Option<NonSend<ProductionGpuBrainRuntimeResource>>,
+    mut object_entities: Query<(Entity, &LiveCareObject, &mut Transform, Option<&Children>)>,
+    mut art_entities: Query<
+        (&mut CareArt, &mut SceneRoot, &mut Transform),
+        Without<LiveCareObject>,
+    >,
 ) {
     let Some(frame) = frame else {
         return;
@@ -111,91 +79,196 @@ pub(super) fn sync_care_objects(
     if !frame.is_changed() {
         return;
     }
+    #[cfg(feature = "gpu-runtime")]
+    let live = runtime.as_ref().map(|runtime| runtime.runtime.world());
+    #[cfg(not(feature = "gpu-runtime"))]
+    let live: Option<&alife_world::HeadlessWorld> = None;
+    let tick = frame.current.authoritative_world_tick.raw();
+    let climate = live.and_then(alife_world::HeadlessWorld::island_climate);
+    let dressing = live.and_then(alife_world::HeadlessWorld::island_dressing_state);
+    let prey: BTreeSet<_> = dressing
+        .into_iter()
+        .flat_map(|state| {
+            state
+                .wildlife
+                .iter()
+                .filter_map(|animal| animal.prey.map(WorldEntityId::raw))
+        })
+        .collect();
+    let care = |id| live.and_then(|world| world.island_care(id));
+    let asset = |object: &alife_world::WorldObject| {
+        if let Some(care) = care(object.id) {
+            return (care.kind.asset(), care.scale);
+        }
+        match object.kind {
+            WorldObjectKind::Ball => ("stitched_ball", 1.0),
+            WorldObjectKind::ActivityToy => ("toy_drum", 1.0),
+            _ => {
+                let food = live.and_then(|world| world.island_food(object.id));
+                let (variety, scale) = food.map_or((FoodVariety::LanternPear, 1.), |food| {
+                    let scale = if food.variety == FoodVariety::HoneyMelon {
+                        (f32::from(food.bites_left) / 3.).cbrt()
+                    } else {
+                        1.
+                    };
+                    (food.visible_variety(), scale)
+                });
+                (variety.island_asset(), scale)
+            }
+        }
+    };
+    let load = |server: &AssetServer, asset| {
+        server.load(
+            GltfAssetLabel::Scene(0).from_asset(format!("landscape/island-v2/props/{asset}.glb")),
+        )
+    };
+    let translation = |object: &alife_world::WorldObject| {
+        care_object_center(object, highlands.is_some(), &surface)
+    };
+    let art_pose = |object: &alife_world::WorldObject, scale: f32| {
+        let care = care(object.id);
+        let egg = dressing.and_then(|state| state.eggs.get(&object.id.raw()));
+        let rock = egg
+            .filter(|egg| egg.hatch_at.raw().saturating_sub(tick) < 180)
+            .map_or(0., |_| (tick as f32 * 0.22).sin() * 0.13);
+        let motion = if let Some(care) = care {
+            let age = care
+                .struck_at
+                .map_or(100, |at| tick.saturating_sub(at.raw())) as f32;
+            let angle = (age * 0.23).sin() * (1. - age / 45.).max(0.) * 0.13;
+            if matches!(
+                care.kind,
+                IslandCareKind::Swing | IslandCareKind::WindChimes
+            ) {
+                angle
+            } else {
+                rock
+            }
+        } else {
+            rock
+        };
+        Transform::from_xyz(0., -keepsake_lift(object), 0.)
+            .with_rotation(
+                Quat::from_rotation_y(care.map_or(0., |care| care.yaw))
+                    * Quat::from_rotation_z(motion),
+            )
+            .with_scale(Vec3::splat(scale))
+    };
     let mut objects: BTreeMap<_, _> = frame
         .current
         .objects()
         .filter(|object| {
             !object.consumed
-                && matches!(
+                && !prey.contains(&object.id.raw())
+                && (matches!(
                     object.kind,
                     WorldObjectKind::Food | WorldObjectKind::Ball | WorldObjectKind::ActivityToy
-                )
+                ) || care(object.id).is_some())
         })
         .map(|object| (object.id.raw(), object))
         .collect();
-    let translation = |object: &alife_world::WorldObject| {
-        care_object_center(object, highlands.is_some(), &surface)
-    };
-    for (entity, marker, mut transform) in &mut object_entities {
-        if let Some(object) = objects.remove(&marker.0.raw()) {
-            let next = translation(object);
-            let travel = Vec3::new(
-                next.x - transform.translation.x,
-                0.,
-                next.z - transform.translation.z,
-            );
-            let distance = travel.length();
-            if object.kind == WorldObjectKind::Ball
-                && object.carried_by.is_none()
-                && (0.0001..=0.72).contains(&distance)
-            {
-                // Roll from observed travel, never elapsed time: a paused ball cannot spin.
-                transform.rotate(Quat::from_axis_angle(
-                    Vec3::Y.cross(travel) / distance,
-                    distance / object.radius,
-                ));
-            }
-            if transform.translation.to_array().map(f32::to_bits)
-                != next.to_array().map(f32::to_bits)
-            {
-                transform.translation = next;
-            }
-        } else {
+
+    for (entity, marker, mut transform, children) in &mut object_entities {
+        let Some(object) = objects.remove(&marker.0.raw()) else {
             commands.entity(entity).despawn();
+            continue;
+        };
+        let next = translation(object);
+        let travel = (next - transform.translation).with_y(0.);
+        let distance = travel.length();
+        if object.kind == WorldObjectKind::Ball
+            && object.carried_by.is_none()
+            && (0.0001..=0.72).contains(&distance)
+        {
+            transform.rotate(Quat::from_axis_angle(
+                Vec3::Y.cross(travel) / distance,
+                distance / object.radius,
+            ));
+        }
+        if transform.translation != next {
+            transform.translation = next;
+        }
+        let (next_asset, scale) = asset(object);
+        for child in children.into_iter().flatten() {
+            if let Ok((mut art, mut scene, mut pose)) = art_entities.get_mut(*child) {
+                if art.asset != next_asset {
+                    if let Some(server) = server.as_ref() {
+                        scene.0 = load(server, next_asset);
+                        art.asset = next_asset;
+                    }
+                }
+                pose.set_if_neq(art_pose(object, scale));
+            }
         }
     }
-    if objects.is_empty() {
-        return;
-    }
-    let art = server
-        .as_ref()
-        .map(|server| assets.get_or_insert_with(|| Keepsakes::load(server)));
+    let evening = climate.is_some_and(|climate| {
+        matches!(
+            climate.phase(),
+            alife_world::DayPhase::Dusk | alife_world::DayPhase::Night
+        )
+    });
     for (id, object) in objects {
-        let physical = object.grounded_physical;
-        let shape = keepsake_scale(object);
+        let (asset, scale) = asset(object);
         commands
             .spawn((
                 Name::new(object.label.clone()),
                 LiveCareObject(WorldEntityId(id)),
-                groundlight::ContactArea::new(0.99 * shape.x.max(shape.z)),
+                groundlight::ContactArea::new(object.radius),
                 Fvr04ProductionRuntimeSceneRoot,
                 Transform::from_translation(translation(object)),
                 Visibility::default(),
             ))
             .with_children(|parent| {
-                let Some(mesh) = art.as_deref().and_then(|art| art.mesh(object.kind)) else {
-                    return; // A headless projection has transforms, not drawable assets.
-                };
-                let material = materials.add(StandardMaterial {
-                    // A thin colored glaze lets the rattle's brass spindle and the
-                    // table's three porcelain pads read through their shared body hue.
-                    base_color: {
-                        let [r, g, b] = if object.kind == WorldObjectKind::Food {
-                            physical.color
-                        } else {
-                            physical.color.map(|channel| 0.53 + 0.47 * channel)
-                        };
-                        Color::srgb(r, g, b)
-                    },
-                    perceptual_roughness: physical.material[0].clamp(0.05, 1.0),
-                    ..default()
-                });
-                parent.spawn((
-                    Mesh3d(mesh),
-                    MeshMaterial3d(material),
-                    Transform::from_scale(shape),
-                ));
+                if let Some(server) = server.as_ref() {
+                    parent.spawn((
+                        CareArt { asset },
+                        SceneRoot(load(server, asset)),
+                        art_pose(object, scale),
+                    ));
+                }
+                if care(object.id).is_some_and(|care| care.kind == IslandCareKind::Lantern) {
+                    parent.spawn((
+                        LanternLight,
+                        PointLight {
+                            intensity: if evening { 3450. } else { 0. },
+                            range: 10.4,
+                            color: Color::srgb(1., 0.65, 0.31),
+                            radius: 0.19,
+                            shadows_enabled: false,
+                            ..default()
+                        },
+                        Transform::from_xyz(0., 0.71, 0.),
+                    ));
+                }
             });
+    }
+}
+
+#[derive(Component)]
+pub(super) struct LanternLight;
+
+#[cfg(feature = "gpu-runtime")]
+pub(super) fn animate_lanterns(
+    runtime: Option<NonSend<ProductionGpuBrainRuntimeResource>>,
+    time: Res<Time>,
+    mut lights: Query<&mut PointLight, With<LanternLight>>,
+) {
+    let climate = runtime
+        .as_ref()
+        .and_then(|r| r.runtime.world().island_climate());
+    let evening = climate.is_some_and(|climate| {
+        matches!(
+            climate.phase(),
+            alife_world::DayPhase::Dusk | alife_world::DayPhase::Night
+        )
+    });
+    let t = time.elapsed_secs();
+    for mut light in &mut lights {
+        light.intensity = if evening {
+            3450. * (1. + 0.07 * (t * 10.).sin() + 0.03 * (t * 21.).sin())
+        } else {
+            0.
+        };
     }
 }
 
@@ -602,33 +675,25 @@ mod tests {
     }
 
     #[test]
-    fn loose_keepsakes_sit_on_their_real_authored_sole_and_carried_ones_keep_the_grip() {
-        let world = alife_world::HeadlessScenarioBuilder::new(11)
-            .food("pear", Vec3f::ZERO, 0.25)
-            .toy("rattle", Vec3f::ZERO, true)
-            .toy("table", Vec3f::ZERO, false)
-            .build()
-            .unwrap();
-        for mut body in world.object_snapshots() {
-            let bytes: &[u8] = match body.kind {
-                WorldObjectKind::Food => include_bytes!("../../assets/care/orchard-fruit.glb"),
-                WorldObjectKind::Ball => include_bytes!("../../assets/care/orbital-rattle.glb"),
-                WorldObjectKind::ActivityToy => include_bytes!("../../assets/care/chime-table.glb"),
-                _ => unreachable!(),
-            };
+    fn natural_loose_prop_meshes_use_a_ground_origin() {
+        for bytes in [
+            include_bytes!("../../assets/landscape/island-v2/props/lantern_pear.glb").as_slice(),
+            include_bytes!("../../assets/landscape/island-v2/props/stitched_ball.glb").as_slice(),
+            include_bytes!("../../assets/landscape/island-v2/props/toy_drum.glb").as_slice(),
+        ] {
             let end = 20 + u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
             let json: serde_json::Value = serde_json::from_slice(&bytes[20..end]).unwrap();
-            let position = json["meshes"][0]["primitives"][0]["attributes"]["POSITION"]
-                .as_u64()
-                .unwrap() as usize;
-            let sole = -json["accessors"][position]["min"][1].as_f64().unwrap() as f32;
-            for height_channel in [0.0, 0.45, 1.0] {
-                body.grounded_physical.shape[1] = height_channel;
-                let lift = keepsake_lift(&body);
-                assert!((lift - sole * (0.10 + 0.30 * height_channel)).abs() < 0.00001);
-            }
-            body.carried_by = Some(OrganismId(7));
-            assert_eq!(keepsake_lift(&body), 0.30);
+            let sole = json["meshes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|mesh| mesh["primitives"].as_array().unwrap())
+                .map(|primitive| {
+                    let position = primitive["attributes"]["POSITION"].as_u64().unwrap() as usize;
+                    json["accessors"][position]["min"][1].as_f64().unwrap()
+                })
+                .fold(f64::INFINITY, f64::min);
+            assert!(sole.abs() < 0.03);
         }
     }
 

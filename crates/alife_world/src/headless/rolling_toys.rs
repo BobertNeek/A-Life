@@ -55,6 +55,9 @@ impl HeadlessWorld {
                 .values()
                 .filter(|other| {
                     other.id != ball.id
+                        && self.island_care(other.id).is_none_or(|care| {
+                            care.kind != crate::island_dressing::IslandCareKind::SingingStone
+                        })
                         && !other.consumed
                         && matches!(
                             other.kind,

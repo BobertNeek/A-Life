@@ -10,7 +10,6 @@ use bevy::{
 };
 
 const SHORE_SIZE: u32 = 1024;
-const SDF_SIZE: u32 = 256;
 const RIPPLE_SIZE: u32 = 128;
 const SHORE_PADDING: f32 = 80.0;
 const RIPPLE_METRES: f32 = 32.0;
@@ -129,7 +128,9 @@ fn image_with_mips(size: u32, mut pixels: Vec<[f32; 4]>, normal: bool, repeat: b
                     }
                 }
                 if normal {
-                    average = average.normalize();
+                    // Coarser mip footprints represent more distant or grazing rays.
+                    // Reduce their lateral slope as the sampled area grows.
+                    average = Vec3::new(average.x * 0.38, average.y * 0.38, average.z).normalize();
                 }
                 smaller.push([average.x, average.y, average.z, 1.0]);
             }
@@ -169,22 +170,11 @@ fn image_with_mips(size: u32, mut pixels: Vec<[f32; 4]>, normal: bool, repeat: b
     image
 }
 
-pub(super) struct IslandWaterBundle {
-    pub mesh: Mesh,
-    pub base_material: StandardMaterial,
-    pub shore_color: Image,
-    pub ripple_normal: Image,
-    pub shore_sdf: Image,
-    pub origin: bevy::prelude::Vec2,
-    pub span: bevy::prelude::Vec2,
-    pub ripple_metres: f32,
-}
-
-pub(super) fn island_water_bundle(
+pub(super) fn island_water(
     surface: &alife_world::TerrainSurface,
     size: bevy::prelude::Vec2,
     center: Vec3,
-) -> IslandWaterBundle {
+) -> (Mesh, StandardMaterial, [Image; 2]) {
     let span = bevy::prelude::Vec2::new(
         (surface.width - 1) as f32 * surface.spacing,
         (surface.depth - 1) as f32 * surface.spacing,
@@ -200,8 +190,6 @@ pub(super) fn island_water_bundle(
         }
     }
     let distances = distances_to_dry_land(&ground, SHORE_SIZE as usize, span / SHORE_SIZE as f32);
-    let shore_sdf =
-        terrain_shaders::build_water_sdf_image(&ground, &distances, SHORE_SIZE as usize, SDF_SIZE);
     let shore = ground
         .iter()
         .zip(distances)
@@ -217,8 +205,10 @@ pub(super) fn island_water_bundle(
         for x in 0..RIPPLE_SIZE {
             let u = x as f32 / RIPPLE_SIZE as f32 * std::f32::consts::TAU;
             let v = y as f32 / RIPPLE_SIZE as f32 * std::f32::consts::TAU;
-            let nx = 0.09 * (u * 4.0 + v * 2.0).cos() + 0.035 * (u * 9.0 - v * 3.0).cos();
-            let ny = 0.045 * (u * 4.0 + v * 2.0).cos() - 0.012 * (u * 9.0 - v * 3.0).cos();
+            let nx = 0.042 * (u * 4.0 + v * 2.0 + 0.8 * (u - v).sin()).cos()
+                + 0.019 * (u * 9.0 - v * 3.0).cos();
+            let ny = 0.022 * (u * 4.0 + v * 2.0 + 0.8 * (u - v).sin()).cos()
+                - 0.008 * (u * 9.0 - v * 3.0).cos();
             let n = Vec3::new(nx, ny, 1.0).normalize();
             normals.push([n.x, n.y, n.z, 1.0]);
         }
@@ -254,34 +244,18 @@ pub(super) fn island_water_bundle(
     mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uv0);
     mesh.insert_attribute(Mesh::ATTRIBUTE_UV_1, uv1);
     mesh.generate_tangents().expect("valid water plane UVs");
-    IslandWaterBundle {
+    (
         mesh,
-        base_material: StandardMaterial {
-            perceptual_roughness: 0.34,
-            reflectance: 0.42,
+        StandardMaterial {
+            perceptual_roughness: 0.38,
+            reflectance: 0.35,
             normal_map_channel: UvChannel::Uv1,
             ..default()
         },
-        shore_color: image_with_mips(SHORE_SIZE, shore, false, false),
-        ripple_normal: image_with_mips(RIPPLE_SIZE, normals, true, true),
-        shore_sdf,
-        origin,
-        span,
-        ripple_metres: RIPPLE_METRES,
-    }
-}
-
-#[cfg(test)]
-pub(super) fn island_water(
-    surface: &alife_world::TerrainSurface,
-    size: bevy::prelude::Vec2,
-    center: Vec3,
-) -> (Mesh, StandardMaterial, [Image; 2]) {
-    let bundle = island_water_bundle(surface, size, center);
-    (
-        bundle.mesh,
-        bundle.base_material,
-        [bundle.shore_color, bundle.ripple_normal],
+        [
+            image_with_mips(SHORE_SIZE, shore, false, false),
+            image_with_mips(RIPPLE_SIZE, normals, true, true),
+        ],
     )
 }
 

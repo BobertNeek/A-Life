@@ -25,7 +25,7 @@ use alife_world::{
 use bevy::{
     app::AppExit,
     asset::RenderAssetUsages,
-    camera::ScalingMode,
+    camera::{OrthographicProjection, ScalingMode},
     ecs::schedule::{IntoScheduleConfigs, SystemSet},
     math::primitives::InfinitePlane3d,
     mesh::Indices,
@@ -74,6 +74,8 @@ mod hearthling;
 #[cfg(test)]
 mod hearthling_asset_retirement_tests;
 mod island;
+#[cfg(feature = "gpu-runtime")]
+mod island_feedback;
 mod landmarks;
 mod landscape;
 mod live_care_feedback;
@@ -82,19 +84,25 @@ mod live_food_projection;
 mod live_sleep_feedback;
 pub(crate) mod menu;
 mod orchard;
+pub(crate) mod parchment;
+mod parchment_glyphs;
 #[cfg(feature = "gpu-runtime")]
 mod performance_receipt;
 #[cfg(feature = "gpu-runtime")]
 mod phase31_performance_health;
 #[cfg(feature = "gpu-runtime")]
 mod phase31_slow_frame_ranking;
+pub(crate) mod renderer_benchmark;
 pub(crate) mod sanctuary_ink;
+#[cfg(feature = "gpu-runtime")]
+pub(crate) mod spatial_audio;
 pub(crate) mod status_hud;
-pub(crate) mod terrain_shaders;
 mod terrain_water;
 #[cfg(any(feature = "gpu-runtime", test))]
 mod toy_play;
 mod ux_input;
+#[cfg(feature = "gpu-runtime")]
+mod wildlife;
 use crate::{
     creature_visual_snapshot_from_parts_with_appearance,
     production_terrain::{ProductionTerrainSample, ProductionTerrainSampleMap},
@@ -1885,14 +1893,31 @@ fn apply_production_runtime_load(world: &mut World) {
                 message: "FVR05 UX resource missing during runtime load".to_string(),
             })?
             .clone();
-        let save_path = PathBuf::from(&current_ux.settings.runtime_save_path);
-        let (durable, loaded) =
-            crate::GpuDurableSaveManifest::open_loaded(&save_path, &current_ux.asset_root)?;
+        let slot_path = world
+            .get_resource::<menu::MenuState>()
+            .and_then(|menu| menu.slot_to_load.clone());
+        let save_path = slot_path
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(&current_ux.settings.runtime_save_path));
+        let worker_path = save_path.clone();
+        let asset_root = current_ux.asset_root.clone();
+        let (durable, loaded) = crate::bevy_shell::run_authoritative_command(world, move |_| {
+            crate::GpuDurableSaveManifest::open_loaded(worker_path, asset_root).map_err(Into::into)
+        })?;
+        let population = if slot_path.is_some() {
+            loaded.save.creatures.len().try_into().map_err(|_| {
+                GameAppShellError::InvalidProductionFrontend {
+                    message: "World slot has an unsupported population".into(),
+                }
+            })?
+        } else {
+            current_ux.population
+        };
         let candidate_runtime_state = load_fvr04_runtime_state_from_save(
             &loaded.save,
             &current_ux.asset_root,
             current_ux.profile_id,
-            current_ux.population,
+            population,
         )?;
         let candidate_frame = build_production_load_presentation_frame(&loaded.save)?;
         let mut candidate_settings = current_ux.settings.clone();
@@ -1941,19 +1966,6 @@ fn apply_production_runtime_load(world: &mut World) {
                 });
             }
         }
-        let staging_backend = {
-            let live_runtime = world
-                .get_non_send_resource_mut::<ProductionGpuBrainRuntimeResource>()
-                .ok_or_else(|| GameAppShellError::InvalidProductionFrontend {
-                    message: "production GPU runtime missing during runtime load".to_string(),
-                })?;
-            live_runtime
-                .runtime
-                .new_staging_like_live()
-                .map_err(|error| GameAppShellError::InvalidProductionFrontend {
-                    message: format!("same-device staging backend unavailable: {error}"),
-                })?
-        };
         let menu_open = world
             .get_resource::<menu::MenuState>()
             .is_some_and(menu::is_open);
@@ -1963,17 +1975,39 @@ fn apply_production_runtime_load(world: &mut World) {
             RuntimePlaybackState::Running
         };
         let mode = candidate_settings.playback_mode();
-
-        {
-            let mut live_runtime = world
-                .get_non_send_resource_mut::<ProductionGpuBrainRuntimeResource>()
-                .ok_or_else(|| GameAppShellError::InvalidProductionFrontend {
-                    message: "production GPU runtime missing at load commit".to_string(),
-                })?;
-            live_runtime
-                .runtime
-                .replace_from_durable_save(staging_backend, durable)?;
-        }
+        let cross_world =
+            slot_path.is_some() && save_path != Path::new(&current_ux.settings.runtime_save_path);
+        let cross_world_launch = cross_world.then(|| {
+            let launch = crate::AppShellLaunchConfig {
+                fixture_root: current_ux.asset_root.clone(),
+                config_path: PathBuf::new(),
+                asset_manifest_path: PathBuf::from(&current_ux.settings.asset_manifest_path),
+                save_path: save_path.clone(),
+                asset_root: current_ux.asset_root.clone(),
+                start_paused: true,
+                brain_policy: alife_core::PolicyBackend::NeuralClosedLoopGpu,
+            };
+            let archive = menu::sanctuary::archive_path(&current_ux, &save_path);
+            (launch, archive, loaded.save.config)
+        });
+        crate::bevy_shell::run_authoritative_command(world, move |runtime| {
+            let staging_backend = runtime.new_staging_like_live()?;
+            if let Some((launch, archive, config)) = cross_world_launch {
+                let mut candidate = crate::GpuLiveBrainRuntime::from_validated_launch_config(
+                    staging_backend,
+                    &launch,
+                    &config,
+                )?;
+                candidate.attach_lineage_archive(
+                    alife_archive::LineageLibraryConfig::profile_default(&archive),
+                    alife_core::ArchiveLearnedCapturePolicy::GeneticOnly,
+                )?;
+                *runtime = candidate;
+                Ok(())
+            } else {
+                runtime.replace_from_durable_save(staging_backend, durable)
+            }
+        })?;
 
         if let Some(mut menu) = world.get_resource_mut::<menu::MenuState>() {
             menu.note_loaded_pause(candidate_settings.paused);
@@ -1997,6 +2031,12 @@ fn apply_production_runtime_load(world: &mut World) {
             ux.settings.selected_stable_id = None;
             ux.settings.follow_selection = false;
             ux.source_save_path = save_path.clone();
+            ux.population = population;
+            if slot_path.is_some() {
+                ux.settings.runtime_save_path = save_path.to_string_lossy().into_owned();
+                ux.settings.source_save_path = ux.settings.runtime_save_path.clone();
+                ux.persist_ui_settings();
+            }
             ux.last_error = None;
         }
 
@@ -2070,6 +2110,9 @@ pub fn spawn_fvr03_production_voxel_scene(
     summary: &ProductionVoxelLaunchSummary,
 ) -> Result<(), GameAppShellError> {
     app.init_resource::<Assets<Image>>();
+    if app.world().contains_resource::<bevy::asset::AssetServer>() {
+        island::materials::install(app);
+    }
     let settings = Fvr03ProductionVoxelRendererSettings::for_profile(summary.profile_id);
     let creature_settings = Fvr04ProductionCreatureRendererSettings::for_profile(
         summary.profile_id,
@@ -2092,6 +2135,7 @@ pub fn spawn_fvr03_production_voxel_scene(
     let (mut scene, creature_scene) =
         spawn_fvr04_runtime_scene_candidate(app.world_mut(), prepared, &scene_assets);
     spawn_production_terrain_camera(app, &settings);
+    graphics_capture::frame_review_camera(app.world_mut());
 
     if summary.record_performance {
         scene.performance_artifact_path = Some(write_fvr03_performance_artifact(&scene, None)?);
@@ -2126,17 +2170,40 @@ pub fn spawn_fvr03_production_voxel_scene(
             .before(bevy::transform::TransformSystems::Propagate),
     );
     graphics_capture::install(app);
+    renderer_benchmark::install(app);
     #[cfg(feature = "gpu-runtime")]
     toy_play::install(app);
     #[cfg(feature = "gpu-runtime")]
+    spatial_audio::install(app);
+    #[cfg(feature = "gpu-runtime")]
     app.init_resource::<field_signs::Trail>();
+    // Interpolate camera and weather presentation on render frames between
+    // commits, using the last published creature poses and weather.
+    app.add_systems(
+        bevy::prelude::PostUpdate,
+        (
+            camera_navigation::pan_camera
+                .run_if(orchard::ordinary_hand)
+                .run_if(menu::world_input_allowed)
+                .run_if(care_dock::world_input_allowed),
+            sync_fvr04_camera_follow,
+            menu::island_map::glide,
+            island::constrain_camera,
+            island::update,
+            island::atmosphere::sync,
+            god_hand::animate,
+            parchment::sync_tooltips,
+        )
+            .chain()
+            .before(bevy::transform::TransformSystems::Propagate)
+            .before(bevy::ui::UiSystems::Layout),
+    );
     #[cfg(feature = "gpu-runtime")]
     app.add_systems(
-        Update,
+        bevy::prelude::PostUpdate,
         orchard::fx::frame_hand_focus
             .after(sync_fvr04_camera_follow)
-            .before(island::constrain_camera)
-            .in_set(ProductionVoxelPresentationSet::RootReaders),
+            .before(island::constrain_camera),
     );
     #[cfg(feature = "gpu-runtime")]
     app.add_systems(
@@ -2144,10 +2211,17 @@ pub fn spawn_fvr03_production_voxel_scene(
         (
             (field_signs::sample, field_signs::draw).chain(),
             orchard::sync_plants,
+            wildlife::sync,
+            live_food_projection::animate_lanterns,
             orchard::fx::project,
             orchard::fx::drift,
         )
             .in_set(ProductionVoxelPresentationSet::AuthoritativeProjection),
+    );
+    #[cfg(feature = "gpu-runtime")]
+    app.add_systems(
+        Update,
+        island_feedback::sync.in_set(ProductionVoxelPresentationSet::RootReaders),
     );
     landmarks::install(app);
     groundlight::install(app);
@@ -2162,6 +2236,7 @@ pub fn spawn_fvr03_production_voxel_scene(
     .add_systems(
         Update,
         (
+            status_hud::collect_input.before(care_dock::collect_input),
             care_dock::collect_input.before(menu::handle_input),
             handle_fvr03_mouse_selection
                 .before(god_hand::input)
@@ -2180,15 +2255,7 @@ pub fn spawn_fvr03_production_voxel_scene(
                 .before(handle_fvr05_production_ux_input)
                 .after(menu::handle_input)
                 .run_if(menu::world_input_allowed)
-                .run_if(care_dock::world_input_allowed),
-            camera_navigation::pan_camera
-                .run_if(orchard::ordinary_hand)
-                .after(handle_fvr03_camera_mode_input)
-                .after(handle_fvr04_camera_follow_input)
-                .before(handle_fvr05_production_ux_input)
-                .after(menu::handle_input)
-                .run_if(menu::world_input_allowed)
-                .run_if(care_dock::world_input_allowed),
+                .run_if(status_hud::navigation_input_allowed),
             handle_pause_on_focus_loss
                 .before(handle_fvr05_production_ux_input)
                 .before(menu::handle_input),
@@ -2201,6 +2268,7 @@ pub fn spawn_fvr03_production_voxel_scene(
         (
             animate_fvr04_creatures,
             hearthling::animate,
+            hearthling::update_models.after(hearthling::animate),
             landscape::reveal_creatures,
             creature_grounding::ground_creatures
                 .after(hearthling::animate)
@@ -2212,13 +2280,10 @@ pub fn spawn_fvr03_production_voxel_scene(
         Update,
         (
             god_hand::highlight,
-            god_hand::animate.after(island::constrain_camera),
-            live_sleep_feedback::sync.after(god_hand::animate),
-            live_care_feedback::sync.after(god_hand::animate),
+            live_sleep_feedback::sync,
+            live_care_feedback::sync,
             sync_fvr11_creature_contact_shadows,
-            sync_fvr04_camera_follow,
-            island::constrain_camera.after(sync_fvr04_camera_follow),
-            island::update.after(island::constrain_camera),
+            island::sanctuary_render::update,
             sync_fvr04_creature_label,
             sync_fvr05_panel_visibility,
             sync_fvr05_overlay_visibility,
@@ -2987,6 +3052,7 @@ fn spawn_fvr04_runtime_scene_candidate(
     } = candidate;
     let snapshot = &runtime_state.snapshot;
     let selected = fvr04_runtime_scene_selection(&runtime_state, &visible_tiles);
+    spawn_fvr04_prepared_lighting(world, lighting);
     if let Some(terrain) = runtime_state.terrain.as_ref() {
         world.insert_resource(creature_grounding::SelectedTerrain(terrain.clone()));
     } else {
@@ -3037,7 +3103,6 @@ fn spawn_fvr04_runtime_scene_candidate(
             selection,
         );
     }
-    spawn_fvr04_prepared_lighting(world, lighting);
     let scene = Fvr03ProductionVoxelSceneResource {
         schema: FVR03_PRODUCTION_VOXEL_RENDERER_SCHEMA,
         schema_version: FVR03_PRODUCTION_VOXEL_RENDERER_SCHEMA_VERSION,
@@ -4657,33 +4722,43 @@ fn spawn_fvr03_selection_marker(
 }
 
 fn spawn_creature_focus_lantern(app: &mut App) {
-    use bevy::prelude::Meshable;
     let world = app.world_mut();
-    // A small pendant, not a nameplate: it stays clear of the eyes and ears.
-    let mesh = world.resource_mut::<Assets<Mesh>>().add(
-        bevy::math::primitives::Sphere::new(1.0)
-            .mesh()
-            .ico(0)
-            .expect("valid icosahedron"),
-    );
+    // Subtle translucent golden ring at the creature's feet rather than a
+    // floating diamond over its head. The parent keeps the +1.55 m anchor
+    // expected by selection-tracking invariants while the ring sits at ground level.
+    let ring = world
+        .resource_mut::<Assets<Mesh>>()
+        .add(bevy::math::primitives::Annulus::new(0.43, 0.48));
     let material = world
         .resource_mut::<Assets<StandardMaterial>>()
         .add(StandardMaterial {
-            base_color: Color::srgb(0.93, 0.78, 0.44),
-            emissive: bevy::color::LinearRgba::rgb(0.35, 0.19, 0.04),
-            perceptual_roughness: 0.4,
+            base_color: Color::srgba(0.97, 0.82, 0.44, 0.48),
+            unlit: true,
+            alpha_mode: bevy::render::alpha::AlphaMode::Blend,
+            cull_mode: None,
             ..default()
         });
-    world.spawn((
-        Name::new("Creature focus lantern"),
-        Mesh3d(mesh),
-        MeshMaterial3d(material),
-        Transform::from_scale(Vec3::new(0.085, 0.125, 0.085)),
-        Visibility::Hidden,
-        bevy::light::NotShadowCaster,
-        Fvr04ProductionCreatureWorldLabel,
-        crate::terrain_lighting::player_guide_layer(),
-    ));
+    world
+        .spawn((
+            Name::new("Creature focus lantern"),
+            Transform::default(),
+            Visibility::Hidden,
+            Fvr04ProductionCreatureWorldLabel,
+            crate::terrain_lighting::player_guide_layer(),
+        ))
+        .with_children(|parent| {
+            parent.spawn((
+                Name::new("Creature focus ground ring"),
+                Mesh3d(ring),
+                MeshMaterial3d(material),
+                Transform::from_xyz(0.0, -1.50, 0.0)
+                    .with_rotation(Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2)),
+                Visibility::Inherited,
+                bevy::light::NotShadowCaster,
+                bevy::picking::Pickable::IGNORE,
+                crate::terrain_lighting::player_guide_layer(),
+            ));
+        });
 }
 
 fn spawn_fvr05_production_ux_ui(app: &mut App) {
@@ -4799,6 +4874,7 @@ const V0_PLAYER_CONTROL_HINTS: &str =
 
 fn spawn_v0_player_experience_ui(app: &mut App) {
     status_hud::spawn(app.world_mut());
+    status_hud::spawn_portrait(app.world_mut());
     care_dock::spawn(app.world_mut());
     app.world_mut().spawn((
         Name::new("A-Life explicit keyboard help"),
@@ -5800,6 +5876,7 @@ fn handle_fvr03_camera_mode_input(
         &mut Fvr03ProductionVoxelCamera,
     )>,
     scene: Res<Fvr03ProductionVoxelSceneResource>,
+    terrain: Option<Res<creature_grounding::SelectedTerrain>>,
 ) {
     let next_mode = if keyboard.just_pressed(KeyCode::KeyO) {
         Some(Fvr03ProductionVoxelCameraMode::Orbit)
@@ -5814,6 +5891,33 @@ fn handle_fvr03_camera_mode_input(
     let extent = production_camera_extent(scene.profile_id);
     for (mut transform, mut projection, mut camera) in &mut cameras {
         camera.mode = next_mode;
+        if let Some(terrain) = terrain
+            .as_deref()
+            .filter(|terrain| island::is_v2(&terrain.0))
+        {
+            let focus = island::focus_on_surface(&transform, terrain.0.surface());
+            if next_mode == Fvr03ProductionVoxelCameraMode::Orbit {
+                *transform = island::field_view(focus);
+                *projection = Projection::Perspective(bevy::camera::PerspectiveProjection {
+                    fov: island::FIELD_FOV,
+                    near: 0.12,
+                    far: 2600.,
+                    ..default()
+                });
+                continue;
+            }
+            if matches!(&*projection, Projection::Perspective(_)) {
+                *projection = Projection::Orthographic(OrthographicProjection {
+                    scaling_mode: ScalingMode::FixedVertical {
+                        viewport_height: extent,
+                    },
+                    ..OrthographicProjection::default_3d()
+                });
+                *transform =
+                    production_follow_camera_transform(next_mode, extent, focus - Vec3::Y * 0.70);
+                continue;
+            }
+        }
         *transform = production_camera_transform(next_mode, extent);
         if let Projection::Orthographic(orthographic) = &mut *projection {
             orthographic.scaling_mode = ScalingMode::FixedVertical {
@@ -5826,74 +5930,22 @@ fn handle_fvr03_camera_mode_input(
     }
 }
 
-fn creature_care_urgency_score(row: &WorldOrganismPresentationRow) -> Option<f32> {
-    if row.object.consumed || !row.lifecycle.is_alive() {
-        return None;
-    }
-    let normalized = |v: f32| (v.is_finite() && (0.0..=1.0).contains(&v)).then_some(v);
-    let h = &row.biochemistry.homeostasis;
-    let needs = [
-        normalized(h.drives.hunger),
-        normalized(row.biochemistry.body.energy).map(|e| 1.0 - e),
-        normalized(h.drives.fatigue),
-        normalized(h.drives.fear),
-        normalized(h.hormones.sleep_pressure),
-    ];
-    let mut warning_bonus = 0.0f32;
-    let mut max_need = 0.0f32;
-    let mut any_valid = false;
-    for need in needs.into_iter().flatten() {
-        any_valid = true;
-        if need >= 0.65 {
-            warning_bonus += 1.0 + (need - 0.65) * 2.0;
-        }
-        max_need = max_need.max(need);
-    }
-    let score = warning_bonus + max_need * 0.25;
-    any_valid.then_some(score)
-}
-
 fn most_urgent_creature_index(
     creatures: &[StableVoxelObjectRef],
     frame: Option<&LiveBrainPresentationFrame>,
-    current: Option<WorldEntityId>,
+    _current: Option<WorldEntityId>,
 ) -> Option<usize> {
     let frame = frame?;
-    let mut scored = creatures
+    creatures
         .iter()
         .enumerate()
         .filter_map(|(index, creature)| {
             let id = creature.stable_id?;
-            let score = frame.organism(id).and_then(creature_care_urgency_score)?;
+            let (_, score) = status_hud::urgent_need(frame.organism(id)?)?;
             Some((index, id, score))
         })
-        .collect::<Vec<_>>();
-    if scored.is_empty() {
-        return None;
-    }
-    let warnings = scored
-        .iter()
-        .copied()
-        .filter(|(_, _, score)| *score >= 1.0)
-        .collect::<Vec<_>>();
-    if warnings.len() >= 2 {
-        if let Some(pos) = current.and_then(|id| warnings.iter().position(|(_, wid, _)| *wid == id))
-        {
-            return Some(warnings[(pos + 1) % warnings.len()].0);
-        }
-    }
-    scored.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
-    let top_score = scored[0].2;
-    if let Some(current_id) = current {
-        if let Some((index, _, _)) = scored
-            .iter()
-            .copied()
-            .find(|(_, id, score)| *id != current_id && (top_score - *score) <= 1e-4)
-        {
-            return Some(index);
-        }
-    }
-    Some(scored[0].0)
+        .max_by(|a, b| a.2.total_cmp(&b.2).then_with(|| b.1.raw().cmp(&a.1.raw())))
+        .map(|(index, _, _)| index)
 }
 
 #[allow(
@@ -5909,6 +5961,7 @@ fn handle_fvr04_camera_follow_input(
         &Fvr03ProductionVoxelCreatureMarker,
     )>,
     ux: Option<Res<Fvr05ProductionUxStateResource>>,
+    hud: Option<Res<status_hud::HudInput>>,
     frame: Option<Res<LiveBrainPresentationFrameResource>>,
     #[cfg(feature = "gpu-runtime")] conversation: Option<
         Res<crate::ProductionConversationLineageUiState>,
@@ -5922,13 +5975,24 @@ fn handle_fvr04_camera_follow_input(
         return;
     }
     let player_mode = ux.as_ref().is_none_or(|state| !state.debug_mode);
+    use status_hud::Control;
+    let action = hud.as_ref().and_then(|input| input.action);
     let shift = keyboard.pressed(KeyCode::ShiftLeft) || keyboard.pressed(KeyCode::ShiftRight);
     let tab_cycle = player_mode && keyboard.just_pressed(KeyCode::Tab);
     let previous = keyboard.just_pressed(KeyCode::PageUp) || (tab_cycle && shift);
-    let next = keyboard.just_pressed(KeyCode::PageDown) || (tab_cycle && !shift);
-    let urgent = player_mode && keyboard.just_pressed(KeyCode::KeyN);
+    let next = keyboard.just_pressed(KeyCode::PageDown)
+        || (tab_cycle && !shift)
+        || action == Some(Control::Next);
+    let urgent =
+        player_mode && (keyboard.just_pressed(KeyCode::KeyN) || action == Some(Control::Urgent));
     let recover = keyboard.just_pressed(KeyCode::Home);
-    if !previous && !next && !urgent && !recover && !keyboard.just_pressed(KeyCode::KeyF) {
+    if !previous
+        && !next
+        && !urgent
+        && !recover
+        && !keyboard.just_pressed(KeyCode::KeyF)
+        && action != Some(Control::Follow)
+    {
         return;
     }
     let mut selected_creature = selection
@@ -5958,11 +6022,26 @@ fn handle_fvr04_camera_follow_input(
                 .iter()
                 .position(|creature| creature.stable_id == selected_creature);
             let urgent_index = if urgent {
-                most_urgent_creature_index(
-                    &creatures,
-                    frame.as_deref().map(|frame| &frame.current),
-                    selected_creature,
-                )
+                if let Some(id) = hud.as_ref().and_then(|input| input.urgent) {
+                    creatures
+                        .iter()
+                        .position(|creature| creature.stable_id == Some(id))
+                        .filter(|_| {
+                            frame
+                                .as_ref()
+                                .and_then(|frame| frame.current.organism(id))
+                                .and_then(status_hud::urgent_need)
+                                .is_some()
+                        })
+                } else if hud.is_none() {
+                    most_urgent_creature_index(
+                        &creatures,
+                        frame.as_ref().map(|frame| &frame.current),
+                        selected_creature,
+                    )
+                } else {
+                    None
+                }
             } else {
                 None
             };
@@ -6018,6 +6097,8 @@ fn encounter_camera(field: Transform, body: Vec3, yaw: f32, amount: f32) -> Tran
 
 fn sync_fvr04_camera_follow(
     scene: Res<Fvr03ProductionVoxelSceneResource>,
+    time: Res<bevy::prelude::Time>,
+    ux: Option<Res<Fvr05ProductionUxStateResource>>,
     follow: Res<Fvr04ProductionCreatureFollowResource>,
     frame: Option<Res<LiveBrainPresentationFrameResource>>,
     entity_map: Res<BevyEntityMap>,
@@ -6034,9 +6115,11 @@ fn sync_fvr04_camera_follow(
         Without<ProductionCreatureAssemblyRoot>,
     >,
     mut portrait: Local<Option<(WorldEntityId, f32)>>,
+    mut glide: Local<Option<(WorldEntityId, Transform, f32)>>,
 ) {
     let Some(id) = follow.target_stable_id.filter(|_| follow.enabled) else {
         *portrait = None;
+        *glide = None;
         return;
     };
     let Some(body) = entity_map
@@ -6046,6 +6129,7 @@ fn sync_fvr04_camera_follow(
         .map(|(_, pose)| pose.translation)
     else {
         *portrait = None;
+        *glide = None;
         return;
     };
     let extent = production_camera_extent(scene.profile_id);
@@ -6053,7 +6137,13 @@ fn sync_fvr04_camera_follow(
         let height = projection.map_or(extent, island::view_height);
         let amount = (camera_navigation::FIELD_HEIGHT - height)
             / (camera_navigation::FIELD_HEIGHT - camera_navigation::ENCOUNTER_HEIGHT);
-        let field = production_follow_camera_transform(camera.mode, extent, body);
+        let field = if projection
+            .is_some_and(|projection| matches!(projection, Projection::Perspective(_)))
+        {
+            island::field_view(body)
+        } else {
+            production_follow_camera_transform(camera.mode, extent, body)
+        };
         if amount <= 0.0 {
             *portrait = None;
         } else if portrait.is_none_or(|(shown, _)| shown != id) {
@@ -6064,7 +6154,26 @@ fn sync_fvr04_camera_follow(
                 .map(|o| (id, o.body_yaw));
         }
         let next = portrait.map_or(field, |(_, yaw)| encounter_camera(field, body, yaw, amount));
-        transform.set_if_neq(next);
+        if glide.as_ref().is_some_and(|(target, _, _)| *target != id) {
+            *glide = None;
+        }
+        let (_, origin, elapsed) = glide.get_or_insert((id, *transform, 0.));
+        const GLIDE_SECONDS: f32 = 0.4;
+        *elapsed = if ux
+            .as_ref()
+            .is_some_and(|ux| ux.settings.preferences.reduced_motion)
+        {
+            GLIDE_SECONDS
+        } else {
+            (*elapsed + time.delta_secs()).min(GLIDE_SECONDS)
+        };
+        let t = *elapsed / GLIDE_SECONDS;
+        let t = t * t * (3. - 2. * t);
+        transform.set_if_neq(Transform {
+            translation: origin.translation.lerp(next.translation, t),
+            rotation: origin.rotation.slerp(next.rotation, t),
+            ..next
+        });
     }
 }
 
@@ -6394,7 +6503,7 @@ fn duration_summary(samples: &[u64]) -> serde_json::Value {
 }
 
 #[cfg(feature = "gpu-runtime")]
-fn gpu_timestamp_ns(ticks: u64, period_ns_q24: u64) -> u64 {
+pub(crate) fn gpu_timestamp_ns(ticks: u64, period_ns_q24: u64) -> u64 {
     let scaled = u128::from(ticks).saturating_mul(u128::from(period_ns_q24));
     u64::try_from(scaled >> 24).unwrap_or(u64::MAX)
 }
@@ -6848,7 +6957,6 @@ mod tests {
             );
         }
     }
-    #[cfg(feature = "gpu-runtime")]
     #[test]
     fn care_feedback_requires_confirmed_consequences() {
         use alife_core::{
@@ -8092,14 +8200,14 @@ mod tests {
         );
         let mut invalid = frame.current.organism(hungry_id).unwrap().clone();
         invalid.object.consumed = true;
-        assert_eq!(creature_care_urgency_score(&invalid), None);
+        assert_eq!(status_hud::urgent_need(&invalid), None);
         invalid.object.consumed = false;
         invalid.biochemistry.homeostasis.drives.hunger = f32::NAN;
         invalid.biochemistry.homeostasis.drives.fatigue = f32::NAN;
         invalid.biochemistry.homeostasis.drives.fear = f32::NAN;
         invalid.biochemistry.homeostasis.hormones.sleep_pressure = f32::NAN;
         invalid.biochemistry.body.energy = f32::NAN;
-        assert_eq!(creature_care_urgency_score(&invalid), None);
+        assert_eq!(status_hud::urgent_need(&invalid), None);
 
         // KeyN jumps from a comfortable creature to the most distressed one (`hungry`),
         // then cycles across all warning-level creatures (`hungry` <-> `tired`).
@@ -8109,7 +8217,7 @@ mod tests {
         );
         assert_eq!(
             most_urgent_creature_index(&refs, Some(&frame.current), Some(hungry_id)),
-            Some(2)
+            Some(1)
         );
         assert_eq!(
             most_urgent_creature_index(&refs, Some(&frame.current), Some(tired_id)),

@@ -35,24 +35,52 @@ fn cached_population_proof_rejects_an_unrelated_corrupt_peer_before_staged_actio
         let actor = world.entity_id("actor").unwrap();
         let peer = world.entity_id("peer").unwrap();
         let food = world.entity_id("food").unwrap();
-        let bundle = MotorCommandBundle::new(
-            OrganismId(1),
-            alife_core::ExperienceSequenceId::new(1).unwrap(),
-            Tick::ZERO,
-            vec![ChannelCommand::new(
-                MotorChannel::Locomotion,
-                HeadlessActionIds::APPROACH,
-                Some(alife_core::ActionTarget::new(Some(food), None)),
-                Vec3f::new(1.0, 0.0, 0.0),
-                Intensity::new(1.0).unwrap(),
-                alife_core::DurationTicks::new(1),
-                0.0,
-                Confidence::new(0.9).unwrap(),
-                0,
+        let approach = |organism| {
+            MotorCommandBundle::new(
+                organism,
+                alife_core::ExperienceSequenceId::new(1).unwrap(),
+                Tick::ZERO,
+                vec![ChannelCommand::new(
+                    MotorChannel::Locomotion,
+                    HeadlessActionIds::APPROACH,
+                    Some(alife_core::ActionTarget::new(Some(food), None)),
+                    Vec3f::new(1.0, 0.0, 0.0),
+                    Intensity::new(1.0).unwrap(),
+                    alife_core::DurationTicks::new(1),
+                    0.0,
+                    Confidence::new(0.9).unwrap(),
+                    0,
+                )
+                .unwrap()],
             )
-            .unwrap()],
-        )
-        .unwrap();
+            .unwrap()
+        };
+        let neural = NeuralEmissionFrame::new(Tick::ZERO, 1, Vec::new()).unwrap();
+        if fault == 0 {
+            let mut individual = world.clone();
+            let mut batched = world.clone();
+            {
+                let mut batch = batched.begin_registered_motor_batch().unwrap();
+                for (organism, entity) in [(OrganismId(1), actor), (OrganismId(2), peer)] {
+                    let bundle = approach(organism);
+                    let expected = individual
+                        .apply_registered_motor_bundle_with_perceived_novelty_in_staged_tick(
+                            &bundle,
+                            entity,
+                            &neural,
+                            0.0,
+                            &[],
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        batch.apply_with_perceived_novelty(&bundle, entity, &neural, 0.0, &[]),
+                        Ok(expected)
+                    );
+                }
+            }
+            assert_eq!(batched.save_state(), individual.save_state());
+        }
+        let bundle = approach(OrganismId(1));
         match fault {
             0 => {
                 world
@@ -68,11 +96,14 @@ fn cached_population_proof_rejects_an_unrelated_corrupt_peer_before_staged_actio
             }
         }
         let expected_error = world.validate_organism_bindings().unwrap_err();
+        assert!(matches!(
+            world.begin_registered_motor_batch(),
+            Err(error) if error == expected_error
+        ));
         let before_objects = world.object_snapshots();
         let before_actor =
             serde_json::to_vec(world.organism_registry.get(OrganismId(1)).unwrap()).unwrap();
         let before_touched = world.last_touched_entities.clone();
-        let neural = NeuralEmissionFrame::new(Tick::ZERO, 1, Vec::new()).unwrap();
         // This entry deliberately has no local rollback. Rejection must precede
         // movement, biology, outcome publication and other world mutation.
         assert_eq!(

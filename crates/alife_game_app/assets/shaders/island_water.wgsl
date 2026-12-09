@@ -1,166 +1,95 @@
-#import bevy_pbr::{
-    pbr_fragment::pbr_input_from_standard_material,
-    pbr_functions::{apply_pbr_lighting, main_pass_post_lighting_processing},
-    forward_io::{VertexOutput, FragmentOutput},
-    pbr_types::STANDARD_MATERIAL_FLAGS_UNLIT_BIT,
-}
+#import bevy_pbr::{forward_io::VertexOutput, mesh_view_bindings::{globals, view}}
+#import alife::island_sky_light::{SkyLight, sky_gradient, sky_noise, sky_stars}
 
-struct IslandWaterUniform {
-    // xy = shore UV origin world XZ, zw = shore UV world span XZ
-    origin_span: vec4<f32>,
-    // x = animation phase (radians), y = wave strength, z = ripple strength, w = ripple scale (1/metres)
-    wave_params: vec4<f32>,
-    // rgb = linear breaking foam color, a = max foam blend
-    foam_color: vec4<f32>,
-    // x = shallow depth normalization (metres), y = shore distance normalization (metres), z = river flow speed, w = unused
-    field_params: vec4<f32>,
-}
-
-@group(#{MATERIAL_BIND_GROUP}) @binding(100) var<uniform> water: IslandWaterUniform;
-@group(#{MATERIAL_BIND_GROUP}) @binding(101) var shore_sdf_texture: texture_2d<f32>;
-@group(#{MATERIAL_BIND_GROUP}) @binding(102) var shore_sdf_sampler: sampler;
-@group(#{MATERIAL_BIND_GROUP}) @binding(103) var ripple_normal_texture: texture_2d<f32>;
-@group(#{MATERIAL_BIND_GROUP}) @binding(104) var ripple_normal_sampler: sampler;
-
-fn hash22(p: vec2<f32>) -> vec2<f32> {
-    let p3 = fract(vec3<f32>(p.x, p.y, p.x) * vec3<f32>(0.1031, 0.1030, 0.0973));
-    let d = dot(p3, p3.yzx + vec3<f32>(33.33));
-    let shifted = p3 + vec3<f32>(d);
-    return fract((shifted.xx + shifted.yz) * shifted.zy);
-}
-
-// 3-tap hexagonal stochastic texture sampling with continuous screen-space derivatives
-// so tile borders never produce visible grid repetition or mip seams.
-fn sample_hex_normal(
-    uv: vec2<f32>,
-    duv_dx: vec2<f32>,
-    duv_dy: vec2<f32>,
-) -> vec3<f32> {
-    let skew = mat2x2<f32>(
-        vec2<f32>(1.0, 0.0),
-        vec2<f32>(-0.57735027, 1.15470054),
-    );
-    let skewed = skew * (uv * 3.4641016);
-    let cell = floor(skewed);
-    let local = fract(skewed);
-
-    let v1 = cell;
-    let v2 = cell + select(vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), local.x > local.y);
-    let v3 = cell + vec2<f32>(1.0, 1.0);
-
-    var w = select(
-        vec3<f32>(1.0 - local.y, local.y - local.x, local.x),
-        vec3<f32>(1.0 - local.x, local.x - local.y, local.y),
-        local.x > local.y,
-    );
-    // Sharpen weights slightly while preserving smooth blending across hex boundaries.
-    w = pow(max(w, vec3<f32>(0.0001)), vec3<f32>(2.0));
-    w = w / (w.x + w.y + w.z);
-
-    let o1 = hash22(v1);
-    let o2 = hash22(v2);
-    let o3 = hash22(v3);
-
-    let n1 = textureSampleGrad(ripple_normal_texture, ripple_normal_sampler, uv + o1, duv_dx, duv_dy).xyz * 2.0 - 1.0;
-    let n2 = textureSampleGrad(ripple_normal_texture, ripple_normal_sampler, uv + o2, duv_dx, duv_dy).xyz * 2.0 - 1.0;
-    let n3 = textureSampleGrad(ripple_normal_texture, ripple_normal_sampler, uv + o3, duv_dx, duv_dy).xyz * 2.0 - 1.0;
-
-    return normalize(n1 * w.x + n2 * w.y + n3 * w.z);
-}
+@group(#{MATERIAL_BIND_GROUP}) @binding(0) var<uniform> light: SkyLight;
+@group(#{MATERIAL_BIND_GROUP}) @binding(1) var<uniform> bounds: vec4<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(2) var<uniform> kind: u32;
+@group(#{MATERIAL_BIND_GROUP}) @binding(3) var heights: texture_2d<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(4) var heights_sampler: sampler;
+@group(#{MATERIAL_BIND_GROUP}) @binding(5) var edge_envelope: texture_2d<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(6) var edge_sampler: sampler;
+@group(#{MATERIAL_BIND_GROUP}) @binding(7) var surface_detail: texture_2d<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(8) var detail_sampler: sampler;
+@group(#{MATERIAL_BIND_GROUP}) @binding(9) var<uniform> has_detail: u32;
 
 @fragment
-fn fragment(
-    vertex_output: VertexOutput,
-    @builtin(front_facing) is_front: bool,
-) -> FragmentOutput {
-    let v_in = vertex_output;
-    var pbr_input = pbr_input_from_standard_material(v_in, is_front);
-
-    let phase = water.wave_params.x;
-    let wave_strength = water.wave_params.y;
-    let ripple_strength = water.wave_params.z;
-    let ripple_scale = water.wave_params.w;
-
-    let world_xz = v_in.world_position.xz;
-    let sdf_uv = clamp((world_xz - water.origin_span.xy) / water.origin_span.zw, vec2<f32>(0.0), vec2<f32>(1.0));
-    let sdf = textureSample(shore_sdf_texture, shore_sdf_sampler, sdf_uv);
-
-    let depth_m = sdf.r * water.field_params.x;
-    let shore_dist_m = sdf.g * water.field_params.y;
-    let raw_grad = sdf.ba * 2.0 - 1.0;
-    let grad_len = length(raw_grad);
-    let shore_dir = select(vec2<f32>(0.0, 1.0), raw_grad / grad_len, grad_len > 0.05);
-
-    // Near-shore wave envelope: waves organize and compress as they approach dry land.
-    let near_shore = 1.0 - smoothstep(10.0, 48.0, shore_dist_m);
-    let shallow_band = 1.0 - smoothstep(0.15, 7.5, depth_m);
-    let shore_envelope = near_shore * (0.25 + 0.75 * shallow_band);
-
-    // Lateral break-up along the shoreline so wave trains bend naturally rather than pulsing uniformly.
-    let along_shore = vec2<f32>(-shore_dir.y, shore_dir.x);
-    let lateral = dot(world_xz, along_shore);
-    let bend = sin(lateral * 0.09 + world_xz.x * 0.03) * 0.85 + cos(lateral * 0.045 - world_xz.y * 0.025) * 0.55;
-
-    // Wavelength compresses in shallower water (shoaling).
-    let shoal_coord = shore_dist_m * (0.42 + 0.35 * shallow_band);
-    let wave_arg = shoal_coord + phase * 1.65 + bend;
-    let primary_wave = sin(wave_arg);
-    let secondary_wave = sin(shoal_coord * 1.72 + phase * 2.25 - bend * 0.65);
-
-    // Breaking foam crests right at the swash zone plus receding lace trails.
-    let swash_zone = smoothstep(0.0, 0.09, depth_m) * (1.0 - smoothstep(0.35, 3.8, depth_m)) * near_shore;
-    let crest = pow(max(0.0, primary_wave * 0.65 + secondary_wave * 0.35), 2.2);
-    let outer_breaker = smoothstep(1.2, 6.5, shore_dist_m) * (1.0 - smoothstep(6.5, 20.0, shore_dist_m)) * near_shore;
-    let breaker_line = pow(max(0.0, primary_wave), 4.0) * outer_breaker * 0.45;
-    let lace = 0.55 + 0.45 * sin(world_xz.x * 0.53 + world_xz.y * 0.41 + phase * 0.7);
-    let dynamic_foam = clamp((swash_zone * (0.30 + 0.70 * crest) + breaker_line) * lace * water.foam_color.a, 0.0, 0.88);
-
-    // Subtle river flow drift along the inland channel (near_shore & shallow inland z in [-400, 200]).
-    let river_flow = vec2<f32>(0.0, water.field_params.z) * (1.0 - smoothstep(8.0, 28.0, shore_dist_m));
-
-    // Dual-layer hexagonal stochastic ripple normals so water never shows square tiling seams.
-    let base_uv = world_xz * ripple_scale;
-    let duv_dx = dpdx(base_uv);
-    let duv_dy = dpdy(base_uv);
-
-    let drift_a = (shore_dir * 0.055 + vec2<f32>(0.032, 0.021) + river_flow) * phase;
-    let drift_b = (along_shore * 0.042 + vec2<f32>(-0.024, 0.037) + river_flow * 0.6) * phase;
-    let ripple_a = sample_hex_normal(base_uv + drift_a, duv_dx, duv_dy);
-    let ripple_b = sample_hex_normal(base_uv * 1.47 - drift_b, duv_dx * 1.47, duv_dy * 1.47);
-    let ripple_n = normalize(vec3<f32>(
-        (ripple_a.xy + ripple_b.xy) * 0.5 * ripple_strength,
-        1.0,
-    ));
-
-    // Add gentle SDF wave-slope normal tilt perpendicular to shoreline.
-    let wave_slope = (cos(wave_arg) * 0.75 + cos(shoal_coord * 1.72 + phase * 2.25 - bend * 0.65) * 0.35)
-        * shore_envelope * wave_strength;
-    let world_n = normalize(vec3<f32>(
-        ripple_n.x + shore_dir.x * wave_slope,
-        1.0,
-        ripple_n.y + shore_dir.y * wave_slope,
-    ));
-
-    // Blend subtle sun-catching turquoise lift on wave fronts and matte whitewater on foam crests.
-    let crest_tint = vec3<f32>(0.04, 0.12, 0.14) * max(0.0, primary_wave) * shore_envelope * 0.25;
-    let base_rgb = pbr_input.material.base_color.rgb + crest_tint;
-    pbr_input.material.base_color = vec4<f32>(
-        mix(base_rgb, water.foam_color.rgb, dynamic_foam),
-        pbr_input.material.base_color.a,
-    );
-    pbr_input.material.perceptual_roughness = mix(
-        pbr_input.material.perceptual_roughness,
-        0.78,
-        dynamic_foam * 0.85,
-    );
-    pbr_input.N = normalize(mix(world_n, vec3<f32>(0.0, 1.0, 0.0), dynamic_foam * 0.55));
-
-    var out: FragmentOutput;
-    if (pbr_input.material.flags & STANDARD_MATERIAL_FLAGS_UNLIT_BIT) == 0u {
-        out.color = apply_pbr_lighting(pbr_input);
-    } else {
-        out.color = pbr_input.material.base_color;
+fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
+    let at = in.world_position.xyz;
+    let uv = (at.xz - bounds.xy) / bounds.zw;
+    let packed = textureSample(heights, heights_sampler, uv).rg * 255.0;
+    let floor_y = dot(packed, vec2(256.0, 1.0)) / 128.0 - 128.0;
+    let on_island = all(uv > vec2(0.0)) && all(uv < vec2(1.0));
+    let depth = select(12.0, max(0.03, at.y - floor_y), on_island);
+    let distance = length(view.world_position - at);
+    var eye = normalize(view.world_position - at);
+    if view.clip_from_view[3][3] == 1.0 {
+        eye = view.world_from_view[2].xyz;
     }
-    out.color = main_pass_post_lighting_processing(pbr_input, out.color);
-    return out;
+    let waterfall = kind == 2u;
+    let ocean = kind == 0u;
+    let river = smoothstep(48.0, 111.0, at.z) * (1.0 - smoothstep(255.0, 315.0, at.z));
+    let current = mix(0.10, 0.59, river) * select(1.0, 0.40, ocean);
+    let t = globals.time;
+    let xy = at.xz + select(vec2(0.0), vec2(at.y, -at.y) * 0.73, waterfall);
+    let downstream = xy - vec2(0.17, 0.98) * current * t;
+    let broken_front = sky_noise(xy * 0.81 + vec2(0.30, -0.17) * t) - 0.5;
+    // Two independent moving ripple fields. The derivative and distance
+    // attenuations prevent grazing-angle shimmer and ocean moire.
+    let a = dot(downstream, vec2(4.9, 2.3)) - t * 0.9
+        + broken_front * 3.1 + sin(dot(xy, vec2(-0.61, 0.45)) + t * 0.51);
+    let b = dot(downstream, vec2(-3.2, 5.8)) - t * 1.3
+        - broken_front * 2.6 + sin(dot(xy, vec2(0.4, 0.39)) - t * 0.72);
+    let ripple_range = 1.0 - smoothstep(18.0, 138.0, distance);
+    var ripples = (vec2(0.83, 0.55) * sin(a) * (1.0 - smoothstep(0.9, 3.1, fwidth(a)))
+        + vec2(-0.49, 0.87) * sin(b) * (1.0 - smoothstep(0.9, 3.1, fwidth(b))))
+        * ripple_range * (0.034 + light.weather.z * 0.040);
+    if has_detail != 0u {
+        let uv = downstream * 0.46;
+        let veins = textureSample(surface_detail, detail_sampler, uv).rg * 2.0 - 1.0;
+        ripples += veins * ripple_range * 0.046;
+    }
+    var coverage = 1.0;
+#ifdef VERTEX_UVS_A
+    if waterfall {
+        let bounds_uv = textureSample(edge_envelope, edge_sampler, vec2(0.5, in.uv.y)) * 255.0;
+        let lower = dot(bounds_uv.rg, vec2(256.0, 1.0)) / 65535.0;
+        let upper = dot(bounds_uv.ba, vec2(256.0, 1.0)) / 65535.0;
+        let clearance = min(in.uv.x - lower, upper - in.uv.x);
+        coverage = smoothstep(0.001, 0.026, clearance);
+    }
+#endif
+    var normal = vec3(0.0, 1.0, 0.0);
+#ifdef VERTEX_NORMALS
+    if waterfall {
+        normal = normalize(in.world_normal) * select(-1.0, 1.0, in.world_normal.y > 0.0);
+    }
+#endif
+    let cascade = select(0.0, smoothstep(0.025, 0.38, 1.0 - normal.y), waterfall);
+    normal = normalize(normal + vec3(ripples.x, 0.0, ripples.y) * (1.0 - cascade * 0.72));
+    let facing = clamp(dot(normal, eye), 0.0, 1.0);
+    let reflected = reflect(-eye, normal);
+    let fresnel = 0.027 + 0.89 * pow(1.0 - facing, mix(4.4, 3.1, river));
+    let day = light.weather.x;
+    let deep = mix(vec3(0.005, 0.022, 0.057), vec3(0.012, 0.111, 0.158), day);
+    let shallow = mix(vec3(0.021, 0.061, 0.075), vec3(0.19, 0.33, 0.23), day);
+    let water = mix(shallow, deep, 1.0 - exp(-depth * select(0.50, 0.19, ocean)));
+    let halfway = normalize(eye + light.key_direction.xyz);
+    let glints = pow(max(dot(normal, halfway), 0.0), mix(130.0, 64.0, light.weather.z))
+        * (1.0 - light.weather.z * 0.88) * (0.52 + 0.58 * ripple_range);
+    let shore = (1.0 - smoothstep(0.13, 0.95 + 0.23 * broken_front, depth))
+        * smoothstep(0.40, 0.74, sky_noise(xy * 1.29 - vec2(0.23, current * 0.25) * t));
+    let plume = vec2(at.x * 1.41 + at.y * 0.88, at.z * 0.73 + at.y * 1.39 + t * 2.6);
+    let flow_ribbons = vec2(plume.x * 2.8, plume.y * 0.41);
+    let aeration = smoothstep(0.30, 0.70, sky_noise(flow_ribbons) * 0.67 + sky_noise(plume * 2.34) * 0.33);
+    let foam = max(shore * mix(0.43, 0.68, river), cascade * (0.18 + aeration * 0.77)) * coverage;
+    let whitewater = mix(vec3(0.16, 0.23, 0.39), vec3(0.69, 0.84, 0.79), day);
+    let star_reflection = sky_stars(light, reflected) * ripple_range * 0.38;
+    var color = mix(water, sky_gradient(light, reflected) + star_reflection, fresnel)
+        + light.key_color.rgb * glints;
+    color = mix(color, whitewater, foam);
+    let aerial = (1.0 - exp(-distance * (0.0021 + 0.002 * light.weather.w))) * 0.79;
+    color = mix(color, light.horizon.rgb * 0.78, aerial);
+    let clarity = mix(0.30, 0.96, 1.0 - exp(-depth * 0.94));
+    let opacity = max(foam, mix(clarity, 0.97, fresnel));
+    return vec4(color, select(max(opacity, cascade * 0.93) * coverage, 1.0, ocean));
 }

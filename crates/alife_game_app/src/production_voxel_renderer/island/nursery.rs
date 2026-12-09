@@ -3,18 +3,16 @@ use super::*;
 
 pub(super) fn plant(world: &mut World, surface: &alife_world::TerrainSurface) {
     let server = world.resource::<AssetServer>();
-    let [silverbell, waystone] = ["care/silverbell.glb", "care/ceramic-waystone.glb"].map(|path| {
-        server.load(
-            bevy::gltf::GltfAssetLabel::Primitive {
-                mesh: 0,
-                primitive: 0,
-            }
-            .from_asset(path),
-        )
-    });
+    let silverbell = server.load(
+        bevy::gltf::GltfAssetLabel::Primitive {
+            mesh: 0,
+            primitive: 0,
+        }
+        .from_asset("care/silverbell.glb"),
+    );
     let understory =
         server.load(bevy::gltf::GltfAssetLabel::Scene(0).from_asset("care/nursery/understory.glb"));
-    plant_margins(world, surface, silverbell, waystone);
+    plant_margins(world, surface, silverbell);
     if let Some(height) = surface.height(81.25, 250.) {
         world
             .spawn((
@@ -43,12 +41,7 @@ fn ignore_understory_geometry(
 
 /// A fixed clearing at the island's nursery, never decoration that follows a creature.
 /// Keep the middle open for the Hand. Low groundcover has no interaction or collision.
-fn plant_margins(
-    world: &mut World,
-    surface: &alife_world::TerrainSurface,
-    flowers: Handle<Mesh>,
-    stones: Handle<Mesh>,
-) {
+fn plant_margins(world: &mut World, surface: &alife_world::TerrainSurface, flowers: Handle<Mesh>) {
     let material = world
         .resource_mut::<Assets<StandardMaterial>>()
         .add(StandardMaterial {
@@ -90,16 +83,5 @@ fn plant_margins(
                 0.38,
             );
         }
-    }
-    for (x, z, angle, size) in [
-        (-3.3, 0.2, 0.3, 0.94),
-        (-2.8, 0.8, 1.9, 0.66),
-        (-2.4, 1.5, 2.3, 0.9),
-        (-1.9, 2.3, 0.5, 1.07),
-        (-1.1, 3.1, 2.0, 0.83),
-        (1.6, -2.3, 1.7, 1.08),
-        (2.4, -2.9, 0.1, 0.83),
-    ] {
-        plant(&stones, 83.0 + x, 250.0 + z, angle, size, 0.47);
     }
 }

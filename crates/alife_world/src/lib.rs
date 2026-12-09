@@ -42,7 +42,12 @@ pub use scenario::*;
 pub use speech::*;
 pub use terrain::{LocomotionLimits, TerrainData, TerrainState, WorldTerrain};
 mod island;
-pub use island::island_terrain;
+mod island_climate;
+pub use island::{island_terrain, island_v2_terrain, NURSERY_CENTER};
+pub use island_climate::{
+    DayPhase, IslandClimate, IslandWater, IslandWeather, ZoneMicroclimate, ISLAND_DAY_TICKS,
+    SILVER_RUN_CROSSING, SILVER_RUN_FORD,
+};
 pub use tracked_objects::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,3 +60,5 @@ pub enum ActionLegality {
 pub trait ActionLegalityChecker {
     fn check_action(&self, action: &ActionCommand) -> ActionLegality;
 }
+pub mod island_dressing;
+pub mod sanctuary;

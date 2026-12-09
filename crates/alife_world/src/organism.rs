@@ -496,6 +496,7 @@ impl WorldOrganismRecord {
         let genetics_development_digest = genetics_development_digest(&genome, &phenotype)?;
         let brain_birth_digest = initial_brain_digest(organism_id, &phenotype)?;
         let biochemistry_digest = body_biochemistry_digest(&biochemistry)?;
+        biochemistry.validate_against(&phenotype)?;
         let initial_embodiment_digest = embodiment_digest(&embodiment)?;
         let initial_ref = |tag: u64, schema_version: u16| SubsystemStateRef {
             organism_id,
@@ -591,13 +592,16 @@ impl WorldOrganismRecord {
             Some(digest) => *digest,
             None => genetics_development_digest(&self.genome, &self.phenotype)?,
         };
-        let biochemistry_digest = match self.genetic_validation.biochemistry.get() {
-            Some((cached_state, digest))
-                if biochemistry_exact_eq(cached_state, &self.biochemistry) =>
-            {
-                *digest
-            }
-            _ => body_biochemistry_digest(&self.biochemistry)?,
+        // A cached digest also proves that these exact body values passed
+        // validation against this record's immutable phenotype.
+        let cached_biochemistry = self
+            .genetic_validation
+            .biochemistry
+            .get()
+            .filter(|(state, _)| biochemistry_exact_eq(state, &self.biochemistry));
+        let biochemistry_digest = match cached_biochemistry {
+            Some((_, digest)) => *digest,
+            None => body_biochemistry_digest(&self.biochemistry)?,
         };
         let current_embodiment_digest = match self.genetic_validation.embodiment.get() {
             Some((cached_state, digest)) if cached_state == &self.embodiment => *digest,
@@ -645,8 +649,8 @@ impl WorldOrganismRecord {
             return Err(ScaffoldContractError::InvalidId);
         }
 
-        self.biochemistry.validate_against(&self.phenotype)?;
-        if self.genetic_validation.biochemistry.get().is_none() {
+        if cached_biochemistry.is_none() {
+            self.biochemistry.validate_against(&self.phenotype)?;
             let _ = self
                 .genetic_validation
                 .biochemistry
@@ -907,7 +911,6 @@ impl WorldOrganismRecord {
 
     fn advance_body_state_ref(&mut self) -> Result<(), ScaffoldContractError> {
         let content_digest = body_biochemistry_digest(&self.biochemistry)?;
-        self.genetic_validation.biochemistry = OnceLock::from((self.biochemistry, content_digest));
         self.state_graph.transaction_revision = self
             .state_graph
             .transaction_revision
@@ -920,6 +923,8 @@ impl WorldOrganismRecord {
             .ok_or(ScaffoldContractError::InvalidId)?;
         state.causal_tick = self.biochemistry.tick;
         state.content_digest = content_digest;
+        self.biochemistry.validate_against(&self.phenotype)?;
+        self.genetic_validation.biochemistry = OnceLock::from((self.biochemistry, content_digest));
         Ok(())
     }
 
@@ -1280,6 +1285,14 @@ impl WorldOrganismRegistry {
         replacement: WorldOrganismRecord,
     ) -> Result<(), OrganismRegistryError> {
         replacement.validate_contract()?;
+        self.replace_existing_validated(replacement)
+    }
+
+    /// The world validates the record before checking its entity and label binding.
+    pub(crate) fn replace_existing_validated(
+        &mut self,
+        replacement: WorldOrganismRecord,
+    ) -> Result<(), OrganismRegistryError> {
         let organism_id = replacement.organism_id;
         let world_entity_id = replacement.world_entity_id;
         let current = self

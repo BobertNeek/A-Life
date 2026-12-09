@@ -69,6 +69,7 @@ pub struct WorldOrganismPresentationRow {
     pub phenotype: CreaturePhenotype,
     pub biochemistry: BiochemistryState,
     pub body: BodyState,
+    pub island_vitals: Option<crate::IslandVitals>,
     pub birth_tick: Tick,
     pub lifecycle: OrganismLifecycle,
     pub sleep_phase: SleepPhase,
@@ -87,6 +88,30 @@ pub struct WorldOrganismPresentationRow {
     /// snapshot tick; the tick is the last interaction, not the
     /// observation time.
     pub familiarity: PresentationEvidence<PlayerFamiliarity>,
+}
+
+impl WorldOrganismPresentationRow {
+    /// Visible age follows the saved organism clock. Stock developmental schedules
+    /// end at Adult, so silvering uses the final quarter of the reference lifespan.
+    pub fn visible_life_stage(&self, tick: Tick) -> Option<alife_core::DevelopmentStage> {
+        use alife_core::{DevelopmentStage, PassiveBodyUpkeepPolicy};
+        let age = tick.raw().checked_sub(self.birth_tick.raw())?;
+        let stage = self
+            .phenotype
+            .brain_genome
+            .developmental_schedule
+            .milestones
+            .iter()
+            .rev()
+            .find(|milestone| milestone.begins_at.raw() <= age)?
+            .stage;
+        let silvering = PassiveBodyUpkeepPolicy::reference_lifespan_ticks(&self.phenotype) * 3 / 4;
+        Some(if stage == DevelopmentStage::Adult && age >= silvering {
+            DevelopmentStage::Elder
+        } else {
+            stage
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -125,6 +150,7 @@ impl HeadlessWorld {
                     phenotype: record.phenotype().clone(),
                     biochemistry,
                     body: biochemistry.body,
+                    island_vitals: self.island_vitals(record.organism_id()),
                     birth_tick: record.birth_tick(),
                     lifecycle: record.lifecycle(),
                     sleep_phase: record.sleep_phase(),
