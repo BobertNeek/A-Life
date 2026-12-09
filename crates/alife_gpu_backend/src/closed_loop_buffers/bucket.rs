@@ -855,6 +855,120 @@ fn make_slot_extension(
     })
 }
 
+fn write_vnext_plan_words(
+    destination: &mut [u32],
+    plan_base: u32,
+    vnext_range: &Range<u32>,
+    neuron_count: u32,
+    config: &alife_core::VNextNeuralConfig,
+    sparse_edges: &[crate::GpuV11SparseEdge],
+) -> Result<(), GpuClosedLoopError> {
+    config
+        .validate_for_neuron_count(neuron_count)
+        .map_err(|_| GpuClosedLoopError::MalformedUpload)?;
+    if sparse_edges.len() > GPU_VNEXT_MAX_SPARSE_EDGES as usize {
+        return Err(GpuClosedLoopError::CapacityExceeded);
+    }
+    let local_start = vnext_range
+        .start
+        .checked_sub(plan_base)
+        .ok_or(GpuClosedLoopError::MalformedUpload)? as usize;
+    let local_end = vnext_range
+        .end
+        .checked_sub(plan_base)
+        .ok_or(GpuClosedLoopError::MalformedUpload)? as usize;
+    destination
+        .get_mut(local_start..local_end)
+        .ok_or(GpuClosedLoopError::CapacityExceeded)?
+        .fill(0);
+
+    if config.is_enabled() || !sparse_edges.is_empty() {
+        let mut sorted = sparse_edges.to_vec();
+        sorted.sort_by_key(|edge| (edge.target, edge.source, edge.route));
+        let cfg_rec = GpuVNextConfigRecord {
+            magic_version: GPU_VNEXT_MAGIC_V1,
+            flags: config.flags_u32(!sorted.is_empty()),
+            max_ponder_microsteps: u32::from(config.max_ponder_microsteps),
+            ponder_conflict_margin_bits: config.ponder_conflict_margin.to_bits(),
+            inner_speech_gain_bits: config.inner_speech_gain.to_bits(),
+            kv_decay_bits: config.kv_decay.to_bits(),
+            kv_write_gain_bits: config.kv_write_gain.to_bits(),
+            kv_read_gain_bits: config.kv_read_gain.to_bits(),
+            kv_write_gate_neuron: config.kv_write_gate_neuron,
+            kv_reset_gate_neuron: config.kv_reset_gate_neuron,
+            consequence_rollout_gain_bits: config.consequence_rollout_gain.to_bits(),
+            sparse_edge_count: u32::try_from(sorted.len())
+                .map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?,
+            semantic_role_gain_bits: config.semantic_role_gain.to_bits(),
+            lexical_mirror_gain_bits: config.lexical_mirror_gain.to_bits(),
+            reserved: [0; 2],
+        };
+        store_pod_at(destination, plan_base, vnext_range.start, &cfg_rec)?;
+
+        let mut target_offsets = vec![0_u32; neuron_count as usize + 1];
+        for edge in &sorted {
+            if edge.source >= neuron_count || edge.target >= neuron_count || !edge.weight.is_finite()
+            {
+                return Err(GpuClosedLoopError::MalformedUpload);
+            }
+            target_offsets[edge.target as usize + 1] += 1;
+        }
+        for i in 1..target_offsets.len() {
+            target_offsets[i] += target_offsets[i - 1];
+        }
+        let offsets_start = vnext_range
+            .start
+            .checked_add(GPU_VNEXT_CONFIG_WORDS)
+            .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
+        store_words_at(destination, plan_base, offsets_start, &target_offsets)?;
+        let edges_start = offsets_start
+            .checked_add(neuron_count + 1)
+            .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
+        let edge_recs: Vec<GpuVNextSparseEdgeRecord> = sorted
+            .iter()
+            .map(|edge| GpuVNextSparseEdgeRecord {
+                source: edge.source,
+                target: edge.target,
+                weight_bits: edge.weight.to_bits(),
+                route: edge.route,
+            })
+            .collect();
+        if !edge_recs.is_empty() {
+            store_pod_slice_at(destination, plan_base, edges_start, &edge_recs)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "hot-weight-workbench")]
+pub(crate) fn pack_dendritic_and_vnext_plan_words(
+    ranges: &GpuFixedSlotRanges,
+    neuron_count: u32,
+    branches: &DendriticBranchSet,
+    config: &alife_core::VNextNeuralConfig,
+    sparse_edges: &[crate::GpuV11SparseEdge],
+) -> Result<Vec<u32>, GpuClosedLoopError> {
+    let branch_range = &ranges.layout.dendritic_branch_words;
+    let vnext_range = &ranges.layout.vnext_plan_words;
+    if vnext_range.start != branch_range.end || vnext_range.end < branch_range.start {
+        return Err(GpuClosedLoopError::MalformedUpload);
+    }
+    let total_words = usize::try_from(vnext_range.end - branch_range.start)
+        .map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?;
+    let mut words = vec![0_u32; total_words];
+    let slice_base = branch_range.start;
+    write_dendritic_branch_plan(&mut words, slice_base, branch_range, neuron_count, branches)?;
+    write_vnext_plan_words(
+        &mut words,
+        slice_base,
+        vnext_range,
+        neuron_count,
+        config,
+        sparse_edges,
+    )?;
+    Ok(words)
+}
+
 fn write_dendritic_branch_plan(
     destination: &mut [u32],
     destination_base: u32,
@@ -3273,97 +3387,15 @@ impl GpuFixedSlotUpload {
         kv_scratchpad: &[f32],
     ) -> Result<Self, GpuClosedLoopError> {
         let neuron_count = self.brain_slot.record.neuron_count;
-        config
-            .validate_for_neuron_count(neuron_count)
-            .map_err(|_| GpuClosedLoopError::MalformedUpload)?;
-        if sparse_edges.len() > GPU_VNEXT_MAX_SPARSE_EDGES as usize {
-            return Err(GpuClosedLoopError::CapacityExceeded);
-        }
         let mut immutable_plan_words = std::mem::take(&mut self.immutable_plan_words);
-        let plan_base = self.ranges.immutable_plan_words.start;
-        let vnext_range = &self.ranges.layout.vnext_plan_words;
-        let local_start = vnext_range
-            .start
-            .checked_sub(plan_base)
-            .ok_or(GpuClosedLoopError::MalformedUpload)? as usize;
-        let local_end = vnext_range
-            .end
-            .checked_sub(plan_base)
-            .ok_or(GpuClosedLoopError::MalformedUpload)? as usize;
-        immutable_plan_words
-            .get_mut(local_start..local_end)
-            .ok_or(GpuClosedLoopError::CapacityExceeded)?
-            .fill(0);
-
-        if config.is_enabled() || !sparse_edges.is_empty() {
-            let mut sorted = sparse_edges.to_vec();
-            sorted.sort_by_key(|edge| (edge.target, edge.source, edge.route));
-            let cfg_rec = GpuVNextConfigRecord {
-                magic_version: GPU_VNEXT_MAGIC_V1,
-                flags: config.flags_u32(!sorted.is_empty()),
-                max_ponder_microsteps: u32::from(config.max_ponder_microsteps),
-                ponder_conflict_margin_bits: config.ponder_conflict_margin.to_bits(),
-                inner_speech_gain_bits: config.inner_speech_gain.to_bits(),
-                kv_decay_bits: config.kv_decay.to_bits(),
-                kv_write_gain_bits: config.kv_write_gain.to_bits(),
-                kv_read_gain_bits: config.kv_read_gain.to_bits(),
-                kv_write_gate_neuron: config.kv_write_gate_neuron,
-                kv_reset_gate_neuron: config.kv_reset_gate_neuron,
-                consequence_rollout_gain_bits: config.consequence_rollout_gain.to_bits(),
-                sparse_edge_count: u32::try_from(sorted.len())
-                    .map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?,
-                semantic_role_gain_bits: config.semantic_role_gain.to_bits(),
-                lexical_mirror_gain_bits: config.lexical_mirror_gain.to_bits(),
-                reserved: [0; 2],
-            };
-            store_pod_at(
-                &mut immutable_plan_words,
-                plan_base,
-                vnext_range.start,
-                &cfg_rec,
-            )?;
-
-            let mut target_offsets = vec![0_u32; neuron_count as usize + 1];
-            for edge in &sorted {
-                if edge.source >= neuron_count || edge.target >= neuron_count || !edge.weight.is_finite() {
-                    return Err(GpuClosedLoopError::MalformedUpload);
-                }
-                target_offsets[edge.target as usize + 1] += 1;
-            }
-            for i in 1..target_offsets.len() {
-                target_offsets[i] += target_offsets[i - 1];
-            }
-            let offsets_start = vnext_range
-                .start
-                .checked_add(GPU_VNEXT_CONFIG_WORDS)
-                .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-            store_words_at(
-                &mut immutable_plan_words,
-                plan_base,
-                offsets_start,
-                &target_offsets,
-            )?;
-            let edges_start = offsets_start
-                .checked_add(neuron_count + 1)
-                .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-            let edge_recs: Vec<GpuVNextSparseEdgeRecord> = sorted
-                .iter()
-                .map(|edge| GpuVNextSparseEdgeRecord {
-                    source: edge.source,
-                    target: edge.target,
-                    weight_bits: edge.weight.to_bits(),
-                    route: edge.route,
-                })
-                .collect();
-            if !edge_recs.is_empty() {
-                store_pod_slice_at(
-                    &mut immutable_plan_words,
-                    plan_base,
-                    edges_start,
-                    &edge_recs,
-                )?;
-            }
-        }
+        write_vnext_plan_words(
+            &mut immutable_plan_words,
+            self.ranges.immutable_plan_words.start,
+            &self.ranges.layout.vnext_plan_words,
+            neuron_count,
+            config,
+            sparse_edges,
+        )?;
         self.immutable_plan_words = immutable_plan_words;
 
         if !kv_scratchpad.is_empty() {
@@ -4349,6 +4381,36 @@ impl GpuFixedClassArenaBuffers {
                 contents.len() as u64,
             );
             staging.push(source);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "hot-weight-workbench")]
+    pub(crate) fn record_dendritic_plan_slice_upload(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        ranges: &GpuFixedSlotRanges,
+        source: &wgpu::Buffer,
+        byte_len: u64,
+    ) -> Result<(), GpuClosedLoopError> {
+        self.validate_ranges(ranges)?;
+        let expected_words = ranges
+            .layout
+            .vnext_plan_words
+            .end
+            .checked_sub(ranges.layout.dendritic_branch_words.start)
+            .ok_or(GpuClosedLoopError::MalformedUpload)?;
+        if u64::from(expected_words) * 4 != byte_len {
+            return Err(GpuClosedLoopError::MalformedUpload);
+        }
+        if byte_len > 0 {
+            encoder.copy_buffer_to_buffer(
+                source,
+                0,
+                &self.immutable_plan_words,
+                u64::from(ranges.layout.dendritic_branch_words.start) * 4,
+                byte_len,
+            );
         }
         Ok(())
     }

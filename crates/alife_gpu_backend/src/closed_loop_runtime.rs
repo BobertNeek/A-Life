@@ -1181,6 +1181,14 @@ impl<'a> GpuClosedLoopMemoryTickInput<'a> {
         memory_upload: &'a GpuMemoryContextUpload,
     ) -> Result<Self, ScaffoldContractError> {
         frame.validate()?;
+        Self::try_new_runtime(handle, frame, memory_upload)
+    }
+
+    pub fn try_new_runtime(
+        handle: GpuBrainHandle,
+        frame: &'a PerceptionFrame,
+        memory_upload: &'a GpuMemoryContextUpload,
+    ) -> Result<Self, ScaffoldContractError> {
         if handle.organism_id != frame.organism_id()
             || memory_upload.header.class_id != u32::from(handle.class_id.raw())
             || memory_upload.header.slot != handle.slot
@@ -4510,8 +4518,16 @@ impl GpuClosedLoopBackend {
         &mut self,
         batch: &[(GpuBrainHandle, &ExperiencePatch, &NeuralReceptorFrame)],
     ) -> Result<Vec<GpuLearningReceipt>, ScaffoldContractError> {
+        self.apply_sealed_outcome_batch_internal_with_trust(batch, false)
+    }
+
+    fn apply_sealed_outcome_batch_internal_with_trust(
+        &mut self,
+        batch: &[(GpuBrainHandle, &ExperiencePatch, &NeuralReceptorFrame)],
+        trusted_validated: bool,
+    ) -> Result<Vec<GpuLearningReceipt>, ScaffoldContractError> {
         let mut published = false;
-        let result = self.apply_sealed_outcome_batch_inner(batch, &mut published);
+        let result = self.apply_sealed_outcome_batch_inner(batch, trusted_validated, &mut published);
         if result.is_err() && published {
             self.mark_device_lost();
             return Err(ScaffoldContractError::NeuralBackendUnavailable);
@@ -4522,6 +4538,7 @@ impl GpuClosedLoopBackend {
     fn apply_sealed_outcome_batch_inner(
         &mut self,
         batch: &[(GpuBrainHandle, &ExperiencePatch, &NeuralReceptorFrame)],
+        trusted_validated: bool,
         published: &mut bool,
     ) -> Result<Vec<GpuLearningReceipt>, ScaffoldContractError> {
         self.last_apply_fast_plasticity_failure = None;
@@ -4544,8 +4561,12 @@ impl GpuClosedLoopBackend {
             {
                 return Err(ScaffoldContractError::LearningEvidenceMismatch);
             }
-            let packet = OutcomeCreditPacket::from_sealed_patch(patch)?
-                .with_biochemical_receptors(receptors)?;
+            let packet = if trusted_validated {
+                OutcomeCreditPacket::from_sealed_patch_runtime(patch)?
+            } else {
+                OutcomeCreditPacket::from_sealed_patch(patch)?
+            }
+            .with_biochemical_receptors(receptors)?;
             let mut outcome = GpuOutcomeCreditRecord::try_from(&packet)?;
             let pool = self
                 .class_buckets

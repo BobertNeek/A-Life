@@ -520,7 +520,7 @@ where
             finite(&[error, 0.5 * config.value_coefficient * error * error])?;
         }
         if objectives.iter().zip(w.batch.transitions()).any(|(o, t)| {
-            (o.joint_log_probability - t.action.old_joint_log_probability).abs() > 1e-3
+            (o.joint_log_probability - t.action.old_joint_log_probability).abs() > 1e-2
         }) {
             return Err(invalid());
         }

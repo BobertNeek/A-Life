@@ -1028,7 +1028,11 @@ impl PerceptionFrameDraft {
     }
 
     pub fn with_remembered_novelty(mut self, novelty: f32) -> Result<Self, ScaffoldContractError> {
-        self.sensory.channels.novelty_signal = crate::NormalizedScalar::new(novelty)?;
+        let next = crate::NormalizedScalar::new(novelty)?;
+        if self.sensory.channels.novelty_signal.raw().to_bits() == next.raw().to_bits() {
+            return Ok(self);
+        }
+        self.sensory.channels.novelty_signal = next;
         Self::new_with_orientation_repertoire(
             self.organism_id,
             self.tick,

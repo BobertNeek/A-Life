@@ -4786,7 +4786,7 @@ fn seal_prepared_selection_core(
         cognitive_work,
         pre_action_context,
     )?;
-    resident.language_grounding.observe_sealed(&patch)?;
+    resident.language_grounding.observe_sealed_runtime(&patch)?;
     resident.next_sequence = resident
         .next_sequence
         .checked_add(1)
@@ -9207,7 +9207,7 @@ impl GpuLiveBrainRuntime {
                 .get_mut(&raw)
                 .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?
                 .life_statistics
-                .observe_sealed_patch(patch)?;
+                .observe_sealed_patch_runtime(patch)?;
         }
         for (&raw, resident) in residents {
             let gpu_dispatched = throttled_by_organism.contains_key(&raw);

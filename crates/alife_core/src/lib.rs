@@ -120,7 +120,7 @@ pub use biochemical_graph::{
 };
 pub use biochemistry::{
     AwakeRestEventV1, BiochemistryCadence, BiochemistryState, BodyEventDelta, BodyState,
-    DevelopmentReadiness, OrganKind, OrganPhysiology, PassiveBodyUpkeepPolicy,
+    ChemicalOverrides, DevelopmentReadiness, OrganKind, OrganPhysiology, PassiveBodyUpkeepPolicy,
     ReproductionReadiness, ThermalBalanceCandidate, MAX_BIOCHEMISTRY_CATCH_UP_STEPS,
     ORGAN_KIND_COUNT,
 };

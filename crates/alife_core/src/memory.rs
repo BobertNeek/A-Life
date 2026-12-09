@@ -238,6 +238,27 @@ impl PreparedMemoryRecall {
         Ok(evidence)
     }
 
+    /// Derive predecision attention evidence from a draft that already produced
+    /// this recall, avoiding duplicate query re-encoding and base-digest hashing.
+    pub fn attention_evidence_for_validated_draft(
+        &self,
+        draft: &PerceptionFrameDraft,
+    ) -> Result<Vec<crate::FinalizedMemoryAttentionEvidence>, ScaffoldContractError> {
+        if self.base_frame_digest != draft.base_digest()
+            || self.candidate_queries.len() != draft.candidates().len()
+            || self.context.candidates.len() != draft.candidates().len()
+        {
+            return Err(ScaffoldContractError::InvalidMemoryQuery);
+        }
+        let mut evidence = Vec::with_capacity(self.candidate_queries.len());
+        for (query, candidate) in self.candidate_queries.iter().zip(&self.context.candidates) {
+            evidence.push(
+                crate::memory_query::memory_attention_evidence_for_candidate(query, candidate)?,
+            );
+        }
+        Ok(evidence)
+    }
+
     pub fn finalize(
         self,
         draft: PerceptionFrameDraft,
@@ -245,10 +266,10 @@ impl PreparedMemoryRecall {
         self.validate_for_draft(&draft)?;
         self.context.validate_contract()?;
         let context_block = self.encoded_context;
-        if context_block.canonical_digest() != self.receipt.context_digest {
+        let context_digest = context_block.canonical_digest();
+        if context_digest != self.receipt.context_digest {
             return Err(ScaffoldContractError::InvalidMemoryQuery);
         }
-        let context_digest = context_block.canonical_digest();
         let frame = draft.finalize(context_block)?;
         let final_frame_digest = frame.frame_digest();
         let candidate_keys = self
@@ -271,6 +292,50 @@ impl PreparedMemoryRecall {
         };
         // Draft, context, receipt and every key are checked above. Revalidating
         // this freshly constructed private result is a debug diagnostic.
+        #[cfg(debug_assertions)]
+        finalized.validate_for_frame(&frame)?;
+        Ok((frame, finalized))
+    }
+
+    /// Finalizes a recall that was freshly derived from `draft` in the same
+    /// preparation pass, preserving bit-exact outputs without re-encoding all
+    /// candidate queries or re-hashing the draft base digest.
+    pub fn finalize_validated(
+        self,
+        draft: PerceptionFrameDraft,
+    ) -> Result<(PerceptionFrame, FinalizedMemoryRecall), ScaffoldContractError> {
+        if self.base_frame_digest != draft.base_digest()
+            || self.candidate_queries.len() != draft.candidates().len()
+            || self.context.candidates.len() != draft.candidates().len()
+        {
+            return Err(ScaffoldContractError::InvalidMemoryQuery);
+        }
+        let context_block = self.encoded_context;
+        let context_digest = self.receipt.context_digest;
+        #[cfg(debug_assertions)]
+        if context_block.canonical_digest() != context_digest {
+            return Err(ScaffoldContractError::InvalidMemoryQuery);
+        }
+        let frame = draft.finalize(context_block)?;
+        let final_frame_digest = frame.frame_digest();
+        let candidate_keys = self
+            .candidate_queries
+            .into_iter()
+            .map(|query| EpisodicDecisionKeyV2::try_new(query, context_digest, final_frame_digest))
+            .collect::<Result<Vec<_>, _>>()?;
+        let finalized = FinalizedMemoryRecall {
+            blockage_support: self.blockage_support,
+            executed_actions: self.executed_actions,
+            family_sources: self.family_sources,
+            context: self.context,
+            base_frame_digest: self.base_frame_digest,
+            context_digest,
+            final_frame_digest,
+            candidate_keys,
+            receipt: self.receipt,
+            cognitive_context: self.cognitive_context,
+            social_recognition: self.social_recognition,
+        };
         #[cfg(debug_assertions)]
         finalized.validate_for_frame(&frame)?;
         Ok((frame, finalized))
@@ -1419,7 +1484,7 @@ impl MemoryBank {
             schema_version: MEMORY_RECALL_SCHEMA_VERSION,
             organism_id_raw: draft.organism_id().raw(),
             input_generation: self.candidate_store.generation,
-            bank_digest: self.candidate_store.digest(self.capacity())?,
+            bank_digest: self.candidate_store.digest_cached(self.capacity())?,
             base_frame_digest: draft.base_digest(),
             context_digest,
             candidate_count: u16::try_from(draft.candidates().len())
@@ -1805,6 +1870,7 @@ impl MemoryBank {
         self.candidate_store
             .last_sequence_by_organism
             .insert(organism_id_raw, sequence_raw);
+        self.candidate_store.invalidate_digest_cache();
 
         let digest_result = if runtime {
             Ok(self.runtime_generation_binding(OrganismId(organism_id_raw)))
@@ -1850,6 +1916,7 @@ impl MemoryBank {
                     }
                 }
                 self.candidate_store.rebuild_indices();
+                self.candidate_store.invalidate_digest_cache();
                 return Err(error);
             }
         };
@@ -2015,6 +2082,7 @@ impl MemoryBank {
             .ok_or(ScaffoldContractError::ScalarOutOfRange)?;
         self.candidate_store.generation = output_generation;
         self.candidate_store.rebuild_indices();
+        self.candidate_store.invalidate_digest_cache();
         let output_digest = self.candidate_store.digest(self.config.capacity)?;
         Ok(MemoryCompactionReceipt {
             identity,

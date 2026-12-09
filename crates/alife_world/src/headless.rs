@@ -4131,6 +4131,31 @@ impl HeadlessWorld {
         Ok(())
     }
 
+    /// Harness/training chemical override helper. Mutates the organism's
+    /// biochemistry transactionally and reseals its authoritative state digest.
+    pub fn apply_organism_chemical_overrides(
+        &mut self,
+        organism_id: OrganismId,
+        overrides: &alife_core::ChemicalOverrides,
+    ) -> Result<(), ScaffoldContractError> {
+        overrides.validate_contract()?;
+        if overrides.is_empty() {
+            return Ok(());
+        }
+        let phenotype = self
+            .organism_registry
+            .get(organism_id)
+            .ok_or(ScaffoldContractError::InvalidId)?
+            .phenotype()
+            .clone();
+        self.organism_registry
+            .with_biology_mut(organism_id, |bio| {
+                bio.apply_chemical_overrides(&phenotype, overrides)
+                    .map_err(OrganismRegistryError::InvalidRecord)
+            })
+            .map_err(map_organism_registry_error)
+    }
+
     pub fn replace_organism_record_exact(
         &mut self,
         replacement: WorldOrganismRecord,

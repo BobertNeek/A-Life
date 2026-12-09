@@ -16,8 +16,13 @@ const OPS: &[&str] = &[
     "patch_weights",
     "reset_weights",
     "evaluate",
+    "evaluate_population",
     "export_recipe",
     "export_checkpoint",
+    "ppo_init",
+    "ppo_collect",
+    "ppo_update",
+    "ppo_rollback",
     "shutdown",
 ];
 
@@ -157,12 +162,22 @@ fn dispatch(
             write_success(writer, id, workbench.reset_weights(args.expected_revision)?)?;
         }
         "evaluate" => write_success(writer, id, workbench.evaluate(parse(args)?)?)?,
+        "evaluate_population" => {
+            write_success(writer, id, workbench.evaluate_population(parse(args)?)?)?
+        }
         "export_recipe" => {
             let args: RecipeArgs = parse(args)?;
             write_success(writer, id, workbench.export_recipe(args.output_path)?)?;
         }
         "export_checkpoint" => {
             write_success(writer, id, workbench.export_checkpoint(parse(args)?)?)?
+        }
+        "ppo_init" => write_success(writer, id, workbench.ppo_init(parse(args)?)?)?,
+        "ppo_collect" => write_success(writer, id, workbench.ppo_collect(parse(args)?)?)?,
+        "ppo_update" => write_success(writer, id, workbench.ppo_update(parse(args)?)?)?,
+        "ppo_rollback" => {
+            parse::<Empty>(args)?;
+            write_success(writer, id, workbench.ppo_rollback()?)?;
         }
         "shutdown" => {
             parse::<Empty>(args)?;

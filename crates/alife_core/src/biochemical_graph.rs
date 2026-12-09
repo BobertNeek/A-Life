@@ -1755,6 +1755,45 @@ impl BiochemicalGraphState {
         Ok(frame)
     }
 
+    /// Sets the concentration of species driving `target` to produce `desired_signal`
+    /// in `[0.0, 1.0]` through the phenotype's compiled receptors (harness/training only).
+    /// Returns `Ok(true)` if at least one receptor matched `target`.
+    pub fn set_target_concentration(
+        &mut self,
+        phenotype: &BiochemicalPhenotype,
+        target: BiochemicalTargetLocus,
+        desired_signal: f32,
+    ) -> Result<bool, ScaffoldContractError> {
+        self.validate_against(phenotype)?;
+        if !desired_signal.is_finite() || !(0.0..=1.0).contains(&desired_signal) {
+            return Err(ScaffoldContractError::ScalarOutOfRange);
+        }
+        let Some(group) = phenotype
+            .compiled
+            .receptor_groups
+            .iter()
+            .find(|group| group.target == target)
+        else {
+            return Ok(false);
+        };
+        let mut updated = false;
+        for &(receptor_index, species_index) in &group.inputs {
+            let receptor = phenotype.receptors[receptor_index];
+            let species = phenotype.species[species_index];
+            if receptor.gain > 0.0 && !receptor.digital {
+                let target_concentration = if desired_signal <= receptor.nominal {
+                    receptor.threshold.min(species.minimum)
+                } else {
+                    receptor.threshold + (desired_signal - receptor.nominal) / receptor.gain
+                };
+                self.concentrations[species_index] =
+                    target_concentration.clamp(species.minimum, species.maximum);
+                updated = true;
+            }
+        }
+        Ok(updated)
+    }
+
     pub fn validate_against(
         &self,
         phenotype: &BiochemicalPhenotype,

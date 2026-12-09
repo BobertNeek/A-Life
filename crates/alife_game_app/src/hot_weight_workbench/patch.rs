@@ -19,7 +19,7 @@ pub struct PatchWeightsArgs {
 
 #[derive(Debug, Serialize)]
 pub struct PatchWeightsResult {
-    revision: DecimalU64,
+    pub(super) revision: DecimalU64,
     phenotype_hash: String,
     changed_weights: usize,
     branch_count: usize,
@@ -82,15 +82,20 @@ impl HotWeightWorkbench {
             return Err(Error::request("too many weight edits"));
         }
         let guardrails = args.guardrails.unwrap_or_default();
-        let weights = validate_n2048_weight_edits(
-            &session.base.phenotype,
-            &session.source.handoff.actor.weights,
-            &args.edits,
-            args.scope,
-            guardrails,
-        )
-        .map_err(Error::request)?;
-        let base_bits = weights_bits_equal(&weights, &session.source.handoff.actor.weights);
+        let (base_bits, weights) = if args.edits.is_empty() {
+            (true, None)
+        } else {
+            let weights = validate_n2048_weight_edits(
+                &session.base.phenotype,
+                &session.source.handoff.actor.weights,
+                &args.edits,
+                args.scope,
+                guardrails,
+            )
+            .map_err(Error::request)?;
+            let base_bits = weights_bits_equal(&weights, &session.source.handoff.actor.weights);
+            (base_bits, Some(weights))
+        };
         let branches = args
             .v11_dendritic_branches
             .unwrap_or_else(|| session.base.branches.clone());
@@ -138,8 +143,12 @@ impl HotWeightWorkbench {
             ));
         }
         let (inputs, phenotype) = if base_bits {
-            (session.base.inputs.clone(), session.base.phenotype.clone())
+            (
+                Arc::clone(&session.base.inputs),
+                Arc::clone(&session.base.phenotype),
+            )
         } else {
+            let weights = weights.expect("non-empty edits produced weights");
             let stage = session
                 .base
                 .inputs
@@ -159,22 +168,23 @@ impl HotWeightWorkbench {
                 asset,
             )
             .map_err(Error::request)?;
+            if transition.next_phenotype().synapses().len() != weights.len()
+                || transition
+                    .next_phenotype()
+                    .synapses()
+                    .iter()
+                    .zip(&weights)
+                    .any(|(s, w)| s.genetic_weight().to_bits() != w.to_bits())
+            {
+                return Err(Error::request(
+                    "calibration compiler changed requested weight bits",
+                ));
+            }
             (
-                transition.next_inputs().clone(),
-                transition.next_phenotype().clone(),
+                Arc::new(transition.next_inputs().clone()),
+                Arc::new(transition.next_phenotype().clone()),
             )
         };
-        if phenotype.synapses().len() != weights.len()
-            || phenotype
-                .synapses()
-                .iter()
-                .zip(&weights)
-                .any(|(s, w)| s.genetic_weight().to_bits() != w.to_bits())
-        {
-            return Err(Error::request(
-                "calibration compiler changed requested weight bits",
-            ));
-        }
         session.commit_policy(Arc::new(Policy {
             inputs,
             phenotype,
@@ -307,7 +317,7 @@ impl HotWeightWorkbench {
 }
 
 impl Session {
-    fn expect_revision(&self, expected: DecimalU64) -> Result<()> {
+    pub(super) fn expect_revision(&self, expected: DecimalU64) -> Result<()> {
         if expected.0 != self.revision {
             return Err(Error::new(
                 "revision_conflict",
@@ -317,7 +327,7 @@ impl Session {
         Ok(())
     }
 
-    fn commit_policy(&mut self, policy: Arc<Policy>) -> Result<PatchWeightsResult> {
+    pub(super) fn commit_policy(&mut self, policy: Arc<Policy>) -> Result<PatchWeightsResult> {
         let revision = self
             .revision
             .checked_add(1)
@@ -457,7 +467,7 @@ impl Session {
 
         let embedded = life::capture(&dir).map_err(Error::source)?;
         let mut handoff = self.source.handoff.clone();
-        handoff.compiler_inputs = self.current.inputs.clone();
+        handoff.compiler_inputs = (*self.current.inputs).clone();
         handoff.actor.phenotype_hash = self.current.phenotype.phenotype_hash();
         handoff.actor.source_foundation_digest = self
             .current

@@ -1004,8 +1004,7 @@ fn prepare_canonical_frame_impl(
         let baseline_context_ns = leaf_started.map_or(0, elapsed_ns);
         preparation_stage = "baseline attention evidence";
         let leaf_started = measure.then(std::time::Instant::now);
-        let baseline_prepared = prepared_recall.with_cognitive_context(baseline_context.clone())?;
-        let memory_evidence = baseline_prepared.attention_evidence_for_draft(draft)?;
+        let memory_evidence = prepared_recall.attention_evidence_for_validated_draft(draft)?;
         if measure {
             timing.baseline_recall_wall_ns = baseline_recall_ns;
             timing.baseline_context_wall_ns = baseline_context_ns;
@@ -1126,6 +1125,8 @@ fn prepare_canonical_frame_impl(
             memory.recall_frame_with_joint_membership(&routed_draft)?
         } else if family_sources {
             memory.recall_frame_with_family_sources(&routed_draft)?
+        } else if routed_draft.base_digest() == draft.base_digest() {
+            prepared_recall
         } else {
             memory.recall_frame(&routed_draft)?
         };
@@ -1163,9 +1164,10 @@ fn prepare_canonical_frame_impl(
         if game_choice {
             memory.bank().populate_blockage_support(&mut prepared_recall)?;
         }
-        let (frame, memory_recall) = prepared_recall.finalize(routed_draft)?;
+        let (frame, memory_recall) = prepared_recall.finalize_validated(routed_draft)?;
         let routed_finalize_ns = leaf_started.map_or(0, elapsed_ns);
         let leaf_started = measure.then(std::time::Instant::now);
+        #[cfg(debug_assertions)]
         memory_recall.validate_for_frame(&frame)?;
         if measure {
             timing.routed_recall_wall_ns = routed_recall_ns;

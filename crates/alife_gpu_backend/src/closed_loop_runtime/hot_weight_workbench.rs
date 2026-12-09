@@ -780,6 +780,139 @@ impl GpuClosedLoopBackend {
         self.install_calibration_batch(handles, transition, branches, vnext_config, vnext_sparse_edges)
     }
 
+    /// Uploads distinct dendritic/vNext policies to disjoint workbench clone
+    /// handle groups in a single GPU submission (used by `evaluate_population`).
+    pub fn install_workbench_per_group_vnext_policies(
+        &mut self,
+        groups: &[(&[GpuBrainHandle], &DendriticBranchSet, &alife_core::VNextNeuralConfig, &[GpuV11SparseEdge])],
+    ) -> Result<(), WorkbenchGpuError> {
+        use wgpu::util::DeviceExt;
+        let all_handles: Vec<GpuBrainHandle> = groups
+            .iter()
+            .flat_map(|(handles, _, _, _)| handles.iter().copied())
+            .collect();
+        if all_handles.is_empty() {
+            return Err(ScaffoldContractError::BrainOwnershipMismatch.into());
+        }
+        self.checked_workbench_slots(&all_handles, true)?;
+        self.ensure_ready()
+            .map_err(WorkbenchGpuError::BackendLost)?;
+        let mut prepared_groups = Vec::with_capacity(groups.len());
+        let mut total_staging_bytes = 0_u64;
+        for &(handles, branches, cfg, edges) in groups {
+            if handles.is_empty() {
+                continue;
+            }
+            let mut slot_updates = Vec::with_capacity(handles.len());
+            let mut packed_words: Option<Vec<u32>> = None;
+            for &handle in handles {
+                self.validate_handle_backend(handle)?;
+                let pool = self
+                    .class_buckets
+                    .get(&handle.class_id.raw())
+                    .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
+                let slot = pool.resident(handle)?;
+                if slot.pending_eligibility.is_some()
+                    || slot.pending_eligibility_record.is_some()
+                    || slot.v11.pending_lifetime_synapse().is_some()
+                    || self.sleep_jobs.values().any(|job| job.handle == handle)
+                    || cfg.kv_scratchpad_enabled != slot.v11.vnext_config().kv_scratchpad_enabled
+                {
+                    return Err(ScaffoldContractError::BrainOwnershipMismatch.into());
+                }
+                if branches.branches().len()
+                    > usize::from(
+                        slot.phenotype
+                            .cognitive_architecture()
+                            .dendritic_branch_capacity(),
+                    )
+                {
+                    return Err(ScaffoldContractError::InvalidSparseProjectionSchema.into());
+                }
+                let mut v11 = slot.v11.clone();
+                v11.set_dendritic_branches(branches.clone())?;
+                v11.set_vnext_config(*cfg)?;
+                v11.set_vnext_sparse_edges(edges.to_vec())?;
+                if packed_words.is_none() {
+                    let words = crate::closed_loop_buffers::pack_dendritic_and_vnext_plan_words(
+                        &slot.ranges,
+                        slot.brain_slot.record().neuron_count,
+                        v11.dendritic_branches(),
+                        v11.vnext_config(),
+                        v11.vnext_sparse_edges(),
+                    )
+                    .map_err(map_gpu_contract_error)?;
+                    total_staging_bytes =
+                        total_staging_bytes.saturating_add(words.len() as u64 * 4);
+                    packed_words = Some(words);
+                }
+                slot_updates.push((handle, slot.ranges.clone(), v11, true));
+            }
+            prepared_groups.push((packed_words, slot_updates));
+        }
+        self.ensure_workbench_staging_headroom(total_staging_bytes)?;
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("workbench-population-policy-broadcast"),
+            });
+        let mut staging = Vec::new();
+        for (packed_words, slot_updates) in &prepared_groups {
+            if let Some(words) = packed_words {
+                let contents = bytemuck::cast_slice(words);
+                if !contents.is_empty() {
+                    let source =
+                        self.device
+                            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                                label: Some("workbench-dendritic-plan-group"),
+                                contents,
+                                usage: wgpu::BufferUsages::COPY_SRC,
+                            });
+                    let byte_len = contents.len() as u64;
+                    for (handle, ranges, _, changed) in slot_updates {
+                        if *changed {
+                            let bucket = self.class_buckets[&handle.class_id.raw()]
+                                .bucket_for_handle(*handle)?;
+                            bucket
+                                .buffers
+                                .record_dendritic_plan_slice_upload(
+                                    &mut encoder,
+                                    ranges,
+                                    &source,
+                                    byte_len,
+                                )
+                                .map_err(map_gpu_contract_error)?;
+                        }
+                    }
+                    staging.push(source);
+                }
+            }
+        }
+        if !staging.is_empty() {
+            let start = std::time::Instant::now();
+            self.submit_workbench_and_wait(encoder)?;
+            if let Some(state) = self.workbench.as_mut() {
+                state.telemetry.policy_broadcast_queue_submits += 1;
+                record_elapsed(&mut state.telemetry, start);
+            }
+        }
+        for (_, slot_updates) in prepared_groups {
+            for (handle, _, v11, changed) in slot_updates {
+                if changed {
+                    let resident = self
+                        .class_buckets
+                        .get_mut(&handle.class_id.raw())
+                        .expect("validated class")
+                        .resident_mut(handle)
+                        .expect("validated clone");
+                    resident.v11 = v11;
+                    resident.training_phenotype = None;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn set_v11_dendritic_branches_for_workbench_export(
         &mut self,
         handle: GpuBrainHandle,
@@ -810,6 +943,144 @@ impl GpuClosedLoopBackend {
     ) -> Result<Vec<GpuBrainHandle>, WorkbenchGpuError> {
         self.ensure_ready()
             .map_err(WorkbenchGpuError::BackendLost)?;
+        // Fast path: when no synapse weight transition occurs and KV scratchpad
+        // residency does not toggle, only the contiguous dendritic+vNext plan
+        // slice changes. Pack it once and broadcast from a single staging buffer
+        // instead of running 3 * N_slots full brain compilations.
+        if transition.is_none() {
+            let mut fast_eligible = true;
+            let mut fast_slots = Vec::with_capacity(handles.len());
+            let mut packed_words: Option<Vec<u32>> = None;
+            let mut packed_key: Option<(u32, u32, u32)> = None;
+            for &handle in handles {
+                self.validate_handle_backend(handle)?;
+                let pool = self
+                    .class_buckets
+                    .get(&handle.class_id.raw())
+                    .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
+                let slot = pool.resident(handle)?;
+                if slot.pending_eligibility.is_some()
+                    || slot.pending_eligibility_record.is_some()
+                    || slot.v11.pending_lifetime_synapse().is_some()
+                    || self.sleep_jobs.values().any(|job| job.handle == handle)
+                {
+                    return Err(ScaffoldContractError::BrainOwnershipMismatch.into());
+                }
+                if let Some(cfg) = vnext_config {
+                    if cfg.kv_scratchpad_enabled != slot.v11.vnext_config().kv_scratchpad_enabled {
+                        fast_eligible = false;
+                        break;
+                    }
+                }
+                let mut v11 = slot.v11.clone();
+                if let Some(branches) = branches {
+                    if branches.branches().len()
+                        > usize::from(
+                            slot.phenotype
+                                .cognitive_architecture()
+                                .dendritic_branch_capacity(),
+                        )
+                    {
+                        return Err(ScaffoldContractError::InvalidSparseProjectionSchema.into());
+                    }
+                    v11.set_dendritic_branches(branches.clone())?;
+                }
+                if let Some(cfg) = vnext_config {
+                    v11.set_vnext_config(*cfg)?;
+                }
+                if let Some(edges) = vnext_sparse_edges {
+                    v11.set_vnext_sparse_edges(edges.to_vec())?;
+                }
+                let branch_changed = v11.dendritic_branches() != slot.v11.dendritic_branches()
+                    || v11.vnext_config() != slot.v11.vnext_config()
+                    || v11.vnext_sparse_edges() != slot.v11.vnext_sparse_edges();
+                if branch_changed {
+                    let key = (
+                        slot.brain_slot.record().neuron_count,
+                        slot.ranges.layout.dendritic_branch_words.end
+                            - slot.ranges.layout.dendritic_branch_words.start,
+                        slot.ranges.layout.vnext_plan_words.end
+                            - slot.ranges.layout.vnext_plan_words.start,
+                    );
+                    if let Some(prev_key) = packed_key {
+                        if prev_key != key {
+                            fast_eligible = false;
+                            break;
+                        }
+                    } else {
+                        let words = crate::closed_loop_buffers::pack_dendritic_and_vnext_plan_words(
+                            &slot.ranges,
+                            slot.brain_slot.record().neuron_count,
+                            v11.dendritic_branches(),
+                            v11.vnext_config(),
+                            v11.vnext_sparse_edges(),
+                        )
+                        .map_err(map_gpu_contract_error)?;
+                        packed_words = Some(words);
+                        packed_key = Some(key);
+                    }
+                }
+                fast_slots.push((handle, slot.ranges.clone(), v11, branch_changed));
+            }
+            if fast_eligible {
+                if let Some(words) = packed_words {
+                    use wgpu::util::DeviceExt;
+                    let contents = bytemuck::cast_slice(&words);
+                    let byte_len = contents.len() as u64;
+                    if byte_len > 0 {
+                        self.ensure_workbench_staging_headroom(byte_len)?;
+                        let source =
+                            self.device
+                                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                                    label: Some("workbench-dendritic-plan-shared"),
+                                    contents,
+                                    usage: wgpu::BufferUsages::COPY_SRC,
+                                });
+                        let mut encoder = self.device.create_command_encoder(
+                            &wgpu::CommandEncoderDescriptor {
+                                label: Some("workbench-policy-broadcast"),
+                            },
+                        );
+                        for (handle, ranges, _, branch_changed) in &fast_slots {
+                            if *branch_changed {
+                                let bucket = self.class_buckets[&handle.class_id.raw()]
+                                    .bucket_for_handle(*handle)?;
+                                bucket
+                                    .buffers
+                                    .record_dendritic_plan_slice_upload(
+                                        &mut encoder,
+                                        ranges,
+                                        &source,
+                                        byte_len,
+                                    )
+                                    .map_err(map_gpu_contract_error)?;
+                            }
+                        }
+                        let start = std::time::Instant::now();
+                        self.submit_workbench_and_wait(encoder)?;
+                        if let Some(state) = self.workbench.as_mut() {
+                            state.telemetry.policy_broadcast_queue_submits += 1;
+                            record_elapsed(&mut state.telemetry, start);
+                        }
+                    }
+                }
+                let mut updated = Vec::with_capacity(handles.len());
+                for (handle, _, v11, branch_changed) in fast_slots {
+                    if branch_changed {
+                        let resident = self
+                            .class_buckets
+                            .get_mut(&handle.class_id.raw())
+                            .expect("validated class")
+                            .resident_mut(handle)
+                            .expect("validated clone");
+                        resident.v11 = v11;
+                        resident.training_phenotype = None;
+                    }
+                    updated.push(handle);
+                }
+                return Ok(updated);
+            }
+        }
         let mut prepared = Vec::with_capacity(handles.len());
         let mut staging_bytes = 0_u64;
         for &handle in handles {
@@ -1217,7 +1488,7 @@ impl GpuClosedLoopBackend {
                     })
                     .collect();
                 Some(
-                    self.apply_sealed_outcome_batch_internal(&rows)
+                    self.apply_sealed_outcome_batch_internal_with_trust(&rows, true)
                         .map_err(|e| self.workbench_error(e))?,
                 )
             }
@@ -1420,9 +1691,8 @@ fn workbench_bound_digest(
     token: &WorkbenchRowToken,
     patch: &ExperiencePatch,
 ) -> Result<[u64; 4], ScaffoldContractError> {
-    patch.validate_contract()?;
     let identity = token.pending.identity();
-    let packet = OutcomeCreditPacket::from_sealed_patch(patch)?
+    let packet = OutcomeCreditPacket::from_sealed_patch_runtime(patch)?
         .with_biochemical_receptors(&token.receptors)?;
     let mut credit = GpuOutcomeCreditRecord::try_from(&packet)?;
     pack_outcome_joint_selection(&mut credit, identity, patch)?;
@@ -1441,7 +1711,7 @@ fn workbench_bound_digest(
     let mut digest = CanonicalDigestBuilder::new(b"alife.workbench-owned-outcome.v1");
     digest.write_u64(token.handle.backend_instance_id.get());
     digest.write_u32(token.handle.generation);
-    for value in patch.causal_digest()? {
+    for value in patch.causal_digest_runtime()? {
         digest.write_u64(value);
     }
     for &word in credit.words() {

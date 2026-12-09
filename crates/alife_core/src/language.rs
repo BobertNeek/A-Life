@@ -598,6 +598,13 @@ impl LanguageGroundingLedger {
 
     pub fn observe_sealed(&mut self, patch: &ExperiencePatch) -> Result<(), ScaffoldContractError> {
         patch.validate_contract()?;
+        self.observe_sealed_runtime(patch)
+    }
+
+    pub fn observe_sealed_runtime(
+        &mut self,
+        patch: &ExperiencePatch,
+    ) -> Result<(), ScaffoldContractError> {
         let sequence = patch.header().sequence_id.raw();
         if sequence <= self.last_sequence_id {
             return Err(ScaffoldContractError::LearningReplayRejected);

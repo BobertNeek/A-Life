@@ -420,13 +420,21 @@ impl PassiveLifeStatistics {
         patch: &ExperiencePatch,
     ) -> Result<(), ScaffoldContractError> {
         patch.validate_contract()?;
+        self.observe_sealed_patch_runtime(patch)
+    }
+
+    /// Updates passive life statistics in-place from an already-validated sealed
+    /// patch without cloning `self` or re-running full patch validation.
+    pub fn observe_sealed_patch_runtime(
+        &mut self,
+        patch: &ExperiencePatch,
+    ) -> Result<(), ScaffoldContractError> {
         if patch.header().organism_id != self.organism_id {
             return Err(ScaffoldContractError::BrainOwnershipMismatch);
         }
         if self.death_tick.is_some() {
             return Err(ScaffoldContractError::InvalidId);
         }
-        let mut staged = self.clone();
         let heard = patch
             .pre_action()
             .perception()
@@ -436,27 +444,34 @@ impl PassiveLifeStatistics {
             .iter()
             .flatten()
             .count() as u64;
-        staged.heard_token_exposures = staged
+        let next_heard = self
             .heard_token_exposures
             .checked_add(heard)
             .ok_or(ScaffoldContractError::ScalarOutOfRange)?;
         let outcome = patch.outcome();
-        if outcome.physical.contact == PhysicalContactKind::Consumed {
-            let harmful = outcome.pain_delta.raw() > 0.0 || outcome.reward_valence.raw() < 0.0;
-            staged.observe(PassiveLifeEvent::FoodOutcome {
-                beneficial: !harmful,
-            })?;
+        let consumed = outcome.physical.contact == PhysicalContactKind::Consumed;
+        let beneficial = !(outcome.pain_delta.raw() > 0.0 || outcome.reward_valence.raw() < 0.0);
+        let vocalized = patch.decision().selected_action.kind == ActionKind::Vocalize;
+        if consumed
+            && (self.food_success.samples == u64::MAX
+                || self
+                    .food_success
+                    .sum_q16
+                    .checked_add(u128::from(bool_q16(beneficial)))
+                    .is_none())
+        {
+            return Err(ScaffoldContractError::ScalarOutOfRange);
         }
-        // A harmful consumed outcome remains a measured food failure. Injury or
-        // contact alone does not establish an avoidable encounter opportunity.
-        // Explicit grounded encounter outcomes enter through `observe`.
-        if patch.decision().selected_action.kind == ActionKind::Vocalize {
-            staged.observe(PassiveLifeEvent::NarrationUtterance)?;
+        if vocalized && self.narration_utterances == u64::MAX {
+            return Err(ScaffoldContractError::ScalarOutOfRange);
         }
-        // Hearing and speaking are exposure and narration observations only.
-        // Receiver-grounded peer communication is recorded explicitly through
-        // `PassiveLifeEvent::PeerCommunication` once measured evidence exists.
-        *self = staged;
+        self.heard_token_exposures = next_heard;
+        if consumed {
+            self.observe(PassiveLifeEvent::FoodOutcome { beneficial })?;
+        }
+        if vocalized {
+            self.observe(PassiveLifeEvent::NarrationUtterance)?;
+        }
         Ok(())
     }
 

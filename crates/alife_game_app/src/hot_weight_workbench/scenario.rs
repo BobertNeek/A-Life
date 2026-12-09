@@ -56,7 +56,22 @@ pub enum ScenarioSetup {
         require_teacher_free: bool,
         #[serde(default)]
         require_true_silence: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        initial_chemicals: Option<alife_core::ChemicalOverrides>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        chemical_clamp: Option<alife_core::ChemicalOverrides>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        chemical_events: Vec<ScheduledChemicalEvent>,
     },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduledChemicalEvent {
+    pub offset_ticks: u16,
+    pub set_chemicals: alife_core::ChemicalOverrides,
+    #[serde(default)]
+    pub update_clamp: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -511,11 +526,14 @@ pub(super) struct RoomCut {
     flat: Option<super::flat_fixture::Opened>,
     observed_props: Vec<(String, WorldEntityId)>,
     pub room: WorkbenchRoom,
-    gpu: Arc<GpuTypedCutSnapshot>,
+    pub(super) gpu: Arc<GpuTypedCutSnapshot>,
     resolver: RoomTargetResolver,
     navigation: Option<navigation::TaskState>,
     scheduled: Vec<Utterance>,
     events: Vec<(usize, RoomEvent, WorldEntityId)>,
+    chemical_clamp: Option<alife_core::ChemicalOverrides>,
+    chemical_events: Vec<ScheduledChemicalEvent>,
+    record_homeostasis: bool,
     teacher_free: bool,
     silence: bool,
     lexicon: BTreeMap<String, LanguageTokenId>,
@@ -579,6 +597,9 @@ impl RoomCut {
             let mut navigation = None;
             let mut scheduled = Vec::new();
             let mut pending_events = Vec::new();
+            let mut room_chemical_clamp: Option<alife_core::ChemicalOverrides> = None;
+            let mut room_chemical_events: Vec<ScheduledChemicalEvent> = Vec::new();
+            let mut record_homeostasis = false;
             let (mut teacher_free, mut silence) = (false, false);
             match &spec.setup {
                 ScenarioSetup::SavedLifeBaseline => {}
@@ -614,6 +635,9 @@ impl RoomCut {
                     utterances,
                     require_teacher_free,
                     require_true_silence,
+                    initial_chemicals,
+                    chemical_clamp,
+                    chemical_events,
                 } => {
                     if let Some(terrain) = terrain {
                         terrain.attach(&mut room.world)?;
@@ -759,6 +783,32 @@ impl RoomCut {
                             tokens,
                         });
                     }
+                    if let Some(chem) = initial_chemicals {
+                        room.world
+                            .apply_organism_chemical_overrides(room.actor, chem)
+                            .map_err(Error::request)?;
+                        record_homeostasis = true;
+                    }
+                    if let Some(clamp) = chemical_clamp {
+                        room.world
+                            .apply_organism_chemical_overrides(room.actor, clamp)
+                            .map_err(Error::request)?;
+                        room_chemical_clamp = Some(*clamp);
+                        record_homeostasis = true;
+                    }
+                    if !chemical_events.is_empty() {
+                        if chemical_events.len() > 16 {
+                            return Err(Error::request(
+                                "room supports at most sixteen chemical events",
+                            ));
+                        }
+                        for ev in chemical_events {
+                            alife_core::Validate::validate_contract(&ev.set_chemicals)
+                                .map_err(Error::request)?;
+                        }
+                        room_chemical_events = chemical_events.clone();
+                        record_homeostasis = true;
+                    }
                     if let Some(terrain) = terrain {
                         opening = Some(terrain.inspect(&room, &observed_props, &pending_events)?);
                     }
@@ -788,6 +838,9 @@ impl RoomCut {
                 navigation,
                 scheduled,
                 events: pending_events,
+                chemical_clamp: room_chemical_clamp,
+                chemical_events: room_chemical_events,
+                record_homeostasis,
                 teacher_free,
                 silence,
                 lexicon,
@@ -829,12 +882,16 @@ impl RoomCut {
             navigation_outcome: None,
             scheduled: self.scheduled.clone(),
             events: self.events.clone(),
+            chemical_clamp: self.chemical_clamp,
+            chemical_events: self.chemical_events.clone(),
+            record_homeostasis: self.record_homeostasis,
             teacher_free: self.teacher_free,
             silence: self.silence,
             lexicon: self.lexicon.clone(),
             cut_tick: self.room.world.tick().raw(),
             records: Vec::new(),
             activations: Vec::new(),
+            replay_rows: Vec::new(),
             utterances: Vec::new(),
             seen_speech: self
                 .room
@@ -1049,6 +1106,15 @@ pub struct RoomEvaluationOutcome {
     creature_utterances: Vec<CreatureUtterance>,
     decision_traces: Option<Vec<DecisionTrace>>,
     activations: Option<Vec<super::ActivationTrace>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    final_homeostasis: Option<alife_core::HomeostaticSnapshot>,
+}
+
+pub(super) struct RoomReplayStep {
+    pub microsteps: u8,
+    pub behavior: alife_gpu_backend::GpuTrainingRolloutReceipt,
+    pub candidate_families: Vec<alife_core::CandidateActionFamily>,
+    pub capture: crate::gpu_live_runtime::workbench::WorkbenchReplayTickCapture,
 }
 
 pub(super) struct RoomRun {
@@ -1067,12 +1133,16 @@ pub(super) struct RoomRun {
     navigation_outcome: Option<navigation::TaskObservation>,
     scheduled: Vec<Utterance>,
     events: Vec<(usize, RoomEvent, WorldEntityId)>,
+    chemical_clamp: Option<alife_core::ChemicalOverrides>,
+    chemical_events: Vec<ScheduledChemicalEvent>,
+    record_homeostasis: bool,
     teacher_free: bool,
     silence: bool,
     lexicon: BTreeMap<String, LanguageTokenId>,
     cut_tick: u64,
     records: Vec<DecisionRecord>,
     activations: Vec<super::ActivationTrace>,
+    pub replay_rows: Vec<RoomReplayStep>,
     seen_speech: BTreeSet<u64>,
     utterances: Vec<(usize, CreatureUtterance)>,
     initial_distances: BTreeMap<String, f32>,
@@ -1164,7 +1234,27 @@ impl RoomRun {
                         .map_err(|e| Error::request(e).room(&self.id))?;
                 }
             }
+            for ev in &self.chemical_events {
+                if self.cut_tick.checked_add(u64::from(ev.offset_ticks)) == Some(tick) {
+                    self.room
+                        .world
+                        .apply_organism_chemical_overrides(self.room.actor, &ev.set_chemicals)
+                        .map_err(|e| Error::request(e).room(&self.id))?;
+                    if ev.update_clamp {
+                        match &mut self.chemical_clamp {
+                            Some(clamp) => clamp.merge_from(&ev.set_chemicals),
+                            None => self.chemical_clamp = Some(ev.set_chemicals),
+                        }
+                    }
+                }
+            }
             self.validate_teaching(false)?;
+        }
+        if let Some(clamp) = self.chemical_clamp {
+            self.room
+                .world
+                .apply_organism_chemical_overrides(self.room.actor, &clamp)
+                .map_err(|e| Error::request(e).room(&self.id))?;
         }
         if !self.observed_props.is_empty() {
             let world = &self.room.world;
@@ -1454,6 +1544,14 @@ impl RoomRun {
             .filter(|t| t.source_kind == UtteranceSourceKind::Player)
             .map(|t| t.token_id)
             .collect();
+        if let Some(capture) = evidence.replay_capture {
+            self.replay_rows.push(RoomReplayStep {
+                microsteps: evidence.microsteps,
+                behavior: evidence.behavior.clone(),
+                candidate_families: evidence.candidates.iter().map(|c| c.family).collect(),
+                capture,
+            });
+        }
         if let Some(activation) = evidence.activation {
             self.activations.push(super::ActivationTrace {
                 decision_index: self.records.len(),
@@ -1554,6 +1652,13 @@ impl RoomRun {
         });
         let alive = self.room.alive();
         let final_tick = self.room.world.tick().raw();
+        let final_homeostasis = self.record_homeostasis.then(|| {
+            self.room
+                .world
+                .organism_registry()
+                .get(self.room.actor)
+                .map(|record| record.biochemistry().homeostasis)
+        }).flatten();
         Ok(RoomEvaluationOutcome {
             interval_observations: self.interval_observations,
             room_id: self.id,
@@ -1584,6 +1689,7 @@ impl RoomRun {
             creature_utterances: self.utterances.into_iter().map(|(_, u)| u).collect(),
             decision_traces,
             activations: include_activations.then_some(self.activations),
+            final_homeostasis,
         })
     }
 }

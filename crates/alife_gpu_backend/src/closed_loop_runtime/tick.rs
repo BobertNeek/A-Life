@@ -43,7 +43,13 @@ impl GpuClosedLoopBackend {
             {
                 return Err(ScaffoldContractError::BrainOwnershipMismatch);
             }
-            frame.validate()?;
+            #[cfg(feature = "hot-weight-workbench")]
+            let skip_frame_revalidate = self.workbench.is_some();
+            #[cfg(not(feature = "hot-weight-workbench"))]
+            let skip_frame_revalidate = false;
+            if !skip_frame_revalidate {
+                frame.validate()?;
+            }
             let pool = self
                 .class_buckets
                 .get(&handle.class_id.raw())

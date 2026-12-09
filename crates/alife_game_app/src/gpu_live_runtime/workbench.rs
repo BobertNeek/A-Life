@@ -21,12 +21,21 @@ pub(crate) struct WorkbenchRoom {
     pub biochemical_atp: bool,
 }
 
+pub(crate) struct WorkbenchReplayTickCapture {
+    pub encoded_inputs: Vec<f32>,
+    pub projection_gain: f32,
+    pub local_threshold_shift: f32,
+    pub enabled_route_ids: Vec<u16>,
+    pub innate_biases: Vec<f32>,
+}
+
 pub(crate) struct DecisionEvidenceRow {
     pub tick: u64,
     pub behavior: alife_gpu_backend::GpuTrainingRolloutReceipt,
     pub candidates: Vec<alife_core::ActionCandidate>,
     pub patch: ExperiencePatch,
     pub activation: Option<alife_gpu_backend::WorkbenchActivation>,
+    pub replay_capture: Option<WorkbenchReplayTickCapture>,
     pub brain_atp_q16: u32,
     pub microsteps: u8,
 }
@@ -189,6 +198,7 @@ impl GpuLiveBrainRuntime {
             behavior: step.behavior,
             patch: step.patch,
             activation: None,
+            replay_capture: None,
         })
     }
 }
@@ -259,6 +269,30 @@ impl WorkbenchRoom {
             resident.neural_receptors = ResidentNeuralReceptors::compile(phenotype)?;
             resident.approximate_cache = Default::default();
         }
+        Ok(())
+    }
+
+    pub fn install_policy_arc(
+        &mut self,
+        inputs: &std::sync::Arc<PhenotypeCompilerInputs>,
+        phenotype: &std::sync::Arc<alife_core::BrainPhenotype>,
+    ) -> Result<()> {
+        let resident = self
+            .residents
+            .get_mut(&self.actor.raw())
+            .ok_or("resident missing")?;
+        if std::sync::Arc::ptr_eq(&resident.compiler_inputs, inputs) {
+            return Ok(());
+        }
+        if resident.compiler_inputs.as_ref() == inputs.as_ref() {
+            resident.compiler_inputs = std::sync::Arc::clone(inputs);
+            resident.phenotype = std::sync::Arc::clone(phenotype);
+            return Ok(());
+        }
+        resident.compiler_inputs = std::sync::Arc::clone(inputs);
+        resident.phenotype = std::sync::Arc::clone(phenotype);
+        resident.neural_receptors = ResidentNeuralReceptors::compile(phenotype)?;
+        resident.approximate_cache = Default::default();
         Ok(())
     }
 
@@ -392,6 +426,7 @@ impl WorkbenchRoom {
         prepared: PreparedGpuBrainFrame,
         tick: GpuClosedLoopTick,
         token: &alife_gpu_backend::WorkbenchRowToken,
+        capture_replay: bool,
     ) -> Result<DecisionEvidenceRow> {
         let behavior = tick
             .training_rollout
@@ -400,6 +435,34 @@ impl WorkbenchRoom {
         let candidates = prepared.frame.candidates().to_vec();
         let brain_atp_q16 = tick.pressure.brain_atp_fraction_q16;
         let microsteps = tick.throttle.microsteps;
+        let replay_capture = if capture_replay {
+            let effects = prepared
+                .memory_upload
+                .neural_receptor_effects()
+                .ok_or("neural receptor effects missing for replay capture")?;
+            let phenotype = &self.residents[&self.actor.raw()].phenotype;
+            let drives = prepared.frame.homeostasis().drives;
+            let mut innate_biases = Vec::with_capacity(candidates.len());
+            for candidate in &candidates {
+                let bias = phenotype
+                    .candidate_decoder()
+                    .families()
+                    .iter()
+                    .find(|family| family.family() == candidate.family)
+                    .ok_or("candidate decoder family missing for replay capture")?
+                    .innate_contribution(drives, candidate.features);
+                innate_biases.push(bias);
+            }
+            Some(WorkbenchReplayTickCapture {
+                encoded_inputs: Vec::new(),
+                projection_gain: effects.projection_gain,
+                local_threshold_shift: effects.local_threshold_shift,
+                enabled_route_ids: tick.throttle.enabled_route_ids.clone(),
+                innate_biases,
+            })
+        } else {
+            None
+        };
         let row = GpuLiveBrainRuntime::prepare_selection_core(
             &self.residents,
             hw_generation,
@@ -441,6 +504,7 @@ impl WorkbenchRoom {
             candidates,
             patch: sealed.patch,
             activation: None,
+            replay_capture,
             brain_atp_q16,
             microsteps,
         })
@@ -505,7 +569,7 @@ impl WorkbenchRoom {
             + displacement.z * displacement.z)
             .sqrt()
             .clamp(0.0, 1.0);
-        resident.life_statistics.observe_sealed_patch(patch)?;
+        resident.life_statistics.observe_sealed_patch_runtime(patch)?;
         resident
             .life_statistics
             .observe(PassiveLifeEvent::SurvivalTick {
@@ -666,6 +730,28 @@ pub(crate) fn tick_rooms(
     plasticity: WorkbenchPlasticity,
     capture_activations: bool,
 ) -> Result<Vec<DecisionEvidenceRow>> {
+    tick_rooms_with_replay(
+        backend,
+        rooms,
+        handles,
+        revision,
+        pressure,
+        plasticity,
+        capture_activations,
+        false,
+    )
+}
+
+pub(crate) fn tick_rooms_with_replay(
+    backend: &mut GpuClosedLoopBackend,
+    rooms: &mut [&mut WorkbenchRoom],
+    handles: &[GpuBrainHandle],
+    revision: u64,
+    pressure: WorkbenchPressureControl,
+    plasticity: WorkbenchPlasticity,
+    capture_activations: bool,
+    capture_replay: bool,
+) -> Result<Vec<DecisionEvidenceRow>> {
     if rooms.is_empty() || rooms.len() != handles.len() {
         return Err("invalid workbench wave".into());
     }
@@ -721,7 +807,7 @@ pub(crate) fn tick_rooms(
         .enumerate()
         .map(|(index, (room, frame))| {
             Ok(WorkbenchTickInput {
-                tick_input: GpuClosedLoopMemoryTickInput::try_new(
+                tick_input: GpuClosedLoopMemoryTickInput::try_new_runtime(
                     frame.handle,
                     &frame.frame,
                     &frame.memory_upload,
@@ -753,6 +839,13 @@ pub(crate) fn tick_rooms(
         .saturating_sub(gpu_ns_before);
     let activations = if capture_activations {
         backend.capture_slot_activations_batch(
+            &ticks.iter().map(|(_, token)| token).collect::<Vec<_>>(),
+        )?
+    } else {
+        Vec::new()
+    };
+    let encoded_inputs_batch = if capture_replay {
+        backend.capture_slot_encoded_inputs_batch(
             &ticks.iter().map(|(_, token)| token).collect::<Vec<_>>(),
         )?
     } else {
@@ -799,7 +892,7 @@ pub(crate) fn tick_rooms(
             .zip(raw_ticks)
             .zip(&tokens)
             .map(|(((room, frame), tick), token)| {
-                room.seal_with_generation(hw_generation, frame, tick, token)
+                room.seal_with_generation(hw_generation, frame, tick, token, capture_replay)
             })
             .collect::<Result<Vec<_>>>()?
     } else {
@@ -829,6 +922,7 @@ pub(crate) fn tick_rooms(
                                 f_opt.take().expect("frame"),
                                 t_opt.take().expect("tick"),
                                 token,
+                                capture_replay,
                             )
                             .map_err(|e| e.to_string())
                         })
@@ -874,6 +968,11 @@ pub(crate) fn tick_rooms(
     }
     for (row, activation) in evidence.iter_mut().zip(activations) {
         row.activation = Some(activation);
+    }
+    for (row, encoded_inputs) in evidence.iter_mut().zip(encoded_inputs_batch) {
+        if let Some(capture) = row.replay_capture.as_mut() {
+            capture.encoded_inputs = encoded_inputs;
+        }
     }
     let t3 = prof.then(std::time::Instant::now);
     let receipts = backend.apply_workbench_outcome_batch(bound, plasticity)?;

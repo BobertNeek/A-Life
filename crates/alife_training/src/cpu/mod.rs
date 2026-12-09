@@ -24,7 +24,7 @@ mod input;
 mod objective;
 mod organism;
 mod private_checkpoint;
-mod replay;
+pub(crate) mod replay;
 mod round_output;
 
 pub use activity::*;

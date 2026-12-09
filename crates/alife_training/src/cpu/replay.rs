@@ -51,12 +51,12 @@ fn derivative(x: f32, kind: ActivationFunction) -> f32 {
 }
 
 /// Canonical edge order within each target/family, matching the WGSL summation.
-pub(super) struct SparseGraph {
+pub(crate) struct SparseGraph {
     incoming: Vec<Vec<usize>>,
     decoders: [Vec<usize>; 8],
     cadence_rows: Option<CadenceRows>,
 }
-pub(super) struct Tape {
+pub(crate) struct Tape {
     pub evaluation: TrainingReplayEvaluation,
     pub a: Vec<Vec<f32>>,
     pub m: Vec<Vec<f32>>,
