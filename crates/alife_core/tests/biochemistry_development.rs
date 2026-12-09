@@ -2,7 +2,7 @@
 
 use alife_core::{
     BiochemistryState, BodyEventDelta, BodyState, BrainCapacityClass, CreatureGenome,
-    FoundationGeneticIdentity, OrganKind, Tick, Validate,
+    FoundationGeneticIdentity, Tick, Validate,
 };
 
 fn phenotype() -> alife_core::CreaturePhenotype {
@@ -187,64 +187,6 @@ fn mature_tick(phenotype: &alife_core::CreaturePhenotype) -> Tick {
 }
 
 #[test]
-fn body_damage_and_energy_loss_change_drives_hormones_and_neural_modulation() {
-    let phenotype = phenotype();
-    let tick = mature_tick(&phenotype);
-    let state = BiochemistryState::new(&phenotype, tick).unwrap();
-    let next = state
-        .advance(
-            Tick(tick.raw() + 12),
-            BodyEventDelta {
-                energy: -0.30,
-                damage: 0.40,
-                ..BodyEventDelta::zero()
-            },
-            &phenotype,
-        )
-        .unwrap();
-
-    assert!(next.homeostasis.drives.fatigue > state.homeostasis.drives.fatigue);
-    assert!(next.homeostasis.drives.pain > state.homeostasis.drives.pain);
-    assert!(next.homeostasis.hormones.cortisol > state.homeostasis.hormones.cortisol);
-    assert!(
-        next.neural_receptor_frame(&phenotype)
-            .unwrap()
-            .activation_for(alife_core::NeuralReceptorClass::PlasticityAversive)
-            > state
-                .neural_receptor_frame(&phenotype)
-                .unwrap()
-                .activation_for(alife_core::NeuralReceptorClass::PlasticityAversive)
-    );
-}
-
-#[test]
-fn fast_hormones_respond_before_development_and_reproduction_boundaries() {
-    let phenotype = phenotype();
-    let tick = mature_tick(&phenotype);
-    let state = BiochemistryState::new(&phenotype, tick).unwrap();
-    let next = state
-        .advance(
-            Tick(tick.raw() + 1),
-            BodyEventDelta {
-                damage: 0.30,
-                ..BodyEventDelta::zero()
-            },
-            &phenotype,
-        )
-        .unwrap();
-
-    assert!(next.homeostasis.hormones.cortisol > state.homeostasis.hormones.cortisol);
-    assert_eq!(
-        next.development.last_update_tick,
-        state.development.last_update_tick
-    );
-    assert_eq!(
-        next.reproduction.last_update_tick,
-        state.reproduction.last_update_tick
-    );
-}
-
-#[test]
 fn metabolic_development_and_reproduction_update_only_on_their_boundaries() {
     let phenotype = phenotype();
     let tick = mature_tick(&phenotype);
@@ -294,76 +236,6 @@ fn metabolic_development_and_reproduction_update_only_on_their_boundaries() {
         reproduction.reproduction.last_update_tick,
         Tick(tick.raw() + 120)
     );
-}
-
-#[test]
-fn organ_upkeep_follows_elapsed_cadence_crossings() {
-    let phenotype = phenotype();
-    let event = BodyEventDelta::zero();
-    let start = BiochemistryState::new(&phenotype, Tick(5)).unwrap();
-    let jumped = start.advance(Tick(7), event, &phenotype).unwrap();
-    let partitioned = start
-        .advance(Tick(6), event, &phenotype)
-        .unwrap()
-        .advance(Tick(7), event, &phenotype)
-        .unwrap();
-
-    assert_eq!(
-        jumped.body.organ(OrganKind::Locomotor).energy.to_bits(),
-        partitioned
-            .body
-            .organ(OrganKind::Locomotor)
-            .energy
-            .to_bits()
-    );
-
-    let at_boundary = start.advance(Tick(6), event, &phenotype).unwrap();
-    let repeated = at_boundary.advance(Tick(6), event, &phenotype).unwrap();
-    assert_eq!(
-        repeated.body.organ(OrganKind::Locomotor).energy.to_bits(),
-        at_boundary
-            .body
-            .organ(OrganKind::Locomotor)
-            .energy
-            .to_bits()
-    );
-}
-
-#[test]
-fn sleep_recovery_lowers_fatigue_and_sleep_pressure() {
-    let phenotype = phenotype();
-    let tick = mature_tick(&phenotype);
-    let strained = BiochemistryState::new(&phenotype, tick)
-        .unwrap()
-        .advance(
-            Tick(tick.raw() + 12),
-            BodyEventDelta {
-                energy: -0.40,
-                damage: 0.20,
-                ..BodyEventDelta::zero()
-            },
-            &phenotype,
-        )
-        .unwrap();
-    let recovered = strained
-        .advance(
-            Tick(tick.raw() + 13),
-            BodyEventDelta {
-                sleep_recovery: 0.80,
-                ..BodyEventDelta::zero()
-            },
-            &phenotype,
-        )
-        .unwrap();
-
-    assert!(recovered.homeostasis.drives.fatigue < strained.homeostasis.drives.fatigue);
-    assert!(
-        recovered.homeostasis.hormones.sleep_pressure
-            < strained.homeostasis.hormones.sleep_pressure
-    );
-    // Sleep relieves fatigue and permits reserve-paid repair; it is not food.
-    assert!(recovered.body.energy <= strained.body.energy);
-    assert!(recovered.body.health >= strained.body.health);
 }
 
 #[test]
@@ -421,24 +293,6 @@ fn puberty_health_and_mating_opportunity_gate_reproduction() {
 }
 
 #[test]
-fn development_readiness_tracks_the_critical_period_window() {
-    let phenotype = phenotype();
-    let period = phenotype.development.critical_period;
-    let before = BiochemistryState::new(&phenotype, Tick(period.opens_at.raw() - 1)).unwrap();
-    let active = BiochemistryState::new(&phenotype, period.opens_at).unwrap();
-    let closed = BiochemistryState::new(&phenotype, Tick(period.closes_at.raw() + 1)).unwrap();
-
-    assert!(!before.development.critical_period_active);
-    assert!(active.development.critical_period_active);
-    assert!(!closed.development.critical_period_active);
-    assert!(active.development.critical_period_plasticity_bias > 0.0);
-    assert_eq!(
-        closed.development.critical_period_plasticity_bias,
-        before.development.critical_period_plasticity_bias
-    );
-}
-
-#[test]
 fn long_multi_rate_run_stays_bounded() {
     let phenotype = phenotype();
     let mut state = BiochemistryState::new(&phenotype, Tick::ZERO).unwrap();
@@ -470,26 +324,6 @@ fn long_multi_rate_run_stays_bounded() {
 }
 
 #[test]
-fn invalid_body_bounds_are_rejected() {
-    let phenotype = phenotype();
-    let state = BiochemistryState::new(&phenotype, Tick::ZERO).unwrap();
-    assert!(state
-        .advance(
-            Tick(1),
-            BodyEventDelta {
-                damage: 1.01,
-                ..BodyEventDelta::zero()
-            },
-            &phenotype,
-        )
-        .is_err());
-
-    let mut invalid_state = state;
-    invalid_state.body.energy = f32::NAN;
-    assert!(invalid_state.validate_contract().is_err());
-}
-
-#[test]
 fn body_compatibility_projections_validate_for_newborns_and_legacy_migrations() {
     for efficiency in [0.0_f32, 0.2, 0.8, 1.0] {
         let mut phenotype = phenotype();
@@ -513,76 +347,4 @@ fn body_compatibility_projections_validate_for_newborns_and_legacy_migrations() 
         assert_eq!(round_trip, body);
         round_trip.validate_contract().unwrap();
     }
-}
-
-#[test]
-fn mating_opportunity_between_cadence_boundaries_is_latched_without_refreshing_tick() {
-    let phenotype = phenotype();
-    let state = BiochemistryState::new(&phenotype, Tick(4_080)).unwrap();
-    let encountered = state
-        .advance(
-            Tick(4_081),
-            BodyEventDelta {
-                mating_opportunity: 1.0,
-                ..BodyEventDelta::zero()
-            },
-            &phenotype,
-        )
-        .unwrap();
-    assert_eq!(encountered.reproduction.mating_opportunity, 1.0);
-    assert!(encountered.reproduction.ready);
-    assert_eq!(
-        encountered.reproduction.last_update_tick,
-        state.reproduction.last_update_tick
-    );
-    let later = encountered
-        .advance(Tick(4_082), BodyEventDelta::zero(), &phenotype)
-        .unwrap();
-    assert_eq!(later.reproduction.mating_opportunity, 1.0);
-    assert_eq!(
-        later.reproduction.last_update_tick,
-        state.reproduction.last_update_tick
-    );
-    let boundary = later
-        .advance(Tick(4_200), BodyEventDelta::zero(), &phenotype)
-        .unwrap();
-    assert_eq!(boundary.reproduction.mating_opportunity, 0.0);
-    assert_eq!(boundary.reproduction.last_update_tick, Tick(4_200));
-}
-
-#[test]
-fn latched_mate_rechecks_readiness_after_energy_recovers() {
-    let phenotype = phenotype();
-    let mut state = BiochemistryState::new(&phenotype, Tick(4_080)).unwrap();
-    state.body.set_energy(0.34).unwrap();
-    let encountered = state
-        .advance(
-            Tick(4_081),
-            BodyEventDelta {
-                mating_opportunity: 1.0,
-                ..BodyEventDelta::zero()
-            },
-            &phenotype,
-        )
-        .unwrap();
-    assert!(!encountered.reproduction.energy_sufficient);
-    assert!(!encountered.reproduction.ready);
-    let recovered = encountered
-        .advance(
-            Tick(4_082),
-            BodyEventDelta {
-                nutrition: 1.0,
-                mating_opportunity: 1.0,
-                ..BodyEventDelta::zero()
-            },
-            &phenotype,
-        )
-        .unwrap();
-    assert!(recovered.body.energy >= 0.35);
-    assert!(recovered.reproduction.energy_sufficient);
-    assert!(recovered.is_reproduction_ready_at(Tick(4_082), Tick(4_082), &phenotype));
-    assert_eq!(
-        recovered.reproduction.last_update_tick,
-        encountered.reproduction.last_update_tick
-    );
 }

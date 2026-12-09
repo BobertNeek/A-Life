@@ -5,6 +5,7 @@ use bevy::input::{keyboard::KeyboardInput, ButtonState};
 
 /// Read every event before any modal return. A repeated key can become an
 /// aggregate edge after focus loss, but it is never a new playback request.
+#[cfg(test)]
 fn playback_toggle_requested<'a>(
     keyboard: &ButtonInput<KeyCode>,
     messages: impl Iterator<Item = &'a KeyboardInput>,
@@ -21,27 +22,83 @@ fn playback_toggle_requested<'a>(
     requested
 }
 
-fn requested_speed(keyboard: &ButtonInput<KeyCode>) -> Option<crate::ProductionRunMode> {
+fn playback_toggle_requested_with_settings<'a>(
+    keyboard: &ButtonInput<KeyCode>,
+    messages: impl Iterator<Item = &'a KeyboardInput>,
+    focused_window: Option<Entity>,
+    settings: Option<&super::settings_runtime::PlayerSettingsState>,
+) -> bool {
+    let slot = settings.map_or_else(
+        || crate::player_settings::GameAction::PlayPause.default_slot(),
+        |s| {
+            s.live_preview()
+                .kbm
+                .slot_for(crate::player_settings::GameAction::PlayPause)
+        },
+    );
+    let p_code = slot
+        .primary
+        .map(super::settings_runtime::bindable_to_keycode);
+    let s_code = slot
+        .secondary
+        .map(super::settings_runtime::bindable_to_keycode);
+    let mut requested = false;
+    for message in messages {
+        requested |= Some(message.window) == focused_window
+            && (Some(message.key_code) == p_code || Some(message.key_code) == s_code)
+            && keyboard.just_pressed(message.key_code)
+            && message.state == ButtonState::Pressed
+            && !message.repeat;
+    }
+    requested
+}
+
+fn requested_speed_with_settings(
+    keyboard: &ButtonInput<KeyCode>,
+    settings: Option<&super::settings_runtime::PlayerSettingsState>,
+) -> Option<crate::ProductionRunMode> {
     if fvr05_overlay_modifier_pressed(keyboard) {
         return None;
     }
-    // Brackets alias the numbered playback modes. Retain the former priority
-    // if multiple keys arrive together, but apply the winning mode only once.
-    [
-        (KeyCode::Digit1, crate::ProductionRunMode::OneX),
-        (KeyCode::Digit2, crate::ProductionRunMode::MaxSpeed),
-        (KeyCode::Digit3, crate::ProductionRunMode::HeadlessMaxSpeed),
-        (KeyCode::BracketLeft, crate::ProductionRunMode::OneX),
-        (KeyCode::BracketRight, crate::ProductionRunMode::MaxSpeed),
-    ]
-    .into_iter()
-    .rev()
-    .find_map(|(key, mode)| keyboard.just_pressed(key).then_some(mode))
+    if keyboard.just_pressed(KeyCode::Digit3) {
+        return Some(crate::ProductionRunMode::HeadlessMaxSpeed);
+    }
+    if super::settings_runtime::is_action_just_pressed(
+        settings,
+        keyboard,
+        crate::player_settings::GameAction::SpeedMax,
+    ) {
+        return Some(crate::ProductionRunMode::MaxSpeed);
+    }
+    if super::settings_runtime::is_action_just_pressed(
+        settings,
+        keyboard,
+        crate::player_settings::GameAction::Speed1x,
+    ) {
+        return Some(crate::ProductionRunMode::OneX);
+    }
+    None
 }
 
 #[cfg(feature = "gpu-runtime")]
-fn requested_fieldglass(keyboard: &ButtonInput<KeyCode>, clicked: bool) -> bool {
-    clicked || keyboard.just_pressed(KeyCode::KeyZ)
+fn requested_fieldglass_with_settings(
+    keyboard: &ButtonInput<KeyCode>,
+    clicked: bool,
+    settings: Option<&super::settings_runtime::PlayerSettingsState>,
+) -> bool {
+    clicked
+        || super::settings_runtime::is_action_just_pressed(
+            settings,
+            keyboard,
+            crate::player_settings::GameAction::Fieldglass,
+        )
+}
+
+#[derive(bevy::ecs::system::SystemParam)]
+pub(super) struct UxRuntimeExtras<'w> {
+    settings: Option<ResMut<'w, super::settings_runtime::PlayerSettingsState>>,
+    gamepad_world: Option<Res<'w, super::settings_runtime::GamepadWorldInput>>,
+    audio: Option<ResMut<'w, super::sanctuary_audio::AudioEventQueue>>,
 }
 
 #[allow(
@@ -51,7 +108,7 @@ fn requested_fieldglass(keyboard: &ButtonInput<KeyCode>, clicked: bool) -> bool 
 pub(super) fn handle_fvr05_production_ux_input(
     keyboard: Res<ButtonInput<KeyCode>>,
     mut key_events: MessageReader<KeyboardInput>,
-    mut windows: bevy::prelude::Query<(Entity, &mut Window), With<PrimaryWindow>>,
+    windows: bevy::prelude::Query<(Entity, &Window), With<PrimaryWindow>>,
     frontend: Res<crate::bevy_shell::ProductionVoxelFrontendResource>,
     #[cfg(feature = "gpu-runtime")] conversation: Option<
         Res<crate::ProductionConversationLineageUiState>,
@@ -71,8 +128,14 @@ pub(super) fn handle_fvr05_production_ux_input(
         ResMut<crate::bevy_shell::ProductionGpuBrainTickScheduleResource>,
     >,
     #[cfg(feature = "gpu-runtime")] mut load_request: ResMut<ProductionRuntimeLoadRequest>,
+    extras: UxRuntimeExtras,
 ) {
-    let toggle_playback = playback_toggle_requested(
+    let UxRuntimeExtras {
+        mut settings,
+        gamepad_world,
+        mut audio,
+    } = extras;
+    let toggle_playback = playback_toggle_requested_with_settings(
         &keyboard,
         key_events.read(),
         windows
@@ -80,7 +143,10 @@ pub(super) fn handle_fvr05_production_ux_input(
             .ok()
             .filter(|(_, window)| window.focused)
             .map(|(entity, _)| entity),
-    );
+        settings.as_deref(),
+    ) || gamepad_world
+        .as_deref()
+        .is_some_and(|g| g.consumed_action(crate::player_settings::GamepadAction::PlayPause));
     let selected_stable_id = selection
         .selected
         .and_then(|selected| selected.stable_id.map(|stable_id| stable_id.raw()));
@@ -94,14 +160,6 @@ pub(super) fn handle_fvr05_production_ux_input(
         let paused = schedule.is_paused();
         let mode = schedule.run_mode();
         ux.animation_speed = schedule.animation_speed();
-        for (_, mut window) in &mut windows {
-            window.present_mode =
-                if mode == crate::ProductionRunMode::OneX && !frontend.summary.record_performance {
-                    bevy::window::PresentMode::AutoVsync
-                } else {
-                    bevy::window::PresentMode::Immediate
-                };
-        }
         if ux.settings.paused != paused {
             ux.settings.paused = paused;
         }
@@ -136,13 +194,18 @@ pub(super) fn handle_fvr05_production_ux_input(
     }
     if let Some(action) = menu_state.pending.take() {
         match action {
-            menu::Action::Save => menu::save(
-                &mut ux,
-                #[cfg(feature = "gpu-runtime")]
-                gpu_runtime
-                    .as_deref_mut()
-                    .map(|runtime| &mut runtime.runtime),
-            ),
+            menu::Action::Save => {
+                menu::save(
+                    &mut ux,
+                    #[cfg(feature = "gpu-runtime")]
+                    gpu_runtime
+                        .as_deref_mut()
+                        .map(|runtime| &mut runtime.runtime),
+                );
+                if let Some(ref mut queue) = audio {
+                    queue.push(super::sanctuary_audio::AudioCue::SaveChime);
+                }
+            }
             menu::Action::ConfirmLoad => {
                 #[cfg(feature = "gpu-runtime")]
                 menu::queue_load(
@@ -171,6 +234,11 @@ pub(super) fn handle_fvr05_production_ux_input(
             ),
             menu::Action::Focus => {
                 ux.settings.pause_on_focus_loss = !ux.settings.pause_on_focus_loss;
+                if let Some(ref mut s) = settings {
+                    s.draft.gameplay.pause_on_focus_loss = ux.settings.pause_on_focus_loss;
+                    s.applied.gameplay.pause_on_focus_loss = ux.settings.pause_on_focus_loss;
+                    let _ = s.applied.save_atomic(&s.path);
+                }
                 ux.persist_ui_settings();
             }
             menu::Action::Quit => {
@@ -206,7 +274,11 @@ pub(super) fn handle_fvr05_production_ux_input(
         ux.last_error = None;
         ux.last_action = "Food move cancelled".to_string();
     }
-    if keyboard.just_pressed(KeyCode::F1) {
+    if super::settings_runtime::is_action_just_pressed(
+        settings.as_deref(),
+        &keyboard,
+        crate::player_settings::GameAction::ToggleHelp,
+    ) {
         if ux.debug_mode {
             ux.show_help = !ux.show_help;
         } else {
@@ -250,7 +322,13 @@ pub(super) fn handle_fvr05_production_ux_input(
         ux.settings.show_settings = !ux.settings.show_settings;
         ux.last_action = format!("Settings visible: {}", ux.settings.show_settings);
     }
-    if !ux.debug_mode && keyboard.just_pressed(KeyCode::KeyG) {
+    if !ux.debug_mode
+        && super::settings_runtime::is_action_just_pressed(
+            settings.as_deref(),
+            &keyboard,
+            crate::player_settings::GameAction::MoveFood,
+        )
+    {
         #[cfg(feature = "gpu-runtime")]
         if let Some(runtime) = gpu_runtime.as_mut() {
             choose_or_move_food(&selection, &mut runtime.runtime, &mut frame, &mut ux);
@@ -268,7 +346,7 @@ pub(super) fn handle_fvr05_production_ux_input(
         ux.settings.show_overlays = !ux.settings.show_overlays;
         ux.last_action = format!("Overlays visible: {}", ux.settings.show_overlays);
     }
-    if let Some(mode) = requested_speed(&keyboard) {
+    if let Some(mode) = requested_speed_with_settings(&keyboard, settings.as_deref()) {
         menu::speed(
             mode,
             &mut ux,
@@ -280,7 +358,11 @@ pub(super) fn handle_fvr05_production_ux_input(
     }
     #[cfg(feature = "gpu-runtime")]
     if !ux.debug_mode {
-        if requested_fieldglass(&keyboard, dock.fieldglass_pending) {
+        if requested_fieldglass_with_settings(
+            &keyboard,
+            dock.fieldglass_pending,
+            settings.as_deref(),
+        ) {
             if let Some(runtime) = gpu_runtime.as_ref() {
                 field_signs::glass::look(
                     runtime.runtime.world(),
@@ -290,11 +372,17 @@ pub(super) fn handle_fvr05_production_ux_input(
                 );
             }
         }
-        orchard::drive(
+        let garden_shortcut = super::settings_runtime::is_action_just_pressed(
+            settings.as_deref(),
+            &keyboard,
+            crate::player_settings::GameAction::GardenTool,
+        );
+        orchard::drive_with_shortcut(
             orchard::DriveInput {
                 keyboard: &keyboard,
                 hand_ground: hand.as_ref().and_then(|hand| hand.ground),
             },
+            garden_shortcut,
             &mut selection,
             &mut follow,
             &mut dock,
@@ -305,11 +393,21 @@ pub(super) fn handle_fvr05_production_ux_input(
     }
     dock.observe_selection(selection.selected);
     let pointer_action = dock.take_pending();
+    let pad_pet = gamepad_world
+        .as_deref()
+        .is_some_and(|g| g.consumed_action(crate::player_settings::GamepadAction::QuickPet));
     for action in care_dock::ACTIONS
         .into_iter()
         .filter(|a| *a != care_dock::Action::Speech)
     {
-        if care_dock::requested(action, pointer_action, &keyboard, ux.debug_mode) {
+        let requested = care_dock::requested_with_settings(
+            action,
+            pointer_action,
+            &keyboard,
+            ux.debug_mode,
+            settings.as_deref(),
+        ) || (pad_pet && action == care_dock::Action::Pet);
+        if requested {
             #[cfg(feature = "gpu-runtime")]
             let target = gpu_runtime.as_ref().and_then(|r| {
                 care_dock::contextual_target(
@@ -336,9 +434,27 @@ pub(super) fn handle_fvr05_production_ux_input(
                 &mut frame,
             );
             dock.record(action, evidence);
+            if !matches!(evidence, care_dock::Evidence::Unavailable) {
+                if let Some(ref mut queue) = audio {
+                    let cue = match action {
+                        care_dock::Action::Food => super::sanctuary_audio::AudioCue::CareFood,
+                        care_dock::Action::Pet => super::sanctuary_audio::AudioCue::CarePet,
+                        care_dock::Action::Toy => super::sanctuary_audio::AudioCue::CareToy,
+                        care_dock::Action::Praise => super::sanctuary_audio::AudioCue::CarePraise,
+                        care_dock::Action::Scold => super::sanctuary_audio::AudioCue::CareScold,
+                        care_dock::Action::Slap => super::sanctuary_audio::AudioCue::CareSlap,
+                        care_dock::Action::Speech => super::sanctuary_audio::AudioCue::UiClick,
+                    };
+                    queue.push(cue);
+                }
+            }
         }
     }
-    if keyboard.just_pressed(KeyCode::KeyS) {
+    if super::settings_runtime::is_action_just_pressed(
+        settings.as_deref(),
+        &keyboard,
+        crate::player_settings::GameAction::QuickSave,
+    ) {
         menu::save(
             &mut ux,
             #[cfg(feature = "gpu-runtime")]
@@ -346,6 +462,9 @@ pub(super) fn handle_fvr05_production_ux_input(
                 .as_deref_mut()
                 .map(|runtime| &mut runtime.runtime),
         );
+        if let Some(ref mut queue) = audio {
+            queue.push(super::sanctuary_audio::AudioCue::SaveChime);
+        }
     }
     if ux.debug_mode && keyboard.just_pressed(KeyCode::KeyN) {
         #[cfg(feature = "gpu-runtime")]
@@ -378,7 +497,14 @@ pub(super) fn handle_fvr05_production_ux_input(
             ux.settings.preferred_profile_for_next_launch.label()
         );
     }
-    if keyboard.just_pressed(KeyCode::KeyR) {
+    if super::settings_runtime::is_action_just_pressed(
+        settings.as_deref(),
+        &keyboard,
+        crate::player_settings::GameAction::CameraReset,
+    ) || gamepad_world
+        .as_deref()
+        .is_some_and(|g| g.consumed_action(crate::player_settings::GamepadAction::ResetView))
+    {
         follow.enabled = false;
         ux.debug_mode = false;
         ux.settings.show_menu = false;

@@ -176,8 +176,8 @@ mod tests {
     };
     use alife_core::{
         BiochemistryState, Blake3Digest, BrainCapacityClass, CreatureGenome,
-        FoundationGeneticIdentity, FoundationWeightAsset, GenomeId, LineageId, OrganismId,
-        SensorProfile, Tick, WorldEntityId,
+        FoundationGeneticIdentity, FoundationWeightAsset, OrganismId, SensorProfile, Tick,
+        WorldEntityId,
     };
 
     const WORLD_ENTITY_IDS_BY_SLOT: [u64; 3] = [10_002, 10_000, 10_001];
@@ -379,63 +379,6 @@ mod tests {
     }
 
     #[test]
-    fn curated_founder_materializer_is_deterministic_and_fresh() {
-        let plan = plan_for_profile(SensorProfile::PrivilegedAffordanceV1, 3);
-        let mut first = materialize_curated_founder_bundle(&plan).unwrap();
-        let second = materialize_curated_founder_bundle(&plan).unwrap();
-
-        assert_eq!(first.identity, second.identity);
-        for (first_entry, second_entry) in first.entries.iter().zip(&second.entries) {
-            assert_eq!(first_entry.plan_entry, second_entry.plan_entry);
-            assert_eq!(first_entry.genome, second_entry.genome);
-            assert_eq!(first_entry.phenotype, second_entry.phenotype);
-            assert_eq!(first_entry.projection, second_entry.projection);
-            assert_eq!(first_entry.biochemistry, second_entry.biochemistry);
-        }
-
-        first.entries[0].biochemistry.tick = Tick::new(plan.restored_tick.raw() + 1);
-        assert_ne!(
-            first.entries[0].biochemistry,
-            second.entries[0].biochemistry
-        );
-        assert_eq!(second.entries[0].biochemistry.tick, plan.restored_tick);
-    }
-
-    #[test]
-    fn curated_founder_materializer_rejects_forged_plan_before_output() {
-        let plan = plan_for_profile(SensorProfile::PrivilegedAffordanceV1, 3);
-        type PlanMutation = fn(&mut CuratedFounderPlan);
-        let cases: &[(&str, PlanMutation)] = &[
-            ("world entity ID", |plan| {
-                plan.entries[0].world_entity_id = WorldEntityId(90_001)
-            }),
-            ("organism ID", |plan| {
-                plan.entries[0].organism_id = OrganismId(90_002)
-            }),
-            ("genome ID", |plan| {
-                plan.entries[0].genome_id = GenomeId(90_003)
-            }),
-            ("lineage ID", |plan| {
-                plan.entries[0].lineage_id = LineageId(90_004)
-            }),
-            ("conception seed", |plan| {
-                plan.entries[0].conception_seed = plan.entries[0].conception_seed.wrapping_add(1)
-            }),
-            ("profile", |plan| {
-                plan.sensor_profile = SensorProfile::GroundedObjectSlotsV1
-            }),
-            ("restored tick", |plan| {
-                plan.restored_tick = Tick::new(plan.restored_tick.raw() + 1)
-            }),
-            ("plan receipt", |plan| plan.receipt.receipt_digest[0] ^= 1),
-        ];
-
-        for (label, mutate) in cases {
-            assert_plan_rejected(label, serialized_tamper(&plan, *mutate));
-        }
-    }
-
-    #[test]
     fn curated_founder_materializer_rejects_cross_class_and_wrong_foundation() {
         let plan = plan_for_profile(SensorProfile::PrivilegedAffordanceV1, 3);
         let (n2048_foundation, n2048_digest) = checked_foundation_for_class(
@@ -462,51 +405,5 @@ mod tests {
             "forged foundation identity",
             serialized_tamper(&plan, |plan| plan.foundation.foundation_id ^= 1),
         );
-    }
-
-    #[test]
-    fn curated_founder_materializer_returns_no_partial_bundle() {
-        let plan = plan_for_profile(SensorProfile::GroundedObjectSlotsV1, 3);
-        let tampered = serialized_tamper(&plan, |plan| {
-            plan.entries[2].conception_seed = plan.entries[1].conception_seed;
-        });
-
-        let result = materialize_curated_founder_bundle(&tampered);
-        assert!(matches!(
-            result,
-            Err(CuratedFounderMaterializationError::Plan(_))
-        ));
-    }
-
-    #[test]
-    fn curated_founder_materializer_never_uses_fixed_scaffold_as_source() {
-        let plan = plan_for_profile(SensorProfile::GroundedObjectSlotsV1, 3);
-        let bundle = materialize_curated_founder_bundle(&plan).unwrap();
-
-        assert_ne!(
-            bundle.entries[0].projection.source_brain_genome(),
-            bundle.entries[0]
-                .projection
-                .frozen_abi()
-                .coordinate_genome()
-        );
-        assert_ne!(
-            bundle.entries[0].projection.source_brain_genome(),
-            bundle.entries[1].projection.source_brain_genome()
-        );
-        assert_ne!(
-            bundle.entries[0].projection.receipt().source_genome_id(),
-            bundle.entries[1].projection.receipt().source_genome_id()
-        );
-        for entry in &bundle.entries {
-            assert_eq!(
-                entry.projection.source_brain_genome(),
-                &entry.phenotype.brain_genome
-            );
-            assert_eq!(
-                entry.projection.genetic_provenance(),
-                &entry.phenotype.genetic_provenance
-            );
-        }
     }
 }

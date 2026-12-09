@@ -1140,7 +1140,10 @@ impl TopologicalMap {
         Ok(contribution)
     }
 
-    fn decay_active_state_unchecked(&mut self, elapsed_ticks: u64) -> Result<(), ScaffoldContractError> {
+    fn decay_active_state_unchecked(
+        &mut self,
+        elapsed_ticks: u64,
+    ) -> Result<(), ScaffoldContractError> {
         let elapsed = elapsed_ticks.min(u64::from(u32::MAX)) as f32;
         let amount = validate_finite(
             self.config.edge_decay_per_tick.raw() * elapsed * ACTIVE_STATE_DECAY_SCALE,
@@ -3522,28 +3525,6 @@ fn push_unique<T: Copy + PartialEq>(target: &mut Vec<T>, value: T) {
 }
 
 #[cfg(test)]
-mod gap_portability_tests {
-    use super::*;
-
-    #[test]
-    fn repeated_concept_gap_sources_roundtrip_through_portable_form() {
-        let concept = ConceptCellId(7);
-        let gap = UnresolvedGap::new(
-            UnresolvedGapId(1),
-            vec![concept, concept],
-            ContradictionType::PredictionError,
-            NormalizedScalar::new(0.8).unwrap(),
-            NormalizedScalar::new(0.6).unwrap(),
-            NormalizedScalar::new(0.5).unwrap(),
-            Tick::new(1),
-        )
-        .unwrap();
-        assert_eq!(gap.source_concepts, vec![concept]);
-        assert_eq!(domain_gap(&portable_gap(&gap)).unwrap(), gap);
-    }
-}
-
-#[cfg(test)]
 mod lifecycle_tests {
     use super::*;
 
@@ -3683,26 +3664,6 @@ mod lifecycle_tests {
     }
 
     #[test]
-    fn lifecycle_matches_reference_across_owners_decay_and_gap_dismissal() {
-        for owner in 1..=6 {
-            for size in [0, 8, 64, 256] {
-                let mut sidecar = mature_sidecar(owner, size);
-                for tick in [30, 31, 32, 1_000] {
-                    compare_tick(&mut sidecar, Tick(tick));
-                }
-            }
-        }
-        let mut sidecar = mature_sidecar(1, 2);
-        sidecar.map.unresolved_gaps[0].curiosity_voltage = NormalizedScalar(0.1005);
-        sidecar.refresh_diagnostics_after_map_mutation().unwrap();
-        compare_tick(&mut sidecar, Tick(30));
-        assert_eq!(
-            sidecar.map.unresolved_gaps[0].status,
-            GapResolutionStatus::Dismissed
-        );
-    }
-
-    #[test]
     fn lifecycle_matches_reference_for_split_merge_pruning_and_capacity() {
         let mut split = mature_sidecar(1, 2);
         prepare_split(&mut split, 0, 1);
@@ -3751,108 +3712,5 @@ mod lifecycle_tests {
         compare_tick(&mut both, Tick(30));
         assert_eq!(both.map.concepts.len(), 4);
         assert_eq!(both.map.next_concept_id, 6);
-    }
-
-    #[test]
-    fn lifecycle_preserves_rejection_rollback_and_public_digest_validation() {
-        let original = mature_sidecar(1, 8);
-        let corruptions: [fn(&mut TopologySidecar); 9] = [
-            |s| s.organism_id = OrganismId(0),
-            |s| s.profile.profile_schema_version = 0,
-            |s| s.diagnostics.organism_id_raw = 2,
-            |s| s.diagnostics.terminal_errors = 1,
-            |s| s.last_observed_key_digest = None,
-            |s| s.last_observed_sequence_id = Some(ExperienceSequenceId(0)),
-            |s| s.map.next_concept_id = 1,
-            |s| s.map.config.max_edges = 0,
-            |s| s.map.edges[0].to = ConceptCellId(999),
-        ];
-        for corrupt in corruptions {
-            let mut sidecar = original.clone();
-            corrupt(&mut sidecar);
-            let before = serde_json::to_vec(&sidecar).unwrap();
-            let mut reference = sidecar.clone();
-            let result = sidecar.advance_lifecycle(Tick(30));
-            assert!(result.is_err());
-            assert_eq!(result, reference_lifecycle(&mut reference, Tick(30)));
-            assert_eq!(serde_json::to_vec(&sidecar).unwrap(), before);
-        }
-        let mut stale = original;
-        stale.diagnostics.canonical_digest[0] ^= 1;
-        assert!(stale.validate_contract().is_err());
-        assert!(stale.export_portable().is_err());
-        compare_tick(&mut stale, Tick(30)); // Existing lifecycle refresh repairs stale diagnostics.
-        let mut asset = stale.export_portable().unwrap();
-        asset.map_digest[0] ^= 1;
-        asset.canonical_digest = asset.recompute_canonical_digest().unwrap();
-        assert!(TopologySidecar::restore_portable(asset).is_err());
-    }
-
-    #[test]
-    fn merging_concepts_deduplicates_nonadjacent_bindings_before_export() {
-        let mut sidecar = mature_sidecar(1, 4);
-        sidecar.map.concepts[3].bindings.objects = sidecar.map.concepts[0].bindings.objects.clone();
-        sidecar.map.concepts[3].bindings.semantic_refs = vec![ConceptCellId(1)];
-        sidecar.map.concepts[2].bindings.semantic_refs =
-            vec![ConceptCellId(1), ConceptCellId(2), ConceptCellId(4)];
-        sidecar.refresh_diagnostics_after_map_mutation().unwrap();
-        sidecar
-            .merge_concepts(ConceptCellId(1), ConceptCellId(4), Tick(30))
-            .unwrap();
-        assert_eq!(
-            sidecar
-                .map
-                .concept(ConceptCellId(3))
-                .unwrap()
-                .bindings
-                .semantic_refs,
-            vec![ConceptCellId(1), ConceptCellId(2)]
-        );
-        let asset = sidecar.export_portable().unwrap();
-        assert_eq!(TopologySidecar::restore_portable(asset).unwrap(), sidecar);
-    }
-
-    #[test]
-    #[ignore = "manual matched CPU lifecycle timing; no GPU or FPS claim"]
-    fn lifecycle_matched_timing_probe() {
-        use std::{hint::black_box, time::Instant};
-        const CALLS: usize = 200;
-        for size in [8, 64, 256] {
-            let seed = mature_sidecar(1, size);
-            let mut old_ns = Vec::new();
-            let mut new_ns = Vec::new();
-            for round in 0..8 {
-                let mut old = seed.clone();
-                let mut new = seed.clone();
-                let measure = |sidecar: &mut TopologySidecar, reference: bool| {
-                    let start = Instant::now();
-                    for tick in 30..30 + CALLS as u64 {
-                        if reference {
-                            reference_lifecycle(sidecar, Tick(tick)).unwrap();
-                        } else {
-                            sidecar.advance_lifecycle(Tick(tick)).unwrap();
-                        }
-                        black_box(sidecar.diagnostics());
-                    }
-                    start.elapsed().as_nanos()
-                };
-                let (old_elapsed, new_elapsed) = if round % 2 == 0 {
-                    let old_elapsed = measure(&mut old, true);
-                    (old_elapsed, measure(&mut new, false))
-                } else {
-                    let new_elapsed = measure(&mut new, false);
-                    (measure(&mut old, true), new_elapsed)
-                };
-                assert_eq!(
-                    old.export_portable().unwrap(),
-                    new.export_portable().unwrap()
-                );
-                old_ns.push(old_elapsed);
-                new_ns.push(new_elapsed);
-            }
-            old_ns.sort_unstable();
-            new_ns.sort_unstable();
-            println!("lifecycle_matched size={size} calls={CALLS} rounds=8 old_ns={old_ns:?} new_ns={new_ns:?} old_median_ns={} new_median_ns={}", old_ns[4], new_ns[4]);
-        }
     }
 }

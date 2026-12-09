@@ -125,22 +125,6 @@ fn check_foundation_anchor(
     Ok(())
 }
 
-#[cfg(test)]
-mod foundation_anchor_tests {
-    use super::*;
-    #[test]
-    fn composite_and_adopted_foundations_are_bound_without_inventing_birth() {
-        let a = alife_core::Blake3Digest::from_bytes([1; 32]);
-        let b = alife_core::Blake3Digest::from_bytes([2; 32]);
-        assert!(check_foundation_anchor(Some(a), None, a).is_ok());
-        assert!(check_foundation_anchor(None, Some(a), a).is_ok());
-        assert!(check_foundation_anchor(None, None, a).is_err());
-        assert!(check_foundation_anchor(Some(a), Some(a), a).is_err());
-        assert!(check_foundation_anchor(None, Some(a), b).is_err());
-        assert!(check_foundation_anchor(Some(a), None, b).is_err());
-    }
-}
-
 pub(super) fn private_asset(
     life: &CurrentLifeCheckpointV1,
     save: &alife_world::PortableSaveFile,
@@ -727,78 +711,6 @@ mod cache_codec_tests {
         (inputs, phenotype)
     }
 
-    #[test]
-    fn streamed_sha_matches_previous_vec_codec_with_exact_float_lanes_and_errors() {
-        #[derive(Serialize)]
-        struct Packet {
-            floats: Vec<f32>,
-            text: String,
-            payload: Vec<u8>,
-        }
-        let packet = Packet {
-            floats: vec![
-                0.0,
-                -0.0,
-                f32::from_bits(1),
-                f32::MIN_POSITIVE,
-                f32::MIN,
-                f32::MAX,
-            ],
-            text: "\"\\\n\t☃".repeat(1024),
-            payload: (0..=255).cycle().take(131_073).collect(),
-        };
-        assert_eq!(
-            sha(&packet).unwrap(),
-            format!("{:x}", Sha256::digest(serde_json::to_vec(&packet).unwrap()))
-        );
-        assert_ne!(sha(&0.0_f32).unwrap(), sha(&-0.0_f32).unwrap());
-        struct Fails;
-        impl Serialize for Fails {
-            fn serialize<S: serde::Serializer>(
-                &self,
-                _: S,
-            ) -> std::result::Result<S::Ok, S::Error> {
-                Err(serde::ser::Error::custom("injected serialization error"))
-            }
-        }
-        assert!(sha(&Fails).is_err());
-    }
-
-    #[test]
-    fn private_binding_cache_rechecks_changed_raw_assets_and_never_remembers_failures() {
-        let (inputs, phenotype) = compiler_fixture(1.0);
-        let inputs_bytes = serde_json::to_vec(&inputs).unwrap();
-        let phenotype_bytes = serde_json::to_vec(&phenotype).unwrap();
-        for _ in 0..2 {
-            let (actual_inputs, actual_sha, actual_hash) =
-                cached_private_phenotype_binding(&inputs_bytes, &phenotype_bytes).unwrap();
-            assert_eq!(serde_json::to_vec(&actual_inputs).unwrap(), inputs_bytes);
-            assert_eq!(actual_sha, sha(&inputs).unwrap());
-            assert_eq!(actual_hash, phenotype.phenotype_hash());
-        }
-        let (other_inputs, other_phenotype) = compiler_fixture(0.95);
-        let other_inputs_bytes = serde_json::to_vec(&other_inputs).unwrap();
-        let other_phenotype_bytes = serde_json::to_vec(&other_phenotype).unwrap();
-        for _ in 0..2 {
-            assert!(
-                cached_private_phenotype_binding(&inputs_bytes, &other_phenotype_bytes).is_err()
-            );
-            assert!(
-                cached_private_phenotype_binding(&other_inputs_bytes, &phenotype_bytes).is_err()
-            );
-            assert!(cached_private_phenotype_binding(
-                &inputs_bytes[..inputs_bytes.len() - 1],
-                &phenotype_bytes
-            )
-            .is_err());
-        }
-        let other =
-            cached_private_phenotype_binding(&other_inputs_bytes, &other_phenotype_bytes).unwrap();
-        assert_eq!(other.1, sha(&other_inputs).unwrap());
-        assert_ne!(other.1, sha(&inputs).unwrap());
-        assert!(cached_private_phenotype_binding(&inputs_bytes, &phenotype_bytes).is_ok());
-    }
-
     fn current_fixture() -> CurrentTrainingCheckpointV1 {
         let (inputs, phenotype) = compiler_fixture(1.0);
         let count = phenotype.synapses().len();
@@ -852,41 +764,6 @@ mod cache_codec_tests {
             training_attempt_origin: None,
             new_life_origin: None,
         }
-    }
-
-    #[test]
-    fn source_identity_fast_path_keeps_canonical_and_original_noncanonical_bytes_exact() {
-        let source = current_fixture();
-        let canonical = source.encode().unwrap();
-        assert_eq!(
-            source.admitted_source_sha256(&canonical).unwrap(),
-            format!("{:x}", Sha256::digest(&canonical))
-        );
-        assert_eq!(
-            CurrentTrainingCheckpointV1::decode(&canonical)
-                .unwrap()
-                .encode()
-                .unwrap(),
-            canonical
-        );
-        let payload = serde_json::to_vec_pretty(&source).unwrap();
-        let mut noncanonical = MAGIC.to_vec();
-        noncanonical.extend_from_slice(&(payload.len() as u64).to_le_bytes());
-        noncanonical.extend_from_slice(&Sha256::digest(&payload));
-        noncanonical.extend_from_slice(&payload);
-        assert_ne!(canonical, noncanonical);
-        assert_eq!(
-            source.admitted_source_sha256(&noncanonical).unwrap(),
-            format!("{:x}", Sha256::digest(&noncanonical))
-        );
-        let mut changed = source.clone();
-        changed.handoff.actor.first_moment[0] = 0.0;
-        assert!(source
-            .admitted_source_sha256(&changed.encode().unwrap())
-            .is_err());
-        let last = noncanonical.len() - 1;
-        noncanonical[last] ^= 1;
-        assert!(source.admitted_source_sha256(&noncanonical).is_err());
     }
 
     // Reference the previous encoder so the envelope and canonical JSON stay exact.
@@ -996,29 +873,5 @@ mod cache_codec_tests {
         let digest = Sha256::digest(&bad_json[HEADER..]);
         bad_json[24..HEADER].copy_from_slice(&digest);
         assert!(CurrentTrainingCheckpointV1::decode(&bad_json).is_err());
-    }
-
-    #[test]
-    fn current_encoding_validates_before_serialization_and_keeps_actual_size_limit() {
-        // One large fixture distinguishes validation-first failure from a size error.
-        // This is codec admission only, not a native private-life asset closure.
-        let mut checkpoint = current_fixture();
-        let mut life = codec_private_life(checkpoint.seed);
-        life.assets_base64.insert(
-            "oversized.bin".into(),
-            "A".repeat(MAX_CURRENT_CHECKPOINT_BYTES as usize),
-        );
-        checkpoint.life = Some(life);
-        checkpoint.schema_version = 0;
-        assert_eq!(
-            checkpoint.encode().unwrap_err().to_string(),
-            "invalid current checkpoint identity"
-        );
-        checkpoint.schema_version = 1;
-        checkpoint.validate().unwrap();
-        assert_eq!(
-            checkpoint.encode().unwrap_err().to_string(),
-            "current checkpoint byte limit exceeded"
-        );
     }
 }

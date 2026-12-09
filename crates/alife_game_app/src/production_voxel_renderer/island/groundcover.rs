@@ -209,14 +209,8 @@ mod tests {
             Mesh::ATTRIBUTE_POSITION,
             vec![[0.0, 0.0, 0.0], [0.1, 0.0, 0.0], [0.05, height, 0.0]],
         );
-        mesh.insert_attribute(
-            Mesh::ATTRIBUTE_NORMAL,
-            vec![[0.0, 1.0, 0.0]; 3],
-        );
-        mesh.insert_attribute(
-            Mesh::ATTRIBUTE_COLOR,
-            vec![[0.2, 0.5, 0.1, 1.0]; 3],
-        );
+        mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0, 1.0, 0.0]; 3]);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, vec![[0.2, 0.5, 0.1, 1.0]; 3]);
         mesh.insert_indices(Indices::U16(vec![0, 1, 2]));
         mesh
     }
@@ -230,14 +224,8 @@ mod tests {
         let fern_l1 = meshes.add(blade_mesh(0.50));
 
         let mut sources = BTreeMap::new();
-        sources.insert(
-            "Grass".to_string(),
-            [grass_l0, grass_l1.clone(), grass_l1],
-        );
-        sources.insert(
-            "Fern".to_string(),
-            [fern_l0, fern_l1.clone(), fern_l1],
-        );
+        sources.insert("Grass".to_string(), [grass_l0, grass_l1.clone(), grass_l1]);
+        sources.insert("Fern".to_string(), [fern_l0, fern_l1.clone(), fern_l1]);
 
         let placements = vec![
             GroundcoverPlacement {

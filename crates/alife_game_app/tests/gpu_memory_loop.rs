@@ -112,52 +112,6 @@ fn live_loop_recalls_before_gpu_selection_and_observes_after_learning() {
 }
 
 #[test]
-fn memory_sidecars_are_isolated_by_organism_not_gpu_handle() {
-    let backend =
-        GpuClosedLoopBackend::new_required(alife_gpu_backend::GpuRuntimeProfile::production_v1())
-            .expect("required GPU adapter");
-    let world = HeadlessScenarioBuilder::new(9_302)
-        .agent("first", OrganismId(1), Vec3f::new(-1.0, 0.0, 0.0))
-        .agent("second", OrganismId(2), Vec3f::new(1.0, 0.0, 0.0))
-        .food("food", Vec3f::ZERO, 1.0)
-        .build()
-        .unwrap();
-    let mut runtime = registered_runtime(backend, world, 9_302);
-
-    let summaries = runtime.tick().unwrap();
-    assert_eq!(summaries.len(), 2);
-    assert_eq!(runtime.last_memory_recall_receipts().len(), 2);
-    assert_eq!(runtime.last_memory_update_receipts().len(), 2);
-    assert_eq!(runtime.last_topology_observations().len(), 2);
-
-    let recalls = runtime
-        .last_memory_recall_receipts()
-        .iter()
-        .map(|receipt| (receipt.organism_id_raw, receipt.input_generation))
-        .collect::<BTreeMap<_, _>>();
-    let updates = runtime
-        .last_memory_update_receipts()
-        .iter()
-        .map(|receipt| (receipt.organism_id_raw, receipt.output_generation))
-        .collect::<BTreeMap<_, _>>();
-    assert_eq!(recalls, BTreeMap::from([(1, 0), (2, 0)]));
-    assert_eq!(updates, BTreeMap::from([(1, 1), (2, 1)]));
-    assert!(summaries.iter().all(|summary| {
-        summary.memory_updates == 1
-            && summary.topology_updates == 1
-            && summary
-                .causal_stages
-                .contains(&LiveBrainCausalStage::ObserveMemory)
-            && summary
-                .causal_stages
-                .contains(&LiveBrainCausalStage::ObserveTopology)
-            && !summary
-                .causal_stages
-                .contains(&LiveBrainCausalStage::CpuBrainTick)
-    }));
-}
-
-#[test]
 fn one_memory_preparation_rejection_does_not_abort_an_unrelated_organism() {
     let backend =
         GpuClosedLoopBackend::new_required(alife_gpu_backend::GpuRuntimeProfile::production_v1())

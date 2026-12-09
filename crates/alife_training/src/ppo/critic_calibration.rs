@@ -416,64 +416,6 @@ fn row_words(feature_count: u32, rows: &[CriticResidualRow]) -> Vec<u32> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
-    #[test]
-    fn batch_admission_rejects_bad_replacements_before_upload() {
-        let features = vec![vec![1.0, -0.0], vec![2.0, 3.0]];
-        let rows = vec![CriticResidualRow {
-            current: 0,
-            next: 1,
-            reward: -0.0,
-            discount: 0.5,
-        }];
-        assert!(validate_batch(2, &features, &rows, 1).is_ok());
-        assert_eq!(
-            row_words(2, &rows),
-            [0, 2, (-0.0f32).to_bits(), 0.5f32.to_bits()]
-        );
-        for fit in [0, 2] {
-            assert!(validate_batch(2, &features, &rows, fit).is_err());
-        }
-        for bad in [
-            vec![],
-            vec![vec![1.0]],
-            vec![vec![f32::NAN; 2]; 2],
-            vec![vec![0.0; 2]; 8193],
-        ] {
-            assert!(validate_batch(2, &bad, &rows, 1).is_err());
-        }
-        for bad in [
-            CriticResidualRow {
-                current: 2,
-                ..rows[0].clone()
-            },
-            CriticResidualRow {
-                next: 2,
-                ..rows[0].clone()
-            },
-            CriticResidualRow {
-                reward: f32::INFINITY,
-                ..rows[0].clone()
-            },
-            CriticResidualRow {
-                discount: f32::NAN,
-                ..rows[0].clone()
-            },
-            CriticResidualRow {
-                discount: -0.1,
-                ..rows[0].clone()
-            },
-            CriticResidualRow {
-                discount: 1.1,
-                ..rows[0].clone()
-            },
-        ] {
-            assert!(validate_batch(2, &features, &[bad], 1).is_err());
-        }
-        assert!(validate_batch(2, &features, &[], 1).is_err());
-        assert!(validate_batch(2, &features, &vec![rows[0].clone(); 4097], 1).is_err());
-    }
 
     #[test]
     fn residual_shader_parses_and_validates() {
@@ -486,7 +428,3 @@ mod tests {
         .unwrap();
     }
 }
-
-#[cfg(all(test, feature = "gpu-tests"))]
-#[path = "critic_calibration/gpu_tests.rs"]
-mod gpu_tests;

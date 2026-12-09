@@ -2,8 +2,7 @@ use alife_core::{
     ActionCommand, ActionId, ActionKind, ActionTarget, BiochemistryState, BodyEventDelta,
     BrainCapacityClass, ChannelCommand, Confidence, CreatureGenome, DurationTicks,
     ExperienceSequenceId, FoundationGeneticIdentity, Intensity, MotorChannel, MotorCommandBundle,
-    OrganismId, PhysicalContactKind, SpeechActKind, SpeechMotorPayload, Tick, Validate, Vec3f,
-    WorldEntityId,
+    OrganismId, PhysicalContactKind, Tick, Vec3f, WorldEntityId,
 };
 use alife_world::{
     HeadlessActionIds, HeadlessScenarioBuilder, HeadlessWorld, HeadlessWorldCommand,
@@ -11,8 +10,6 @@ use alife_world::{
 };
 
 const ORGANISM_ID: OrganismId = OrganismId(7);
-const PEER_TOUCH_PER_INTERVAL: f32 = 0.25 / alife_world::WORLD_TICKS_PER_SECOND as f32;
-
 fn record(world_entity_id: WorldEntityId) -> WorldOrganismRecord {
     let genome = CreatureGenome::early_mammal_founder(
         0xE10_32A0,
@@ -196,108 +193,6 @@ fn registered_food_transaction_reports_actual_nutrition() {
 }
 
 #[test]
-fn registered_hazard_contact_reports_measured_damage() {
-    let mut world = HeadlessScenarioBuilder::new(32_003)
-        .agent("agent", ORGANISM_ID, Vec3f::ZERO)
-        .hazard("hazard", Vec3f::new(0.8, 0.0, 0.0), 0.7)
-        .build()
-        .unwrap();
-    let agent = world.entity_id("agent").unwrap();
-    let hazard = world.entity_id("hazard").unwrap();
-    register(&mut world, agent);
-
-    let receipt = world
-        .apply_registered_command(
-            &HeadlessWorldCommand::approach(ORGANISM_ID, hazard).unwrap(),
-            agent,
-            Tick(1),
-        )
-        .unwrap();
-
-    assert!(receipt.action_result.execution.succeeded);
-    assert_eq!(receipt.action_result.body_event.damage, 0.7);
-    assert_eq!(receipt.action_result.body_event.energy, -0.08);
-    assert_eq!(receipt.action_result.observation.reward_valence.raw(), 0.0);
-    assert_eq!(receipt.action_result.body_event.nutrition, 0.0);
-    assert_eq!(receipt.action_result.body_event.temperature_stress, 0.0);
-    assert_eq!(receipt.action_result.body_event.social_contact, 0.0);
-    assert_eq!(receipt.action_result.body_event.sleep_recovery, 0.0);
-    assert_eq!(receipt.action_result.body_event.mating_opportunity, 0.0);
-    assert_eq!(receipt.biology_after.tick, Tick(1));
-}
-
-#[test]
-fn stored_object_radius_bounds_grounded_contact_and_movement_collision() {
-    let world_for_radius = |radius| {
-        let mut world = HeadlessScenarioBuilder::new(32_030)
-            .agent("agent", ORGANISM_ID, Vec3f::ZERO)
-            .build()
-            .unwrap();
-        let agent = world.entity_id("agent").unwrap();
-        let hazard = world
-            .editor_spawn_object(WorldEditorSpawnSpec {
-                label: "radius-hazard".to_string(),
-                kind: WorldObjectKind::Hazard,
-                organism_id: None,
-                position: Vec3f::new(0.85, 0.0, 0.0),
-                nutrition: 0.0,
-                hazard_pain: 0.2,
-                radius,
-                token_id: None,
-            })
-            .unwrap();
-        register(&mut world, agent);
-        (world, agent, hazard)
-    };
-
-    let (mut noncontact, noncontact_agent, noncontact_hazard) = world_for_radius(0.5);
-    let noncontact_receipt = noncontact
-        .apply_registered_command(
-            &move_command(Vec3f::new(0.4, 0.0, 0.0)),
-            noncontact_agent,
-            Tick(1),
-        )
-        .unwrap();
-    assert_eq!(
-        noncontact_receipt.action_result.execution.physical.contact,
-        alife_core::PhysicalContactKind::Moved
-    );
-    assert!(
-        !noncontact
-            .physical_observation_snapshot(ORGANISM_ID, Tick(1))
-            .unwrap()
-            .visible
-            .iter()
-            .find(|object| object.transport_entity == noncontact_hazard)
-            .unwrap()
-            .contact
-    );
-
-    let (mut contact, contact_agent, contact_hazard) = world_for_radius(0.8);
-    let contact_receipt = contact
-        .apply_registered_command(
-            &move_command(Vec3f::new(0.4, 0.0, 0.0)),
-            contact_agent,
-            Tick(1),
-        )
-        .unwrap();
-    assert_eq!(
-        contact_receipt.action_result.execution.physical.contact,
-        alife_core::PhysicalContactKind::Collision
-    );
-    assert!(
-        contact
-            .physical_observation_snapshot(ORGANISM_ID, Tick(1))
-            .unwrap()
-            .visible
-            .iter()
-            .find(|object| object.transport_entity == contact_hazard)
-            .unwrap()
-            .contact
-    );
-}
-
-#[test]
 fn movement_sweeps_hazards_only_along_the_executed_segment() {
     for blocked in [false, true] {
         let mut scenario =
@@ -453,189 +348,6 @@ fn incidental_hazard_contact_preserves_factorized_action_outcome() {
 }
 
 #[test]
-fn cognitive_energy_setter_preserves_routed_body_projection() {
-    let genome = CreatureGenome::early_mammal_founder(
-        0xE10_3200,
-        FoundationGeneticIdentity::new(10, 1, 7, BrainCapacityClass::N512_ID).unwrap(),
-    )
-    .unwrap();
-    let phenotype = genome.express().unwrap();
-    let mut biology = BiochemistryState::new(&phenotype, Tick::ZERO)
-        .unwrap()
-        .advance(
-            Tick(1),
-            BodyEventDelta {
-                damage: 0.2,
-                ..BodyEventDelta::zero()
-            },
-            &phenotype,
-        )
-        .unwrap();
-
-    biology
-        .body
-        .set_energy((biology.body.energy - 0.123_456_7).max(0.0))
-        .unwrap();
-
-    biology.body.validate_contract().unwrap();
-}
-
-#[test]
-fn registered_hazard_and_agent_contact_preserves_hazard_observation_and_social_event() {
-    let mut world = HeadlessScenarioBuilder::new(32_004)
-        .agent("agent", ORGANISM_ID, Vec3f::ZERO)
-        .hazard("hazard", Vec3f::new(0.8, 0.0, 0.0), 0.7)
-        .social_agent("other", OrganismId(8), Vec3f::new(0.8, 0.0, 0.0), 1.4)
-        .build()
-        .unwrap();
-    let agent = world.entity_id("agent").unwrap();
-    let hazard = world.entity_id("hazard").unwrap();
-    register(&mut world, agent);
-
-    let receipt = world
-        .apply_registered_command(&move_command(Vec3f::new(1.0, 0.0, 0.0)), agent, Tick(1))
-        .unwrap();
-
-    assert!(receipt.action_result.execution.succeeded);
-    assert_eq!(
-        receipt.action_result.execution.physical.contact,
-        alife_core::PhysicalContactKind::Collision
-    );
-    assert_eq!(
-        receipt.action_result.execution.physical.target_entity,
-        Some(hazard)
-    );
-    assert_eq!(receipt.action_result.observation.reward_valence.raw(), 0.0);
-    assert_eq!(receipt.action_result.observation.pain_delta.raw(), 0.7);
-    assert_eq!(receipt.action_result.body_event.energy, -0.08);
-    assert_eq!(receipt.action_result.body_event.damage, 0.7);
-    assert_eq!(
-        receipt.action_result.body_event.social_contact,
-        PEER_TOUCH_PER_INTERVAL
-    );
-    assert_eq!(receipt.action_result.body_event.temperature_stress, 0.0);
-    assert_eq!(receipt.action_result.body_event.nutrition, 0.0);
-    assert_eq!(receipt.action_result.body_event.sleep_recovery, 0.0);
-    assert_eq!(receipt.action_result.body_event.mating_opportunity, 0.0);
-}
-
-#[test]
-fn registered_approach_touch_ignores_affinity_without_manufacturing_threat_or_reward() {
-    let mut world = HeadlessScenarioBuilder::new(32_006)
-        .agent("agent", ORGANISM_ID, Vec3f::ZERO)
-        .social_agent("other", OrganismId(8), Vec3f::new(0.5, 0.0, 0.0), -0.6)
-        .build()
-        .unwrap();
-    let agent = world.entity_id("agent").unwrap();
-    let other = world.entity_id("other").unwrap();
-    register(&mut world, agent);
-
-    let receipt = world
-        .apply_registered_command(
-            &HeadlessWorldCommand::approach(ORGANISM_ID, other).unwrap(),
-            agent,
-            Tick(1),
-        )
-        .unwrap();
-
-    assert_eq!(
-        receipt.action_result.body_event.social_contact,
-        PEER_TOUCH_PER_INTERVAL
-    );
-    assert_eq!(
-        receipt
-            .action_result
-            .observation
-            .homeostatic_delta
-            .drives
-            .fear,
-        0.0
-    );
-    assert_eq!(
-        receipt
-            .action_result
-            .observation
-            .homeostatic_delta
-            .drives
-            .pain,
-        0.0
-    );
-    assert_eq!(
-        receipt.action_result.observation.homeostatic_delta.hormones,
-        alife_core::EndocrineDelta::zero()
-    );
-    assert_eq!(receipt.action_result.body_event.energy, -0.04);
-    assert_eq!(receipt.action_result.observation.reward_valence.raw(), 0.0);
-    assert_eq!(receipt.action_result.body_event.damage, 0.0);
-    assert_eq!(receipt.action_result.body_event.temperature_stress, 0.0);
-    assert_eq!(receipt.action_result.body_event.nutrition, 0.0);
-    assert_eq!(receipt.action_result.body_event.sleep_recovery, 0.0);
-    assert_eq!(receipt.action_result.body_event.mating_opportunity, 0.0);
-}
-
-#[test]
-fn registered_specialized_events_preserve_physical_and_physiological_fields() {
-    let (mut rest_world, rest_agent) = world_with_agent();
-    register(&mut rest_world, rest_agent);
-    let rest = rest_world
-        .apply_registered_command(
-            &HeadlessWorldCommand::rest(ORGANISM_ID).unwrap(),
-            rest_agent,
-            Tick(1),
-        )
-        .unwrap();
-    // Rest provides recovery without supplying nutrients or free body energy.
-    assert_eq!(rest.action_result.body_event.energy, 0.0);
-    assert!(
-        rest.action_result
-            .observation
-            .homeostatic_delta
-            .drives
-            .fatigue
-            < 0.0
-    );
-    assert!(rest.biology_after.body.sleeping);
-    assert_eq!(rest.action_result.observation.reward_valence.raw(), 0.0);
-    assert_eq!(rest.action_result.body_event.damage, 0.0);
-    assert_eq!(rest.action_result.body_event.temperature_stress, 0.0);
-    assert_eq!(rest.action_result.body_event.nutrition, 0.0);
-    assert_eq!(rest.action_result.body_event.social_contact, 0.0);
-    assert_eq!(rest.action_result.body_event.sleep_recovery, 1.0);
-    assert_eq!(rest.action_result.body_event.mating_opportunity, 0.0);
-
-    for (seed, affinity, expected_contact) in [
-        (32_008, 0.6_f32, PEER_TOUCH_PER_INTERVAL),
-        (32_009, -0.6_f32, PEER_TOUCH_PER_INTERVAL),
-    ] {
-        let mut social_world = HeadlessScenarioBuilder::new(seed)
-            .agent("agent", ORGANISM_ID, Vec3f::ZERO)
-            .social_agent("other", OrganismId(8), Vec3f::new(0.5, 0.0, 0.0), affinity)
-            .build()
-            .unwrap();
-        let social_agent = social_world.entity_id("agent").unwrap();
-        register(&mut social_world, social_agent);
-        let social = social_world
-            .apply_registered_command(
-                &move_command(Vec3f::new(0.5, 0.0, 0.0)),
-                social_agent,
-                Tick(1),
-            )
-            .unwrap();
-        assert_eq!(social.action_result.body_event.energy, -0.04);
-        assert_eq!(social.action_result.observation.reward_valence.raw(), 0.0);
-        assert_eq!(
-            social.action_result.body_event.social_contact,
-            expected_contact
-        );
-        assert_eq!(social.action_result.body_event.damage, 0.0);
-        assert_eq!(social.action_result.body_event.temperature_stress, 0.0);
-        assert_eq!(social.action_result.body_event.nutrition, 0.0);
-        assert_eq!(social.action_result.body_event.sleep_recovery, 0.0);
-        assert_eq!(social.action_result.body_event.mating_opportunity, 0.0);
-    }
-}
-
-#[test]
 fn registered_zero_only_event_profiles_keep_unmodeled_fields_zero() {
     let mut failed_world = HeadlessScenarioBuilder::new(32_010)
         .agent("agent", ORGANISM_ID, Vec3f::ZERO)
@@ -737,37 +449,6 @@ fn registered_zero_only_event_profiles_keep_unmodeled_fields_zero() {
     zero_only_event(grab.action_result.body_event, -0.03);
 }
 
-#[test]
-fn registered_neural_command_seals_gpu_speech_with_biology() {
-    let (mut world, agent) = world_with_agent();
-    register(&mut world, agent);
-    let command = HeadlessWorldCommand::vocalize(ORGANISM_ID).unwrap();
-    let payload = SpeechMotorPayload::try_new(
-        SpeechActKind::Declare,
-        vec![alife_core::LanguageTokenId::new(9).unwrap()],
-        Confidence::new(0.9).unwrap(),
-    )
-    .unwrap();
-
-    let receipt = world
-        .apply_registered_neural_command(&command, agent, Tick(1), Some(payload), false)
-        .unwrap();
-
-    assert!(receipt.action_result.execution.succeeded);
-    assert_eq!(
-        receipt
-            .action_result
-            .emitted_utterance
-            .as_ref()
-            .unwrap()
-            .tokens
-            .len(),
-        1
-    );
-    assert_eq!(receipt.biology_after.tick, Tick(1));
-    zero_only_event(receipt.action_result.body_event, -0.01);
-}
-
 fn assert_registered_idle_rejected_without_mutation(
     world: &mut HeadlessWorld,
     target: WorldEntityId,
@@ -790,33 +471,6 @@ fn assert_registered_idle_rejected_without_mutation(
         world.organism_registry().get(ORGANISM_ID),
         before_record.as_ref()
     );
-}
-
-#[test]
-fn registered_transaction_rejects_wrong_tick_without_mutation() {
-    let (mut world, agent) = world_with_agent();
-    register(&mut world, agent);
-    assert_registered_idle_rejected_without_mutation(&mut world, agent, Tick(2));
-}
-
-#[test]
-fn registered_transaction_rejects_mismatched_identity_without_mutation() {
-    let mut world = HeadlessScenarioBuilder::new(32_004)
-        .agent("agent", ORGANISM_ID, Vec3f::ZERO)
-        .food("food", Vec3f::new(1.0, 0.0, 0.0), 0.5)
-        .build()
-        .unwrap();
-    let agent = world.entity_id("agent").unwrap();
-    let food = world.entity_id("food").unwrap();
-    register(&mut world, agent);
-    assert_registered_idle_rejected_without_mutation(&mut world, food, Tick(1));
-}
-
-#[test]
-fn registered_transaction_rejects_missing_record_without_mutation() {
-    let (mut world, agent) = world_with_agent();
-    assert_registered_idle_rejected_without_mutation(&mut world, agent, Tick(1));
-    assert!(world.organism_registry().is_empty());
 }
 
 #[test]

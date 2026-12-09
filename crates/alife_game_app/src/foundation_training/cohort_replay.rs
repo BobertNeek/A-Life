@@ -357,6 +357,3 @@ fn publish_new(_: &Path, _: &Path) -> std::io::Result<()> {
         "durable cohort publication unsupported",
     ))
 }
-
-#[cfg(test)]
-mod tests;

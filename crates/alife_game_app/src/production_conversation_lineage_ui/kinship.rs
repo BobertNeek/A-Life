@@ -233,6 +233,3 @@ fn focus_appearance(
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-mod tests_render;

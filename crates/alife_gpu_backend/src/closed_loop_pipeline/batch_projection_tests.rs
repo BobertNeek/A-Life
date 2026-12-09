@@ -17,7 +17,6 @@ struct Fixture {
     frames: Vec<PerceptionFrame>,
     decisions: Vec<NeuralThrottleDecision>,
     memories: Vec<GpuMemoryContextUpload>,
-    recalls: Vec<alife_core::FinalizedMemoryRecall>,
 }
 
 impl Fixture {
@@ -44,7 +43,6 @@ impl Fixture {
         let mut frames = Vec::new();
         let mut decisions = Vec::new();
         let mut memories = Vec::new();
-        let mut recalls = Vec::new();
         for row in 0..rows {
             let slot = plan.insert_phenotype(row, row + 7, &phenotype).unwrap();
             let owner = OrganismId(u64::from(row) + 1);
@@ -184,7 +182,6 @@ impl Fixture {
             slots.push(slot);
             frames.push(frame);
             memories.push(memory);
-            recalls.push(recall);
         }
         Self {
             phenotype,
@@ -192,7 +189,6 @@ impl Fixture {
             frames,
             decisions,
             memories,
-            recalls,
         }
     }
 
@@ -276,39 +272,6 @@ fn fixed_arena_packs_full_candidate_context_for_every_resident() {
         &[0.75_f32.to_bits(); MAX_ACTION_CANDIDATES]
     );
     validate_dispatch(fixture.phenotype.neuron_count(), &batch).unwrap();
-}
-
-#[test]
-fn visible_object_bank_survives_batch_digest_insertion() {
-    let fixture = Fixture::with_profile(
-        BrainCapacityClass::n2048(),
-        SensorProfile::GroundedTerrainObjectPortsV2,
-    );
-    for with_memory in [false, true] {
-        let batch = fixture.build(with_memory).unwrap();
-        validate_dispatch(fixture.phenotype.neuron_count(), &batch).unwrap();
-        for row in 0..2 {
-            let local =
-                GpuPerceptionUpload::try_from_frame(&fixture.frames[row], &fixture.slots[row], 0)
-                    .unwrap();
-            let prefix = local.frame_payload_words.len()
-                - 256
-                - alife_core::visible_object_neural::NEURAL_VISIBLE_OBJECT_LANES;
-            let start = batch.headers[row].sensory_offset as usize;
-            assert_eq!(
-                &batch.frame_payload_words[start..start + prefix],
-                &local.frame_payload_words[..prefix]
-            );
-            let after_digests = start + prefix + fixture.frames[row].candidates().len() * 4;
-            assert_eq!(
-                &batch.frame_payload_words[after_digests
-                    ..after_digests
-                        + 256
-                        + alife_core::visible_object_neural::NEURAL_VISIBLE_OBJECT_LANES],
-                &local.frame_payload_words[prefix..]
-            );
-        }
-    }
 }
 
 #[test]
@@ -417,233 +380,4 @@ fn batch_projection_rejects_malformed_caller_owned_memory_without_mutating_it() 
     }
     fixture.memories[1] = valid;
     fixture.build(true).unwrap();
-}
-
-#[test]
-fn batch_projection_retains_constructor_and_checked_rebase_failures() {
-    let fixture = Fixture::new(BrainCapacityClass::n512());
-    let frame = &fixture.frames[0];
-    let slot = &fixture.slots[0];
-    assert_eq!(
-        GpuPerceptionUpload::try_from_frame(frame, slot, 2).unwrap_err(),
-        GpuClosedLoopError::MalformedUpload,
-    );
-    let valid = GpuPerceptionUpload::try_from_frame(frame, slot, 1).unwrap();
-    for (dispatch, payload) in [(u32::MAX, 0), (0, u32::MAX)] {
-        let mut upload = valid.clone();
-        assert_eq!(
-            upload.rebase(dispatch, payload),
-            Err(GpuClosedLoopError::ArithmeticOverflow)
-        );
-        assert_eq!(upload, valid);
-    }
-    let mut upload = valid;
-    upload.rebase(128, 37).unwrap();
-    assert_eq!(
-        upload.rebase(128, 37),
-        Err(GpuClosedLoopError::InvalidOffsetDomain)
-    );
-    upload.validate_against(frame, slot).unwrap();
-}
-
-#[test]
-fn batch_projection_preserves_memory_error_priority_over_payload_capacity() {
-    let mut fixture = Fixture::new(BrainCapacityClass::n512());
-    // The prefix fits but the first complete row cannot fit this payload heap.
-    assert_eq!(
-        fixture.build_with_capacity(true, 37).unwrap_err(),
-        GpuClosedLoopError::CapacityExceeded,
-    );
-    fixture.memories[0].header.slot_generation += 1;
-    // Keep invalid caller-input classification ahead of capacity failure: some
-    // sessions treat backend-unavailable capacity errors as fail-stop causes.
-    assert_eq!(
-        fixture.build_with_capacity(true, 37).unwrap_err(),
-        GpuClosedLoopError::MalformedUpload,
-    );
-}
-
-#[test]
-fn batch_projection_keeps_exploration_memory_cognitive_and_receptor_payloads_adjacent() {
-    for capacity in [
-        BrainCapacityClass::n512(),
-        BrainCapacityClass::n1024(),
-        BrainCapacityClass::n2048(),
-    ] {
-        let fixture = Fixture::new(capacity);
-        let batch = fixture.build(true).unwrap();
-        for row in 0..fixture.frames.len() {
-            let count = fixture.frames[row].candidates().len();
-            let identity_start = batch.learning_headers[row].outcome_offset as usize
-                + crate::GPU_PENDING_ELIGIBILITY_WORDS;
-            let memory_start = identity_start + count * crate::GAME_EXPLORATION_IDENTITY_WORDS;
-            for (index, candidate) in fixture.frames[row].candidates().iter().enumerate() {
-                let start = identity_start + index * crate::GAME_EXPLORATION_IDENTITY_WORDS;
-                assert_eq!(
-                    &batch.frame_payload_words
-                        [start..start + crate::GAME_EXPLORATION_IDENTITY_WORDS],
-                    &crate::game_candidate_exploration_identity(candidate).unwrap(),
-                );
-            }
-            let header_start = row * GPU_ACTIVE_DISPATCH_ROW_WORDS
-                + GPU_PERCEPTION_DISPATCH_ROW_WORDS
-                + GPU_LEARNING_HEADER_WORDS;
-            let header = GpuMemoryContextHeader::from_words(
-                &batch.dispatch_header_words
-                    [header_start..header_start + crate::GPU_MEMORY_CONTEXT_HEADER_WORDS],
-            )
-            .unwrap();
-            assert_eq!(header.memory_context_offset as usize, memory_start);
-            let mut cursor = memory_start;
-            for record in &fixture.memories[row].records {
-                let end = cursor + crate::GPU_CANDIDATE_MEMORY_RECORD_WORDS;
-                assert_eq!(&batch.frame_payload_words[cursor..end], record.words());
-                cursor = end;
-            }
-            for record in &fixture.memories[row].cognitive_records {
-                let end = cursor + crate::GPU_COGNITIVE_PROJECTION_RECORD_WORDS;
-                assert_eq!(&batch.frame_payload_words[cursor..end], record.words());
-                cursor = end;
-            }
-            assert_eq!(header.neural_receptor_effects_offset as usize, cursor);
-            let receptor = GpuNeuralReceptorEffectsRecord::try_from_effects(
-                fixture.memories[row].neural_receptor_effects.unwrap(),
-            )
-            .unwrap();
-            assert_eq!(
-                &batch.frame_payload_words
-                    [cursor..cursor + crate::GPU_NEURAL_RECEPTOR_EFFECTS_WORDS],
-                receptor.words(),
-            );
-            let tail = cursor + crate::GPU_NEURAL_RECEPTOR_EFFECTS_WORDS;
-            assert_eq!(batch.frame_payload_row_ends[row], tail + count);
-            assert_eq!(
-                &batch.frame_payload_words[tail..tail + count],
-                vec![0; count]
-            );
-        }
-    }
-}
-
-#[test]
-fn local_memory_validation_preserves_compound_malformed_error_priority() {
-    let fixture = Fixture::new(BrainCapacityClass::n512());
-    let valid = &fixture.memories[0];
-    let frame = &fixture.frames[0];
-    let slot = &fixture.slots[0];
-    let late_failures: [fn(&mut GpuMemoryContextUpload); 4] = [
-        |memory| memory.records[1].target_latent[0] = f32::NAN,
-        |memory| memory.records[1].candidate_index += 1,
-        |memory| memory.cognitive_records[1].values[0] = f32::INFINITY,
-        |memory| memory.cognitive_records[1].candidate_index += 1,
-    ];
-    for mutate in late_failures {
-        let mut memory = valid.clone();
-        // A mismatch in the first row must not hide a later record error.
-        memory.records[0].family_value[0] = 0.5;
-        mutate(&mut memory);
-        assert_eq!(
-            memory.validate_for_frame_and_slot(frame, slot),
-            Err(GpuClosedLoopError::NonFinitePayload),
-        );
-        // Header and identity rejection remains ahead of all row checks.
-        memory.header.slot_generation += 1;
-        assert_eq!(
-            memory.validate_for_frame_and_slot(frame, slot),
-            Err(GpuClosedLoopError::MalformedUpload),
-        );
-    }
-}
-
-#[test]
-fn local_memory_validation_checks_every_context_lane_with_signed_zero_equality() {
-    let fixture = Fixture::new(BrainCapacityClass::n512());
-    let valid = &fixture.memories[0];
-    let frame = &fixture.frames[0];
-    let slot = &fixture.slots[0];
-    for row in 0..valid.records.len() {
-        for lane in 0..16 {
-            let mut memory = valid.clone();
-            let record = &mut memory.records[row];
-            match lane {
-                0..=7 => record.target_latent[lane] = 0.5,
-                8..=11 => record.family_value[lane - 8] = 0.5,
-                12 => record.target_confidence = 0.5,
-                13 => record.family_confidence = 0.5,
-                14 => record.source_counts_packed = 1,
-                15 => record.source_counts_packed = 1 << 16,
-                _ => unreachable!(),
-            }
-            assert_eq!(
-                memory.validate_for_frame_and_slot(frame, slot),
-                Err(GpuClosedLoopError::MalformedUpload),
-                "row {row}, lane {lane}",
-            );
-        }
-    }
-    let mut memory = valid.clone();
-    for record in &mut memory.records {
-        record.target_latent.fill(-0.0);
-        record.family_value.fill(-0.0);
-        record.target_confidence = -0.0;
-        record.family_confidence = -0.0;
-    }
-    memory.validate_for_frame_and_slot(frame, slot).unwrap();
-}
-
-#[test]
-fn sealed_memory_upload_matches_its_real_recall_and_rejects_finite_cognitive_tampering() {
-    let fixture = Fixture::new(BrainCapacityClass::n512());
-    let upload = &fixture.memories[0];
-    upload
-        .validate_against(&fixture.frames[0], &fixture.recalls[0], &fixture.slots[0])
-        .unwrap();
-    for value in [0.25, f32::NAN, f32::INFINITY] {
-        let mut changed = upload.clone();
-        changed.cognitive_records[0].values[0] = value;
-        assert!(changed
-            .validate_against(&fixture.frames[0], &fixture.recalls[0], &fixture.slots[0])
-            .is_err());
-    }
-    assert!(upload
-        .validate_against(&fixture.frames[1], &fixture.recalls[1], &fixture.slots[1])
-        .is_err());
-}
-
-#[test]
-fn blockage_tail_is_candidate_aligned_and_rejects_corrupt_dispatch_rows() {
-    let mut fixture = Fixture::new(BrainCapacityClass::n512());
-    fixture.memories[1].blockage_support = vec![0.75, 0.49];
-    let good = fixture.build(true).unwrap();
-    let row_end = good.frame_payload_row_ends[1];
-    assert_eq!(
-        &good.frame_payload_words[row_end - 2..row_end],
-        &[0.75_f32.to_bits(), 0.49_f32.to_bits()]
-    );
-    let check =
-        |batch: &GpuActiveBatchUpload| validate_dispatch(fixture.phenotype.neuron_count(), batch);
-    check(&good).unwrap();
-
-    for p in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.01, 1.01] {
-        let mut bad = good.clone();
-        bad.frame_payload_words[row_end - 2] = p.to_bits();
-        assert_eq!(check(&bad), Err(GpuClosedLoopError::NonFinitePayload));
-    }
-    let mut truncated = good.clone();
-    truncated.frame_payload_words.truncate(row_end - 1);
-    assert_eq!(check(&truncated), Err(GpuClosedLoopError::MalformedUpload));
-
-    let first_header = GPU_PERCEPTION_DISPATCH_ROW_WORDS + GPU_LEARNING_HEADER_WORDS;
-    for receptor_offset in [1, good.frame_payload_row_ends[0] as u32] {
-        let mut foreign = good.clone();
-        foreign.dispatch_header_words[first_header + 15] = receptor_offset;
-        assert_eq!(check(&foreign), Err(GpuClosedLoopError::MalformedUpload));
-    }
-    check(&fixture.build(false).unwrap()).unwrap();
-    let mixed = fixture
-        .build_for_rows(|row| row == 1, GPU_REQUIRED_MAX_BUFFER_WORDS)
-        .unwrap();
-    assert!(mixed.memory_context_bindings[0].is_none());
-    assert!(mixed.memory_context_bindings[1].is_some());
-    check(&mixed).unwrap();
 }

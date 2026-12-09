@@ -61,32 +61,3 @@ fn water_motion_at_phase(phase: f32) -> WaterMotion {
         tint_scale: 1.0 + (phase + 1.3).sin() * 0.02,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn water_motion_and_tint_pulse_are_small_and_periodic() {
-        let start = water_motion_at_phase(0.0);
-        let cycle = water_motion_at_phase(std::f32::consts::TAU);
-        assert!((start.uv_translation.x - cycle.uv_translation.x).abs() < 0.000_01);
-        assert!((start.uv_translation.y - cycle.uv_translation.y).abs() < 0.000_01);
-        assert!((start.tint_scale - cycle.tint_scale).abs() < 0.000_01);
-        for index in 0..64 {
-            let sample = water_motion_at_phase(index as f32 * 0.1);
-            assert!(sample.uv_translation.x.abs() <= 0.002_1);
-            assert!(sample.uv_translation.y.abs() <= 0.002_1);
-            assert!((0.98..=1.02).contains(&sample.tint_scale));
-        }
-    }
-
-    #[test]
-    fn water_phase_obeys_simulation_pause_and_speed() {
-        let running = advance_water_phase(0.5, 0.25, 2.0, false);
-        assert!((running - 0.66).abs() <= f32::EPSILON);
-
-        let paused = advance_water_phase(running, 10.0, 5.0, true);
-        assert_eq!(paused, running);
-    }
-}

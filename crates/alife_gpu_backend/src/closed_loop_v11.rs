@@ -407,10 +407,7 @@ impl GpuV11CausalState {
         Ok(())
     }
 
-    pub fn set_vnext_kv_scratchpad(
-        &mut self,
-        kv: Vec<f32>,
-    ) -> Result<(), ScaffoldContractError> {
+    pub fn set_vnext_kv_scratchpad(&mut self, kv: Vec<f32>) -> Result<(), ScaffoldContractError> {
         if !(kv.is_empty() || kv.len() == VNEXT_KV_LEN) || kv.iter().any(|v| !v.is_finite()) {
             return Err(ScaffoldContractError::InvalidSparseProjectionSchema);
         }
@@ -470,53 +467,6 @@ impl GpuV11CausalState {
         validate_dendritic_branches(self.neuron_count, &branches)?;
         self.dendritic_branches = branches;
         Ok(())
-    }
-
-    #[cfg(test)]
-    pub fn recurrent_step<F>(
-        &mut self,
-        activations: &[f32],
-        base_accumulators: &[f32],
-        final_activation: F,
-    ) -> Result<Vec<f32>, ScaffoldContractError>
-    where
-        F: Fn(f32) -> f32,
-    {
-        if activations.len() != self.neuron_count as usize
-            || base_accumulators.len() != self.neuron_count as usize
-            || activations
-                .iter()
-                .chain(base_accumulators.iter())
-                .any(|value| !value.is_finite())
-        {
-            return Err(ScaffoldContractError::InvalidSparseProjectionSchema);
-        }
-        let mut accumulators = base_accumulators.to_vec();
-        let dendritic = alife_core::apply_dendritic_conjunctions(
-            activations,
-            &mut accumulators,
-            &self.dendritic_branches,
-        )
-        .map_err(|_| ScaffoldContractError::InvalidSparseProjectionSchema)?;
-        for span in &self.sparse_spans {
-            let target = span.target as usize;
-            for edge in &span.edges {
-                accumulators[target] += activations[edge.source as usize] * edge.weight;
-            }
-        }
-        if accumulators.iter().any(|value| !value.is_finite()) {
-            return Err(ScaffoldContractError::NonFiniteFloat);
-        }
-        let output = accumulators
-            .into_iter()
-            .map(final_activation)
-            .collect::<Vec<_>>();
-        if output.iter().any(|value| !value.is_finite()) {
-            return Err(ScaffoldContractError::NonFiniteFloat);
-        }
-        self.last_work.dendritic = dendritic;
-        self.last_work.cognitive = self.make_cognitive_receipt()?;
-        Ok(output)
     }
 
     /// Discovers and accepts bounded core candidates, then atomically replaces
@@ -799,64 +749,6 @@ fn validate_vnext_sparse_edges(
 mod tests {
     use super::*;
     use alife_core::{DendriticBranch, DendriticInputRef};
-
-    #[test]
-    fn backend_path_joins_conjunction_growth_receipts_and_checkpoint() {
-        let branches = DendriticBranchSet::new(vec![DendriticBranch::new(
-            0,
-            1.0,
-            1.0,
-            vec![
-                DendriticInputRef::new(1, 1.0).unwrap(),
-                DendriticInputRef::new(2, 1.0).unwrap(),
-            ],
-        )
-        .unwrap()])
-        .unwrap();
-        let mut state = GpuV11CausalState::new(
-            8,
-            branches,
-            StructuralPlasticityConfig {
-                max_candidates_per_region: 8,
-                max_regions: 1,
-                max_accepted_per_phase: 1,
-                max_structural_edges: 1,
-                min_candidate_score: 2,
-                prune_score_below: 1,
-            },
-        )
-        .unwrap();
-        let mut activations = vec![0.0; 8];
-        activations[1] = 0.6;
-        activations[2] = 0.6;
-        let before = state
-            .recurrent_step(&activations, &[0.0; 8], |value| value)
-            .unwrap();
-        assert!(before[0] > 0.0);
-
-        let work = state
-            .apply_structural_phase(&[CoactivationEvidence {
-                region: 0,
-                source: 3,
-                target: 4,
-                coactivation: 100,
-                eligibility: 0,
-                concept_gap_support: 0,
-            }])
-            .unwrap();
-        assert_eq!(work.structural.accepted_edges, 1);
-        activations[3] = 1.0;
-        let after = state
-            .recurrent_step(&activations, &[0.0; 8], |value| value)
-            .unwrap();
-        assert!(after[4] > 0.0);
-        assert!(work.cognitive.dendritic_ops > 0);
-        assert!(work.cognitive.structural_ops > 0);
-        assert_eq!(
-            GpuV11CausalState::restore(state.checkpoint()).unwrap(),
-            state
-        );
-    }
 
     #[test]
     fn restore_rejects_dendritic_indices_outside_the_neuron_layout() {

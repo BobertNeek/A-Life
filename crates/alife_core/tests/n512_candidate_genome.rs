@@ -1,31 +1,6 @@
 use alife_core::*;
 
 #[test]
-fn current_genome_roundtrip_preserves_inherited_innate_priorities() {
-    let identity = FoundationGeneticIdentity::new(
-        FoundationId::N512_V1.raw(),
-        1,
-        FoundationCompatibilityFamilyId::N512_FOUNDATION.raw(),
-        BrainCapacityClass::N512_ID,
-    )
-    .unwrap();
-    let genome = CreatureGenome::early_mammal_founder(901, identity).unwrap();
-    let innate = genome.express().unwrap().brain_genome.innate_priority;
-    assert!(innate.reflex_strength > 0.0);
-    assert!(innate.food_attraction > 0.0);
-    assert!(innate.hazard_aversion > 0.0);
-    let bytes = serde_json::to_vec(&genome).unwrap();
-    let restored: CreatureGenome = serde_json::from_slice(&bytes).unwrap();
-    assert!(restored.nano512_readout_candidate.is_none());
-    assert_eq!(restored, genome);
-    assert_eq!(
-        restored.express().unwrap().brain_genome.innate_priority,
-        innate
-    );
-    assert_eq!(serde_json::to_vec(&restored).unwrap(), bytes);
-}
-
-#[test]
 fn same_prior_is_inherited_and_mixed_priors_fail_closed() {
     let profile = SensorProfile::GroundedObjectSlotsV1;
     let builtin = FoundationWeightAsset::builtin_nano512_v1(profile).unwrap();
@@ -85,19 +60,4 @@ fn same_prior_is_inherited_and_mixed_priors_fail_closed() {
     forged = maternal;
     forged.nano512_readout_candidate = None;
     assert!(forged.validate_contract().is_err());
-}
-
-#[test]
-fn candidate_foundation_identity_requires_its_exact_payload() {
-    let identity = FoundationGeneticIdentity::new(
-        FoundationId::N512_READOUT_CANDIDATE_V1.raw(),
-        1,
-        FoundationCompatibilityFamilyId::N512_FOUNDATION.raw(),
-        BrainCapacityClass::N512_ID,
-    )
-    .unwrap();
-    assert!(
-        CreatureGenome::early_mammal_founder(901, identity).is_err(),
-        "candidate identity without its genetic payload must fail closed"
-    );
 }

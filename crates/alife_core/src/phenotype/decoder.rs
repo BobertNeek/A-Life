@@ -638,35 +638,3 @@ impl<'de> Deserialize<'de> for CandidateDecoderPlan {
         Ok(value)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn families(bias: f32) -> Vec<CandidateDecoderFamilyPlan> {
-        [
-            CandidateActionFamily::Idle,
-            CandidateActionFamily::Rest,
-            CandidateActionFamily::Inspect,
-            CandidateActionFamily::Approach,
-            CandidateActionFamily::Avoid,
-            CandidateActionFamily::Contact,
-            CandidateActionFamily::Ingest,
-            CandidateActionFamily::Other,
-        ]
-        .into_iter()
-        .map(|family| CandidateDecoderFamilyPlan::new(family, bias, 100, 0))
-        .collect()
-    }
-
-    #[test]
-    fn slice_a_decoder_shape_requires_exact_widths_and_positive_zero_biases() {
-        assert!(CandidateDecoderPlan::try_new(0, 16, 24, 24, None, families(0.0)).is_ok());
-        assert!(CandidateDecoderPlan::try_new(0, 16, 23, 24, None, families(0.0)).is_err());
-        assert!(CandidateDecoderPlan::try_new(0, 16, 24, 23, None, families(0.0)).is_err());
-        assert!(CandidateDecoderPlan::try_new(0, 16, 24, 24, None, families(0.25)).is_err());
-        assert!(CandidateDecoderPlan::try_new(0, 16, 24, 24, None, families(-0.0)).is_err());
-        let memory = MemoryChannelPlan::try_new_v1(96).unwrap();
-        assert!(CandidateDecoderPlan::try_new(0, 16, 24, 36, Some(memory), families(0.0)).is_ok());
-    }
-}

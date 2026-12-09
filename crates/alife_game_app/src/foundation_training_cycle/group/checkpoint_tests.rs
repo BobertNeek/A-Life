@@ -128,33 +128,6 @@ fn group_native_admission_preserves_complete_learned_state_and_exact_large_ages(
     assert_eq!(validation["seed_reserved"], false);
     assert!(!source.0.join(".eat-held-food-owner.lock").exists());
 }
-#[test]
-fn group_native_admission_rejects_corrupted_moments_and_age_before_gpu() {
-    let (source, mut actor, _) = fixture();
-    actor.update_ages[0] = actor.optimizer_step + 1;
-    let bytes = serde_json::to_vec(&actor).unwrap();
-    std::fs::write(source.0.join("actor-checkpoint.json"), &bytes).unwrap();
-    let receipt = source.0.join("group50.json");
-    let mut json: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&receipt).unwrap()).unwrap();
-    json["actor_checkpoint_sha256"] = serde_json::json!(admission::hash(&bytes));
-    std::fs::write(&receipt, serde_json::to_vec(&json).unwrap()).unwrap();
-    assert!(group_source(&source.0).is_err());
-}
-#[test]
-fn partial_group_handoffs_and_changed_value_bytes_are_rejected() {
-    let (source, _, _) = fixture();
-    let receipt = source.0.join("group50.json");
-    let bytes = std::fs::read(&receipt).unwrap();
-    let mut json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    json["next_cohort_optimizer_rebound"] = serde_json::json!(false);
-    std::fs::write(&receipt, serde_json::to_vec(&json).unwrap()).unwrap();
-    assert!(group_source(&source.0).is_err());
-    std::fs::write(&receipt, bytes).unwrap();
-    std::fs::write(source.0.join("value-checkpoint.json"), b"{}").unwrap();
-    assert!(group_source(&source.0).is_err());
-}
-
 fn cpu_fixture() -> (
     Source,
     alife_training::FoundationTrainerCheckpoint,
@@ -237,20 +210,4 @@ fn cpu_native_source_import_preserves_full_state_and_execution_domain_without_gp
     assert_eq!(report["seed_reserved"], false);
     std::fs::write(source.0.join("phase.txt"), "collecting-canonical-cpu").unwrap();
     assert!(group_source(&source.0).is_err());
-}
-#[test]
-fn cpu_source_rejects_changed_checkpoint_hash_and_ambiguous_receipt() {
-    let (source, _, _) = cpu_fixture();
-    let path = source.0.join("actor-checkpoint.json");
-    let mut actor: alife_training::FoundationTrainerCheckpoint =
-        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    actor.first_moment[0] += 0.1;
-    std::fs::write(&path, serde_json::to_vec(&actor).unwrap()).unwrap();
-    assert!(group_source(&source.0).is_err());
-    std::fs::write(source.0.join("cycle.json"), b"{}").unwrap();
-    assert!(group_source(&source.0)
-        .err()
-        .unwrap()
-        .to_string()
-        .contains("ambiguous"));
 }

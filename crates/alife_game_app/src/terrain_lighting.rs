@@ -4,11 +4,12 @@ use alife_world::VoxelTileCoord;
 use bevy::{
     camera::{visibility::RenderLayers, ScalingMode},
     core_pipeline::tonemapping::Tonemapping,
+    light::ShadowFilteringMethod,
     prelude::{
         default, AmbientLight, App, Camera, Camera3d, ClearColorConfig, Color, Component,
         DistanceFog, FogFalloff, Name, OrthographicProjection, Projection, Transform, Vec3,
     },
-    render::view::Msaa,
+    render::view::{ColorGrading, Msaa},
 };
 
 use crate::{
@@ -103,12 +104,21 @@ pub(crate) fn spawn_production_terrain_camera(
             far: 500.0,
             ..OrthographicProjection::default_3d()
         }),
-        Tonemapping::TonyMcMapface,
-        Msaa::Off,
-        bevy_anti_alias::fxaa::Fxaa {
-            enabled: !settings.minimum_floor,
-            ..default()
-        },
+        (
+            Tonemapping::TonyMcMapface,
+            ColorGrading::default(),
+            ShadowFilteringMethod::Gaussian,
+            Msaa::Off,
+            bevy_anti_alias::fxaa::Fxaa {
+                enabled: !settings.minimum_floor,
+                ..default()
+            },
+            bevy_anti_alias::contrast_adaptive_sharpening::ContrastAdaptiveSharpening {
+                enabled: false,
+                sharpening_strength: 0.25,
+                denoise: false,
+            },
+        ),
         AmbientLight {
             color: Color::srgb(0.72, 0.81, 0.92),
             brightness: if settings.minimum_floor { 520.0 } else { 760.0 },

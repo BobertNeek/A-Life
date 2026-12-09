@@ -1,23 +1,23 @@
 //! Fork exact ordinary portable lives for multi-resident disclosed trials.
 //! Single-life Current validation stays on the existing stage path.
 use super::{
-    Result,
     current::{materialize_current_training_life, read_current_training_checkpoint},
     qualia_lifecycle::{self, Cross, Founder, SimulatedBody},
     qualia_stage::PressureLink,
+    Result,
 };
 use crate::{
-    GpuDurableSaveManifest, gpu_live_runtime::GpuLiveBrainRuntime,
-    hot_weight_workbench::scenario::ScenarioSpawnPropSpec,
+    gpu_live_runtime::GpuLiveBrainRuntime, hot_weight_workbench::scenario::ScenarioSpawnPropSpec,
+    GpuDurableSaveManifest,
 };
 use alife_core::{LanguageTokenId, OrganismId, TeacherPerceptionChannel, Vec3f, WorldEntityId};
 use alife_gpu_backend::{GpuClosedLoopBackend, GpuRuntimeProfile};
 use alife_world::{
-    EcologyZoneId, HeadlessWorld, TerrainZone, TerrainZoneKind, WorldEditorSpawnSpec,
-    WorldObjectKind, WorldOrganismRecord, persistence::AssetPresence,
+    persistence::AssetPresence, EcologyZoneId, HeadlessWorld, TerrainZone, TerrainZoneKind,
+    WorldEditorSpawnSpec, WorldObjectKind, WorldOrganismRecord,
 };
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
@@ -756,7 +756,9 @@ pub fn run_qualia_population_with_backend(
     let mut trace = if fast_metrics_only {
         None
     } else {
-        Some(BufWriter::new(File::create(output.join("population.jsonl"))?))
+        Some(BufWriter::new(File::create(
+            output.join("population.jsonl"),
+        )?))
     };
     let mut trace_sha = Sha256::new();
     let mut fast_paid_meals: u64 = 0;
@@ -857,7 +859,9 @@ pub fn run_qualia_population_with_backend(
                         .iter()
                         .any(|c| {
                             c.action_id.raw() == 210
-                                && c.target.entity.is_some_and(|e| held_food_ids.contains(&e.raw()))
+                                && c.target
+                                    .entity
+                                    .is_some_and(|e| held_food_ids.contains(&e.raw()))
                         })
                     {
                         fast_offered_eat_held_food += 1;
@@ -865,7 +869,9 @@ pub fn run_qualia_population_with_backend(
                     for c in outcome.joint.iter().flat_map(|j| &j.channel_outcomes) {
                         if let Some(ev) = c.execution_evidence {
                             if ev.primitive.raw() == 210
-                                && ev.command_target.is_some_and(|t| held_food_ids.contains(&t.raw()))
+                                && ev
+                                    .command_target
+                                    .is_some_and(|t| held_food_ids.contains(&t.raw()))
                             {
                                 fast_chose_eat_held_food += 1;
                             }
@@ -962,7 +968,8 @@ pub fn run_qualia_population_with_backend(
             None,
         )
     };
-    if (!fast_metrics_only && fs::read(&source)? != original) || runtime.world().tick().raw() != end {
+    if (!fast_metrics_only && fs::read(&source)? != original) || runtime.world().tick().raw() != end
+    {
         return Err("population checkpoint boundary changed during publication".into());
     }
     let focal_alive_at_end = runtime

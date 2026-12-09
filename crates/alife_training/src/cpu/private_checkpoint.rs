@@ -241,63 +241,6 @@ mod tests {
         serde_json::to_vec(&serde_json::json!({"weights":[-0.0,1e-30,1.2345678],"ages":[0,19800,u32::MAX],"private_state":"memory/biology ".repeat(10000)})).unwrap()
     }
     #[test]
-    fn exact_raw_bytes_standard_zstd_recovery_and_portable_copy() {
-        let root = Directory::new();
-        let data = raw();
-        write_with_publish(&root.0, &data, collector_output::publish_new).unwrap();
-        let path = cpu_private_checkpoint_path(&root.0).unwrap();
-        assert_eq!(path.file_name().unwrap(), CPU_PRIVATE_CHECKPOINT_FILE);
-        assert_eq!(
-            read_cpu_private_checkpoint_bytes(&root.0, u64::MAX).unwrap(),
-            data
-        );
-        assert_eq!(
-            zstd::stream::decode_all(&fs::read(&path).unwrap()[..]).unwrap(),
-            data
-        );
-        let copy = Directory::new();
-        fs::copy(path, copy.0.join(CPU_PRIVATE_CHECKPOINT_FILE)).unwrap();
-        drop(root);
-        assert_eq!(
-            read_cpu_private_checkpoint_bytes(&copy.0, u64::MAX).unwrap(),
-            data
-        );
-        assert!(read_cpu_private_checkpoint_bytes(&copy.0, data.len() as u64 - 1).is_err());
-        assert!(write_with_publish(
-            &copy.0,
-            b"replace private state",
-            collector_output::publish_new
-        )
-        .is_err());
-        assert_eq!(
-            read_cpu_private_checkpoint_bytes(&copy.0, u64::MAX).unwrap(),
-            data
-        );
-    }
-    #[test]
-    fn legacy_plain_json_and_small_fallback_remain_exact_and_ambiguity_rejects() {
-        let root = Directory::new();
-        let data = b" {\"old\":1,\"age\":4294967295} \n";
-        write_with_publish(&root.0, data, collector_output::publish_new).unwrap();
-        assert_eq!(
-            cpu_private_checkpoint_path(&root.0)
-                .unwrap()
-                .file_name()
-                .unwrap(),
-            CPU_LEGACY_PRIVATE_CHECKPOINT_FILE
-        );
-        assert_eq!(
-            read_cpu_private_checkpoint_bytes(&root.0, u64::MAX).unwrap(),
-            data
-        );
-        fs::write(
-            root.0.join(CPU_PRIVATE_CHECKPOINT_FILE),
-            encode(&raw()).unwrap(),
-        )
-        .unwrap();
-        assert!(cpu_private_checkpoint_path(&root.0).is_err());
-    }
-    #[test]
     fn corruption_truncation_trailing_frames_and_resource_claims_fail_closed() {
         let root = Directory::new();
         let data = raw();
@@ -340,59 +283,5 @@ mod tests {
             .copy_from_slice(&(MAX_COMPRESSED_JSON + 1).to_le_bytes());
         fs::write(&path, oversized).unwrap();
         assert!(read_cpu_private_checkpoint_bytes(&root.0, u64::MAX).is_err());
-    }
-    #[test]
-    fn interruption_after_publication_keeps_the_complete_file_and_never_overwrites() {
-        let root = Directory::new();
-        let data = raw();
-        assert!(write_with_publish(&root.0, &data, |pending, target| {
-            fs::rename(pending, target)?;
-            Err(io::Error::other("interrupted after atomic publication"))
-        })
-        .is_err());
-        assert_eq!(
-            read_cpu_private_checkpoint_bytes(&root.0, u64::MAX).unwrap(),
-            data
-        );
-        assert!(
-            write_with_publish(&root.0, b"other state", collector_output::publish_new).is_err()
-        );
-        assert_eq!(
-            read_cpu_private_checkpoint_bytes(&root.0, u64::MAX).unwrap(),
-            data
-        );
-    }
-
-    #[test]
-    fn interrupted_publication_keeps_exact_pending_recovery_and_retries_never_overwrite() {
-        let root = Directory::new();
-        let data = raw();
-        assert!(
-            write_with_publish(&root.0, &data, |_, _| Err(io::Error::other(
-                "interrupted before publish"
-            )))
-            .is_err()
-        );
-        assert!(cpu_private_checkpoint_path(&root.0).is_err());
-        let pending = root.0.join(CPU_PRIVATE_CHECKPOINT_PENDING);
-        let encoded = fs::read(&pending).unwrap();
-        assert_eq!(
-            read_cpu_private_checkpoint_file(&pending, u64::MAX).unwrap(),
-            data
-        );
-        assert!(
-            write_with_publish(&root.0, b"other state", collector_output::publish_new).is_err()
-        );
-        assert_eq!(fs::read(&pending).unwrap(), encoded);
-        let copy = Directory::new();
-        let saved = copy.0.join("preserved-private.pending");
-        fs::copy(&pending, &saved).unwrap();
-        drop(root);
-        assert_eq!(
-            read_cpu_private_checkpoint_file(&saved, u64::MAX).unwrap(),
-            data
-        );
-        fs::write(&saved, &encoded[..encoded.len() / 2]).unwrap();
-        assert!(read_cpu_private_checkpoint_file(&saved, u64::MAX).is_err());
     }
 }

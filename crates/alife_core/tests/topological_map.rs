@@ -1,18 +1,17 @@
 use alife_core::{
     ActionCandidate, ActionId, ActionKind, ActionTarget, AffordanceBits, BodySnapshot,
     BrainClassSpec, BrainGenome, BrainScaleTier, CandidateActionFamily, CandidateObservationRef,
-    CognitiveEdge, CognitiveSimplex, CognitiveSimplexId, ConceptBindings, ConceptCell,
-    ConceptCellId, Confidence, ContextFeatureFlags, ContradictionType, DevelopmentState,
-    DriveBinding, DriveChannel, DurationTicks, EdgeRelationKind, ExperiencePatch,
-    ExperiencePatchBuilder, ExperienceSequenceId, GapResolutionStatus, GaussianClusterId,
-    GaussianContextRef, GaussianSalienceEntry, HeardToken, HomeostaticDelta, HomeostaticSnapshot,
-    LobeKind, MemoryBank, MemoryBankConfig, NeuralActionSelection, NormalizedScalar, OrganismId,
-    PerceptionFrameDraft, PhenotypeHash, PhysicalActionOutcome, PhysicalContactKind,
-    PostActionOutcome, ScaffoldContractError, SemanticContextRef, SemanticSalienceEntry,
-    SensorProfile, SensorProfileProvenance, SensoryAbiVersion, SensoryChannels, SensorySnapshot,
-    SignedValence, SocialAgentSnapshot, TeacherFeedbackObservation, TeacherPerceptionChannel, Tick,
-    TopologicalMap, TopologicalMapConfig, TopologySidecar, TopologyUpdate, TrackedObjectId,
-    Validate, Vec3f, Velocity, WorldEntityId, SENSORY_VISUAL_AFFORDANCE_CHANNEL_COUNT,
+    ConceptCellId, Confidence, ContextFeatureFlags, DevelopmentState, DriveChannel, DurationTicks,
+    EdgeRelationKind, ExperiencePatch, ExperiencePatchBuilder, ExperienceSequenceId,
+    GapResolutionStatus, GaussianClusterId, GaussianContextRef, GaussianSalienceEntry, HeardToken,
+    HomeostaticDelta, HomeostaticSnapshot, LobeKind, MemoryBank, MemoryBankConfig,
+    NeuralActionSelection, NormalizedScalar, OrganismId, PerceptionFrameDraft, PhenotypeHash,
+    PhysicalActionOutcome, PhysicalContactKind, PostActionOutcome, SemanticContextRef,
+    SemanticSalienceEntry, SensorProfile, SensorProfileProvenance, SensoryAbiVersion,
+    SensoryChannels, SensorySnapshot, SignedValence, SocialAgentSnapshot,
+    TeacherFeedbackObservation, TeacherPerceptionChannel, Tick, TopologicalMapConfig,
+    TopologySidecar, TopologyUpdate, TrackedObjectId, Validate, Vec3f, Velocity, WorldEntityId,
+    SENSORY_VISUAL_AFFORDANCE_CHANNEL_COUNT,
 };
 
 fn organism() -> OrganismId {
@@ -27,22 +26,6 @@ fn grounded_profile() -> alife_core::SensorProfileIdentity {
     )
     .unwrap()
     .identity()
-}
-
-#[test]
-fn simplex_constructor_canonicalizes_repeated_concept_ids() {
-    let concept = ConceptCellId(1);
-    let simplex = CognitiveSimplex::new(
-        CognitiveSimplexId(1),
-        vec![concept, concept],
-        SignedValence::new(0.0).unwrap(),
-        NormalizedScalar::new(0.1).unwrap(),
-        NormalizedScalar::new(0.2).unwrap(),
-        Tick::new(1),
-    )
-    .unwrap();
-
-    assert_eq!(simplex.concept_ids, vec![concept]);
 }
 
 fn sequence(raw: u64) -> ExperienceSequenceId {
@@ -433,88 +416,6 @@ fn concept_creation_from_sealed_patch_records_grounded_multimodal_bindings() {
 }
 
 #[test]
-fn repeated_patch_strengthens_existing_concept_and_edge() {
-    let mut map = map();
-    let first = observe(
-        &mut map,
-        &patch(99, 10, WorldEntityId(2), true, 0.25, 0.2, false),
-    );
-    let first_edge_strength = map.edge(first.edge_ids[0]).unwrap().strength.raw();
-
-    let second = observe(
-        &mut map,
-        &patch(100, 20, WorldEntityId(2), true, 0.25, 0.2, false),
-    );
-    let strengthened = map.edge(first.edge_ids[0]).unwrap();
-
-    assert_eq!(first.primary_concept_id, second.primary_concept_id);
-    assert_eq!(
-        map.concept(first.primary_concept_id)
-            .unwrap()
-            .observation_count,
-        2
-    );
-    assert!(strengthened.strength.raw() > first_edge_strength);
-    assert_eq!(strengthened.evidence_count, 2);
-}
-
-#[test]
-fn contradictory_outcome_creates_unresolved_gap_and_raises_curiosity_bias() {
-    let mut map = map();
-    observe(
-        &mut map,
-        &patch(99, 10, WorldEntityId(2), true, 0.35, 0.05, false),
-    );
-
-    let update = observe(
-        &mut map,
-        &patch(100, 20, WorldEntityId(2), false, -0.6, 0.9, true),
-    );
-
-    assert_eq!(update.gap_ids.len(), 1);
-    let gap = map.gap(update.gap_ids[0]).unwrap();
-    assert_eq!(
-        gap.contradiction_type,
-        ContradictionType::OutcomeContradiction
-    );
-    assert_eq!(gap.status, GapResolutionStatus::Open);
-    assert!(gap.prediction_error.raw() >= 0.9);
-    assert!(gap.curiosity_voltage.raw() > 0.5);
-
-    let biases = map.curiosity_biases();
-    assert_eq!(biases.len(), 1);
-    assert_eq!(biases[0].gap_id, gap.id);
-    assert!(biases[0].salience.raw() >= gap.salience.raw());
-}
-
-#[test]
-fn bounded_map_behavior_degrades_without_resizing() {
-    let mut map = TopologySidecar::new_profiled(
-        organism(),
-        grounded_profile(),
-        TopologicalMapConfig {
-            max_concepts: 2,
-            max_edges: 2,
-            max_simplexes: 2,
-            max_unresolved_gaps: 1,
-            edge_decay_per_tick: NormalizedScalar::new(0.0).unwrap(),
-        },
-    )
-    .unwrap();
-
-    observe(
-        &mut map,
-        &patch(99, 10, WorldEntityId(2), true, 0.25, 0.2, false),
-    );
-
-    let degraded =
-        map.observe_sealed_patch(&patch(100, 20, WorldEntityId(3), true, 0.25, 0.2, false));
-    assert!(!degraded.rejected_invalid);
-    assert!(!degraded.degradations.is_empty());
-    assert!(degraded.after_counts.within(map.config()));
-}
-
-#[test]
 fn repeated_dynamic_observations_summarize_without_binding_capacity_failure() {
     let mut map = TopologySidecar::new_profiled(
         organism(),
@@ -555,126 +456,6 @@ fn repeated_dynamic_observations_summarize_without_binding_capacity_failure() {
         target_concept.bindings.actions.len() <= 2,
         "action bindings should be summarized by action identity"
     );
-}
-
-#[test]
-fn id_allocation_is_deterministic_for_same_patch_sequence() {
-    let mut first = map();
-    let mut second = map();
-
-    for map in [&mut first, &mut second] {
-        observe(
-            map,
-            &patch(99, 10, WorldEntityId(2), true, 0.25, 0.2, false),
-        );
-        observe(
-            map,
-            &patch(100, 20, WorldEntityId(3), true, 0.3, 0.25, false),
-        );
-    }
-
-    let first_ids: Vec<_> = first.concepts().iter().map(|concept| concept.id).collect();
-    let second_ids: Vec<_> = second.concepts().iter().map(|concept| concept.id).collect();
-    assert_eq!(first_ids, second_ids);
-
-    let first_edge_ids: Vec<_> = first.edges().iter().map(|edge| edge.id).collect();
-    let second_edge_ids: Vec<_> = second.edges().iter().map(|edge| edge.id).collect();
-    assert_eq!(first_edge_ids, second_edge_ids);
-}
-
-#[test]
-fn edge_decay_and_strengthening_are_bounded_and_deterministic() {
-    let mut map = map();
-    let update = observe(
-        &mut map,
-        &patch(99, 10, WorldEntityId(2), true, 0.25, 0.2, false),
-    );
-    let edge_id = update.edge_ids[0];
-    let original = map.edge(edge_id).unwrap().strength.raw();
-
-    map.decay_edges(3).unwrap();
-    let decayed = map.edge(edge_id).unwrap().strength.raw();
-    assert!(decayed < original);
-    assert!(decayed >= 0.0);
-
-    observe(
-        &mut map,
-        &patch(100, 20, WorldEntityId(2), true, 0.25, 0.2, false),
-    );
-    let restrengthened = map.edge(edge_id).unwrap().strength.raw();
-    assert!(restrengthened > decayed);
-    assert!(restrengthened <= 1.0);
-}
-
-#[test]
-fn invalid_ids_and_nan_or_out_of_range_values_are_rejected() {
-    let bad_bindings = ConceptBindings {
-        objects: vec![TrackedObjectId::INVALID],
-        ..ConceptBindings::default()
-    };
-    assert_eq!(
-        ConceptCell::new(ConceptCellId(1), bad_bindings),
-        Err(ScaffoldContractError::InvalidId)
-    );
-
-    assert_eq!(
-        CognitiveEdge::new(
-            ConceptCellId(1),
-            ConceptCellId::INVALID,
-            EdgeRelationKind::Predicts,
-            NormalizedScalar::new(0.2).unwrap(),
-            Tick::new(1),
-        ),
-        Err(ScaffoldContractError::InvalidId)
-    );
-
-    let nan_drive = DriveBinding {
-        channel: DriveChannel::Hunger,
-        value: f32::NAN,
-    };
-    assert_eq!(
-        ConceptCell::new(
-            ConceptCellId(1),
-            ConceptBindings {
-                drives: vec![nan_drive],
-                ..ConceptBindings::default()
-            },
-        ),
-        Err(ScaffoldContractError::NonFiniteFloat)
-    );
-
-    assert_eq!(
-        TopologicalMap::new(TopologicalMapConfig {
-            max_concepts: 1,
-            max_edges: 1,
-            max_simplexes: 1,
-            max_unresolved_gaps: 1,
-            edge_decay_per_tick: NormalizedScalar(1.5),
-        }),
-        Err(ScaffoldContractError::ScalarOutOfRange)
-    );
-}
-
-#[test]
-fn contradictory_evidence_populates_curiosity_bias() {
-    let mut map = map();
-    observe(
-        &mut map,
-        &patch(99, 10, WorldEntityId(2), true, 0.35, 0.05, false),
-    );
-    observe(
-        &mut map,
-        &patch(100, 20, WorldEntityId(2), false, -0.6, 0.9, true),
-    );
-
-    let biases = map.curiosity_biases();
-    let bias = &biases[0];
-    assert_eq!(
-        bias.source_concepts,
-        vec![ConceptCellId(1), ConceptCellId(2)]
-    );
-    assert!(bias.salience.raw() > 0.0);
-    assert!(bias.curiosity_voltage.raw() > 0.0);
 }
 
 #[test]

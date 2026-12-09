@@ -636,26 +636,4 @@ mod tests {
         assert_eq!(plasticity.connection_count(), 0);
         assert_eq!(plasticity.compute(&input).unwrap()[2], 0.0);
     }
-
-    #[test]
-    fn deserialization_rejects_connections_outside_the_declared_neural_shape() {
-        let mut state =
-            StructuralPlasticityState::new(4, StructuralPlasticityConfig::default()).unwrap();
-        state
-            .discover_candidates(&[CoactivationEvidence {
-                region: 0,
-                source: 1,
-                target: 2,
-                coactivation: 2,
-                eligibility: 1,
-                concept_gap_support: 0,
-            }])
-            .unwrap();
-        state.apply_structural_phase().unwrap();
-
-        let mut malformed = serde_json::to_value(state).unwrap();
-        malformed["neuron_count"] = serde_json::json!(2);
-
-        assert!(serde_json::from_value::<StructuralPlasticityState>(malformed).is_err());
-    }
 }

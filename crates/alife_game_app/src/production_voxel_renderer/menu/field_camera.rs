@@ -173,7 +173,15 @@ fn develop(world: &mut World) {
         match action {
             Some(Action::Photos) => s.failed = refresh(&mut s).is_err(),
             Some(Action::Expose) if can_expose && s.flight.is_none() && s.write.is_none() => {
-                s.failed = !expose(world, &mut s);
+                let fired = expose(world, &mut s);
+                s.failed = !fired;
+                if fired {
+                    if let Some(mut queue) =
+                        world.get_resource_mut::<super::sanctuary_audio::AudioEventQueue>()
+                    {
+                        queue.push(super::sanctuary_audio::AudioCue::PhotoShutter);
+                    }
+                }
             }
             Some(Action::Older) => {
                 s.selected = (s.selected + 1).min(s.entries.len().saturating_sub(1))

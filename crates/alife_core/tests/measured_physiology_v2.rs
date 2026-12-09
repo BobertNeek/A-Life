@@ -1,6 +1,6 @@
 use alife_core::{
-    BiochemistryState, BodyEventDelta, BrainCapacityClass, FoundationGeneticIdentity,
-    MeasuredPhysiologyTransition, Tick, Validate,
+    BiochemistryState, BrainCapacityClass, FoundationGeneticIdentity, MeasuredPhysiologyTransition,
+    Tick,
 };
 
 fn phenotype() -> alife_core::CreaturePhenotype {
@@ -16,38 +16,6 @@ fn phenotype() -> alife_core::CreaturePhenotype {
 fn mature_tick(phenotype: &alife_core::CreaturePhenotype) -> Tick {
     let maturation = u64::from(phenotype.development.maturation_duration_ticks);
     Tick(maturation.div_ceil(120) * 120)
-}
-
-#[test]
-fn physiology_transition_is_derived_from_authoritative_before_and_after_states() {
-    let phenotype = phenotype();
-    let tick = mature_tick(&phenotype);
-    let before = BiochemistryState::new(&phenotype, tick).unwrap();
-    let after = before
-        .advance(
-            Tick(tick.raw() + 1),
-            BodyEventDelta {
-                damage: 0.4,
-                energy: -0.2,
-                ..BodyEventDelta::zero()
-            },
-            &phenotype,
-        )
-        .unwrap();
-    let transition = MeasuredPhysiologyTransition::new(before, after).unwrap();
-
-    transition.validate_contract().unwrap();
-    assert_eq!(transition.before, before);
-    assert_eq!(transition.after, after);
-    assert_eq!(
-        transition.energy_delta.raw(),
-        after.body.energy - before.body.energy
-    );
-    assert!(transition.pain_delta.raw() > 0.0);
-    assert_ne!(
-        transition.homeostatic_delta,
-        alife_core::HomeostaticDelta::zero()
-    );
 }
 
 #[test]

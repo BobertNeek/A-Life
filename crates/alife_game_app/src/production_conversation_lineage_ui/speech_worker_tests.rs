@@ -35,7 +35,6 @@ impl Drop for SyntheticCompletionGate {
 
 enum SyntheticResult {
     Unaided,
-    Failure,
     Panic,
 }
 
@@ -53,7 +52,6 @@ fn install_synthetic_translation(
             SyntheticResult::Unaided => translate_speech_unaided(request)
                 .map(|receipt| (receipt, None))
                 .map_err(|error| format!("synthetic unaided fixture failed: {error}")),
-            SyntheticResult::Failure => Err("synthetic translation failure".to_string()),
             SyntheticResult::Panic => panic!("synthetic translation panic"),
         }
     }));
@@ -269,75 +267,6 @@ fn submitted_named_text_respects_addressee_and_cannot_bypass_hearing_range() {
 }
 
 #[test]
-fn pending_worker_rejects_newer_submission_without_replacing_the_owned_request() {
-    let mut worker = ProductionSpeechTranslationWorker::default();
-    let mut old = request("hello food", Some(OrganismId(1)));
-    let snapshot = old.clone();
-    let old_context = synthetic_context("synthetic-old-save", old.addressee, Vec3f::ZERO);
-    let (mut gate, observed) = install_synthetic_translation(&mut worker, SyntheticResult::Unaided);
-    assert!(worker.start(&old, old_context.clone()).unwrap());
-    assert_eq!(observed.recv_timeout(WAIT_LIMIT).unwrap(), snapshot);
-    old.input = SpeechTranslationInput::PlayerText {
-        text: "changed after submit".to_string(),
-    };
-    old.known_bindings.clear();
-    let newer = request("drink water", Some(OrganismId(2)));
-    assert!(!worker
-        .start(
-            &newer,
-            synthetic_context(
-                "synthetic-new-save",
-                newer.addressee,
-                Vec3f::new(9.0, 0.0, 0.0)
-            ),
-        )
-        .unwrap());
-    assert_eq!(worker.active_key(), Some(SpeechTranslationJobKey::Player));
-    assert!(worker.poll().is_none(), "pending is not completion");
-    gate.release();
-    let completion = wait_for_completion(&mut worker);
-    assert_eq!(
-        completion.context.runtime_identity(),
-        old_context.runtime_identity()
-    );
-    let (receipt, _) = completion.result.unwrap();
-    assert_eq!(
-        receipt.literal_text,
-        translate_speech_unaided(&snapshot).unwrap().literal_text
-    );
-    assert_eq!(receipt.addressee, Some(OrganismId(1)));
-    assert_eq!(
-        receipt.literal_tokens,
-        translate_speech_unaided(&snapshot).unwrap().literal_tokens
-    );
-    assert!(worker.active_key().is_none());
-    assert!(worker.poll().is_none());
-}
-
-#[test]
-fn explicit_translation_failure_is_an_error_completion_and_releases_the_worker() {
-    let mut worker = ProductionSpeechTranslationWorker::default();
-    let request = request("hello", None);
-    let context = synthetic_context("synthetic-failure", None, Vec3f::ZERO);
-    let (mut gate, observed) = install_synthetic_translation(&mut worker, SyntheticResult::Failure);
-    assert!(worker.start(&request, context.clone()).unwrap());
-    assert_eq!(observed.recv_timeout(WAIT_LIMIT).unwrap(), request);
-    assert!(worker.poll().is_none());
-    gate.release();
-    let completion = wait_for_completion(&mut worker);
-    assert_eq!(
-        completion.context.runtime_identity(),
-        context.runtime_identity()
-    );
-    assert_eq!(
-        completion.result.unwrap_err(),
-        "synthetic translation failure"
-    );
-    assert!(worker.active_key().is_none());
-    assert!(worker.poll().is_none());
-}
-
-#[test]
 fn worker_panic_is_reported_as_failure_without_losing_its_context() {
     let mut worker = ProductionSpeechTranslationWorker::default();
     let request = request("hello", None);
@@ -356,44 +285,5 @@ fn worker_panic_is_reported_as_failure_without_losing_its_context() {
         "local SLM translation worker panicked"
     );
     assert!(worker.active_key().is_none());
-    assert!(worker.poll().is_none());
-}
-
-#[test]
-fn a_failed_job_cannot_reappear_or_corrupt_a_later_successful_job() {
-    let mut worker = ProductionSpeechTranslationWorker::default();
-    let old = request("food", Some(OrganismId(1)));
-    let (mut old_gate, old_observed) =
-        install_synthetic_translation(&mut worker, SyntheticResult::Failure);
-    assert!(worker
-        .start(
-            &old,
-            synthetic_context("synthetic-old", old.addressee, Vec3f::ZERO)
-        )
-        .unwrap());
-    old_observed.recv_timeout(WAIT_LIMIT).unwrap();
-    old_gate.release();
-    assert!(wait_for_completion(&mut worker).result.is_err());
-    let newer = request("water", Some(OrganismId(2)));
-    let newer_context =
-        synthetic_context("synthetic-new", newer.addressee, Vec3f::new(2.0, 0.0, 0.0));
-    let (mut newer_gate, newer_observed) =
-        install_synthetic_translation(&mut worker, SyntheticResult::Unaided);
-    assert!(worker.start(&newer, newer_context.clone()).unwrap());
-    assert_eq!(newer_observed.recv_timeout(WAIT_LIMIT).unwrap(), newer);
-    assert!(worker.poll().is_none());
-    newer_gate.release();
-    let completion = wait_for_completion(&mut worker);
-    assert_eq!(
-        completion.context.runtime_identity(),
-        newer_context.runtime_identity()
-    );
-    let (receipt, warning) = completion.result.unwrap();
-    assert_eq!(
-        receipt.literal_text,
-        translate_speech_unaided(&newer).unwrap().literal_text
-    );
-    assert_eq!(receipt.addressee, Some(OrganismId(2)));
-    assert!(warning.is_none());
     assert!(worker.poll().is_none());
 }

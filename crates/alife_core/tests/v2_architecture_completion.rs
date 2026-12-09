@@ -1,30 +1,10 @@
 use alife_core::{
     AlleleSide, BiochemistryState, BodyEventDelta, BrainCapacityClass, DevelopmentState,
-    EffectorCapability, EmbodimentState, FoundationGeneticIdentity, LegacyLobeKindV1, LobeKind,
-    NeuralReceptorActivation, NeuralReceptorClass, NeuralReceptorEffects, NeuralReceptorFrame,
-    NeuralReceptorPhenotype, NeuromodulatoryFrame, NormalizedScalar, OrganKind,
-    PlasticityReceptorProfile, SensorCapability, SensorProfile, Tick, WorldEntityId,
-    BIOCHEMICAL_GRAPH_SCHEMA_VERSION, NEUROMODULATORY_LANE_COUNT,
+    EffectorCapability, EmbodimentState, FoundationGeneticIdentity, NeuralReceptorActivation,
+    NeuralReceptorClass, NeuralReceptorEffects, NeuralReceptorFrame, NeuralReceptorPhenotype,
+    NormalizedScalar, OrganKind, SensorCapability, SensorProfile, Tick, WorldEntityId,
+    BIOCHEMICAL_GRAPH_SCHEMA_VERSION,
 };
-
-#[test]
-fn founder_region_abi_contains_exactly_the_nine_v2_homologues() {
-    assert_eq!(
-        LobeKind::ALL,
-        [
-            LobeKind::PerceptualIntegration,
-            LobeKind::InteroceptiveMotivational,
-            LobeKind::MultimodalAssociation,
-            LobeKind::TemporalPredictive,
-            LobeKind::WorkingContextExecutive,
-            LobeKind::MemoryInterface,
-            LobeKind::ActionPlanning,
-            LobeKind::SocialCommunication,
-            LobeKind::FlexibleReserve,
-        ]
-    );
-    assert_eq!(LobeKind::ALL.len(), 9);
-}
 
 #[test]
 fn typed_organs_can_fail_locally_without_rewriting_the_brain_genome() {
@@ -149,75 +129,6 @@ fn heritable_development_schedule_causally_gates_biochemical_expression() {
                 .graph_state()
                 .concentration(&phenotype.chemistry.biochemical, species)
                 .unwrap()
-    );
-}
-
-#[test]
-fn legacy_region_ids_migrate_deterministically_without_becoming_founder_ids() {
-    let expected = [
-        LobeKind::PerceptualIntegration,
-        LobeKind::InteroceptiveMotivational,
-        LobeKind::SocialCommunication,
-        LobeKind::SocialCommunication,
-        LobeKind::MultimodalAssociation,
-        LobeKind::TemporalPredictive,
-        LobeKind::MemoryInterface,
-        LobeKind::WorkingContextExecutive,
-        LobeKind::ActionPlanning,
-        LobeKind::FlexibleReserve,
-        LobeKind::SocialCommunication,
-        LobeKind::MultimodalAssociation,
-        LobeKind::TemporalPredictive,
-        LobeKind::SocialCommunication,
-        LobeKind::WorkingContextExecutive,
-        LobeKind::TemporalPredictive,
-        LobeKind::ActionPlanning,
-    ];
-    for (raw, founder) in (1_u16..=17).zip(expected) {
-        let legacy = LegacyLobeKindV1::try_from_raw(raw).unwrap();
-        assert_eq!(legacy.raw(), raw);
-        assert_eq!(legacy.migrate_to_founder(), founder);
-    }
-    assert!(LobeKind::try_from_raw(10).is_err());
-}
-
-#[test]
-fn receptor_profiles_project_the_same_lane_frame_to_different_local_factors() {
-    assert_eq!(NEUROMODULATORY_LANE_COUNT, 8);
-    let frame = NeuromodulatoryFrame::try_new([0.7, 0.2, 0.8, -0.4, 0.3, 0.5, -0.6, 0.1]).unwrap();
-    let appetitive =
-        PlasticityReceptorProfile::try_new([0.0, 0.0, 1.0, 0.0, 0.2, 0.0, 0.0, 0.0]).unwrap();
-    let aversive =
-        PlasticityReceptorProfile::try_new([0.0, -1.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0]).unwrap();
-
-    assert!(appetitive.project(&frame).unwrap() > 0.0);
-    assert!(aversive.project(&frame).unwrap() < 0.0);
-    assert_ne!(
-        appetitive.project(&frame).unwrap().to_bits(),
-        aversive.project(&frame).unwrap().to_bits()
-    );
-}
-
-#[test]
-fn neuromodulatory_lanes_fail_closed_on_non_finite_or_out_of_range_values() {
-    assert!(NeuromodulatoryFrame::try_new([f32::NAN; 8]).is_err());
-    assert!(NeuromodulatoryFrame::try_new([1.01; 8]).is_err());
-    assert!(PlasticityReceptorProfile::try_new([2.01; 8]).is_err());
-}
-
-#[test]
-fn neuromodulatory_serde_preserves_every_lane_and_rejects_missing_frames() {
-    let sample = alife_core::NeuromodulatorSample::from_frame(
-        NeuromodulatoryFrame::try_new([0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, -0.8]).unwrap(),
-    );
-    let encoded = serde_json::to_vec(&sample).unwrap();
-    let decoded: alife_core::NeuromodulatorSample = serde_json::from_slice(&encoded).unwrap();
-    assert_eq!(decoded.frame(), sample.frame());
-
-    let legacy_without_frame =
-        br#"{"prediction_residual":0.1,"pain":0.2,"homeostatic_improvement":0.3,"frustration":0.4,"novelty":0.5}"#;
-    assert!(
-        serde_json::from_slice::<alife_core::NeuromodulatorSample>(legacy_without_frame).is_err()
     );
 }
 

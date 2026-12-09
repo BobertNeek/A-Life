@@ -104,6 +104,7 @@ pub(super) fn sync(
     mut commands: Commands,
     time: Res<Time>,
     ux: Option<Res<Fvr05ProductionUxStateResource>>,
+    settings: Option<Res<super::settings_runtime::PlayerSettingsState>>,
     frame: Option<Res<LiveBrainPresentationFrameResource>>,
     roots: Query<
         (
@@ -133,20 +134,28 @@ pub(super) fn sync(
 ) {
     let paused = ux.as_ref().is_some_and(|ux| ux.settings.paused);
     let speed = ux.as_ref().map_or(1.0, |ux| ux.animation_speed);
+    let show_cues = settings
+        .as_deref()
+        .is_none_or(|s| s.live_preview().gameplay.care_and_sleep_cues);
+    let reduced_motion = settings
+        .as_deref()
+        .is_some_and(|s| s.live_preview().accessibility.reduced_motion);
     let camera_rotation = cameras.iter().next().map_or(Quat::IDENTITY, |t| t.rotation);
     // Reconcile even without a new world tick: missing authority must clear the cue,
     // and a held/interpolated root or moving camera still changes its displayed pose.
     let mut eligible = BTreeMap::new();
-    if let Some(frame) = frame.as_ref() {
-        for (entity, root, visual, transform) in &roots {
-            if transform.scale.is_finite()
-                && transform.scale.abs().min_element() > f32::EPSILON
-                && sleeping_individual(&frame.current, root, visual)
-            {
-                eligible.insert(
-                    (root.stable_id.raw(), root.organism_id.raw()),
-                    (entity, *transform),
-                );
+    if show_cues {
+        if let Some(frame) = frame.as_ref() {
+            for (entity, root, visual, transform) in &roots {
+                if transform.scale.is_finite()
+                    && transform.scale.abs().min_element() > f32::EPSILON
+                    && sleeping_individual(&frame.current, root, visual)
+                {
+                    eligible.insert(
+                        (root.stable_id.raw(), root.organism_id.raw()),
+                        (entity, *transform),
+                    );
+                }
             }
         }
     }
@@ -158,8 +167,12 @@ pub(super) fn sync(
     for (entity, mut cue, mut transform, children) in &mut cues {
         let key = (cue.stable_id.raw(), cue.organism_id.raw());
         if let Some((_, pose)) = eligible.get(&key).filter(|(root, _)| *root == cue.root) {
-            cue.seconds =
-                advance_fvr04_animation_phase(cue.seconds, time.delta_secs(), speed, paused);
+            if reduced_motion {
+                cue.seconds = 0.0;
+            } else {
+                cue.seconds =
+                    advance_fvr04_animation_phase(cue.seconds, time.delta_secs(), speed, paused);
+            }
             let next = cue_transform(pose, camera_rotation, cue.seconds);
             if *transform != next {
                 *transform = next;

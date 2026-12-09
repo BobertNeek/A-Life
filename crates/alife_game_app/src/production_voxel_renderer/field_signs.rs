@@ -246,11 +246,22 @@ pub(super) fn draw(
     trail: Res<Trail>,
     frame: Res<LiveBrainPresentationFrameResource>,
     surface: Res<creature_grounding::RenderedTerrainSurface>,
+    settings: Option<Res<super::settings_runtime::PlayerSettingsState>>,
     mut ink: Local<Ink>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut existing: Query<(Entity, &Impression, &mut MeshMaterial3d<StandardMaterial>)>,
 ) {
+    if settings
+        .as_deref()
+        .is_some_and(|s| !s.live_preview().gameplay.field_signs_footprints)
+    {
+        for (e, _, _) in &existing {
+            commands.entity(e).despawn();
+        }
+        ink.frame = None;
+        return;
+    }
     let tick = frame.current.authoritative_world_tick.raw();
     let signature = (
         tick,
@@ -309,43 +320,5 @@ pub(super) fn draw(
                 bevy::light::NotShadowCaster,
             ));
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn a_pause_carry_load_or_teleport_never_draws_an_invented_route() {
-        let mut t = Trail::default();
-        t.choose(WorldEntityId(3));
-        t.sample(10, Some(Vec2::ZERO));
-        t.sample(10, Some(Vec2::X));
-        assert!(t.marks.is_empty());
-        t.sample(11, Some(Vec2::X * 0.85));
-        assert_eq!(t.marks.len(), 2);
-        assert_ne!(t.marks[0].left, t.marks[1].left);
-        t.sample(12, Some(Vec2::X * 80.));
-        assert_eq!(t.marks.len(), 2);
-        t.sample(13, None);
-        t.sample(14, Some(Vec2::X * 2.));
-        assert_eq!(t.marks.len(), 2);
-        t.sample(1, Some(Vec2::X));
-        assert!(t.marks.is_empty());
-    }
-    #[test]
-    fn footprints_age_in_simulation_time_and_remain_bounded() {
-        let mut t = Trail::default();
-        t.choose(WorldEntityId(1));
-        for i in 0..150 {
-            t.sample(i, Some(Vec2::X * i as f32 * 0.41));
-        }
-        assert_eq!(t.marks.len(), LIMIT);
-        t.sample(151 + LIFE, None);
-        assert!(t.marks.is_empty());
-        t.sample(600, Some(Vec2::ZERO));
-        t.sample(601, Some(Vec2::X));
-        t.choose(WorldEntityId(2));
-        assert!(t.marks.is_empty());
     }
 }

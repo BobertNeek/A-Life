@@ -62,7 +62,8 @@ fn graded_setup(w: &mut HeadlessWorld, id: OrganismId, mode: &str, c: Graded) ->
     let f = s.entity(food).ok_or("missing original edible")?;
     let y = s.entity(toy).ok_or("missing original toy")?;
     if f.kind != K::Food
-        || !(f.nutrition > 0.)
+        || f.nutrition.is_nan()
+        || f.nutrition <= 0.
         || f.hazard_pain != 0.
         || y.kind != K::ActivityToy
         || [f, y].iter().any(|o| {

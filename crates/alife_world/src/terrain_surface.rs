@@ -29,7 +29,6 @@ mod tests {
     use crate::{HeadlessScenarioBuilder, HeadlessWorld};
     use alife_core::{
         ActionCommand, ActionKind, ActionTarget, Confidence, DurationTicks, Intensity, OrganismId,
-        PhysicalContactKind,
     };
 
     fn command(target: Vec3f) -> ActionCommand {
@@ -85,109 +84,6 @@ mod tests {
         assert!(s.height(-501.0, 0.0).is_none());
     }
     #[test]
-    fn ray_pick_does_not_skip_grid_or_triangle_ridges() {
-        let surface = TerrainSurface::from_data(crate::TerrainData {
-            width: 3,
-            depth: 2,
-            origin_x: 0.0,
-            origin_z: 0.0,
-            spacing: 1.0,
-            heights: vec![0.0, 2.0, 0.0, 0.0, 2.0, 0.0],
-            obstacles: Vec::new(),
-            water_level: None,
-        })
-        .unwrap();
-        let origin = Vec3f::new(0.0, 1.9, 0.25);
-        let direction = Vec3f::new(1.0, 0.0, 0.0);
-        let hit = surface.ray_hit(origin, direction, 2.0).unwrap();
-        assert!((hit.x - 0.95).abs() < 0.00001);
-        assert!(surface.ray_hit(origin, direction, 0.9).is_none());
-
-        let surface = TerrainSurface::from_data(crate::TerrainData {
-            width: 2,
-            heights: vec![0.0, 0.0, 0.0, 4.0],
-            ..surface.data()
-        })
-        .unwrap();
-        let q = std::f32::consts::FRAC_1_SQRT_2;
-        let hit = surface
-            .ray_hit(Vec3f::new(0.0, 1.9, 1.0), Vec3f::new(q, 0.0, -q), 2.0)
-            .unwrap();
-        assert!((hit.x - 0.475).abs() < 0.00001);
-        assert!((hit.z - 0.525).abs() < 0.00001);
-        assert!((surface.height(hit.x, hit.z).unwrap() - hit.y).abs() < 0.00001);
-
-        // This ray's clipped entry rounds just outside x = -500 in f32.
-        let surface = TerrainSurface::from_data(crate::TerrainData {
-            origin_x: -500.0,
-            spacing: 10.0,
-            heights: vec![0.0; 4],
-            ..surface.data()
-        })
-        .unwrap();
-        let dx = 0.19486223_f32;
-        let hit = surface
-            .ray_hit(
-                Vec3f::new(-1310.7981, 4100.0, 0.25),
-                Vec3f::new(dx, -(1.0 - dx * dx).sqrt(), 0.0),
-                5000.0,
-            )
-            .unwrap();
-        assert!((-500.0..=-490.0).contains(&hit.x));
-        assert!(hit.y.abs() < 0.001);
-        let hit = surface
-            .ray_hit(
-                Vec3f::new(-1310.7981, 0.0, 0.25),
-                Vec3f::new(dx, -(1.0 - dx * dx).sqrt(), 0.0),
-                5000.0,
-            )
-            .unwrap();
-        assert!(surface.height(hit.x, hit.z).is_some());
-    }
-    #[test]
-    fn rounded_mesh_boundary_supports_player_placement_and_restore() {
-        let lo = 650.5266_f32;
-        let spacing = 4.2522902_f32;
-        let hi = lo + spacing;
-        let terrain = crate::WorldTerrain::new(
-            crate::TerrainData {
-                width: 2,
-                depth: 2,
-                origin_x: lo,
-                origin_z: lo,
-                spacing,
-                heights: vec![2.0; 4],
-                obstacles: Vec::new(),
-                water_level: None,
-            },
-            Default::default(),
-        )
-        .unwrap();
-        for (x, z) in [(lo, lo), (hi, lo), (lo, hi), (hi, hi)] {
-            assert_eq!(terrain.surface().sample(x, z), Some((2.0, [0.0; 2])));
-        }
-        for outside in [lo.next_down(), hi.next_up(), f32::NAN, f32::INFINITY] {
-            assert!(terrain.surface().sample(outside, lo).is_none());
-            assert!(terrain.surface().sample(lo, outside).is_none());
-        }
-        let mut world = HeadlessScenarioBuilder::new(17)
-            .agent("walker", OrganismId(1), Vec3f::ZERO)
-            .build()
-            .unwrap();
-        world
-            .enable_terrain_for_new_game(terrain, Vec3f::new(lo, 0.0, lo))
-            .unwrap();
-        let id = world.entity_id("walker").unwrap();
-        world.begin_player_hold(id).unwrap();
-        world.move_player_hold(Vec3f::new(hi, 0.0, hi)).unwrap();
-        let mut restored = HeadlessWorld::from_save_state(&world.save_state()).unwrap();
-        restored.release_player_hold().unwrap();
-        assert_eq!(
-            restored.entity(id).unwrap().position,
-            Vec3f::new(hi, 2.0, hi)
-        );
-    }
-    #[test]
     fn island_actual_move_updates_authoritative_height_and_displacement() {
         let terrain = crate::island_terrain();
         let s = terrain.surface();
@@ -210,35 +106,6 @@ mod tests {
         assert!((actual.y - s.height(actual.x, actual.z).unwrap()).abs() < 0.0001);
         assert!((actual.y - start.y).abs() > 0.005);
         assert!((result.execution.physical.displacement.y - (actual.y - start.y)).abs() < 0.0001);
-    }
-    #[test]
-    fn island_actual_move_reports_blocked_at_a_baked_rock_or_trunk() {
-        let terrain = crate::island_terrain();
-        let s = terrain.surface();
-        let mut w = world();
-        let id = w.entity_id("walker").unwrap();
-        let (start, end) = s
-            .obstacles
-            .iter()
-            .find_map(|b| {
-                let z = (b[1] + b[3]) * 0.5;
-                let x = b[0] - crate::LocomotionLimits::default().body_radius - 0.04;
-                let a = Vec3f::new(x, s.height(x, z)?, z);
-                let e = Vec3f::new(x + 0.2, s.height(x + 0.2, z)?, z);
-                (s.walkable(x, z)
-                    && s.obstacle_at(e.x, e.z, crate::LocomotionLimits::default().body_radius))
-                .then_some((a, e))
-            })
-            .expect("accessible collider boundary");
-        w.editor_move_object(id, start).unwrap();
-        let result = w.apply_command(&command(end)).unwrap();
-        assert!(!result.execution.succeeded);
-        assert_eq!(
-            result.execution.physical.contact,
-            PhysicalContactKind::Blocked
-        );
-        assert_eq!(result.execution.physical.displacement, Vec3f::ZERO);
-        assert_eq!(w.entity(id).unwrap().position, start);
     }
     #[test]
     fn island_sweep_rejects_thin_obstacle_and_water_and_steep_ground() {

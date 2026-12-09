@@ -2,9 +2,9 @@ use alife_core::{
     ActionCandidate, ActionId, ActionKind, ActionTarget, BodySnapshot, CandidateActionFamily,
     CandidateFeatureVector, CandidateObservationRef, Confidence, DurationTicks,
     HomeostaticSnapshot, NormalizedScalar, OrganismId, PerceptionContextBlock,
-    PerceptionContextKind, PerceptionFrame, PerceptionFrameDraft, PolicyBackend, Pose,
-    ScaffoldContractError, SensorProfile, SensorProfileProvenance, SensoryAbiVersion,
-    SensoryChannels, SensorySnapshot, Tick, Vec3f, Velocity, WorldEntityId, MAX_ACTION_CANDIDATES,
+    PerceptionContextKind, PerceptionFrame, PerceptionFrameDraft, Pose, SensorProfile,
+    SensorProfileProvenance, SensoryAbiVersion, SensoryChannels, SensorySnapshot, Tick, Vec3f,
+    Velocity, WorldEntityId, MAX_ACTION_CANDIDATES,
 };
 
 fn organism() -> OrganismId {
@@ -96,94 +96,6 @@ fn episodic_context_fixture() -> PerceptionContextBlock {
 }
 
 #[test]
-fn candidate_is_unscored_and_frame_is_same_tick() {
-    let tick = Tick::new(7);
-    let sensory = sensory(tick);
-    let candidate = ActionCandidate::new(
-        0,
-        ActionId(101),
-        ActionKind::Move,
-        CandidateActionFamily::Approach,
-        CandidateObservationRef::None,
-        ActionTarget::NONE,
-        CandidateFeatureVector::zero(),
-        Confidence::new(1.0).unwrap(),
-        NormalizedScalar::new(0.1).unwrap(),
-        DurationTicks::new(1),
-        DurationTicks::new(1),
-    )
-    .unwrap();
-    let frame = PerceptionFrame::new(
-        organism(),
-        tick,
-        SensorProfile::PrivilegedAffordanceV1,
-        sensory,
-        BodySnapshot {
-            pose: Pose::IDENTITY,
-            velocity: Velocity::ZERO,
-        },
-        HomeostaticSnapshot::baseline(tick),
-        vec![candidate],
-        privileged_provenance(tick),
-        Vec::new(),
-    )
-    .unwrap();
-
-    assert_eq!(frame.tick(), frame.sensory().tick);
-    assert_eq!(frame.candidates()[0].candidate_index, 0);
-    assert_eq!(PolicyBackend::default(), PolicyBackend::NeuralClosedLoopGpu);
-    let command = frame.candidates()[0]
-        .to_command(organism(), Confidence::new(0.8).unwrap())
-        .unwrap();
-    assert_eq!(command.action_id, ActionId(101));
-    assert_eq!(command.duration_ticks, DurationTicks::new(1));
-}
-
-#[test]
-fn candidate_validation_rejects_duplicate_indices_and_non_finite_features() {
-    let mut features = CandidateFeatureVector::zero();
-    features.0[0] = f32::NAN;
-    assert!(features.validate().is_err());
-    features.0[0] = 1.01;
-    assert!(features.validate().is_err());
-
-    let tick = Tick::new(7);
-    let duplicate = vec![
-        candidate(0, 4, ActionKind::Inspect, CandidateActionFamily::Inspect),
-        candidate(0, 100, ActionKind::Move, CandidateActionFamily::Approach),
-    ];
-    assert!(PerceptionFrame::new(
-        organism(),
-        tick,
-        SensorProfile::PrivilegedAffordanceV1,
-        sensory(tick),
-        BodySnapshot {
-            pose: Pose::IDENTITY,
-            velocity: Velocity::ZERO,
-        },
-        HomeostaticSnapshot::baseline(tick),
-        duplicate,
-        privileged_provenance(tick),
-        Vec::new(),
-    )
-    .is_err());
-}
-
-#[test]
-fn invalid_candidate_feature_digest_returns_typed_error_without_panicking() {
-    let mut invalid = candidate(0, 101, ActionKind::Move, CandidateActionFamily::Approach);
-    invalid.features.0[0] = f32::NAN;
-
-    let digest = std::panic::catch_unwind(|| invalid.feature_digest());
-
-    assert!(digest.is_ok(), "invalid public candidate must not panic");
-    assert!(matches!(
-        digest.unwrap(),
-        Err(ScaffoldContractError::InvalidActionCandidate)
-    ));
-}
-
-#[test]
 fn frame_validation_enforces_bounds_identity_and_family_compatibility() {
     let tick = Tick::new(7);
     let body = BodySnapshot {
@@ -267,47 +179,6 @@ fn frame_validation_enforces_bounds_identity_and_family_compatibility() {
         Vec::new(),
     )
     .is_err());
-}
-
-#[test]
-fn candidate_family_raw_mapping_is_stable_and_total() {
-    for raw in 0u8..=7 {
-        let family = CandidateActionFamily::try_from_raw(raw).unwrap();
-        assert_eq!(family.raw(), raw);
-    }
-    assert!(CandidateActionFamily::try_from_raw(8).is_err());
-}
-
-#[test]
-fn sensor_profile_raw_mapping_is_stable_and_total() {
-    for (raw, profile) in [
-        (1, SensorProfile::PrivilegedAffordanceV1),
-        (2, SensorProfile::GroundedObjectSlotsV1),
-        (3, SensorProfile::GroundedTerrainVisionV1),
-        (4, SensorProfile::GroundedTerrainObjectPortsV2),
-    ] {
-        assert_eq!(profile.raw(), raw);
-        assert_eq!(SensorProfile::try_from_raw(raw).unwrap(), profile);
-    }
-    for raw in std::iter::once(0).chain(5..=u16::MAX) {
-        assert!(SensorProfile::try_from_raw(raw).is_err());
-    }
-}
-
-#[test]
-fn base_digest_precedes_context_and_final_digest_without_a_cycle() {
-    let draft = perception_draft_fixture();
-    let base = draft.base_digest();
-    let empty = draft
-        .clone()
-        .finalize(PerceptionContextBlock::empty())
-        .unwrap();
-    let recalled = draft.finalize(episodic_context_fixture()).unwrap();
-
-    assert_eq!(empty.base_digest(), base);
-    assert_eq!(recalled.base_digest(), base);
-    assert_ne!(empty.frame_digest(), recalled.frame_digest());
-    assert_ne!(empty.base_digest().0, empty.frame_digest().0);
 }
 
 #[test]

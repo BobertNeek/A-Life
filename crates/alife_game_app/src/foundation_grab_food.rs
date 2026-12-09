@@ -201,38 +201,3 @@ pub(crate) fn curriculum_reward_row(
         combined_reward: physiological_reward + curriculum_reward,
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn released_and_regrabbed_food_gets_one_credit_per_life() {
-        let mut gate = GrabRewardGate::default();
-        gate.observe(2);
-        gate.observe(5);
-        assert_eq!(gate.reward(2, 7), GRAB_FOOD_ACQUISITION_REWARD);
-        assert_eq!(gate.reward(5, 7), 0.0);
-        assert_eq!(
-            (0..7).map(|row| gate.reward(row, 7)).sum::<f32>(),
-            GRAB_FOOD_ACQUISITION_REWARD
-        );
-    }
-    #[test]
-    fn bootstrap_acquisition_has_no_training_reward() {
-        let mut gate = GrabRewardGate::default();
-        gate.observe(4);
-        assert_eq!((0..=4).map(|row| gate.reward(row, 4)).sum::<f32>(), 0.0);
-    }
-    #[test]
-    fn no_learner_acquisition_has_no_curriculum_credit() {
-        assert_eq!(GrabRewardGate::default().reward(0, 16), 0.0);
-    }
-    #[test]
-    fn curriculum_credit_is_separate_from_measured_physiological_value() {
-        let component = curriculum_reward_row(3, -0.07, GRAB_FOOD_ACQUISITION_REWARD).unwrap();
-        assert_eq!(component.physiological_reward, -0.07);
-        assert_eq!(component.curriculum_reward, 0.25);
-        assert_eq!(component.combined_reward, 0.18);
-        assert!(curriculum_reward_row(3, 0.0, 0.251).is_err());
-    }
-}

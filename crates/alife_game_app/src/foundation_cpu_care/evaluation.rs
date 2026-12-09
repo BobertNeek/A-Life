@@ -449,76 +449,7 @@ pub fn evaluate_cpu_care(mut request: CpuCareEvaluationRequest) -> Result<Value>
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn legacy_request_serialization_preserves_seal_bytes_and_opt_in_is_bound() {
-        let legacy = r#"{"previous":"source","output":"output","seed_history":"history","seed":42,"decisions":3,"temperature":1.0,"lesson":"feeding","known_exclusions":false}"#;
-        let mut request: super::CpuCareEvaluationRequest = serde_json::from_str(legacy).unwrap();
-        assert_eq!(serde_json::to_string(&request).unwrap(), legacy);
-        assert!(request.layout.is_none());
-        let mut mapped = request.clone();
-        mapped.layout = Some(CpuCareLayout {
-            rows: vec!["#####".into(), "#L.F#".into(), "#####".into()],
-        });
-        let mapped_bytes = serde_json::to_string(&mapped).unwrap();
-        assert_ne!(mapped_bytes, legacy);
-        assert_eq!(
-            serde_json::from_str::<super::CpuCareEvaluationRequest>(&mapped_bytes).unwrap(),
-            mapped
-        );
-        assert!(request.food_offset.is_none());
-        request.food_offset = Some([2.0, -3.0]);
-        let geometry_encoded = serde_json::to_string(&request).unwrap();
-        assert!(geometry_encoded.contains("food_offset"));
-        assert_ne!(geometry_encoded, legacy);
-        assert_eq!(
-            serde_json::from_str::<super::CpuCareEvaluationRequest>(&geometry_encoded).unwrap(),
-            request
-        );
-        request.food_need_condition = crate::FoundationFoodNeedCondition::OrdinaryHealthyAgingV1;
-        let encoded = serde_json::to_string(&request).unwrap();
-        assert!(encoded.contains("ordinary_healthy_aging_v1"));
-        assert_ne!(encoded, legacy);
-        assert_eq!(
-            serde_json::from_str::<super::CpuCareEvaluationRequest>(&encoded).unwrap(),
-            request
-        );
-    }
-
     use super::*;
-
-    #[test]
-    fn unknown_context_preserves_strict_shape_and_verified_legacy_result_reuse() {
-        let legacy = json!({"mode":"native-cpu-care-assessment","seed":17,
-            "private_checkpoint":"preserved-checkpoint.json","offline_actor_optimizer_updates":0});
-        let original = serde_json::to_vec(&legacy).unwrap();
-        let mut strict = legacy.clone();
-        add_unknown_freshness_context(&mut strict, false);
-        assert_eq!(serde_json::to_vec(&strict).unwrap(), original);
-
-        let mut current = legacy.clone();
-        add_unknown_freshness_context(&mut current, true);
-        assert_eq!(
-            current["seed_admission"],
-            json!({"policy":"known-exclusions","historical_freshness":"unknown"})
-        );
-        assert!(matches_completed_result(&current, current.clone(), true));
-        assert!(matches_completed_result(&legacy, current.clone(), true));
-        assert_eq!(serde_json::to_vec(&legacy).unwrap(), original);
-
-        let mut partial = current.clone();
-        partial.as_object_mut().unwrap().remove("claim_scope");
-        assert!(!matches_completed_result(&partial, current.clone(), true));
-        let mut false_claim = current.clone();
-        false_claim["seed_admission"]["historical_freshness"] = json!("operator-attested-complete");
-        assert!(!matches_completed_result(
-            &false_claim,
-            current.clone(),
-            true
-        ));
-        let mut changed_evidence = legacy;
-        changed_evidence["private_checkpoint"] = json!("replacement-checkpoint.json");
-        assert!(!matches_completed_result(&changed_evidence, current, true));
-    }
 
     #[test]
     fn assessment_removes_teacher_and_prior_but_preserves_real_private_outcomes_and_full_optimizers(

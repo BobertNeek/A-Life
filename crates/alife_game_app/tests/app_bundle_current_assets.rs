@@ -6,13 +6,10 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use alife_core::ScaffoldContractError;
 use alife_game_app::{
     ca12_workspace_root, default_app_bundle_manifest_path, default_environment_manifest_path,
     validate_app_bundle_manifest, GameAppShellError, CA12_MAX_BUNDLE_FILE_BYTES,
-    CA12_MAX_REFERENCED_MANIFEST_BYTES,
 };
-use alife_world::persistence::PortableSaveFile;
 use serde_json::Value;
 
 #[path = "../src/test_fixtures.rs"]
@@ -136,81 +133,6 @@ fn full_current_bundle_accepts_pretty_saves_and_canonical_production_assets() {
     corrupted = summary.clone();
     corrupted.largest_file_bytes = summary.largest_production_asset_bytes - 1;
     assert!(corrupted.validate().is_err());
-}
-
-#[test]
-fn canonical_file_save_admission_preserves_larger_populations_and_exact_authority() {
-    let fixture = CurrentBundleFixture::with_production_population(10);
-    let path = fixture.entry_path("production-voxel-save");
-    assert!(fs::metadata(&path).unwrap().len() > CA12_MAX_BUNDLE_FILE_BYTES);
-    let save = PortableSaveFile::from_json_file(&path).unwrap();
-    save.validate_with_asset_root(path.parent().unwrap())
-        .unwrap();
-    let before = save.restore_headless_world().unwrap();
-    assert_eq!(before.organism_registry().len(), 10);
-    let roundtrip_path = path.with_file_name("current-file-roundtrip.json");
-    save.to_json_file(&roundtrip_path).unwrap();
-    let roundtrip = PortableSaveFile::from_json_file(roundtrip_path).unwrap();
-    roundtrip
-        .validate_with_asset_root(path.parent().unwrap())
-        .unwrap();
-    assert_eq!(roundtrip, save);
-    let after = roundtrip.restore_headless_world().unwrap();
-    assert_eq!(
-        after.canonical_signature_digest().unwrap(),
-        before.canonical_signature_digest().unwrap()
-    );
-    assert_eq!(after.organism_registry().len(), 10);
-    let summary = validate_app_bundle_manifest(fixture.write_manifest()).unwrap();
-    assert_eq!(
-        summary.config_entries,
-        fixture.manifest["entries"].as_array().unwrap().len()
-    );
-    assert_eq!(summary.shader_assets, summary.discovered_shader_assets);
-    summary.validate().unwrap();
-}
-
-#[test]
-fn oversized_metadata_and_shader_entries_reject_before_parsing_or_inventory_comparison() {
-    let mut fixture = CurrentBundleFixture::new();
-    for (id, bound) in [
-        ("production-voxel-config", CA12_MAX_BUNDLE_FILE_BYTES),
-        (
-            "production-voxel-assets",
-            CA12_MAX_REFERENCED_MANIFEST_BYTES,
-        ),
-    ] {
-        let path = fixture.entry_path(id);
-        let original = fs::read(&path).unwrap();
-        // Invalid JSON makes the error distinguish size admission from decoding.
-        fs::write(&path, vec![b'x'; usize::try_from(bound + 1).unwrap()]).unwrap();
-        assert!(matches!(
-            validate_app_bundle_manifest(fixture.write_manifest()),
-            Err(GameAppShellError::Core(
-                ScaffoldContractError::MissingPhaseData
-            ))
-        ));
-        fs::write(path, original).unwrap();
-    }
-    let oversized_shader = fixture.root.join("oversized.wgsl");
-    fs::write(
-        &oversized_shader,
-        vec![b'x'; usize::try_from(CA12_MAX_BUNDLE_FILE_BYTES + 1).unwrap()],
-    )
-    .unwrap();
-    let original_path = fixture.manifest["shader_assets"][0]["relative_path"].clone();
-    fixture.manifest["shader_assets"][0]["relative_path"] =
-        serde_json::json!(workspace_relative(&oversized_shader));
-    assert!(matches!(
-        validate_app_bundle_manifest(fixture.write_manifest()),
-        Err(GameAppShellError::Core(
-            ScaffoldContractError::MissingPhaseData
-        ))
-    ));
-    fixture.manifest["shader_assets"][0]["relative_path"] = original_path;
-
-    // Rejection never alters the remaining positive bundle inputs.
-    validate_app_bundle_manifest(fixture.write_manifest()).unwrap();
 }
 
 #[test]

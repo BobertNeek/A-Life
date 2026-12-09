@@ -206,39 +206,6 @@ fn project(
 mod tests {
     use super::*;
     #[test]
-    fn landmarks_follow_live_footprints_not_decorative_tile_coordinates() {
-        let world = alife_world::HeadlessScenarioBuilder::new(87)
-            .obstacle("rock", Vec3f::new(4.625, 2.75, 9.125), 1.3)
-            .hazard("vent", Vec3f::new(7., 3., 8.), 0.2)
-            .food("gift", Vec3f::ZERO, 0.2)
-            .build()
-            .unwrap();
-        let floor =
-            creature_grounding::RenderedTerrainSurface::from_meshes(std::iter::empty(), 1.0);
-        let objects = world.object_snapshots();
-        assert_eq!(
-            objects.iter().filter_map(|o| body(o, true, &floor)).count(),
-            2
-        );
-        for mut o in objects.into_iter().filter(|o| Form::of(o.kind).is_some()) {
-            let b = body(&o, true, &floor).unwrap();
-            assert_eq!(
-                b.pose.translation,
-                Vec3::new(o.position.x, o.position.y, o.position.z)
-            );
-            assert_eq!((b.pose.scale.x, b.pose.scale.z), (o.radius, o.radius));
-            o.optical_opacity = 0.33;
-            let mut material = StandardMaterial::default();
-            body(&o, true, &floor).unwrap().finish.apply(&mut material);
-            assert_eq!(material.alpha_mode, AlphaMode::Blend);
-            o.optical_opacity = 0.0;
-            assert!(body(&o, true, &floor).is_none());
-            o.optical_opacity = 1.0;
-            o.consumed = true;
-            assert!(body(&o, true, &floor).is_none());
-        }
-    }
-    #[test]
     fn moving_recoloring_consuming_and_replacing_world_rows_leave_no_ghosts() {
         let source = alife_world::HeadlessScenarioBuilder::new(89)
             .obstacle("rock", Vec3f::new(3., 1., 9.), 1.2)

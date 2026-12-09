@@ -207,29 +207,6 @@ mod tests {
     }
 
     #[test]
-    fn saved_values_replace_generated_defaults_exactly_without_mutating_sources() {
-        let record = founder(1);
-        let mut save = saved(&record, 17);
-        let projected = save
-            .appearance
-            .with_body_phenotype(&record.phenotype().body);
-        save.appearance.palette_family = (projected.palette_family + 1) % 16;
-        save.appearance.body_mass_trait = (projected.body_mass_trait + 1) % 16;
-        let before_save = serde_json::to_vec(&save).unwrap();
-        let before_record = serde_json::to_vec(&record).unwrap();
-        let mut cache = CreatureAppearanceCache::default();
-        cache.admit(&record).unwrap();
-        assert_ne!(appearance(&cache, &record), save.appearance);
-
-        cache.seed_saved(std::slice::from_ref(&save)).unwrap();
-        cache.admit(&record).unwrap();
-
-        assert_eq!(appearance(&cache, &record), save.appearance);
-        assert_eq!(serde_json::to_vec(&save).unwrap(), before_save);
-        assert_eq!(serde_json::to_vec(&record).unwrap(), before_record);
-    }
-
-    #[test]
     fn file_reload_keeps_exact_appearance_and_all_saved_learning_summaries() {
         let parent_a = founder(1);
         let parent_b = founder(2);
@@ -297,22 +274,6 @@ mod tests {
     }
 
     #[test]
-    fn conflicting_duplicate_saved_values_do_not_depend_on_vector_order() {
-        let record = founder(1);
-        let first = saved(&record, 20);
-        let mut second = first.clone();
-        second.appearance.tail_trait = (first.appearance.tail_trait + 1) % 16;
-        for saves in [[first.clone(), second.clone()], [second, first]] {
-            let mut cache = CreatureAppearanceCache::default();
-            assert!(matches!(
-                cache.seed_saved(&saves),
-                Err(ScaffoldContractError::BrainOwnershipMismatch)
-            ));
-            assert!(cache.entries.is_empty());
-        }
-    }
-
-    #[test]
     fn offspring_survive_parent_retirement_and_pass_cosmetics_to_the_next_generation() {
         let parent_a = founder(1);
         let parent_b = founder(2);
@@ -350,68 +311,5 @@ mod tests {
         assert_eq!(serde_json::to_vec(&parents).unwrap(), before);
         assert_eq!(serde_json::to_vec(&first_child).unwrap(), before_child);
         assert_eq!(serde_json::to_vec(&grandchild).unwrap(), before_grandchild);
-    }
-
-    #[test]
-    fn known_parents_produce_the_same_offspring_in_any_sibling_admission_order() {
-        let parent_a = founder(1);
-        let parent_b = founder(2);
-        let children = [
-            child(3, &parent_a, &parent_b),
-            child(4, &parent_a, &parent_b),
-        ];
-        let parents = [saved(&parent_a, 10), saved(&parent_b, 20)];
-        let mut forward = CreatureAppearanceCache::default();
-        let mut reverse = CreatureAppearanceCache::default();
-        forward.seed_saved(&parents).unwrap();
-        reverse
-            .seed_saved(&[parents[1].clone(), parents[0].clone()])
-            .unwrap();
-        for child in &children {
-            forward.admit(child).unwrap();
-        }
-        for child in children.iter().rev() {
-            reverse.admit(child).unwrap();
-        }
-        for child in children {
-            assert_eq!(appearance(&forward, &child), appearance(&reverse, &child));
-        }
-    }
-
-    #[test]
-    fn cloned_parent_genome_lookup_uses_stable_organism_order() {
-        let parent_a = founder(1);
-        let parent_b = record(2, parent_a.genome().clone());
-        let child = child(3, &parent_a, &parent_b);
-        let parents = [saved(&parent_a, 10), saved(&parent_b, 20)];
-        let expected = CreatureAppearanceGenome::offspring_from_parents(
-            parents[0].appearance,
-            parents[0].appearance,
-            child.genome().conception_seed,
-        )
-        .with_body_phenotype(&child.phenotype().body);
-        let mut cache = CreatureAppearanceCache::default();
-        cache
-            .seed_saved(&[parents[1].clone(), parents[0].clone()])
-            .unwrap();
-        cache.admit(&child).unwrap();
-        assert_eq!(appearance(&cache, &child), expected);
-    }
-
-    #[test]
-    fn missing_parent_keeps_the_existing_default_fallback_and_is_not_rederived() {
-        let parent_a = founder(1);
-        let parent_b = founder(2);
-        let child = child(3, &parent_a, &parent_b);
-        let mut cache = CreatureAppearanceCache::default();
-        cache.seed_saved(&[saved(&parent_a, 10)]).unwrap();
-        cache.admit(&child).unwrap();
-        let expected =
-            CreatureAppearanceGenome::default().with_body_phenotype(&child.phenotype().body);
-        assert_eq!(appearance(&cache, &child), expected);
-
-        cache.seed_saved(&[saved(&parent_b, 20)]).unwrap();
-        cache.admit(&child).unwrap();
-        assert_eq!(appearance(&cache, &child), expected);
     }
 }

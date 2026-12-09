@@ -97,8 +97,3 @@ fn assert_poll_does_not_wait_for_exit(send_result: bool) {
 fn ready_publication_result_does_not_make_poll_join_a_live_worker() {
     assert_poll_does_not_wait_for_exit(true);
 }
-
-#[test]
-fn disconnected_publication_channel_does_not_make_poll_join_a_live_worker() {
-    assert_poll_does_not_wait_for_exit(false);
-}

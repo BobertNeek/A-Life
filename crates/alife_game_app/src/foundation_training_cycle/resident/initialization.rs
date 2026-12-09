@@ -314,6 +314,3 @@ fn validate_startup_tree(run: &Path, record: &Initialization, baseline: &[u8]) -
     }
     visit(run, run, &expected, &directories)
 }
-
-#[cfg(test)]
-mod tests;

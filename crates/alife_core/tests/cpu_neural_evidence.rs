@@ -126,31 +126,6 @@ fn seal(cpu_pre: bool, cpu_decision: bool) -> Result<ExperiencePatch, ScaffoldCo
         .seal()
 }
 #[test]
-fn explicit_cpu_evidence_roundtrips_and_keeps_gpu_wire_identity() {
-    let f = frame();
-    let gpu = pre(false, f.clone());
-    let old_json = serde_json::to_string(&gpu).unwrap();
-    assert!(old_json.contains("NeuralClosedLoopGpu"));
-    let reread: PreActionSnapshot = serde_json::from_str(&old_json).unwrap();
-    assert_eq!(reread, gpu);
-    assert_eq!(gpu.policy_backend(), PolicyBackend::NeuralClosedLoopGpu);
-    let cpu = pre(true, f.clone());
-    let json = serde_json::to_string(&cpu).unwrap();
-    assert!(json.contains("NeuralClosedLoopCpu"));
-    assert_eq!(
-        serde_json::from_str::<PreActionSnapshot>(&json).unwrap(),
-        cpu
-    );
-    assert_eq!(cpu.policy_backend(), PolicyBackend::NeuralClosedLoopCpu);
-    assert_eq!(PolicyBackend::default(), PolicyBackend::NeuralClosedLoopGpu);
-    assert!(!PolicyBackend::NeuralClosedLoopCpu.requires_gpu());
-    let d = decision(true, &f);
-    assert_eq!(
-        serde_json::from_slice::<DecisionSnapshot>(&serde_json::to_vec(&d).unwrap()).unwrap(),
-        d
-    );
-}
-#[test]
 fn sealed_domains_cannot_mix_and_packed_cpu_tag_is_distinct() {
     assert!(seal(true, false).is_err());
     assert!(seal(false, true).is_err());

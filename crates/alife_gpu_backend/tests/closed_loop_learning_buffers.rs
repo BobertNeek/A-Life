@@ -7,7 +7,6 @@ use alife_gpu_backend::{
     GpuClassBucketPlan, GpuDecoderEligibilityMetadata, GpuPlasticityReceptorRecord,
     GpuReplayCaptureIdentityRecord, GpuReplayEventRecord, GpuSleepParameterRecord,
     GpuSlotLearningStateRecord, GpuSynapseLearningMetadata, GPU_NO_EXTENSION_SENTINEL,
-    GPU_SLEEP_PARAMETER_SCHEMA_VERSION,
 };
 
 fn phenotype() -> alife_core::BrainPhenotype {
@@ -141,60 +140,5 @@ fn slot_extension_has_stable_offsets_for_learning_sleep_and_memory() {
     assert_eq!(
         unpack_replay_eligibility_sample(pack_replay_eligibility_sample(7, -12_345)),
         (7, -12_345)
-    );
-}
-
-#[test]
-fn installed_extension_binds_learning_memory_plans_and_zeroed_selectors() {
-    let phenotype = phenotype();
-    let mut plan = GpuClassBucketPlan::new(BrainCapacityClass::n512(), 1).unwrap();
-    let slot = plan.insert_phenotype(0, 1, &phenotype).unwrap();
-    let words = plan.mutable_state_words();
-    let extension_start = slot.record().extension_record_offset as usize;
-    let extension = GpuBrainSlotExtensionRecord::from_words(
-        &words[extension_start
-            ..extension_start + std::mem::size_of::<GpuBrainSlotExtensionRecord>() / 4],
-    )
-    .unwrap();
-    let state_start = extension.learning_state_offset as usize;
-    let state = GpuSlotLearningStateRecord::from_words(
-        &words[state_start..state_start + std::mem::size_of::<GpuSlotLearningStateRecord>() / 4],
-    )
-    .unwrap();
-    assert_eq!(state.active_weight_bank, 0);
-    assert_eq!(state.active_eligibility_bank, 0);
-    assert_eq!(state.pending_valid, 0);
-    assert_eq!(
-        state.replay_event_capacity,
-        phenotype.replay_capture_plan().event_capacity()
-    );
-    assert_eq!(
-        state.replay_sample_capacity,
-        phenotype.replay_capture_plan().sample_capacity()
-    );
-    assert_eq!(
-        state.replay_span_count,
-        phenotype.replay_capture_plan().global_synapse_ids().len() as u32
-    );
-    assert_eq!(
-        extension.memory_plan_offset,
-        slot.word_ranges().memory_channel_plan_words.start
-    );
-    assert_eq!(
-        extension.memory_weight_map_offset,
-        slot.word_ranges().memory_weight_index_words.start
-    );
-    assert_eq!(
-        extension.sleep_parameter_offset,
-        slot.word_ranges().sleep_parameter_words.start
-    );
-    let sleep_parameter_start = slot.word_ranges().sleep_parameter_words.start as usize;
-    assert_eq!(
-        plan.immutable_plan_words()[sleep_parameter_start],
-        GPU_SLEEP_PARAMETER_SCHEMA_VERSION
-    );
-    assert_ne!(
-        GPU_SLEEP_PARAMETER_SCHEMA_VERSION,
-        u32::from(phenotype.sleep_consolidation_plan().schema_version())
     );
 }

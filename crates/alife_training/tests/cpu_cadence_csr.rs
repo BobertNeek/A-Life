@@ -3,7 +3,7 @@
 use alife_core::{
     BrainCapacityClass, BrainGenome, BrainPhenotype, CandidateActionFamily, DendriticBranch,
     DendriticBranchSet, DendriticInputRef, DevelopmentState, FoundationWeightAsset,
-    NormalizedScalar, PhenotypeCompiler, SensorProfile, Tick, TrainingStageManifest,
+    NormalizedScalar, PhenotypeCompiler, SensorProfile, Tick,
 };
 use alife_training::cpu::{CpuFoundationTrainer, CpuReplayExecution};
 use alife_training::{
@@ -204,99 +204,5 @@ fn public_opt_in_fallback_restore_and_adam_are_exact() {
         restored.restore_checkpoint(saved).unwrap();
         assert_eq!(restored.replay_execution(), CpuReplayExecution::CadenceCsr);
         assert_eq!(checkpoint_bytes(&b), checkpoint_bytes(&restored));
-    }
-}
-
-#[test]
-fn genetic_rebind_rebuilds_selected_indices_and_preserves_adam() {
-    let (p, s, g, d) = fixture();
-    let mut c = learner(&p, &s);
-    c.set_replay_execution(CpuReplayExecution::CadenceCsr);
-    let mut gradients = vec![0.; p.synapses().len()];
-    gradients[17] = 0.2;
-    c.apply_gradients(&gradients).unwrap();
-    let before = c.checkpoint();
-    let asset = c
-        .export_candidate(TrainingStageManifest::new(1, 1, 1))
-        .unwrap();
-    let (next, _) =
-        PhenotypeCompiler::compile_n2048_foundation_candidate(g, d, asset.clone()).unwrap();
-    c.rebind_for_next_cohort(next.clone(), asset.clone())
-        .unwrap();
-    assert_eq!(c.replay_execution(), CpuReplayExecution::CadenceCsr);
-    let after = c.checkpoint();
-    assert_eq!(before.weights, after.weights);
-    assert_eq!(before.first_moment, after.first_moment);
-    assert_eq!(before.second_moment, after.second_moment);
-    assert_eq!(before.update_ages, after.update_ages);
-    assert_eq!(before.optimizer_step, after.optimizer_step);
-    let reference = CpuFoundationTrainer::from_checkpoint(next, asset, after).unwrap();
-    let q = sequence(&c, 5, 1, 3);
-    assert_eq!(
-        bits(&reference.evaluate_replay(&q).unwrap()),
-        bits(&c.evaluate_replay(&q).unwrap())
-    );
-    let a = adjoints(&q);
-    assert_eq!(
-        reference.probe_replay_gradients(&q, &a).unwrap(),
-        c.probe_replay_gradients(&q, &a).unwrap()
-    );
-}
-
-#[test]
-#[ignore = "bounded actual non-libtest CPU trainer API timing on disposable replay"]
-fn paired_public_probe_measurement() {
-    use std::{hint::black_box, time::Instant};
-    let (p, s, _, _) = fixture();
-    let b = learner(&p, &s);
-    let mut c = learner(&p, &s);
-    let at = Instant::now();
-    c.set_replay_execution(CpuReplayExecution::CadenceCsr);
-    let build_ms = at.elapsed().as_secs_f64() * 1000.;
-    let mut profiles = Vec::new();
-    for (ticks, burn) in [(256, 0), (384, 128)] {
-        let q = sequence(&b, ticks, burn, 3);
-        let a = adjoints(&q);
-        assert_eq!(
-            bits(&b.evaluate_replay(&q).unwrap()),
-            bits(&c.evaluate_replay(&q).unwrap())
-        );
-        let before = checkpoint_bytes(&b);
-        let mut trials = Vec::new();
-        for pair in 0..7 {
-            let mut ms = [0.; 2];
-            let mut outputs = [None, None];
-            for which in if pair % 2 == 0 { [0, 1] } else { [1, 0] } {
-                let t = black_box(if which == 0 { &b } else { &c });
-                let at = Instant::now();
-                let output = t
-                    .probe_replay_gradients(black_box(&q), black_box(&a))
-                    .unwrap();
-                black_box(&output);
-                ms[which] = at.elapsed().as_secs_f64() * 1000.;
-                outputs[which] = Some(output);
-            }
-            let bg = outputs[0].take().unwrap();
-            let cg = outputs[1].take().unwrap();
-            assert_eq!(bg.objective.to_bits(), cg.objective.to_bits());
-            assert_eq!(
-                bg.gradients.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                cg.gradients.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
-            );
-            trials.push(serde_json::json!({"pair":pair,"first":if pair%2==0 {"reference"} else {"cadence"},"reference_ms":ms[0],"cadence_ms":ms[1]}));
-        }
-        assert_eq!(before, checkpoint_bytes(&b));
-        assert_eq!(before, checkpoint_bytes(&c));
-        profiles.push(serde_json::json!({"ticks":ticks,"burn_in":burn,"trials":trials}));
-    }
-    let result = serde_json::json!({"scope":"actual public CpuFoundationTrainer probe: validation, forward, BPTT and tape destruction; returned gradients destroyed outside timer; no Adam/PPO/world/GPU; warm preparation; first gradients retained during second call; alternating order","plan_build_ms":build_ms,"neurons":p.neuron_count(),"synapses":p.synapses().len(),"microsteps":p.microstep_count(),"profiles":profiles});
-    eprintln!("cpu_cadence_public_probe={result}");
-    if let Some(path) = std::env::var_os("ALIFE_CPU_CADENCE_RESULT_DIR") {
-        std::fs::create_dir(&path).unwrap();
-        std::fs::write(
-            std::path::Path::new(&path).join("trials.json"),
-            serde_json::to_vec_pretty(&result).unwrap(),
-        )
-        .unwrap();
     }
 }

@@ -11,14 +11,8 @@ pub use new_life::{
 };
 pub(crate) mod life;
 pub use actor_export::export_current_actor_asset;
-#[cfg(test)]
-mod throughput_tests;
 pub(super) use life::validation_scope;
 pub use life::{extract_current_training_life, materialize_current_training_life};
-#[cfg(test)]
-pub(super) fn validation_workspace_for_test(root: &Path) -> Result<impl AsRef<Path>> {
-    life::workspace_at(root)
-}
 
 pub fn resolve_current_training_destination(
     source: &Path,

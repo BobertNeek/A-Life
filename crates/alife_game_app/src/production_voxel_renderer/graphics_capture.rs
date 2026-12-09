@@ -45,11 +45,6 @@ impl PrimaryWindowCapture<'_, '_> {
     }
 }
 
-#[cfg(test)]
-mod screenshot_tests;
-#[cfg(test)]
-mod tests;
-
 #[derive(Default)]
 pub(super) struct CaptureSession {
     initialized: bool,

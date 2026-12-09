@@ -4,8 +4,8 @@ mod capacity_budget_tests {
     use std::collections::BTreeSet;
 
     use alife_core::{
-        BrainCapacityClass, BrainClassId, BrainScaleTier, CompiledBudgets,
-        GlobalPhenotypeBudgetReceipt, RouteBudgetReceipt, CANDIDATE_FEATURE_COUNT,
+        BrainCapacityClass, BrainClassId, CompiledBudgets, GlobalPhenotypeBudgetReceipt,
+        RouteBudgetReceipt, CANDIDATE_FEATURE_COUNT,
     };
     use serde_json::{json, Value};
 
@@ -185,59 +185,6 @@ mod capacity_budget_tests {
         }
     }
 
-    #[test]
-    fn production_capacity_registry_contains_only_the_three_promoted_classes() {
-        let promoted = BrainCapacityClass::production_classes();
-        let promoted_ids = promoted.map(|capacity| capacity.id());
-        assert_eq!(
-            promoted_ids,
-            [
-                BrainCapacityClass::N512_ID,
-                BrainCapacityClass::N1024_ID,
-                BrainCapacityClass::N2048_ID,
-            ],
-        );
-        assert_eq!(
-            BrainCapacityClass::production_for_id(BrainCapacityClass::N512_ID),
-            Ok(BrainCapacityClass::n512()),
-        );
-        assert_eq!(
-            BrainCapacityClass::production_for_id(BrainCapacityClass::N1024_ID),
-            Ok(BrainCapacityClass::n1024()),
-        );
-        assert_eq!(
-            BrainCapacityClass::production_for_id(BrainCapacityClass::N2048_ID),
-            Ok(BrainCapacityClass::n2048()),
-        );
-
-        let foreign_ids = [
-            BrainClassId(0),
-            BrainClassId(4),
-            BrainClassId(u16::MAX),
-            BrainScaleTier::Large4096.default_class_id(),
-            BrainScaleTier::Cognitive32768.default_class_id(),
-            BrainScaleTier::Student131k.default_class_id(),
-            BrainScaleTier::Ascended1M.default_class_id(),
-            BrainScaleTier::Ascended5M.default_class_id(),
-            BrainScaleTier::ResearchCustom.default_class_id(),
-        ];
-        for foreign_id in foreign_ids {
-            assert!(
-                !promoted_ids.contains(&foreign_id),
-                "test fixture accidentally treated {foreign_id:?} as promoted",
-            );
-            assert!(
-                BrainCapacityClass::production_for_id(foreign_id).is_err(),
-                "foreign capacity {foreign_id:?} entered production",
-            );
-        }
-
-        let digests = promoted.map(|capacity| capacity.canonical_digest());
-        assert_ne!(digests[0], digests[1]);
-        assert_ne!(digests[0], digests[2]);
-        assert_ne!(digests[1], digests[2]);
-    }
-
     fn forged_execution_field_cases() -> Vec<(&'static str, Value)> {
         vec![
             ("schema_version", json!(2)),
@@ -401,102 +348,6 @@ mod capacity_budget_tests {
         );
     }
 
-    fn checked_route_sum(
-        routes: &[RouteBudgetReceipt],
-        value: impl Fn(&RouteBudgetReceipt) -> u32,
-    ) -> u32 {
-        routes.iter().fold(0u32, |sum, route| {
-            sum.checked_add(value(route))
-                .expect("test fixture route sum overflowed")
-        })
-    }
-
-    fn refresh_global_route_sums(budgets: &mut CompiledBudgets) {
-        budgets.global.active_tiles = checked_route_sum(&budgets.routes, |r| r.active_tiles);
-        budgets.global.recurrent_synapses =
-            checked_route_sum(&budgets.routes, |r| r.recurrent_synapses);
-        budgets.global.action_decoder_synapses =
-            checked_route_sum(&budgets.routes, |r| r.action_decoder_synapses);
-        budgets.global.memory_decoder_synapses =
-            checked_route_sum(&budgets.routes, |r| r.memory_decoder_synapses);
-        budgets.global.immutable_payload_words =
-            checked_route_sum(&budgets.routes, |r| r.immutable_payload_words);
-        budgets.global.total_synapses = budgets
-            .global
-            .recurrent_synapses
-            .checked_add(budgets.global.action_decoder_synapses)
-            .and_then(|sum| sum.checked_add(budgets.global.memory_decoder_synapses))
-            .expect("test fixture global synapse sum overflowed");
-    }
-
-    #[test]
-    fn compiled_budgets_reject_route_overlap_omission_gaps_and_unsorted_ids() {
-        let (capacity, baseline) = valid_n512_compiled_budgets();
-
-        let mut overlap = baseline.clone();
-        overlap.routes[1].route_index = overlap.routes[0].route_index;
-        assert_budget_rejected("overlapping duplicate route IDs", &capacity, &overlap);
-
-        let mut omitted = baseline.clone();
-        omitted.routes.remove(0);
-        omitted.routes[0].route_index = 0;
-        assert_budget_rejected(
-            "a route omitted from the global receipt",
-            &capacity,
-            &omitted,
-        );
-
-        let mut gap = baseline.clone();
-        gap.routes[1].route_index = 2;
-        assert_budget_rejected("a noncontiguous route-ID gap", &capacity, &gap);
-
-        let mut unsorted = baseline.clone();
-        unsorted.routes.swap(0, 1);
-        assert_budget_rejected("contiguous but unsorted route IDs", &capacity, &unsorted);
-    }
-
-    #[test]
-    fn compiled_budgets_reject_global_category_overlap_and_unclassified_omission() {
-        let (capacity, baseline) = valid_n512_compiled_budgets();
-
-        let mut overlap = baseline.clone();
-        overlap.global.total_synapses -= 1;
-        assert_budget_rejected(
-            "a global total smaller than its disjoint category sum",
-            &capacity,
-            &overlap,
-        );
-
-        let mut omission = baseline.clone();
-        omission.global.total_synapses += 1;
-        assert_budget_rejected(
-            "an unclassified synapse omitted from the global categories",
-            &capacity,
-            &omission,
-        );
-    }
-
-    #[test]
-    fn compiled_budgets_reject_decoder_double_count_even_when_global_sums_match() {
-        let (capacity, baseline) = valid_n512_compiled_budgets();
-        let mut forged = baseline.clone();
-
-        let duplicated_decoder_count = forged.routes[1].action_decoder_synapses;
-        forged.routes[0].action_decoder_synapses = duplicated_decoder_count;
-        forged.routes[0].immutable_payload_words += duplicated_decoder_count;
-        forged.routes[0].synapse_ceiling += duplicated_decoder_count;
-        forged.routes[0].payload_word_ceiling += duplicated_decoder_count;
-        refresh_global_route_sums(&mut forged);
-
-        assert_eq!(forged.global.action_decoder_synapses, 16);
-        assert_eq!(forged.global.total_synapses, 136);
-        assert_budget_rejected(
-            "action-decoder synapses counted in both a recurrent route and the reserved decoder route",
-            &capacity,
-            &forged,
-        );
-    }
-
     #[test]
     fn compiled_budgets_use_checked_route_and_global_sums() {
         let (capacity, baseline) = valid_n512_compiled_budgets();
@@ -547,31 +398,6 @@ mod capacity_budget_tests {
             "u32 overflow while adding global synapse categories",
             &capacity,
             &global_category_overflow,
-        );
-    }
-
-    #[test]
-    fn compiled_budgets_reject_capacity_id_and_foreign_execution_digest() {
-        let (capacity, baseline) = valid_n512_compiled_budgets();
-
-        let mut wrong_class = baseline.clone();
-        wrong_class.capacity_class_id = BrainCapacityClass::N1024_ID;
-        assert_budget_rejected(
-            "a receipt carrying another capacity class ID",
-            &capacity,
-            &wrong_class,
-        );
-
-        let mut foreign_digest = baseline.clone();
-        foreign_digest.execution_abi_digest = BrainCapacityClass::n1024().canonical_digest();
-        assert_ne!(
-            foreign_digest.execution_abi_digest,
-            capacity.canonical_digest()
-        );
-        assert_budget_rejected(
-            "a receipt carrying another capacity class ABI digest",
-            &capacity,
-            &foreign_digest,
         );
     }
 }

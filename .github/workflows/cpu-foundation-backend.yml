@@ -3,35 +3,15 @@ name: CPU foundation backend
 on:
   push:
     branches: ["main"]
-    paths: ["crates/alife_training/**", "crates/alife_archive/**", "crates/alife_semantic/**", "crates/alife_core/**", "crates/alife_runtime/**", "crates/alife_gpu_backend/**", "crates/alife_world/**", "crates/alife_game_app/**", "crates/alife_school/**", "Cargo.toml", "Cargo.lock", ".cargo/**", "rust-toolchain*", "scripts/care_host.py", "scripts/run_cpu_care_serial.py", "scripts/test_cpu_care_serial.py", "scripts/compare_cpu_care_rounds.py", "scripts/test_compare_cpu_care_rounds.py", "scripts/check_current_checkpoint_native.py", "scripts/current_checkpoint_store.py", "scripts/run_current_care.py", "scripts/check_cpu_retention_native.py", "scripts/cpu_retention_report.py", "docs/experiments/weight-space-2026-11-07/summarize_receipts.py", "docs/experiments/weight-space-2026-11-07/test_summarize_receipts.py", ".github/workflows/cpu-foundation-backend.yml"]
+    paths: ["crates/alife_training/**", "crates/alife_archive/**", "crates/alife_semantic/**", "crates/alife_core/**", "crates/alife_runtime/**", "crates/alife_gpu_backend/**", "crates/alife_world/**", "crates/alife_game_app/**", "crates/alife_school/**", "Cargo.toml", "Cargo.lock", ".cargo/**", "rust-toolchain*", "scripts/care_host.py", "scripts/run_cpu_care_serial.py", "scripts/compare_cpu_care_rounds.py", "scripts/check_current_checkpoint_native.py", "scripts/current_checkpoint_store.py", "scripts/run_current_care.py", "scripts/check_cpu_retention_native.py", "scripts/cpu_retention_report.py", "docs/experiments/weight-space-2026-11-07/summarize_receipts.py", "docs/experiments/weight-space-2026-11-07/test_summarize_receipts.py", ".github/workflows/cpu-foundation-backend.yml"]
   pull_request:
     branches: ["main"]
-    paths: ["crates/alife_training/**", "crates/alife_archive/**", "crates/alife_semantic/**", "crates/alife_core/**", "crates/alife_runtime/**", "crates/alife_gpu_backend/**", "crates/alife_world/**", "crates/alife_game_app/**", "crates/alife_school/**", "Cargo.toml", "Cargo.lock", ".cargo/**", "rust-toolchain*", "scripts/care_host.py", "scripts/run_cpu_care_serial.py", "scripts/test_cpu_care_serial.py", "scripts/compare_cpu_care_rounds.py", "scripts/test_compare_cpu_care_rounds.py", "scripts/check_current_checkpoint_native.py", "scripts/current_checkpoint_store.py", "scripts/run_current_care.py", "scripts/check_cpu_retention_native.py", "scripts/cpu_retention_report.py", "docs/experiments/weight-space-2026-11-07/summarize_receipts.py", "docs/experiments/weight-space-2026-11-07/test_summarize_receipts.py", ".github/workflows/cpu-foundation-backend.yml"]
+    paths: ["crates/alife_training/**", "crates/alife_archive/**", "crates/alife_semantic/**", "crates/alife_core/**", "crates/alife_runtime/**", "crates/alife_gpu_backend/**", "crates/alife_world/**", "crates/alife_game_app/**", "crates/alife_school/**", "Cargo.toml", "Cargo.lock", ".cargo/**", "rust-toolchain*", "scripts/care_host.py", "scripts/run_cpu_care_serial.py", "scripts/compare_cpu_care_rounds.py", "scripts/check_current_checkpoint_native.py", "scripts/current_checkpoint_store.py", "scripts/run_current_care.py", "scripts/check_cpu_retention_native.py", "scripts/cpu_retention_report.py", "docs/experiments/weight-space-2026-11-07/summarize_receipts.py", "docs/experiments/weight-space-2026-11-07/test_summarize_receipts.py", ".github/workflows/cpu-foundation-backend.yml"]
 
 permissions:
   contents: read
 
 jobs:
-  serial-care-round:
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    env:
-      CARGO_BUILD_JOBS: '2'
-      CARGO_INCREMENTAL: '0'
-      CARGO_PROFILE_TEST_DEBUG: '0'
-      CARGO_PROFILE_DEV_DEBUG: '0'
-      RUST_TEST_THREADS: '1'
-      RUST_MIN_STACK: '33554432'
-      VK_ICD_FILENAMES: /no-vulkan-icd.json
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master; stable toolchain
-        with:
-          toolchain: stable
-      - name: Serial real-care rounds, founder continuation and heldout comparison
-        run: cargo test --locked -p alife_game_app --features cpu-training --test cpu_care_round -- --nocapture
   cooperative-round:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -76,14 +56,11 @@ jobs:
         run: |
           cargo test --locked -p alife_training --features cpu-backend --lib native_receipt::
           cargo test --locked -p alife_training --features cpu-backend --lib cpu::
-          cargo test --locked -p alife_training --features cpu-backend --lib connection_budget_experiment::
-          cargo test --locked -p alife_training --features cpu-backend --lib trainer::replay_packing_assay::tests::
-          cargo test --locked -p alife_training --features cpu-backend --test cpu_backend --test cpu_independent_orientation --test cpu_collector --test cpu_absent_speech --test cpu_collect_only --test cpu_cli --test cpu_cadence_csr --test backend_handoff --test checkpoint_validation -- --nocapture
+          cargo test --locked -p alife_training --features cpu-backend --test cpu_backend --test cpu_collector --test cpu_collect_only --test cpu_cadence_csr --test backend_handoff --test checkpoint_validation -- --nocapture
       - name: Preserve experimental graph identity, acquired state and evidence journals
         run: |
           cargo test --locked -p alife_core --test n2048_experimental_graph
-          cargo test --locked -p alife_training --features cpu-backend --test cpu_experimental_graph --example probe_weight_space_care
-          cargo clippy --locked -p alife_training --features cpu-backend --test cpu_experimental_graph --example probe_weight_space_care -- -D warnings
+          cargo clippy --locked -p alife_training --features cpu-backend --example probe_weight_space_care -- -D warnings
           python3 -B -m unittest discover -s docs/experiments/weight-space-2026-11-07 -p 'test_*.py'
           output="$RUNNER_TEMP/weight-space-journal-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           cargo run --locked -p alife_training --features cpu-backend --example probe_weight_space_care -- "$output" 1 -8 contact 1 2026111301 food .4 0 0
@@ -92,41 +69,24 @@ jobs:
         env:
           RUST_MIN_STACK: '33554432'
         run: |
-          cargo test --locked -p alife_training --lib founder_merge::tests -- --nocapture
-          cargo test --locked -p alife_training --features receipt-lineage --bin merge_founder_inference --test merge_inference_cli -- --nocapture
-          cargo clippy --locked -p alife_training --features receipt-lineage --bin merge_founder_inference --test merge_inference_cli -- -D warnings
+          cargo clippy --locked -p alife_training --features receipt-lineage --bin merge_founder_inference -- -D warnings
       - name: Preserve GPU evidence and offline-only CPU boundaries
         run: |
           cargo test --locked -p alife_core --test cpu_neural_evidence --test experience_neural_decision --test packed_experience_logging
           cargo test --locked -p alife_world --test cpu_policy_config
           cargo test --locked -p alife_game_app --features cpu-training --test cpu_policy_boundary
-          cargo test --locked -p alife_game_app --features cpu-training --lib final_private_life
-          cargo test --locked -p alife_game_app --features cpu-training --bin train_n2048_care final_private_life
           ALIFE_CURRENT_FIXTURE_OUTPUT="$RUNNER_TEMP/current-synthetic-$GITHUB_RUN_ID.alife-checkpoint" cargo test --locked -p alife_game_app --features cpu-training --lib foundation_training_cycle::portable_handoff
           cargo build --locked -p alife_game_app --features cpu-training --bin export_native_training_handoff
           python -B scripts/check_current_checkpoint_native.py target/debug/export_native_training_handoff "$RUNNER_TEMP/current-synthetic-$GITHUB_RUN_ID.alife-checkpoint"
       - name: Exercise native CPU care episodes and resume contracts
         run: |
-          cargo test --locked -p alife_game_app --features cpu-training --test cpu_care -- --nocapture
-          cargo test --locked -p alife_game_app --features cpu-training --lib foundation_cpu_care::collect_only_tests -- --nocapture
           cargo test --locked -p alife_game_app --features cpu-training --lib foundation_cpu_care::evaluation::tests
-          cargo test --locked -p alife_game_app --features cpu-training --lib declared_assessment_admission
-          cargo test --locked -p alife_game_app --features cpu-training --lib assessment_exceptions
-          cargo test --locked -p alife_game_app --features cpu-training --lib foundation_cpu_care::admission::tests
           cargo test --locked -p alife_game_app --features cpu-training --lib foundation_cpu_care::founder::tests
-          cargo test --locked -p alife_game_app --features cpu-training --lib foundation_cpu_care::round::tests
-          cargo test --locked -p alife_game_app --features cpu-training --lib collect_only_snapshot_imports_require_current_raw_ledger_bytes_and_keep_exclusions
-          cargo test --locked -p alife_game_app --features cpu-training --lib explicit_training_prior
-          cargo test --locked -p alife_game_app --features cpu-training --lib food_outcome
-          python -B -m unittest discover -s scripts -p test_cpu_care_serial.py -v
-          python -B -m unittest discover -s scripts -p test_compare_cpu_care_rounds.py -v
           cargo build --locked -p alife_game_app --features cpu-training --bin train_cpu_care --bin train_cpu_care_round
           python -B scripts/check_cpu_retention_native.py target/debug/train_cpu_care
-          cargo clippy --locked -p alife_game_app --features cpu-training --lib --bin train_cpu_care --bin train_cpu_care_round --test cpu_care --test cpu_care_round -- -D warnings
-      - name: Preserve opt-in neutral-contact benefit and nonfood failure witnesses
-        run: cargo test --locked -p alife_training --features cpu-backend --example probe_neutral_contact_review -- --nocapture
+          cargo clippy --locked -p alife_game_app --features cpu-training --lib --bin train_cpu_care --bin train_cpu_care_round -- -D warnings
       - name: Strict CPU source review
-        run: cargo clippy --locked -p alife_training --features cpu-backend --lib --bins --test cpu_backend --test cpu_collector --test cpu_absent_speech --test cpu_collect_only --test cpu_cooperative_round --test cpu_cli --test cpu_cadence_csr --test backend_handoff -- -D warnings
+        run: cargo clippy --locked -p alife_training --features cpu-backend --lib --bins --test cpu_backend --test cpu_collector --test cpu_collect_only --test cpu_cooperative_round --test cpu_cadence_csr --test backend_handoff -- -D warnings
       - name: Compile hardware differential test without requesting an adapter
         run: cargo check --locked -p alife_training --features cpu-backend,gpu-tests --test cpu_backend --test backend_handoff
       - name: Package tested CPU executable

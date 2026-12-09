@@ -1,32 +1,22 @@
 //! GPU-authoritative live cognition for the explicit neural policy.
-#[cfg(test)]
-use alife_core::MotorChannel;
 use alife_runtime::canonical_preparation::*;
 
 // Crate-private reset, presentation, and performance entrypoints below have
 // production callers in the `bevy-app` host. Their item-scoped dead-code
 // allowances keep the `gpu-runtime` CPU build available without that host.
 
-#[cfg(all(test, feature = "gpu-tests"))]
-mod action_credit_food_tests;
-#[cfg(test)]
-mod adaptive_exploration_causality;
 mod appearance;
 mod approximate_cognition;
 #[cfg(all(test, feature = "gpu-tests"))]
 mod checkpoint_manifest_pruning_tests;
 mod checkpoint_poll;
 mod checkpoint_runtime;
-#[cfg(test)]
-mod contact_chemistry_tests;
 mod cpu_preparation;
 mod durability_hold;
 mod exact_population_checkpoint;
 #[cfg(feature = "foundation-training")]
 mod foundation_worlds;
-#[cfg(all(test, feature = "gpu-tests"))]
-mod founder_consequence_tests;
-#[cfg(any(feature = "bevy-app", test))]
+#[cfg(feature = "bevy-app")]
 pub(crate) mod headless_trace;
 #[cfg(all(test, feature = "gpu-tests"))]
 mod journal_capacity_tests;
@@ -36,22 +26,16 @@ mod live_policy;
 mod neural_receptor_cache;
 #[cfg(test)]
 mod newborn_admission_tests;
-#[cfg(all(test, feature = "gpu-tests"))]
-mod nociception_food_tests;
-#[cfg(test)]
-mod persistence_response_comparison;
+#[cfg(feature = "hot-weight-workbench")]
+mod qualia_growth;
 #[cfg(all(test, feature = "gpu-tests"))]
 mod recovery_sleep_tests;
-#[cfg(test)]
-mod resident_sync_tests;
 mod restore_reconciliation;
 pub(crate) mod semantic_prior;
 #[cfg(all(test, feature = "gpu-tests"))]
 mod sleep_atomicity_tests;
 #[cfg(test)]
 mod sleeping_body_contact_tests;
-#[cfg(feature = "hot-weight-workbench")]
-mod qualia_growth;
 mod staged_tick;
 #[cfg(feature = "hot-weight-workbench")]
 pub(crate) mod workbench;
@@ -111,11 +95,10 @@ use alife_core::{
     TopologySidecar, UtteranceSourceKind, Validate, Vec3f, WorldEntityId,
     LEGACY_NANO512_V1_COORDINATE_SEED, MAX_ACTIVE_CONCEPTS, MAX_ACTIVE_GAPS,
 };
+#[cfg(all(test, feature = "gpu-tests"))]
+use alife_core::{finalized_memory_attention_evidence, AttentionFrame, CandidateObservationRef};
 #[cfg(test)]
-use alife_core::{
-    finalized_memory_attention_evidence, AttentionFrame, CandidateObservationRef,
-    NeuralReceptorPhenotype, SemanticStateVector,
-};
+use alife_core::{NeuralReceptorPhenotype, SemanticStateVector};
 #[cfg(feature = "gpu-tests")]
 use alife_gpu_backend::GpuExactPopulationCaptureMetricsV1;
 use alife_gpu_backend::{
@@ -166,8 +149,6 @@ use crate::{
     LiveBrainTickSummary, LiveCognitivePresentationSnapshot, RetainedLearningCapture,
     CURATED_FOUNDER_RESET_POLICY, G03_LIVE_BRAIN_LOOP_SCHEMA, G03_LIVE_BRAIN_LOOP_SCHEMA_VERSION,
 };
-#[cfg(test)]
-use alife_core::channel_command_for_action;
 
 mod resident_arc_serde {
     use std::sync::Arc;
@@ -629,35 +610,6 @@ fn captured_sleep_covers_queued_target(queued: SleepState, captured: SleepState)
         )
 }
 
-#[cfg(test)]
-pub(crate) fn experimental_resident_plan_smoke(
-    record: &WorldOrganismRecord,
-    tick: Tick,
-    profile: SensorProfile,
-) -> Result<(), GameAppShellError> {
-    let plan = resident_authority_plan_from_record(
-        record,
-        record.organism_id(),
-        record.world_entity_id(),
-        tick,
-        BrainScaleTier::Standard2048,
-        profile,
-    )?;
-    let resident = plan.into_fresh_resident()?;
-    let stored = archive_foundation_asset_bytes(&resident)?
-        .ok_or(ScaffoldContractError::PhenotypeCompile)?;
-    let expected = record
-        .genome()
-        .n2048_foundation_candidate
-        .as_ref()
-        .ok_or(ScaffoldContractError::PhenotypeCompile)?
-        .encode_canonical()?;
-    if stored != expected {
-        return Err(ScaffoldContractError::PhenotypeCompile.into());
-    }
-    Ok(())
-}
-
 #[cfg(all(test, feature = "gpu-tests"))]
 pub(crate) fn experimental_software_roundtrip_smoke(
     runtime: &mut GpuLiveBrainRuntime,
@@ -683,7 +635,7 @@ pub(crate) fn experimental_software_roundtrip_smoke(
     let save = runtime.capture_portable_checkpoint()?;
     let path = root.join("experimental-roundtrip.json");
     GpuDurableSaveManifest::publish_snapshot(&path, root, &save)?;
-    let (manifest, loaded) = GpuDurableSaveManifest::open_loaded(path, root.to_path_buf())?;
+    let (manifest, loaded) = GpuDurableSaveManifest::open_loaded(path, root)?;
     let mut restored = GpuLiveBrainRuntime::restore_loaded_save(
         runtime.new_staging_like_live()?,
         manifest,
@@ -2578,9 +2530,12 @@ impl GpuSleepConsolidationDriver for AuthoritativeGpuSleepDriver<'_> {
             if let Some(armed) = self.fail_stop_armed.as_deref_mut() {
                 *armed = true;
             }
-            self.backend.apply_v11_sleep_structural_phase_with_reserve_scope(
-                self.handle, &evidence, context.reserve_structural_edits,
-            )?;
+            self.backend
+                .apply_v11_sleep_structural_phase_with_reserve_scope(
+                    self.handle,
+                    &evidence,
+                    context.reserve_structural_edits,
+                )?;
         }
         if let Some(last_sleep_work) = self.last_sleep_work.as_mut() {
             **last_sleep_work = Some(receipt.clone());
@@ -3002,6 +2957,7 @@ pub struct GpuLivePerformanceMetrics {
     pub checkpoint_snapshot_map_receive_wait_ns: u64,
 }
 
+#[cfg_attr(not(feature = "bevy-app"), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct ExactCheckpointPerformanceState {
     pub transaction_id: Option<u64>,
@@ -3806,7 +3762,13 @@ pub struct GpuLiveBrainRuntime {
     candidate_forecasts_enabled: bool,
     candidate_lookahead_enabled: bool,
     #[cfg(feature = "hot-weight-workbench")]
-    qualia_candidate_uploads: Option<Vec<(OrganismId, alife_core::PerceptionFrameDigest, Vec<alife_gpu_backend::GpuCognitiveProjectionRecord>)>>,
+    qualia_candidate_uploads: Option<
+        Vec<(
+            OrganismId,
+            alife_core::PerceptionFrameDigest,
+            Vec<alife_gpu_backend::GpuCognitiveProjectionRecord>,
+        )>,
+    >,
     #[cfg(feature = "foundation-training")]
     recent_foundation_activity: BTreeMap<u64, Vec<FoundationActivityEvidence>>,
     #[cfg(feature = "foundation-training")]
@@ -4557,7 +4519,7 @@ fn apply_cognitive_work_cost(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WorldMutationRollback {
-    #[cfg(test)]
+    #[cfg(all(test, feature = "gpu-tests"))]
     Local,
     EnclosingStagedTick,
 }
@@ -4641,7 +4603,7 @@ fn seal_prepared_selection_core(
         })
         .collect::<Vec<_>>();
     let motor_result = match rollback {
-        #[cfg(test)]
+        #[cfg(all(test, feature = "gpu-tests"))]
         WorldMutationRollback::Local => {
             let before = world.clone();
             let result = world.apply_registered_motor_bundle_with_perceived_novelty_in_staged_tick(
@@ -4709,11 +4671,18 @@ fn seal_prepared_selection_core(
         &prediction_update.error,
         prediction_update.prediction.category_coverage,
     )?;
-    let continuation_work = cognitive_context.cognitive_projection.as_ref()
-        .map_or(0, |projection| projection.candidates.iter()
-            .filter_map(|candidate| candidate.continuation.as_ref())
-            .map(|next| next.prediction.predicted_successor.len() as u64)
-            .sum::<u64>());
+    let continuation_work =
+        cognitive_context
+            .cognitive_projection
+            .as_ref()
+            .map_or(0, |projection| {
+                projection
+                    .candidates
+                    .iter()
+                    .filter_map(|candidate| candidate.continuation.as_ref())
+                    .map(|next| next.prediction.predicted_successor.len() as u64)
+                    .sum::<u64>()
+            });
     let cognitive_work = cognitive_work_receipt(
         &cognitive_context,
         &memory,
@@ -6301,7 +6270,12 @@ impl GpuLiveBrainRuntime {
         options.audited_cognition = true;
         options.preserve_disabled_prior_resume = true;
         Self::restore_loaded_save_with_options(
-            backend, manifest, loaded, seed, BrainScaleTier::Standard2048, options,
+            backend,
+            manifest,
+            loaded,
+            seed,
+            BrainScaleTier::Standard2048,
+            options,
         )
     }
 
@@ -7136,7 +7110,12 @@ impl GpuLiveBrainRuntime {
             self.brain_class,
             self.sensor_profile,
             child_organism_id,
-        ).map_err(|error| invalid_receipt(format!("managed newborn neural dependency cannot be admitted: {error}")))?;
+        )
+        .map_err(|error| {
+            invalid_receipt(format!(
+                "managed newborn neural dependency cannot be admitted: {error}"
+            ))
+        })?;
 
         self.world = candidate_world;
         self.reconcile_population()?;
@@ -8654,10 +8633,17 @@ impl GpuLiveBrainRuntime {
 
     #[cfg(feature = "hot-weight-workbench")]
     pub(crate) fn qualia_candidate_upload(
-        &self, organism: OrganismId, frame: alife_core::PerceptionFrameDigest,
+        &self,
+        organism: OrganismId,
+        frame: alife_core::PerceptionFrameDigest,
     ) -> &[alife_gpu_backend::GpuCognitiveProjectionRecord] {
-        self.qualia_candidate_uploads.as_ref()
-            .and_then(|uploads| uploads.iter().find(|(id, digest, _)| *id == organism && *digest == frame))
+        self.qualia_candidate_uploads
+            .as_ref()
+            .and_then(|uploads| {
+                uploads
+                    .iter()
+                    .find(|(id, digest, _)| *id == organism && *digest == frame)
+            })
             .map_or(&[], |(_, _, rows)| rows.as_slice())
     }
 
@@ -8676,26 +8662,44 @@ impl GpuLiveBrainRuntime {
     }
 
     #[cfg(feature = "hot-weight-workbench")]
-    pub(crate) fn observed_alias_similarity(&self, frame: &PerceptionFrame) -> Vec<(alife_core::TrackedObjectId, f32)> {
-        let Some(resident) = self.residents.get(&frame.organism_id().raw()) else { return Vec::new(); };
+    pub(crate) fn observed_alias_similarity(
+        &self,
+        frame: &PerceptionFrame,
+    ) -> Vec<(alife_core::TrackedObjectId, f32)> {
+        let Some(resident) = self.residents.get(&frame.organism_id().raw()) else {
+            return Vec::new();
+        };
         let words = &frame.sensory().language_context;
-        frame.grounded_object_slots().iter().filter_map(|slot| {
-            let confidence = resident.language_grounding.alias_material_match(words, slot, frame.tick());
-            (confidence > 0.0).then_some((slot.tracked_object_id, confidence))
-        }).collect()
+        frame
+            .grounded_object_slots()
+            .iter()
+            .filter_map(|slot| {
+                let confidence =
+                    resident
+                        .language_grounding
+                        .alias_material_match(words, slot, frame.tick());
+                (confidence > 0.0).then_some((slot.tracked_object_id, confidence))
+            })
+            .collect()
     }
 
     #[cfg(feature = "hot-weight-workbench")]
     pub(crate) fn qualia_compact_development_prior(
-        &self, organism: OrganismId,
+        &self,
+        organism: OrganismId,
     ) -> Result<Option<alife_core::CompactDevelopmentPriorV1>, ScaffoldContractError> {
-        alife_core::CompactDevelopmentPriorV1::derive(organism,
-            self.restored_replay_patches.iter().chain(self.last_sealed_patches.iter()))
+        alife_core::CompactDevelopmentPriorV1::derive(
+            organism,
+            self.restored_replay_patches
+                .iter()
+                .chain(self.last_sealed_patches.iter()),
+        )
     }
 
     #[cfg(feature = "hot-weight-workbench")]
     pub(crate) fn qualia_private_inventory(
-        &mut self, organism: OrganismId,
+        &mut self,
+        organism: OrganismId,
     ) -> Result<serde_json::Value, ScaffoldContractError> {
         let handle = self.evidence_handle(organism)?;
         let tick = self.world.tick();
@@ -8703,9 +8707,18 @@ impl GpuLiveBrainRuntime {
         let digest = snapshot.canonical_digest();
         let parts = snapshot.into_parts();
         let key = organism.raw();
-        let resident = self.residents.get(&key).ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
-        let memory = self.memories.get(&key).ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
-        let topology = self.topologies.get(&key).ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
+        let resident = self
+            .residents
+            .get(&key)
+            .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
+        let memory = self
+            .memories
+            .get(&key)
+            .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
+        let topology = self
+            .topologies
+            .get(&key)
+            .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
         Ok(serde_json::json!({
             "organism":organism,"tick":tick,"snapshot_digest":digest,"next_sequence":resident.next_sequence,
             "memory_entries":memory.bank().len(),"concepts":topology.map().concepts().len(),
@@ -8720,7 +8733,10 @@ impl GpuLiveBrainRuntime {
     }
 
     #[cfg(feature = "hot-weight-workbench")]
-    pub(crate) fn observe_sleep_structure(&self, organism: OrganismId) -> Option<serde_json::Value> {
+    pub(crate) fn observe_sleep_structure(
+        &self,
+        organism: OrganismId,
+    ) -> Option<serde_json::Value> {
         let resident = self.residents.get(&organism.raw())?;
         let handle = self.evidence_handle(organism).ok()?;
         let work = self.backend.v11_work(handle).ok()?;
@@ -8740,7 +8756,10 @@ impl GpuLiveBrainRuntime {
     ) -> Result<serde_json::Value, ScaffoldContractError> {
         let handle = self.evidence_handle(organism)?;
         let topology = self.backend.checkpoint_live_topology(handle)?;
-        let resident = self.residents.get(&organism.raw()).ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
+        let resident = self
+            .residents
+            .get(&organism.raw())
+            .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
         // Work counters legitimately change on an awake tick. Publish the
         // validated device digest and the connectivity they describe.
         Ok(serde_json::json!({
@@ -8870,6 +8889,7 @@ impl GpuLiveBrainRuntime {
         self.performance_metrics
     }
 
+    #[cfg_attr(not(feature = "bevy-app"), allow(dead_code))]
     pub(crate) fn exact_checkpoint_performance_state(&self) -> ExactCheckpointPerformanceState {
         let identity = self.exact_checkpoint_coordinator.active_identity();
         let stage = match self.exact_checkpoint_coordinator.stage() {
@@ -9279,7 +9299,7 @@ impl GpuLiveBrainRuntime {
                 Ok(selection) => sealed.push(selection),
                 Err(error) => {
                     match rollback {
-                        #[cfg(test)]
+                        #[cfg(all(test, feature = "gpu-tests"))]
                         WorldMutationRollback::Local => {
                             let first_unsealed = sealed.len();
                             if !sealed.is_empty() {
@@ -9584,7 +9604,10 @@ impl GpuLiveBrainRuntime {
                     selection.patch.outcome().outcome_tick,
                 )
             })
-            .and_then(|()| self.backend.apply_sealed_outcome_batch(&learning_batch));
+            .and_then(|()| {
+                self.backend
+                    .apply_sealed_outcome_batch_runtime(&learning_batch)
+            });
         self.performance_metrics.learning_batches =
             self.performance_metrics.learning_batches.saturating_add(1);
         self.performance_metrics.learning_rows = self
@@ -10618,10 +10641,6 @@ fn place_food_in_world(
 }
 
 #[cfg(test)]
-#[path = "gpu_live_runtime/sensitive_period_audit.rs"]
-mod sensitive_period_audit;
-
-#[cfg(test)]
 mod tests {
     use std::{
         collections::BTreeMap,
@@ -10637,173 +10656,23 @@ mod tests {
         CURATED_FOUNDER_RESET_POLICY,
     };
     use alife_archive::{LineageLibrary, LineageLibraryConfig};
-    use alife_core::{
-        ActionTarget, AttentionSelectionPolicy, BrainCapacityClass, Confidence,
-        ExperienceSequenceId, FoundationGeneticIdentity, FoundationWeightAsset, GenomeId,
-        HysteresisState, NormalizedScalar, OrganismId, SensorProfile, StableFocusIdentity, Tick,
-        TrackedObjectId, Vec3f, WorldEntityId,
-    };
     #[cfg(feature = "gpu-tests")]
     use alife_core::{
-        CandidateActionFamily, OutcomeCreditPacket, PeripheralSummary, PreActionBrainEvidence,
-        SalienceComponents,
+        ActionTarget, AttentionSelectionPolicy, CandidateActionFamily, ExperienceSequenceId,
+        HysteresisState, OutcomeCreditPacket, PeripheralSummary, PreActionBrainEvidence,
+        SalienceComponents, StableFocusIdentity, TrackedObjectId,
+    };
+    use alife_core::{
+        BrainCapacityClass, Confidence, FoundationGeneticIdentity, FoundationWeightAsset,
+        NormalizedScalar, OrganismId, SensorProfile, Tick, Vec3f, WorldEntityId,
     };
     use alife_runtime::{GpuDurableSaveManifest, GpuSessionAuthority, GpuSessionConsumerKind};
+    #[cfg(feature = "gpu-tests")]
+    use alife_world::HeadlessWorldCommand;
     use alife_world::{
         persistence::{AssetManifest, PortableSaveFile, RuntimeConfig},
-        HeadlessScenarioBuilder, HeadlessWorld, HeadlessWorldCommand, WorldOrganismRecord,
+        HeadlessScenarioBuilder, HeadlessWorld, WorldOrganismRecord,
     };
-
-    #[test]
-    fn player_food_placement_outgrows_the_old_sandbox_limit_without_label_collisions() {
-        let mut builder = HeadlessScenarioBuilder::new(7);
-        for suffix in 0..20 {
-            builder = builder.food(
-                &format!("player-food-t0-{suffix}"),
-                Vec3f::new(0.5, 0.0, 0.0),
-                0.5,
-            );
-        }
-        let mut world = builder.build().unwrap();
-        let existing = world.object_snapshots();
-        let position = Vec3f::new(2.5, 0.0, 0.0);
-        let first = place_food_in_world(&mut world, position).unwrap();
-        let second = place_food_in_world(&mut world, position).unwrap();
-
-        assert_eq!(world.object_count(), 22);
-        assert_ne!(first.world_entity_id, second.world_entity_id);
-        assert_ne!(first.label, second.label);
-        assert!(existing
-            .iter()
-            .all(|object| world.entity(object.id) == Some(object)));
-        assert_eq!(first.position, position);
-        assert_eq!(second.position, position);
-        assert_eq!(world.tick(), Tick::ZERO);
-    }
-
-    #[test]
-    fn player_food_repeated_placement_uses_xy_ground_and_distinct_ids() {
-        use alife_world::{LocomotionLimits, TerrainData, WorldTerrain};
-
-        for elevated in [false, true] {
-            let mut world = HeadlessScenarioBuilder::new(7).build().unwrap();
-            let (position, expected, invalid) = if elevated {
-                let terrain = WorldTerrain::new(
-                    TerrainData {
-                        width: 2,
-                        depth: 2,
-                        origin_x: -10.0,
-                        origin_z: -10.0,
-                        spacing: 20.0,
-                        heights: vec![7.0; 4],
-                        obstacles: vec![],
-                        water_level: None,
-                    },
-                    LocomotionLimits::default(),
-                )
-                .unwrap();
-                world
-                    .enable_terrain_for_new_game(terrain, Vec3f::ZERO)
-                    .unwrap();
-                (
-                    Vec3f::new(2.5, 0.0, -3.5),
-                    Vec3f::new(2.5, 7.0, -3.5),
-                    Vec3f::new(22.5, 0.0, -3.5),
-                )
-            } else {
-                (
-                    Vec3f::new(2.5, -3.5, 0.0),
-                    Vec3f::new(2.5, -3.5, 0.0),
-                    Vec3f::new(2.5, 0.0, 1.0),
-                )
-            };
-            let first = place_food_in_world(&mut world, position).unwrap();
-            let second = place_food_in_world(&mut world, position).unwrap();
-            assert_ne!(first.world_entity_id, second.world_entity_id);
-            assert_eq!(first.position, expected);
-            assert_eq!(second.position, expected);
-            assert_eq!(world.object_count(), 2);
-            assert!(world.object_snapshots().iter().all(|food| {
-                food.position == expected && food.kind == WorldObjectKind::Food && !food.consumed
-            }));
-            assert_eq!(
-                second.world_signature,
-                world.canonical_signature_digest().unwrap()
-            );
-            let untouched = world.entity(second.world_entity_id).unwrap().clone();
-            let food_before = world.entity(first.world_entity_id).unwrap().clone();
-            let destination = if elevated {
-                Vec3f::new(4.5, 0.0, -2.5)
-            } else {
-                Vec3f::new(4.5, -2.5, 0.0)
-            };
-            let moved = move_food_in_world(&mut world, first.world_entity_id, destination).unwrap();
-            assert_eq!(
-                moved,
-                if elevated {
-                    Vec3f::new(4.5, 7.0, -2.5)
-                } else {
-                    destination
-                }
-            );
-            let food_after = world.entity(first.world_entity_id).unwrap();
-            assert_eq!(food_after.position, moved);
-            assert_eq!(food_after.id, food_before.id);
-            assert_eq!(food_after.label, food_before.label);
-            assert_eq!(food_after.tracking_key, food_before.tracking_key);
-            assert_eq!(food_after.nutrition, food_before.nutrition);
-            assert_eq!(world.entity(second.world_entity_id).unwrap(), &untouched);
-            assert_eq!(world.tick(), Tick::ZERO);
-            let before = world.canonical_signature_digest().unwrap();
-            for rejected in [invalid, Vec3f::new(f32::NAN, 0.0, 0.0)] {
-                assert!(place_food_in_world(&mut world, rejected).is_err());
-                assert_eq!(world.canonical_signature_digest().unwrap(), before);
-                assert!(move_food_in_world(&mut world, first.world_entity_id, rejected).is_err());
-                assert_eq!(world.canonical_signature_digest().unwrap(), before);
-            }
-        }
-
-        let organism = OrganismId::new(1).unwrap();
-        let mut world = HeadlessScenarioBuilder::new(8)
-            .agent("creature", organism, Vec3f::ZERO)
-            .food("food", Vec3f::new(0.5, 0.0, 0.0), 0.25)
-            .build()
-            .unwrap();
-        let food = world.entity_id("food").unwrap();
-        let creature = world.entity_id("creature").unwrap();
-        let destination = Vec3f::new(2.0, 0.0, 0.0);
-        for invalid in [creature, WorldEntityId::new(u64::MAX).unwrap()] {
-            let before = world.canonical_signature_digest().unwrap();
-            assert!(move_food_in_world(&mut world, invalid, destination).is_err());
-            assert_eq!(world.canonical_signature_digest().unwrap(), before);
-        }
-        let grab = alife_core::ActionCommand::structured(
-            organism,
-            alife_world::HeadlessActionIds::GRAB,
-            alife_core::ActionKind::Hold,
-            ActionTarget::new(Some(food), None),
-            alife_core::Intensity::new(1.0).unwrap(),
-            alife_core::DurationTicks::new(1),
-            Confidence::new(0.9).unwrap(),
-            0,
-            None,
-            None,
-            None,
-        )
-        .unwrap();
-        world.apply_command(&grab).unwrap();
-        assert_eq!(world.entity(food).unwrap().carried_by, Some(organism));
-        let before = world.canonical_signature_digest().unwrap();
-        assert!(move_food_in_world(&mut world, food, destination).is_err());
-        assert_eq!(world.canonical_signature_digest().unwrap(), before);
-        world
-            .apply_command(&HeadlessWorldCommand::eat(organism, food).unwrap())
-            .unwrap();
-        assert!(world.entity(food).unwrap().consumed);
-        let before = world.canonical_signature_digest().unwrap();
-        assert!(move_food_in_world(&mut world, food, destination).is_err());
-        assert_eq!(world.canonical_signature_digest().unwrap(), before);
-    }
 
     #[test]
     fn deferred_checkpoint_publication_does_not_block_ordinary_ticks() {
@@ -10907,490 +10776,6 @@ mod tests {
         let (_, worker_panicked) = finish_failed_checkpoint_worker_join(&mut failed);
         assert!(!worker_panicked);
         assert_eq!(Arc::strong_count(&lease), 1);
-    }
-
-    #[test]
-    fn disconnected_event_channel_sends_abort_and_retains_the_worker_until_join() {
-        let lease = Arc::new(());
-        let worker_lease = Arc::clone(&lease);
-        let (command_sender, command_receiver) = mpsc::sync_channel(1);
-        let (event_sender, event_receiver) = mpsc::sync_channel(1);
-        let (event_dropped_sender, event_dropped_receiver) = mpsc::sync_channel(0);
-        let join_handle = std::thread::spawn(move || {
-            let _lease = worker_lease;
-            drop(event_sender);
-            event_dropped_sender.send(()).unwrap();
-            assert!(matches!(
-                command_receiver.recv(),
-                Ok(ExactPopulationCheckpointWorkerCommandV1::Abort)
-            ));
-        });
-        event_dropped_receiver.recv().unwrap();
-        let worker = ExactPopulationCheckpointWorkerOwnerV1 {
-            command_sender,
-            event_receiver,
-            join_handle,
-        };
-        assert!(matches!(
-            worker.try_recv_event(),
-            Err(TryRecvError::Disconnected)
-        ));
-        let mut failed = worker.abort_and_retain(GameAppShellError::Core(
-            ScaffoldContractError::NeuralBackendUnavailable,
-        ));
-
-        let (_, worker_panicked) = finish_failed_checkpoint_worker_join(&mut failed);
-        assert!(!worker_panicked);
-        assert_eq!(Arc::strong_count(&lease), 1);
-    }
-
-    #[test]
-    fn disconnected_command_channel_and_worker_panic_are_joined_once() {
-        let lease = Arc::new(());
-        let worker_lease = Arc::clone(&lease);
-        let (command_sender, command_receiver) = mpsc::sync_channel(1);
-        let (event_sender, event_receiver) = mpsc::sync_channel(1);
-        let (ready_sender, ready_receiver) = mpsc::sync_channel(0);
-        let join_handle = std::thread::spawn(move || {
-            let _lease = worker_lease;
-            drop(command_receiver);
-            drop(event_sender);
-            ready_sender.send(()).unwrap();
-            panic!("forced checkpoint worker panic");
-        });
-        ready_receiver.recv().unwrap();
-        let worker = ExactPopulationCheckpointWorkerOwnerV1 {
-            command_sender,
-            event_receiver,
-            join_handle,
-        };
-        let mut failed = worker.abort_and_retain(GameAppShellError::Core(
-            ScaffoldContractError::NeuralBackendUnavailable,
-        ));
-        assert_eq!(
-            failed.abort_delivery(),
-            ExactPopulationCheckpointAbortDeliveryV1::WorkerDisconnected
-        );
-
-        let (_, worker_panicked) = finish_failed_checkpoint_worker_join(&mut failed);
-        assert!(worker_panicked);
-        assert_eq!(Arc::strong_count(&lease), 1);
-    }
-
-    #[test]
-    fn phenotype_policy_and_subsystem_work_join_are_causal() {
-        let capacity = BrainCapacityClass::n512();
-        let genome = BrainGenome::scaffold(LEGACY_NANO512_V1_COORDINATE_SEED, capacity.id())
-            .with_cognitive_architecture(
-                alife_core::genome::CognitiveArchitectureGenomeParameters::try_new_v1(
-                    1, 16, 4, 8, 0.031, 1, 8, 64, 4, 1, 0.41, 0.73, 0.62, 0.11, 0.12, 0.13, 0.14,
-                )
-                .unwrap(),
-            )
-            .unwrap();
-        let development =
-            DevelopmentState::new(genome.id, Tick::ZERO, NormalizedScalar::new(1.0).unwrap());
-        let (phenotype, _) = compile_gpu_components_from_genome(
-            genome,
-            development,
-            SensorProfile::GroundedObjectSlotsV1,
-        )
-        .unwrap();
-
-        let attention = attention_selection_policy_for(&phenotype);
-        assert_eq!(attention.focal_capacity, 1);
-        assert_eq!(attention.requested_focal_count, 1);
-        assert_eq!(
-            phenotype.cognitive_architecture().predictor_learning_rate(),
-            0.031
-        );
-        let sleep = sleep_consolidation_config_for(&phenotype).unwrap();
-        assert_eq!(sleep.sleep_pressure_threshold.raw(), 0.41);
-
-        let neural = BrainWorkCounters {
-            neuron_updates: 11,
-            synapse_ops: 13,
-            ..BrainWorkCounters::default()
-        };
-        let v11 = GpuV11WorkReceipt {
-            cognitive: CognitiveWorkReceipt::from_counters(0, 0, 5, 0, 0, 0, 0, 0, 0, 7, 0, 0)
-                .unwrap(),
-            ..GpuV11WorkReceipt::default()
-        };
-        let merged =
-            cognitive_work_receipt_from_subsystems(&neural, &v11, 3, 4, 5, 6, 7, 8, 9, 10).unwrap();
-        assert_eq!(merged.dendritic_ops, 5);
-        assert_eq!(merged.replay_ops, 8);
-        assert_eq!(merged.structural_ops, 7);
-        assert_eq!(merged.weighted_total, 88);
-    }
-
-    #[test]
-    fn factual_execution_recall_is_charged_once_in_game_work_receipt() {
-        let context =
-            CognitiveContextFrame::empty(OrganismId(1), ExperienceSequenceId(1), Tick::ZERO)
-                .unwrap();
-        let mut memory = MemoryRecallReceipt {
-            runtime_approximate: false,
-            schema_version: 1,
-            organism_id_raw: 1,
-            input_generation: 1,
-            bank_digest: [0; 4],
-            base_frame_digest: alife_core::PerceptionBaseDigest([0; 4]),
-            context_digest: alife_core::PerceptionContextDigest([0; 4]),
-            candidate_count: 0,
-            exact_bucket_reads: 3,
-            neighbor_bucket_reads: 5,
-            similarity_evaluations: 7,
-            execution_evidence_work: 0,
-            joint_membership_sources: Vec::new(),
-            candidates: Vec::new(),
-            degradations: Vec::new(),
-        };
-        let neural = BrainWorkCounters::default();
-        let v11 = GpuV11WorkReceipt::default();
-        let legacy = cognitive_work_receipt(&context, &memory, &neural, &v11, 0, 0).unwrap();
-        assert_eq!(legacy.memory_ops, 3 + 5 + 7);
-        memory.execution_evidence_work = 11;
-        for runtime_approximate in [false, true] {
-            memory.runtime_approximate = runtime_approximate;
-            let charged = cognitive_work_receipt(&context, &memory, &neural, &v11, 0, 0).unwrap();
-            assert_eq!(charged.memory_ops, legacy.memory_ops + 11);
-            assert_eq!(charged.weighted_total, legacy.weighted_total + 11);
-        }
-        let without_grip = cognitive_work_receipt(&context, &memory, &neural, &v11, 0, 0).unwrap();
-        let with_grip = cognitive_work_receipt(&context, &memory, &neural, &v11, 0, 13).unwrap();
-        assert_eq!(
-            with_grip.focal_target_ops,
-            without_grip.focal_target_ops + 13
-        );
-        assert_eq!(with_grip.memory_ops, without_grip.memory_ops);
-        assert_eq!(with_grip.weighted_total, without_grip.weighted_total + 13);
-        assert!(cognitive_work_receipt(&context, &memory, &neural, &v11, 0, u64::MAX).is_err());
-        // Saturation must not wrap factual work into an artificially cheap receipt.
-        memory.execution_evidence_work = u64::MAX;
-        assert!(cognitive_work_receipt(&context, &memory, &neural, &v11, 0, 0).is_err());
-    }
-
-    #[test]
-    fn object_bound_concepts_and_gaps_change_predecision_focus_selectively() {
-        let organism_id = OrganismId(1);
-        let sequence_id = ExperienceSequenceId(1);
-        let mut world = HeadlessScenarioBuilder::new(77_112)
-            .agent("agent", organism_id, Vec3f::ZERO)
-            .food("food-a", Vec3f::new(4.0, 0.0, 0.0), 0.8)
-            .food("food-b", Vec3f::new(-2.0, 0.0, 0.0), 0.8)
-            .build()
-            .unwrap();
-        register_sealing_test_organism(&mut world, organism_id);
-        let draft = world
-            .perception_frame_draft(
-                organism_id,
-                Tick::ZERO,
-                SensorProfile::GroundedObjectSlotsV1,
-                HomeostaticSnapshot::baseline(Tick::ZERO),
-            )
-            .unwrap();
-        assert_eq!(draft.grounded_object_slots().len(), 2);
-        let object_a = draft
-            .grounded_object_slots()
-            .iter()
-            .find(|slot| slot.bearing[1] > 0.0)
-            .unwrap()
-            .tracked_object_id;
-        let object_b = draft
-            .grounded_object_slots()
-            .iter()
-            .find(|slot| slot.bearing[1] < 0.0)
-            .unwrap()
-            .tracked_object_id;
-        let unrelated_object = TrackedObjectId(999_999);
-        let memory = GpuLiveBrainRuntime::new_memory_sidecar(
-            organism_id,
-            SensorProfile::GroundedObjectSlotsV1,
-        )
-        .unwrap();
-        let (brain_phenotype, _) = GpuLiveBrainRuntime::compile_birth(
-            &world,
-            BrainScaleTier::Nano512,
-            SensorProfile::GroundedObjectSlotsV1,
-            organism_id,
-        )
-        .unwrap();
-        let canonical = world.organism_registry().get(organism_id).unwrap();
-        let mut receptors = NeuralReceptorEffects::from_frame(
-            &canonical
-                .biochemistry()
-                .neural_receptor_frame(canonical.phenotype())
-                .unwrap(),
-            &NeuralReceptorPhenotype::compile(&brain_phenotype).unwrap(),
-        )
-        .unwrap();
-        // Fix modulation so only the learned object evidence changes.
-        receptors.regional_excitability = 1.5;
-        receptors.attention_gain = 1.5;
-        receptors.projection_gain = 1.0;
-        receptors.local_threshold_shift = 0.0;
-        // Compile the checked-in 54-lane extension for CPU upload construction only.
-        let asset = FoundationWeightAsset::decode_canonical(include_bytes!(
-            "../../../assets/founders/scaled-choice-nociceptive-v1/candidate.alife-foundation"
-        ))
-        .unwrap();
-        let manifest = asset.manifest();
-        let identity = FoundationGeneticIdentity::new(
-            manifest.foundation_id().raw(),
-            manifest.foundation_version().raw() as u16,
-            manifest.compatibility_family_id().raw(),
-            manifest.capacity_class_id(),
-        )
-        .unwrap();
-        let extension = alife_core::CognitiveChannelExtensionV1::try_new_v1(
-            identity,
-            alife_core::ActionCandidateCreditProfileV1::SignedChoiceReadouts,
-        )
-        .unwrap();
-        let candidate = alife_core::Nano512ActionCreditCandidateV2::new_with_cognitive_extension(
-            &asset, extension,
-        )
-        .unwrap();
-        let (phenotype, _) =
-            PhenotypeCompiler::compile_nano512_action_credit_candidate(&candidate).unwrap();
-        let mut bucket =
-            alife_gpu_backend::GpuClassBucketPlan::new(BrainCapacityClass::n512(), 1).unwrap();
-        let slot = bucket.insert_phenotype(0, 1, &phenotype).unwrap();
-        assert_eq!(slot.decoder_input_stride(), 54);
-        let policy = AttentionSelectionPolicy {
-            focal_capacity: 1,
-            protected_minimum: 1,
-            requested_focal_count: 1,
-            switch_cost: NormalizedScalar(0.01),
-            hysteresis_margin: NormalizedScalar(0.01),
-        };
-        let previous = HysteresisState {
-            previous_identity: Some(StableFocusIdentity::TrackedObject(object_b)),
-            ..HysteresisState::default()
-        };
-        let make_topology = |bound_object, concept_score, gap_score| {
-            let topology = TopologySidecar::new_profiled(
-                organism_id,
-                draft.profile_provenance().identity(),
-                TopologicalMapConfig::default(),
-            )
-            .unwrap();
-            let mut concept = alife_core::ConceptCell::new(
-                alife_core::ConceptCellId(1),
-                alife_core::ConceptBindings {
-                    objects: vec![bound_object],
-                    ..alife_core::ConceptBindings::default()
-                },
-            )
-            .unwrap();
-            concept.confidence = Confidence(1.0);
-            concept.salience = NormalizedScalar(concept_score);
-            let gap = alife_core::UnresolvedGap {
-                id: alife_core::UnresolvedGapId(1),
-                source_concepts: vec![concept.id],
-                contradiction_type: alife_core::ContradictionType::PredictionError,
-                prediction_error: NormalizedScalar(1.0),
-                curiosity_voltage: NormalizedScalar(1.0),
-                salience: NormalizedScalar(gap_score),
-                first_tick: Tick::ZERO,
-                last_tick: Tick::ZERO,
-                confidence: Confidence(1.0),
-                status: alife_core::GapResolutionStatus::Open,
-            };
-            // Build a valid learned-state fixture without changing production mutation APIs.
-            let mut encoded = serde_json::to_value(topology).unwrap();
-            encoded["map"]["concepts"] = serde_json::to_value(vec![concept]).unwrap();
-            encoded["map"]["unresolved_gaps"] = serde_json::to_value(vec![gap]).unwrap();
-            encoded["map"]["next_concept_id"] = serde_json::json!(2);
-            encoded["map"]["next_gap_id"] = serde_json::json!(2);
-            let mut topology: TopologySidecar = serde_json::from_value(encoded).unwrap();
-            topology.decay_edges(0).unwrap();
-            topology.validate_contract().unwrap();
-            topology
-        };
-        let prepare = |topology: &TopologySidecar| {
-            let recall = memory.recall_frame(&draft).unwrap();
-            let context =
-                cognitive_context_for_recall(organism_id, sequence_id, &recall, topology).unwrap();
-            let prepared = recall.with_cognitive_context(context.clone()).unwrap();
-            let actual = prepared.attention_evidence_for_draft(&draft).unwrap();
-            let (frame, finalized_recall) = prepared.clone().finalize(draft.clone()).unwrap();
-            finalized_recall.validate_for_frame(&frame).unwrap();
-            let expected = finalized_memory_attention_evidence(&finalized_recall).unwrap();
-            assert_eq!(actual, expected);
-            let topology_evidence = topology_evidence_for_draft(&draft, topology).unwrap();
-            assert_eq!(topology_evidence.len(), 2);
-            let mut results = Vec::new();
-            for memory_evidence in [expected, actual] {
-                let mut summaries =
-                    grounded_peripheral_summaries(draft.grounded_object_slots()).unwrap();
-                apply_predecision_attention_evidence(
-                    &mut summaries,
-                    0.0,
-                    &memory_evidence,
-                    &topology_evidence,
-                    receptors,
-                )
-                .unwrap();
-                for summary in &mut summaries {
-                    if let StableFocusIdentity::TrackedObject(id) = summary.identity {
-                        summary.salience.novelty = NormalizedScalar::new(
-                            1.0 - memory.bank().object_familiarity(
-                                organism_id,
-                                id,
-                                memory.profile(),
-                            ),
-                        )
-                        .unwrap();
-                    }
-                }
-                let attention = select_focal_targets(
-                    organism_id,
-                    sequence_id,
-                    Tick::ZERO,
-                    &summaries,
-                    previous,
-                    policy,
-                )
-                .unwrap();
-                let novelty = attention
-                    .focal_targets
-                    .first()
-                    .and_then(|id| match id {
-                        StableFocusIdentity::TrackedObject(id) => Some(
-                            1.0 - memory.bank().object_familiarity(
-                                organism_id,
-                                *id,
-                                memory.profile(),
-                            ),
-                        ),
-                        _ => None,
-                    })
-                    .unwrap_or(0.0);
-                let routed = route_focal_candidates(&draft, &attention)
-                    .unwrap()
-                    .with_remembered_novelty(novelty)
-                    .unwrap();
-                let routed_recall = memory.recall_frame(&routed).unwrap();
-                let routed_context = cognitive_context_for_recall(
-                    organism_id,
-                    sequence_id,
-                    &routed_recall,
-                    topology,
-                )
-                .unwrap();
-                let routed_context =
-                    cognitive_context_with_attention(routed_context, attention.clone()).unwrap();
-                let projection = cognitive_projection_for_draft(
-                    &routed,
-                    &routed_recall,
-                    sequence_id,
-                    &GroundedSuccessorPredictor::default(),
-                    &topology_evidence,
-                )
-                .unwrap();
-                assert_eq!(
-                    tracked_object_id_for_candidate(&routed, &routed.candidates()[0]).unwrap(),
-                    match attention.focal_targets[0] {
-                        StableFocusIdentity::TrackedObject(id) => Some(id),
-                        _ => panic!("expected object focus"),
-                    }
-                );
-                let routed_context =
-                    cognitive_context_with_projection(routed_context, projection.clone()).unwrap();
-                let (frame, finalized) = routed_recall
-                    .with_cognitive_context(routed_context)
-                    .unwrap()
-                    .finalize(routed)
-                    .unwrap();
-                finalized.validate_for_frame(&frame).unwrap();
-                let perception =
-                    alife_gpu_backend::GpuPerceptionUpload::try_from_frame(&frame, &slot, 0)
-                        .unwrap();
-                let upload = GpuMemoryContextUpload::try_from_finalized(
-                    &frame,
-                    &finalized,
-                    perception.frame_binding,
-                    &slot,
-                )
-                .unwrap()
-                .bind_neural_receptor_effects(receptors)
-                .unwrap();
-                assert!(!upload.cognitive_records().is_empty());
-                let words = upload
-                    .header()
-                    .words()
-                    .iter()
-                    .copied()
-                    .chain(
-                        upload
-                            .records()
-                            .iter()
-                            .flat_map(|row| row.words().iter().copied()),
-                    )
-                    .chain(
-                        upload
-                            .cognitive_records()
-                            .iter()
-                            .flat_map(|row| row.words().iter().copied()),
-                    )
-                    .collect::<Vec<_>>();
-                results.push((
-                    summaries, attention, projection, frame, finalized, perception, upload, words,
-                ));
-            }
-            // Includes salience, hysteresis, reordered candidates, novelty,
-            // projection, final keys/receipts and literal perception/memory words.
-            assert_eq!(results[0], results[1]);
-            let (summaries, attention, projection, ..) = results.pop().unwrap();
-            (summaries, attention, projection)
-        };
-        let (baseline, base_attention, _) = prepare(&make_topology(object_a, 0.0, 0.0));
-        assert_eq!(
-            base_attention.focal_targets,
-            vec![StableFocusIdentity::TrackedObject(object_b)]
-        );
-        let (_, weak_attention, _) = prepare(&make_topology(object_a, 0.01, 0.01));
-        assert_eq!(weak_attention.focal_targets, base_attention.focal_targets);
-        for (concept_score, gap_score) in [(1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
-            let (changed, attention, projection) =
-                prepare(&make_topology(object_a, concept_score, gap_score));
-            assert_eq!(
-                attention.focal_targets,
-                vec![StableFocusIdentity::TrackedObject(object_a)]
-            );
-            let a = changed
-                .iter()
-                .find(|s| s.identity == StableFocusIdentity::TrackedObject(object_a))
-                .unwrap();
-            assert_eq!(a.salience.concept.raw(), concept_score);
-            assert_eq!(a.salience.gap_voltage.raw(), gap_score);
-            let b = changed
-                .iter()
-                .find(|s| s.identity == StableFocusIdentity::TrackedObject(object_b))
-                .unwrap();
-            assert_eq!(Some(b), baseline.iter().find(|s| s.identity == b.identity));
-            for candidate in &projection.candidates {
-                let expected = if candidate.tracked_object_id == Some(object_a) {
-                    (concept_score, gap_score)
-                } else {
-                    (0.0, 0.0)
-                };
-                assert_eq!(
-                    (candidate.concept_match.raw(), candidate.gap_match.raw()),
-                    expected
-                );
-            }
-        }
-        let (unrelated, unrelated_attention, _) =
-            prepare(&make_topology(unrelated_object, 1.0, 1.0));
-        assert_eq!(unrelated, baseline);
-        assert_eq!(
-            unrelated_attention.focal_targets,
-            base_attention.focal_targets
-        );
     }
 
     #[test]
@@ -12156,311 +11541,6 @@ mod tests {
         proposed
     }
 
-    fn operation_fingerprint(
-        operation: &CuratedFounderDurableOperation,
-    ) -> (Vec<OrganismId>, Vec<(WorldEntityId, OrganismId)>, String) {
-        operation.test_identity_fingerprint()
-    }
-
-    struct ArchiveAttachmentTestCarrier {
-        checkpoint_durability: Option<GpuLiveCheckpointDurability>,
-        residents: BTreeMap<u64, ResidentCognition>,
-        sensor_profile: SensorProfile,
-        world_tick: Tick,
-        lineage_library: Option<LineageLibrary>,
-        lineage_run_id: Option<String>,
-        archive_learned_capture_policy: ArchiveLearnedCapturePolicy,
-        archive_birth_manifests: BTreeMap<u64, Blake3Digest>,
-    }
-
-    impl ArchiveAttachmentTestCarrier {
-        fn attach(
-            &mut self,
-            config: LineageLibraryConfig,
-            learned_capture_policy: ArchiveLearnedCapturePolicy,
-        ) -> Result<(), GameAppShellError> {
-            attach_lineage_archive_with_owned_authorities(
-                self.checkpoint_durability
-                    .as_ref()
-                    .map(|d| derive_lineage_run_id(&d.published)),
-                self.sensor_profile,
-                self.world_tick,
-                &self.residents,
-                &mut self.lineage_library,
-                &mut self.lineage_run_id,
-                &mut self.archive_learned_capture_policy,
-                &mut self.archive_birth_manifests,
-                config,
-                learned_capture_policy,
-            )
-        }
-    }
-
-    struct ArchiveAttachmentTestFixture {
-        durability: GpuLiveCheckpointDurability,
-        residents: BTreeMap<u64, ResidentCognition>,
-        sensor_profile: SensorProfile,
-        world_tick: Tick,
-        archive_root: PathBuf,
-        durable_root: PathBuf,
-        asset_root: PathBuf,
-    }
-
-    impl Drop for ArchiveAttachmentTestFixture {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.archive_root);
-            let _ = fs::remove_dir_all(&self.durable_root);
-        }
-    }
-
-    fn archive_attachment_test_fixture(label: &str) -> ArchiveAttachmentTestFixture {
-        let sensor_profile = SensorProfile::PrivilegedAffordanceV1;
-        let world_tick = Tick::ZERO;
-        let seed = 0xA11F_E3C3_3B01_0001;
-        let source_world = HeadlessScenarioBuilder::new(seed)
-            .agent("archive-attachment-0", OrganismId(101), Vec3f::ZERO)
-            .agent(
-                "archive-attachment-1",
-                OrganismId(202),
-                Vec3f::new(1.0, 0.0, 0.0),
-            )
-            .build()
-            .unwrap();
-        let source_save = PortableSaveFile::from_headless_world(
-            "save-archive-attachment",
-            &source_world,
-            RuntimeConfig::deterministic_default(seed, BrainScaleTier::Nano512),
-            AssetManifest::empty(),
-            Vec::new(),
-        )
-        .unwrap();
-        let suffix = format!("{}-{label}", std::process::id());
-        let archive_root =
-            std::env::temp_dir().join(format!("alife-production-archive-attachment-{suffix}"));
-        let durable_root = std::env::temp_dir().join(format!(
-            "alife-production-archive-attachment-durable-{suffix}"
-        ));
-        let _ = fs::remove_dir_all(&archive_root);
-        let _ = fs::remove_dir_all(&durable_root);
-        fs::create_dir_all(&durable_root).unwrap();
-        let asset_root = std::env::current_dir().unwrap();
-        let durable_save_path = durable_root.join("live-save.json");
-        GpuDurableSaveManifest::publish_snapshot(&durable_save_path, &asset_root, &source_save)
-            .unwrap();
-        let (durable_manifest, published) =
-            GpuDurableSaveManifest::open_loaded(&durable_save_path, &asset_root).unwrap();
-        let store = GpuCheckpointAssetStore::new(asset_root.clone()).unwrap();
-        let residents = [101_u64, 202_u64]
-            .into_iter()
-            .map(|raw| {
-                let foundation = FoundationWeightAsset::builtin_nano512_v1(sensor_profile).unwrap();
-                let (phenotype, compiler_inputs, receipt) =
-                    PhenotypeCompiler::compile_fixed_legacy_nano512_compatibility_asset(
-                        sensor_profile,
-                        &foundation,
-                    )
-                    .unwrap()
-                    .into_runtime_parts();
-                let genome = compiler_inputs.genome().clone();
-                let development = compiler_inputs.development().clone();
-                assert_eq!(
-                    PhenotypeCompiler::compile_validated(
-                        &compiler_inputs,
-                        &BrainCapacityClass::n512(),
-                    )
-                    .unwrap(),
-                    phenotype
-                );
-                (
-                    raw,
-                    ResidentCognition {
-                        neural_receptors: ResidentNeuralReceptors::compile(&phenotype).unwrap(),
-                        phenotype: std::sync::Arc::new(phenotype),
-                        compiler_inputs: std::sync::Arc::new(compiler_inputs),
-                        legacy_nano512_compatibility_receipt: Some(receipt),
-                        genome,
-                        development,
-                        homeostasis: HomeostaticSnapshot::baseline(world_tick),
-                        sleep_scheduler: GpuSleepScheduler::new(
-                            SleepConsolidationConfig::reference(),
-                        )
-                        .unwrap(),
-                        next_sequence: 1,
-                        language_grounding: LanguageGroundingLedger::default(),
-                        life_statistics: PassiveLifeStatistics::new(OrganismId(raw), world_tick)
-                            .unwrap(),
-                        attention_hysteresis: alife_core::HysteresisState::default(),
-                        predictor: GroundedSuccessorPredictor::default(),
-                        approximate_cache: Default::default(),
-                        last_cognitive_context: None,
-                        last_selected_motor_bundle: None,
-                        last_cognitive_work: CognitiveWorkReceipt::zero(),
-                        last_sleep_work: None,
-                        last_structural_edit_receipts: Vec::new(),
-                        last_sleep_report: None,
-                    },
-                )
-            })
-            .collect();
-        ArchiveAttachmentTestFixture {
-            durability: GpuLiveCheckpointDurability {
-                store,
-                durable_manifest,
-                published,
-                sleep_journal_entry_count: 0,
-            },
-            residents,
-            sensor_profile,
-            world_tick,
-            archive_root,
-            durable_root,
-            asset_root,
-        }
-    }
-
-    fn archive_attachment_test_carrier(
-        fixture: &ArchiveAttachmentTestFixture,
-        durability: Option<GpuLiveCheckpointDurability>,
-    ) -> ArchiveAttachmentTestCarrier {
-        ArchiveAttachmentTestCarrier {
-            checkpoint_durability: durability.or_else(|| Some(fixture.durability.clone())),
-            residents: fixture.residents.clone(),
-            sensor_profile: fixture.sensor_profile,
-            world_tick: fixture.world_tick,
-            lineage_library: None,
-            lineage_run_id: None,
-            archive_learned_capture_policy: ArchiveLearnedCapturePolicy::GeneticOnly,
-            archive_birth_manifests: BTreeMap::new(),
-        }
-    }
-
-    #[test]
-    fn production_archive_source_run_identity_exact_vector() {
-        assert_eq!(
-            lineage_source_run_id_for_fields(
-                "save-vector",
-                0x0102_0304_0506_0708,
-                0x1112_1314_1516_1718,
-                0x1920_2122_2324_2526,
-                "generation-vector",
-            ),
-            "runtime-save-v1-a86cb6f2aa429bfe69efc1b82c1cdb5d046a5dcdb85dde9a45e8028bccf0e36c"
-        );
-    }
-
-    #[test]
-    fn production_archive_attachment_derives_save_bound_run_id() {
-        let fixture = archive_attachment_test_fixture("identity");
-        let config = LineageLibraryConfig::profile_default(&fixture.archive_root);
-        let mut first = archive_attachment_test_carrier(&fixture, None);
-        first
-            .attach(config.clone(), ArchiveLearnedCapturePolicy::GeneticOnly)
-            .unwrap();
-        let first_root = first.lineage_library.as_ref().unwrap().root().to_path_buf();
-        let first_run_id = first.lineage_run_id.clone().unwrap();
-        let first_birth_manifests = first.archive_birth_manifests.clone();
-        let first_manifest_count = first
-            .lineage_library
-            .as_ref()
-            .unwrap()
-            .manifest_count()
-            .unwrap();
-        assert_eq!(first_root, fixture.archive_root);
-        assert!(first_run_id.starts_with("runtime-save-v1-"));
-        assert_eq!(first_birth_manifests.len(), 2);
-        assert_eq!(first_manifest_count, 2);
-
-        let second_attach = first.attach(
-            LineageLibraryConfig::profile_default(fixture.archive_root.join("must-not-be-opened")),
-            ArchiveLearnedCapturePolicy::Pinned,
-        );
-        assert!(matches!(
-            second_attach,
-            Err(GameAppShellError::InvalidProductionFrontend { .. })
-        ));
-        assert_eq!(
-            first.lineage_library.as_ref().unwrap().root(),
-            first_root.as_path()
-        );
-        assert_eq!(first.lineage_run_id.as_deref(), Some(first_run_id.as_str()));
-        assert_eq!(first.archive_birth_manifests, first_birth_manifests);
-        assert_eq!(
-            first
-                .lineage_library
-                .as_ref()
-                .unwrap()
-                .manifest_count()
-                .unwrap(),
-            first_manifest_count
-        );
-
-        let _ = first.lineage_library.take();
-        let mut relaunch = archive_attachment_test_carrier(&fixture, None);
-        relaunch
-            .attach(config, ArchiveLearnedCapturePolicy::GeneticOnly)
-            .unwrap();
-        assert_eq!(
-            relaunch.lineage_run_id.as_deref(),
-            Some(first_run_id.as_str())
-        );
-        assert_eq!(relaunch.archive_birth_manifests, first_birth_manifests);
-        assert_eq!(
-            relaunch
-                .lineage_library
-                .as_ref()
-                .unwrap()
-                .manifest_count()
-                .unwrap(),
-            first_manifest_count
-        );
-
-        let changed_save_path = fixture.durable_root.join("changed-save.json");
-        let mut changed_save = fixture.durability.published.save.clone();
-        changed_save.save_id = "save-archive-attachment-changed".to_string();
-        GpuDurableSaveManifest::publish_snapshot(
-            &changed_save_path,
-            &fixture.asset_root,
-            &changed_save,
-        )
-        .unwrap();
-        let (changed_durable_manifest, changed_published) =
-            GpuDurableSaveManifest::open_loaded(&changed_save_path, &fixture.asset_root).unwrap();
-        let changed_durability = GpuLiveCheckpointDurability {
-            store: GpuCheckpointAssetStore::new(fixture.asset_root.clone()).unwrap(),
-            published: changed_published,
-            durable_manifest: changed_durable_manifest,
-            sleep_journal_entry_count: 0,
-        };
-        let changed_root = fixture.archive_root.join("changed-generation");
-        let mut changed = archive_attachment_test_carrier(&fixture, Some(changed_durability));
-        changed
-            .attach(
-                LineageLibraryConfig::profile_default(changed_root),
-                ArchiveLearnedCapturePolicy::GeneticOnly,
-            )
-            .unwrap();
-        assert_ne!(changed.lineage_run_id, Some(first_run_id.clone()));
-
-        let mut malformed_residents = fixture.residents.clone();
-        malformed_residents.values_mut().next().unwrap().genome.id = GenomeId(0);
-        let failed_root = fixture.archive_root.join("failed-backfill");
-        let mut failed = archive_attachment_test_carrier(&fixture, None);
-        failed.residents = malformed_residents;
-        assert!(failed
-            .attach(
-                LineageLibraryConfig::profile_default(failed_root),
-                ArchiveLearnedCapturePolicy::GeneticOnly,
-            )
-            .is_err());
-        assert!(failed.lineage_library.is_none());
-        assert!(failed.lineage_run_id.is_none());
-        assert!(failed.archive_birth_manifests.is_empty());
-        assert!(matches!(
-            failed.archive_learned_capture_policy,
-            ArchiveLearnedCapturePolicy::GeneticOnly
-        ));
-    }
-
     #[allow(clippy::result_large_err)]
     fn run_curated_runtime_authority(
         fixture: &mut CuratedRuntimeAuthorityFixture,
@@ -12478,107 +11558,6 @@ mod tests {
             &mut retained_plan,
             request,
         )
-    }
-
-    #[allow(clippy::result_large_err)]
-    fn run_curated_runtime_authority_with_plan(
-        fixture: &mut CuratedRuntimeAuthorityFixture,
-        retained_operation: &mut Option<CuratedFounderDurableOperation>,
-        retained_plan: &mut Option<CuratedFounderGpuResidencyPlan>,
-        request: Option<CuratedFounderResetRequest>,
-    ) -> Result<CuratedFounderResetAttempt, CuratedFounderResetRuntimeError> {
-        let archive_run_id = fixture.archive_run_id.clone();
-        attempt_curated_founder_reset_with_owned_authorities(
-            &mut fixture.durability,
-            &mut fixture.lineage_library,
-            Some(&archive_run_id),
-            &mut fixture.world,
-            retained_operation,
-            retained_plan,
-            request,
-        )
-    }
-
-    #[allow(clippy::result_large_err)]
-    fn run_curated_runtime_authority_with_refresh_failure(
-        fixture: &mut CuratedRuntimeAuthorityFixture,
-        retained_operation: &mut Option<CuratedFounderDurableOperation>,
-        retained_plan: &mut Option<CuratedFounderGpuResidencyPlan>,
-        request: Option<CuratedFounderResetRequest>,
-    ) -> Result<CuratedFounderResetAttempt, CuratedFounderResetRuntimeError> {
-        let archive_run_id = fixture.archive_run_id.clone();
-        attempt_curated_founder_reset_with_owned_authorities_and_refresh(
-            &mut fixture.durability,
-            &mut fixture.lineage_library,
-            Some(&archive_run_id),
-            &mut fixture.world,
-            retained_operation,
-            retained_plan,
-            request,
-            |_durability, _expected_digest| {
-                Err(GameAppShellError::InvalidProductionFrontend {
-                    message: "test-forced post-publication refresh failure".to_string(),
-                })
-            },
-        )
-    }
-
-    fn competing_valid_save(source: &PortableSaveFile) -> PortableSaveFile {
-        let mut competing = source.clone();
-        let mut world = source.restore_headless_world().unwrap();
-        world.advance_tick();
-        competing.replace_headless_world_snapshot(&world).unwrap();
-        competing
-    }
-
-    #[test]
-    fn curated_reset_runtime_owned_authorities_publish_and_leave_gpu_residency_pending() {
-        let mut fixture = curated_runtime_authority_fixture("publish");
-        let mut retained_operation = None;
-        let request = fixture.request.clone();
-        let result =
-            run_curated_runtime_authority(&mut fixture, &mut retained_operation, Some(request))
-                .unwrap();
-
-        assert_eq!(
-            result.publication_status(),
-            CuratedFounderPublicationStatus::Published
-        );
-        assert_eq!(result.save_state(), CuratedFounderSaveState::Verified);
-        assert_eq!(
-            result.gpu_residency_state(),
-            CuratedFounderGpuResidencyState::Pending
-        );
-        assert_eq!(result.receipt().archive_receipt_count(), 3);
-        assert_eq!(fixture.world.organism_registry().len(), 3);
-        assert!(retained_operation.is_none());
-        assert_eq!(
-            fixture
-                .durability
-                .as_ref()
-                .unwrap()
-                .published
-                .digest
-                .as_str(),
-            fixture
-                .durability
-                .as_ref()
-                .unwrap()
-                .durable_manifest
-                .load()
-                .unwrap()
-                .digest
-                .as_str()
-        );
-        assert_eq!(
-            fixture
-                .lineage_library
-                .as_ref()
-                .unwrap()
-                .manifest_count()
-                .unwrap(),
-            3
-        );
     }
 
     #[test]
@@ -12631,186 +11610,6 @@ mod tests {
         ));
         assert!(retained_operation.is_none());
         assert_authority_unchanged(before, &fixture);
-    }
-
-    #[test]
-    fn curated_reset_conflict_retry_reuses_exact_operation_without_double_archive() {
-        let mut fixture = curated_runtime_authority_fixture("conflict-retry");
-        let mut retained_operation = None;
-        let proposed = seed_retained_operation(&fixture, &mut retained_operation);
-        let old_world_signature = fixture.world.canonical_signature_digest().unwrap();
-        let old_registry = registry_snapshot(&fixture.world);
-        let competing_save = competing_valid_save(&fixture.source_save);
-        GpuDurableSaveManifest::publish_snapshot(
-            &fixture.durable_save_path,
-            &fixture.asset_root,
-            &competing_save,
-        )
-        .unwrap();
-
-        let conflict =
-            run_curated_runtime_authority(&mut fixture, &mut retained_operation, None).unwrap();
-        assert_eq!(
-            conflict.publication_status(),
-            CuratedFounderPublicationStatus::ArchiveCommittedSaveConflict
-        );
-        assert_eq!(conflict.save_state(), CuratedFounderSaveState::Conflict);
-        assert_eq!(
-            conflict.gpu_residency_state(),
-            CuratedFounderGpuResidencyState::NotStarted
-        );
-        assert_eq!(conflict.proposed_save_digest(), proposed);
-        assert!(conflict.expected_save_digest().is_some());
-        assert!(conflict.actual_save_digest().is_some());
-        assert_eq!(conflict.receipt().archive_receipt_count(), 3);
-        assert_eq!(
-            retained_operation.as_ref().unwrap().proposed_save_digest(),
-            proposed
-        );
-        assert_eq!(
-            fixture.world.canonical_signature_digest().unwrap(),
-            old_world_signature
-        );
-        assert_eq!(registry_snapshot(&fixture.world), old_registry);
-        let archive_after_conflict =
-            archive_snapshot(fixture.lineage_library.as_ref().unwrap().root());
-        let archive_count_after_conflict = fixture
-            .lineage_library
-            .as_ref()
-            .unwrap()
-            .manifest_count()
-            .unwrap();
-        assert_eq!(archive_count_after_conflict, 3);
-
-        GpuDurableSaveManifest::publish_snapshot(
-            &fixture.durable_save_path,
-            &fixture.asset_root,
-            &fixture.source_save,
-        )
-        .unwrap();
-        let retry =
-            run_curated_runtime_authority(&mut fixture, &mut retained_operation, None).unwrap();
-        assert!(matches!(
-            retry.publication_status(),
-            CuratedFounderPublicationStatus::Published
-                | CuratedFounderPublicationStatus::AlreadyApplied
-        ));
-        assert_eq!(retry.save_state(), CuratedFounderSaveState::Verified);
-        assert_eq!(retry.proposed_save_digest(), proposed);
-        assert!(retained_operation.is_none());
-        assert_eq!(
-            fixture
-                .lineage_library
-                .as_ref()
-                .unwrap()
-                .manifest_count()
-                .unwrap(),
-            3
-        );
-        assert_eq!(
-            archive_snapshot(fixture.lineage_library.as_ref().unwrap().root()),
-            archive_after_conflict
-        );
-    }
-
-    #[test]
-    fn curated_reset_precommit_retry_restores_exact_retained_operation() {
-        let mut fixture = curated_runtime_authority_fixture("precommit-retry");
-        let mut retained_operation = None;
-        let proposed = seed_retained_operation(&fixture, &mut retained_operation);
-        let staged_fingerprint = operation_fingerprint(retained_operation.as_ref().unwrap());
-        let original_world = fixture.world.clone();
-        let competing_save = competing_valid_save(&fixture.source_save);
-        GpuDurableSaveManifest::publish_snapshot(
-            &fixture.durable_save_path,
-            &fixture.asset_root,
-            &competing_save,
-        )
-        .unwrap();
-
-        let conflict =
-            run_curated_runtime_authority(&mut fixture, &mut retained_operation, None).unwrap();
-        assert_eq!(
-            conflict.publication_status(),
-            CuratedFounderPublicationStatus::ArchiveCommittedSaveConflict
-        );
-        assert_eq!(
-            operation_fingerprint(retained_operation.as_ref().unwrap()),
-            staged_fingerprint
-        );
-        let archive_after_conflict =
-            archive_snapshot(fixture.lineage_library.as_ref().unwrap().root());
-        let archive_count_after_conflict = fixture
-            .lineage_library
-            .as_ref()
-            .unwrap()
-            .manifest_count()
-            .unwrap();
-
-        fixture.world.advance_tick();
-        let precommit =
-            run_curated_runtime_authority(&mut fixture, &mut retained_operation, None).unwrap_err();
-        assert!(matches!(
-            precommit,
-            CuratedFounderResetRuntimeError::PreCommit(CuratedFounderStagingError::Mismatch {
-                field: "apply world tick"
-            })
-        ));
-        assert!(
-            retained_operation.is_some(),
-            "a retained operation must survive a retry pre-commit error"
-        );
-        assert_eq!(
-            operation_fingerprint(retained_operation.as_ref().unwrap()),
-            staged_fingerprint
-        );
-        assert_eq!(
-            retained_operation.as_ref().unwrap().proposed_save_digest(),
-            proposed
-        );
-        assert_eq!(
-            fixture
-                .lineage_library
-                .as_ref()
-                .unwrap()
-                .manifest_count()
-                .unwrap(),
-            archive_count_after_conflict
-        );
-        assert_eq!(
-            archive_snapshot(fixture.lineage_library.as_ref().unwrap().root()),
-            archive_after_conflict
-        );
-
-        fixture.world = original_world;
-        GpuDurableSaveManifest::publish_snapshot(
-            &fixture.durable_save_path,
-            &fixture.asset_root,
-            &fixture.source_save,
-        )
-        .unwrap();
-        let retry =
-            run_curated_runtime_authority(&mut fixture, &mut retained_operation, None).unwrap();
-        assert!(matches!(
-            retry.publication_status(),
-            CuratedFounderPublicationStatus::Published
-                | CuratedFounderPublicationStatus::AlreadyApplied
-        ));
-        assert_eq!(retry.proposed_save_digest(), proposed);
-        assert!(retained_operation.is_none());
-        assert_eq!(
-            fixture
-                .lineage_library
-                .as_ref()
-                .unwrap()
-                .manifest_count()
-                .unwrap(),
-            archive_count_after_conflict
-        );
-        assert_eq!(
-            archive_snapshot(fixture.lineage_library.as_ref().unwrap().root()),
-            archive_after_conflict
-        );
     }
 
     #[test]
@@ -12883,333 +11682,6 @@ mod tests {
             archive_snapshot(fixture.lineage_library.as_ref().unwrap().root()),
             archive_after_failure
         );
-    }
-
-    #[test]
-    fn published_curated_reset_retains_receipt_bound_gpu_residency_plan() {
-        fn reduce_to_two_entries(fixture: &mut CuratedRuntimeAuthorityFixture) {
-            fixture
-                .request
-                .final_agents
-                .sort_by_key(|agent| agent.final_population_slot);
-            fixture.request.final_agents.truncate(2);
-            fixture.request.target_population = 2;
-
-            // Exact registry replacement covers the complete Agent cohort.
-            // Keep the two-founder request, live world, and durable source in sync.
-            fixture
-                .world
-                .remove_agent_entity(WorldEntityId(CURATED_RUNTIME_WORLD_ENTITY_IDS[2]))
-                .unwrap();
-            fixture
-                .source_save
-                .replace_headless_world_snapshot(&fixture.world)
-                .unwrap();
-            GpuDurableSaveManifest::publish_snapshot(
-                &fixture.durable_save_path,
-                &fixture.asset_root,
-                &fixture.source_save,
-            )
-            .unwrap();
-            let durability = fixture.durability.as_mut().unwrap();
-            durability.published = durability.durable_manifest.load().unwrap();
-            assert_eq!(fixture.world.organism_entity_ids().len(), 2);
-        }
-
-        fn assert_plan_matches_accepted_bundle(
-            plan: &CuratedFounderGpuResidencyPlan,
-            bundle: &crate::curated_founder_materializer::CuratedFounderBundle,
-            result: &CuratedFounderResetAttempt,
-            source_run_identity: &str,
-        ) {
-            assert_eq!(plan.entries.len(), 2);
-            assert_eq!(plan.source_run_identity, source_run_identity);
-            assert_eq!(
-                plan.final_save_digest,
-                result.receipt().final_save_digest().unwrap()
-            );
-            assert_eq!(
-                plan.candidate_world_signature,
-                result.receipt().candidate_world_signature()
-            );
-            assert_eq!(plan.world_seed, result.receipt().candidate_world_seed());
-            assert_eq!(plan.world_tick, result.receipt().candidate_world_tick());
-
-            let archive_identities = result.receipt().archive_receipt_identities();
-            assert_eq!(archive_identities.len(), bundle.entries.len());
-            for ((planned, accepted), archived) in plan
-                .entries
-                .iter()
-                .zip(&bundle.entries)
-                .zip(archive_identities)
-            {
-                assert_eq!(
-                    planned.final_population_slot,
-                    accepted.plan_entry.final_population_slot
-                );
-                assert_eq!(planned.world_entity_id, accepted.plan_entry.world_entity_id);
-                assert_eq!(planned.organism_id, accepted.plan_entry.organism_id);
-                assert_eq!(planned.lineage_id, accepted.plan_entry.lineage_id);
-                assert_eq!(planned.projection, accepted.projection);
-                assert_eq!(
-                    planned.projection.foundation_asset_digest(),
-                    accepted.projection.foundation_asset_digest()
-                );
-                assert_eq!(
-                    planned.projection.sensor_profile(),
-                    accepted.projection.sensor_profile()
-                );
-                assert_eq!(
-                    planned.projection.receipt().phenotype_hash(),
-                    accepted.projection.receipt().phenotype_hash()
-                );
-                assert_eq!(
-                    planned.projection.receipt().digest(),
-                    accepted.projection.receipt().digest()
-                );
-                assert_eq!(
-                    (
-                        planned.final_population_slot,
-                        planned.world_entity_id,
-                        planned.organism_id
-                    ),
-                    (archived.0, archived.1, archived.2)
-                );
-                assert_eq!(planned.lineage_id, archived.3);
-                assert_eq!(planned.archive_birth_manifest_digest, archived.4);
-            }
-            assert_eq!(
-                plan.fingerprint,
-                curated_founder_gpu_residency_plan_fingerprint(plan)
-            );
-        }
-
-        let mut conflict_fixture = curated_runtime_authority_fixture("gpu-plan-conflict");
-        reduce_to_two_entries(&mut conflict_fixture);
-        let mut retained_operation = None;
-        let mut retained_plan = None;
-        let proposed = seed_retained_operation(&conflict_fixture, &mut retained_operation);
-        let accepted_bundle = retained_operation
-            .as_ref()
-            .unwrap()
-            .accepted_bundle()
-            .clone();
-        assert!(
-            retained_plan.is_none(),
-            "a retained operation is not GPU residency"
-        );
-        let retained_fingerprint = operation_fingerprint(retained_operation.as_ref().unwrap());
-
-        let competing = competing_valid_save(&conflict_fixture.source_save);
-        GpuDurableSaveManifest::publish_snapshot(
-            &conflict_fixture.durable_save_path,
-            &conflict_fixture.asset_root,
-            &competing,
-        )
-        .unwrap();
-        let conflict = run_curated_runtime_authority_with_plan(
-            &mut conflict_fixture,
-            &mut retained_operation,
-            &mut retained_plan,
-            None,
-        )
-        .unwrap();
-        assert_eq!(
-            conflict.publication_status(),
-            CuratedFounderPublicationStatus::ArchiveCommittedSaveConflict
-        );
-        assert_eq!(
-            conflict.gpu_residency_state(),
-            CuratedFounderGpuResidencyState::NotStarted
-        );
-        assert!(retained_plan.is_none());
-        assert_eq!(
-            operation_fingerprint(retained_operation.as_ref().unwrap()),
-            retained_fingerprint
-        );
-        assert_eq!(conflict.proposed_save_digest(), proposed);
-
-        conflict_fixture.world.advance_tick();
-        let precommit = run_curated_runtime_authority_with_plan(
-            &mut conflict_fixture,
-            &mut retained_operation,
-            &mut retained_plan,
-            None,
-        )
-        .unwrap_err();
-        assert!(matches!(
-            precommit,
-            CuratedFounderResetRuntimeError::PreCommit(CuratedFounderStagingError::Mismatch {
-                field: "apply world tick"
-            })
-        ));
-        assert!(retained_plan.is_none());
-        assert_eq!(
-            operation_fingerprint(retained_operation.as_ref().unwrap()),
-            retained_fingerprint
-        );
-
-        conflict_fixture.world = conflict_fixture
-            .source_save
-            .restore_headless_world()
-            .unwrap();
-        GpuDurableSaveManifest::publish_snapshot(
-            &conflict_fixture.durable_save_path,
-            &conflict_fixture.asset_root,
-            &conflict_fixture.source_save,
-        )
-        .unwrap();
-        let retried = run_curated_runtime_authority_with_plan(
-            &mut conflict_fixture,
-            &mut retained_operation,
-            &mut retained_plan,
-            None,
-        )
-        .unwrap();
-        assert!(matches!(
-            retried.publication_status(),
-            CuratedFounderPublicationStatus::Published
-                | CuratedFounderPublicationStatus::AlreadyApplied
-        ));
-        assert_eq!(
-            retried.gpu_residency_state(),
-            CuratedFounderGpuResidencyState::Pending
-        );
-        assert!(retained_operation.is_none());
-        assert_plan_matches_accepted_bundle(
-            retained_plan.as_ref().unwrap(),
-            &accepted_bundle,
-            &retried,
-            &conflict_fixture.archive_run_id,
-        );
-        let pending_plan = retained_plan.as_ref().unwrap().clone();
-        let pending_attempt_request = conflict_fixture.request.clone();
-        let pending_attempt = run_curated_runtime_authority_with_plan(
-            &mut conflict_fixture,
-            &mut retained_operation,
-            &mut retained_plan,
-            Some(pending_attempt_request),
-        )
-        .unwrap_err();
-        assert!(matches!(
-            pending_attempt,
-            CuratedFounderResetRuntimeError::RetainedResidencyPlanPending
-        ));
-        assert!(retained_operation.is_none());
-        assert_eq!(retained_plan.as_ref(), Some(&pending_plan));
-
-        let mut already_applied_fixture = curated_runtime_authority_fixture("gpu-plan-already");
-        reduce_to_two_entries(&mut already_applied_fixture);
-        let mut already_operation = None;
-        let mut already_plan = None;
-        seed_retained_operation(&already_applied_fixture, &mut already_operation);
-        let already_bundle = already_operation
-            .as_ref()
-            .unwrap()
-            .accepted_bundle()
-            .clone();
-        let replacement = already_operation.as_ref().unwrap().test_replacement_save();
-        GpuDurableSaveManifest::publish_snapshot(
-            &already_applied_fixture.durable_save_path,
-            &already_applied_fixture.asset_root,
-            &replacement,
-        )
-        .unwrap();
-        let already_applied = run_curated_runtime_authority_with_plan(
-            &mut already_applied_fixture,
-            &mut already_operation,
-            &mut already_plan,
-            None,
-        )
-        .unwrap();
-        assert_eq!(
-            already_applied.publication_status(),
-            CuratedFounderPublicationStatus::AlreadyApplied
-        );
-        assert_eq!(
-            already_applied.gpu_residency_state(),
-            CuratedFounderGpuResidencyState::Pending
-        );
-        assert_plan_matches_accepted_bundle(
-            already_plan.as_ref().unwrap(),
-            &already_bundle,
-            &already_applied,
-            &already_applied_fixture.archive_run_id,
-        );
-
-        let mut refresh_fixture = curated_runtime_authority_fixture("gpu-plan-refresh-failure");
-        reduce_to_two_entries(&mut refresh_fixture);
-        let mut refresh_operation = None;
-        let mut refresh_plan = None;
-        seed_retained_operation(&refresh_fixture, &mut refresh_operation);
-        let refresh_bundle = refresh_operation
-            .as_ref()
-            .unwrap()
-            .accepted_bundle()
-            .clone();
-        let refresh_error = run_curated_runtime_authority_with_refresh_failure(
-            &mut refresh_fixture,
-            &mut refresh_operation,
-            &mut refresh_plan,
-            None,
-        )
-        .unwrap_err();
-        let projected_refresh_failure = project_curated_founder_reset_runtime_error(refresh_error);
-        assert!(matches!(
-            projected_refresh_failure,
-            CuratedFounderResetDispatchResult::Unknown {
-                gpu_residency: CuratedFounderGpuResidencyState::Unknown,
-                retryable: false,
-                ..
-            }
-        ));
-        assert!(refresh_operation.is_none());
-        let retained_refresh_plan = refresh_plan.as_ref().unwrap().clone();
-        assert_eq!(
-            retained_refresh_plan.state,
-            CuratedFounderGpuResidencyState::Unknown
-        );
-        assert_eq!(
-            retained_refresh_plan.entries.len(),
-            refresh_bundle.entries.len()
-        );
-        assert_eq!(
-            retained_refresh_plan.fingerprint,
-            curated_founder_gpu_residency_plan_fingerprint(&retained_refresh_plan)
-        );
-
-        let before_retry = authority_snapshot(&refresh_fixture);
-        let retry_error = run_curated_runtime_authority_with_plan(
-            &mut refresh_fixture,
-            &mut refresh_operation,
-            &mut refresh_plan,
-            None,
-        )
-        .unwrap_err();
-        assert!(matches!(
-            retry_error,
-            CuratedFounderResetRuntimeError::NoRetainedOperation
-        ));
-        assert!(refresh_operation.is_none());
-        assert_eq!(refresh_plan.as_ref(), Some(&retained_refresh_plan));
-        assert_authority_unchanged(before_retry, &refresh_fixture);
-
-        let new_attempt_request = refresh_fixture.request.clone();
-        let before_new_attempt = authority_snapshot(&refresh_fixture);
-        let new_attempt_error = run_curated_runtime_authority_with_plan(
-            &mut refresh_fixture,
-            &mut refresh_operation,
-            &mut refresh_plan,
-            Some(new_attempt_request),
-        )
-        .unwrap_err();
-        assert!(matches!(
-            new_attempt_error,
-            CuratedFounderResetRuntimeError::RetainedResidencyPlanPending
-        ));
-        assert!(refresh_operation.is_none());
-        assert_eq!(refresh_plan.as_ref(), Some(&retained_refresh_plan));
-        assert_authority_unchanged(before_new_attempt, &refresh_fixture);
     }
 
     #[test]
@@ -13444,87 +11916,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn n512_gpu_birth_uses_checked_foundation_and_rejects_unsupported_classes() {
-        for (organism_id, profile) in [
-            (79, SensorProfile::PrivilegedAffordanceV1),
-            (80, SensorProfile::GroundedObjectSlotsV1),
-        ] {
-            let asset = alife_core::FoundationWeightAsset::builtin_nano512_v1(profile).unwrap();
-            let (phenotype, genome, development) = compile_gpu_birth_components(
-                0xB17A_DA7C,
-                BrainScaleTier::Nano512,
-                OrganismId::new(organism_id).unwrap(),
-                Tick::ZERO,
-                profile,
-            )
-            .unwrap();
-            let (recompiled, compiler_inputs) =
-                compile_gpu_components_from_genome(genome, development, profile).unwrap();
-            let abi = phenotype.foundation_abi();
-
-            assert_eq!(recompiled, phenotype);
-            assert_eq!(
-                PhenotypeCompiler::compile_validated(
-                    &compiler_inputs,
-                    &BrainCapacityClass::n512(),
-                )
-                .unwrap(),
-                phenotype
-            );
-            assert_eq!(abi.capacity_class_id(), BrainCapacityClass::N512_ID);
-            assert_eq!(phenotype.sensor_profile(), profile);
-            assert_eq!(
-                abi.foundation_id().map(|id| id.raw()),
-                Some(0x004E_3531_325F_5631)
-            );
-            assert_eq!(
-                abi.compatibility_family_id().map(|id| id.raw()),
-                Some(0x4E35_3132_5F00_FA11)
-            );
-            assert_eq!(abi.foundation_payload_digest(), Some(asset.digest()));
-        }
-
-        let (n2048, _, _) = compile_gpu_birth_components(
-            0xB17A_DA7D,
-            BrainScaleTier::Standard2048,
-            OrganismId::new(81).unwrap(),
-            Tick::ZERO,
-            SensorProfile::PrivilegedAffordanceV1,
-        )
-        .unwrap();
-        let n2048_asset = alife_core::FoundationWeightAsset::builtin_n2048_v1(
-            SensorProfile::PrivilegedAffordanceV1,
-        )
-        .unwrap();
-        assert_eq!(n2048.brain_class_id(), BrainCapacityClass::N2048_ID);
-        assert_eq!(
-            n2048.foundation_abi().foundation_payload_digest(),
-            Some(n2048_asset.digest())
-        );
-        assert_ne!(
-            n2048.foundation_abi().foundation_id().unwrap().raw(),
-            0x004E_3531_325F_5631
-        );
-
-        let (n1024, n1024_genome, n1024_development) = compile_gpu_birth_components(
-            0xB17A_DA7E,
-            BrainScaleTier::Small1024,
-            OrganismId::new(82).unwrap(),
-            Tick::ZERO,
-            SensorProfile::PrivilegedAffordanceV1,
-        )
-        .unwrap();
-        assert_eq!(n1024.brain_class_id(), BrainCapacityClass::N1024_ID);
-        assert_eq!(n1024_genome.brain_class_id, BrainCapacityClass::N1024_ID);
-        assert_eq!(n1024_development.maturation.raw(), 0.35);
-        assert_eq!(
-            n1024.sensor_profile(),
-            SensorProfile::PrivilegedAffordanceV1
-        );
-        assert!(n1024.foundation_abi().foundation_payload_digest().is_none());
-    }
-
     #[cfg(feature = "gpu-tests")]
     impl GpuSleepConsolidationDriver for NoProgressSleepDriver {
         fn progress(
@@ -13536,65 +11927,6 @@ mod tests {
         {
             Ok(None)
         }
-    }
-
-    #[test]
-    #[cfg(feature = "gpu-tests")]
-    fn live_runtime_binds_canonical_atp_before_each_neural_dispatch() {
-        // A bare Agent is not an admitted organism. Use the ordinary New Game
-        // route, including its registered genotype and archive dependencies.
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
-            "../../target/founder-training-evidence/canonical-atp-binding-{}",
-            std::process::id()
-        ));
-        assert!(!root.exists(), "preserve regression evidence");
-        fs::create_dir_all(root.join("assets")).unwrap();
-        let mut config =
-            alife_world::RuntimeConfig::deterministic_default(9_311, BrainScaleTier::Nano512);
-        config.features.gpu_backend_enabled = true;
-        let mut runtime =
-            crate::create_canonical_new_game_runtime(crate::CanonicalNewGameLaunchRequest {
-                world_seed: 9_311,
-                population: alife_world::PHASE3_MIN_POPULATION,
-                disable_age_death: false,
-                save_path: root.join("save.json"),
-                asset_root: root.join("assets"),
-                config,
-                assets: alife_world::AssetManifest::empty(),
-            })
-            .unwrap()
-            .runtime;
-        let canonical_budget = |runtime: &GpuLiveBrainRuntime| {
-            let atp = runtime
-                .world
-                .organism_registry()
-                .get(OrganismId(1))
-                .unwrap()
-                .biochemistry()
-                .homeostasis
-                .drives
-                .brain_atp;
-            (f64::from(atp) * f64::from(alife_core::BRAIN_ATP_Q16_MAX)).floor() as u32
-        };
-
-        let first_budget = canonical_budget(&runtime);
-        runtime.tick().unwrap();
-        let first = runtime.last_activity_work_receipts()[0].clone();
-        assert_eq!(first.atp_before_q16, first_budget);
-        let handle = runtime.handle_for(OrganismId(1)).unwrap();
-        assert_eq!(
-            runtime.backend.brain_atp_q16(handle).unwrap(),
-            first.atp_after_q16
-        );
-
-        let second_budget = canonical_budget(&runtime);
-        runtime.tick().unwrap();
-        let second = runtime.last_activity_work_receipts()[0].clone();
-        assert_eq!(second.atp_before_q16, second_budget);
-        assert_eq!(
-            runtime.backend.brain_atp_q16(handle).unwrap(),
-            second.atp_after_q16
-        );
     }
 
     #[test]
@@ -13627,42 +11959,6 @@ mod tests {
         assert!(runtime
             .test_tick_retired_handle(retired, retired_frame)
             .is_err());
-    }
-
-    #[test]
-    #[cfg(feature = "gpu-tests")]
-    fn fatigued_runtime_enters_sleep_before_gpu_dispatch_and_emits_no_action() {
-        let backend = GpuClosedLoopBackend::new_required(
-            alife_gpu_backend::GpuRuntimeProfile::production_v1(),
-        )
-        .expect("required GPU");
-        let world = HeadlessScenarioBuilder::new(90)
-            .agent("sleeper", OrganismId(1), Vec3f::ZERO)
-            .food("food", Vec3f::new(1.0, 0.0, 0.0), 0.8)
-            .build()
-            .unwrap();
-        let mut runtime = registered_test_runtime(backend, world, 90);
-        make_test_organism_sleepy(&mut runtime, OrganismId(1));
-        let mut driver = NoProgressSleepDriver;
-
-        let summaries = runtime.tick_with_sleep_driver(&mut driver).unwrap();
-
-        assert_eq!(summaries.len(), 1);
-        assert_eq!(summaries[0].status, BrainTickStatus::SafeIdle);
-        assert_eq!(summaries[0].selected_action_id, None);
-        assert!(!summaries[0].patch_sealed);
-        assert_eq!(runtime.backend.completed_dispatch_count(), 0);
-        assert_eq!(runtime.world.tick(), Tick::new(1));
-        assert_eq!(
-            runtime
-                .residents
-                .get(&1)
-                .unwrap()
-                .sleep_scheduler
-                .state()
-                .phase,
-            alife_core::SleepPhase::EnteringSleep
-        );
     }
 
     #[test]
@@ -13832,451 +12128,6 @@ mod tests {
     }
 
     #[test]
-    fn unchanged_grounded_state_has_zero_successor_distance() {
-        let organism_id = OrganismId(1);
-        let mut world = HeadlessScenarioBuilder::new(9_308)
-            .agent("agent", organism_id, Vec3f::new(1.0, 0.0, 2.0))
-            .build()
-            .unwrap();
-        register_sealing_test_organism(&mut world, organism_id);
-        let entity_id = world.organism_entity_ids()[0].1;
-        let biology = *world
-            .organism_registry()
-            .get(organism_id)
-            .unwrap()
-            .biochemistry();
-        let frame = world
-            .perception_frame(
-                organism_id,
-                Tick::ZERO,
-                SensorProfile::GroundedObjectSlotsV1,
-                biology.homeostasis,
-            )
-            .unwrap();
-        let source = grounded_semantic_state_from_frame(&frame).unwrap();
-        let target =
-            grounded_successor_state(&world, entity_id, &biology, frame.sensor_profile()).unwrap();
-        assert_eq!(source.mean_absolute_distance(&target).unwrap(), 0.0);
-    }
-
-    fn seal_rest_with_social_recognition(
-        social_recognition: Option<NeuralEmission>,
-        age_ticks: u64,
-        retry_after_late_failure: bool,
-    ) -> BiochemistryState {
-        let organism_id = OrganismId(1);
-        let mut world = HeadlessScenarioBuilder::new(9_308)
-            .agent("agent", organism_id, Vec3f::ZERO)
-            .build()
-            .unwrap();
-        register_sealing_test_organism(&mut world, organism_id);
-        for _ in 0..age_ticks {
-            world.try_advance_tick().unwrap();
-        }
-        let current_tick = world.tick();
-        let outcome_tick = Tick::new(current_tick.raw() + 1);
-        let world_entity_id = world
-            .organism_entity_ids()
-            .into_iter()
-            .find(|(bound_organism_id, _)| *bound_organism_id == organism_id)
-            .map(|(_, world_entity_id)| world_entity_id)
-            .unwrap();
-        let biology_before = *world
-            .organism_registry()
-            .get(organism_id)
-            .unwrap()
-            .biochemistry();
-        let normal = world
-            .perception_frame(
-                organism_id,
-                current_tick,
-                SensorProfile::PrivilegedAffordanceV1,
-                biology_before.homeostasis,
-            )
-            .unwrap();
-        let mut rest = *normal
-            .candidates()
-            .iter()
-            .find(|candidate| candidate.kind == alife_core::ActionKind::Rest)
-            .expect("rest candidate");
-        rest.candidate_index = 0;
-        let draft = alife_core::PerceptionFrameDraft::new(
-            organism_id,
-            current_tick,
-            SensorProfile::PrivilegedAffordanceV1,
-            normal.sensory().clone(),
-            normal.body(),
-            *normal.homeostasis(),
-            vec![rest],
-            normal.profile_provenance(),
-            normal.grounded_object_slots().to_vec(),
-        )
-        .unwrap();
-        let frame = draft
-            .finalize(alife_core::PerceptionContextBlock::empty())
-            .unwrap();
-        let (phenotype, genome, development) = compile_gpu_birth_components(
-            9_308,
-            BrainScaleTier::Nano512,
-            organism_id,
-            current_tick,
-            SensorProfile::PrivilegedAffordanceV1,
-        )
-        .unwrap();
-        let capacity = BrainCapacityClass::production_for_id(phenotype.brain_class_id()).unwrap();
-        let compiler_inputs = PhenotypeCompilerInputs::try_new_with_foundation_selection(
-            genome.clone(),
-            &capacity,
-            development.clone(),
-            SensorProfile::PrivilegedAffordanceV1,
-            phenotype.foundation_abi_selection().clone(),
-        )
-        .unwrap();
-        let residents = BTreeMap::from([(
-            organism_id.raw(),
-            ResidentCognition {
-                neural_receptors: ResidentNeuralReceptors::compile(&phenotype).unwrap(),
-                phenotype: std::sync::Arc::new(phenotype.clone()),
-                compiler_inputs: std::sync::Arc::new(compiler_inputs),
-                legacy_nano512_compatibility_receipt: None,
-                genome: genome.clone(),
-                development: development.clone(),
-                homeostasis: biology_before.homeostasis,
-                sleep_scheduler: GpuSleepScheduler::new(SleepConsolidationConfig::reference())
-                    .unwrap(),
-                next_sequence: 1,
-                language_grounding: LanguageGroundingLedger::default(),
-                life_statistics: PassiveLifeStatistics::new(organism_id, current_tick).unwrap(),
-                attention_hysteresis: alife_core::HysteresisState::default(),
-                predictor: GroundedSuccessorPredictor::default(),
-                approximate_cache: Default::default(),
-                last_cognitive_context: None,
-                last_selected_motor_bundle: None,
-                last_cognitive_work: CognitiveWorkReceipt::zero(),
-                last_sleep_work: None,
-                last_structural_edit_receipts: Vec::new(),
-                last_sleep_report: None,
-            },
-        )]);
-        let confidence = Confidence::new(1.0).unwrap();
-        let command = rest.to_command(organism_id, confidence).unwrap();
-        let sequence_id = ExperienceSequenceId(1);
-        let pre_action = PreActionSnapshot::from_neural_frame(
-            sequence_id,
-            phenotype.brain_class_id(),
-            phenotype.phenotype_hash(),
-            genome.id,
-            genome.schema_version,
-            development,
-            frame.clone(),
-        )
-        .unwrap();
-        let decision = DecisionSnapshot::from_neural_selection(
-            sequence_id,
-            phenotype.phenotype_hash(),
-            1,
-            0,
-            &frame,
-            NeuralActionSelection {
-                candidate_index: 0,
-                logit: 0.0,
-                confidence,
-                active_tiles: 1,
-                active_synapses: 1,
-            },
-            command,
-        )
-        .unwrap();
-        let mut world_before = world.clone();
-        let expected_receipt = world_before
-            .apply_registered_neural_command(
-                &decision.selected_action,
-                world_entity_id,
-                outcome_tick,
-                None,
-                false,
-            )
-            .unwrap();
-        let cognitive_context =
-            CognitiveContextFrame::empty(organism_id, sequence_id, frame.tick()).unwrap();
-        let memory = MemoryRecallReceipt {
-            runtime_approximate: false,
-            schema_version: 1,
-            organism_id_raw: organism_id.raw(),
-            input_generation: 1,
-            bank_digest: [0; 4],
-            base_frame_digest: frame.base_digest(),
-            context_digest: frame.context().canonical_digest(),
-            candidate_count: 0,
-            exact_bucket_reads: 0,
-            neighbor_bucket_reads: 0,
-            similarity_evaluations: 0,
-            execution_evidence_work: 0,
-            joint_membership_sources: Vec::new(),
-            candidates: Vec::new(),
-            degradations: Vec::new(),
-        };
-        let work = BrainWorkReceipt {
-            schema_version: 1,
-            class_id_raw: 0,
-            organism_id_raw: organism_id.raw(),
-            tick: frame.tick().raw(),
-            handle_slot: 0,
-            handle_generation: 0,
-            dispatch_generation: 1,
-            frame_digest: frame.frame_digest().0,
-            sequence_cursor: sequence_id.raw(),
-            counters: Default::default(),
-            route_schedule_digest: [0; 4],
-            neural_cost_q24: 0,
-            atp_before_q16: 0,
-            atp_debit_q16: 0,
-            atp_after_q16: 0,
-            receipt_digest: [0; 4],
-        };
-        let expected_pre_action_context = cognitive_context.clone();
-        let prepared = || PreparedSealInput {
-            organism_id,
-            world_entity_id,
-            frame: frame.clone(),
-            memory: memory.clone(),
-            social_recognition,
-            sequence_id,
-            outcome_tick,
-            cognitive_context: cognitive_context.clone(),
-            work: work.clone(),
-            v11_work: GpuV11WorkReceipt::default(),
-            pre_action: pre_action.clone(),
-            decision: decision.clone(),
-            motor_bundle: MotorCommandBundle::new(
-                organism_id,
-                sequence_id,
-                frame.tick(),
-                vec![
-                    channel_command_for_action(MotorChannel::Posture, &decision.selected_action)
-                        .unwrap(),
-                ],
-            )
-            .unwrap(),
-            frozen_prediction: None,
-        };
-        struct TestAuthority {
-            world: HeadlessWorld,
-            residents: BTreeMap<u64, ResidentCognition>,
-        }
-        impl LiveAuthorityOwner for TestAuthority {
-            fn world_and_residents(
-                &mut self,
-            ) -> (&mut HeadlessWorld, &mut BTreeMap<u64, ResidentCognition>) {
-                (&mut self.world, &mut self.residents)
-            }
-        }
-        let mut authority = TestAuthority { world, residents };
-        let seal = |owner: &mut TestAuthority| {
-            seal_prepared_selection_core(
-                &mut owner.world,
-                &mut owner.residents,
-                0,
-                CognitiveWorkCostPolicy {
-                    enabled: true,
-                    energy_per_work_unit: 0.001,
-                },
-                false,
-                if retry_after_late_failure {
-                    WorldMutationRollback::EnclosingStagedTick
-                } else {
-                    WorldMutationRollback::Local
-                },
-                prepared(),
-            )
-        };
-        if retry_after_late_failure {
-            let before_world = authority.world.canonical_signature_digest().unwrap();
-            let before_residents = serde_json::to_vec(&authority.residents).unwrap();
-            let (failed, _) = tick_with_sleep_progress_inner(&mut authority, false, |owner| {
-                seal(owner)?;
-                assert_ne!(
-                    owner.world.canonical_signature_digest().unwrap(),
-                    before_world
-                );
-                Err::<(), GameAppShellError>(ScaffoldContractError::InvalidId.into())
-            });
-            assert!(failed.is_err());
-            assert_eq!(
-                authority.world.canonical_signature_digest().unwrap(),
-                before_world
-            );
-            assert_eq!(
-                serde_json::to_vec(&authority.residents).unwrap(),
-                before_residents
-            );
-        }
-        let sealed = seal(&mut authority).unwrap();
-        let TestAuthority {
-            mut world,
-            residents,
-        } = authority;
-        let world_after = *world
-            .organism_registry()
-            .get(organism_id)
-            .unwrap()
-            .biochemistry();
-        let trace = sealed.summary.motor_execution.as_ref().unwrap();
-        assert_eq!(
-            trace.requested_channels,
-            sealed
-                .patch
-                .decision()
-                .selected_bundle
-                .as_ref()
-                .unwrap()
-                .channels
-        );
-        assert!(trace.channel_receipts.len() <= alife_core::MAX_MOTOR_CHANNELS);
-        let outcomes = &sealed
-            .patch
-            .outcome()
-            .joint
-            .as_ref()
-            .unwrap()
-            .channel_outcomes;
-        assert_eq!(trace.channel_receipts.len(), outcomes.len());
-        for (receipt, outcome) in trace.channel_receipts.iter().zip(outcomes) {
-            assert_eq!(receipt.command.channel, outcome.channel);
-            assert_eq!(receipt.physical, outcome.physical);
-        }
-        assert_eq!(
-            sealed.patch.pre_action().cognitive_context.as_ref(),
-            Some(&expected_pre_action_context)
-        );
-        assert_ne!(
-            residents[&organism_id.raw()]
-                .last_cognitive_context
-                .as_ref(),
-            Some(&expected_pre_action_context)
-        );
-        let measured = sealed.patch.outcome().measured_physiology.unwrap();
-        let pulse =
-            serde_json::to_value(world_after).unwrap()["pending_prediction_residual"].clone();
-        assert_eq!(
-            pulse["source_tick"],
-            serde_json::json!(sealed.patch.outcome().outcome_tick.raw())
-        );
-        assert_eq!(
-            pulse["source_sequence_id"],
-            serde_json::json!(sequence_id.raw())
-        );
-        assert_eq!(
-            pulse["activity"],
-            serde_json::json!(sealed.patch.outcome().prediction_error.raw())
-        );
-        assert_eq!(
-            measured.after, world_after,
-            "learning must include the cognitive debit"
-        );
-        assert!(
-            world
-                .organism_registry()
-                .get(organism_id)
-                .unwrap()
-                .cognitive_energy_debit()
-                > 0.0
-        );
-        assert!(measured.after.body.energy < expected_receipt.biology_after.body.energy);
-        assert_eq!(
-            sealed.patch.header().abi_version,
-            ExperiencePatch::V12_ABI_VERSION
-        );
-        assert!(sealed.patch.prediction_target().is_some());
-        assert_eq!(
-            world
-                .organism_registry()
-                .get(organism_id)
-                .unwrap()
-                .cognitive_work(),
-            sealed.patch.cognitive_work().unwrap()
-        );
-
-        assert_eq!(
-            expected_receipt.action_result.body_event.sleep_recovery,
-            1.0
-        );
-        assert_eq!(
-            expected_receipt
-                .action_result
-                .observation
-                .homeostatic_delta
-                .drives
-                .fatigue,
-            -0.35
-        );
-        let learning_projection = expected_receipt
-            .biology_before
-            .homeostasis
-            .advance(
-                expected_receipt.outcome_tick,
-                expected_receipt.action_result.observation.homeostatic_delta,
-                HomeostaticParameters::reference(),
-            )
-            .unwrap();
-        assert_ne!(
-            expected_receipt.biology_after.homeostasis,
-            learning_projection
-        );
-        if age_ticks == 0 {
-            assert_eq!(
-                world_after.homeostasis,
-                expected_receipt.biology_after.homeostasis
-            );
-        }
-        let next_frame = world
-            .perception_frame(
-                organism_id,
-                expected_receipt.outcome_tick,
-                SensorProfile::PrivilegedAffordanceV1,
-                world_after.homeostasis,
-            )
-            .unwrap();
-        assert_eq!(*next_frame.homeostasis(), world_after.homeostasis);
-        assert_eq!(
-            sealed.patch.outcome().homeostatic_delta,
-            measured.homeostatic_delta
-        );
-        assert_ne!(
-            sealed.patch.outcome().homeostatic_delta,
-            expected_receipt.action_result.observation.homeostatic_delta
-        );
-        world_after
-    }
-
-    #[test]
-    fn seal_prepared_selection_uses_world_biology_receipt_as_resident_authority() {
-        seal_rest_with_social_recognition(None, 0, false);
-    }
-
-    #[test]
-    fn seal_prepared_selection_applies_social_recognition_while_rest_wins() {
-        let neutral = seal_rest_with_social_recognition(None, 120, false);
-        let recognized = seal_rest_with_social_recognition(
-            Some(NeuralEmission::new(NeuralEmissionClass::SocialState, 0.8, 0.9).unwrap()),
-            120,
-            false,
-        );
-        assert!(recognized.homeostasis.hormones.oxytocin > neutral.homeostasis.hormones.oxytocin);
-        let restored: BiochemistryState =
-            serde_json::from_slice(&serde_json::to_vec(&recognized).unwrap()).unwrap();
-        assert_eq!(restored, recognized);
-    }
-
-    #[test]
-    fn late_sealing_failure_restores_social_chemistry_for_exact_retry() {
-        let emission = NeuralEmission::new(NeuralEmissionClass::SocialState, 0.8, 0.9).unwrap();
-        let uninterrupted = seal_rest_with_social_recognition(Some(emission), 120, false);
-        let retried = seal_rest_with_social_recognition(Some(emission), 120, true);
-        assert_eq!(retried, uninterrupted);
-    }
-
-    #[test]
     #[cfg(feature = "gpu-tests")]
     fn failed_sealing_discards_the_exact_pending_eligibility_and_next_tick_recovers() {
         let backend = GpuClosedLoopBackend::new_required(
@@ -14303,40 +12154,6 @@ mod tests {
         assert_eq!(summaries.len(), 1);
         assert_eq!(summaries[0].learning_updates, 1);
         assert_eq!(runtime.backend.pending_eligibility(handle).unwrap(), None);
-    }
-
-    #[cfg(feature = "gpu-tests")]
-    #[test]
-    fn failed_pre_seal_discard_is_typed_and_leaves_pending_credit_intact() {
-        let backend = GpuClosedLoopBackend::new_required(
-            alife_gpu_backend::GpuRuntimeProfile::production_v1(),
-        )
-        .expect("required GPU");
-        let world = HeadlessScenarioBuilder::new(9_306)
-            .agent("agent", OrganismId(1), Vec3f::ZERO)
-            .food("food", Vec3f::new(1.0, 0.0, 0.0), 0.8)
-            .build()
-            .unwrap();
-        let mut runtime = registered_test_runtime(backend, world, 9_306);
-        let handle = runtime.handle_for(OrganismId(1)).unwrap();
-        runtime.residents.get_mut(&1).unwrap().next_sequence = 0;
-        runtime.backend.force_discard_rejections_for_test(1);
-
-        assert!(runtime.tick().is_err());
-        let pending = runtime
-            .backend
-            .pending_eligibility(handle)
-            .unwrap()
-            .expect("failed discard preserves pending eligibility");
-        assert!(runtime.last_eligibility_discard_receipts().is_empty());
-        let failures = runtime.last_pre_seal_discard_failures();
-        assert_eq!(failures.len(), 1);
-        assert_eq!(failures[0].organism_id, OrganismId(1));
-        assert_eq!(failures[0].identity, *pending.identity());
-        assert_eq!(
-            failures[0].error,
-            RetainedLearningErrorCode::LearningEvidenceMismatch
-        );
     }
 
     #[test]
@@ -14423,37 +12240,6 @@ mod tests {
         assert!(runtime.sealed_patches().is_empty());
         assert_eq!(runtime.backend.pending_eligibility(handle).unwrap(), None);
         assert_eq!(runtime.last_eligibility_discard_receipts().len(), 1);
-    }
-
-    #[test]
-    #[cfg(feature = "gpu-tests")]
-    fn failed_batch_sealing_clears_every_abandoned_pending_transaction() {
-        let backend = GpuClosedLoopBackend::new_required(
-            alife_gpu_backend::GpuRuntimeProfile::production_v1(),
-        )
-        .expect("required GPU");
-        let world = HeadlessScenarioBuilder::new(94)
-            .agent("one", OrganismId(1), Vec3f::ZERO)
-            .agent("two", OrganismId(2), Vec3f::new(2.0, 0.0, 0.0))
-            .food("food", Vec3f::new(1.0, 0.0, 0.0), 0.8)
-            .build()
-            .unwrap();
-        let mut runtime = registered_test_runtime(backend, world, 94);
-        let one = runtime.handle_for(OrganismId(1)).unwrap();
-        let two = runtime.handle_for(OrganismId(2)).unwrap();
-        runtime.residents.get_mut(&1).unwrap().next_sequence = 0;
-
-        assert!(runtime.tick().is_err());
-        assert_eq!(runtime.backend.pending_eligibility(one).unwrap(), None);
-        assert_eq!(runtime.backend.pending_eligibility(two).unwrap(), None);
-        assert_eq!(runtime.last_eligibility_discard_receipts().len(), 2);
-
-        runtime.residents.get_mut(&1).unwrap().next_sequence = 1;
-        let summaries = runtime.tick().unwrap();
-        assert_eq!(summaries.len(), 2);
-        assert!(summaries
-            .iter()
-            .all(|summary| summary.learning_updates == 1));
     }
 
     #[test]

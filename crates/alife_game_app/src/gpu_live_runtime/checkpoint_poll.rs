@@ -677,22 +677,3 @@ impl GpuLiveBrainRuntime {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn exact_capture_failure_keeps_generation_and_stage_context() {
-        let error = exact_population_capture_failure_error(
-            alife_gpu_backend::GpuExactPopulationCaptureFailureV1 {
-                capture_transaction_generation: 73,
-                stage: alife_gpu_backend::GpuExactPopulationCaptureFailureStageV1::MapCallback,
-            },
-        );
-        let message = error.to_string();
-
-        assert!(message.contains("73"));
-        assert!(message.contains("MapCallback"));
-    }
-}

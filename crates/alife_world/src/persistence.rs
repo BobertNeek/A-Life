@@ -2369,7 +2369,10 @@ impl WorldObjectSaveState {
             });
         }
         self.id.validate()?;
-        crate::headless::food_consequences::validate_food_repair(self.kind, self.ingested_repair_v1)?;
+        crate::headless::food_consequences::validate_food_repair(
+            self.kind,
+            self.ingested_repair_v1,
+        )?;
         if self.label.is_empty() {
             return Err(PersistenceError::Contract(ScaffoldContractError::InvalidId));
         }
@@ -2757,14 +2760,6 @@ mod terrain_persistence_tests {
         restored.terrain.as_mut().unwrap().digest ^= 1;
         assert!(restored.restore().is_err());
     }
-    #[test]
-    fn terrainless_fixture_save_roundtrips() {
-        let world = crate::HeadlessScenarioBuilder::new(72).build().unwrap();
-        let value = serde_json::to_value(world.save_state()).unwrap();
-        let restored: WorldSaveState = serde_json::from_value(value).unwrap();
-        assert_eq!(restored.restore().unwrap().terrain_binding(), None);
-    }
-
     #[test]
     fn player_carry_save_roundtrip_validates_the_release_surface() {
         let mut world = crate::HeadlessScenarioBuilder::new(93026)

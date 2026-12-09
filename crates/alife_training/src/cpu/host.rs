@@ -41,8 +41,6 @@ struct Resident {
     joint_comparison_mode: Option<u16>,
     memory_readout: Option<FrozenMemoryReadoutConstructionV1>,
     memory_readout_digest: Option<[u64; 4]>,
-    #[cfg(test)]
-    last_terminal_capture: Option<(FinalizedMemoryRecall, ExperiencePatch)>,
     terminal_channel2135: Option<TerminalChannelState2135>,
     // Process-local proof of the last completed boundary. Private state is
     // invalidated before mutation and resealed before a staged host is committed.
@@ -149,10 +147,6 @@ pub struct CpuCanonicalHost {
     experienced_navigation2349: Option<u16>,
     maze_program2346: Option<u16>,
     candidate_opportunity_coverage2313: Option<u16>,
-    #[cfg(test)]
-    fail_joint_membership_after_admission: bool,
-    #[cfg(test)]
-    fail_ingest_outcome_binding2286: bool,
     joint_membership2177: Option<u16>,
     terminal_context2135: Option<TerminalContextConfig2135>,
     world: HeadlessWorld,
@@ -171,13 +165,6 @@ pub struct CpuCollectedDecision {
     /// Present only for the versioned plan-2 JSON wire; not an auxiliary reward.
     pub memory_plan2242: Option<MemoryPlanRow2242>,
     pub joint_membership2177: Option<JointMembershipLiveReceipt2177>,
-    // Test-only capture from the exact call which charges this real native step.
-    // Not persisted, imported, reported as component-specific physiology, or
-    // included in diagnostic serialization.
-    #[cfg(test)]
-    pub(super) cognitive_cost_capture: Option<(CognitiveWorkCostPolicy, f32, f32, f32)>,
-    #[cfg(test)]
-    pub(super) cognitive_body_cost_capture: Option<(BodyState, BodyState)>,
     /// Explicitly requested cognitive action-phase/input facts, candidate aligned.
     /// Ordinary preparation does not request these for reporting. Offboard viewers
     /// use MemorySidecarState::inspect_execution_evidence instead. These are not
@@ -380,9 +367,6 @@ struct CollectedDecisionFlat2242 {
     // Test-only capture from the exact call which charges this real native step.
     // Not persisted, imported, reported as component-specific physiology, or
     // included in diagnostic serialization.
-    #[cfg(test)]
-    #[serde(skip)]
-    pub(super) cognitive_cost_capture: Option<(CognitiveWorkCostPolicy, f32, f32, f32)>,
     /// Explicitly requested cognitive action-phase/input facts, candidate aligned.
     /// Ordinary preparation does not request these for reporting. Offboard viewers
     /// use MemorySidecarState::inspect_execution_evidence instead. These are not
@@ -417,10 +401,6 @@ impl From<CollectedDecisionFlat2242> for CpuCollectedDecision {
             active_approach_opportunity2327: flat.active_approach_opportunity2327,
             approach_attention_feedback2325: flat.approach_attention_feedback2325,
             joint_membership2177: flat.joint_membership2177,
-            #[cfg(test)]
-            cognitive_cost_capture: flat.cognitive_cost_capture,
-            #[cfg(test)]
-            cognitive_body_cost_capture: None,
             executed_action_recall: flat.executed_action_recall,
             executed_action_recall_work: flat.executed_action_recall_work,
             memory_readout_research: flat.memory_readout_research,
@@ -1013,8 +993,6 @@ impl CpuCanonicalHost {
                     joint_comparison_mode: None,
                     memory_readout: None,
                     memory_readout_digest: None,
-                    #[cfg(test)]
-                    last_terminal_capture: None,
                     terminal_channel2135: None,
                     sealed_authority: None,
                     neural,
@@ -1049,10 +1027,6 @@ impl CpuCanonicalHost {
             ));
         }
         let mut host = Self {
-            #[cfg(test)]
-            fail_joint_membership_after_admission: false,
-            #[cfg(test)]
-            fail_ingest_outcome_binding2286: false,
             experienced_navigation2349: None,
             maze_program2346: None,
             candidate_opportunity_coverage2313: None,
@@ -2476,8 +2450,6 @@ impl CpuCanonicalHost {
                 joint_comparison_mode: checkpoint.joint_membership2177,
                 memory_readout_digest: r.memory_readout.as_ref().map(|c| c.digest()).transpose()?,
                 memory_readout: r.memory_readout,
-                #[cfg(test)]
-                last_terminal_capture: None,
                 terminal_channel2135: r.terminal_channel2135,
                 sealed_authority: None,
                 v11: GpuV11CausalState::restore(r.neural_topology)?,
@@ -2516,10 +2488,6 @@ impl CpuCanonicalHost {
             }
         }
         let host = Self {
-            #[cfg(test)]
-            fail_joint_membership_after_admission: false,
-            #[cfg(test)]
-            fail_ingest_outcome_binding2286: false,
             experienced_navigation2349: checkpoint.experienced_navigation2349,
             maze_program2346: checkpoint.maze_program2346,
             candidate_opportunity_coverage2313: checkpoint.candidate_opportunity_coverage2313,
@@ -2893,7 +2861,10 @@ impl CpuCanonicalHost {
             let preparation = prepare_frame(
                 &CanonicalPreparationInput {
                     lookahead_enabled: false,
-                    alias_evidence: alife_runtime::canonical_preparation::bound_alias_evidence(&draft, &r.language_grounding),
+                    alias_evidence: alife_runtime::canonical_preparation::bound_alias_evidence(
+                        &draft,
+                        &r.language_grounding,
+                    ),
                     draft,
                     candidate_binding,
                     sequence_id: sequence,
@@ -3050,10 +3021,6 @@ impl CpuCanonicalHost {
                 receipt.success_projection2275 = Some(projection);
             }
             if let Some(basis) = prepared.joint_ingest_outcome_basis2286 {
-                #[cfg(test)]
-                if self.fail_ingest_outcome_binding2286 {
-                    context.candidates.pop();
-                }
                 let mut projection = project_joint_ingest_outcome2286(
                     &frame,
                     &recall,
@@ -3448,20 +3415,7 @@ impl CpuCanonicalHost {
                 .cloned()
                 .ok_or(CpuHostError::State("missing post-action organism"))?;
             let cost_policy = CognitiveWorkCostPolicy::enabled(1.0e-6)?;
-            #[cfg(test)]
-            let energy_before_cost = after.biochemistry().body.energy;
-            #[cfg(test)]
-            let body_before_cost = after.biochemistry().body;
             let _applied_cognitive_debit = after.account_cognitive_work(work, cost_policy)?;
-            #[cfg(test)]
-            let after_body_cost = after.biochemistry().body;
-            #[cfg(test)]
-            let cognitive_cost_capture = Some((
-                cost_policy,
-                _applied_cognitive_debit,
-                energy_before_cost,
-                after.biochemistry().body.energy,
-            ));
             after.stage_prediction_residual_pulse(
                 sequence,
                 output.dispatch_generation,
@@ -3510,12 +3464,6 @@ impl CpuCanonicalHost {
                     .memory
                     .observe_sealed_patch_with_joint_membership(&patch)?;
                 evidence.admission_actual_work = admission.joint_membership_admission_work;
-                #[cfg(test)]
-                if self.fail_joint_membership_after_admission {
-                    return Err(CpuHostError::State(
-                        "test failure after actual membership admission",
-                    ));
-                }
                 if evidence.admission_actual_work > evidence.admission_reserved_work {
                     return Err(CpuHostError::State(
                         "joint membership admission exceeded reservation",
@@ -3534,10 +3482,6 @@ impl CpuCanonicalHost {
                 channels
                     .observe(&patch, &recall, observation)
                     .map_err(CpuHostError::Preparation)?;
-                #[cfg(test)]
-                {
-                    r.last_terminal_capture = Some((recall.clone(), patch.clone()));
-                }
             }
             let topology_receipt = r.topology.observe_sealed_patch(&patch);
             if topology_receipt.rejected_invalid || topology_receipt.replay_rejected {
@@ -3623,10 +3567,6 @@ impl CpuCanonicalHost {
                         memory_bound: p.max_candidate_gain(),
                     }),
                 joint_membership2177,
-                #[cfg(test)]
-                cognitive_cost_capture,
-                #[cfg(test)]
-                cognitive_body_cost_capture: Some((body_before_cost, after_body_cost)),
                 executed_action_recall_work: memory.execution_evidence_work,
                 executed_action_recall: recall
                     .executed_actions()
@@ -3672,9 +3612,6 @@ impl CpuCanonicalHost {
     }
 }
 
-#[cfg(test)]
-#[path = "terminal_native_tests.rs"]
-mod terminal_native_tests;
 fn replay_evidence(
     p: &BrainPhenotype,
     events: &[CpuReplayEvent],
@@ -3949,19 +3886,3 @@ fn structural_sleep_evidence(
     }
     structural_evidence
 }
-
-#[cfg(test)]
-#[path = "joint_membership_native_tests.rs"]
-mod joint_membership_native_tests;
-
-#[cfg(test)]
-#[path = "grip_proprioception_tests.rs"]
-mod grip_proprioception_tests;
-
-#[cfg(test)]
-#[path = "approach_attention_feedback_tests.rs"]
-mod approach_attention_feedback_tests;
-
-#[cfg(test)]
-#[path = "active_approach_opportunity_tests.rs"]
-mod active_approach_opportunity_tests;

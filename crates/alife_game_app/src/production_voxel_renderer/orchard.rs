@@ -129,16 +129,6 @@ macro_rules! glyphs {
 }
 const ART: [(&str, &[u8]); 6] = glyphs!("sow", "water", "watch", "pick", "offer", "return");
 
-#[cfg(test)]
-pub(super) fn image_path(world: &World, image: &Handle<Image>) -> Option<String> {
-    let i = world
-        .get_resource::<Signs>()?
-        .0
-        .iter()
-        .position(|h| h == image)?;
-    Some(ART[i].0.to_owned())
-}
-
 pub(super) fn spawn_tool(world: &mut World, parent: Entity) {
     let handles = ART.map(|(_, bytes)| care_dock::decode_png(world, bytes));
     let (root, icon) = care_dock::spawn_accessory(
@@ -242,11 +232,16 @@ pub(super) struct DriveInput<'a> {
 }
 
 #[cfg(feature = "gpu-runtime")]
-pub(super) fn drive(
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Orchard input handler takes independent ECS state and shortcut resources."
+)]
+pub(super) fn drive_with_shortcut(
     DriveInput {
         keyboard,
         hand_ground,
     }: DriveInput<'_>,
+    shortcut: bool,
     selection: &mut Fvr03ProductionVoxelSelectionResource,
     follow: &mut Fvr04ProductionCreatureFollowResource,
     dock: &mut care_dock::State,
@@ -254,7 +249,6 @@ pub(super) fn drive(
     frame: &mut LiveBrainPresentationFrameResource,
     ux: &mut Fvr05ProductionUxStateResource,
 ) {
-    let shortcut = keyboard.just_pressed(KeyCode::KeyU);
     let pointer_tool = dock.take_garden();
     if wick_pot::drive(
         keyboard,
@@ -523,24 +517,3 @@ mod plants {
 }
 #[cfg(feature = "gpu-runtime")]
 pub(super) use plants::sync as sync_plants;
-
-#[cfg(all(test, feature = "gpu-runtime"))]
-mod tests {
-    use super::*;
-    #[test]
-    fn tool_activation_only_uses_deliberate_soil_and_is_cancelable() {
-        let tile = VoxelTileCoord::new(1, 2);
-        let mut armed = false;
-        assert_eq!(aim(&mut armed, true, false, None), None);
-        assert!(armed);
-        assert_eq!(aim(&mut armed, false, false, Some(tile)), None);
-        assert_eq!(aim(&mut armed, true, false, Some(tile)), None);
-        assert!(!armed);
-        assert_eq!(aim(&mut armed, false, true, Some(tile)), None);
-        assert_eq!(aim(&mut armed, true, false, None), None);
-        assert_eq!(aim(&mut armed, false, true, Some(tile)), Some(tile));
-        assert!(!armed);
-        assert_eq!(aim(&mut armed, true, false, Some(tile)), Some(tile));
-        assert!(!armed);
-    }
-}

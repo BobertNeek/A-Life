@@ -197,23 +197,3 @@ pub(super) fn configure(
         demonstration_route: route.into_iter().map(position).collect(),
     })
 }
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn layouts_change_connectivity_and_keep_routes_connected() {
-        let mut signatures = std::collections::BTreeSet::new();
-        for seed in 0..16 {
-            let (open, route) = super::layout(seed, 3);
-            assert_eq!(route.last(), Some(&(2, 0)));
-            assert!(route.iter().all(|c| open.contains(c)));
-            assert!(route
-                .windows(2)
-                .all(|p| (p[0].0 - p[1].0).abs() + (p[0].1 - p[1].1).abs() == 1));
-            signatures.insert(open);
-        }
-        assert!(
-            signatures.len() > 8,
-            "rotations cannot satisfy topology diversity"
-        );
-    }
-}

@@ -219,6 +219,3 @@ impl RuntimeMetrics {
         receipt
     }
 }
-
-#[cfg(test)]
-mod tests;

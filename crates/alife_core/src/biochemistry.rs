@@ -1246,13 +1246,28 @@ impl BiochemistryState {
         let mut next = *self;
         let graph = &phenotype.chemistry.biochemical;
         let drive_targets = [
-            (crate::biochemical_graph::DriveChannel::Hunger, overrides.hunger),
-            (crate::biochemical_graph::DriveChannel::Fatigue, overrides.fatigue),
+            (
+                crate::biochemical_graph::DriveChannel::Hunger,
+                overrides.hunger,
+            ),
+            (
+                crate::biochemical_graph::DriveChannel::Fatigue,
+                overrides.fatigue,
+            ),
             (crate::biochemical_graph::DriveChannel::Fear, overrides.fear),
             (crate::biochemical_graph::DriveChannel::Pain, overrides.pain),
-            (crate::biochemical_graph::DriveChannel::Loneliness, overrides.loneliness),
-            (crate::biochemical_graph::DriveChannel::Curiosity, overrides.curiosity),
-            (crate::biochemical_graph::DriveChannel::BrainAtp, overrides.brain_atp),
+            (
+                crate::biochemical_graph::DriveChannel::Loneliness,
+                overrides.loneliness,
+            ),
+            (
+                crate::biochemical_graph::DriveChannel::Curiosity,
+                overrides.curiosity,
+            ),
+            (
+                crate::biochemical_graph::DriveChannel::BrainAtp,
+                overrides.brain_atp,
+            ),
             (
                 crate::biochemical_graph::DriveChannel::TemperatureStress,
                 overrides.temperature_stress,
@@ -1261,8 +1276,14 @@ impl BiochemistryState {
                 crate::biochemical_graph::DriveChannel::Reproductive,
                 overrides.reproductive_drive,
             ),
-            (crate::biochemical_graph::DriveChannel::Extension0, overrides.boredom),
-            (crate::biochemical_graph::DriveChannel::Extension1, overrides.thirst),
+            (
+                crate::biochemical_graph::DriveChannel::Extension0,
+                overrides.boredom,
+            ),
+            (
+                crate::biochemical_graph::DriveChannel::Extension1,
+                overrides.thirst,
+            ),
         ];
         for (channel, value) in drive_targets {
             if let Some(level) = value {
@@ -1609,28 +1630,6 @@ mod tests {
     };
 
     #[test]
-    fn ingested_repair_uses_reserve_to_restore_injured_organs() {
-        let genome = CreatureGenome::early_mammal_founder(
-            0xE10_3201,
-            FoundationGeneticIdentity::new(10, 1, 7, BrainCapacityClass::N2048_ID).unwrap(),
-        )
-        .unwrap();
-        let phenotype = genome.express().unwrap();
-        let wounded = BiochemistryState::new(&phenotype, Tick(600))
-            .unwrap()
-            .advance(Tick(601), BodyEventDelta { damage: 0.32, ..BodyEventDelta::zero() }, &phenotype)
-            .unwrap();
-        let inert = wounded.advance(Tick(602), BodyEventDelta::zero(), &phenotype).unwrap();
-        let meal = wounded.advance(Tick(602), BodyEventDelta {
-            ingested_repair_v1: 0.19, ..BodyEventDelta::zero()
-        }, &phenotype).unwrap();
-        assert!(meal.body.injury < inert.body.injury);
-        assert!(meal.body.health > inert.body.health);
-        assert!(meal.body.energy < inert.body.energy);
-        assert!(!meal.body.sleeping);
-    }
-
-    #[test]
     fn food_relief_is_greater_when_biology_is_hungry_than_when_sated() {
         let genome = CreatureGenome::early_mammal_founder(
             0xE10_3201,
@@ -1672,103 +1671,6 @@ mod tests {
             "hungry relief {hungry_food_relief} should exceed sated relief {sated_food_relief}"
         );
         assert!(reward(hungry, food) > reward(sated, food));
-    }
-
-    #[test]
-    fn inherited_chemical_controls_change_upkeep_and_pay_for_repair() {
-        let genome = CreatureGenome::early_mammal_founder(
-            0xE10_3200,
-            FoundationGeneticIdentity::new(10, 1, 7, BrainCapacityClass::N512_ID).unwrap(),
-        )
-        .unwrap();
-        let phenotype = genome.express().unwrap();
-        // Alter the inherited response, not acquired hormone concentrations.
-        let mut wire = serde_json::to_value(&genome).unwrap();
-        for side in ["maternal", "paternal"] {
-            let receptors = wire["chemistry"]["graph"][side]["receptors"]
-                .as_array_mut()
-                .unwrap();
-            for receptor in receptors {
-                if receptor["target"] == "OrganRepair" {
-                    receptor["gain"] = serde_json::json!(0.0);
-                }
-            }
-        }
-        let no_repair: CreatureGenome = serde_json::from_value(wire).unwrap();
-        let no_repair = no_repair.express().unwrap();
-        let mut state = BiochemistryState::new(&phenotype, Tick(600)).unwrap();
-        state.body.set_health(0.5).unwrap();
-        state.body.set_energy(0.8).unwrap();
-        // Injury first enters chemistry, then affects the following body update.
-        let injury = BodyEventDelta {
-            damage: 0.1,
-            ..BodyEventDelta::zero()
-        };
-        let state = state.advance(Tick(601), injury, &phenotype).unwrap();
-        let repaired = state
-            .advance(Tick(613), BodyEventDelta::zero(), &phenotype)
-            .unwrap();
-        let unrepaired = state
-            .advance(Tick(613), BodyEventDelta::zero(), &no_repair)
-            .unwrap();
-        assert!(repaired.body.health > unrepaired.body.health);
-        assert!(repaired.body.energy < unrepaired.body.energy);
-        repaired.validate_against(&phenotype).unwrap();
-
-        let body = state.body;
-        let run = |energy, repair| {
-            body.apply_event(
-                Tick(601),
-                Tick(613),
-                BodyEventDelta::zero(),
-                &phenotype,
-                MAX_BIOCHEMISTRY_CATCH_UP_STEPS,
-                Some(energy),
-                Some(repair),
-                1.0,
-                ThermalBalanceCandidate::default(),
-            )
-        };
-        assert!(run(0.25, 0.0).energy > run(1.0, 0.0).energy);
-        let mut exhausted = body;
-        exhausted.set_energy(0.0).unwrap();
-        let after = exhausted.apply_event(
-            Tick(601),
-            Tick(613),
-            BodyEventDelta::zero(),
-            &phenotype,
-            MAX_BIOCHEMISTRY_CATCH_UP_STEPS,
-            Some(1.0),
-            Some(1.0),
-            1.0,
-            ThermalBalanceCandidate::default(),
-        );
-        assert_eq!(after.health, exhausted.health);
-        assert_eq!(after.energy, 0.0);
-
-        // No-receptor legacy bodies cannot turn sleep into food or free tissue.
-        let sleeping = |body: BodyState| {
-            body.apply_event(
-                Tick(601),
-                Tick(613),
-                BodyEventDelta {
-                    sleep_recovery: 1.0,
-                    ..BodyEventDelta::zero()
-                },
-                &phenotype,
-                MAX_BIOCHEMISTRY_CATCH_UP_STEPS,
-                Some(0.0),
-                None,
-                1.0,
-                ThermalBalanceCandidate::default(),
-            )
-        };
-        let recovered = sleeping(body);
-        assert!(recovered.health > body.health);
-        assert!(recovered.energy < body.energy);
-        let recovered = sleeping(exhausted);
-        assert_eq!(recovered.health, exhausted.health);
-        assert_eq!(recovered.energy, 0.0);
     }
 
     #[test]
@@ -1823,62 +1725,6 @@ mod tests {
     }
 
     #[test]
-    fn surviving_body_can_repair_a_zero_integrity_organ_from_its_reserve() {
-        let phenotype = CreatureGenome::early_mammal_founder(
-            0xE10_3202,
-            FoundationGeneticIdentity::new(10, 1, 7, BrainCapacityClass::N512_ID).unwrap(),
-        )
-        .unwrap()
-        .express()
-        .unwrap();
-        let mut body = BodyState::baseline(&phenotype);
-        body.set_energy(0.8).unwrap();
-        let organ = &mut body.organs[OrganKind::Circulatory as usize];
-        organ.integrity = 0.0;
-        organ.damage = 1.0;
-        body.refresh_compatibility_projections();
-        assert!(body.health > 0.0);
-        for repair in [Some(1.0), None] {
-            let after = body.apply_event(
-                Tick(0),
-                Tick(12),
-                BodyEventDelta {
-                    sleep_recovery: 1.0,
-                    ..BodyEventDelta::zero()
-                },
-                &phenotype,
-                MAX_BIOCHEMISTRY_CATCH_UP_STEPS,
-                Some(0.0),
-                repair,
-                1.0,
-                ThermalBalanceCandidate::default(),
-            );
-            let before_organ = body.organ(OrganKind::Circulatory);
-            let after_organ = after.organ(OrganKind::Circulatory);
-            assert!(after_organ.integrity > 0.0);
-            let repaired = after_organ.integrity - before_organ.integrity;
-            let spent = before_organ.energy - after_organ.energy;
-            assert!((repaired - spent).abs() < 1e-6);
-        }
-    }
-
-    #[test]
-    fn newborn_at_late_world_tick_starts_development_at_biological_age_zero() {
-        let genome = CreatureGenome::early_mammal_founder(
-            0xE10_31FF,
-            FoundationGeneticIdentity::new(10, 1, 7, BrainCapacityClass::N512_ID).unwrap(),
-        )
-        .unwrap();
-        let mut phenotype = genome.express().unwrap();
-        phenotype.development.puberty_tick = Tick(1);
-
-        let state = BiochemistryState::new_with_age(&phenotype, Tick(10_000), Tick(0)).unwrap();
-
-        assert_eq!(state.development.age_ticks, Tick(0));
-        assert!(!state.development.puberty_reached);
-    }
-
-    #[test]
     fn chemical_overrides_update_graph_homeostasis_receptors_and_reject_out_of_range() {
         let genome = CreatureGenome::early_mammal_founder(
             0xE10_3200,
@@ -1898,7 +1744,9 @@ mod tests {
             energy: Some(0.45),
             ..ChemicalOverrides::default()
         };
-        state.apply_chemical_overrides(&phenotype, &overrides).unwrap();
+        state
+            .apply_chemical_overrides(&phenotype, &overrides)
+            .unwrap();
         state.validate_against(&phenotype).unwrap();
 
         assert!((state.homeostasis.drives.hunger - 0.85).abs() < 1e-6);

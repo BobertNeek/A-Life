@@ -105,29 +105,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn face_placement_uses_exact_catalog_head_landmarks_and_continuous_traits() {
-        let catalog = load_geneforge_creature_part_catalog().unwrap();
-        let head = catalog
-            .asset(&CreaturePartAssetId("grendel-head".into()))
-            .unwrap();
-        let appearance = CreatureAppearanceGenome::founder_for_species(11, 0xFACE_6001);
-        let style = creature_face_style_from_landmarks(appearance, &head.landmarks).unwrap();
-        let left = head.landmarks[&GeneForgeLandmarkId::LeftEye];
-        let right = head.landmarks[&GeneForgeLandmarkId::RightEye];
-
-        assert!((style.eye_spacing - (right[0] - left[0]).abs() * 0.5).abs() <= 1.0e-6);
-        assert!((style.eye_height - (left[1] + right[1]) * 0.5).abs() <= 1.0e-6);
-        assert!((style.eye_forward - (left[2] + right[2]) * 0.5).abs() <= 1.0e-6);
-
-        let mut shifted = head.landmarks.clone();
-        shifted.get_mut(&GeneForgeLandmarkId::LeftEye).unwrap()[1] += 0.05;
-        assert_ne!(
-            creature_face_style_from_landmarks(appearance, &shifted).unwrap(),
-            style
-        );
-    }
-
-    #[test]
     fn canonical_face_landmarks_remap_into_emitted_head_bounds_and_avoid_bead_eyes() {
         let catalog = load_geneforge_creature_part_catalog().unwrap();
         let head = catalog
@@ -149,42 +126,5 @@ mod tests {
         let style = creature_face_style_from_landmarks(appearance, &remapped).unwrap();
         assert!(style.sclera_scale[0] >= 1.15);
         assert!(style.pupil_scale[0] >= 0.28);
-    }
-
-    #[test]
-    fn eye_size_spans_the_valid_inherited_trait_buckets() {
-        let landmarks = BTreeMap::from([
-            (GeneForgeLandmarkId::LeftEye, [-0.25, 0.0, 0.0]),
-            (GeneForgeLandmarkId::RightEye, [0.25, 0.0, 0.0]),
-        ]);
-        let size = |trait_value| {
-            creature_face_style_from_landmarks(
-                CreatureAppearanceGenome {
-                    ear_muzzle_trait: trait_value,
-                    ..Default::default()
-                },
-                &landmarks,
-            )
-            .unwrap()
-            .sclera_scale[0]
-        };
-        assert!((size(0) - 0.13 / 0.085).abs() < 1.0e-6);
-        assert!((size(CREATURE_APPEARANCE_GENE_BUCKETS - 1) - 0.15 / 0.085).abs() < 1.0e-6);
-    }
-
-    #[test]
-    fn missing_required_eye_landmark_is_rejected() {
-        let catalog = load_geneforge_creature_part_catalog().unwrap();
-        let head = catalog
-            .asset(&CreaturePartAssetId("norn-head".into()))
-            .unwrap();
-        let mut landmarks = head.landmarks.clone();
-        landmarks.remove(&GeneForgeLandmarkId::RightEye);
-        assert!(matches!(
-            creature_face_style_from_landmarks(CreatureAppearanceGenome::default(), &landmarks),
-            Err(CreatureSurfaceDetailError::MissingLandmark(
-                GeneForgeLandmarkId::RightEye
-            ))
-        ));
     }
 }

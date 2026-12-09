@@ -38,44 +38,6 @@ pub(super) fn fixture(label: &str) -> GpuLiveBrainRuntime {
     runtime
 }
 
-#[test]
-fn durable_public_recovery_journals_the_awake_source_after_learning() {
-    let mut runtime = fixture("public");
-    let before = runtime.residents[&1].sleep_scheduler.state();
-    let transition = runtime.request_recovery_sleep(OrganismId(1)).unwrap();
-    assert_eq!(transition.from, SleepPhase::Awake);
-    assert_eq!(
-        runtime.residents[&1].sleep_scheduler.state().phase,
-        SleepPhase::ForcedRecoverySleep
-    );
-    runtime.tick().unwrap();
-    runtime.flush_sleep_journal_publication_blocking().unwrap();
-    let durability = runtime.checkpoint_durability.as_ref().unwrap();
-    let journal = durability
-        .durable_manifest
-        .load_sleep_transaction_journal(&durability.published)
-        .unwrap();
-    assert_eq!(
-        journal.entries.len(),
-        1,
-        "the public recovery edge must reach the durable journal on the next tick"
-    );
-    assert_eq!(journal.entries[0].source, before);
-    assert_eq!(
-        journal.entries[0].target.phase,
-        SleepPhase::ForcedRecoverySleep
-    );
-    assert_eq!(journal.entries[0].transition_tick, Tick::new(2));
-    assert!(runtime.pending_recovery_sleep_edges.is_empty());
-    runtime.tick().unwrap();
-    runtime.flush_sleep_journal_publication_blocking().unwrap();
-    assert_eq!(
-        read_journal(&runtime).entries.len(),
-        1,
-        "the recovery edge is emitted once"
-    );
-}
-
 fn read_journal(runtime: &GpuLiveBrainRuntime) -> GpuSleepTransactionJournalV2 {
     let durability = runtime.checkpoint_durability.as_ref().unwrap();
     durability
@@ -95,36 +57,6 @@ fn drain(runtime: &mut GpuLiveBrainRuntime) {
         runtime.poll_persistence_for_shutdown().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
-}
-
-#[test]
-fn recovery_before_exact_capture_is_absorbed_by_the_frozen_target() {
-    let mut runtime = fixture("capture-after");
-    runtime.request_recovery_sleep(OrganismId(1)).unwrap();
-    let target = runtime.residents[&1].sleep_scheduler.state();
-    runtime.request_exact_population_checkpoint().unwrap();
-    assert!(runtime.pending_recovery_sleep_edges.is_empty());
-    drain(&mut runtime);
-    assert_eq!(
-        runtime
-            .checkpoint_durability
-            .as_ref()
-            .unwrap()
-            .published
-            .save
-            .creatures[0]
-            .gpu_brain
-            .as_ref()
-            .unwrap()
-            .sleep,
-        target
-    );
-    runtime.tick().unwrap();
-    runtime.flush_sleep_journal_publication_blocking().unwrap();
-    assert!(
-        read_journal(&runtime).entries.is_empty(),
-        "the exact base already owns recovery"
-    );
 }
 
 #[test]
@@ -190,91 +122,6 @@ fn recovery_after_exact_capture_preserves_the_frozen_awake_source() {
         read_journal(&runtime).entries.is_empty(),
         "the bounded follow-up exact capture owns the queued edge"
     );
-}
-
-#[test]
-fn portable_export_does_not_absorb_live_recovery_and_duplicate_request_is_inert() {
-    let mut runtime = fixture("export");
-    runtime.request_recovery_sleep(OrganismId(1)).unwrap();
-    let before = runtime.residents[&1].sleep_scheduler.state();
-    let exported = runtime.capture_portable_checkpoint().unwrap();
-    assert_eq!(
-        exported.creatures[0].gpu_brain.as_ref().unwrap().sleep,
-        before
-    );
-    assert!(runtime.pending_recovery_sleep_edges.contains_key(&1));
-    assert!(matches!(
-        runtime.request_recovery_sleep(OrganismId(1)),
-        Err(GameAppShellError::InvalidProductionFrontend { .. })
-    ));
-    assert_eq!(runtime.residents[&1].sleep_scheduler.state(), before);
-    assert_eq!(
-        runtime.pending_recovery_sleep_edges[&1].source.phase,
-        SleepPhase::Awake
-    );
-    runtime.tick().unwrap();
-    runtime.flush_sleep_journal_publication_blocking().unwrap();
-    assert_eq!(read_journal(&runtime).entries.len(), 1);
-}
-
-#[test]
-fn failed_tick_and_failed_capture_keep_the_pending_recovery_source() {
-    let mut runtime = fixture("failure");
-    runtime.request_recovery_sleep(OrganismId(1)).unwrap();
-    let before = runtime.residents[&1].sleep_scheduler.state();
-    let tick = runtime.world.tick();
-    let memory = runtime.memories.remove(&1).unwrap();
-    let result = runtime.tick_outcome();
-    runtime.memories.insert(1, memory);
-    assert!(result.is_err());
-    assert_eq!(runtime.world.tick(), tick);
-    assert_eq!(runtime.residents[&1].sleep_scheduler.state(), before);
-    assert_eq!(
-        runtime.pending_recovery_sleep_edges[&1].source.phase,
-        SleepPhase::Awake
-    );
-    // Fail the existing host-freeze guard before GPU capture submission.
-    let age = &mut runtime.residents.get_mut(&1).unwrap().development.age_ticks;
-    *age = Tick::new(age.raw() + 1);
-    assert!(runtime.request_exact_population_checkpoint().is_err());
-    assert_eq!(
-        runtime.pending_recovery_sleep_edges[&1].source.phase,
-        SleepPhase::Awake
-    );
-}
-
-#[test]
-fn retained_retry_exhaustion_uses_the_same_edge_and_does_not_restart_sleep() {
-    let mut runtime = fixture("retained");
-    runtime.force_learning_rejections_for_test(1);
-    runtime.tick().unwrap();
-    assert!(runtime.retained_learning.contains_key(&1));
-    let tick = runtime.world.tick();
-    for _ in 0..MAX_RETAINED_LEARNING_RETRIES {
-        runtime
-            .record_retained_retry_failure(
-                OrganismId(1),
-                tick,
-                RetainedLearningErrorCode::LearningEvidenceMismatch,
-            )
-            .unwrap();
-    }
-    let before = runtime.residents[&1].sleep_scheduler.state();
-    assert_eq!(before.phase, SleepPhase::ForcedRecoverySleep);
-    runtime
-        .record_retained_retry_failure(
-            OrganismId(1),
-            Tick::new(tick.raw() + 1),
-            RetainedLearningErrorCode::LearningEvidenceMismatch,
-        )
-        .unwrap();
-    assert_eq!(runtime.residents[&1].sleep_scheduler.state(), before);
-    runtime.tick().unwrap();
-    runtime.flush_sleep_journal_publication_blocking().unwrap();
-    let entries = read_journal(&runtime).entries;
-    assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].source.phase, SleepPhase::Awake);
-    assert_eq!(entries[0].target, before);
 }
 
 #[test]

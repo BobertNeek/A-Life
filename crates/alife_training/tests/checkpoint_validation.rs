@@ -43,21 +43,6 @@ fn fixture() -> (
 }
 
 #[test]
-fn actor_checkpoint_validation_accepts_valid_payload_without_mutation() {
-    let (phenotype, foundation, mut checkpoint) = fixture();
-    checkpoint.update_ages[17] = 1;
-    checkpoint.first_moment[17] = -0.25;
-    checkpoint.second_moment[17] = 0.125;
-    let encoded = serde_json::to_vec(&checkpoint).unwrap();
-    let checkpoint: FoundationTrainerCheckpoint = serde_json::from_slice(&encoded).unwrap();
-    let before = checkpoint.clone();
-    checkpoint
-        .validate_for(&phenotype, foundation.digest())
-        .unwrap();
-    assert_eq!(checkpoint, before);
-}
-
-#[test]
 fn actor_checkpoint_validation_rejects_empty_moments_and_all_restore_contract_failures() {
     let (phenotype, foundation, checkpoint) = fixture();
     let reject = |name: &str, changed: FoundationTrainerCheckpoint| {

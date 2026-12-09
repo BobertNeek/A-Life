@@ -358,13 +358,18 @@ pub type ObjectTopologyEvidence =
     BTreeMap<alife_core::TrackedObjectId, (NormalizedScalar, NormalizedScalar)>;
 
 pub fn bound_alias_evidence(
-    draft: &PerceptionFrameDraft, ledger: &LanguageGroundingLedger,
+    draft: &PerceptionFrameDraft,
+    ledger: &LanguageGroundingLedger,
 ) -> BTreeMap<TrackedObjectId, NormalizedScalar> {
     let words = &draft.sensory().language_context;
-    draft.grounded_object_slots().iter().filter_map(|slot| {
-        let confidence = ledger.alias_material_match(words, slot, draft.tick());
-        (confidence > 0.0).then_some((slot.tracked_object_id, NormalizedScalar(confidence)))
-    }).collect()
+    draft
+        .grounded_object_slots()
+        .iter()
+        .filter_map(|slot| {
+            let confidence = ledger.alias_material_match(words, slot, draft.tick());
+            (confidence > 0.0).then_some((slot.tracked_object_id, NormalizedScalar(confidence)))
+        })
+        .collect()
 }
 
 pub fn topology_evidence_for_draft(
@@ -530,8 +535,13 @@ fn extend_candidate_continuations(
     if !predictor.has_acquired_state() {
         return Ok(());
     }
-    let proposals = draft.candidates().iter().enumerate()
-        .filter(|(_, c)| c.kind == ActionKind::Move && c.action_id == alife_world::HeadlessActionIds::APPROACH)
+    let proposals = draft
+        .candidates()
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| {
+            c.kind == ActionKind::Move && c.action_id == alife_world::HeadlessActionIds::APPROACH
+        })
         .filter_map(|(first, c)| {
             let target = c.target.entity?;
             let second = draft.candidates().iter().position(|other| {
@@ -545,22 +555,28 @@ fn extend_candidate_continuations(
         let current = &projection.candidates[first];
         let following = &projection.candidates[second];
         let predicted = SemanticStateVector::new(current.prediction.predicted_successor.clone())?;
-        let mut prediction = predictor.predict(&predicted, &following.prediction.motor_condition)?;
+        let mut prediction =
+            predictor.predict(&predicted, &following.prediction.motor_condition)?;
         prediction.source_digest = predicted.canonical_digest()?;
         let uncertainty = |coverage: alife_core::predictive::PredictionCategoryCoverage| {
             let count = coverage.modelled_categories + coverage.unmodelled_categories;
-            if count == 0 { 1.0 } else { f32::from(coverage.unmodelled_categories) / f32::from(count) }
+            if count == 0 {
+                1.0
+            } else {
+                f32::from(coverage.unmodelled_categories) / f32::from(count)
+            }
         };
-        let uncertainty = NormalizedScalar::new(uncertainty(current.prediction.category_coverage)
-                                               .max(uncertainty(prediction.category_coverage)))?;
-        projection.candidates[first].continuation = Some(
-            alife_core::cognitive_context::CognitiveContinuationV1 {
+        let uncertainty = NormalizedScalar::new(
+            uncertainty(current.prediction.category_coverage)
+                .max(uncertainty(prediction.category_coverage)),
+        )?;
+        projection.candidates[first].continuation =
+            Some(alife_core::cognitive_context::CognitiveContinuationV1 {
                 candidate_index: following.candidate_index,
                 candidate_feature_digest: following.candidate_feature_digest,
                 prediction,
                 uncertainty,
-            },
-        );
+            });
     }
     projection.validate_contract()
 }
@@ -925,7 +941,9 @@ pub fn prepare_canonical_frame_joint_non_ingest_applied2278(
     predictor: &GroundedSuccessorPredictor,
     measure: bool,
 ) -> CanonicalPreparationOutcome {
-    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 10, false)
+    prepare_canonical_frame_impl(
+        input, memory, topology, predictor, measure, false, 10, false,
+    )
 }
 pub fn prepare_canonical_frame_joint_non_ingest_withheld2278(
     input: &CanonicalPreparationInput,
@@ -934,7 +952,9 @@ pub fn prepare_canonical_frame_joint_non_ingest_withheld2278(
     predictor: &GroundedSuccessorPredictor,
     measure: bool,
 ) -> CanonicalPreparationOutcome {
-    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 11, false)
+    prepare_canonical_frame_impl(
+        input, memory, topology, predictor, measure, false, 11, false,
+    )
 }
 
 /// Full global joint context with bounded ordinary Ingest outcome evidence.
@@ -945,7 +965,9 @@ pub fn prepare_canonical_frame_joint_ingest_outcome2286(
     predictor: &GroundedSuccessorPredictor,
     measure: bool,
 ) -> CanonicalPreparationOutcome {
-    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 12, false)
+    prepare_canonical_frame_impl(
+        input, memory, topology, predictor, measure, false, 12, false,
+    )
 }
 
 /// Direct global lookup with fresh work identity.
@@ -956,7 +978,9 @@ pub fn prepare_canonical_frame_joint_ingest_direct2295(
     predictor: &GroundedSuccessorPredictor,
     measure: bool,
 ) -> CanonicalPreparationOutcome {
-    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 14, false)
+    prepare_canonical_frame_impl(
+        input, memory, topology, predictor, measure, false, 14, false,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1019,7 +1043,9 @@ fn prepare_canonical_frame_impl(
         let mut topology_evidence = topology_evidence_for_draft(draft, topology)?;
         for (object, &confidence) in &input.alias_evidence {
             NormalizedScalar::new(confidence.raw())?;
-            let (concept, _) = topology_evidence.get_mut(object).ok_or(ScaffoldContractError::InvalidPerceptionFrame)?;
+            let (concept, _) = topology_evidence
+                .get_mut(object)
+                .ok_or(ScaffoldContractError::InvalidPerceptionFrame)?;
             if confidence.raw() > concept.raw() {
                 *concept = confidence;
             }
@@ -1162,7 +1188,9 @@ fn prepare_canonical_frame_impl(
         let leaf_started = measure.then(std::time::Instant::now);
         let mut prepared_recall = routed_recall.with_cognitive_context(cognitive_context)?;
         if game_choice {
-            memory.bank().populate_blockage_support(&mut prepared_recall)?;
+            memory
+                .bank()
+                .populate_blockage_support(&mut prepared_recall)?;
         }
         let (frame, memory_recall) = prepared_recall.finalize_validated(routed_draft)?;
         let routed_finalize_ns = leaf_started.map_or(0, elapsed_ns);

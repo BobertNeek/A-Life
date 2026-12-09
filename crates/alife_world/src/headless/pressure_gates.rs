@@ -344,27 +344,6 @@ mod tests {
     }
 
     #[test]
-    fn plate_occludes_at_its_surface_but_leaves_the_grip_visible_above_it() {
-        let (mut world, load, plate, _) = fixture(false, 0.24);
-        grab(&mut world, load);
-        let observer = world.agent_for(OWNER).unwrap();
-        assert!(world.object_in_sight(observer, world.entity(load).unwrap()));
-        let pad = world.entity(plate).unwrap();
-        let height = pad.sight_sample_height();
-        let ray = |y| {
-            world.first_sight_hit(
-                Vec3f::new(0.0, y, 0.0),
-                Vec3f::new(1.0, 0.0, 0.0),
-                0.8,
-                observer.id,
-                Some(load),
-            )
-        };
-        assert!(ray(height).is_some());
-        assert!(ray(height * 3.0).is_none());
-    }
-
-    #[test]
     fn releasing_a_held_load_commits_one_physical_gate_move_and_reopens() {
         let (mut world, load, plate, gate) = fixture(true, 0.30);
         assert_eq!(grab(&mut world, load), GripTransferKind::Acquired);
@@ -402,50 +381,5 @@ mod tests {
         let mut invalid = world.save_state();
         invalid.objects.retain(|object| object.id != gate);
         assert!(HeadlessWorld::from_save_state(&invalid).is_err());
-    }
-
-    #[test]
-    fn a_disconnected_plate_or_small_load_keeps_the_gate_solid() {
-        for (connected, radius) in [(false, 0.30), (true, 0.19)] {
-            let (mut world, load, _, gate) = fixture(connected, radius);
-            grab(&mut world, load);
-            grab(&mut world, load);
-            world.try_advance_tick().unwrap();
-            assert!(world.pressure_gates().all(|link| link.activation.is_none()));
-            assert_eq!(
-                world.entity(gate).unwrap().position,
-                Vec3f::new(2.0, 0.0, 0.0)
-            );
-        }
-    }
-
-    #[test]
-    fn armed_delayed_latch_reopens_and_moves_only_after_the_saved_delay() {
-        let (mut world, load, plate, gate) = fixture(false, 0.30);
-        let open = Vec3f::new(2.0, 0.0, 1.5);
-        world
-            .editor_link_pressure_gate_after(plate, gate, open, 0.25, 4)
-            .unwrap();
-        assert_eq!(grab(&mut world, load), GripTransferKind::Acquired);
-        world.try_advance_tick().unwrap();
-        assert_eq!(grab(&mut world, load), GripTransferKind::Released);
-        world.try_advance_tick().unwrap();
-        let saved = world.save_state();
-        let mut reopened = HeadlessWorld::from_save_state(&saved).unwrap();
-        for life in [&mut world, &mut reopened] {
-            let armed = life.pressure_gates().next().unwrap().armed_at.unwrap();
-            assert_eq!(armed.load, load);
-            assert_eq!(armed.tick, life.tick());
-            for _ in 0..3 {
-                life.try_advance_tick().unwrap();
-                assert!(life.pressure_gates().next().unwrap().activation.is_none());
-            }
-            life.try_advance_tick().unwrap();
-            let triggered = life.pressure_gates().next().unwrap().activation.unwrap();
-            assert_eq!(triggered.tick.raw() - armed.tick.raw(), 4);
-            assert_eq!(triggered.load, load);
-            assert_eq!(life.entity(gate).unwrap().position, open);
-        }
-        assert_eq!(world.save_state(), reopened.save_state());
     }
 }

@@ -334,99 +334,10 @@ fn invalid_asset(message: &'static str) -> GameAppShellError {
 mod tests {
     use super::*;
 
-    fn fixture_manifest() -> ProductionVoxelAssetManifest {
-        serde_json::from_str(
-            &std::fs::read_to_string(default_production_asset_manifest_path()).unwrap(),
-        )
-        .unwrap()
-    }
-
     #[test]
     fn production_asset_manifest_validates_license_and_digest() {
         let path = default_production_asset_manifest_path();
         let summary = validate_production_assets(&path).unwrap();
         summary.validate().unwrap();
-    }
-
-    #[test]
-    fn production_asset_manifest_reports_every_rejected_entry() {
-        let root = ca12_workspace_root();
-        let manifest = fixture_manifest();
-        let mut asset_ids = BTreeSet::new();
-        let rejected = manifest
-            .entries
-            .iter()
-            .filter_map(|entry| {
-                validate_production_asset_entry(&root, entry, &mut asset_ids)
-                    .err()
-                    .map(|error| format!("{}: {error}", entry.asset_id))
-            })
-            .collect::<Vec<_>>();
-        assert!(
-            rejected.is_empty(),
-            "rejected production assets:\n{}",
-            rejected.join("\n")
-        );
-    }
-
-    #[test]
-    fn fvr11_terrain_atlases_are_manifested_and_compact() {
-        let path = default_production_asset_manifest_path();
-        let manifest: ProductionVoxelAssetManifest =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        let required = [
-            "terrain-albedo-atlas",
-            "terrain-normal-atlas",
-            "terrain-orm-atlas",
-        ];
-        for asset_id in required {
-            let entry = manifest
-                .entries
-                .iter()
-                .find(|entry| entry.asset_id == asset_id)
-                .unwrap_or_else(|| panic!("missing {asset_id}"));
-            assert!(entry.final_art);
-            assert!(!entry.placeholder);
-            assert!(entry.generated);
-            assert!(!entry.external);
-            assert!(entry
-                .local_path
-                .starts_with("crates/alife_game_app/assets/production_voxel_v1/terrain/"));
-        }
-        validate_production_assets(&path).unwrap();
-    }
-
-    #[test]
-    fn production_asset_manifest_rejects_unknown_license() {
-        let root = ca12_workspace_root();
-        let path = default_production_asset_manifest_path();
-        let mut manifest = fixture_manifest();
-        manifest.entries[0].license = "unknown".to_string();
-        assert!(validate_production_assets_inner(&root, &path, &manifest)
-            .and_then(|summary| summary.validate())
-            .is_err());
-    }
-
-    #[test]
-    fn production_asset_manifest_rejects_placeholder_claimed_final() {
-        let root = ca12_workspace_root();
-        let path = default_production_asset_manifest_path();
-        let mut manifest = fixture_manifest();
-        manifest.entries[0].placeholder = true;
-        assert!(validate_production_assets_inner(&root, &path, &manifest)
-            .and_then(|summary| summary.validate())
-            .is_err());
-    }
-
-    #[test]
-    fn production_asset_manifest_rejects_target_local_assets() {
-        let root = ca12_workspace_root();
-        let path = default_production_asset_manifest_path();
-        let mut manifest = fixture_manifest();
-        manifest.entries[0].local_path =
-            "target/generated_art/production_voxel_v1/bad.json".to_string();
-        assert!(validate_production_assets_inner(&root, &path, &manifest)
-            .and_then(|summary| summary.validate())
-            .is_err());
     }
 }

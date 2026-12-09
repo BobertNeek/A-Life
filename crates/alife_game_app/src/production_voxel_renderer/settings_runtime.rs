@@ -1,0 +1,1919 @@
+//! Live runtime application of versioned player settings onto Bevy windowing,
+//! camera color grading, shadows/AA/CAS/anisotropy/fog/water/LOD, gamepad input & rumble,
+//! frame-rate pacing, auto-save, UI scale, performance telemetry, and subtitle/urgent captions.
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use bevy::{
+    camera::Viewport,
+    core_pipeline::tonemapping::Tonemapping,
+    diagnostic::{
+        DiagnosticsStore, FrameTimeDiagnosticsPlugin, SystemInformationDiagnosticsPlugin,
+    },
+    image::{ImageFilterMode, ImageSampler, ImageSamplerDescriptor},
+    input::gamepad::{
+        AxisSettings, ButtonSettings, Gamepad, GamepadButton, GamepadRumbleIntensity,
+        GamepadRumbleRequest, GamepadSettings,
+    },
+    light::{DirectionalLightShadowMap, ShadowFilteringMethod},
+    picking::Pickable,
+    prelude::*,
+    render::{
+        render_resource::TextureDimension,
+        render_resource::TextureUsages,
+        view::{ColorGrading, Msaa},
+    },
+    ui::UiScale,
+    window::{
+        Monitor, MonitorSelection, PresentMode, PrimaryMonitor, PrimaryWindow, VideoMode,
+        VideoModeSelection, Window, WindowMode, WindowPosition,
+    },
+};
+use bevy_anti_alias::{
+    contrast_adaptive_sharpening::ContrastAdaptiveSharpening,
+    fxaa::Fxaa,
+    smaa::{Smaa, SmaaPreset},
+};
+
+#[cfg(feature = "vfx-hanabi")]
+use crate::production_voxel_renderer::Fvr07ProductionHanabiVfxEmitter;
+#[cfg(feature = "gpu-runtime")]
+use crate::{
+    player_settings::SubtitlesMode,
+    production_conversation_lineage_ui::ProductionConversationLineageUiState,
+};
+use crate::{
+    player_settings::{
+        auto_detect_graphics_preset, transform_color_rgb, AnisotropicLevel, AntiAliasingMode,
+        AspectRatioMode, BindableGamepadButton, BindableKey, ColorblindScope,
+        ControllerPromptStyle, ControllerScheme, DisplayMode, DisplaySettings, FpsLimit,
+        GameAction, GamepadAction, GraphicsPreset, PerformanceOverlayMode, PlayerSettings,
+        QualityLevel, QualityLevelWithOff, ShadowQuality, TonemappingMode, VSyncMode,
+    },
+    production_voxel_renderer::{
+        island::TerrainSun,
+        menu, sanctuary_ink,
+        terrain_shaders::{IslandTerrainMaterial, IslandWaterMaterial},
+        Fvr03ProductionVoxelCamera, Fvr07ProductionGpuVfxMarker,
+        LiveBrainPresentationFrameResource, ProductionVoxelPresentationSet,
+    },
+    Fvr05ProductionUxStateResource, GameAppShellError, ProductionFrontendProfileId,
+    ProductionVoxelLaunchSummary,
+};
+
+const DISPLAY_REVERT_TIMEOUT_SECS: f32 = 15.0;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ActiveInputKind {
+    #[default]
+    KeyboardMouse,
+    Gamepad,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PendingDisplayRevert {
+    pub previous: DisplaySettings,
+    pub remaining_secs: f32,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct DetectedMonitorInfo {
+    pub entity: Entity,
+    pub name: String,
+    pub is_primary: bool,
+    pub physical_position: IVec2,
+    pub physical_size: UVec2,
+    pub native_refresh_hz: Option<u32>,
+    pub video_modes: Vec<(u32, u32, u32)>,
+    pub raw_video_modes: Vec<VideoMode>,
+}
+
+#[derive(Resource, Default, Clone)]
+pub(crate) struct GamepadWorldInput {
+    pub pan: Vec2,
+    pub zoom_delta: f32,
+    pub just_pressed: Vec<GamepadAction>,
+}
+
+impl GamepadWorldInput {
+    pub(crate) fn consumed_action(&self, action: GamepadAction) -> bool {
+        self.just_pressed.contains(&action)
+    }
+}
+
+#[derive(Resource, Clone)]
+pub(crate) struct GraphicsQualityRuntime {
+    pub draw_distance_scale: f32,
+    pub foliage_density_ratio: f32,
+    pub contact_shadows_enabled: bool,
+    pub effects_quality: QualityLevelWithOff,
+    pub ao_strength: f32,
+    pub water_quality: QualityLevel,
+}
+
+impl Default for GraphicsQualityRuntime {
+    fn default() -> Self {
+        Self {
+            draw_distance_scale: 1.0,
+            foliage_density_ratio: 0.75,
+            contact_shadows_enabled: true,
+            effects_quality: QualityLevelWithOff::High,
+            ao_strength: 1.0,
+            water_quality: QualityLevel::High,
+        }
+    }
+}
+
+#[derive(Resource, Clone)]
+pub(crate) struct PlayerSettingsState {
+    pub path: PathBuf,
+    pub applied: PlayerSettings,
+    pub draft: PlayerSettings,
+    pub hardware_preset: GraphicsPreset,
+    pub default_profile: ProductionFrontendProfileId,
+    pub launch_profile: ProductionFrontendProfileId,
+    pub recovery_notice: Option<String>,
+    pub status_notice: Option<String>,
+    pub pending_display_revert: Option<PendingDisplayRevert>,
+    pub restart_required_pending: bool,
+    pub active_input: ActiveInputKind,
+    pub detected_vendor_style: ControllerPromptStyle,
+    pub monitors: Vec<DetectedMonitorInfo>,
+    pub detected_monitors_validated: bool,
+    pub dirty_display_apply: bool,
+    pub dirty_graphics_apply: bool,
+    pub auto_save_elapsed_secs: f32,
+    pub record_performance: bool,
+    pub dry_run: bool,
+    pub adapter_name: Option<String>,
+    pub backend_api: Option<String>,
+    pub test_rumble_requested: bool,
+}
+
+impl PlayerSettingsState {
+    pub(crate) fn from_summary(summary: &ProductionVoxelLaunchSummary) -> Self {
+        let hardware_preset = auto_detect_graphics_preset(
+            summary.diagnostics.adapter_name.as_deref(),
+            summary.diagnostics.adapter_type.as_deref(),
+        );
+        let applied = summary.player_settings.clone();
+        Self {
+            path: summary.player_settings_path.clone(),
+            draft: applied.clone(),
+            applied,
+            hardware_preset,
+            default_profile: summary.profile_id,
+            launch_profile: summary.profile_id,
+            recovery_notice: summary.player_settings_recovery_notice.clone(),
+            status_notice: None,
+            pending_display_revert: None,
+            restart_required_pending: false,
+            active_input: ActiveInputKind::KeyboardMouse,
+            detected_vendor_style: ControllerPromptStyle::Xbox,
+            monitors: Vec::new(),
+            detected_monitors_validated: false,
+            dirty_display_apply: true,
+            dirty_graphics_apply: true,
+            auto_save_elapsed_secs: 0.0,
+            record_performance: summary.record_performance,
+            dry_run: summary.dry_run,
+            adapter_name: summary.diagnostics.adapter_name.clone(),
+            backend_api: summary.diagnostics.backend_api.clone(),
+            test_rumble_requested: false,
+        }
+    }
+
+    pub(crate) fn live_preview(&self) -> &PlayerSettings {
+        &self.draft
+    }
+
+    pub(crate) fn effective_prompt_style(&self) -> ControllerPromptStyle {
+        match self.draft.controller.button_prompts {
+            ControllerPromptStyle::AutoDetect => self.detected_vendor_style,
+            explicit => explicit,
+        }
+    }
+
+    pub(crate) fn is_dirty(&self) -> bool {
+        self.draft != self.applied
+    }
+
+    pub(crate) fn has_pending_display_hardware_change(&self) -> bool {
+        self.draft.display.display_mode != self.applied.display.display_mode
+            || self.draft.display.monitor_name != self.applied.display.monitor_name
+            || self.draft.display.resolution != self.applied.display.resolution
+            || self.draft.display.refresh_rate_hz != self.applied.display.refresh_rate_hz
+    }
+
+    /// Commits `draft` into `applied`. If display mode, monitor, resolution, or refresh rate changed
+    /// on a live window, starts a 15-second confirmation timer and returns `Ok(true)` while keeping
+    /// the previous display settings on disk until confirmed.
+    pub(crate) fn apply_draft(&mut self) -> Result<bool, GameAppShellError> {
+        self.draft.sanitize();
+        let display_hw_changed = self.has_pending_display_hardware_change();
+        let prev_display = self.applied.display.clone();
+        self.restart_required_pending =
+            self.draft.graphics.world_scale_profile != self.launch_profile;
+        self.applied = self.draft.clone();
+        self.dirty_display_apply = true;
+        self.dirty_graphics_apply = true;
+
+        if display_hw_changed && !self.dry_run {
+            self.pending_display_revert = Some(PendingDisplayRevert {
+                previous: prev_display.clone(),
+                remaining_secs: DISPLAY_REVERT_TIMEOUT_SECS,
+            });
+            let mut safe_disk_copy = self.applied.clone();
+            safe_disk_copy.display = prev_display;
+            safe_disk_copy.save_atomic(&self.path)?;
+            self.status_notice = Some("Confirm display changes within 15 seconds".to_string());
+            Ok(true)
+        } else {
+            self.pending_display_revert = None;
+            self.applied.save_atomic(&self.path)?;
+            self.status_notice = Some(if self.restart_required_pending {
+                "Settings saved (World Scale Profile takes effect on next launch)".to_string()
+            } else {
+                "Settings saved".to_string()
+            });
+            Ok(false)
+        }
+    }
+
+    pub(crate) fn confirm_display_changes(&mut self) -> Result<(), GameAppShellError> {
+        self.pending_display_revert = None;
+        self.applied.save_atomic(&self.path)?;
+        self.status_notice = Some("Display changes confirmed and saved".to_string());
+        Ok(())
+    }
+
+    pub(crate) fn revert_display_changes(&mut self) {
+        if let Some(pending) = self.pending_display_revert.take() {
+            self.applied.display = pending.previous.clone();
+            self.draft.display = pending.previous;
+            self.dirty_display_apply = true;
+            let _ = self.applied.save_atomic(&self.path);
+            self.status_notice = Some("Reverted unconfirmed display changes".to_string());
+        }
+    }
+
+    pub(crate) fn discard_draft(&mut self) {
+        self.draft = self.applied.clone();
+        self.dirty_display_apply = true;
+        self.dirty_graphics_apply = true;
+        self.status_notice = Some("Discarded unapplied changes".to_string());
+    }
+
+    pub(crate) fn action_pressed(
+        &self,
+        keyboard: &ButtonInput<KeyCode>,
+        action: GameAction,
+    ) -> bool {
+        let slot = self.draft.kbm.slot_for(action);
+        [slot.primary, slot.secondary]
+            .into_iter()
+            .flatten()
+            .any(|key| keyboard.pressed(bindable_to_keycode(key)))
+    }
+
+    pub(crate) fn action_just_pressed(
+        &self,
+        keyboard: &ButtonInput<KeyCode>,
+        action: GameAction,
+    ) -> bool {
+        let slot = self.draft.kbm.slot_for(action);
+        [slot.primary, slot.secondary]
+            .into_iter()
+            .flatten()
+            .any(|key| keyboard.just_pressed(bindable_to_keycode(key)))
+    }
+
+    pub(crate) fn first_key_label(&self, action: GameAction) -> &'static str {
+        let slot = self.draft.kbm.slot_for(action);
+        slot.primary
+            .or(slot.secondary)
+            .map_or("Unbound", BindableKey::label)
+    }
+
+    pub(crate) fn gamepad_just_pressed(&self, gamepad: &Gamepad, action: GamepadAction) -> bool {
+        self.draft
+            .controller
+            .button_for(action)
+            .is_some_and(|btn| gamepad.just_pressed(bindable_to_gamepad_button(btn)))
+    }
+
+    pub(crate) fn selected_monitor(&self) -> Option<&DetectedMonitorInfo> {
+        let saved = self.applied.display.monitor_name.as_deref();
+        saved
+            .and_then(|name| self.monitors.iter().find(|m| m.name == name))
+            .or_else(|| self.monitors.iter().find(|m| m.is_primary))
+            .or_else(|| self.monitors.first())
+    }
+}
+
+pub(crate) fn is_action_pressed(
+    settings: Option<&PlayerSettingsState>,
+    keyboard: &ButtonInput<KeyCode>,
+    action: GameAction,
+) -> bool {
+    if let Some(settings) = settings {
+        settings.action_pressed(keyboard, action)
+    } else {
+        let slot = action.default_slot();
+        [slot.primary, slot.secondary]
+            .into_iter()
+            .flatten()
+            .any(|key| keyboard.pressed(bindable_to_keycode(key)))
+    }
+}
+
+pub(crate) fn is_action_just_pressed(
+    settings: Option<&PlayerSettingsState>,
+    keyboard: &ButtonInput<KeyCode>,
+    action: GameAction,
+) -> bool {
+    if let Some(settings) = settings {
+        settings.action_just_pressed(keyboard, action)
+    } else {
+        let slot = action.default_slot();
+        [slot.primary, slot.secondary]
+            .into_iter()
+            .flatten()
+            .any(|key| keyboard.just_pressed(bindable_to_keycode(key)))
+    }
+}
+
+pub(crate) fn bindable_to_keycode(key: BindableKey) -> KeyCode {
+    match key {
+        BindableKey::KeyA => KeyCode::KeyA,
+        BindableKey::KeyB => KeyCode::KeyB,
+        BindableKey::KeyC => KeyCode::KeyC,
+        BindableKey::KeyD => KeyCode::KeyD,
+        BindableKey::KeyE => KeyCode::KeyE,
+        BindableKey::KeyF => KeyCode::KeyF,
+        BindableKey::KeyG => KeyCode::KeyG,
+        BindableKey::KeyH => KeyCode::KeyH,
+        BindableKey::KeyI => KeyCode::KeyI,
+        BindableKey::KeyJ => KeyCode::KeyJ,
+        BindableKey::KeyK => KeyCode::KeyK,
+        BindableKey::KeyL => KeyCode::KeyL,
+        BindableKey::KeyM => KeyCode::KeyM,
+        BindableKey::KeyN => KeyCode::KeyN,
+        BindableKey::KeyO => KeyCode::KeyO,
+        BindableKey::KeyP => KeyCode::KeyP,
+        BindableKey::KeyQ => KeyCode::KeyQ,
+        BindableKey::KeyR => KeyCode::KeyR,
+        BindableKey::KeyS => KeyCode::KeyS,
+        BindableKey::KeyT => KeyCode::KeyT,
+        BindableKey::KeyU => KeyCode::KeyU,
+        BindableKey::KeyV => KeyCode::KeyV,
+        BindableKey::KeyW => KeyCode::KeyW,
+        BindableKey::KeyX => KeyCode::KeyX,
+        BindableKey::KeyY => KeyCode::KeyY,
+        BindableKey::KeyZ => KeyCode::KeyZ,
+        BindableKey::Digit0 => KeyCode::Digit0,
+        BindableKey::Digit1 => KeyCode::Digit1,
+        BindableKey::Digit2 => KeyCode::Digit2,
+        BindableKey::Digit3 => KeyCode::Digit3,
+        BindableKey::Digit4 => KeyCode::Digit4,
+        BindableKey::Digit5 => KeyCode::Digit5,
+        BindableKey::Digit6 => KeyCode::Digit6,
+        BindableKey::Digit7 => KeyCode::Digit7,
+        BindableKey::Digit8 => KeyCode::Digit8,
+        BindableKey::Digit9 => KeyCode::Digit9,
+        BindableKey::ArrowUp => KeyCode::ArrowUp,
+        BindableKey::ArrowDown => KeyCode::ArrowDown,
+        BindableKey::ArrowLeft => KeyCode::ArrowLeft,
+        BindableKey::ArrowRight => KeyCode::ArrowRight,
+        BindableKey::Space => KeyCode::Space,
+        BindableKey::Enter => KeyCode::Enter,
+        BindableKey::NumpadEnter => KeyCode::NumpadEnter,
+        BindableKey::Tab => KeyCode::Tab,
+        BindableKey::Home => KeyCode::Home,
+        BindableKey::End => KeyCode::End,
+        BindableKey::PageUp => KeyCode::PageUp,
+        BindableKey::PageDown => KeyCode::PageDown,
+        BindableKey::Insert => KeyCode::Insert,
+        BindableKey::BracketLeft => KeyCode::BracketLeft,
+        BindableKey::BracketRight => KeyCode::BracketRight,
+        BindableKey::Comma => KeyCode::Comma,
+        BindableKey::Period => KeyCode::Period,
+        BindableKey::Slash => KeyCode::Slash,
+        BindableKey::Semicolon => KeyCode::Semicolon,
+        BindableKey::Minus => KeyCode::Minus,
+        BindableKey::Equal => KeyCode::Equal,
+        BindableKey::F1 => KeyCode::F1,
+        BindableKey::F2 => KeyCode::F2,
+        BindableKey::F3 => KeyCode::F3,
+        BindableKey::F4 => KeyCode::F4,
+        BindableKey::F5 => KeyCode::F5,
+        BindableKey::F6 => KeyCode::F6,
+        BindableKey::F7 => KeyCode::F7,
+        BindableKey::F8 => KeyCode::F8,
+        BindableKey::F9 => KeyCode::F9,
+        BindableKey::F10 => KeyCode::F10,
+        BindableKey::F11 => KeyCode::F11,
+        BindableKey::F12 => KeyCode::F12,
+    }
+}
+
+pub(crate) fn keycode_to_bindable(code: KeyCode) -> Option<BindableKey> {
+    Some(match code {
+        KeyCode::KeyA => BindableKey::KeyA,
+        KeyCode::KeyB => BindableKey::KeyB,
+        KeyCode::KeyC => BindableKey::KeyC,
+        KeyCode::KeyD => BindableKey::KeyD,
+        KeyCode::KeyE => BindableKey::KeyE,
+        KeyCode::KeyF => BindableKey::KeyF,
+        KeyCode::KeyG => BindableKey::KeyG,
+        KeyCode::KeyH => BindableKey::KeyH,
+        KeyCode::KeyI => BindableKey::KeyI,
+        KeyCode::KeyJ => BindableKey::KeyJ,
+        KeyCode::KeyK => BindableKey::KeyK,
+        KeyCode::KeyL => BindableKey::KeyL,
+        KeyCode::KeyM => BindableKey::KeyM,
+        KeyCode::KeyN => BindableKey::KeyN,
+        KeyCode::KeyO => BindableKey::KeyO,
+        KeyCode::KeyP => BindableKey::KeyP,
+        KeyCode::KeyQ => BindableKey::KeyQ,
+        KeyCode::KeyR => BindableKey::KeyR,
+        KeyCode::KeyS => BindableKey::KeyS,
+        KeyCode::KeyT => BindableKey::KeyT,
+        KeyCode::KeyU => BindableKey::KeyU,
+        KeyCode::KeyV => BindableKey::KeyV,
+        KeyCode::KeyW => BindableKey::KeyW,
+        KeyCode::KeyX => BindableKey::KeyX,
+        KeyCode::KeyY => BindableKey::KeyY,
+        KeyCode::KeyZ => BindableKey::KeyZ,
+        KeyCode::Digit0 => BindableKey::Digit0,
+        KeyCode::Digit1 => BindableKey::Digit1,
+        KeyCode::Digit2 => BindableKey::Digit2,
+        KeyCode::Digit3 => BindableKey::Digit3,
+        KeyCode::Digit4 => BindableKey::Digit4,
+        KeyCode::Digit5 => BindableKey::Digit5,
+        KeyCode::Digit6 => BindableKey::Digit6,
+        KeyCode::Digit7 => BindableKey::Digit7,
+        KeyCode::Digit8 => BindableKey::Digit8,
+        KeyCode::Digit9 => BindableKey::Digit9,
+        KeyCode::ArrowUp => BindableKey::ArrowUp,
+        KeyCode::ArrowDown => BindableKey::ArrowDown,
+        KeyCode::ArrowLeft => BindableKey::ArrowLeft,
+        KeyCode::ArrowRight => BindableKey::ArrowRight,
+        KeyCode::Space => BindableKey::Space,
+        KeyCode::Enter => BindableKey::Enter,
+        KeyCode::NumpadEnter => BindableKey::NumpadEnter,
+        KeyCode::Tab => BindableKey::Tab,
+        KeyCode::Home => BindableKey::Home,
+        KeyCode::End => BindableKey::End,
+        KeyCode::PageUp => BindableKey::PageUp,
+        KeyCode::PageDown => BindableKey::PageDown,
+        KeyCode::Insert => BindableKey::Insert,
+        KeyCode::BracketLeft => BindableKey::BracketLeft,
+        KeyCode::BracketRight => BindableKey::BracketRight,
+        KeyCode::Comma => BindableKey::Comma,
+        KeyCode::Period => BindableKey::Period,
+        KeyCode::Slash => BindableKey::Slash,
+        KeyCode::Semicolon => BindableKey::Semicolon,
+        KeyCode::Minus => BindableKey::Minus,
+        KeyCode::Equal => BindableKey::Equal,
+        KeyCode::F1 => BindableKey::F1,
+        KeyCode::F2 => BindableKey::F2,
+        KeyCode::F3 => BindableKey::F3,
+        KeyCode::F4 => BindableKey::F4,
+        KeyCode::F5 => BindableKey::F5,
+        KeyCode::F6 => BindableKey::F6,
+        KeyCode::F7 => BindableKey::F7,
+        KeyCode::F8 => BindableKey::F8,
+        KeyCode::F9 => BindableKey::F9,
+        KeyCode::F10 => BindableKey::F10,
+        KeyCode::F11 => BindableKey::F11,
+        KeyCode::F12 => BindableKey::F12,
+        _ => return None,
+    })
+}
+
+pub(crate) fn bindable_to_gamepad_button(btn: BindableGamepadButton) -> GamepadButton {
+    match btn {
+        BindableGamepadButton::South => GamepadButton::South,
+        BindableGamepadButton::East => GamepadButton::East,
+        BindableGamepadButton::West => GamepadButton::West,
+        BindableGamepadButton::North => GamepadButton::North,
+        BindableGamepadButton::LeftBumper => GamepadButton::LeftTrigger,
+        BindableGamepadButton::RightBumper => GamepadButton::RightTrigger,
+        BindableGamepadButton::LeftTrigger2 => GamepadButton::LeftTrigger2,
+        BindableGamepadButton::RightTrigger2 => GamepadButton::RightTrigger2,
+        BindableGamepadButton::LeftThumb => GamepadButton::LeftThumb,
+        BindableGamepadButton::RightThumb => GamepadButton::RightThumb,
+        BindableGamepadButton::Select => GamepadButton::Select,
+        BindableGamepadButton::Start => GamepadButton::Start,
+        BindableGamepadButton::DPadUp => GamepadButton::DPadUp,
+        BindableGamepadButton::DPadDown => GamepadButton::DPadDown,
+        BindableGamepadButton::DPadLeft => GamepadButton::DPadLeft,
+        BindableGamepadButton::DPadRight => GamepadButton::DPadRight,
+    }
+}
+
+pub(crate) fn gamepad_button_to_bindable(btn: GamepadButton) -> Option<BindableGamepadButton> {
+    Some(match btn {
+        GamepadButton::South => BindableGamepadButton::South,
+        GamepadButton::East => BindableGamepadButton::East,
+        GamepadButton::West => BindableGamepadButton::West,
+        GamepadButton::North => BindableGamepadButton::North,
+        GamepadButton::LeftTrigger => BindableGamepadButton::LeftBumper,
+        GamepadButton::RightTrigger => BindableGamepadButton::RightBumper,
+        GamepadButton::LeftTrigger2 => BindableGamepadButton::LeftTrigger2,
+        GamepadButton::RightTrigger2 => BindableGamepadButton::RightTrigger2,
+        GamepadButton::LeftThumb => BindableGamepadButton::LeftThumb,
+        GamepadButton::RightThumb => BindableGamepadButton::RightThumb,
+        GamepadButton::Select => BindableGamepadButton::Select,
+        GamepadButton::Start => BindableGamepadButton::Start,
+        GamepadButton::DPadUp => BindableGamepadButton::DPadUp,
+        GamepadButton::DPadDown => BindableGamepadButton::DPadDown,
+        GamepadButton::DPadLeft => BindableGamepadButton::DPadLeft,
+        GamepadButton::DPadRight => BindableGamepadButton::DPadRight,
+        _ => return None,
+    })
+}
+
+pub(crate) fn safe_ui_scale_for_viewport(logical_size: Vec2, requested_percent: u8) -> f32 {
+    if logical_size.x < 640.0 || logical_size.y < 480.0 {
+        return 1.0;
+    }
+    (f32::from(requested_percent.clamp(75, 150)) / 100.0).clamp(0.75, 1.50)
+}
+
+pub(crate) fn install(app: &mut App, summary: &ProductionVoxelLaunchSummary) {
+    app.insert_resource(PlayerSettingsState::from_summary(summary))
+        .init_resource::<GraphicsQualityRuntime>()
+        .init_resource::<GamepadWorldInput>()
+        .add_systems(Startup, spawn_settings_overlays)
+        .add_systems(
+            Update,
+            (
+                sync_detected_monitors,
+                tick_display_revert_timer,
+                apply_display_settings,
+                apply_graphics_settings,
+                sync_gamepad_settings_and_input,
+                tick_auto_save,
+                sync_interface_and_accessibility_overlays,
+            )
+                .chain()
+                .in_set(ProductionVoxelPresentationSet::RootReaders),
+        )
+        .add_systems(Last, pace_frame_rate);
+}
+
+#[derive(Component)]
+struct VignetteOverlay;
+#[derive(Component)]
+struct PerfOverlayRoot;
+#[derive(Component)]
+struct PerfOverlayText;
+#[derive(Component)]
+struct SubtitleBannerRoot;
+#[derive(Component)]
+struct SubtitleBannerText;
+#[derive(Component)]
+struct UrgentCaptionRoot;
+#[derive(Component)]
+struct UrgentCaptionText;
+
+fn spawn_settings_overlays(mut commands: Commands) {
+    // 1. Soft presentation vignette frame (border ring, completely non-interactive)
+    commands.spawn((
+        Name::new("A-Life Settings Vignette"),
+        VignetteOverlay,
+        Visibility::Hidden,
+        Pickable::IGNORE,
+        GlobalZIndex(20),
+        Node {
+            position_type: PositionType::Absolute,
+            left: Val::Px(0.0),
+            right: Val::Px(0.0),
+            top: Val::Px(0.0),
+            bottom: Val::Px(0.0),
+            border: UiRect::all(Val::Px(28.0)),
+            ..default()
+        },
+        BorderColor::all(Color::srgba(0.03, 0.04, 0.04, 0.36)),
+        BackgroundColor(Color::NONE),
+    ));
+
+    // 2. Performance telemetry overlay
+    commands
+        .spawn((
+            Name::new("A-Life Performance Overlay"),
+            PerfOverlayRoot,
+            Visibility::Hidden,
+            Pickable::IGNORE,
+            GlobalZIndex(92),
+            Node {
+                position_type: PositionType::Absolute,
+                top: Val::Px(12.0),
+                right: Val::Px(12.0),
+                padding: UiRect::axes(Val::Px(10.0), Val::Px(6.0)),
+                border: UiRect::all(Val::Px(1.5)),
+                border_radius: BorderRadius::all(Val::Px(8.0)),
+                ..default()
+            },
+            BackgroundColor(Color::srgba(0.07, 0.10, 0.09, 0.84)),
+            BorderColor::all(sanctuary_ink::JADE),
+        ))
+        .with_children(|parent| {
+            parent.spawn((
+                PerfOverlayText,
+                Text::new(""),
+                TextFont::from_font_size(12.0),
+                TextColor(sanctuary_ink::PORCELAIN),
+                Pickable::IGNORE,
+            ));
+        });
+
+    // 3. Dialogue Subtitle Banner
+    commands
+        .spawn((
+            Name::new("A-Life Dialogue Subtitle Banner"),
+            SubtitleBannerRoot,
+            Visibility::Hidden,
+            Pickable::IGNORE,
+            GlobalZIndex(85),
+            Node {
+                position_type: PositionType::Absolute,
+                bottom: Val::Px(94.0),
+                left: Val::Percent(18.0),
+                right: Val::Percent(18.0),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                padding: UiRect::axes(Val::Px(14.0), Val::Px(8.0)),
+                border: UiRect::all(Val::Px(1.5)),
+                border_radius: BorderRadius::all(Val::Px(10.0)),
+                ..default()
+            },
+            BackgroundColor(Color::srgba(0.06, 0.09, 0.08, 0.60)),
+            BorderColor::all(Color::srgba(0.75, 0.72, 0.62, 0.45)),
+        ))
+        .with_children(|parent| {
+            parent.spawn((
+                SubtitleBannerText,
+                Text::new(""),
+                TextFont::from_font_size(15.0),
+                TextColor(sanctuary_ink::PORCELAIN),
+                Pickable::IGNORE,
+            ));
+        });
+
+    // 4. Accessibility Off-Screen Urgent Need Caption Pill
+    commands
+        .spawn((
+            Name::new("A-Life Urgent Need Caption"),
+            UrgentCaptionRoot,
+            Visibility::Hidden,
+            Pickable::IGNORE,
+            GlobalZIndex(86),
+            Node {
+                position_type: PositionType::Absolute,
+                top: Val::Px(58.0),
+                left: Val::Percent(30.0),
+                right: Val::Percent(30.0),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                padding: UiRect::axes(Val::Px(12.0), Val::Px(5.0)),
+                border: UiRect::all(Val::Px(2.0)),
+                border_radius: BorderRadius::all(Val::Px(99.0)),
+                ..default()
+            },
+            BackgroundColor(Color::srgba(0.24, 0.09, 0.08, 0.90)),
+            BorderColor::all(Color::srgb(0.86, 0.34, 0.28)),
+        ))
+        .with_children(|parent| {
+            parent.spawn((
+                UrgentCaptionText,
+                Text::new(""),
+                TextFont::from_font_size(13.0),
+                TextColor(Color::srgb(0.99, 0.93, 0.88)),
+                Pickable::IGNORE,
+            ));
+        });
+}
+
+fn sync_detected_monitors(
+    mut settings: ResMut<PlayerSettingsState>,
+    monitors: Query<(Entity, &Monitor, Option<&PrimaryMonitor>)>,
+) {
+    let mut detected: Vec<DetectedMonitorInfo> = monitors
+        .iter()
+        .enumerate()
+        .map(|(idx, (entity, monitor, primary))| {
+            let name = monitor
+                .name
+                .clone()
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or_else(|| format!("Display {}", idx + 1));
+            let native_refresh_hz = monitor
+                .refresh_rate_millihertz
+                .map(|mhz| (mhz + 500) / 1000);
+            let mut video_modes: Vec<(u32, u32, u32)> = monitor
+                .video_modes
+                .iter()
+                .map(|m| {
+                    (
+                        m.physical_size.x,
+                        m.physical_size.y,
+                        (m.refresh_rate_millihertz + 500) / 1000,
+                    )
+                })
+                .collect();
+            video_modes.sort_unstable();
+            video_modes.dedup();
+            DetectedMonitorInfo {
+                entity,
+                name,
+                is_primary: primary.is_some(),
+                physical_position: monitor.physical_position,
+                physical_size: monitor.physical_size(),
+                native_refresh_hz,
+                video_modes,
+                raw_video_modes: monitor.video_modes.clone(),
+            }
+        })
+        .collect();
+    detected.sort_by_key(|m| (!m.is_primary, m.physical_position.x, m.name.clone()));
+
+    let same_list = settings.monitors.len() == detected.len()
+        && settings
+            .monitors
+            .iter()
+            .zip(detected.iter())
+            .all(|(a, b)| a.entity == b.entity && a.physical_size == b.physical_size);
+    if !same_list {
+        settings.monitors = detected;
+    }
+
+    if !settings.detected_monitors_validated && !settings.monitors.is_empty() {
+        settings.detected_monitors_validated = true;
+        let summary: Vec<crate::player_settings::MonitorModeSummary> = settings
+            .monitors
+            .iter()
+            .map(|m| {
+                (
+                    m.name.clone(),
+                    (m.physical_size.x, m.physical_size.y),
+                    m.video_modes.clone(),
+                )
+            })
+            .collect();
+        if let Some(notice) = settings.applied.validate_against_monitors(&summary) {
+            settings.draft.display = settings.applied.display.clone();
+            settings.dirty_display_apply = true;
+            if settings.recovery_notice.is_none() {
+                settings.recovery_notice = Some(notice);
+            }
+        }
+    }
+}
+
+fn tick_display_revert_timer(time: Res<Time>, mut settings: ResMut<PlayerSettingsState>) {
+    let timed_out = if let Some(pending) = settings.pending_display_revert.as_mut() {
+        pending.remaining_secs = (pending.remaining_secs - time.delta_secs()).max(0.0);
+        pending.remaining_secs <= 0.0
+    } else {
+        false
+    };
+    if timed_out {
+        settings.revert_display_changes();
+    }
+}
+
+fn apply_display_settings(
+    mut settings: ResMut<PlayerSettingsState>,
+    mut windows: Query<&mut Window, With<PrimaryWindow>>,
+    mut cameras: Query<(&mut Camera, &mut ColorGrading), With<Fvr03ProductionVoxelCamera>>,
+    #[cfg(feature = "gpu-runtime")] schedule: Option<
+        Res<crate::bevy_shell::ProductionGpuBrainTickScheduleResource>,
+    >,
+) {
+    let display = settings.applied.display.clone();
+    let max_speed = {
+        #[cfg(feature = "gpu-runtime")]
+        {
+            schedule
+                .as_deref()
+                .is_some_and(|s| s.run_mode() == crate::ProductionRunMode::MaxSpeed)
+        }
+        #[cfg(not(feature = "gpu-runtime"))]
+        {
+            false
+        }
+    };
+
+    let target_present_mode = if settings.record_performance || max_speed {
+        PresentMode::AutoNoVsync
+    } else {
+        match display.vsync {
+            VSyncMode::Off => PresentMode::AutoNoVsync,
+            VSyncMode::On | VSyncMode::HalfRate => PresentMode::Fifo,
+            VSyncMode::Adaptive => PresentMode::AutoVsync,
+        }
+    };
+
+    let selected_monitor = settings.selected_monitor().cloned();
+    let monitor_sel = selected_monitor
+        .as_ref()
+        .map_or(MonitorSelection::Primary, |m| {
+            MonitorSelection::Entity(m.entity)
+        });
+    let video_mode_sel = selected_monitor
+        .as_ref()
+        .and_then(|m| {
+            m.raw_video_modes.iter().find(|mode| {
+                let hz = (mode.refresh_rate_millihertz + 500) / 1000;
+                mode.physical_size.x == display.resolution.0
+                    && mode.physical_size.y == display.resolution.1
+                    && display.refresh_rate_hz.is_none_or(|req| req == hz)
+            })
+        })
+        .copied()
+        .map_or(VideoModeSelection::Current, VideoModeSelection::Specific);
+
+    let desired_mode = match display.display_mode {
+        DisplayMode::ExclusiveFullscreen => WindowMode::Fullscreen(monitor_sel, video_mode_sel),
+        DisplayMode::BorderlessWindowed => WindowMode::BorderlessFullscreen(monitor_sel),
+        DisplayMode::Windowed => WindowMode::Windowed,
+    };
+
+    if settings.dirty_display_apply || !settings.dry_run {
+        for mut window in &mut windows {
+            if window.present_mode != target_present_mode {
+                window.present_mode = target_present_mode;
+            }
+            if settings.dirty_display_apply && !settings.dry_run {
+                if window.mode != desired_mode {
+                    window.mode = desired_mode;
+                }
+                if display.display_mode == DisplayMode::Windowed {
+                    let cur_w = window.physical_width();
+                    let cur_h = window.physical_height();
+                    if cur_w != display.resolution.0 || cur_h != display.resolution.1 {
+                        window
+                            .resolution
+                            .set_physical_resolution(display.resolution.0, display.resolution.1);
+                    }
+                    if let Some(mon) = selected_monitor.as_ref() {
+                        let cx = mon.physical_position.x
+                            + ((mon.physical_size.x as i32 - display.resolution.0 as i32) / 2)
+                                .max(0);
+                        let cy = mon.physical_position.y
+                            + ((mon.physical_size.y as i32 - display.resolution.1 as i32) / 2)
+                                .max(0);
+                        window.position = WindowPosition::At(IVec2::new(cx, cy));
+                    }
+                }
+            }
+        }
+        settings.dirty_display_apply = false;
+    }
+
+    // Aspect ratio viewport (requires applied.display.aspect_ratio) + Live brightness/colorblind ColorGrading
+    let win_phys = windows
+        .iter()
+        .next()
+        .map(|w| w.physical_size())
+        .unwrap_or(UVec2::new(1280, 720));
+    let desired_viewport = compute_aspect_viewport(win_phys, display.aspect_ratio);
+
+    let live = settings.live_preview().clone();
+    let norm_brightness = (f32::from(live.display.brightness_percent.min(100)) - 50.0) / 50.0;
+    let exposure = (norm_brightness * 0.75).clamp(-0.75, 0.75);
+    let mid_gamma = (1.0 - norm_brightness * 0.22).clamp(0.75, 1.35);
+
+    let (hue_shift, tint_shift, post_sat) = if live.accessibility.colorblind_scope
+        == ColorblindScope::WorldAndUi
+        && live.accessibility.colorblind_mode != crate::player_settings::ColorblindMode::Off
+    {
+        let amt = f32::from(live.accessibility.colorblind_intensity_percent.min(100)) / 100.0;
+        let sample = transform_color_rgb([1.0, 0.5, 0.2], live.accessibility.colorblind_mode, amt);
+        let hue = ((sample[2] - sample[0]) * 0.38).clamp(-0.45, 0.45);
+        let tint = ((sample[1] - 0.5) * 0.25).clamp(-0.3, 0.3);
+        (hue, tint, 1.0 + amt * 0.12)
+    } else {
+        (0.0, 0.0, 1.0)
+    };
+
+    for (mut camera, mut grading) in &mut cameras {
+        let same_vp = match (&camera.viewport, &desired_viewport) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                a.physical_position == b.physical_position && a.physical_size == b.physical_size
+            }
+            _ => false,
+        };
+        if !same_vp {
+            camera.viewport = desired_viewport.clone();
+        }
+        if (grading.global.exposure - exposure).abs() > 1e-4
+            || (grading.midtones.gamma - mid_gamma).abs() > 1e-4
+            || (grading.global.hue - hue_shift).abs() > 1e-4
+            || (grading.global.tint - tint_shift).abs() > 1e-4
+            || (grading.global.post_saturation - post_sat).abs() > 1e-4
+        {
+            grading.global.exposure = exposure;
+            grading.midtones.gamma = mid_gamma;
+            grading.global.hue = hue_shift;
+            grading.global.tint = tint_shift;
+            grading.global.post_saturation = post_sat;
+        }
+    }
+}
+
+fn compute_aspect_viewport(window_size: UVec2, mode: AspectRatioMode) -> Option<Viewport> {
+    let target_ratio = mode.ratio()?;
+    if window_size.x == 0 || window_size.y == 0 {
+        return None;
+    }
+    let w = window_size.x as f32;
+    let h = window_size.y as f32;
+    let actual = w / h;
+    if (actual - target_ratio).abs() < 0.015 {
+        return None;
+    }
+    let (vp_w, vp_h) = if actual > target_ratio {
+        ((h * target_ratio).round().max(1.0) as u32, window_size.y)
+    } else {
+        (window_size.x, (w / target_ratio).round().max(1.0) as u32)
+    };
+    let pos_x = (window_size.x.saturating_sub(vp_w)) / 2;
+    let pos_y = (window_size.y.saturating_sub(vp_h)) / 2;
+    Some(Viewport {
+        physical_position: UVec2::new(pos_x, pos_y),
+        physical_size: UVec2::new(vp_w, vp_h),
+        depth: 0.0..1.0,
+    })
+}
+
+fn pace_frame_rate(
+    settings: Res<PlayerSettingsState>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    menu: Option<Res<menu::MenuState>>,
+    #[cfg(feature = "gpu-runtime")] schedule: Option<
+        Res<crate::bevy_shell::ProductionGpuBrainTickScheduleResource>,
+    >,
+    mut last_frame: Local<Option<Instant>>,
+) {
+    if settings.dry_run || settings.record_performance {
+        *last_frame = Some(Instant::now());
+        return;
+    }
+    #[cfg(feature = "gpu-runtime")]
+    if schedule
+        .as_deref()
+        .is_some_and(|s| s.run_mode() == crate::ProductionRunMode::MaxSpeed)
+    {
+        *last_frame = Some(Instant::now());
+        return;
+    }
+
+    let focused = windows.iter().next().is_none_or(|w| w.focused);
+    let menu_open = menu.as_deref().is_some_and(menu::is_open);
+    let display = &settings.live_preview().display;
+
+    let gameplay_cap = match display.gameplay_fps_limit {
+        FpsLimit::Unlimited => None,
+        FpsLimit::Fixed(fps) => Some(u32::from(fps.max(15))),
+    };
+    let mut cap = if !focused {
+        display.background_fps_limit.as_fps()
+    } else if menu_open {
+        match display.menu_fps_limit {
+            crate::player_settings::MenuFpsLimit::Fps30 => Some(30),
+            crate::player_settings::MenuFpsLimit::Fps60 => Some(60),
+            crate::player_settings::MenuFpsLimit::MatchGameplay => gameplay_cap,
+        }
+    } else {
+        gameplay_cap
+    };
+
+    if settings.applied.display.vsync == VSyncMode::HalfRate {
+        let native_hz = settings
+            .selected_monitor()
+            .and_then(|m| m.native_refresh_hz)
+            .unwrap_or(60)
+            .max(30);
+        let half = (native_hz / 2).max(15);
+        cap = Some(cap.map_or(half, |existing| existing.min(half)));
+    }
+
+    let now = Instant::now();
+    if let (Some(fps), Some(prev)) = (cap, *last_frame) {
+        let target_dt = Duration::from_secs_f64(1.0 / f64::from(fps));
+        let elapsed = now.saturating_duration_since(prev);
+        if elapsed < target_dt {
+            let sleep_dur = (target_dt - elapsed).min(Duration::from_millis(120));
+            std::thread::sleep(sleep_dur);
+        }
+    }
+    *last_frame = Some(Instant::now());
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    clippy::type_complexity,
+    reason = "Bevy injects independent ECS queries and graphics resources."
+)]
+fn apply_graphics_settings(
+    mut commands: Commands,
+    mut settings: ResMut<PlayerSettingsState>,
+    mut gfx_runtime: ResMut<GraphicsQualityRuntime>,
+    mut ux: Option<ResMut<Fvr05ProductionUxStateResource>>,
+    mut shadow_map: Option<ResMut<DirectionalLightShadowMap>>,
+    mut suns: Query<&mut TerrainSun>,
+    mut images: Option<ResMut<Assets<Image>>>,
+    mut terrain_materials: Option<ResMut<Assets<IslandTerrainMaterial>>>,
+    mut water_materials: Option<ResMut<Assets<IslandWaterMaterial>>>,
+    mut cameras: Query<
+        (
+            Entity,
+            &mut Fxaa,
+            &mut Tonemapping,
+            &mut DistanceFog,
+            &mut ShadowFilteringMethod,
+            &mut ContrastAdaptiveSharpening,
+            Option<&Msaa>,
+            Option<&Smaa>,
+        ),
+        With<Fvr03ProductionVoxelCamera>,
+    >,
+    mut gpu_vfx: Query<&mut Visibility, With<Fvr07ProductionGpuVfxMarker>>,
+    #[cfg(feature = "vfx-hanabi")] mut hanabi_vfx: Query<
+        &mut Visibility,
+        (
+            With<Fvr07ProductionHanabiVfxEmitter>,
+            Without<Fvr07ProductionGpuVfxMarker>,
+        ),
+    >,
+) {
+    let applied_gfx = settings.applied.graphics.clone();
+    let sharpening_percent = settings.live_preview().graphics.sharpening_percent;
+    let vignette_enabled = settings.live_preview().graphics.vignette;
+
+    // Live CAS sharpening
+    let cas_enabled = sharpening_percent > 0 && !settings.dry_run;
+    let cas_strength = (f32::from(sharpening_percent.min(100)) / 100.0) * 0.75;
+
+    let desired_msaa = match applied_gfx.anti_aliasing {
+        AntiAliasingMode::Msaa4x => Msaa::Sample4,
+        _ => Msaa::Off,
+    };
+    let desired_fxaa_enabled = applied_gfx.anti_aliasing == AntiAliasingMode::Fxaa;
+    let desired_smaa = match applied_gfx.anti_aliasing {
+        AntiAliasingMode::SmaaLow => Some(SmaaPreset::Low),
+        AntiAliasingMode::SmaaMedium => Some(SmaaPreset::Medium),
+        AntiAliasingMode::SmaaHigh => Some(SmaaPreset::High),
+        _ => Option::None,
+    };
+    let desired_tonemapping = match applied_gfx.tonemapping {
+        TonemappingMode::TonyMcMapface => Tonemapping::TonyMcMapface,
+        TonemappingMode::AcesFitted => Tonemapping::AcesFitted,
+        TonemappingMode::AgX => Tonemapping::AgX,
+        TonemappingMode::Reinhard => Tonemapping::Reinhard,
+        TonemappingMode::None => Tonemapping::None,
+    };
+    let (fog_alpha, fog_start, fog_end) = match applied_gfx.atmospheric_fog {
+        QualityLevelWithOff::Off => (0.0_f32, 420.0_f32, 600.0_f32),
+        QualityLevelWithOff::Low => (0.28, 120.0, 290.0),
+        QualityLevelWithOff::Medium => (0.56, 85.0, 235.0),
+        QualityLevelWithOff::High => (0.76, 65.0, 200.0),
+    };
+    let desired_filter = match applied_gfx.shadow_quality {
+        ShadowQuality::Off | ShadowQuality::Low => ShadowFilteringMethod::Hardware2x2,
+        ShadowQuality::Medium | ShadowQuality::High => ShadowFilteringMethod::Gaussian,
+        ShadowQuality::Ultra => ShadowFilteringMethod::Temporal,
+    };
+
+    for (
+        entity,
+        mut fxaa,
+        mut tonemapping,
+        mut fog,
+        mut shadow_filter,
+        mut cas,
+        cur_msaa,
+        cur_smaa,
+    ) in &mut cameras
+    {
+        if (cas.enabled != cas_enabled) || (cas.sharpening_strength - cas_strength).abs() > 1e-4 {
+            cas.enabled = cas_enabled;
+            cas.sharpening_strength = cas_strength;
+        }
+        if settings.dirty_graphics_apply {
+            if fxaa.enabled != desired_fxaa_enabled {
+                fxaa.enabled = desired_fxaa_enabled;
+            }
+            if *tonemapping != desired_tonemapping {
+                *tonemapping = desired_tonemapping;
+            }
+            if *shadow_filter != desired_filter {
+                *shadow_filter = desired_filter;
+            }
+            if fog.color.alpha() != fog_alpha {
+                fog.color = fog.color.with_alpha(fog_alpha);
+                fog.falloff = FogFalloff::Linear {
+                    start: fog_start,
+                    end: fog_end,
+                };
+            }
+            if cur_msaa != Some(&desired_msaa) {
+                commands.entity(entity).insert(desired_msaa);
+            }
+            match (desired_smaa, cur_smaa) {
+                (Some(preset), Some(existing)) if existing.preset == preset => {}
+                (Some(preset), _) => {
+                    commands.entity(entity).insert(Smaa { preset });
+                }
+                (Option::None, Some(_)) => {
+                    commands.entity(entity).remove::<Smaa>();
+                }
+                (Option::None, Option::None) => {}
+            }
+        }
+    }
+
+    if !settings.dirty_graphics_apply {
+        let _ = vignette_enabled;
+        return;
+    }
+    settings.dirty_graphics_apply = false;
+
+    // Shadows via DirectionalLightShadowMap + TerrainSun
+    let (map_size, shadows_enabled, cascades) = match applied_gfx.shadow_quality {
+        ShadowQuality::Off => (1024, false, 1),
+        ShadowQuality::Low => (1024, true, 1),
+        ShadowQuality::Medium => (1536, true, 2),
+        ShadowQuality::High => (2048, true, 3),
+        ShadowQuality::Ultra => (4096, true, 4),
+    };
+    if let Some(ref mut map) = shadow_map {
+        if map.size != map_size {
+            map.size = map_size;
+        }
+    }
+    for mut sun in &mut suns {
+        if sun.enabled() != shadows_enabled || sun.cascades() != cascades {
+            sun.set_shadow_config(shadows_enabled, cascades);
+        }
+    }
+
+    // Anisotropic filtering (strictly valid D2 non-render-target Linear textures > 1x1)
+    let target_clamp: u16 = match applied_gfx.anisotropic_filtering {
+        AnisotropicLevel::Trilinear => 1,
+        AnisotropicLevel::X2 => 2,
+        AnisotropicLevel::X4 => 4,
+        AnisotropicLevel::X8 => 8,
+        AnisotropicLevel::X16 => 16,
+    };
+    if let Some(ref mut imgs) = images {
+        for (_id, image) in imgs.iter_mut() {
+            if image.texture_descriptor.dimension != TextureDimension::D2
+                || image.width() <= 1
+                || image.height() <= 1
+                || image
+                    .texture_descriptor
+                    .usage
+                    .contains(TextureUsages::RENDER_ATTACHMENT)
+            {
+                continue;
+            }
+            let current_desc = match &image.sampler {
+                ImageSampler::Default => ImageSamplerDescriptor::linear(),
+                ImageSampler::Descriptor(d) => d.clone(),
+            };
+            if current_desc.mag_filter == ImageFilterMode::Linear
+                && current_desc.min_filter == ImageFilterMode::Linear
+                && current_desc.mipmap_filter == ImageFilterMode::Linear
+                && current_desc.anisotropy_clamp != target_clamp
+            {
+                let mut next = current_desc;
+                next.anisotropy_clamp = target_clamp;
+                image.sampler = ImageSampler::Descriptor(next);
+            }
+        }
+    }
+
+    // Shader quality params
+    let ao_strength = match applied_gfx.ambient_occlusion {
+        QualityLevelWithOff::Off => 0.0,
+        QualityLevelWithOff::Low => 0.35,
+        QualityLevelWithOff::Medium => 0.65,
+        QualityLevelWithOff::High => 1.0,
+    };
+    if let Some(ref mut mats) = terrain_materials {
+        let val = 0.82 * ao_strength;
+        for (_id, mat) in mats.iter_mut() {
+            mat.extension.params.detail_params.y = val;
+        }
+    }
+    let (wave_mul, ripple_mul, foam_mul) = match applied_gfx.water_shader_quality {
+        QualityLevel::Low => (0.45, 0.25, 0.35),
+        QualityLevel::Medium => (0.75, 0.60, 0.65),
+        QualityLevel::High => (1.0, 1.0, 1.0),
+        QualityLevel::Ultra => (1.20, 1.25, 1.15),
+    };
+    if let Some(ref mut mats) = water_materials {
+        for (_id, mat) in mats.iter_mut() {
+            mat.extension.params.wave_params.y = 0.22 * wave_mul;
+            mat.extension.params.wave_params.z = 0.85 * ripple_mul;
+            mat.extension.params.foam_color.w = 0.72 * foam_mul;
+        }
+    }
+
+    // Runtime quality budgets read by island/groundlight/effects
+    gfx_runtime.draw_distance_scale = match applied_gfx.view_distance {
+        QualityLevel::Low => 0.62,
+        QualityLevel::Medium => 0.82,
+        QualityLevel::High => 1.0,
+        QualityLevel::Ultra => 1.35,
+    };
+    gfx_runtime.foliage_density_ratio = match applied_gfx.foliage_density {
+        ShadowQuality::Off => 0.0,
+        ShadowQuality::Low => 0.25,
+        ShadowQuality::Medium => 0.50,
+        ShadowQuality::High => 0.75,
+        ShadowQuality::Ultra => 1.0,
+    };
+    gfx_runtime.contact_shadows_enabled = applied_gfx.soft_contact_shadows;
+    gfx_runtime.effects_quality = applied_gfx.effects_quality;
+    gfx_runtime.ao_strength = ao_strength;
+    gfx_runtime.water_quality = applied_gfx.water_shader_quality;
+
+    // VFX marker/emitter visibility
+    let show_markers = applied_gfx.effects_quality != QualityLevelWithOff::Off;
+    for mut vis in &mut gpu_vfx {
+        vis.set_if_neq(if show_markers {
+            Visibility::Visible
+        } else {
+            Visibility::Hidden
+        });
+    }
+    #[cfg(feature = "vfx-hanabi")]
+    {
+        let show_hanabi = matches!(
+            applied_gfx.effects_quality,
+            QualityLevelWithOff::Medium | QualityLevelWithOff::High
+        );
+        for mut vis in &mut hanabi_vfx {
+            vis.set_if_neq(if show_hanabi {
+                Visibility::Visible
+            } else {
+                Visibility::Hidden
+            });
+        }
+    }
+
+    // Sync legacy UX config resource cleanly
+    if let Some(ref mut ux) = ux {
+        let mut changed = false;
+        if ux.settings.preferred_profile_for_next_launch != applied_gfx.world_scale_profile {
+            ux.settings.preferred_profile_for_next_launch = applied_gfx.world_scale_profile;
+            changed = true;
+        }
+        let wanted_cam = settings
+            .live_preview()
+            .gameplay
+            .default_camera_mode
+            .runtime_label();
+        if ux.settings.camera_mode != wanted_cam {
+            ux.settings.camera_mode = wanted_cam.to_string();
+            changed = true;
+        }
+        if ux.settings.pause_on_focus_loss != settings.live_preview().gameplay.pause_on_focus_loss {
+            ux.settings.pause_on_focus_loss = settings.live_preview().gameplay.pause_on_focus_loss;
+            changed = true;
+        }
+        if changed && !settings.dry_run {
+            ux.persist_ui_settings();
+        }
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Bevy injects independent ECS gamepad, UI, and input resources."
+)]
+fn sync_gamepad_settings_and_input(
+    mut settings: ResMut<PlayerSettingsState>,
+    mut world_input: ResMut<GamepadWorldInput>,
+    keyboard: Res<ButtonInput<KeyCode>>,
+    mouse: Res<ButtonInput<MouseButton>>,
+    menu: Option<Res<menu::MenuState>>,
+    #[cfg(feature = "gpu-runtime")] conversation: Option<Res<ProductionConversationLineageUiState>>,
+    mut gamepads: Query<(Entity, &Gamepad, &mut GamepadSettings)>,
+    mut rumble_writer: MessageWriter<GamepadRumbleRequest>,
+) {
+    world_input.pan = Vec2::ZERO;
+    world_input.zoom_delta = 0.0;
+    world_input.just_pressed.clear();
+
+    if keyboard.get_just_pressed().next().is_some() || mouse.get_just_pressed().next().is_some() {
+        settings.active_input = ActiveInputKind::KeyboardMouse;
+    }
+
+    let ctrl = settings.live_preview().controller.clone();
+    let left_inner = (f32::from(ctrl.left_deadzone_inner.min(40)) / 100.0).clamp(0.0, 0.45);
+    let left_outer = (f32::from(ctrl.left_deadzone_outer.clamp(70, 100)) / 100.0).clamp(0.55, 1.0);
+    let right_inner = (f32::from(ctrl.right_deadzone_inner.min(40)) / 100.0).clamp(0.0, 0.45);
+    let right_outer =
+        (f32::from(ctrl.right_deadzone_outer.clamp(70, 100)) / 100.0).clamp(0.55, 1.0);
+    let trig_press = (f32::from(ctrl.trigger_deadzone.min(50)) / 100.0).clamp(0.02, 0.85);
+    let trig_release = (trig_press - 0.02).max(0.01);
+
+    #[cfg(feature = "gpu-runtime")]
+    let conv_blocked = conversation
+        .as_deref()
+        .is_some_and(|c| c.captures_menu_input());
+    #[cfg(not(feature = "gpu-runtime"))]
+    let conv_blocked = false;
+    let ui_blocked = menu.as_deref().is_some_and(menu::captures_input_state) || conv_blocked;
+
+    let mut triggered_rumble = false;
+    let trigger_test = std::mem::take(&mut settings.test_rumble_requested);
+
+    for (entity, pad, mut pad_settings) in &mut gamepads {
+        if let Some(vid) = pad.vendor_id() {
+            settings.detected_vendor_style = match vid {
+                0x054C => ControllerPromptStyle::PlayStation,
+                0x057E => ControllerPromptStyle::NintendoSwitch,
+                0x045E | 0x0E6F | 0x24C6 | 0x2DC8 => ControllerPromptStyle::Xbox,
+                _ => ControllerPromptStyle::Generic,
+            };
+        }
+
+        if let Ok(axis) = AxisSettings::new(-left_outer, -left_inner, left_inner, left_outer, 0.01)
+        {
+            for ax in [
+                bevy::input::gamepad::GamepadAxis::LeftStickX,
+                bevy::input::gamepad::GamepadAxis::LeftStickY,
+            ] {
+                if pad_settings.axis_settings.get(&ax) != Some(&axis) {
+                    pad_settings.axis_settings.insert(ax, axis.clone());
+                }
+            }
+        }
+        if let Ok(axis) =
+            AxisSettings::new(-right_outer, -right_inner, right_inner, right_outer, 0.01)
+        {
+            for ax in [
+                bevy::input::gamepad::GamepadAxis::RightStickX,
+                bevy::input::gamepad::GamepadAxis::RightStickY,
+            ] {
+                if pad_settings.axis_settings.get(&ax) != Some(&axis) {
+                    pad_settings.axis_settings.insert(ax, axis.clone());
+                }
+            }
+        }
+        if let Ok(btn) = ButtonSettings::new(trig_press, trig_release) {
+            for b in [GamepadButton::LeftTrigger2, GamepadButton::RightTrigger2] {
+                if pad_settings.button_settings.get(&b) != Some(&btn) {
+                    pad_settings.button_settings.insert(b, btn.clone());
+                }
+            }
+        }
+
+        let ls = pad.left_stick();
+        let rs = pad.right_stick();
+        let pad_active = ls.length_squared() > 0.04
+            || rs.length_squared() > 0.04
+            || GamepadAction::ALL
+                .into_iter()
+                .filter_map(|a| ctrl.button_for(a))
+                .any(|b| pad.just_pressed(bindable_to_gamepad_button(b)));
+        if pad_active {
+            settings.active_input = ActiveInputKind::Gamepad;
+        }
+
+        if trigger_test && ctrl.vibration_enabled {
+            let strength = f32::from(ctrl.vibration_intensity.min(100)) / 100.0;
+            rumble_writer.write(GamepadRumbleRequest::Add {
+                gamepad: entity,
+                duration: Duration::from_millis(240),
+                intensity: GamepadRumbleIntensity {
+                    strong_motor: (strength * 0.7).clamp(0.0, 1.0),
+                    weak_motor: (strength * 0.85).clamp(0.0, 1.0),
+                },
+            });
+            triggered_rumble = true;
+        }
+
+        if ui_blocked {
+            continue;
+        }
+
+        let pan_raw = if ctrl.control_scheme == ControllerScheme::Southpaw {
+            rs
+        } else {
+            ls
+        };
+        let zoom_raw = if ctrl.control_scheme == ControllerScheme::Southpaw {
+            ls.y
+        } else {
+            rs.y
+        };
+        let (p_in, p_out) = if ctrl.control_scheme == ControllerScheme::Southpaw {
+            (right_inner, right_outer)
+        } else {
+            (left_inner, left_outer)
+        };
+        let (z_in, z_out) = if ctrl.control_scheme == ControllerScheme::Southpaw {
+            (left_inner, left_outer)
+        } else {
+            (right_inner, right_outer)
+        };
+
+        let sens_x = f32::from(ctrl.stick_sensitivity_x) / 100.0;
+        let sens_y = f32::from(ctrl.stick_sensitivity_y) / 100.0;
+        let sign_x = if ctrl.invert_stick_x { -1.0 } else { 1.0 };
+        let sign_y = if ctrl.invert_stick_y { -1.0 } else { 1.0 };
+        let sign_zoom = if ctrl.invert_zoom { -1.0 } else { 1.0 };
+
+        world_input.pan.x +=
+            ctrl.response_curve.shape_axis(pan_raw.x, p_in, p_out) * sens_x * sign_x;
+        world_input.pan.y +=
+            ctrl.response_curve.shape_axis(pan_raw.y, p_in, p_out) * sens_y * sign_y;
+        world_input.zoom_delta +=
+            ctrl.response_curve.shape_axis(zoom_raw, z_in, z_out) * sens_y * sign_zoom;
+
+        for action in [
+            GamepadAction::PlayPause,
+            GamepadAction::NextCreature,
+            GamepadAction::PrevCreature,
+            GamepadAction::UrgentCreature,
+            GamepadAction::FollowToggle,
+            GamepadAction::ResetView,
+            GamepadAction::QuickPet,
+        ] {
+            if ctrl
+                .button_for(action)
+                .is_some_and(|b| pad.just_pressed(bindable_to_gamepad_button(b)))
+                && !world_input.just_pressed.contains(&action)
+            {
+                world_input.just_pressed.push(action);
+                if ctrl.vibration_enabled && matches!(action, GamepadAction::QuickPet) {
+                    let strength = f32::from(ctrl.vibration_intensity.min(100)) / 100.0;
+                    rumble_writer.write(GamepadRumbleRequest::Add {
+                        gamepad: entity,
+                        duration: Duration::from_millis(90),
+                        intensity: GamepadRumbleIntensity::weak_motor(strength * 0.45),
+                    });
+                }
+            }
+        }
+    }
+
+    if trigger_test && !triggered_rumble {
+        settings.status_notice = Some(if ctrl.vibration_enabled {
+            "No gamepad connected to test vibration".to_string()
+        } else {
+            "Enable Vibration first to test haptics".to_string()
+        });
+    }
+}
+
+fn tick_auto_save(
+    time: Res<Time>,
+    mut settings: ResMut<PlayerSettingsState>,
+    mut menu: Option<ResMut<menu::MenuState>>,
+    ux: Option<Res<Fvr05ProductionUxStateResource>>,
+) {
+    if settings.dry_run {
+        return;
+    }
+    let Some(interval) = settings
+        .live_preview()
+        .gameplay
+        .auto_save
+        .interval_seconds()
+    else {
+        settings.auto_save_elapsed_secs = 0.0;
+        return;
+    };
+    let paused = ux.as_deref().is_some_and(|u| u.settings.paused);
+    let menu_open = menu.as_deref().is_some_and(menu::is_open);
+    if paused || menu_open {
+        return;
+    }
+    settings.auto_save_elapsed_secs += time.delta_secs();
+    if settings.auto_save_elapsed_secs >= interval {
+        settings.auto_save_elapsed_secs = 0.0;
+        if let Some(ref mut menu) = menu {
+            if menu.pending.is_none() {
+                menu.pending = Some(menu::Action::Save);
+            }
+        }
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    clippy::type_complexity,
+    reason = "Bevy injects independent ECS HUD overlay queries."
+)]
+fn sync_interface_and_accessibility_overlays(
+    settings: Res<PlayerSettingsState>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    diagnostics: Option<Res<DiagnosticsStore>>,
+    frame: Option<Res<LiveBrainPresentationFrameResource>>,
+    #[cfg(feature = "gpu-runtime")] conversation: Option<Res<ProductionConversationLineageUiState>>,
+    menu: Option<Res<menu::MenuState>>,
+    mut ui_scale: Option<ResMut<UiScale>>,
+    mut vignette: Query<&mut Visibility, With<VignetteOverlay>>,
+    mut perf: Query<
+        (&mut Node, &mut Visibility),
+        (With<PerfOverlayRoot>, Without<VignetteOverlay>),
+    >,
+    mut perf_text: Query<
+        &mut Text,
+        (
+            With<PerfOverlayText>,
+            Without<SubtitleBannerText>,
+            Without<UrgentCaptionText>,
+        ),
+    >,
+    mut subtitle_root: Query<
+        (
+            &mut Node,
+            &mut BackgroundColor,
+            &mut BorderColor,
+            &mut Visibility,
+        ),
+        (
+            With<SubtitleBannerRoot>,
+            Without<PerfOverlayRoot>,
+            Without<VignetteOverlay>,
+        ),
+    >,
+    mut subtitle_text: Query<
+        (&mut Text, &mut TextFont, &mut TextColor),
+        (
+            With<SubtitleBannerText>,
+            Without<PerfOverlayText>,
+            Without<UrgentCaptionText>,
+        ),
+    >,
+    mut urgent_root: Query<
+        (&mut Node, &mut Visibility),
+        (
+            With<UrgentCaptionRoot>,
+            Without<PerfOverlayRoot>,
+            Without<SubtitleBannerRoot>,
+            Without<VignetteOverlay>,
+        ),
+    >,
+    mut urgent_text: Query<
+        &mut Text,
+        (
+            With<UrgentCaptionText>,
+            Without<PerfOverlayText>,
+            Without<SubtitleBannerText>,
+        ),
+    >,
+) {
+    let live = settings.live_preview();
+    let logical_size = windows
+        .iter()
+        .next()
+        .map(|w| Vec2::new(w.width(), w.height()))
+        .unwrap_or(Vec2::new(1280.0, 720.0));
+    if let Some(ref mut scale) = ui_scale {
+        let wanted = safe_ui_scale_for_viewport(logical_size, live.interface.ui_scale_percent);
+        if (scale.0 - wanted).abs() > 1e-4 {
+            scale.0 = wanted;
+        }
+    }
+
+    let menu_open = menu.as_deref().is_some_and(menu::is_open);
+
+    // Vignette
+    let vig_vis = if live.graphics.vignette {
+        Visibility::Visible
+    } else {
+        Visibility::Hidden
+    };
+    for mut vis in &mut vignette {
+        vis.set_if_neq(vig_vis);
+    }
+
+    // Safe area margin offset
+    let margin = ((100.0 - f32::from(live.display.safe_area_percent.clamp(85, 100))) * 0.5) * 0.01;
+    let pad_x = (logical_size.x * margin).clamp(8.0, 96.0);
+    let pad_y = (logical_size.y * margin).clamp(8.0, 64.0);
+
+    // Performance Overlay
+    let perf_mode = live.interface.performance_overlay;
+    let show_perf = perf_mode != PerformanceOverlayMode::Off;
+    for (mut node, mut vis) in &mut perf {
+        vis.set_if_neq(if show_perf {
+            Visibility::Visible
+        } else {
+            Visibility::Hidden
+        });
+        let (left, right, top, bottom) = match live.interface.overlay_position {
+            crate::player_settings::OverlayCorner::TopLeft => {
+                (Val::Px(pad_x), Val::Auto, Val::Px(pad_y), Val::Auto)
+            }
+            crate::player_settings::OverlayCorner::TopRight => {
+                (Val::Auto, Val::Px(pad_x), Val::Px(pad_y), Val::Auto)
+            }
+            crate::player_settings::OverlayCorner::BottomLeft => {
+                (Val::Px(pad_x), Val::Auto, Val::Auto, Val::Px(pad_y))
+            }
+            crate::player_settings::OverlayCorner::BottomRight => {
+                (Val::Auto, Val::Px(pad_x), Val::Auto, Val::Px(pad_y))
+            }
+        };
+        node.left = left;
+        node.right = right;
+        node.top = top;
+        node.bottom = bottom;
+    }
+    if show_perf {
+        let fps = diagnostics
+            .as_deref()
+            .and_then(|d| d.get(&FrameTimeDiagnosticsPlugin::FPS))
+            .and_then(|d| d.smoothed())
+            .unwrap_or(0.0);
+        let frame_ms = diagnostics
+            .as_deref()
+            .and_then(|d| d.get(&FrameTimeDiagnosticsPlugin::FRAME_TIME))
+            .and_then(|d| d.smoothed())
+            .unwrap_or(0.0);
+        let text_str = match perf_mode {
+            PerformanceOverlayMode::Off => String::new(),
+            PerformanceOverlayMode::FpsOnly => format!("{fps:.0} FPS"),
+            PerformanceOverlayMode::Detailed => {
+                let cpu = diagnostics
+                    .as_deref()
+                    .and_then(|d| d.get(&SystemInformationDiagnosticsPlugin::PROCESS_CPU_USAGE))
+                    .and_then(|d| d.smoothed())
+                    .unwrap_or(0.0);
+                let mem = diagnostics
+                    .as_deref()
+                    .and_then(|d| d.get(&SystemInformationDiagnosticsPlugin::PROCESS_MEM_USAGE))
+                    .and_then(|d| d.smoothed())
+                    .unwrap_or(0.0);
+                let tick = frame
+                    .as_deref()
+                    .map_or(0, |f| f.current.authoritative_world_tick.raw());
+                let gpu = settings.adapter_name.as_deref().unwrap_or("GPU");
+                format!(
+                    "{fps:.0} FPS | {frame_ms:.1} ms | CPU {cpu:.0}% | RAM {mem:.1}% | Tick {tick} | {gpu}"
+                )
+            }
+        };
+        for mut text in &mut perf_text {
+            if text.0 != text_str {
+                text.0 = text_str.clone();
+            }
+        }
+    }
+
+    // Dialogue Subtitles Banner
+    #[cfg(feature = "gpu-runtime")]
+    let subtitle_payload = if !menu_open && live.interface.subtitles_mode != SubtitlesMode::Off {
+        conversation
+            .as_deref()
+            .and_then(|conv| conv.active_subtitle_receipt())
+            .map(|(speaker, receipt)| {
+                let prefix = if live.interface.subtitle_speaker_names {
+                    let name = speaker
+                        .and_then(|id| {
+                            frame.as_deref().and_then(|f| {
+                                f.current
+                                    .organisms()
+                                    .find(|o| o.organism_id == id)
+                                    .map(|o| o.object.label.as_str())
+                            })
+                        })
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("Creature");
+                    format!("{name}: ")
+                } else {
+                    String::new()
+                };
+                match live.interface.subtitles_mode {
+                    SubtitlesMode::Off => String::new(),
+                    SubtitlesMode::SpeechOnly => format!("{prefix}{}", receipt.literal_text),
+                    SubtitlesMode::FullWithTranslation => {
+                        if receipt.rendered_text.trim().is_empty() {
+                            format!("{prefix}{}", receipt.literal_text)
+                        } else {
+                            format!(
+                                "{prefix}{} — \"{}\"",
+                                receipt.literal_text, receipt.rendered_text
+                            )
+                        }
+                    }
+                }
+            })
+            .filter(|s| !s.trim().is_empty())
+    } else {
+        Option::None
+    };
+    #[cfg(not(feature = "gpu-runtime"))]
+    let subtitle_payload: Option<String> = Option::None;
+
+    let bg_alpha = f32::from(live.interface.subtitle_bg_opacity_percent.min(100)) / 100.0;
+    let text_rgb = live.interface.subtitle_text_color.rgb();
+    let shifted_rgb = transform_color_rgb(
+        text_rgb,
+        live.accessibility.colorblind_mode,
+        f32::from(live.accessibility.colorblind_intensity_percent.min(100)) / 100.0,
+    );
+    let sub_color = if live.accessibility.high_contrast_mode {
+        Color::WHITE
+    } else {
+        Color::srgb(shifted_rgb[0], shifted_rgb[1], shifted_rgb[2])
+    };
+    let sub_bg = if live.accessibility.high_contrast_mode {
+        Color::srgba(0.0, 0.0, 0.0, bg_alpha.max(0.85))
+    } else {
+        Color::srgba(0.05, 0.08, 0.07, bg_alpha)
+    };
+    let sub_font_size =
+        live.interface.subtitle_text_size.font_px() * live.accessibility.ui_text_size.scale();
+
+    for (mut node, mut bg, mut border, mut vis) in &mut subtitle_root {
+        vis.set_if_neq(if subtitle_payload.is_some() {
+            Visibility::Visible
+        } else {
+            Visibility::Hidden
+        });
+        node.bottom = Val::Px((pad_y + 82.0).max(86.0));
+        bg.0 = sub_bg;
+        *border = if live.accessibility.high_contrast_mode {
+            BorderColor::all(Color::WHITE)
+        } else {
+            BorderColor::all(Color::srgba(0.75, 0.72, 0.62, 0.45))
+        };
+    }
+    if let Some(msg) = subtitle_payload {
+        for (mut text, mut font, mut color) in &mut subtitle_text {
+            if text.0 != msg {
+                text.0 = msg.clone();
+            }
+            font.font_size = sub_font_size;
+            color.0 = sub_color;
+        }
+    }
+
+    // Off-Screen Urgent Need Captions
+    let urgent_msg = if !menu_open && live.accessibility.urgent_need_captions {
+        frame.as_deref().and_then(|f| {
+            f.current.organisms().find_map(|row| {
+                if row.object.consumed || !row.lifecycle.is_alive() {
+                    return Option::None;
+                }
+                let h = &row.biochemistry.homeostasis;
+                let low_energy = 1.0 - row.biochemistry.body.energy;
+                let reason = if h.drives.hunger >= 0.65 {
+                    Some("food")
+                } else if h.hormones.sleep_pressure >= 0.65 || h.drives.fatigue >= 0.65 {
+                    Some("rest")
+                } else if h.drives.fear >= 0.65 {
+                    Some("comfort")
+                } else if low_energy >= 0.65 {
+                    Some("energy")
+                } else {
+                    Option::None
+                }?;
+                let name = if row.object.label.trim().is_empty() {
+                    format!("Creature #{}", row.organism_id.0)
+                } else {
+                    row.object.label.clone()
+                };
+                Some(format!(
+                    "! {name} needs {reason} (Press {})",
+                    settings.first_key_label(GameAction::UrgentCreature)
+                ))
+            })
+        })
+    } else {
+        Option::None
+    };
+
+    for (mut node, mut vis) in &mut urgent_root {
+        vis.set_if_neq(if urgent_msg.is_some() {
+            Visibility::Visible
+        } else {
+            Visibility::Hidden
+        });
+        node.top = Val::Px(pad_y + 46.0);
+    }
+    if let Some(msg) = urgent_msg {
+        for mut text in &mut urgent_text {
+            if text.0 != msg {
+                text.0 = msg.clone();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn test_state(dir: &std::path::Path) -> PlayerSettingsState {
+        let mut s = PlayerSettingsState {
+            path: dir.join("config/player_settings.json"),
+            applied: PlayerSettings::default(),
+            draft: PlayerSettings::default(),
+            hardware_preset: GraphicsPreset::High,
+            default_profile: ProductionFrontendProfileId::MinSpecComfort1080p,
+            launch_profile: ProductionFrontendProfileId::MinSpecComfort1080p,
+            recovery_notice: None,
+            status_notice: None,
+            pending_display_revert: None,
+            restart_required_pending: false,
+            active_input: ActiveInputKind::KeyboardMouse,
+            detected_vendor_style: ControllerPromptStyle::Xbox,
+            monitors: vec![],
+            detected_monitors_validated: false,
+            dirty_display_apply: false,
+            dirty_graphics_apply: false,
+            auto_save_elapsed_secs: 0.0,
+            record_performance: false,
+            dry_run: false,
+            adapter_name: None,
+            backend_api: None,
+            test_rumble_requested: false,
+        };
+        s.applied.display.resolution = (1920, 1080);
+        s.draft = s.applied.clone();
+        s
+    }
+
+    #[test]
+    fn dirty_state_apply_discard_and_15s_display_revert_behave_cleanly() {
+        let dir = std::env::temp_dir().join(format!("alife-settings-rt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut state = test_state(&dir);
+        assert!(!state.is_dirty());
+
+        // Live preview modification sets dirty state; discard restores applied cleanly.
+        state.draft.audio.master_volume = 35;
+        assert!(state.is_dirty());
+        state.discard_draft();
+        assert!(!state.is_dirty());
+        assert_eq!(state.draft.audio.master_volume, 100);
+
+        // Display hardware change initiates 15-second confirmation window and preserves previous resolution on disk.
+        state.draft.display.resolution = (2560, 1440);
+        assert!(state.has_pending_display_hardware_change());
+        let needs_confirm = state.apply_draft().unwrap();
+        assert!(needs_confirm);
+        assert!(state.pending_display_revert.is_some());
+        let (on_disk, _) = PlayerSettings::load_or_recover(
+            &state.path,
+            None,
+            None,
+            None,
+            ProductionFrontendProfileId::MinSpecComfort1080p,
+        );
+        assert_eq!(on_disk.display.resolution, (1920, 1080));
+
+        // Simulating timeout auto-reverts back to safe previous display settings.
+        state.revert_display_changes();
+        assert!(state.pending_display_revert.is_none());
+        assert_eq!(state.applied.display.resolution, (1920, 1080));
+        assert_eq!(state.draft.display.resolution, (1920, 1080));
+
+        // Confirming persists the new display resolution to disk.
+        state.draft.display.resolution = (2560, 1440);
+        assert!(state.apply_draft().unwrap());
+        state.confirm_display_changes().unwrap();
+        let (confirmed_disk, _) = PlayerSettings::load_or_recover(
+            &state.path,
+            None,
+            None,
+            None,
+            ProductionFrontendProfileId::MinSpecComfort1080p,
+        );
+        assert_eq!(confirmed_disk.display.resolution, (2560, 1440));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ui_scale_clamps_to_safe_unity_on_tiny_viewports() {
+        assert_eq!(
+            safe_ui_scale_for_viewport(Vec2::new(320.0, 240.0), 150),
+            1.0
+        );
+        assert_eq!(
+            safe_ui_scale_for_viewport(Vec2::new(640.0, 360.0), 140),
+            1.0
+        );
+        assert!((safe_ui_scale_for_viewport(Vec2::new(1280.0, 720.0), 125) - 1.25).abs() < 1e-5);
+    }
+}

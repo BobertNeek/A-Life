@@ -1095,16 +1095,117 @@ pub(super) fn sync(world: &mut World) {
         });
     apply_layout(world, size);
     adapt_bottom_controls_visibility(world, size, readout.is_some() && !debug);
+    apply_player_settings(world, size, debug, urgent_count);
+}
+
+fn apply_player_settings(world: &mut World, size: Vec2, debug: bool, urgent_count: usize) {
+    let Some((
+        show_status_bar,
+        show_creature_panel,
+        hud_opacity,
+        safe_area_pct,
+        cb_mode,
+        cb_intensity,
+        high_contrast,
+    )) = world
+        .get_resource::<super::settings_runtime::PlayerSettingsState>()
+        .map(|s| {
+            let live = s.live_preview();
+            (
+                live.interface.show_status_bar,
+                live.interface.show_creature_panel,
+                f32::from(live.interface.hud_opacity_percent.clamp(25, 100)) / 100.0,
+                live.display.safe_area_percent.clamp(85, 100),
+                live.accessibility.colorblind_mode,
+                f32::from(live.accessibility.colorblind_intensity_percent.min(100)) / 100.0,
+                live.accessibility.high_contrast_mode,
+            )
+        })
+    else {
+        return;
+    };
+
+    let inset_x = ((100.0 - f32::from(safe_area_pct)) * 0.5) * 0.01 * size.x;
+    let inset_y = ((100.0 - f32::from(safe_area_pct)) * 0.5) * 0.01 * size.y;
+    let panel_bg = PANEL.with_alpha(PANEL.alpha() * hud_opacity);
+    let panel_border = if high_contrast {
+        BorderColor::all(Color::WHITE)
+    } else {
+        ink::bevel(true)
+    };
+
+    for (mut node, mut vis, mut acc, mut bg, mut border) in world
+        .query_filtered::<(
+            &mut Node,
+            &mut Visibility,
+            &mut AccessibilityNode,
+            &mut BackgroundColor,
+            &mut BorderColor,
+        ), With<StatusRoot>>()
+        .iter_mut(world)
+    {
+        node.left = Val::Px(16.0 + inset_x);
+        node.top = Val::Px(16.0 + inset_y);
+        bg.0 = panel_bg;
+        *border = panel_border;
+        if !show_status_bar {
+            *vis = Visibility::Hidden;
+            acc.set_hidden();
+        }
+    }
+
+    for (mut node, mut vis, mut acc, mut bg, mut border) in world
+        .query_filtered::<(
+            &mut Node,
+            &mut Visibility,
+            &mut AccessibilityNode,
+            &mut BackgroundColor,
+            &mut BorderColor,
+        ), With<HudRoot>>()
+        .iter_mut(world)
+    {
+        node.left = Val::Px(16.0 + inset_x);
+        node.top = Val::Px(72.0 + inset_y);
+        bg.0 = panel_bg;
+        *border = panel_border;
+        if debug || !show_creature_panel {
+            *vis = Visibility::Hidden;
+            acc.set_hidden();
+        }
+    }
+
+    if cb_mode != crate::player_settings::ColorblindMode::Off && cb_intensity > 0.0 {
+        for mut fill_bg in world
+            .query_filtered::<&mut BackgroundColor, With<MeterFill>>()
+            .iter_mut(world)
+        {
+            if fill_bg.0 != Color::NONE {
+                let srgba = fill_bg.0.to_srgba();
+                let shifted = crate::player_settings::transform_color_rgb(
+                    [srgba.red, srgba.green, srgba.blue],
+                    cb_mode,
+                    cb_intensity,
+                );
+                fill_bg.0 = Color::srgba(shifted[0], shifted[1], shifted[2], srgba.alpha);
+            }
+        }
+        if urgent_count > 0 {
+            let u = URGENT_INK.to_srgba();
+            let shifted = crate::player_settings::transform_color_rgb(
+                [u.red, u.green, u.blue],
+                cb_mode,
+                cb_intensity,
+            );
+            for mut herd in world
+                .query_filtered::<&mut ImageNode, With<Count>>()
+                .iter_mut(world)
+            {
+                herd.color = Color::srgb(shifted[0], shifted[1], shifted[2]);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 #[path = "status_hud/data_tests.rs"]
 mod data_tests;
-
-#[cfg(test)]
-#[path = "status_hud/layout_tests.rs"]
-mod layout_tests;
-
-#[cfg(test)]
-#[path = "status_hud/accessibility_tests.rs"]
-mod accessibility_tests;

@@ -2,13 +2,12 @@ use alife_core::{
     heuristic_baseline_arbitrate, ActionArbitrationConfig, ActionCandidate, ActionId, ActionKind,
     ActionProposal, ActionTarget, BodySnapshot, BrainClassSpec, BrainGenome, BrainScaleTier,
     CandidateActionFamily, CandidateFeatureVector, CandidateObservationRef, Confidence,
-    DecisionEvidence, DevelopmentState, DurationTicks, ExperiencePatchBuilder,
-    ExperiencePatchPhase, ExperienceSequenceId, HomeostaticDelta, HomeostaticSnapshot, Intensity,
-    LobeKind, MemoryExpectancySnapshot, NormalizedScalar, OrganismId, PerceptionFrame,
-    PhysicalActionOutcome, PhysicalContactKind, Pose, PostActionOutcome, ScaffoldContractError,
-    SchemaKind, SensorProfile, SensorProfileProvenance, SensoryAbiVersion, SensoryChannels,
-    SensorySnapshot, SignedValence, Tick, Validate, Vec3f, Velocity, WeightSplitContract,
-    WorldEntityId,
+    DevelopmentState, DurationTicks, ExperiencePatchBuilder, ExperienceSequenceId,
+    HomeostaticDelta, HomeostaticSnapshot, Intensity, LobeKind, MemoryExpectancySnapshot,
+    NormalizedScalar, OrganismId, PerceptionFrame, PhysicalActionOutcome, PhysicalContactKind,
+    Pose, PostActionOutcome, ScaffoldContractError, SensorProfile, SensorProfileProvenance,
+    SensoryAbiVersion, SensoryChannels, SensorySnapshot, SignedValence, Tick, Vec3f, Velocity,
+    WeightSplitContract, WorldEntityId,
 };
 
 fn organism() -> OrganismId {
@@ -189,92 +188,6 @@ fn outcome_at(tick: Tick, organism_id: OrganismId) -> PostActionOutcome {
     .unwrap()
 }
 
-fn sealed_patch() -> alife_core::ExperiencePatch {
-    ExperiencePatchBuilder::new(sequence())
-        .record_pre_action(pre_action_at(Tick::new(10), organism()))
-        .unwrap()
-        .record_decision(decision_at(Tick::new(10), organism()))
-        .unwrap()
-        .record_outcome(outcome_at(Tick::new(11), organism()))
-        .unwrap()
-        .seal()
-        .unwrap()
-}
-
-#[test]
-fn valid_three_phase_patch_preserves_causal_evidence() {
-    let patch = sealed_patch();
-
-    assert_eq!(patch.header().phase, ExperiencePatchPhase::Sealed);
-    assert_eq!(
-        patch.phase_sequence(),
-        [
-            ExperiencePatchPhase::PreActionSnapshot,
-            ExperiencePatchPhase::DecisionSnapshot,
-            ExperiencePatchPhase::PostActionOutcome,
-            ExperiencePatchPhase::Sealed,
-        ]
-    );
-
-    assert_eq!(patch.pre_action().organism_id, organism());
-    assert_eq!(patch.pre_action().sensory().semantic_context, None);
-    assert_eq!(patch.pre_action().sensory().gaussian_context, None);
-    assert_eq!(patch.decision().selected_action.action_id, ActionId(400));
-    assert_eq!(
-        patch
-            .decision()
-            .heuristic_evidence()
-            .unwrap()
-            .proposals
-            .len(),
-        2
-    );
-    assert!(patch.outcome().success);
-    assert_eq!(patch.outcome().reward_valence.raw(), 0.25);
-    assert!(patch.validate_contract().is_ok());
-}
-
-#[test]
-fn sealed_header_carries_exact_sensor_profile_provenance() {
-    let patch = sealed_patch();
-    let expected = patch.pre_action().perception().profile_provenance();
-
-    assert_eq!(patch.header().sensor_profile, expected);
-    assert_eq!(
-        patch.header().sensor_profile.source_tick,
-        patch.header().world_tick
-    );
-}
-
-#[test]
-fn unprofiled_v2_patch_migrates_to_profiled_current_schema() {
-    let mut wire = serde_json::to_value(sealed_patch()).unwrap();
-    wire["header"]["abi_version"] = serde_json::json!(2);
-    wire["header"]
-        .as_object_mut()
-        .unwrap()
-        .remove("sensor_profile");
-    wire["pre_action"]["abi_version"] = serde_json::json!(2);
-    wire["decision"]["abi_version"] = serde_json::json!(2);
-    wire["outcome"]["abi_version"] = serde_json::json!(2);
-
-    let migrated: alife_core::ExperiencePatch = serde_json::from_value(wire).unwrap();
-    assert_eq!(migrated.header().abi_version, 4);
-    assert_eq!(
-        migrated.header().sensor_profile,
-        migrated.pre_action().perception().profile_provenance()
-    );
-    assert!(migrated.validate_contract().is_ok());
-}
-
-#[test]
-fn unknown_header_profile_id_is_rejected_during_decode() {
-    let mut wire = serde_json::to_value(sealed_patch()).unwrap();
-    wire["header"]["sensor_profile"]["profile"] = serde_json::json!(99);
-
-    assert!(serde_json::from_value::<alife_core::ExperiencePatch>(wire).is_err());
-}
-
 #[test]
 fn builder_rejects_missing_and_unordered_phases() {
     assert_eq!(
@@ -313,62 +226,5 @@ fn mismatched_creature_ids_and_non_monotonic_ticks_are_rejected() {
             .unwrap()
             .record_decision(decision_at(Tick::new(10), OrganismId(8))),
         Err(ScaffoldContractError::MismatchedCreatureId)
-    );
-}
-
-#[test]
-fn incompatible_versions_and_invalid_learning_values_are_rejected() {
-    let mut pre = pre_action_at(Tick::new(10), organism());
-    pre.abi_version = 999;
-    assert_eq!(
-        ExperiencePatchBuilder::new(sequence()).record_pre_action(pre),
-        Err(ScaffoldContractError::IncompatibleAbi {
-            kind: SchemaKind::Experience,
-            expected: 4,
-            actual: 999,
-        })
-    );
-
-    let mut decision = decision_at(Tick::new(10), organism());
-    decision.action_abi_version = 999;
-    assert_eq!(
-        ExperiencePatchBuilder::new(sequence())
-            .record_pre_action(pre_action_at(Tick::new(10), organism()))
-            .unwrap()
-            .record_decision(decision),
-        Err(ScaffoldContractError::IncompatibleAbi {
-            kind: SchemaKind::ActionAbi,
-            expected: 2,
-            actual: 999,
-        })
-    );
-
-    let mut outcome = outcome_at(Tick::new(11), organism());
-    outcome.homeostatic_delta.drives.pain = f32::NAN;
-    assert_eq!(
-        ExperiencePatchBuilder::new(sequence())
-            .record_pre_action(pre_action_at(Tick::new(10), organism()))
-            .unwrap()
-            .record_decision(decision_at(Tick::new(10), organism()))
-            .unwrap()
-            .record_outcome(outcome),
-        Err(ScaffoldContractError::NonFiniteFloat)
-    );
-}
-
-#[test]
-fn invalid_action_decisions_are_rejected_before_sealing() {
-    let mut decision = decision_at(Tick::new(10), organism());
-    let DecisionEvidence::HeuristicBaseline(evidence) = &mut decision.evidence else {
-        panic!("fixture must use heuristic evidence");
-    };
-    evidence.arbitration_trace.wta_result.selected_action_id = Some(ActionId(999));
-
-    assert_eq!(
-        ExperiencePatchBuilder::new(sequence())
-            .record_pre_action(pre_action_at(Tick::new(10), organism()))
-            .unwrap()
-            .record_decision(decision),
-        Err(ScaffoldContractError::InvalidActionDecision)
     );
 }

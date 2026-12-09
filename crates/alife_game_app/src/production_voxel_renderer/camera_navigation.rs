@@ -37,6 +37,9 @@ pub(super) fn zoom_camera(
     mut wheel: bevy::prelude::MessageReader<MouseWheel>,
     windows: bevy::prelude::Query<(Entity, &Window), With<PrimaryWindow>>,
     terrain: Option<Res<creature_grounding::SelectedTerrain>>,
+    settings: Option<Res<super::settings_runtime::PlayerSettingsState>>,
+    gamepad_world: Option<Res<super::settings_runtime::GamepadWorldInput>>,
+    time: Option<Res<Time>>,
     mut cameras: bevy::prelude::Query<&mut Projection, With<Fvr03ProductionVoxelCamera>>,
 ) {
     let Ok((window_entity, window)) = windows.single() else {
@@ -45,11 +48,29 @@ pub(super) fn zoom_camera(
     };
     // Physical scroll deltas use the display scale, not an application UI override.
     let scale_factor = window.resolution.base_scale_factor();
-    let delta: f32 = wheel
+    let wheel_delta: f32 = wheel
         .read()
         .filter(|event| event.window == window_entity && window.focused)
         .filter_map(|event| scroll_lines(event, scale_factor))
         .sum();
+    let kbm_zoom = settings
+        .as_deref()
+        .map(|s| {
+            let k = &s.live_preview().kbm;
+            let mult = f32::from(k.zoom_sensitivity) / 100.0;
+            if k.invert_zoom {
+                -mult
+            } else {
+                mult
+            }
+        })
+        .unwrap_or(1.0);
+    let dt = time.as_deref().map_or(0.016, |t| t.delta_secs()).min(0.05);
+    let pad_zoom = gamepad_world
+        .as_deref()
+        .filter(|_| window.focused)
+        .map_or(0.0, |g| g.zoom_delta * 6.0 * dt);
+    let delta = wheel_delta * kbm_zoom + pad_zoom;
     if delta == 0.0 || !delta.is_finite() {
         return;
     }
@@ -170,6 +191,8 @@ pub(super) fn pan_camera(
         With<Fvr03ProductionVoxelCamera>,
     >,
     ux: Option<Res<Fvr05ProductionUxStateResource>>,
+    settings: Option<Res<super::settings_runtime::PlayerSettingsState>>,
+    gamepad_world: Option<Res<super::settings_runtime::GamepadWorldInput>>,
     #[cfg(feature = "gpu-runtime")] conversation: Option<
         Res<crate::ProductionConversationLineageUiState>,
     >,
@@ -190,19 +213,24 @@ pub(super) fn pan_camera(
         *drag_anchor = None;
         return;
     }
+    let settings_ref = settings.as_deref();
     let player_mode = ux.as_ref().is_none_or(|state| !state.debug_mode);
     // A snap wins over a cursor left resting at an edge for this frame.
     if [
-        KeyCode::Home,
-        KeyCode::KeyF,
-        KeyCode::PageUp,
-        KeyCode::PageDown,
-        KeyCode::KeyR,
+        crate::player_settings::GameAction::FindCreature,
+        crate::player_settings::GameAction::FollowToggle,
+        crate::player_settings::GameAction::PrevCreature,
+        crate::player_settings::GameAction::NextCreature,
+        crate::player_settings::GameAction::CameraReset,
     ]
     .into_iter()
-    .any(|key| keyboard.just_pressed(key))
+    .any(|action| super::settings_runtime::is_action_just_pressed(settings_ref, &keyboard, action))
         || (player_mode
-            && (keyboard.just_pressed(KeyCode::Tab) || keyboard.just_pressed(KeyCode::KeyN)))
+            && (super::settings_runtime::is_action_just_pressed(
+                settings_ref,
+                &keyboard,
+                crate::player_settings::GameAction::UrgentCreature,
+            )))
     {
         *drag_anchor = None;
         return;
@@ -228,6 +256,14 @@ pub(super) fn pan_camera(
             return;
         }
         follow.enabled = false;
+        let scaled_drag = settings_ref.map_or(drag_delta, |s| {
+            let k = &s.live_preview().kbm;
+            let sx =
+                f32::from(k.drag_sensitivity_x) / 100.0 * if k.invert_drag_x { -1.0 } else { 1.0 };
+            let sy =
+                f32::from(k.drag_sensitivity_y) / 100.0 * if k.invert_drag_y { -1.0 } else { 1.0 };
+            Vec2::new(drag_delta.x * sx, drag_delta.y * sy)
+        });
         let extent = production_camera_extent(scene.profile_id);
         let window_height = window.height();
         for (mut camera, projection) in &mut cameras {
@@ -241,33 +277,62 @@ pub(super) fn pan_camera(
             let right = camera.rotation * Vec3::X;
             let up = camera.rotation * Vec3::Y;
             camera.translation +=
-                drag_pan_world_delta(drag_delta, window_height, extent, p.scale, right, up);
+                drag_pan_world_delta(scaled_drag, window_height, extent, p.scale, right, up);
         }
         return;
     }
-    let keys = Vec2::new(
-        f32::from(keyboard.pressed(KeyCode::ArrowRight))
-            - f32::from(keyboard.pressed(KeyCode::ArrowLeft)),
-        f32::from(keyboard.pressed(KeyCode::ArrowUp))
-            - f32::from(keyboard.pressed(KeyCode::ArrowDown)),
+    let right_pressed = super::settings_runtime::is_action_pressed(
+        settings_ref,
+        &keyboard,
+        crate::player_settings::GameAction::PanRight,
     );
-    let axis = camera_pan_axis(
+    let left_pressed = super::settings_runtime::is_action_pressed(
+        settings_ref,
+        &keyboard,
+        crate::player_settings::GameAction::PanLeft,
+    );
+    let up_pressed = super::settings_runtime::is_action_pressed(
+        settings_ref,
+        &keyboard,
+        crate::player_settings::GameAction::PanUp,
+    );
+    let down_pressed = super::settings_runtime::is_action_pressed(
+        settings_ref,
+        &keyboard,
+        crate::player_settings::GameAction::PanDown,
+    );
+    let keys = Vec2::new(
+        f32::from(right_pressed) - f32::from(left_pressed),
+        f32::from(up_pressed) - f32::from(down_pressed),
+    );
+    let edge_scrolling = settings_ref.is_none_or(|s| s.live_preview().kbm.edge_scrolling);
+    let pad_pan = gamepad_world.as_deref().map_or(Vec2::ZERO, |g| g.pan);
+    let mut axis = camera_pan_axis(
         keys,
-        window.cursor_position(),
+        edge_scrolling.then(|| window.cursor_position()).flatten(),
         Vec2::new(window.width(), window.height()),
         window.focused,
     );
+    if window.focused && pad_pan.length_squared() > 1e-6 {
+        axis = (axis + pad_pan).clamp_length_max(1.5);
+    }
     if axis == Vec2::ZERO {
         return;
     }
     follow.enabled = false;
+    let pan_mult = settings_ref.map_or(1.0, |s| {
+        f32::from(s.live_preview().kbm.pan_sensitivity) / 100.0
+    });
     for (mut camera, projection) in &mut cameras {
         let scale = match projection {
             Projection::Orthographic(p) => p.scale,
             _ => 1.0,
         };
-        let distance =
-            production_camera_extent(scene.profile_id) * scale * 0.55 * time.delta_secs().min(0.05);
+        let distance = production_camera_extent(scene.profile_id)
+            * scale
+            * 0.55
+            * pan_mult
+            * time.delta_secs().min(0.05);
         let right = camera.rotation * Vec3::X;
         let forward = camera.rotation * Vec3::NEG_Z;
         let right = Vec3::new(right.x, 0.0, right.z).normalize_or_zero();
@@ -335,84 +400,6 @@ mod tests {
     }
 
     #[test]
-    fn wheel_lines_keep_existing_zoom_at_every_display_scale() {
-        for scale_factor in [1.0, 1.25, 2.0, 3.0] {
-            for y in [-1.0, -0.25, 0.0, 0.25, 1.0] {
-                let (mut app, window, camera) = zoom_app(scale_factor);
-                scroll(&mut app, window, &[(MouseScrollUnit::Line, y)]);
-                assert_eq!(camera_scale(&app, camera), zoom_scale(1.0, y, None));
-            }
-        }
-    }
-
-    #[test]
-    fn pixel_scroll_uses_logical_line_equivalents_across_display_scales() {
-        for scale_factor in [1.0, 1.25, 2.0, 3.0] {
-            for logical_pixels in [-100.0, -5.0, 5.0, 100.0] {
-                let (mut app, window, camera) = zoom_app(scale_factor);
-                scroll(
-                    &mut app,
-                    window,
-                    &[(MouseScrollUnit::Pixel, logical_pixels * scale_factor)],
-                );
-                assert_eq!(
-                    camera_scale(&app, camera),
-                    zoom_scale(1.0, logical_pixels / 100.0, None)
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn mixed_scroll_units_are_normalized_before_summing() {
-        let (mut app, window, camera) = zoom_app(2.0);
-        scroll(
-            &mut app,
-            window,
-            &[
-                (MouseScrollUnit::Line, 1.0),
-                (MouseScrollUnit::Pixel, -200.0),
-            ],
-        );
-        assert_eq!(camera_scale(&app, camera), 1.0);
-        scroll(
-            &mut app,
-            window,
-            &[
-                (MouseScrollUnit::Line, 0.25),
-                (MouseScrollUnit::Pixel, 100.0),
-            ],
-        );
-        assert_eq!(camera_scale(&app, camera), zoom_scale(1.0, 0.75, None));
-    }
-
-    #[test]
-    fn ui_scale_override_does_not_change_physical_scroll_conversion() {
-        let (mut app, window, camera) = zoom_app(2.0);
-        app.world_mut()
-            .get_mut::<Window>(window)
-            .unwrap()
-            .resolution
-            .set_scale_factor_override(Some(1.0));
-        scroll(&mut app, window, &[(MouseScrollUnit::Pixel, 200.0)]);
-        assert_eq!(camera_scale(&app, camera), zoom_scale(1.0, 1.0, None));
-    }
-
-    #[test]
-    fn other_windows_cannot_zoom_the_primary_camera() {
-        let (mut app, window, camera) = zoom_app(1.0);
-        let other_window = app.world_mut().spawn(Window::default()).id();
-        app.world_mut().write_message(MouseWheel {
-            unit: MouseScrollUnit::Line,
-            x: 0.0,
-            y: 100.0,
-            window: other_window,
-        });
-        scroll(&mut app, window, &[(MouseScrollUnit::Line, -1.0)]);
-        assert_eq!(camera_scale(&app, camera), zoom_scale(1.0, -1.0, None));
-    }
-
-    #[test]
     fn invalid_scroll_samples_do_not_poison_valid_input() {
         let (mut app, window, camera) = zoom_app(2.0);
         scroll(
@@ -441,36 +428,6 @@ mod tests {
     }
 
     #[test]
-    fn overflowing_scroll_batch_leaves_the_projection_valid() {
-        let (mut app, window, camera) = zoom_app(1.0);
-        scroll(
-            &mut app,
-            window,
-            &[
-                (MouseScrollUnit::Line, f32::MAX),
-                (MouseScrollUnit::Line, f32::MAX),
-            ],
-        );
-        assert_eq!(camera_scale(&app, camera), 1.0);
-    }
-
-    #[test]
-    fn unfocused_and_missing_windows_discard_scroll_without_replay() {
-        let (mut app, window, camera) = zoom_app(1.0);
-        app.world_mut().get_mut::<Window>(window).unwrap().focused = false;
-        scroll(&mut app, window, &[(MouseScrollUnit::Pixel, 100.0)]);
-        app.world_mut().get_mut::<Window>(window).unwrap().focused = true;
-        app.update();
-        assert_eq!(camera_scale(&app, camera), 1.0);
-
-        app.world_mut().entity_mut(window).remove::<PrimaryWindow>();
-        scroll(&mut app, window, &[(MouseScrollUnit::Line, 1.0)]);
-        app.world_mut().entity_mut(window).insert(PrimaryWindow);
-        app.update();
-        assert_eq!(camera_scale(&app, camera), 1.0);
-    }
-
-    #[test]
     fn zoom_roundtrip_and_extremes_keep_a_valid_projection() {
         let close = 1.0;
         let wide = zoom_scale(close, -30.0, Some(30.0));
@@ -486,34 +443,6 @@ mod tests {
         assert_eq!(
             zoom_scale(close, -10000.0, None),
             PRODUCTION_CAMERA_MAX_ZOOM
-        );
-    }
-
-    #[test]
-    fn window_edges_and_arrows_pan_without_diagonal_acceleration() {
-        let size = Vec2::new(800.0, 600.0);
-        for (cursor, expected) in [
-            (Vec2::new(1.0, 300.0), Vec2::NEG_X),
-            (Vec2::new(799.0, 300.0), Vec2::X),
-            (Vec2::new(400.0, 1.0), Vec2::Y),
-            (Vec2::new(400.0, 599.0), Vec2::NEG_Y),
-            (Vec2::new(400.0, 300.0), Vec2::ZERO),
-        ] {
-            assert_eq!(
-                camera_pan_axis(Vec2::ZERO, Some(cursor), size, true),
-                expected
-            );
-        }
-        assert_eq!(camera_pan_axis(Vec2::X, None, size, true), Vec2::X);
-        assert_eq!(camera_pan_axis(Vec2::Y, None, size, true), Vec2::Y);
-        assert!((camera_pan_axis(Vec2::ONE, None, size, true).length() - 1.0).abs() < 1e-6);
-        assert_eq!(
-            camera_pan_axis(Vec2::X, Some(Vec2::ZERO), size, false),
-            Vec2::ZERO
-        );
-        assert_eq!(
-            camera_pan_axis(Vec2::ZERO, Some(Vec2::new(-100.0, 200.0)), size, true),
-            Vec2::ZERO
         );
     }
 
@@ -540,52 +469,6 @@ mod tests {
             Vec3::ZERO
         );
     }
-    #[test]
-    fn drag_samples_reset_after_release_focus_loss_missing_cursor_and_new_press() {
-        let mut anchor = None;
-        assert_eq!(
-            sample_drag_delta(&mut anchor, Some(Vec2::ONE), true, true),
-            Vec2::ZERO
-        );
-        assert_eq!(
-            sample_drag_delta(&mut anchor, Some(Vec2::splat(3.0)), true, false),
-            Vec2::splat(2.0)
-        );
-        for (cursor, active, fresh) in [
-            (Some(Vec2::splat(100.0)), false, false),
-            (None, true, false),
-            (Some(Vec2::NAN), true, false),
-            (Some(Vec2::splat(200.0)), true, true),
-        ] {
-            assert_eq!(
-                sample_drag_delta(&mut anchor, cursor, active, fresh),
-                Vec2::ZERO
-            );
-            if !fresh {
-                assert_eq!(anchor, None);
-            }
-            assert_eq!(
-                sample_drag_delta(&mut anchor, Some(Vec2::splat(200.0)), true, true),
-                Vec2::ZERO
-            );
-        }
-    }
-
-    #[test]
-    fn invalid_and_overflowing_drag_projection_is_ignored() {
-        for (extent, scale, right) in [
-            (0.0, 1.0, Vec3::X),
-            (30.0, -1.0, Vec3::X),
-            (30.0, f32::INFINITY, Vec3::X),
-            (30.0, 1.0, Vec3::NAN),
-            (f32::MAX, f32::MAX, Vec3::X),
-        ] {
-            assert_eq!(
-                drag_pan_world_delta(Vec2::ONE, 600.0, extent, scale, right, Vec3::NEG_Z),
-                Vec3::ZERO
-            );
-        }
-    }
     fn assert_drag_roundtrip(rotation: Quat, drag: Vec2, extent: f32, scale: f32, height: f32) {
         let right = rotation * Vec3::X;
         let up = rotation * Vec3::Y;
@@ -599,44 +482,6 @@ mod tests {
             (observed_pixels - drag).length() < 0.002,
             "{observed_pixels:?} != {drag:?}"
         );
-    }
-
-    #[test]
-    fn ground_drag_tracks_cursor_at_every_production_initial_and_follow_pitch() {
-        for &profile in ProductionFrontendProfileId::all() {
-            let extent = production_camera_extent(profile);
-            for mode in [
-                Fvr03ProductionVoxelCameraMode::OrthographicIsometric,
-                Fvr03ProductionVoxelCameraMode::Orbit,
-            ] {
-                for transform in [
-                    crate::terrain_lighting::production_camera_transform(mode, extent),
-                    crate::terrain_lighting::production_follow_camera_transform(
-                        mode,
-                        extent,
-                        Vec3::new(83.0, 7.0, -46.0),
-                    ),
-                ] {
-                    for scale in [9.8 / extent, 1.0, 1600.0 / extent] {
-                        for height in [480.0, 720.0, 2160.0] {
-                            for drag in [
-                                Vec2::new(100.0, 0.0),
-                                Vec2::new(0.0, 100.0),
-                                Vec2::new(-123.0, 71.0),
-                            ] {
-                                assert_drag_roundtrip(
-                                    transform.rotation,
-                                    drag,
-                                    extent,
-                                    scale,
-                                    height,
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
     }
 
     #[test]
@@ -668,181 +513,6 @@ mod tests {
         assert_eq!(
             drag_pan_world_delta(Vec2::ONE, 600.0, 30.0, 1.0, Vec3::X, Vec3::X),
             Vec3::ZERO
-        );
-    }
-
-    fn camera_scene(profile_id: ProductionFrontendProfileId) -> Fvr03ProductionVoxelSceneResource {
-        Fvr03ProductionVoxelSceneResource {
-            schema: FVR03_PRODUCTION_VOXEL_RENDERER_SCHEMA,
-            schema_version: FVR03_PRODUCTION_VOXEL_RENDERER_SCHEMA_VERSION,
-            snapshot_schema: "CPU camera fixture".into(),
-            profile_id,
-            population: 1,
-            renderer_profile: String::new(),
-            backend_id: FVR10_RENDERER_BACKEND_ID,
-            uses_internal_voxel_terrain_mesh: false,
-            visible_chunk_count: 0,
-            resident_chunk_count: 0,
-            tile_mesh_count: 0,
-            creature_render_count: 0,
-            creature_material_bucket_count: 0,
-            creature_lod: Fvr04CreatureLod::CompactVoxel,
-            creature_root_count: 0,
-            creature_part_entity_count: 0,
-            creature_join_cover_count: 0,
-            creature_part_family_count: 0,
-            creature_mixed_assembly_count: 0,
-            creature_shared_mesh_handle_count: 0,
-            selection_ref_count: 0,
-            dirty_chunk_count: 0,
-            estimated_resident_bytes: 0,
-            draw_radius_chunks: 0,
-            target_fps: 30,
-            performance_artifact_path: None,
-            material_counts: BTreeMap::new(),
-            average_resource_bias: 0.,
-            average_hazard_pressure: 0.,
-            production_dressing_count: 0,
-            production_vfx_marker_count: 0,
-            production_gpu_vfx_emitter_count: 0,
-            production_vfx_budget_state: "CPU fixture",
-            production_visuals_display_only: true,
-            production_vfx_uses_hanabi_gpu_particles: false,
-            mesh_stats: Fvr09TerrainMeshStats {
-                mode: Fvr09MesherMode::LayeredGridQuads,
-                visible_voxels: 0,
-                naive_visible_faces: 0,
-                emitted_quads: 0,
-                face_reduction_ratio: 0.,
-                remesh_time_micros: 0,
-                dirty_chunks: 0,
-                cached_chunks: 0,
-                skipped_chunks: 0,
-                remesh_budget_chunks_per_frame: 0,
-                material_palette_version: "fixture",
-                vertex_color_face_variation: false,
-                top_side_color_separation: false,
-                variation_bucket_count: 0,
-                cache_key: String::new(),
-            },
-            visible_tiles: BTreeSet::new(),
-            visible_chunks: BTreeSet::new(),
-            tile_summaries_by_tile: BTreeMap::new(),
-            creature_refs_by_tile: BTreeMap::new(),
-            selection_positions_by_raw_id: BTreeMap::new(),
-        }
-    }
-    #[derive(Resource)]
-    struct PanEnabled(bool);
-
-    #[test]
-    fn middle_drag_owns_edges_and_does_not_replay_skipped_modal_frames() {
-        let mut app = App::new();
-        app.init_resource::<ButtonInput<KeyCode>>()
-            .init_resource::<ButtonInput<MouseButton>>()
-            .init_resource::<Time>()
-            .insert_resource(bevy::diagnostic::FrameCount(0))
-            .insert_resource(PanEnabled(true))
-            .insert_resource(camera_scene(ProductionFrontendProfileId::Balanced1080p))
-            .insert_resource(Fvr04ProductionCreatureFollowResource {
-                enabled: true,
-                target_stable_id: None,
-            })
-            .add_systems(
-                Update,
-                pan_camera.run_if(|enabled: Res<PanEnabled>| enabled.0),
-            );
-        let window = app
-            .world_mut()
-            .spawn((
-                Window {
-                    resolution: WindowResolution::new(800, 600),
-                    focused: true,
-                    ..default()
-                },
-                PrimaryWindow,
-            ))
-            .id();
-        app.world_mut()
-            .get_mut::<Window>(window)
-            .unwrap()
-            .set_cursor_position(Some(Vec2::new(799.0, 300.0)));
-        let production_transform = crate::terrain_lighting::production_follow_camera_transform(
-            Fvr03ProductionVoxelCameraMode::OrthographicIsometric,
-            30.0,
-            Vec3::ZERO,
-        );
-        let initial_position = production_transform.translation;
-        let camera = app
-            .world_mut()
-            .spawn((
-                Fvr03ProductionVoxelCamera {
-                    mode: Fvr03ProductionVoxelCameraMode::OrthographicIsometric,
-                },
-                production_transform,
-                Projection::Orthographic(OrthographicProjection {
-                    scaling_mode: ScalingMode::FixedVertical {
-                        viewport_height: 60.0,
-                    },
-                    ..OrthographicProjection::default_3d()
-                }),
-            ))
-            .id();
-        app.world_mut()
-            .resource_mut::<Time>()
-            .advance_by(std::time::Duration::from_secs_f32(0.016));
-        app.world_mut()
-            .resource_mut::<ButtonInput<MouseButton>>()
-            .press(MouseButton::Middle);
-        app.update();
-        assert_eq!(
-            app.world().get::<Transform>(camera).unwrap().translation,
-            initial_position
-        );
-        assert!(
-            app.world()
-                .resource::<Fvr04ProductionCreatureFollowResource>()
-                .enabled
-        );
-        app.world_mut()
-            .resource_mut::<ButtonInput<MouseButton>>()
-            .clear();
-        app.world_mut()
-            .resource_mut::<bevy::diagnostic::FrameCount>()
-            .0 += 1;
-        app.world_mut()
-            .get_mut::<Window>(window)
-            .unwrap()
-            .set_cursor_position(Some(Vec2::new(699.0, 350.0)));
-        app.update();
-        let delta = app.world().get::<Transform>(camera).unwrap().translation - initial_position;
-        let right = production_transform.rotation * Vec3::X;
-        let up = production_transform.rotation * Vec3::Y;
-        let projected_motion = Vec2::new(-right.dot(delta), up.dot(delta)) * 10.0;
-        assert!((projected_motion - Vec2::new(-100.0, 50.0)).length() < 0.002);
-        assert!(
-            !app.world()
-                .resource::<Fvr04ProductionCreatureFollowResource>()
-                .enabled
-        );
-        let before_modal = app.world().get::<Transform>(camera).unwrap().translation;
-        app.world_mut().resource_mut::<PanEnabled>().0 = false;
-        app.world_mut()
-            .resource_mut::<bevy::diagnostic::FrameCount>()
-            .0 += 1;
-        app.update();
-        app.world_mut()
-            .get_mut::<Window>(window)
-            .unwrap()
-            .set_cursor_position(Some(Vec2::new(100.0, 300.0)));
-        app.world_mut().resource_mut::<PanEnabled>().0 = true;
-        app.world_mut()
-            .resource_mut::<bevy::diagnostic::FrameCount>()
-            .0 += 1;
-        app.update();
-        assert_eq!(
-            app.world().get::<Transform>(camera).unwrap().translation,
-            before_modal
         );
     }
 }

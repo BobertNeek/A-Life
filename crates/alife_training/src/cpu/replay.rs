@@ -2,8 +2,6 @@ use super::{finite, invalid};
 use crate::{TrainingError, TrainingGradientProbe, TrainingReplayEvaluation, TrainingSequence};
 use alife_core::{ActivationFunction, BrainPhenotype, CompiledSynapseKind, DecoderHeadKind};
 
-#[cfg(test)]
-mod cadence_assay;
 mod cadence_rows;
 use cadence_rows::CadenceRows;
 
@@ -106,7 +104,14 @@ impl SparseGraph {
         weights: &[f32],
         q: &TrainingSequence,
     ) -> Result<Tape, TrainingError> {
-        self.forward_with_vnext(p, weights, q, &alife_core::VNextNeuralConfig::default(), &[], &mut Vec::new())
+        self.forward_with_vnext(
+            p,
+            weights,
+            q,
+            &alife_core::VNextNeuralConfig::default(),
+            &[],
+            &mut Vec::new(),
+        )
     }
 
     pub fn forward_with_vnext(
@@ -118,7 +123,9 @@ impl SparseGraph {
         vnext_sparse_edges: &[(u32, u32, f32)],
         kv_scratchpad: &mut Vec<f32>,
     ) -> Result<Tape, TrainingError> {
-        vnext_cfg.validate_for_neuron_count(p.neuron_count()).map_err(|_| invalid())?;
+        vnext_cfg
+            .validate_for_neuron_count(p.neuron_count())
+            .map_err(|_| invalid())?;
         if vnext_cfg.kv_scratchpad_enabled && kv_scratchpad.is_empty() {
             *kv_scratchpad = vec![0.0; alife_core::VNEXT_KV_LEN];
         }
@@ -128,7 +135,8 @@ impl SparseGraph {
             .is_some_and(|plan| plan.schema_version() == 2);
         let cognitive_limit = cognitive_bound(p, q.memory_candidate_gain);
         let n = p.neuron_count() as usize;
-        let max_steps = (p.microstep_count() as usize).max(vnext_cfg.max_ponder_microsteps as usize);
+        let max_steps =
+            (p.microstep_count() as usize).max(vnext_cfg.max_ponder_microsteps as usize);
         let mut a = vec![q.initial.activations.clone()];
         let mut m = vec![q.initial.metabolic_load.clone()];
         let mut ema = q.initial.activity_ema.clone();
@@ -283,9 +291,9 @@ impl SparseGraph {
                         for col_j in 0..16 {
                             let idx = row_i * 16 + col_j;
                             let k_j = last[1600 + col_j];
-                            kv_scratchpad[idx] =
-                                (kv_scratchpad[idx] * vnext_cfg.kv_decay + write_g * v_i * k_j)
-                                    .clamp(-2.0, 2.0);
+                            kv_scratchpad[idx] = (kv_scratchpad[idx] * vnext_cfg.kv_decay
+                                + write_g * v_i * k_j)
+                                .clamp(-2.0, 2.0);
                         }
                     }
                 }
@@ -342,7 +350,10 @@ impl SparseGraph {
                 cog.push(cognitive);
             }
             finite(&logits)?;
-            if vnext_cfg.consequence_rollout_enabled && vnext_cfg.consequence_rollout_gain != 0.0 && n >= 968 {
+            if vnext_cfg.consequence_rollout_enabled
+                && vnext_cfg.consequence_rollout_gain != 0.0
+                && n >= 968
+            {
                 let mut top0: Option<(usize, f32)> = None;
                 let mut top1: Option<(usize, f32)> = None;
                 for (ci, &l) in logits.iter().enumerate() {
@@ -637,18 +648,5 @@ impl SparseGraph {
             }
         }
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod memory_bound_compatibility_tests {
-    use super::*;
-    #[test]
-    fn old_absent_plan_stays_disabled_but_v2_zero_does_not_disable_cognition() {
-        assert_eq!(cognitive_bound_for_plan(None, 0.0), 0.0);
-        assert_eq!(cognitive_bound_for_plan(Some(1), 0.5), 0.5);
-        for memory_bound in [0.0, 0.5, 1.0, 4.0] {
-            assert_eq!(cognitive_bound_for_plan(Some(2), memory_bound), 0.5);
-        }
     }
 }

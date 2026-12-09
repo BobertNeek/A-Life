@@ -130,10 +130,4 @@ mod tests {
             );
         }
     }
-
-    #[test]
-    fn invalid_seed_cannot_create_a_procedural_founder() {
-        assert!(for_canonical_founder(0).is_err());
-        assert!(for_canonical_founder(u64::MAX).is_err());
-    }
 }

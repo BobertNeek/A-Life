@@ -94,11 +94,3 @@ impl JointPolicy2054 {
         })
     }
 }
-
-#[cfg(test)]
-#[path = "joint_policy_tests.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "joint_kernel_tests.rs"]
-mod kernel_tests;

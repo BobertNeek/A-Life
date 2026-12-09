@@ -188,12 +188,20 @@ pub(in crate::production_voxel_renderer) fn frame_hand_focus(
     time: Res<Time>,
     menu: Option<Res<menu::MenuState>>,
     conversation: Option<Res<ProductionConversationLineageUiState>>,
+    settings: Option<Res<crate::production_voxel_renderer::settings_runtime::PlayerSettingsState>>,
     surface: Res<creature_grounding::RenderedTerrainSurface>,
     scene: Res<Fvr03ProductionVoxelSceneResource>,
     runtime: Option<NonSend<ProductionGpuBrainRuntimeResource>>,
     mut camera: Query<(&Fvr03ProductionVoxelCamera, &mut Transform, &mut Projection)>,
 ) {
     let new_target = dock.hand_focus.take();
+    if settings.as_deref().is_some_and(|s| {
+        let live = s.live_preview();
+        !live.gameplay.smooth_portrait_camera || live.accessibility.reduced_motion
+    }) {
+        dock.framing = None;
+        return;
+    }
     let wheel = scroll.read().count() > 0;
     if let Some(tile) = new_target {
         dock.framing = Some((tile, 0.));

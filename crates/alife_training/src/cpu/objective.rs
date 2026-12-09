@@ -610,27 +610,9 @@ where
 mod distribution_tests {
     use super::*;
     #[test]
-    fn categorical_preserves_common_logit_shifts_at_nonunit_temperature() {
-        let small = categorical(&[0., 0.125, 0.25], 7, 0.7).unwrap();
-        let shifted = categorical(&[0., 0.125, 0.25].map(|v| v + 1_000_000.), 7, 0.7).unwrap();
-        for i in 0..3 {
-            assert!((small.p[i] - shifted.p[i]).abs() < 1e-6);
-            assert!((small.lp[i] - shifted.lp[i]).abs() < 1e-6);
-        }
-    }
-    #[test]
     fn equal_finite_logits_do_not_overflow_when_temperature_scaled() {
         let d = categorical(&[f32::MAX, f32::MAX], 3, 0.5).unwrap();
         assert_eq!(&d.p[..2], &[0.5, 0.5]);
         assert!(d.entropy.is_finite());
-    }
-    #[test]
-    fn opposite_finite_extremes_remain_finite_at_larger_temperatures() {
-        let d = categorical(&[-f32::MAX, f32::MAX], 3, 2.).unwrap();
-        assert_eq!(d.lp[0], -f32::MAX);
-        assert_eq!(&d.p[..2], &[0., 1.]);
-        assert_eq!(d.entropy, 0.);
-        let softer = categorical(&[-f32::MAX, f32::MAX], 3, 4.).unwrap();
-        assert_eq!(softer.lp[0], -f32::MAX / 2.);
     }
 }

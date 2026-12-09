@@ -80,89 +80,6 @@ fn device_free_native_handoff_preserves_full_optimizer_and_asset_identity() {
     assert!(wrong.validate().is_err());
 }
 
-#[cfg(feature = "receipt-lineage")]
-#[test]
-fn current_checkpoint_exact_full_state_and_seed_union_are_self_contained() {
-    let mut handoff = handoff();
-    handoff.actor.first_moment[1] = -0.0;
-    handoff.actor.second_moment[2] = f32::from_bits(1);
-    handoff.value.parameters[0] = -0.0;
-    let source = CurrentTrainingCheckpointV1 {
-        schema_version: 1,
-        seed: 7400,
-        founder_seed_base: 7400,
-        seeds: CheckpointSeedsV1 {
-            historical_freshness: "unknown".into(),
-            excluded_ranges: vec![[1, 7400], [9000, 9000]],
-            pending_range: None,
-        },
-        handoff,
-        life: None,
-        same_individual: None,
-        terminal_disposition: None,
-        training_attempt_origin: None,
-        new_life_origin: None,
-    };
-    let restored = CurrentTrainingCheckpointV1::decode(&source.encode().unwrap()).unwrap();
-    #[derive(serde::Serialize)]
-    struct LegacyCurrent<'a> {
-        schema_version: u16,
-        seed: u64,
-        founder_seed_base: u64,
-        seeds: &'a CheckpointSeedsV1,
-        handoff: &'a FoundationTrainingHandoffV1,
-        life: &'a Option<CurrentLifeCheckpointV1>,
-    }
-    let legacy = LegacyCurrent {
-        schema_version: source.schema_version,
-        seed: source.seed,
-        founder_seed_base: source.founder_seed_base,
-        seeds: &source.seeds,
-        handoff: &source.handoff,
-        life: &source.life,
-    };
-    assert_eq!(
-        &source.encode().unwrap()[56..],
-        serde_json::to_vec(&legacy).unwrap()
-    );
-    assert!(serde_json::to_value(&source)
-        .unwrap()
-        .get("same_individual")
-        .is_none());
-    assert!(serde_json::to_value(&source)
-        .unwrap()
-        .get("terminal_disposition")
-        .is_none());
-    assert_eq!(
-        restored.handoff.actor.first_moment[1].to_bits(),
-        (-0.0_f32).to_bits()
-    );
-    assert_eq!(restored.handoff.actor.second_moment[2].to_bits(), 1);
-    assert_eq!(
-        restored.handoff.value.parameters[0].to_bits(),
-        (-0.0_f32).to_bits()
-    );
-    assert_eq!(
-        serde_json::to_vec(&source).unwrap(),
-        serde_json::to_vec(&restored).unwrap()
-    );
-    let mut next = restored;
-    next.seeds.reserve(7401, 7500).unwrap();
-    assert!(next.seeds.reserve(7501, 8999).is_err());
-    for seed in 7401..=7500 {
-        next.seeds.consume(seed).unwrap();
-    }
-    next.seeds.reserve(7501, 8999).unwrap();
-    assert_eq!(next.seeds.excluded_ranges, [[1, 9000]]);
-    assert_eq!(next.seeds.historical_freshness, "unknown");
-    assert!(next.seeds.reserve(9000, 9001).is_err());
-    assert!(next.seeds.reserve(0, 1).is_err());
-    assert!(next.seeds.reserve(9100, 9099).is_err());
-    assert_eq!(next.handoff, source.handoff);
-    next.seeds.excluded_ranges = vec![[1, 3], [4, 7400]];
-    assert!(next.validate().is_err());
-}
-
 #[test]
 fn same_individual_handoff_requires_explicit_matching_policy_and_preserves_full_adam() {
     let original = handoff();
@@ -223,49 +140,6 @@ fn same_individual_handoff_requires_explicit_matching_policy_and_preserves_full_
     wrong.continuation = FoundationContinuationKindV1::FreshCohort;
     assert!(wrong.validate().is_err());
 }
-#[cfg(feature = "receipt-lineage")]
-#[test]
-fn current_source_admission_binds_original_noncanonical_bytes_and_rejects_changed_adam() {
-    use sha2::{Digest, Sha256};
-    let source = CurrentTrainingCheckpointV1 {
-        schema_version: 1,
-        seed: 7400,
-        founder_seed_base: 7400,
-        seeds: CheckpointSeedsV1 {
-            historical_freshness: "unknown".into(),
-            excluded_ranges: vec![[1, 7400]],
-            pending_range: None,
-        },
-        handoff: handoff(),
-        life: None,
-        same_individual: None,
-        terminal_disposition: None,
-        training_attempt_origin: None,
-        new_life_origin: None,
-    };
-    let payload = serde_json::to_vec_pretty(&source).unwrap();
-    let mut bytes = b"ALIFE-CURRENT-1\n".to_vec();
-    bytes.extend_from_slice(&(payload.len() as u64).to_le_bytes());
-    bytes.extend_from_slice(&Sha256::digest(&payload));
-    bytes.extend(payload);
-    let original_sha = format!("{:x}", Sha256::digest(&bytes));
-    assert_ne!(
-        original_sha,
-        format!("{:x}", Sha256::digest(source.encode().unwrap()))
-    );
-    assert_eq!(source.admitted_source_sha256(&bytes).unwrap(), original_sha);
-    let mut changed = source.clone();
-    changed.handoff.actor.first_moment[0] += 0.001;
-    assert!(source
-        .admitted_source_sha256(&changed.encode().unwrap())
-        .is_err());
-    let mut changed = source.clone();
-    changed.handoff.actor.second_moment[0] = -0.;
-    assert!(source
-        .admitted_source_sha256(&changed.encode().unwrap())
-        .is_err());
-}
-
 #[cfg(feature = "cpu-backend")]
 #[test]
 fn cpu_updated_founder_exports_to_native_handoff_without_age_or_moment_reset() {

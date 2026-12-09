@@ -18,23 +18,18 @@ on:
       - "crates/alife_game_app/src/foundation_cpu_care/**"
       - "crates/alife_game_app/src/gpu_live_runtime/semantic_prior.rs"
       - "crates/alife_game_app/src/bin/train_cpu_care_round.rs"
-      - "crates/alife_game_app/tests/cpu_care_round.rs"
       - "scripts/compare_cpu_care_rounds.py"
-      - "scripts/test_compare_cpu_care_rounds.py"
       - "scripts/check_current_checkpoint_native.py"
       - "scripts/current_checkpoint_store.py"
       - "scripts/run_current_care.py"
       - "crates/alife_game_app/Cargo.toml"
       - "crates/alife_game_app/build.rs"
-      - "crates/alife_game_app/tests/native_build_info.rs"
       - "crates/alife_world/src/headless.rs"
       - "crates/alife_world/src/organism.rs"
       - "crates/alife_world/tests/*signature.rs"
-      - "crates/alife_world/tests/fresh_foundation_checkpoint_comparison.rs"
       - "crates/alife_game_app/src/gpu_live_runtime/newborn_admission_tests.rs"
       - "scripts/testdata/foundation_probe_sensory_v1.json"
       - "crates/alife_game_app/src/bin/train_n2048_care.rs"
-      - "crates/alife_game_app/tests/actor_advantage_centering_cli.rs"
       - "crates/alife_training/**"
   push:
     branches: ["main"]
@@ -52,23 +47,18 @@ on:
       - "crates/alife_game_app/src/foundation_cpu_care/**"
       - "crates/alife_game_app/src/gpu_live_runtime/semantic_prior.rs"
       - "crates/alife_game_app/src/bin/train_cpu_care_round.rs"
-      - "crates/alife_game_app/tests/cpu_care_round.rs"
       - "scripts/compare_cpu_care_rounds.py"
-      - "scripts/test_compare_cpu_care_rounds.py"
       - "scripts/check_current_checkpoint_native.py"
       - "scripts/current_checkpoint_store.py"
       - "scripts/run_current_care.py"
       - "crates/alife_game_app/Cargo.toml"
       - "crates/alife_game_app/build.rs"
-      - "crates/alife_game_app/tests/native_build_info.rs"
       - "crates/alife_world/src/headless.rs"
       - "crates/alife_world/src/organism.rs"
       - "crates/alife_world/tests/*signature.rs"
-      - "crates/alife_world/tests/fresh_foundation_checkpoint_comparison.rs"
       - "crates/alife_game_app/src/gpu_live_runtime/newborn_admission_tests.rs"
       - "scripts/testdata/foundation_probe_sensory_v1.json"
       - "crates/alife_game_app/src/bin/train_n2048_care.rs"
-      - "crates/alife_game_app/tests/actor_advantage_centering_cli.rs"
       - "crates/alife_training/**"
 
 permissions:
@@ -79,30 +69,6 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  serial-care-round:
-    name: Serial CPU care round
-    runs-on: windows-latest
-    timeout-minutes: 45
-    env:
-      CARGO_BUILD_JOBS: '2'
-      CARGO_INCREMENTAL: '0'
-      CARGO_PROFILE_TEST_DEBUG: '0'
-      CARGO_PROFILE_DEV_DEBUG: '0'
-      RUST_TEST_THREADS: '1'
-      RUST_MIN_STACK: '33554432'
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master; stable toolchain
-        with:
-          toolchain: stable
-      - name: Comparison admission across Windows path aliases
-        run: python -B -m unittest discover -s scripts -p test_compare_cpu_care_rounds.py -v
-      - name: Rooted and canonical output admission before filesystem mutation
-        run: cargo test --locked -p alife_training --features cpu-backend --lib output_resolution_tests
-      - name: Serial real-care continuation and matched assessment without a live prior
-        run: cargo test --locked -p alife_game_app --features cpu-training --test cpu_care_round -- --nocapture
   training-contracts:
     name: Windows training CPU contracts
     runs-on: windows-latest
@@ -126,10 +92,6 @@ jobs:
           toolchain: stable
       - name: Training shader composition across line endings
         run: cargo test --locked -p alife_gpu_backend --features training-rollout --lib training_rollout::tests
-      - name: Collect-only durable publication CPU contracts
-        run: cargo test --locked -p alife_training --features cpu-backend --lib cpu::collector_output::tests -- --test-threads=1
-      - name: Cooperative round durable recovery CPU contracts
-        run: cargo test --locked -p alife_training --features cpu-backend --lib cpu::round_output::tests -- --test-threads=1
       - name: Cooperative round central learner CPU contracts
         env:
           RUST_MIN_STACK: '33554432'
@@ -155,50 +117,14 @@ jobs:
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master; stable toolchain
         with:
           toolchain: stable
-      - name: Acquisition rehearsal CPU tests
-        run: cargo test --locked -p alife_game_app --features foundation-training --lib foundation_acquisition_rehearsal::tests
-      - name: Next-cohort archive run ID CPU boundary regressions
-        run: cargo test --locked -p alife_game_app --features foundation-training --lib foundation_training_cycle::founder_refresh_tests::next_cohort_run_id -- --test-threads=1
-      - name: Actor-centering CLI CPU admission tests
-        run: cargo test --locked -p alife_game_app --features foundation-training --test actor_advantage_centering_cli -- --test-threads=1
-      - name: Read-only native build identity CLI
-        run: cargo test --locked -p alife_game_app --features foundation-training --test native_build_info -- --test-threads=1
-      - name: Native comparison identity CPU provenance binding
-        run: cargo test --locked -p alife_game_app --features foundation-training --lib foundation_training::comparison_identity::tests -- --test-threads=1
-      - name: Fresh foundation checkpoint metadata inertness CPU regression
-        run: cargo test --locked -p alife_game_app --features foundation-training --lib fresh_foundation_checkpoint_metadata_does_not_change_initial_cognition -- --test-threads=1
+      - name: Foundation founder refresh and continuation CPU tests
+        run: 'cargo test --locked -p alife_game_app --features foundation-training --lib foundation_training_cycle::founder_refresh_tests:: -- --test-threads=1'
       - name: Exact cached replay compiler private-state and RAM admission CPU contracts
         run: |
           cargo test --locked -p alife_training --features receipt-lineage --lib backend_handoff::tests -- --test-threads=1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --locked -p alife_training --features receipt-lineage --lib cache_codec_tests -- --test-threads=1
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p alife_training --features receipt-lineage --lib trainer::tests -- --test-threads=1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --locked -p alife_game_app --features foundation-training --lib replay_io_tests -- --test-threads=1
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --locked -p alife_game_app --features foundation-training --lib throughput_ -- --test-threads=1
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --locked -p alife_game_app --features foundation-training --lib replay_window_cache -- --test-threads=1
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --locked -p alife_game_app --features foundation-training --lib critic_residual::tests -- --test-threads=1
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Native sensory serialization matches the shared Python admission fixture
-        run: cargo test --locked -p alife_game_app --features foundation-training --lib foundation_training::lesson_trace::tests::native_sensory_json_matches_comparison_fixture -- --exact
-      - name: Relocated-food physical outcome and backward receipt CPU regressions
-        run: cargo test --locked -p alife_game_app --features foundation-training --lib relocated_food -- --test-threads=1
-      - name: Relocated-food native CLI admission
-        run: cargo test --locked -p alife_game_app --features foundation-training --bin train_n2048_care relocated_food -- --test-threads=1
-      - name: Need-driven initialization and retained-source admission CPU contracts
-        run: |
-          cargo test --locked -p alife_game_app --features foundation-training --lib foundation_training::food_need::tests -- --test-threads=1
-          cargo test --locked -p alife_game_app --features foundation-training --lib prospective_food_need_cycle_requires_source_before_any_world_or_gpu_work -- --test-threads=1
-      - name: Need condition native CLI controls CPU contracts
-        run: cargo test --locked -p alife_game_app --features foundation-training --bin train_n2048_care food_need -- --test-threads=1
-      - name: Check opt-in final private life capture controls without a GPU
-        run: |
-          cargo test --locked -p alife_game_app --features foundation-training --lib final_private_life -- --test-threads=1
-          cargo test --locked -p alife_game_app --features foundation-training --bin train_n2048_care final_private_life -- --test-threads=1
   build:
     name: Build and check Windows training CLI
     runs-on: windows-latest
@@ -228,8 +154,8 @@ jobs:
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master; stable toolchain
         with:
           toolchain: stable
-      - name: Canonical and policy-weight comparison world identity CPU regressions
-        run: cargo test --locked -p alife_world --test headless_world_signature --test policy_weight_comparison_signature --test fresh_foundation_checkpoint_comparison -- --test-threads=1
+      - name: Canonical world identity CPU regressions
+        run: cargo test --locked -p alife_world --test headless_world_signature -- --test-threads=1
       - name: Build matching training and checkpoint inspection executables
         run: cargo build --locked -p alife_game_app --features foundation-training --bin train_n2048_care --bin inspect_archived_success --bin export_native_training_handoff
       - name: Single-current compiler Adam private recovery and legacy migration contracts

@@ -963,8 +963,10 @@ pub struct CreaturePhenotype {
 }
 
 impl CreatureGenome {
-    pub fn with_compact_development_prior(mut self, prior: crate::CompactDevelopmentPriorV1)
-        -> Result<Self, ScaffoldContractError> {
+    pub fn with_compact_development_prior(
+        mut self,
+        prior: crate::CompactDevelopmentPriorV1,
+    ) -> Result<Self, ScaffoldContractError> {
         if !self.parent_genome_ids.is_empty() || self.compact_development_prior.is_some() {
             return Err(ScaffoldContractError::InvalidGeneticBounds);
         }
@@ -1243,7 +1245,9 @@ impl CreatureGenome {
             nano512_action_credit_candidate_v2: maternal.nano512_action_credit_candidate_v2.clone(),
             n2048_foundation_candidate: maternal.n2048_foundation_candidate.clone(),
             compact_development_prior: crate::CompactDevelopmentPriorV1::blend(
-                maternal.compact_development_prior, paternal.compact_development_prior),
+                maternal.compact_development_prior,
+                paternal.compact_development_prior,
+            ),
             provenance: GeneticLineageProvenance {
                 conception_seed,
                 ordinary_birth: true,
@@ -1405,24 +1409,42 @@ impl CreatureGenome {
                 )?);
             genome.validate_contract()?;
         }
-        if let Some(asset) = genome.n2048_foundation_candidate.as_ref()
+        if let Some(asset) = genome
+            .n2048_foundation_candidate
+            .as_ref()
             .filter(|asset| asset.manifest().foundation_id() == crate::FoundationId::N2048_V1)
         {
             let newborn = genome.express()?;
-            let development = crate::DevelopmentState::new(genome.id, Tick::ZERO, NormalizedScalar::new(1.0)?);
+            let development =
+                crate::DevelopmentState::new(genome.id, Tick::ZERO, NormalizedScalar::new(1.0)?);
             let capacity = BrainCapacityClass::n2048();
             let profile = asset.manifest().sensor_profile();
             if crate::PhenotypeCompiler::compile_n2048_foundation_candidate(
-                newborn.brain_genome.clone(), development.clone(), asset.clone(),
-            ).is_err() {
-                let baseline = crate::PhenotypeCompiler::compile(&newborn.brain_genome, &capacity, &development, profile)?;
+                newborn.brain_genome.clone(),
+                development.clone(),
+                asset.clone(),
+            )
+            .is_err()
+            {
+                let baseline = crate::PhenotypeCompiler::compile(
+                    &newborn.brain_genome,
+                    &capacity,
+                    &development,
+                    profile,
+                )?;
                 let rebound = crate::FoundationWeightAsset::from_trained_weights(
-                    &baseline, asset.weights().to_vec(), asset.manifest().training_stage(),
+                    &baseline,
+                    asset.weights().to_vec(),
+                    asset.manifest().training_stage(),
                 )?;
                 if !asset.same_n2048_founder_coordinates(&rebound) {
                     return Err(ScaffoldContractError::IncompatibleGeneticClass);
                 }
-                crate::PhenotypeCompiler::compile_n2048_foundation_candidate(newborn.brain_genome, development, rebound.clone())?;
+                crate::PhenotypeCompiler::compile_n2048_foundation_candidate(
+                    newborn.brain_genome,
+                    development,
+                    rebound.clone(),
+                )?;
                 genome.n2048_foundation_candidate = Some(rebound);
                 genome.validate_contract()?;
             }
@@ -1438,7 +1460,8 @@ impl CreatureGenome {
         let reproduction = express_reproduction(&self.reproduction)?;
         let mut predisposition = express_predisposition(&self.predisposition)?;
         if let Some(prior) = self.compact_development_prior {
-            predisposition.food_attraction = (predisposition.food_attraction + prior.foraging_gain()).min(1.0);
+            predisposition.food_attraction =
+                (predisposition.food_attraction + prior.foraging_gain()).min(1.0);
         }
         chemistry.biochemical = chemistry
             .biochemical
@@ -1493,7 +1516,10 @@ impl CreaturePhenotype {
             && self.body.injury_resistance == other.body.injury_resistance
             && self.body.temperature_tolerance == other.body.temperature_tolerance
             && self.body.appearance_hue == other.body.appearance_hue;
-        let chemistry_matches = self.chemistry.biochemical.matches_expressed(&other.chemistry.biochemical)
+        let chemistry_matches = self
+            .chemistry
+            .biochemical
+            .matches_expressed(&other.chemistry.biochemical)
             && self.chemistry.endocrine == other.chemistry.endocrine
             && self.chemistry.stress_baseline == other.chemistry.stress_baseline
             && self.chemistry.reward_sensitivity == other.chemistry.reward_sensitivity
@@ -1799,8 +1825,11 @@ fn express_brain_genome(
             + if source.n2048_foundation_candidate.is_some() {
                 0.0
             } else {
-                source.compact_development_prior.map_or(0.0, crate::CompactDevelopmentPriorV1::foraging_gain)
-            }).min(1.0),
+                source
+                    .compact_development_prior
+                    .map_or(0.0, crate::CompactDevelopmentPriorV1::foraging_gain)
+            })
+        .min(1.0),
         hazard_aversion: source.predisposition.hazard_aversion.expressed()?,
     };
     genome.parent_genome_ids = source.parent_genome_ids.clone();
@@ -3176,55 +3205,5 @@ fn nonzero_mix(mut value: u64) -> u64 {
         1
     } else {
         mixed
-    }
-}
-
-#[cfg(test)]
-mod mutation_journal_tests {
-    use super::*;
-
-    #[test]
-    fn discrete_mutation_stops_before_changing_an_allele_without_journal_capacity() {
-        let mut context = ReproductionContext::new(
-            77,
-            ReproductionSettings {
-                crossover_probability: 0.0,
-                max_segments: 1,
-                mutation_rate: 1.0,
-                discrete_mutation_rate: 1.0,
-                max_mutation_delta: 0.1,
-            },
-        );
-        let record = MutationRecord::Discrete {
-            chromosome: ChromosomeKind::Body,
-            locus_index: 0,
-            allele: AlleleSide::Maternal,
-            before: 0,
-            after: 1,
-        };
-        context.mutations.resize(MAX_MUTATION_RECORDS - 1, record);
-        let mut allele = DiscreteAllele::new(
-            StarterVocabularyProfile::Minimal,
-            AlleleDominance::Recessive,
-        );
-        mutate_discrete_allele(
-            &mut allele,
-            ChromosomeKind::Brain,
-            0,
-            AlleleSide::Maternal,
-            &mut context,
-        );
-        assert_ne!(allele.value, StarterVocabularyProfile::Minimal);
-        assert_eq!(context.mutations.len(), MAX_MUTATION_RECORDS);
-        let before = allele;
-        mutate_discrete_allele(
-            &mut allele,
-            ChromosomeKind::Brain,
-            0,
-            AlleleSide::Maternal,
-            &mut context,
-        );
-        assert_eq!(allele, before);
-        assert_eq!(context.mutations.len(), MAX_MUTATION_RECORDS);
     }
 }

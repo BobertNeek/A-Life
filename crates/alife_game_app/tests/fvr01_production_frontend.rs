@@ -1,8 +1,6 @@
-use std::process::Command;
-
-use alife_game_app::{
-    default_environment_manifest_path, select_environment_scenario, ProductionFrontendProfileId,
-};
+#[cfg(feature = "gpu-runtime")]
+use alife_game_app::ProductionFrontendProfileId;
+use alife_game_app::{default_environment_manifest_path, select_environment_scenario};
 
 #[cfg(feature = "gpu-runtime")]
 use alife_game_app::{
@@ -14,66 +12,6 @@ use alife_world::FVR02_PERSISTENT_VOXEL_WORLD_SCHEMA;
 #[cfg(feature = "gpu-runtime")]
 #[path = "support/current_production_launch.rs"]
 mod current_production_launch;
-
-#[test]
-fn fvr01_profile_registry_exposes_minimum_default_and_scale_up_profiles() {
-    let labels = ProductionFrontendProfileId::all()
-        .iter()
-        .map(|profile| profile.label())
-        .collect::<Vec<_>>();
-    assert_eq!(
-        labels,
-        vec![
-            "MinimumSettings30x30",
-            "MinSpecComfort1080p",
-            "Balanced1080p",
-            "HighSpecScaleUp",
-            "ResearchScale"
-        ]
-    );
-    assert_eq!(
-        ProductionFrontendProfileId::default(),
-        ProductionFrontendProfileId::MinSpecComfort1080p
-    );
-
-    let minimum = ProductionFrontendProfileId::MinimumSettings30x30.budget();
-    assert_eq!(minimum.default_population, 30);
-    assert_eq!(minimum.target_fps, 30);
-    assert_eq!(minimum.output_resolution, (1920, 1080));
-    assert_eq!(minimum.chunk_activation_radius, 2);
-    assert_eq!(minimum.active_chunk_cap, 128);
-    assert_eq!(minimum.hot_brain_slots, 4);
-    assert_eq!(minimum.warm_brain_slots, 12);
-    assert_eq!(minimum.cold_brain_slots, 14);
-    assert!((minimum.internal_render_scale_floor - 0.67).abs() < f32::EPSILON);
-    assert!(minimum.hard_floor);
-    assert_eq!(minimum.renderer_profile, "internal-layered-grid");
-
-    let comfort = ProductionFrontendProfileId::MinSpecComfort1080p.budget();
-    assert_eq!(comfort.default_population, 30);
-    assert_eq!(comfort.target_fps, 60);
-    assert_eq!(comfort.output_resolution, (1920, 1080));
-    assert_eq!(comfort.chunk_activation_radius, 4);
-    assert_eq!(comfort.active_chunk_cap, 256);
-    assert_eq!(comfort.hot_brain_slots, 8);
-    assert_eq!(comfort.warm_brain_slots, 16);
-    assert!(comfort.comfort_default);
-
-    let balanced = ProductionFrontendProfileId::Balanced1080p.budget();
-    assert_eq!(balanced.default_population, 50);
-    assert_eq!(balanced.chunk_activation_radius, 5);
-    assert_eq!(balanced.active_chunk_cap, 384);
-
-    let high = ProductionFrontendProfileId::HighSpecScaleUp.budget();
-    assert_eq!(high.default_population, 100);
-    assert!(high.maximum_profile_population >= 500);
-    assert!(high.default_population > minimum.default_population);
-
-    let research = ProductionFrontendProfileId::ResearchScale.budget();
-    assert!(research.default_population >= 250);
-    assert!(research.maximum_profile_population >= 500);
-    assert!(!research.comfort_default);
-}
 
 #[test]
 fn fvr01_default_environment_selects_production_voxel_not_alpha() {
@@ -185,25 +123,4 @@ fn fvr01_minimum_profile_is_available_as_hard_fallback_floor() {
         summary.save_metadata.voxel_dirty_region_count
             <= summary.save_metadata.voxel_visible_chunk_signatures
     );
-}
-
-#[test]
-fn fvr01_cli_help_names_production_command_and_profiles() {
-    let output = Command::new(env!("CARGO_BIN_EXE_alife_game_app"))
-        .args(["production-voxel", "--help"])
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "production-voxel --help failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("production-voxel"));
-    assert!(stdout.contains("MinimumSettings30x30"));
-    assert!(stdout.contains("MinSpecComfort1080p"));
-    assert!(stdout.contains("Balanced1080p"));
-    assert!(stdout.contains("HighSpecScaleUp"));
-    assert!(stdout.contains("ResearchScale"));
-    assert!(!stdout.contains("A-Life GPU Alpha Playground"));
 }

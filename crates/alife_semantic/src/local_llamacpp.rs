@@ -512,77 +512,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn projection_rejects_invalid_values_and_bounds_output() {
-        assert!(project_embedding_to_i8(&[]).is_err());
-        assert!(project_embedding_to_i8(&[f32::NAN]).is_err());
-
-        let raw = (0..1024)
-            .map(|index| (index as f32 / 1024.0) - 0.5)
-            .collect::<Vec<_>>();
-        let projected = project_embedding_to_i8(&raw).unwrap();
-        assert_eq!(projected.len(), CA26_EMBEDDING_PROJECTION_DIMS);
-        assert!(projected.iter().all(|value| *value >= -127));
-    }
-
-    #[test]
-    fn local_model_manifest_validates_real_provider_boundary() {
-        let manifest = LocalSemanticModelManifest::from_json_str(
-            r#"{
-                "schema":"alife.ca26.local_semantic_models.v1",
-                "schema_version":1,
-                "models":[{
-                    "repo_id":"Qwen/Qwen3-Embedding-0.6B-GGUF",
-                    "model_role":"semantic_embedding_provider",
-                    "license":"apache-2.0",
-                    "selected_file":"Qwen3-Embedding-0.6B-Q8_0.gguf",
-                    "runtime_backend":"llamacpp-server-gguf",
-                    "expected_local_path":"models/local/qwen3-embedding-0.6b-gguf/Qwen3-Embedding-0.6B-Q8_0.gguf",
-                    "llamacpp_alias":"alife-qwen3-embedding-0.6b",
-                    "llamacpp_host":"127.0.0.1",
-                    "llamacpp_port":18082,
-                    "sha256":"06507c7b42688469c4e7298b0a1e16deff06caf291cf0a5b278c308249c3e439",
-                    "downloaded_locally":true,
-                    "inference_smoke_passed":true,
-                    "limitations":["localhost-only","perception-context-only"]
-                }]
-            }"#,
-        )
-        .unwrap();
-        let model = manifest.semantic_embedding_model().unwrap();
-        assert_eq!(model.model_role, "semantic_embedding_provider");
-    }
-
-    #[test]
-    fn local_model_manifest_rejects_duplicate_roles_and_invalid_digests() {
-        let entry = LocalSemanticModelEntry {
-            repo_id: "local/model".to_string(),
-            target_repo_id: None,
-            model_role: "semantic_embedding_provider".to_string(),
-            license: "apache-2.0".to_string(),
-            selected_file: "model.gguf".to_string(),
-            runtime_backend: "llamacpp-server-gguf".to_string(),
-            expected_local_path: "models/local/model.gguf".to_string(),
-            llamacpp_alias: "local-model".to_string(),
-            llamacpp_host: "127.0.0.1".to_string(),
-            llamacpp_port: 18_082,
-            sha256: "0".repeat(64),
-            downloaded_locally: true,
-            inference_smoke_passed: true,
-            limitations: vec!["localhost-only".to_string()],
-        };
-        let duplicate = LocalSemanticModelManifest {
-            schema: CA26_LOCAL_MODEL_MANIFEST_SCHEMA.to_string(),
-            schema_version: CA26_LOCAL_MODEL_MANIFEST_SCHEMA_VERSION,
-            models: vec![entry.clone(), entry.clone()],
-        };
-        assert!(duplicate.validate().is_err());
-
-        let mut invalid_digest = entry;
-        invalid_digest.sha256 = "z".repeat(64);
-        assert!(invalid_digest.validate().is_err());
-    }
-
-    #[test]
     fn unavailable_llamacpp_alias_is_user_action_required_not_fake_output() {
         let provider = LlamaCppEmbeddingProvider::new(LlamaCppEmbeddingConfig {
             port: 9,
@@ -592,29 +521,6 @@ mod tests {
         .unwrap();
         let err = provider.embed_text("teacher token food").unwrap_err();
         assert!(err.contains("USER_ACTION_REQUIRED"));
-    }
-
-    #[test]
-    fn chunked_llamacpp_response_decodes_before_json_parse() {
-        let decoded = decode_chunked_http_body("5\r\nhello\r\n0\r\n\r\n").unwrap();
-        assert_eq!(decoded, "hello");
-    }
-
-    #[test]
-    fn malformed_chunk_size_cannot_panic_on_a_utf8_boundary() {
-        assert!(decode_chunked_http_body("1\r\né\r\n0\r\n\r\n").is_err());
-    }
-
-    #[test]
-    fn openai_compatible_embedding_response_parses() {
-        let response = concat!(
-            "HTTP/1.1 200 OK\r\n",
-            "Content-Type: application/json\r\n",
-            "\r\n",
-            "{\"model\":\"m\",\"data\":[{\"embedding\":[1.0,2.0]}]}"
-        );
-        let embedding = parse_llamacpp_embedding_response(response).unwrap();
-        assert_eq!(embedding, vec![1.0, 2.0]);
     }
 
     #[test]

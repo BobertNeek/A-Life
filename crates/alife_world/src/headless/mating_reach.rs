@@ -12,13 +12,6 @@ pub(super) struct MatingReachCandidates<'a> {
     boxes: Vec<&'a [f32; 6]>,
 }
 
-#[cfg(test)]
-impl MatingReachCandidates<'_> {
-    pub(super) fn candidate_counts(&self) -> (usize, usize) {
-        (self.objects.len(), self.boxes.len())
-    }
-}
-
 impl HeadlessWorld {
     pub(super) fn mating_segment_clear<'a>(
         &'a self,

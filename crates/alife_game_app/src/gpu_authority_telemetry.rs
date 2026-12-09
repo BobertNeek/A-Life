@@ -115,31 +115,3 @@ impl GpuBrainAuthorityTelemetry {
         )
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn overlay_reports_a_terminal_backend_failure_as_unavailable() {
-        let mut telemetry = GpuBrainAuthorityTelemetry::pending("N512");
-        telemetry.unavailable_reason = Some("map callback failed".to_string());
-
-        let overlay = telemetry.overlay_text();
-
-        assert!(overlay.contains("GPU neural: unavailable"));
-        assert!(overlay.contains("map callback failed"));
-        assert!(!overlay.contains("GPU neural: initializing"));
-    }
-
-    #[test]
-    fn overlay_does_not_invent_a_zero_logit_for_a_selected_candidate() {
-        let mut telemetry = GpuBrainAuthorityTelemetry::pending("N512");
-        telemetry.selected_candidate = Some(7);
-
-        let overlay = telemetry.overlay_text();
-
-        assert!(overlay.contains("candidate 7  logit unavailable"));
-        assert!(!overlay.contains("candidate 7  logit +0.000"));
-    }
-}

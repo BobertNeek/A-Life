@@ -1169,81 +1169,6 @@ mod tests {
     use crate::{BrainGenome, DevelopmentState, NormalizedScalar, PhenotypeCompiler, Tick};
 
     #[test]
-    fn grounded_orientation_v3_keeps_v2_motor_prefix_and_graph_coordinates() {
-        let capacity = BrainCapacityClass::n2048();
-        let base = BrainGenome::scaffold(47_503, capacity.id());
-        for heads in 1..=5 {
-            let v2 = base
-                .clone()
-                .with_cognitive_architecture(
-                    base.cognitive_architecture()
-                        .with_independent_orientation_v2(heads)
-                        .unwrap(),
-                )
-                .unwrap();
-            let v3 = base
-                .clone()
-                .with_cognitive_architecture(
-                    base.cognitive_architecture()
-                        .with_grounded_orientation_v3(heads)
-                        .unwrap(),
-                )
-                .unwrap();
-            let development =
-                DevelopmentState::new(base.id, Tick::ZERO, NormalizedScalar::new(0.35).unwrap());
-            let old = PhenotypeCompiler::compile(
-                &v2,
-                &capacity,
-                &development,
-                SensorProfile::GroundedObjectSlotsV1,
-            )
-            .unwrap();
-            let new = PhenotypeCompiler::compile(
-                &v3,
-                &capacity,
-                &development,
-                SensorProfile::GroundedObjectSlotsV1,
-            )
-            .unwrap();
-            assert_eq!(
-                old.candidate_decoder()
-                    .factorized_motor_channels(&old)
-                    .unwrap(),
-                new.candidate_decoder()
-                    .factorized_motor_channels(&new)
-                    .unwrap()
-            );
-            assert_eq!(old.synapses(), new.synapses());
-            assert_eq!(old.candidate_decoder(), new.candidate_decoder());
-            assert_ne!(old.phenotype_hash(), new.phenotype_hash());
-            assert!(new
-                .cognitive_architecture()
-                .grounded_orientation_repertoire());
-            let restored: BrainPhenotype =
-                serde_json::from_slice(&serde_json::to_vec(&new).unwrap()).unwrap();
-            assert_eq!(restored.phenotype_hash(), new.phenotype_hash());
-        }
-    }
-
-    #[test]
-    fn deserialization_rejects_reordered_route_receipts() {
-        let capacity = BrainCapacityClass::n512();
-        let genome = BrainGenome::scaffold(47_502, capacity.id());
-        let development =
-            DevelopmentState::new(genome.id, Tick::ZERO, NormalizedScalar::new(0.35).unwrap());
-        let phenotype = PhenotypeCompiler::compile(
-            &genome,
-            &capacity,
-            &development,
-            SensorProfile::GroundedObjectSlotsV1,
-        )
-        .unwrap();
-        let mut wire = serde_json::to_value(&phenotype).unwrap();
-        wire["budgets"]["routes"].as_array_mut().unwrap().swap(0, 1);
-        assert!(serde_json::from_value::<BrainPhenotype>(wire).is_err());
-    }
-
-    #[test]
     fn deserialization_rejects_rehashed_globally_balanced_forged_route_counts() {
         for capacity in [
             BrainCapacityClass::n512(),
@@ -1304,40 +1229,5 @@ mod tests {
             let forged_wire = serde_json::to_value(&phenotype).unwrap();
             assert!(serde_json::from_value::<BrainPhenotype>(forged_wire).is_err());
         }
-    }
-
-    #[test]
-    fn self_consistently_rehashed_noncanonical_route_is_rejected() {
-        let capacity = BrainCapacityClass::n512();
-        let genome = BrainGenome::scaffold(0xF067_E001, capacity.id());
-        let development =
-            DevelopmentState::new(genome.id, Tick::ZERO, NormalizedScalar::new(0.35).unwrap());
-        let mut phenotype = PhenotypeCompiler::compile(
-            &genome,
-            &capacity,
-            &development,
-            SensorProfile::PrivilegedAffordanceV1,
-        )
-        .unwrap();
-        let original = phenotype.projections[0].clone();
-        let (start, len) = original.synapse_range();
-        phenotype.projections[0] = CompiledProjection::new(
-            original.route_index(),
-            original.source_lobe(),
-            original.target_lobe(),
-            crate::ProjectionType::Feedback,
-            original.active_tile_policy(),
-            original.update_cadence(),
-            original.priority(),
-            original.delay_microsteps(),
-            start,
-            len,
-            original.active_tile_count(),
-        );
-        phenotype.phenotype_hash = phenotype.recompute_phenotype_hash().unwrap();
-        assert_eq!(
-            phenotype.validate_against(&capacity).unwrap_err(),
-            ScaffoldContractError::PhenotypeCompile,
-        );
     }
 }

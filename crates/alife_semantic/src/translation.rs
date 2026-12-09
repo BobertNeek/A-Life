@@ -233,7 +233,10 @@ pub fn normalize_creature_english_words(text: &str) -> Vec<String> {
                 ("look", "at") | ("looking", "at") | ("looked", "at") | ("check", "out") => {
                     Some(&["look"])
                 }
-                ("go", "away") | ("back", "off") | ("back", "up") | ("step", "back")
+                ("go", "away")
+                | ("back", "off")
+                | ("back", "up")
+                | ("step", "back")
                 | ("run", "away") => Some(&["retreat"]),
                 ("stay", "away") | ("keep", "away") => Some(&["no", "approach"]),
                 ("watch", "out") | ("look", "out") | ("be", "careful") => Some(&["danger"]),
@@ -399,9 +402,7 @@ fn canonicalize_english_lemma(word: &str) -> String {
         "thorns" | "spike" | "spikes" | "spiky" | "prickly" | "briar" => Some("thorn"),
         "toxins" | "toxic" | "venom" => Some("toxin"),
         "poisonous" | "poisons" => Some("poison"),
-        "pains" | "painful" | "ouch" | "ow" | "sting" | "stings" | "shock" | "ache" => {
-            Some("pain")
-        }
+        "pains" | "painful" | "ouch" | "ow" | "sting" | "stings" | "shock" | "ache" => Some("pain"),
         "hurts" | "hurting" | "wound" | "wounded" | "injured" => Some("hurt"),
         "dangerous" | "hazard" | "hazards" | "unsafe" | "careful" | "beware" => Some("danger"),
         "rotten" | "spoiled" | "yuck" | "yucky" | "nasty" | "bitter" | "gross" => Some("bad"),
@@ -423,9 +424,7 @@ fn canonicalize_english_lemma(word: &str) -> String {
         "stays" | "staying" | "stayed" | "stand" | "standing" => Some("stay"),
         "waits" | "waiting" | "waited" => Some("wait"),
         "stops" | "stopping" | "stopped" | "halt" | "freeze" => Some("stop"),
-        "plays" | "playing" | "played" | "bounce" | "bouncing" | "roll" | "rolling" => {
-            Some("play")
-        }
+        "plays" | "playing" | "played" | "bounce" | "bouncing" | "roll" | "rolling" => Some("play"),
         "rests" | "resting" | "rested" | "nap" | "napping" | "relax" | "sit" | "sitting" => {
             Some("rest")
         }

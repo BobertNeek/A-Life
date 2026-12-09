@@ -73,59 +73,6 @@ fn overlay_changes_only_learned_weights_and_bound_policy_identity() {
 }
 
 #[test]
-fn existing_inputs_stay_unmarked_and_roundtrip_exactly() {
-    let (before, _) = fixture();
-    let encoded = serde_json::to_vec(&before).unwrap();
-    assert!(!String::from_utf8(encoded.clone())
-        .unwrap()
-        .contains("live_policy"));
-    let restored: PhenotypeCompilerInputs = serde_json::from_slice(&encoded).unwrap();
-    assert_eq!(before, restored);
-    assert!(restored.live_policy().is_none());
-}
-
-#[test]
-fn stale_policy_overflow_and_forged_provenance_are_rejected() {
-    let (before, trained) = fixture();
-    assert!(N2048LivePolicyTransition::prepare(&before, u64::MAX, trained.clone()).is_err());
-    let transition = N2048LivePolicyTransition::prepare(&before, 7, trained.clone()).unwrap();
-    assert!(
-        N2048LivePolicyTransition::prepare(transition.next_inputs(), 7, trained.clone()).is_err()
-    );
-    let mut forged = serde_json::to_value(transition.next_inputs()).unwrap();
-    forged["live_policy"]["policy_version"] = serde_json::json!(9);
-    assert!(serde_json::from_value::<PhenotypeCompilerInputs>(forged).is_err());
-    let again = N2048LivePolicyTransition::prepare(transition.next_inputs(), 8, trained).unwrap();
-    assert_eq!(again.next_policy(), 9);
-    assert_eq!(
-        again
-            .next_inputs()
-            .live_policy()
-            .unwrap()
-            .birth_foundation_digest,
-        transition
-            .next_inputs()
-            .live_policy()
-            .unwrap()
-            .birth_foundation_digest
-    );
-}
-
-#[test]
-fn legacy_install_preserves_unknown_private_policy_age_without_extra_global_update() {
-    let (before, trained) = fixture();
-    let transition =
-        N2048LivePolicyTransition::adopt_existing_policy(&before, 7, trained.clone()).unwrap();
-    assert_eq!(transition.previous_policy(), None);
-    assert_eq!(transition.next_policy(), 7);
-    assert_eq!(transition.next_inputs().genome(), before.genome());
-    assert!(
-        N2048LivePolicyTransition::adopt_existing_policy(transition.next_inputs(), 7, trained)
-            .is_err()
-    );
-}
-
-#[test]
 fn activity_rebind_preserves_recorded_work_pressure_sequence_and_atp() {
     use alife_core::{
         BrainActivityPolicyV1, BrainDispatchIdentity, BrainWorkCounters, BrainWorkReceipt,

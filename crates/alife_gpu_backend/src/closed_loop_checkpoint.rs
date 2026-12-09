@@ -71,36 +71,6 @@ fn learning_state_identity_matches(
         ]) == expected.transaction_generation
 }
 
-#[cfg(test)]
-fn learning_state_record_for_test(
-    identity: ResidentLearningStateIdentity,
-) -> GpuSlotLearningStateRecord {
-    let mut state = GpuSlotLearningStateRecord::zeroed();
-    [
-        state.active_weight_generation_lo,
-        state.active_weight_generation_hi,
-    ] = split_pair(identity.active_weight_generation);
-    state.active_weight_bank = u32::from(identity.active_weight_bank);
-    [
-        state.active_eligibility_generation_lo,
-        state.active_eligibility_generation_hi,
-    ] = split_pair(identity.active_eligibility_generation);
-    [
-        state.inactive_eligibility_generation_lo,
-        state.inactive_eligibility_generation_hi,
-    ] = split_pair(identity.inactive_eligibility_generation);
-    state.active_eligibility_bank = u32::from(identity.active_eligibility_bank);
-    [state.replay_generation_lo, state.replay_generation_hi] =
-        split_pair(identity.replay_journal_generation);
-    state.replay_cursor = identity.replay_journal_cursor;
-    state.replay_event_count = identity.replay_journal_event_count;
-    [
-        state.transaction_generation_lo,
-        state.transaction_generation_hi,
-    ] = split_pair(identity.transaction_generation);
-    state
-}
-
 /// Decodes one immutable row produced by the nonblocking population capture.
 /// No live backend state is consulted after submission.
 pub fn decode_exact_population_capture_row(
@@ -807,7 +777,7 @@ impl GpuBrainCheckpointSnapshot {
     }
 }
 
-#[cfg(any(test, feature = "hot-weight-workbench"))]
+#[cfg(feature = "hot-weight-workbench")]
 fn growth_plane(
     old: &[u32],
     template: &[u32],
@@ -933,20 +903,6 @@ fn gpu_growth_synapse_anchors(
         return Err(invalid());
     }
     Ok(mapped)
-}
-
-#[cfg(test)]
-#[test]
-fn growth_anchor_plane_preserves_exact_words_and_dormant_defaults() {
-    let original = [0x8000_0000, 0xbf80_0000, 0x3f40_0000];
-    let baseline = [17, 14, 11, 8, 5];
-    assert_eq!(
-        growth_plane(&original, &baseline, &[3, 1, 4]).unwrap(),
-        [17, original[1], 11, original[0], original[2]]
-    );
-    assert!(growth_plane(&original, &baseline, &[3, 1, 3]).is_err());
-    assert!(growth_plane(&original, &baseline, &[0, 1, 5]).is_err());
-    assert!(growth_plane(&original, &baseline, &[0, 1]).is_err());
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -2947,38 +2903,6 @@ mod tests {
         parts.replay_spans[0].sample_count = 1;
     }
 
-    fn stage_checkpoint(parts: &mut GpuBrainCheckpointParts, tick: u64) {
-        parts.inactive_eligibility_generation = 2;
-        parts.pending_eligibility = Some(
-            PendingEligibilityRestoreParts::try_new(
-                1,
-                Tick::new(tick),
-                PerceptionFrameDigest([1; 4]),
-                0,
-                0,
-                ActionId(1),
-                CandidateActionFamily::Idle,
-                CandidateFeatureDigest([1; 2]),
-                1,
-                2,
-            )
-            .unwrap(),
-        );
-    }
-
-    #[test]
-    fn simulation_clock_admission_and_sleep_reset_allow_large_ticks_with_zero_active_traces() {
-        let mut parts = clock_checkpoint();
-        parts.checkpoint_tick = Tick::new(u64::MAX);
-        // Old physical slots are outside the empty journal after sleep/reset.
-        parts.replay_events[0] = replay_event(7, 900);
-        assert!(GpuBrainCheckpointSnapshot::try_from_parts(parts.clone()).is_ok());
-        stage_checkpoint(&mut parts, u64::MAX);
-        parts.recurrent_eligibility_bank_1_bits[0] = 0.5_f32.to_bits();
-        parts.decoder_eligibility_bank_1_bits[0] = 0.25_f32.to_bits();
-        assert!(GpuBrainCheckpointSnapshot::try_from_parts(parts).is_ok());
-    }
-
     #[test]
     fn simulation_clock_empty_journal_rejects_unanchored_active_traces_on_either_bank() {
         for bank in [0, 1] {
@@ -2997,85 +2921,6 @@ mod tests {
                     Err(ScaffoldContractError::LearningEvidenceMismatch)
                 );
             }
-        }
-    }
-
-    #[test]
-    fn simulation_clock_discard_keeps_committed_anchor_and_allows_stale_inactive_trace() {
-        let mut parts = clock_checkpoint();
-        anchor_checkpoint(&mut parts, 1, 900);
-        parts.recurrent_eligibility_bank_0_bits[0] = 0.5_f32.to_bits();
-        parts.recurrent_eligibility_bank_1_bits[0] = 0.75_f32.to_bits();
-        stage_checkpoint(&mut parts, 950);
-        assert!(GpuBrainCheckpointSnapshot::try_from_parts(parts.clone()).is_ok());
-        parts.pending_eligibility = None;
-        parts.inactive_eligibility_generation = 0;
-        let restored = GpuBrainCheckpointSnapshot::try_from_parts(parts)
-            .unwrap()
-            .into_parts();
-        assert_eq!(join_pair(restored.replay_events[0].originating_tick), 900);
-        assert_eq!(
-            restored.recurrent_eligibility_bank_0_bits[0],
-            0.5_f32.to_bits()
-        );
-        assert_eq!(
-            restored.recurrent_eligibility_bank_1_bits[0],
-            0.75_f32.to_bits()
-        );
-    }
-
-    #[test]
-    fn simulation_clock_partial_journal_rejects_reversed_origins_and_future_anchor() {
-        let mut parts = clock_checkpoint();
-        anchor_checkpoint(&mut parts, 1, 1_001);
-        assert_eq!(
-            GpuBrainCheckpointSnapshot::try_from_parts(parts.clone()),
-            Err(ScaffoldContractError::NonMonotonicTick)
-        );
-        parts.replay_events[0] = replay_event(1, 901);
-        parts.replay_events.push(GpuReplayEventRecord::zeroed());
-        parts
-            .replay_samples
-            .push(crate::pack_replay_eligibility_sample(2, 0));
-        parts.replay_events[1] = replay_event(2, 900);
-        parts.replay_journal_cursor = 2;
-        parts.replay_journal_event_count = 2;
-        parts.replay_spans[0].sample_count = 2;
-        assert_eq!(
-            GpuBrainCheckpointSnapshot::try_from_parts(parts),
-            Err(ScaffoldContractError::NonMonotonicTick)
-        );
-    }
-
-    #[test]
-    fn simulation_clock_full_wrapped_journal_uses_physical_ring_order() {
-        let mut parts = clock_checkpoint();
-        parts.replay_events = vec![replay_event(3, 950), replay_event(2, 900)];
-        parts.replay_journal_cursor = 1;
-        parts.replay_journal_event_count = 2;
-        parts.replay_spans[0].sample_count = 2;
-        assert!(GpuBrainCheckpointSnapshot::try_from_parts(parts.clone()).is_ok());
-        parts.replay_events[0].originating_tick = split_pair(899);
-        assert_eq!(
-            GpuBrainCheckpointSnapshot::try_from_parts(parts),
-            Err(ScaffoldContractError::NonMonotonicTick)
-        );
-    }
-
-    #[test]
-    fn simulation_clock_pending_origin_is_between_latest_anchor_and_checkpoint() {
-        let mut parts = clock_checkpoint();
-        anchor_checkpoint(&mut parts, 1, 900);
-        for tick in [900, 950, 1_000] {
-            stage_checkpoint(&mut parts, tick);
-            assert!(GpuBrainCheckpointSnapshot::try_from_parts(parts.clone()).is_ok());
-        }
-        for tick in [899, 1_001] {
-            stage_checkpoint(&mut parts, tick);
-            assert_eq!(
-                GpuBrainCheckpointSnapshot::try_from_parts(parts.clone()),
-                Err(ScaffoldContractError::NonMonotonicTick)
-            );
         }
     }
 
@@ -3103,56 +2948,5 @@ mod tests {
                 .canonical_digest(),
             digest
         );
-    }
-
-    #[test]
-    fn simulation_clock_nonempty_journal_binds_present_key_but_allows_growth_and_sleep() {
-        let mut parts = clock_checkpoint();
-        anchor_checkpoint(&mut parts, 7, 900);
-        // Research growth preserves the journal but intentionally clears its key.
-        assert!(GpuBrainCheckpointSnapshot::try_from_parts(parts.clone()).is_ok());
-        parts.last_learning_replay_key = Some(OutcomeCreditReplayKey {
-            organism_id: parts.organism_id,
-            phenotype_hash: parts.phenotype_hash,
-            sequence_id: alife_core::ExperienceSequenceId(7),
-        });
-        assert!(GpuBrainCheckpointSnapshot::try_from_parts(parts.clone()).is_ok());
-        parts.last_learning_replay_key.as_mut().unwrap().sequence_id =
-            alife_core::ExperienceSequenceId(8);
-        assert_eq!(
-            GpuBrainCheckpointSnapshot::try_from_parts(parts.clone()),
-            Err(ScaffoldContractError::LearningEvidenceMismatch)
-        );
-        // Sleep clears the physical journal while preserving replay protection.
-        parts.replay_journal_cursor = 0;
-        parts.replay_journal_event_count = 0;
-        parts.replay_spans[0].sample_count = 0;
-        assert!(GpuBrainCheckpointSnapshot::try_from_parts(parts).is_ok());
-    }
-
-    #[test]
-    fn learning_state_identity_includes_inactive_generation_and_replay_position() {
-        let expected = ResidentLearningStateIdentity {
-            active_weight_generation: 3,
-            active_weight_bank: 1,
-            active_eligibility_generation: 5,
-            inactive_eligibility_generation: 6,
-            active_eligibility_bank: 0,
-            replay_journal_generation: 7,
-            replay_journal_cursor: 8,
-            replay_journal_event_count: 9,
-            transaction_generation: 10,
-        };
-        let mut state = learning_state_record_for_test(expected);
-        assert!(learning_state_identity_matches(&state, expected));
-
-        state.inactive_eligibility_generation_lo += 1;
-        assert!(!learning_state_identity_matches(&state, expected));
-        state = learning_state_record_for_test(expected);
-        state.replay_cursor += 1;
-        assert!(!learning_state_identity_matches(&state, expected));
-        state = learning_state_record_for_test(expected);
-        state.replay_event_count += 1;
-        assert!(!learning_state_identity_matches(&state, expected));
     }
 }

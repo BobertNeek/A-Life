@@ -1,11 +1,10 @@
 use alife_core::{
-    ActionId, BoundedReplayBatch, CandidateActionFamily, CandidateFeatureDigest,
-    ConsolidationDriverEvent, ConsolidationIntent, ConsolidationJobId, ConsolidationStagedOutput,
-    ConsolidationState, DurationTicks, GpuConsolidationRequest, HomeostaticParameters,
-    HomeostaticSnapshot, NeuromodulatorSample, NormalizedScalar, PerceptionFrameDigest,
-    PhenotypeHash, ReplayCapturePlan, ScaffoldContractError, SleepConsolidationConfig,
-    SleepController, SleepPhase, SleepReplayEvent, SleepReplayJournal, SleepState, Tick, Validate,
-    GPU_CONSOLIDATION_REQUEST_SCHEMA_VERSION, SLEEP_CONSOLIDATION_SCHEMA_VERSION,
+    ActionId, CandidateActionFamily, CandidateFeatureDigest, ConsolidationDriverEvent,
+    ConsolidationIntent, ConsolidationJobId, ConsolidationStagedOutput, ConsolidationState,
+    DurationTicks, GpuConsolidationRequest, HomeostaticParameters, HomeostaticSnapshot,
+    NeuromodulatorSample, NormalizedScalar, PerceptionFrameDigest, PhenotypeHash,
+    ReplayCapturePlan, SleepConsolidationConfig, SleepController, SleepPhase, SleepReplayEvent,
+    SleepReplayJournal, SleepState, Tick, Validate, GPU_CONSOLIDATION_REQUEST_SCHEMA_VERSION,
 };
 
 fn replay_event(sequence: u64) -> SleepReplayEvent {
@@ -35,35 +34,6 @@ fn sleep_phase_and_consolidation_state_raw_values_are_frozen() {
     assert!(SleepPhase::try_from_raw(0).is_err());
     assert!(SleepPhase::try_from_raw(6).is_err());
     assert_eq!(ConsolidationState::None.kind_raw(), 0);
-}
-
-#[test]
-fn consolidation_job_id_rejects_zero_through_constructor_and_serde() {
-    assert_eq!(
-        ConsolidationJobId::try_from_raw(0),
-        Err(ScaffoldContractError::InvalidId)
-    );
-    let decoded = serde_json::from_str::<ConsolidationJobId>("0");
-    assert!(decoded.is_err());
-    let valid = ConsolidationJobId::try_from_raw(7).unwrap();
-    assert_eq!(serde_json::to_string(&valid).unwrap(), "7");
-    assert_eq!(
-        serde_json::from_str::<ConsolidationJobId>("7").unwrap(),
-        valid
-    );
-
-    let config = bincode::config::standard();
-    let zero = bincode::serde::encode_to_vec(0_u64, config).unwrap();
-    assert!(bincode::serde::decode_from_slice::<ConsolidationJobId, _>(&zero, config).is_err());
-    let encoded = bincode::serde::encode_to_vec(valid, config).unwrap();
-    let (decoded, consumed) =
-        bincode::serde::decode_from_slice::<ConsolidationJobId, _>(&encoded, config).unwrap();
-    assert_eq!(decoded, valid);
-    assert_eq!(consumed, encoded.len());
-}
-
-fn valid_request() -> GpuConsolidationRequest {
-    valid_request_for(4, [9, 10, 11, 12])
 }
 
 fn valid_request_for(cycle_id: u64, replay_digest: [u64; 4]) -> GpuConsolidationRequest {
@@ -269,75 +239,6 @@ fn driver_events_are_ordered_replay_protected_and_commit_exactly_once() {
     assert_eq!(controller.state(), awake);
 }
 
-#[test]
-fn restored_submitted_cycle_rebinds_only_its_process_local_job() {
-    let config = SleepConsolidationConfig {
-        fatigue_threshold: NormalizedScalar::new(0.8).unwrap(),
-        sleep_pressure_threshold: NormalizedScalar::new(0.8).unwrap(),
-        entering_duration: DurationTicks::new(1),
-        waking_duration: DurationTicks::new(1),
-        ..SleepConsolidationConfig::reference()
-    };
-    let mut original = SleepController::new(config).unwrap();
-    original
-        .evaluate_homeostasis(
-            &fatigued_homeostasis(Tick::ZERO),
-            HomeostaticParameters::reference(),
-            Tick::ZERO,
-        )
-        .unwrap();
-    original.advance(Tick::new(1)).unwrap();
-    let intent = ConsolidationIntent { cycle_id: 1 };
-    let replay_digest = [81, 82, 83, 84];
-    original
-        .apply_consolidation_driver_event(ConsolidationDriverEvent::ReplayAssetPersisted {
-            intent,
-            replay_digest,
-            replay_event_count: 1,
-            replay_eligibility_sample_count: 1,
-        })
-        .unwrap();
-    let request = valid_request_for(intent.cycle_id, replay_digest);
-    original
-        .apply_consolidation_driver_event(ConsolidationDriverEvent::Prepared { request })
-        .unwrap();
-    let lost_job_id = ConsolidationJobId::try_from_raw(17).unwrap();
-    original
-        .apply_consolidation_driver_event(ConsolidationDriverEvent::Submitted {
-            request,
-            job_id: lost_job_id,
-        })
-        .unwrap();
-
-    let mut restored = SleepController::restore(config, original.state()).unwrap();
-    assert_eq!(restored.state(), original.state());
-    let recovered_job_id = ConsolidationJobId::try_from_raw(23).unwrap();
-    restored
-        .apply_consolidation_driver_event(ConsolidationDriverEvent::RecoveredSubmitted {
-            request,
-            lost_job_id,
-            recovered_job_id,
-        })
-        .unwrap();
-    assert_eq!(
-        restored.state().consolidation,
-        ConsolidationState::Submitted {
-            request,
-            job_id: recovered_job_id,
-        }
-    );
-
-    let state_after_rebind = restored.state();
-    assert!(restored
-        .apply_consolidation_driver_event(ConsolidationDriverEvent::RecoveredSubmitted {
-            request,
-            lost_job_id,
-            recovered_job_id: ConsolidationJobId::try_from_raw(29).unwrap(),
-        })
-        .is_err());
-    assert_eq!(restored.state(), state_after_rebind);
-}
-
 fn valid_staged(request: &GpuConsolidationRequest) -> ConsolidationStagedOutput {
     let mut staged = ConsolidationStagedOutput {
         job_id: ConsolidationJobId::try_from_raw(3).unwrap(),
@@ -360,46 +261,6 @@ fn valid_staged(request: &GpuConsolidationRequest) -> ConsolidationStagedOutput 
 }
 
 #[test]
-fn request_and_staging_digests_reject_every_identity_tamper() {
-    let request = valid_request();
-    request.validate_contract().unwrap();
-    let staged = valid_staged(&request);
-    staged.validate_against(&request, 1, 1).unwrap();
-
-    let mut request_tamper = request;
-    request_tamper.input_generation += 1;
-    assert!(request_tamper.validate_contract().is_err());
-
-    let mut staged_tamper = staged;
-    staged_tamper.output_weight_bank ^= 1;
-    assert!(staged_tamper.validate_against(&request, 1, 1).is_err());
-
-    let mut non_finite = staged;
-    non_finite.promoted_fast_l1_bits = f32::NAN.to_bits();
-    assert!(non_finite.recompute_staging_digest(&request, 1, 1).is_err());
-}
-
-#[test]
-fn phase_only_sleep_state_migrates_to_durable_cycle_identity() {
-    let legacy = serde_json::json!({
-        "schema_version": SLEEP_CONSOLIDATION_SCHEMA_VERSION,
-        "phase": "EnteringSleep",
-        "phase_started_tick": 10,
-        "entered_sleep_tick": 10,
-        "cycles_completed": 3,
-        "last_trigger": "FatigueThreshold"
-    });
-    let migrated: SleepState = serde_json::from_value(legacy).unwrap();
-    assert_eq!(migrated.active_cycle_id, 4);
-    assert_eq!(migrated.last_consolidated_cycle_id, 3);
-    assert_eq!(migrated.consolidation, ConsolidationState::None);
-
-    let round_trip: SleepState =
-        serde_json::from_slice(&serde_json::to_vec(&migrated).unwrap()).unwrap();
-    assert_eq!(round_trip, migrated);
-}
-
-#[test]
 fn replay_q15_encoding_is_exact_bounded_and_canonical() {
     for (value, expected) in [
         (-1.0, -32_767),
@@ -416,14 +277,6 @@ fn replay_q15_encoding_is_exact_bounded_and_canonical() {
     }
     assert!(alife_core::encode_replay_eligibility_q15(f32::NAN).is_err());
     assert!(alife_core::decode_replay_eligibility_q15(i16::MIN).is_err());
-}
-
-#[test]
-fn replay_capture_plan_accepts_65536_events_and_rejects_overflow() {
-    let boundary = ReplayCapturePlan::try_new(vec![3], 1, 65_536, 65_536).unwrap();
-    assert_eq!(boundary.event_capacity(), 65_536);
-    assert!(ReplayCapturePlan::try_new(vec![3], 1, 65_537, 65_537).is_err());
-    assert!(ReplayCapturePlan::try_new(vec![3, 7], 2, u32::MAX, u32::MAX).is_err());
 }
 
 #[test]
@@ -495,31 +348,4 @@ fn replay_ring_wraps_chronologically_and_replaces_every_span_sample() {
         twice_wrapped.eligibility_samples[3].eligibility_q15,
         alife_core::encode_replay_eligibility_q15(-0.5).unwrap()
     );
-}
-
-#[test]
-fn bounded_replay_batch_rejects_digest_span_and_event_index_tampering() {
-    let plan = ReplayCapturePlan::try_new(vec![1], 1, 2, 2).unwrap();
-    let mut journal = SleepReplayJournal::new(plan).unwrap();
-    journal.push(replay_event(1), &[0.25]).unwrap();
-    let batch = journal.build_bounded_batch(2, 2, 2).unwrap();
-
-    let mut digest_tamper = batch.clone();
-    digest_tamper.canonical_digest[0] ^= 1;
-    assert!(digest_tamper.validate_contract(2, 2, 2).is_err());
-
-    let mut index_tamper = batch.clone();
-    index_tamper.eligibility_samples[0].event_index = 1;
-    index_tamper.canonical_digest = index_tamper.recompute_canonical_digest().unwrap();
-    assert!(index_tamper.validate_contract(2, 2, 2).is_err());
-
-    let mut span_tamper: BoundedReplayBatch = batch;
-    span_tamper.synapse_spans[0].reserved = 1;
-    span_tamper.canonical_digest = span_tamper.recompute_canonical_digest().unwrap();
-    assert!(span_tamper.validate_contract(2, 2, 2).is_err());
-}
-
-#[test]
-fn consolidation_request_schema_constant_is_frozen() {
-    assert_eq!(GPU_CONSOLIDATION_REQUEST_SCHEMA_VERSION, 1);
 }

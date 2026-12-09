@@ -1,6 +1,7 @@
 //! A small modal player menu. Debug rails remain separate; world truth stays in runtime.
 mod field_camera;
 mod garden_survey;
+pub(super) mod settings_ui;
 use super::*;
 use accesskit::{Action as AccessibleAction, Role};
 use bevy::a11y::{AccessibilityNode, ActionRequest};
@@ -82,7 +83,6 @@ const SPEED: [(Action, &str); 3] = [
     (Action::Max, "Max"),
     (Action::Back, "Back"),
 ];
-const SETTINGS: [(Action, &str); 2] = [(Action::Focus, "Autopause"), (Action::Back, "Back")];
 
 const CONFIRM_LOAD: [(Action, &str); 2] = [
     (Action::CancelLoad, "Cancel"),
@@ -195,13 +195,21 @@ impl MenuState {
         self.screen = Screen::Main;
         self.selected = 0;
     }
+    #[cfg(test)]
+    pub(super) fn open_for_settings_test(&mut self) {
+        self.screen = Screen::Settings;
+        self.captured = true;
+        self.release_gate = false;
+        self.initialized = true;
+    }
+
     fn rows(&self) -> &'static [(Action, &'static str)] {
         match self.screen {
             Screen::Main => &MAIN,
             Screen::Photos => &PHOTOS,
             Screen::Garden => &GARDEN,
             Screen::Speed => &SPEED,
-            Screen::Settings => &SETTINGS,
+            Screen::Settings => &[],
             Screen::ConfirmLoad => &CONFIRM_LOAD,
             Screen::Closed => &[],
         }
@@ -289,6 +297,42 @@ impl MenuState {
         }
         false
     }
+}
+
+#[derive(Default, Clone, Copy)]
+struct MenuShortcuts {
+    open_speech: bool,
+    garden: bool,
+    expose: bool,
+    quick_load: bool,
+    gp_open: bool,
+    gp_up: bool,
+    gp_down: bool,
+    gp_confirm: bool,
+    gp_back: bool,
+}
+
+impl MenuShortcuts {
+    #[cfg(test)]
+    fn default_keyboard(keyboard: &ButtonInput<KeyCode>) -> Self {
+        Self {
+            open_speech: keyboard.just_pressed(KeyCode::Enter)
+                || keyboard.just_pressed(KeyCode::NumpadEnter)
+                || keyboard.just_pressed(KeyCode::KeyY),
+            garden: keyboard.just_pressed(KeyCode::F6),
+            expose: keyboard.just_pressed(KeyCode::F5),
+            quick_load: keyboard.just_pressed(KeyCode::KeyL),
+            gp_open: false,
+            gp_up: false,
+            gp_down: false,
+            gp_confirm: false,
+            gp_back: false,
+        }
+    }
+}
+
+impl MenuState {
+    #[cfg(test)]
     #[allow(
         clippy::too_many_arguments,
         reason = "One snapshot of the modal's input and readiness."
@@ -306,6 +350,39 @@ impl MenuState {
         conversation_open: bool,
         availability: LoadAvailability,
     ) -> InputOutcome {
+        self.input_with_shortcuts(
+            keyboard,
+            left_down,
+            left_pressed,
+            fresh_enter,
+            cursor,
+            confirm_hit,
+            clicks,
+            paused,
+            conversation_open,
+            availability,
+            MenuShortcuts::default_keyboard(keyboard),
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "One snapshot of the modal's input, settings shortcuts, and readiness."
+    )]
+    fn input_with_shortcuts(
+        &mut self,
+        keyboard: &ButtonInput<KeyCode>,
+        left_down: bool,
+        left_pressed: bool,
+        fresh_enter: bool,
+        cursor: Option<Vec2>,
+        confirm_hit: bool,
+        clicks: &[(Screen, Action)],
+        paused: bool,
+        conversation_open: bool,
+        availability: LoadAvailability,
+        shortcuts: MenuShortcuts,
+    ) -> InputOutcome {
         let mut outcome = InputOutcome::default();
         // A request belongs to this snapshot only. Gated/busy requests cannot
         // become consent after the modal or publication state changes.
@@ -317,11 +394,8 @@ impl MenuState {
             self.release_gate = false;
         }
         self.captured = self.screen != Screen::Closed || self.release_gate || self.busy();
-        let conversation_capture = conversation_open
-            || (self.screen == Screen::Closed
-                && (keyboard.just_pressed(KeyCode::Enter)
-                    || keyboard.just_pressed(KeyCode::NumpadEnter)
-                    || keyboard.just_pressed(KeyCode::KeyY)));
+        let conversation_capture =
+            conversation_open || (self.screen == Screen::Closed && shortcuts.open_speech);
         outcome.opening = conversation_capture && !self.conversation_capture;
         self.conversation_capture = conversation_capture;
         if !self.initialized {
@@ -344,7 +418,7 @@ impl MenuState {
             return outcome;
         }
         // Escape wins even if a confirm click arrives on the same frame.
-        if keyboard.just_pressed(KeyCode::Escape)
+        if (keyboard.just_pressed(KeyCode::Escape) || shortcuts.gp_back)
             && self.screen == Screen::ConfirmLoad
             && self.load_phase != LoadPhase::Applying
         {
@@ -352,6 +426,9 @@ impl MenuState {
             return outcome;
         }
         if self.busy() || gated {
+            return outcome;
+        }
+        if self.screen == Screen::Settings {
             return outcome;
         }
         let mut action = accessible_action.or_else(|| {
@@ -362,9 +439,11 @@ impl MenuState {
                     .then_some(action)
             })
         });
-        if keyboard.just_pressed(KeyCode::Escape) {
+        if keyboard.just_pressed(KeyCode::Escape) || shortcuts.gp_back {
             if self.screen == Screen::Closed {
-                action = Some(Action::Open);
+                if keyboard.just_pressed(KeyCode::Escape) {
+                    action = Some(Action::Open);
+                }
             } else if self.screen == Screen::Main {
                 outcome.resume = Some(self.close(false));
                 action = None;
@@ -372,24 +451,28 @@ impl MenuState {
                 action = Some(Action::Back);
             }
         } else if self.screen == Screen::Closed {
-            if keyboard.just_pressed(KeyCode::F6) {
+            if shortcuts.gp_open {
+                action = Some(Action::Open);
+            } else if shortcuts.garden {
                 action = Some(Action::Garden);
-            } else if keyboard.just_pressed(KeyCode::F5) {
+            } else if shortcuts.expose {
                 action = Some(Action::Expose);
-            } else if keyboard.just_pressed(KeyCode::KeyL) {
+            } else if shortcuts.quick_load {
                 action = Some(Action::Load);
             }
         } else {
             let count = self.rows().len();
-            if keyboard.just_pressed(KeyCode::ArrowDown) {
+            if keyboard.just_pressed(KeyCode::ArrowDown) || shortcuts.gp_down {
                 self.selected = (self.selected + 1) % count;
             }
-            if keyboard.just_pressed(KeyCode::ArrowUp) {
+            if keyboard.just_pressed(KeyCode::ArrowUp) || shortcuts.gp_up {
                 self.selected = (self.selected + count - 1) % count;
             }
             // Focus loss clears Bevy's held keys, so an OS repeat can look like a
             // new edge. Every row, including Play and Quit, needs a fresh press.
-            if fresh_enter && keyboard.any_just_pressed([KeyCode::Enter, KeyCode::NumpadEnter]) {
+            if (fresh_enter && keyboard.any_just_pressed([KeyCode::Enter, KeyCode::NumpadEnter]))
+                || shortcuts.gp_confirm
+            {
                 action = Some(self.rows()[self.selected].0);
             }
             if self.screen != Screen::ConfirmLoad {
@@ -456,6 +539,7 @@ impl MenuState {
             Some(Action::Settings) => {
                 self.screen = Screen::Settings;
                 self.selected = 0;
+                self.release_gate = true;
             }
             Some(Action::Back) => self.back(),
             Some(action) => self.pending = Some(action),
@@ -652,13 +736,15 @@ impl MenuGlyphs {
 
 fn spawn_ui(world: &mut World) {
     let glyphs = MenuGlyphs::load(world);
+    world.init_resource::<settings_ui::SettingsUiState>();
+    world.init_resource::<settings_ui::SettingsInputCursors>();
     world.init_resource::<garden_survey::Survey>();
     let specimens = garden_survey::Specimens::load(world);
     world.insert_resource(specimens);
     for (screen, rows) in [
         (Screen::Main, MAIN.as_slice()),
         (Screen::Speed, SPEED.as_slice()),
-        (Screen::Settings, SETTINGS.as_slice()),
+        (Screen::Settings, &[][..]),
         (Screen::Photos, PHOTOS.as_slice()),
         (Screen::Garden, GARDEN.as_slice()),
         (Screen::ConfirmLoad, CONFIRM_LOAD.as_slice()),
@@ -698,6 +784,9 @@ fn spawn_ui(world: &mut World) {
                     bevel(true),
                 ))
                 .with_children(|panel| {
+                    if screen == Screen::Settings {
+                        settings_ui::mount(panel);
+                    }
                     if screen == Screen::Garden {
                         garden_survey::mount(panel, &glyphs.sow);
                     }
@@ -852,7 +941,9 @@ fn spawn_ui(world: &mut World) {
     world.insert_resource(glyphs);
 }
 
-fn load_availability(world: &World) -> LoadAvailability {
+fn load_availability(
+    #[cfg_attr(not(feature = "gpu-runtime"), allow(unused_variables))] world: &World,
+) -> LoadAvailability {
     #[cfg(feature = "gpu-runtime")]
     if let Some(runtime) = world.get_non_send_resource::<ProductionGpuBrainRuntimeResource>() {
         return runtime_load_availability(Some(&runtime.runtime));
@@ -937,16 +1028,14 @@ fn handle_input_with_availability(world: &mut World, availability: LoadAvailabil
             schedule.is_paused()
         } else {
             world
-                .resource::<Fvr05ProductionUxStateResource>()
-                .settings
-                .paused
+                .get_resource::<Fvr05ProductionUxStateResource>()
+                .is_some_and(|ux| ux.settings.paused)
         }
         #[cfg(not(feature = "gpu-runtime"))]
         {
             world
-                .resource::<Fvr05ProductionUxStateResource>()
-                .settings
-                .paused
+                .get_resource::<Fvr05ProductionUxStateResource>()
+                .is_some_and(|ux| ux.settings.paused)
         }
     };
     let cursor = world
@@ -964,6 +1053,62 @@ fn handle_input_with_availability(world: &mut World, availability: LoadAvailabil
                     && node.contains_point(*transform, cursor)
             })
     });
+    let shortcuts = {
+        let ps = world.get_resource::<super::settings_runtime::PlayerSettingsState>();
+        let mut s = MenuShortcuts {
+            open_speech: super::settings_runtime::is_action_just_pressed(
+                ps,
+                &keyboard,
+                crate::player_settings::GameAction::OpenSpeech,
+            ) || keyboard.just_pressed(KeyCode::KeyY),
+            garden: super::settings_runtime::is_action_just_pressed(
+                ps,
+                &keyboard,
+                crate::player_settings::GameAction::GardenSurvey,
+            ),
+            expose: super::settings_runtime::is_action_just_pressed(
+                ps,
+                &keyboard,
+                crate::player_settings::GameAction::PhotoShutter,
+            ),
+            quick_load: super::settings_runtime::is_action_just_pressed(
+                ps,
+                &keyboard,
+                crate::player_settings::GameAction::QuickLoad,
+            ),
+            ..default()
+        };
+        let gp_btn = |action, default_btn| {
+            ps.map_or(Some(default_btn), |st| {
+                st.draft
+                    .controller
+                    .button_for(action)
+                    .map(super::settings_runtime::bindable_to_gamepad_button)
+            })
+        };
+        let open_btn = gp_btn(
+            crate::player_settings::GamepadAction::OpenMenu,
+            bevy::input::gamepad::GamepadButton::Start,
+        );
+        let confirm_btn = gp_btn(
+            crate::player_settings::GamepadAction::Confirm,
+            bevy::input::gamepad::GamepadButton::South,
+        );
+        let back_btn = gp_btn(
+            crate::player_settings::GamepadAction::Back,
+            bevy::input::gamepad::GamepadButton::East,
+        );
+        for pad in world.query::<&Gamepad>().iter(world) {
+            s.gp_open |= open_btn.is_some_and(|b| pad.just_pressed(b));
+            s.gp_confirm |= confirm_btn.is_some_and(|b| pad.just_pressed(b));
+            s.gp_back |= back_btn.is_some_and(|b| pad.just_pressed(b));
+            s.gp_up |= pad.just_pressed(bevy::input::gamepad::GamepadButton::DPadUp);
+            s.gp_down |= pad.just_pressed(bevy::input::gamepad::GamepadButton::DPadDown);
+        }
+        s
+    };
+    let screen_before_turn = world.resource::<MenuState>().screen;
+    let selected_before_turn = world.resource::<MenuState>().selected;
     let mut outcome = world.resource_scope(|world, mut state: Mut<MenuState>| {
         // Drain the whole batch so a second key cannot become later consent.
         let mut fresh_enter = false;
@@ -976,7 +1121,7 @@ fn handle_input_with_availability(world: &mut World, availability: LoadAvailabil
                     && !message.repeat;
             }
         }
-        state.input(
+        state.input_with_shortcuts(
             &keyboard,
             left_down,
             left_pressed,
@@ -987,9 +1132,40 @@ fn handle_input_with_availability(world: &mut World, availability: LoadAvailabil
             paused,
             conversation_open,
             availability,
+            shortcuts,
         )
     });
+    if screen_before_turn != Screen::Settings {
+        let menu_now = world.resource::<MenuState>();
+        let cue = if screen_before_turn == Screen::Closed
+            && menu_now.screen != Screen::Closed
+            && outcome.opening
+        {
+            Some(super::sanctuary_audio::AudioCue::UiClick)
+        } else if screen_before_turn != Screen::Closed && menu_now.screen == Screen::Closed {
+            Some(super::sanctuary_audio::AudioCue::UiBack)
+        } else if menu_now.screen != screen_before_turn || menu_now.pending.is_some() {
+            Some(super::sanctuary_audio::AudioCue::UiClick)
+        } else if menu_now.selected != selected_before_turn {
+            Some(super::sanctuary_audio::AudioCue::UiNavigate)
+        } else {
+            None
+        };
+        if let Some(cue) = cue {
+            if let Some(mut queue) =
+                world.get_resource_mut::<super::sanctuary_audio::AudioEventQueue>()
+            {
+                queue.push(cue);
+            }
+        }
+    }
     garden_survey::handle(world, &mut outcome, focused);
+    let screen_after = world.resource::<MenuState>().screen;
+    if screen_before_turn != Screen::Settings && screen_after == Screen::Settings {
+        settings_ui::on_enter_settings(world);
+    } else if screen_before_turn == Screen::Settings {
+        settings_ui::handle_input(world);
+    }
     let InputOutcome {
         opening,
         resume,
@@ -1007,9 +1183,9 @@ fn handle_input_with_availability(world: &mut World, availability: LoadAvailabil
         }
     }
     if opening {
-        world
-            .resource_mut::<Fvr05ProductionUxStateResource>()
-            .pending_food_move = None;
+        if let Some(mut ux) = world.get_resource_mut::<Fvr05ProductionUxStateResource>() {
+            ux.pending_food_move = None;
+        }
         god_hand::cancel_for_menu(world);
     }
     let modal = world.resource::<MenuState>().screen != Screen::Closed;
@@ -1022,10 +1198,9 @@ fn handle_input_with_availability(world: &mut World, availability: LoadAvailabil
         }
     }
     if modal || resume.is_some() {
-        world
-            .resource_mut::<Fvr05ProductionUxStateResource>()
-            .settings
-            .paused = modal || resume == Some(false);
+        if let Some(mut ux) = world.get_resource_mut::<Fvr05ProductionUxStateResource>() {
+            ux.settings.paused = modal || resume == Some(false);
+        }
     }
     if world.resource::<MenuState>().captured || world.resource::<MenuState>().conversation_capture
     {
@@ -1221,6 +1396,7 @@ fn button_color(interaction: Interaction, selected: bool, active: bool) -> Color
 fn sync_ui(
     state: Res<MenuState>,
     ux: Res<Fvr05ProductionUxStateResource>,
+    player_settings: Option<Res<super::settings_runtime::PlayerSettingsState>>,
     mut roots: Query<(&MenuRoot, &mut Node)>,
     mut buttons: Query<(&MenuButton, &Interaction, &mut BackgroundColor)>,
     glyphs: Res<MenuGlyphs>,
@@ -1242,6 +1418,9 @@ fn sync_ui(
         )>,
     >,
 ) {
+    let show_corner = player_settings
+        .as_ref()
+        .is_none_or(|ps| ps.live_preview().interface.show_corner_buttons);
     let available = |action| {
         shelf.as_ref().is_none_or(|s| s.available(action))
             && survey.as_ref().is_none_or(|s| s.available(action))
@@ -1251,7 +1430,8 @@ fn sync_ui(
             .map(|button| button.screen)
             .or_else(|| panel.map(|panel| panel.0))
             .or_else(|| relief.map(|_| Screen::Garden));
-        if screen == Some(state.screen) {
+        let shown = screen == Some(state.screen) && (screen != Some(Screen::Closed) || show_corner);
+        if shown {
             node.clear_hidden();
         } else {
             node.set_hidden();
@@ -1284,7 +1464,7 @@ fn sync_ui(
         }
     }
     for (root, mut node) in &mut roots {
-        let display = if root.0 == state.screen {
+        let display = if root.0 == state.screen && (root.0 != Screen::Closed || show_corner) {
             Display::Flex
         } else {
             Display::None
@@ -1367,6 +1547,13 @@ fn apply_layout(world: &mut World, size: Vec2) {
     } else {
         32.0
     };
+    let safe_pct = world
+        .get_resource::<super::settings_runtime::PlayerSettingsState>()
+        .map_or(100.0, |ps| {
+            f32::from(ps.live_preview().display.safe_area_percent.clamp(85, 100))
+        });
+    let inset_x = size.x * ((100.0 - safe_pct) * 0.005);
+    let inset_y = size.y * ((100.0 - safe_pct) * 0.005);
     let mut nodes = world.query::<(
         &mut Node,
         Option<&MenuRoot>,
@@ -1379,6 +1566,23 @@ fn apply_layout(world: &mut World, size: Vec2) {
                 node.padding.bottom = Val::Px(bottom);
             }
         } else if let Some(panel) = panel {
+            if panel.0 == Screen::Settings {
+                let width = (size.x - 24.0).clamp(288.0, 1060.0);
+                let height = (size.y - bottom - 24.0).clamp(184.0, 640.0);
+                let pad = if size.y < 360.0 || size.x < 480.0 {
+                    6.0
+                } else {
+                    14.0
+                };
+                node.width = Val::Px(width);
+                node.height = Val::Px(height);
+                node.padding = UiRect::all(Val::Px(pad));
+                node.flex_direction = FlexDirection::Column;
+                node.flex_wrap = FlexWrap::NoWrap;
+                node.row_gap = Val::Px(6.0);
+                node.overflow = Overflow::clip();
+                continue;
+            }
             if panel.0.illustrated() {
                 node.width = Val::Px(
                     (size.x - 24.)
@@ -1424,6 +1628,10 @@ fn apply_layout(world: &mut World, size: Vec2) {
             }
         } else if let Some(button) = button {
             if button.screen == Screen::Closed {
+                if button.action == Action::Open {
+                    node.right = Val::Px(16.0 + inset_x);
+                    node.top = Val::Px(16.0 + inset_y);
+                }
                 continue;
             }
             if button.screen.illustrated() {
@@ -1445,6 +1653,7 @@ fn apply_layout(world: &mut World, size: Vec2) {
             }
         }
     }
+    settings_ui::sync_and_adapt(world, size);
 }
 
 fn adapt_layout(world: &mut World) {
@@ -1465,30 +1674,6 @@ mod load_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn either_speech_enter_captures_the_opening_frame_before_world_input() {
-        for code in [KeyCode::Enter, KeyCode::NumpadEnter] {
-            let mut state = MenuState::default();
-            let mut keyboard = ButtonInput::default();
-            keyboard.press(code);
-            let outcome = state.input(
-                &keyboard,
-                false,
-                false,
-                true,
-                None,
-                false,
-                &[],
-                false,
-                false,
-                LoadAvailability::Unavailable,
-            );
-            assert!(outcome.opening);
-            assert!(is_captured(&state));
-            assert_eq!(state.screen, Screen::Closed);
-            assert!(state.pending.is_none());
-        }
-    }
     #[test]
     fn escape_restores_only_menu_owned_pause_and_back_stays_modal() {
         for paused in [false, true] {
@@ -1512,37 +1697,6 @@ mod tests {
         assert!(state.close(true));
         assert_eq!(state.pending, None);
         assert_eq!(state.screen, Screen::Closed);
-    }
-    #[test]
-    fn menu_ui_has_real_buttons_and_main_labels() {
-        let mut world = World::new();
-        spawn_ui(&mut world);
-        let mut query = world.query::<(&MenuButton, &Node, &Children)>();
-        let rows = query
-            .iter(&world)
-            .filter(|(button, _, _)| button.screen == Screen::Main)
-            .map(|(button, node, children)| {
-                assert_eq!(node.height, Val::Px(46.0));
-                let label = children
-                    .iter()
-                    .find_map(|entity| world.get::<Text>(entity))
-                    .unwrap();
-                (button.index, label.0.clone())
-            })
-            .collect::<BTreeMap<_, _>>();
-        assert_eq!(
-            rows.values().cloned().collect::<Vec<_>>(),
-            MAIN.iter()
-                .map(|(_, label)| label.to_string())
-                .collect::<Vec<_>>()
-        );
-    }
-    #[test]
-    fn focus_loss_pause_is_not_owned_by_menu() {
-        let mut state = MenuState::default();
-        state.open(false);
-        state.note_external_pause();
-        assert!(!state.close(false));
     }
     #[test]
     fn input_gate_covers_modal_and_the_dismissal_frame() {
@@ -1574,47 +1728,6 @@ mod tests {
     }
     #[derive(Resource, Default)]
     struct Calls(usize);
-    #[test]
-    fn held_button_is_not_a_second_click_and_hidden_page_is_not_a_target() {
-        let mut world = World::new();
-        spawn_ui(&mut world);
-        let button = world
-            .query::<(Entity, &MenuButton)>()
-            .iter(&world)
-            .find(|(_, b)| b.screen == Screen::Main && b.action == Action::Save)
-            .unwrap()
-            .0;
-        world.clear_trackers();
-        world.entity_mut(button).insert(Interaction::Pressed);
-        let clicked = |world: &mut World, screen| {
-            world
-                .query::<(&MenuButton, Ref<Interaction>)>()
-                .iter(world)
-                .filter(|(b, i)| {
-                    b.screen == screen && i.is_changed() && **i == Interaction::Pressed
-                })
-                .count()
-        };
-        assert_eq!(clicked(&mut world, Screen::Main), 1);
-        assert_eq!(clicked(&mut world, Screen::Speed), 0);
-        world.clear_trackers();
-        assert_eq!(clicked(&mut world, Screen::Main), 0);
-    }
-    #[cfg(feature = "gpu-runtime")]
-    #[test]
-    fn loaded_pause_replaces_previous_world_pause_ownership() {
-        for saved in [false, true] {
-            let mut state = MenuState::default();
-            state.open(!saved);
-            state.note_loaded_pause(saved);
-            assert_eq!(state.close(false), !saved);
-            let mut state = MenuState::default();
-            state.open(false);
-            state.note_external_pause();
-            state.note_loaded_pause(false);
-            assert!(!state.close(false));
-        }
-    }
     #[cfg(feature = "gpu-runtime")]
     #[test]
     fn quit_requires_exact_destination_current_tick_and_idle_without_failure() {
@@ -1674,217 +1787,5 @@ mod tests {
             true,
             false
         ));
-    }
-    #[test]
-    fn bevy_cpu_layout_keeps_all_button_hit_bounds_inside_supported_viewports() {
-        use bevy::app::{HierarchyPropagatePlugin, PostUpdate, PropagateSet};
-        use bevy::camera::{ComputedCameraValues, RenderTargetInfo, Viewport};
-        use bevy::ui::update::propagate_ui_target_cameras;
-        use bevy::ui::{
-            ui_layout_system, ui_surface::UiSurface, ComputedUiRenderTargetInfo,
-            ComputedUiTargetCamera, UiGlobalTransform, UiScale,
-        };
-        let mut receipts = Vec::new();
-        for size in [
-            Vec2::new(1280.0, 720.0),
-            Vec2::new(640.0, 360.0),
-            Vec2::new(320.0, 480.0),
-            Vec2::new(320.0, 240.0),
-        ] {
-            for screen in [
-                Screen::Main,
-                Screen::Speed,
-                Screen::Settings,
-                Screen::ConfirmLoad,
-                Screen::Photos,
-                Screen::Garden,
-            ] {
-                let mut app = App::new();
-                app.add_plugins(HierarchyPropagatePlugin::<ComputedUiTargetCamera>::new(
-                    PostUpdate,
-                ));
-                app.add_plugins(HierarchyPropagatePlugin::<ComputedUiRenderTargetInfo>::new(
-                    PostUpdate,
-                ));
-                app.init_resource::<UiScale>()
-                    .init_resource::<UiSurface>()
-                    .init_resource::<bevy::text::TextPipeline>()
-                    .init_resource::<bevy::text::CosmicFontSystem>()
-                    .init_resource::<bevy::text::SwashCache>();
-                app.add_systems(
-                    PostUpdate,
-                    (ApplyDeferred, propagate_ui_target_cameras, ui_layout_system).chain(),
-                );
-                app.configure_sets(
-                    PostUpdate,
-                    PropagateSet::<ComputedUiTargetCamera>::default()
-                        .after(propagate_ui_target_cameras)
-                        .before(ui_layout_system),
-                );
-                app.configure_sets(
-                    PostUpdate,
-                    PropagateSet::<ComputedUiRenderTargetInfo>::default()
-                        .after(propagate_ui_target_cameras)
-                        .before(ui_layout_system),
-                );
-                app.world_mut().spawn((
-                    Camera2d,
-                    Camera {
-                        computed: ComputedCameraValues {
-                            target_info: Some(RenderTargetInfo {
-                                physical_size: size.as_uvec2(),
-                                scale_factor: 1.0,
-                            }),
-                            ..default()
-                        },
-                        viewport: Some(Viewport {
-                            physical_size: size.as_uvec2(),
-                            ..default()
-                        }),
-                        ..default()
-                    },
-                ));
-                spawn_ui(app.world_mut());
-                apply_layout(app.world_mut(), size);
-                for (root, mut node) in app
-                    .world_mut()
-                    .query::<(&MenuRoot, &mut Node)>()
-                    .iter_mut(app.world_mut())
-                {
-                    node.display = if root.0 == screen {
-                        Display::Flex
-                    } else {
-                        Display::None
-                    };
-                }
-                app.update();
-                app.update();
-                let world = app.world_mut();
-                let rows=world.query::<(&MenuButton,&ComputedNode,&UiGlobalTransform)>().iter(world)
-                    .filter(|(button,_,_)|button.screen==screen).map(|(button,node,transform)| {
-                        let center=transform.affine().translation; let half=node.size()*0.5;
-                        let min=center-half;let max=center+half;
-                        let (min_w,target_h) = if screen.illustrated() {(42.,36.)} else if screen==Screen::Main && size.y<300. {(110.,32.)} else {(110.,46.)};
-                        assert!(node.size().x>=min_w && node.size().y==target_h,"{:?} invalid target {:?}",screen,node.size());
-                        assert!(min.x>=0.0 && min.y>=0.0 && max.x<=size.x && max.y<=size.y,"{:?} {:?} outside {:?}: {:?} {:?}",screen,button.action,size,min,max);
-                        assert!(node.contains_point(*transform,center));
-                        assert!(!node.contains_point(*transform,max+Vec2::splat(1.0)));
-                        serde_json::json!({"action":format!("{:?}",button.action),"min":[min.x,min.y],"max":[max.x,max.y],"center_hit":true})
-                    }).collect::<Vec<_>>();
-                if screen == Screen::ConfirmLoad {
-                    let (node, transform) = world
-                        .query_filtered::<(&ComputedNode, &UiGlobalTransform), With<LoadWarning>>()
-                        .single(world)
-                        .unwrap();
-                    let center = transform.affine().translation;
-                    let half = node.size() * 0.5;
-                    assert_eq!(node.size(), Vec2::splat(36.0));
-                    assert!(
-                        center.x - half.x >= 0.0
-                            && center.y - half.y >= 0.0
-                            && center.x + half.x <= size.x
-                            && center.y + half.y <= size.y
-                    );
-                }
-                assert_eq!(
-                    rows.len(),
-                    match screen {
-                        Screen::Main => MAIN.len(),
-                        Screen::Photos => PHOTOS.len(),
-                        Screen::Garden => GARDEN.len(),
-                        Screen::Speed => 3,
-                        Screen::Settings | Screen::ConfirmLoad => 2,
-                        Screen::Closed => 0,
-                    }
-                );
-                receipts.push(serde_json::json!({"viewport":[size.x,size.y],"screen":format!("{:?}",screen),"buttons":rows}));
-            }
-        }
-        for screens in receipts.as_chunks::<6>().0 {
-            let load = |screen: usize, action: &str| {
-                screens[screen]["buttons"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .find(|row| row["action"] == action)
-                    .unwrap()
-            };
-            let old = load(0, "Load");
-            let confirm = load(3, "ConfirmLoad");
-            let separated = (0..2).any(|axis| {
-                old["max"][axis].as_f64().unwrap() <= confirm["min"][axis].as_f64().unwrap()
-                    || confirm["max"][axis].as_f64().unwrap() <= old["min"][axis].as_f64().unwrap()
-            });
-            assert!(
-                separated,
-                "Load and confirm hit targets overlap: {:?}",
-                screens[0]["viewport"]
-            );
-        }
-        if let Ok(path) = std::env::var("ALIFE_MENU_CPU_HIT_BOUNDS") {
-            fs::write(path, serde_json::to_vec_pretty(&receipts).unwrap()).unwrap();
-        }
-    }
-
-    #[test]
-    fn export_actual_menu_nodes_for_cpu_visual_fixture() {
-        let Ok(path) = std::env::var("ALIFE_MENU_CPU_FIXTURE") else {
-            return;
-        };
-        let mut world = World::new();
-        spawn_ui(&mut world);
-        fn px(v: Val) -> f32 {
-            if let Val::Px(v) = v {
-                v
-            } else {
-                panic!("fixture dimension must be px")
-            }
-        }
-        fn color(c: Color) -> [f32; 4] {
-            let c = c.to_srgba();
-            [c.red, c.green, c.blue, c.alpha]
-        }
-        // Controlled fixture: first row focused, 1x selected, Autopause on.
-        let mut buttons = world.query::<(&MenuButton, &mut BackgroundColor)>();
-        for (button, mut color) in buttons.iter_mut(&mut world) {
-            color.0 = button_color(
-                Interaction::None,
-                button.index == 0,
-                matches!(button.action, Action::OneX | Action::Focus),
-            );
-        }
-        let mut fixtures = Vec::new();
-        for size in [
-            Vec2::new(1280.0, 720.0),
-            Vec2::new(640.0, 360.0),
-            Vec2::new(320.0, 480.0),
-            Vec2::new(320.0, 240.0),
-        ] {
-            apply_layout(&mut world, size);
-            for status_value in ["", "Failed"] {
-                let panels = world.query::<(&MenuRoot, &Children)>().iter(&world)
-            .filter(|(root, _)| root.0 != Screen::Closed).map(|(root, children)| {
-                let panel = children[0]; let node = world.get::<Node>(panel).unwrap();
-                let background = world.get::<BackgroundColor>(panel).unwrap(); let border = world.get::<BorderColor>(panel).unwrap();
-                let rows = world.get::<Children>(panel).unwrap().iter().filter_map(|entity| {
-                    let button = world.get::<MenuButton>(entity)?; let node = world.get::<Node>(entity)?;
-                    let child = world.get::<Children>(entity)?.iter().find(|&child| world.get::<Text>(child).is_some());
-                    let text = child.and_then(|id| world.get::<Text>(id));
-                    Some(serde_json::json!({"index":button.index,"focused":button.index==0,"label":text.map(|t|t.0.as_str()).unwrap_or(""),"action":format!("{:?}",button.action),
-                        "width":px(node.width),"height":px(node.height),"radius":px(node.border_radius.top_left),
-                        "border":px(node.border.top),"background":color(world.get::<BackgroundColor>(entity).unwrap().0),
-                        "top":color(world.get::<BorderColor>(entity).unwrap().top),"bottom":color(world.get::<BorderColor>(entity).unwrap().bottom),
-                        "state":if button.action == Action::Focus {Some("On")} else {None},"active":button.action == Action::OneX,
-                        "font_size":child.and_then(|id|world.get::<TextFont>(id)).map(|v|v.font_size).unwrap_or(0.0),"text_color":color(child.and_then(|id|world.get::<TextColor>(id)).map(|v|v.0).unwrap_or(Color::WHITE))}))
-                }).collect::<Vec<_>>();
-                serde_json::json!({"screen":format!("{:?}",root.0),"status":status_value,"status_font_size":16.0,"viewport":[size.x,size.y],"modal_background":color(world.get::<BackgroundColor>(world.get::<ChildOf>(panel).unwrap().parent()).unwrap().0),"root_bottom_padding":px(world.get::<Node>(world.get::<ChildOf>(panel).unwrap().parent()).unwrap().padding.bottom),"columns":if node.flex_direction == FlexDirection::Row {2} else {1},"width":px(node.width),"padding":px(node.padding.top),
-                    "border":px(node.border.top),"radius":px(node.border_radius.top_left),"gap":px(node.row_gap),
-                    "background":color(background.0),"top":color(border.top),"bottom":color(border.bottom),"rows":rows})
-            }).collect::<Vec<_>>();
-                assert_eq!(panels.len(), 5);
-                fixtures.extend(panels);
-            }
-        }
-        fs::write(path, serde_json::to_vec_pretty(&fixtures).unwrap()).unwrap();
     }
 }

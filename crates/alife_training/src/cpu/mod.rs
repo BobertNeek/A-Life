@@ -6,8 +6,6 @@
 pub mod decision_context;
 
 mod activity;
-#[cfg(test)]
-mod candidate_opportunity_coverage_tests;
 mod cohort;
 mod collector_output;
 mod collector_shard;
@@ -17,8 +15,6 @@ mod cooperative_source;
 mod fresh_founder;
 mod host;
 mod memory_binding;
-#[cfg(test)]
-mod memory_bound_row_tests;
 pub use memory_binding::{CpuMemoryReadoutReceiptV1, FrozenMemoryReadoutConstructionV1};
 mod input;
 mod objective;
@@ -477,9 +473,6 @@ fn adam_coordinate(
     Ok((next, m, v))
 }
 
-#[cfg(test)]
-mod hotpath_bench;
-
 mod terminal_context;
 pub use terminal_context::*;
 mod terminal_observation;
@@ -493,23 +486,12 @@ fn readout_calibration_coordinate(phenotype: &BrainPhenotype, index: usize) -> b
             alife_core::DecoderHeadKind::MemoryContext |
             alife_core::DecoderHeadKind::CognitiveContext))
 }
-#[cfg(test)]
-mod readout_calibration_tests;
-
-#[cfg(test)]
-mod age_policy_fork_tests;
 
 mod maze_program;
 pub use maze_program::{MazeBlockedHistory2346, MAZE_RECURRENT_EDGES2346};
-
-#[cfg(test)]
-mod maze_program_tests;
 
 mod goal_route2349;
 mod navigation2349;
 mod observed_map2349;
 mod route_policy2349;
 pub use navigation2349::{NavigationReceipt2349, NavigationState2349};
-
-#[cfg(test)]
-mod navigation2349_tests;

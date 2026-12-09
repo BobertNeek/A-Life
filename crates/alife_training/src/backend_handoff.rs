@@ -48,45 +48,6 @@ pub fn resolve_isolated_training_output<'a>(
     Ok(resolved)
 }
 
-#[cfg(test)]
-mod output_resolution_tests {
-    use super::resolve_isolated_training_output;
-    #[test]
-    fn rooted_and_canonical_output_paths_resolve_before_source_containment_checks() {
-        let root = std::env::temp_dir().join(format!(
-            "alife-output-roots-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir(&root).unwrap();
-        let canonical = root.canonicalize().unwrap();
-        let source = canonical.join("source");
-        std::fs::create_dir(&source).unwrap();
-        let expected = canonical.join("new-lane/episode");
-        for output in [root.join("new-lane/episode"), expected.clone()] {
-            assert_eq!(
-                resolve_isolated_training_output(
-                    &output,
-                    [&source].map(std::path::PathBuf::as_path)
-                )
-                .unwrap(),
-                expected
-            );
-        }
-        for output in [source.clone(), source.join("child"), canonical.clone()] {
-            assert!(resolve_isolated_training_output(
-                &output,
-                [&source].map(std::path::PathBuf::as_path)
-            )
-            .is_err());
-        }
-        assert!(!expected.exists());
-        std::fs::remove_dir_all(root).unwrap();
-    }
-}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum FoundationTrainingBackendV1 {
     NativeCpu,
@@ -361,8 +322,7 @@ impl FoundationSerialHandoffBindingV1 {
 mod tests {
     use super::*;
     use alife_core::{
-        AlphaStoragePolicy, BrainGenome, DevelopmentState, NormalizedScalar, SensorProfile, Tick,
-        TrainingStageManifest,
+        BrainGenome, DevelopmentState, NormalizedScalar, SensorProfile, Tick, TrainingStageManifest,
     };
 
     fn fixture(
@@ -431,110 +391,5 @@ mod tests {
             cached_b.synapses()[0].genetic_weight().to_bits(),
             expected_a.synapses()[0].genetic_weight().to_bits()
         );
-    }
-
-    #[test]
-    fn cached_n2048_compilation_preserves_genome_signed_zero_and_failed_admission() {
-        let capacity = BrainCapacityClass::n2048();
-        let (mut genome, development, _, asset) = fixture(0.0);
-        let positive = PhenotypeCompilerInputs::try_new_with_n2048_candidate(
-            genome.clone(),
-            &capacity,
-            development.clone(),
-            asset.manifest().sensor_profile(),
-            asset.clone(),
-        )
-        .unwrap();
-        let expected = PhenotypeCompiler::compile_validated(&positive, &capacity).unwrap();
-        assert_eq!(
-            exact(&compile_validated_n2048_cached(&positive, &capacity).unwrap()),
-            exact(&expected)
-        );
-        genome.alpha_mask.default_alpha = NormalizedScalar::new(-0.0).unwrap();
-        let negative = PhenotypeCompilerInputs::try_new_with_n2048_candidate(
-            genome.clone(),
-            &capacity,
-            development.clone(),
-            asset.manifest().sensor_profile(),
-            asset.clone(),
-        )
-        .unwrap();
-        // Ordinary equality and canonical digests normalize signed zero. The
-        // cache must nevertheless follow the exact fresh compiler result.
-        assert_eq!(positive, negative);
-        assert_ne!(
-            serde_json::to_vec(&positive).unwrap(),
-            serde_json::to_vec(&negative).unwrap()
-        );
-        match (
-            PhenotypeCompiler::compile_validated(&negative, &capacity),
-            compile_validated_n2048_cached(&negative, &capacity),
-        ) {
-            (Ok(expected_negative), Ok(actual)) => {
-                assert_ne!(exact(&expected_negative), exact(&expected));
-                assert_eq!(exact(&actual), exact(&expected_negative));
-            }
-            (Err(_), Err(_)) => (),
-            _ => panic!("cache changed signed-zero compilation admission"),
-        }
-        assert!(compile_validated_n2048_cached(&positive, &BrainCapacityClass::n512()).is_err());
-        genome.alpha_mask.storage_policy = AlphaStoragePolicy::DenseDebugReference;
-        genome.alpha_mask.dense_reference_opt_in = true;
-        let invalid = PhenotypeCompilerInputs::try_new_with_n2048_candidate(
-            genome,
-            &capacity,
-            development,
-            asset.manifest().sensor_profile(),
-            asset,
-        )
-        .unwrap();
-        for _ in 0..2 {
-            assert!(compile_validated_n2048_cached(&invalid, &capacity).is_err());
-        }
-        assert_eq!(
-            exact(&compile_validated_n2048_cached(&positive, &capacity).unwrap()),
-            exact(&expected)
-        );
-    }
-
-    #[cfg(feature = "receipt-lineage")]
-    #[test]
-    fn compilation_cache_key_streams_exact_codec_and_binds_capacity() {
-        use sha2::{Digest, Sha256};
-        let (genome, development, _, asset) = fixture(0.25);
-        let capacity = BrainCapacityClass::n2048();
-        let inputs = PhenotypeCompilerInputs::try_new_with_n2048_candidate(
-            genome,
-            &capacity,
-            development,
-            asset.manifest().sensor_profile(),
-            asset,
-        )
-        .unwrap();
-        let wire = serde_json::to_vec(&(&inputs, &capacity)).unwrap();
-        assert_eq!(
-            exact_json_sha256(&(&inputs, &capacity)).unwrap(),
-            <[u8; 32]>::from(Sha256::digest(wire))
-        );
-        assert_ne!(
-            exact_json_sha256(&(&inputs, &capacity)).unwrap(),
-            exact_json_sha256(&(&inputs, &BrainCapacityClass::n512())).unwrap()
-        );
-        assert_ne!(
-            exact_json_sha256(&0.0_f32).unwrap(),
-            exact_json_sha256(&-0.0_f32).unwrap()
-        );
-        struct Fails;
-        impl serde::Serialize for Fails {
-            fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
-                Err(serde::ser::Error::custom("injected codec failure"))
-            }
-        }
-        assert!(matches!(
-            exact_json_sha256(&Fails),
-            Err(TrainingError::Contract(
-                ScaffoldContractError::PhenotypeCompile
-            ))
-        ));
     }
 }

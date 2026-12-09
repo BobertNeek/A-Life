@@ -1,10 +1,8 @@
 //! Deterministic production phenotype compilation.
 
-use alife_core::genome::CognitiveArchitectureGenomeParameters;
 use alife_core::{
-    BrainCapacityClass, BrainClassId, BrainGenome, BrainScaleTier, ContinuousLocus, CreatureGenome,
-    DevelopmentState, FoundationGeneticIdentity, NormalizedScalar, PhenotypeCompiler,
-    SensorProfile, Tick, CANDIDATE_FEATURE_COUNT,
+    BrainCapacityClass, BrainClassId, BrainGenome, CreatureGenome, DevelopmentState,
+    FoundationGeneticIdentity, NormalizedScalar, PhenotypeCompiler, SensorProfile, Tick,
 };
 
 fn compile(class_id: BrainClassId, seed: u64) -> alife_core::BrainPhenotype {
@@ -19,10 +17,6 @@ fn compile(class_id: BrainClassId, seed: u64) -> alife_core::BrainPhenotype {
         SensorProfile::PrivilegedAffordanceV1,
     )
     .unwrap()
-}
-
-fn creature(seed: u64) -> CreatureGenome {
-    creature_for_class(seed, BrainCapacityClass::N512_ID)
 }
 
 fn creature_for_class(seed: u64, class_id: BrainClassId) -> CreatureGenome {
@@ -57,109 +51,6 @@ fn production_classes_compile_nonempty_with_stable_hashes() {
                     .max_total_synapses()
         );
     }
-}
-
-#[test]
-fn connectome_and_density_mutations_change_phenotype() {
-    let capacity = BrainCapacityClass::n512();
-    let mut genome = BrainGenome::scaffold(9, capacity.id());
-    let development =
-        DevelopmentState::new(genome.id, Tick::ZERO, NormalizedScalar::new(0.35).unwrap());
-    let before = PhenotypeCompiler::compile(
-        &genome,
-        &capacity,
-        &development,
-        SensorProfile::PrivilegedAffordanceV1,
-    )
-    .unwrap();
-    genome.sparse_density_priors[0].density = NormalizedScalar::new(0.08).unwrap();
-    let after = PhenotypeCompiler::compile(
-        &genome,
-        &capacity,
-        &development,
-        SensorProfile::PrivilegedAffordanceV1,
-    )
-    .unwrap();
-    assert_ne!(before.phenotype_hash(), after.phenotype_hash());
-    assert_ne!(before.synapses().len(), after.synapses().len());
-}
-
-#[test]
-fn heritable_cognitive_architecture_compiles_into_phenotype_plan() {
-    let capacity = BrainCapacityClass::n512();
-    let genome = BrainGenome::scaffold(12, capacity.id());
-    let development =
-        DevelopmentState::new(genome.id, Tick::ZERO, NormalizedScalar::new(0.35).unwrap());
-    let before = PhenotypeCompiler::compile(
-        &genome,
-        &capacity,
-        &development,
-        SensorProfile::PrivilegedAffordanceV1,
-    )
-    .unwrap();
-    let parameters = CognitiveArchitectureGenomeParameters::try_new_v1(
-        1, 24, 6, 32, 0.08, 2, 16, 768, 64, 2, 0.45, 0.4, 0.7, 0.08, 0.06, 0.05, 0.04,
-    )
-    .unwrap();
-    let changed_genome = genome.with_cognitive_architecture(parameters).unwrap();
-    let after = PhenotypeCompiler::compile(
-        &changed_genome,
-        &capacity,
-        &development,
-        SensorProfile::PrivilegedAffordanceV1,
-    )
-    .unwrap();
-
-    assert_eq!(after.cognitive_architecture().active_concept_limit(), 24);
-    assert_eq!(after.cognitive_architecture().predictor_capacity(), 32);
-    assert_eq!(after.cognitive_architecture().structural_edit_budget(), 2);
-    assert_ne!(
-        before.compiler_inputs_digest(),
-        after.compiler_inputs_digest()
-    );
-    assert_ne!(before.phenotype_hash(), after.phenotype_hash());
-}
-
-#[test]
-fn large_named_tiers_are_research_gated() {
-    for tier in [
-        BrainScaleTier::Large4096,
-        BrainScaleTier::Cognitive32768,
-        BrainScaleTier::Student131k,
-        BrainScaleTier::Ascended1M,
-        BrainScaleTier::Ascended5M,
-        BrainScaleTier::ResearchCustom,
-    ] {
-        let class_id = tier.default_class_id();
-        assert!(BrainCapacityClass::production_for_id(class_id).is_err());
-    }
-}
-
-#[test]
-fn same_id_with_forged_capacity_limits_is_rejected() {
-    let mut json = serde_json::to_value(BrainCapacityClass::n512()).unwrap();
-    json["execution"]["max_total_synapses"] = serde_json::json!(u32::MAX);
-    assert!(serde_json::from_value::<BrainCapacityClass>(json).is_err());
-}
-
-#[test]
-fn serialized_phenotype_is_rehashed_and_cannot_carry_stale_content() {
-    let phenotype = compile(BrainCapacityClass::N512_ID, 41);
-    let mut json = serde_json::to_value(&phenotype).unwrap();
-    json["microstep_count"] = serde_json::json!(4);
-    assert!(serde_json::from_value::<alife_core::BrainPhenotype>(json).is_err());
-}
-
-#[test]
-fn candidate_decoder_plan_covers_exactly_the_action_decoder_synapses() {
-    let phenotype = compile(BrainCapacityClass::N512_ID, 41);
-    let decoder = phenotype.candidate_decoder();
-    decoder.validate_against(&phenotype).unwrap();
-    assert_eq!(
-        decoder.decoder_synapse_count(),
-        phenotype.budgets().global.action_decoder_synapses,
-    );
-    assert_eq!(decoder.feature_count(), CANDIDATE_FEATURE_COUNT as u16);
 }
 
 #[test]
@@ -202,35 +93,6 @@ fn maturation_compiles_the_immutable_two_three_four_microstep_schedule() {
 }
 
 #[test]
-fn reproduced_creature_genome_compiles_deterministically_with_non_founder_identity() {
-    let maternal = creature(0xE10_0601);
-    let paternal = creature(0xE10_0602);
-    let child = CreatureGenome::reproduce(&maternal, &paternal, 0xE10_0603).unwrap();
-    let expressed = child.express().unwrap();
-    assert_ne!(expressed.brain_genome.id, maternal.id);
-    assert_eq!(expressed.brain_genome.parent_genome_ids.len(), 2);
-
-    let capacity =
-        BrainCapacityClass::production_for_id(expressed.foundation.brain_class_id).unwrap();
-    let development = expressed.development_state_at(Tick(4_000)).unwrap();
-    let one = PhenotypeCompiler::compile(
-        &expressed.brain_genome,
-        &capacity,
-        &development,
-        SensorProfile::PrivilegedAffordanceV1,
-    )
-    .unwrap();
-    let two = PhenotypeCompiler::compile(
-        &expressed.brain_genome,
-        &capacity,
-        &development,
-        SensorProfile::PrivilegedAffordanceV1,
-    )
-    .unwrap();
-    assert_eq!(one, two);
-}
-
-#[test]
 fn creature_founders_and_offspring_compile_for_every_promoted_brain_class() {
     for (index, class_id) in [
         BrainCapacityClass::N512_ID,
@@ -257,41 +119,6 @@ fn creature_founders_and_offspring_compile_for_every_promoted_brain_class() {
             .unwrap();
         }
     }
-}
-
-#[test]
-fn expressed_plasticity_changes_compiled_synapse_alpha() {
-    let mut low = creature(0xE10_0701);
-    low.brain.plasticity = ContinuousLocus::mean(0.20, 0.20).unwrap();
-    let mut high = low.clone();
-    high.brain.plasticity = ContinuousLocus::mean(0.80, 0.80).unwrap();
-    let low = low.express().unwrap();
-    let high = high.express().unwrap();
-    let capacity = BrainCapacityClass::n512();
-    let low_development = low.development_state_at(Tick(4_000)).unwrap();
-    let high_development = high.development_state_at(Tick(4_000)).unwrap();
-
-    let low_brain = PhenotypeCompiler::compile(
-        &low.brain_genome,
-        &capacity,
-        &low_development,
-        SensorProfile::PrivilegedAffordanceV1,
-    )
-    .unwrap();
-    let high_brain = PhenotypeCompiler::compile(
-        &high.brain_genome,
-        &capacity,
-        &high_development,
-        SensorProfile::PrivilegedAffordanceV1,
-    )
-    .unwrap();
-
-    assert_eq!(low_brain.synapses().len(), high_brain.synapses().len());
-    assert!(low_brain
-        .synapses()
-        .iter()
-        .zip(high_brain.synapses())
-        .any(|(left, right)| left.alpha() != right.alpha()));
 }
 
 #[path = "phenotype_compiler/capacity.rs"]

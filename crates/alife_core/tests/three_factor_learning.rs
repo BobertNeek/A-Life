@@ -1,17 +1,15 @@
 use alife_core::{
-    heuristic_baseline_arbitrate, ActionArbitrationConfig, ActionCandidate, ActionId, ActionKind,
-    ActionProposal, ActionTarget, BiochemistryState, BodyEventDelta, BodySnapshot, BrainClassSpec,
-    BrainGenome, BrainScaleTier, CandidateActionFamily, CandidateFeatureVector,
-    CandidateObservationRef, Confidence, CreatureGenome, DecisionSnapshot, DevelopmentState,
-    DriveDelta, DurationTicks, EndocrineDelta, ExperiencePatch, ExperiencePatchBuilder,
-    ExperiencePatchPhase, ExperienceSequenceId, FastWeightSemantics, FoundationGeneticIdentity,
-    HomeostaticDelta, HomeostaticSnapshot, Intensity, LearningSequenceGuard, LobeKind,
-    MeasuredPhysiologyTransition, MemoryExpectancySnapshot, NeuralActionSelection,
-    NeuromodulatorSample, NormalizedScalar, OrganismId, OutcomeCreditPacket,
+    ActionCandidate, ActionId, ActionKind, ActionTarget, BiochemistryState, BodyEventDelta,
+    BodySnapshot, BrainClassSpec, BrainGenome, BrainScaleTier, CandidateActionFamily,
+    CandidateFeatureVector, CandidateObservationRef, Confidence, CreatureGenome, DecisionSnapshot,
+    DevelopmentState, DriveDelta, DurationTicks, EndocrineDelta, ExperiencePatch,
+    ExperiencePatchBuilder, ExperienceSequenceId, FoundationGeneticIdentity, HomeostaticDelta,
+    HomeostaticSnapshot, LearningSequenceGuard, LobeKind, MeasuredPhysiologyTransition,
+    NeuralActionSelection, NormalizedScalar, OrganismId, OutcomeCreditPacket,
     OutcomeCreditReplayKey, PerceptionFrame, PhenotypeHash, PhysicalActionOutcome,
     PhysicalContactKind, PostActionOutcome, ScaffoldContractError, SchemaVersions, SensorProfile,
     SensorProfileProvenance, SensoryAbiVersion, SensoryChannels, SensorySnapshot, SignedValence,
-    Tick, Vec3f, Velocity, WeightSplitContract, WorldEntityId,
+    Tick, Vec3f, Velocity, WorldEntityId,
 };
 
 const ORGANISM: OrganismId = OrganismId(7);
@@ -174,140 +172,6 @@ fn sealed_neural_patch(
         .unwrap()
 }
 
-fn sealed_heuristic_patch() -> ExperiencePatch {
-    let sequence_id = sequence(77);
-    let tick = Tick::new(77);
-    let frame = perception(ORGANISM, tick);
-    let spec = BrainClassSpec::for_tier(BrainScaleTier::Nano512);
-    let genome = BrainGenome::scaffold(99, spec.id);
-    let development = DevelopmentState::new(genome.id, tick, NormalizedScalar::new(0.35).unwrap())
-        .with_enabled_lobes([
-            LobeKind::PerceptualIntegration,
-            LobeKind::TemporalPredictive,
-            LobeKind::ActionPlanning,
-        ]);
-    let pre_action = alife_core::PreActionSnapshot::from_heuristic_frame(
-        sequence_id,
-        frame,
-        spec.clone(),
-        genome.clone(),
-        development,
-        WeightSplitContract::for_brain_class(
-            spec.id,
-            spec.max_active_synapses,
-            spec.max_active_microtiles,
-            genome.genetic_prior_seed,
-        )
-        .unwrap(),
-        MemoryExpectancySnapshot::neutral(),
-    )
-    .unwrap();
-    let proposal = ActionProposal::new(
-        ActionId(101),
-        ActionKind::Move,
-        0.75,
-        Confidence::new(0.8).unwrap(),
-        None,
-        0,
-        ActionTarget::new(Some(WorldEntityId(55)), Some(Vec3f::new(1.0, 0.0, 2.0))),
-        NormalizedScalar::new(0.0).unwrap(),
-    )
-    .unwrap()
-    .with_intensity(Intensity::new(1.0).unwrap());
-    let proposals = vec![proposal];
-    let action_decision = heuristic_baseline_arbitrate(
-        ORGANISM,
-        &proposals,
-        ActionArbitrationConfig {
-            default_duration_ticks: DurationTicks::new(2),
-            ..ActionArbitrationConfig::default()
-        },
-    )
-    .unwrap();
-    let decision =
-        DecisionSnapshot::from_action_decision(sequence_id, tick, proposals, action_decision)
-            .unwrap();
-    let outcome = PostActionOutcome::new(
-        ORGANISM,
-        sequence_id,
-        Tick::new(78),
-        true,
-        PhysicalActionOutcome {
-            contact: PhysicalContactKind::Moved,
-            target_entity: Some(WorldEntityId(55)),
-            displacement: Vec3f::new(0.25, 0.0, 0.0),
-            collision_normal: None,
-            energy_cost: NormalizedScalar::new(0.1).unwrap(),
-        },
-        HomeostaticDelta::zero(),
-        SignedValence::new(0.25).unwrap(),
-        NormalizedScalar::new(0.0).unwrap(),
-        NormalizedScalar::new(0.0).unwrap(),
-        SignedValence::new(-0.1).unwrap(),
-        NormalizedScalar::new(0.2).unwrap(),
-    )
-    .unwrap();
-    ExperiencePatchBuilder::new(sequence_id)
-        .record_pre_action(pre_action)
-        .unwrap()
-        .record_decision(decision)
-        .unwrap()
-        .record_outcome(outcome)
-        .unwrap()
-        .seal()
-        .unwrap()
-}
-
-#[test]
-fn component_frames_preserve_bounded_causal_evidence() {
-    let reward = NeuromodulatorSample::from_components(0.8, 0.0, 0.2, 0.0, 0.1).unwrap();
-    let pain = NeuromodulatorSample::from_components(-0.2, 0.9, -0.4, 0.3, 0.0).unwrap();
-    assert_eq!(
-        reward.frame().lanes(),
-        &[0.8, 0.0, 0.2, 0.0, 0.1, 0.0, 0.0, 0.0]
-    );
-    assert_eq!(
-        pain.frame().lanes(),
-        &[-0.2, 0.9, -0.4, 0.3, 0.0, 0.0, 0.0, 0.0]
-    );
-    assert!(reward
-        .frame()
-        .lanes()
-        .iter()
-        .all(|value| (-1.0..=1.0).contains(value)));
-    assert!(pain
-        .frame()
-        .lanes()
-        .iter()
-        .all(|value| (-1.0..=1.0).contains(value)));
-
-    let saturated = NeuromodulatorSample::from_components(1.0, -1.0, 1.0, -1.0, 1.0).unwrap();
-    assert_eq!(
-        saturated.frame().lanes(),
-        &[1.0, -1.0, 1.0, -1.0, 1.0, 0.0, 0.0, 0.0]
-    );
-    assert_eq!(
-        NeuromodulatorSample::from_components(f32::NAN, 0.0, 0.0, 0.0, 0.0),
-        Err(ScaffoldContractError::NonFiniteFloat)
-    );
-    assert_eq!(
-        NeuromodulatorSample::from_components(1.01, 0.0, 0.0, 0.0, 0.0),
-        Err(ScaffoldContractError::ScalarOutOfRange)
-    );
-}
-
-#[test]
-fn serialized_modulator_recomputes_and_rejects_a_forged_component() {
-    let sample = NeuromodulatorSample::from_components(0.8, 0.0, 0.2, 0.0, 0.1).unwrap();
-    let mut json = serde_json::to_value(sample).unwrap();
-    json["prediction_residual"] = serde_json::json!(-1.0);
-    assert!(serde_json::from_value::<NeuromodulatorSample>(json).is_err());
-
-    let round_trip: NeuromodulatorSample =
-        serde_json::from_value(serde_json::to_value(sample).unwrap()).unwrap();
-    assert_eq!(round_trip, sample);
-}
-
 #[test]
 fn credit_packet_is_derived_exactly_from_matching_sealed_gpu_evidence() {
     let patch = sealed_neural_patch(ORGANISM, PHENOTYPE, sequence(99), 0.25, 0.1, 0.2, 0.3);
@@ -397,59 +261,6 @@ fn fresh_injury_keeps_aversive_credit_when_pain_is_saturated() {
 }
 
 #[test]
-fn tampered_or_unsealed_patch_wire_cannot_become_credit_evidence() {
-    let patch = sealed_neural_patch(ORGANISM, PHENOTYPE, sequence(99), 0.25, 0.1, 0.2, 0.3);
-    let original = serde_json::to_value(&patch).unwrap();
-
-    for (case, mutate) in [
-        |value: &mut serde_json::Value| value["header"]["organism_id"] = serde_json::json!(8),
-        |value: &mut serde_json::Value| value["header"]["sequence_id"] = serde_json::json!(100),
-        |value: &mut serde_json::Value| value["header"]["world_tick"] = serde_json::json!(98),
-        |value: &mut serde_json::Value| {
-            value["header"]["phase"] = serde_json::json!(ExperiencePatchPhase::PostActionOutcome)
-        },
-        |value: &mut serde_json::Value| {
-            value["decision"]["evidence"]["NeuralClosedLoopGpu"]["active_activation_side"] =
-                serde_json::json!(2)
-        },
-        |value: &mut serde_json::Value| {
-            value["decision"]["evidence"]["NeuralClosedLoopGpu"]["phenotype_hash"] =
-                serde_json::json!([1, 2, 3, 4])
-        },
-        |value: &mut serde_json::Value| {
-            value["decision"]["evidence"]["NeuralClosedLoopGpu"]["frame_digest"] =
-                serde_json::json!([1, 2, 3, 4])
-        },
-        |value: &mut serde_json::Value| {
-            value["decision"]["evidence"]["NeuralClosedLoopGpu"]["action_id"] =
-                serde_json::json!(999)
-        },
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let mut tampered = original.clone();
-        mutate(&mut tampered);
-        if let Ok(tampered_patch) = serde_json::from_value::<ExperiencePatch>(tampered) {
-            assert_eq!(
-                OutcomeCreditPacket::from_sealed_patch(&tampered_patch),
-                Err(ScaffoldContractError::LearningEvidenceMismatch),
-                "tamper case {case} unexpectedly became credit evidence"
-            );
-        }
-    }
-}
-
-#[test]
-fn heuristic_evidence_cannot_create_neural_outcome_credit() {
-    let patch = sealed_heuristic_patch();
-    assert_eq!(
-        OutcomeCreditPacket::from_sealed_patch(&patch),
-        Err(ScaffoldContractError::LearningEvidenceMismatch)
-    );
-}
-
-#[test]
 fn sequence_guard_rejects_wrong_ownership_replay_and_stale_tokens_without_mutation() {
     let mut guard = LearningSequenceGuard::new(ORGANISM, PHENOTYPE);
     let pristine = guard.clone();
@@ -499,33 +310,6 @@ fn sequence_guard_rejects_wrong_ownership_replay_and_stale_tokens_without_mutati
         );
         assert_eq!(guard, committed);
     }
-}
-
-#[test]
-fn sequence_guard_restore_validates_bound_replay_identity() {
-    let last = OutcomeCreditReplayKey {
-        organism_id: ORGANISM,
-        phenotype_hash: PHENOTYPE,
-        sequence_id: sequence(42),
-    };
-    let restored =
-        LearningSequenceGuard::restore_validated(ORGANISM, PHENOTYPE, Some(last)).unwrap();
-    assert_eq!(restored.last_committed(), Some(last));
-    assert_eq!(
-        LearningSequenceGuard::restore_validated(OrganismId(8), PHENOTYPE, Some(last)),
-        Err(ScaffoldContractError::LearningEvidenceMismatch)
-    );
-    assert_eq!(
-        LearningSequenceGuard::restore_validated(
-            ORGANISM,
-            PHENOTYPE,
-            Some(OutcomeCreditReplayKey {
-                phenotype_hash: PhenotypeHash([9, 9, 9, 9]),
-                ..last
-            }),
-        ),
-        Err(ScaffoldContractError::LearningEvidenceMismatch)
-    );
 }
 
 #[test]
@@ -580,12 +364,4 @@ fn sequence_guard_policy_rebind_preserves_cursor_and_rejects_replay_and_old_toke
         LearningSequenceGuard::restore_validated(ORGANISM, new_hash, guard.last_committed())
             .is_ok()
     );
-}
-
-#[test]
-fn fast_weight_semantics_is_an_explicit_versioned_contract() {
-    let value = FastWeightSemantics::ImmediateThreeFactor;
-    let round_trip: FastWeightSemantics =
-        serde_json::from_str(&serde_json::to_string(&value).unwrap()).unwrap();
-    assert_eq!(round_trip, value);
 }

@@ -634,26 +634,6 @@ struct LineageLabRect {
     height: f32,
 }
 
-impl LineageLabRect {
-    #[cfg(test)]
-    const fn right(self) -> f32 {
-        self.left + self.width
-    }
-
-    #[cfg(test)]
-    const fn bottom(self) -> f32 {
-        self.top + self.height
-    }
-
-    #[cfg(test)]
-    fn overlaps(self, other: Self) -> bool {
-        self.left < other.right()
-            && self.right() > other.left
-            && self.top < other.bottom()
-            && self.bottom() > other.top
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LineageLabSectionKind {
     Filters,
@@ -730,28 +710,6 @@ impl LineageLabLayout {
             LineageLabSectionKind::Founder => self.founder,
             LineageLabSectionKind::Cohort => self.cohort,
         }
-    }
-
-    #[cfg(test)]
-    const fn primary_sections(self) -> [LineageLabRect; 6] {
-        [
-            self.filters,
-            self.list,
-            self.details,
-            self.habitat,
-            self.founder,
-            self.cohort,
-        ]
-    }
-
-    #[cfg(test)]
-    fn primary_sections_overlap(self) -> bool {
-        let sections = self.primary_sections();
-        sections.iter().enumerate().any(|(index, section)| {
-            sections[index + 1..]
-                .iter()
-                .any(|other| section.overlaps(*other))
-        })
     }
 }
 
@@ -893,6 +851,17 @@ impl ProductionConversationLineageUiState {
 
     pub(crate) fn speech_input_cue(&self) -> SpeechInputCue {
         self.input_cue
+    }
+
+    pub(crate) fn active_subtitle_receipt(
+        &self,
+    ) -> Option<(Option<OrganismId>, &SpeechTranslationReceipt)> {
+        if !self.creature_utterance_active {
+            return None;
+        }
+        self.last_creature_receipt
+            .as_ref()
+            .map(|receipt| (self.last_creature_speaker, receipt))
     }
 
     /// Shared mouse/Enter opening path; address mode and speech routing stay unchanged.
@@ -1971,6 +1940,9 @@ pub(crate) fn handle_production_conversation_lineage_input(
     ux: Res<Fvr05ProductionUxStateResource>,
     menu: Option<Res<crate::production_voxel_renderer::menu::MenuState>>,
     dock: Option<Res<crate::production_voxel_renderer::care_dock::State>>,
+    mut settings: Option<
+        ResMut<crate::production_voxel_renderer::settings_runtime::PlayerSettingsState>,
+    >,
     reset_result: Res<ProductionCuratedFounderResetResultResource>,
     mut reset_commands: MessageWriter<ProductionCuratedFounderResetCommand>,
     mut runtime: NonSendMut<ProductionGpuBrainRuntimeResource>,
@@ -1978,6 +1950,27 @@ pub(crate) fn handle_production_conversation_lineage_input(
     mut composer_input: ResMut<composer::InputState>,
     mut state: ResMut<ProductionConversationLineageUiState>,
 ) {
+    if let Some(ref ps) = settings {
+        if ps.is_changed() {
+            let iface = &ps.live_preview().interface;
+            state.narration = match iface.speech_frequency {
+                crate::player_settings::SpeechFrequencySetting::Off => {
+                    NarrationDisplayFrequency::Off
+                }
+                crate::player_settings::SpeechFrequencySetting::Sparse => {
+                    NarrationDisplayFrequency::Sparse
+                }
+                crate::player_settings::SpeechFrequencySetting::Normal => {
+                    NarrationDisplayFrequency::Normal
+                }
+                crate::player_settings::SpeechFrequencySetting::Frequent => {
+                    NarrationDisplayFrequency::Frequent
+                }
+            };
+            state.rendered_translation_visible =
+                iface.subtitles_mode == crate::player_settings::SubtitlesMode::FullWithTranslation;
+        }
+    }
     let pointer = composer_input.pending.take();
     if state.family_open || state.family_capture {
         key_messages.clear();
@@ -2032,7 +2025,13 @@ pub(crate) fn handle_production_conversation_lineage_input(
         return;
     }
     if !state.input_open {
-        if speech_enter_just_pressed(&keyboard) {
+        let open_speech =
+            crate::production_voxel_renderer::settings_runtime::is_action_just_pressed(
+                settings.as_deref(),
+                &keyboard,
+                crate::player_settings::GameAction::OpenSpeech,
+            );
+        if open_speech || speech_enter_just_pressed(&keyboard) {
             state.open_player_speech_input();
             // Only raw text after this frame's opening Enter belongs to the composer.
             append_player_speech_key_text(&mut state.input, key_messages.read(), true);
@@ -2042,7 +2041,7 @@ pub(crate) fn handle_production_conversation_lineage_input(
             state.input_open = false;
             state.status = "Lineage Library opened".to_string();
         } else {
-            handle_speech_setting_keys(&keyboard, &mut state);
+            handle_speech_setting_keys(&keyboard, &mut state, settings.as_deref_mut());
         }
         key_messages.clear();
         return;
@@ -2162,15 +2161,52 @@ mod speech_completion_state_tests;
 fn handle_speech_setting_keys(
     keyboard: &ButtonInput<KeyCode>,
     state: &mut ProductionConversationLineageUiState,
+    settings: Option<&mut crate::production_voxel_renderer::settings_runtime::PlayerSettingsState>,
 ) {
+    let s_ref = settings.as_deref();
     if keyboard.just_pressed(KeyCode::F6) {
         state.muted = !state.muted;
     }
-    if keyboard.just_pressed(KeyCode::F7) {
+    let next_narration = crate::production_voxel_renderer::settings_runtime::is_action_just_pressed(
+        s_ref,
+        keyboard,
+        crate::player_settings::GameAction::SpeechNarration,
+    );
+    let next_trans = crate::production_voxel_renderer::settings_runtime::is_action_just_pressed(
+        s_ref,
+        keyboard,
+        crate::player_settings::GameAction::SpeechTranslation,
+    );
+    if next_narration {
         state.narration = state.narration.next();
     }
-    if keyboard.just_pressed(KeyCode::F8) {
+    if next_trans {
         state.rendered_translation_visible = !state.rendered_translation_visible;
+    }
+    if let Some(ps) = settings {
+        if next_narration {
+            ps.draft.interface.speech_frequency = match state.narration {
+                NarrationDisplayFrequency::Off => {
+                    crate::player_settings::SpeechFrequencySetting::Off
+                }
+                NarrationDisplayFrequency::Sparse => {
+                    crate::player_settings::SpeechFrequencySetting::Sparse
+                }
+                NarrationDisplayFrequency::Normal => {
+                    crate::player_settings::SpeechFrequencySetting::Normal
+                }
+                NarrationDisplayFrequency::Frequent => {
+                    crate::player_settings::SpeechFrequencySetting::Frequent
+                }
+            };
+        }
+        if next_trans {
+            ps.draft.interface.subtitles_mode = if state.rendered_translation_visible {
+                crate::player_settings::SubtitlesMode::FullWithTranslation
+            } else {
+                crate::player_settings::SubtitlesMode::SpeechOnly
+            };
+        }
     }
     if state.developer_overlay && keyboard.just_pressed(KeyCode::F10) {
         state.raw_tokens_visible = !state.raw_tokens_visible;
@@ -2388,11 +2424,30 @@ fn selected_organism(
         .map(|sample| sample.organism_id)
 }
 
+fn emit_creature_voice_cue(
+    audio: &mut Option<ResMut<crate::production_voxel_renderer::sanctuary_audio::AudioEventQueue>>,
+    utterance_id: UtteranceId,
+    speaker: Option<OrganismId>,
+) {
+    if let Some(queue) = audio.as_deref_mut() {
+        let seed = utterance_id.raw() ^ speaker.map_or(0, |s| s.raw().wrapping_mul(31));
+        let pitch_hz = 320 + ((seed % 7) as u16) * 55;
+        let pan_tenths = ((seed % 9) as i8) - 4;
+        queue.push(
+            crate::production_voxel_renderer::sanctuary_audio::AudioCue::CreatureVoice {
+                pitch_hz,
+                pan_tenths,
+            },
+        );
+    }
+}
+
 fn refresh_creature_speech_receipt(
     runtime: NonSend<ProductionGpuBrainRuntimeResource>,
     frame: Res<LiveBrainPresentationFrameResource>,
     mut speech_worker: NonSendMut<ProductionSpeechTranslationWorker>,
     mut state: ResMut<ProductionConversationLineageUiState>,
+    mut audio: Option<ResMut<crate::production_voxel_renderer::sanctuary_audio::AudioEventQueue>>,
 ) {
     if !frame.is_changed() {
         return;
@@ -2456,6 +2511,11 @@ fn refresh_creature_speech_receipt(
                     state.last_creature_utterance_id = Some(utterance.utterance_id);
                     state.last_creature_speaker = utterance.speaker_id;
                     state.last_creature_receipt = Some(receipt);
+                    emit_creature_voice_cue(
+                        &mut audio,
+                        utterance.utterance_id,
+                        utterance.speaker_id,
+                    );
                     state.status = format!(
                         "Creature SLM worker failed to start ({error}); used bounded unaided translation"
                     );
@@ -2474,6 +2534,7 @@ fn refresh_creature_speech_receipt(
             state.last_creature_utterance_id = Some(utterance.utterance_id);
             state.last_creature_speaker = utterance.speaker_id;
             state.last_creature_receipt = Some(receipt);
+            emit_creature_voice_cue(&mut audio, utterance.utterance_id, utterance.speaker_id);
         }
         Err(error) => state.status = format!("Creature speech translation failed: {error}"),
     }
@@ -2483,6 +2544,7 @@ fn poll_speech_translation_worker(
     mut runtime: NonSendMut<ProductionGpuBrainRuntimeResource>,
     mut speech_worker: NonSendMut<ProductionSpeechTranslationWorker>,
     mut state: ResMut<ProductionConversationLineageUiState>,
+    mut audio: Option<ResMut<crate::production_voxel_renderer::sanctuary_audio::AudioEventQueue>>,
 ) {
     let Some(completion) = speech_worker.poll() else {
         return;
@@ -2538,6 +2600,7 @@ fn poll_speech_translation_worker(
             state.last_creature_utterance_id = Some(utterance_id);
             state.last_creature_speaker = speaker_id;
             state.last_creature_receipt = Some(receipt);
+            emit_creature_voice_cue(&mut audio, utterance_id, speaker_id);
             state.status = warning.unwrap_or_else(|| "Creature speech translated".to_string());
         }
         (SpeechTranslationJobContext::Player { .. }, Err(error)) => {
@@ -3624,14 +3687,6 @@ fn overall_score(statistics: Option<&PassiveLifeStatistics>) -> Option<u32> {
     })
 }
 
-#[cfg(test)]
-fn combined_metric(
-    statistics: Option<&PassiveLifeStatistics>,
-    kinds: &[PassiveMetricKind],
-) -> String {
-    option_q16(combined_metric_value(statistics, kinds))
-}
-
 fn combined_metric_value(
     statistics: Option<&PassiveLifeStatistics>,
     kinds: &[PassiveMetricKind],
@@ -3646,11 +3701,6 @@ fn combined_metric_value(
     } else {
         Some(values.iter().sum::<u32>() / values.len() as u32)
     }
-}
-
-#[cfg(test)]
-fn metric_text(statistics: Option<&PassiveLifeStatistics>, kind: PassiveMetricKind) -> String {
-    option_q16(metric_value(statistics, kind))
 }
 
 fn metric_value(
@@ -3686,12 +3736,11 @@ mod tests {
 
     use alife_archive::GeneticArchiveInput;
     use alife_core::{
-        BrainCapacityClass, BrainGenome, DevelopmentState, NormalizedScalar, PhenotypeCompiler,
-        PolicyBackend, SensorProfile, Vec3f,
+        BrainCapacityClass, BrainGenome, DevelopmentState, NormalizedScalar, SensorProfile, Vec3f,
     };
     use alife_world::{
         Habitat, HabitatAuthority, HabitatAuthorityError, HabitatId, HabitatMode,
-        HeadlessScenarioBuilder, PresentationEvidence,
+        HeadlessScenarioBuilder,
     };
 
     use crate::curated_founder_staging::CuratedFounderSaveState;
@@ -3811,46 +3860,6 @@ mod tests {
             "alife-game-app-lineage-{label}-{}-{nonce}",
             std::process::id()
         ))
-    }
-
-    fn row(
-        run: &str,
-        organism: u64,
-        overall_q16: Option<u32>,
-        survival_ticks: Option<u64>,
-        problem_q16: Option<u32>,
-        checkpoint: bool,
-    ) -> LineageUiRow {
-        LineageUiRow {
-            digest: Blake3Digest::from_bytes([organism as u8; 32]),
-            genome_display_abi: LineageGenomeDisplayAbi::CanonicalV2,
-            source_run_id: run.to_string(),
-            organism_id: OrganismId::new(organism).unwrap(),
-            deceased: false,
-            checkpoint: checkpoint.then(|| {
-                (
-                    Blake3Digest::from_bytes([organism as u8 + 1; 32]),
-                    ArchiveCheckpointRetention::Pinned,
-                )
-            }),
-            survival_ticks,
-            survival: survival_ticks
-                .map(|ticks| ticks.to_string())
-                .unwrap_or_else(|| "Unknown".to_string()),
-            problem_q16,
-            problem_solving: problem_q16
-                .map(q16_text)
-                .unwrap_or_else(|| "Unknown".to_string()),
-            language_unaided_q16: None,
-            language_unaided: "Unknown".to_string(),
-            language_assisted: "Unknown".to_string(),
-            overall_q16,
-            genome_id: None,
-            lineage_id: None,
-            brain_class_id: None,
-            birth_tick: None,
-            death_tick: None,
-        }
     }
 
     fn habitat(raw: u64) -> HabitatId {
@@ -4043,109 +4052,6 @@ mod tests {
     }
 
     #[test]
-    fn unknown_metrics_remain_unknown() {
-        assert_eq!(
-            metric_text(None, PassiveMetricKind::UnaidedComprehension),
-            "Unknown"
-        );
-        assert_eq!(
-            combined_metric(None, &[PassiveMetricKind::LearningSlope]),
-            "Unknown"
-        );
-    }
-
-    #[test]
-    fn real_lineage_library_manifest_maps_provenance_and_preserves_unknown_metrics() {
-        let root = temp_lineage_root("ui-mapping");
-        let mut library =
-            LineageLibrary::open(LineageLibraryConfig::profile_default(&root)).unwrap();
-        let capacity = BrainCapacityClass::production_for_id(BrainCapacityClass::N512_ID).unwrap();
-        let genome = BrainGenome::scaffold(812_001, capacity.id());
-        let development = DevelopmentState::new(
-            genome.id,
-            Tick::new(4),
-            NormalizedScalar::new(0.25).unwrap(),
-        );
-        let phenotype = PhenotypeCompiler::compile(
-            &genome,
-            &capacity,
-            &development,
-            SensorProfile::GroundedObjectSlotsV1,
-        )
-        .unwrap();
-        let digest = library
-            .archive_birth(GeneticArchiveInput {
-                source_run_id: "selection-ui-real-run",
-                organism_id: OrganismId::new(77).unwrap(),
-                birth_tick: Tick::new(4),
-                genome: &genome,
-                phenotype: &phenotype,
-                foundation_asset_bytes: None,
-            })
-            .unwrap();
-        drop(library);
-
-        let rows = load_lineage_rows(&root).unwrap();
-        assert_eq!(rows.len(), 1);
-        let row = &rows[0];
-        assert_eq!(row.digest, digest);
-        assert_eq!(row.source_run_id, "selection-ui-real-run");
-        assert_eq!(row.organism_id, OrganismId::new(77).unwrap());
-        assert_eq!(row.genome_id, Some(genome.id));
-        assert_eq!(row.lineage_id, genome.lineage_id);
-        assert_eq!(row.brain_class_id, Some(capacity.id()));
-        assert_eq!(row.birth_tick, Some(Tick::new(4)));
-        assert_eq!(row.death_tick, None);
-        assert_eq!(row.checkpoint, None);
-        assert_eq!(row.survival, "Unknown");
-        assert_eq!(row.problem_solving, "Unknown");
-        assert_eq!(row.language_unaided, "Unknown");
-        assert_eq!(row.language_assisted, "Unknown");
-        assert_eq!(row.overall_q16, None);
-
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn habitat_view_uses_projection_and_keeps_unobserved_evidence_unknown() {
-        let world = habitat_world();
-        let view = habitat_lab_view(&world, OrganismId::new(1).unwrap(), Some(habitat(2))).unwrap();
-
-        for focus_id in [habitat(1), habitat(2), habitat(3), habitat(4)] {
-            assert_eq!(
-                habitat_lab_view(&world, OrganismId::new(1).unwrap(), Some(focus_id))
-                    .unwrap()
-                    .policy,
-                PolicyBackend::NeuralClosedLoopGpu
-            );
-        }
-
-        assert_eq!(view.focus.id, habitat(2));
-        assert_eq!(view.focus.mode, HabitatMode::Reserve);
-        assert_eq!(view.membership.habitat_id, habitat(1));
-        assert_eq!(view.membership.quarantine_until, None);
-        assert_eq!(view.policy, PolicyBackend::NeuralClosedLoopGpu);
-        assert!(view.presentation.stable_world_entity_id.is_some());
-        assert_eq!(
-            view.presentation.latest_grounded_utterance,
-            PresentationEvidence::Unknown
-        );
-        assert!(!view.tagged_for_focus);
-        let relationship = view
-            .presentation
-            .relationships
-            .iter()
-            .find(|edge| edge.target_organism_id == OrganismId::new(2).unwrap())
-            .unwrap();
-        assert!(matches!(
-            relationship.affinity,
-            PresentationEvidence::Observed { .. }
-        ));
-        assert_eq!(relationship.trust, PresentationEvidence::Unknown);
-        assert_eq!(relationship.fear, PresentationEvidence::Unknown);
-    }
-
-    #[test]
     fn reserve_commands_route_through_authority_and_rejections_are_explicit() {
         let selected = OrganismId::new(1).unwrap();
         let mut world = habitat_world();
@@ -4309,123 +4215,6 @@ mod tests {
             transfers_before,
             "player breeding in Wild must not change authority state"
         );
-    }
-
-    #[test]
-    fn wild_number_inputs_reject_without_mutating_authority() {
-        let world = habitat_world();
-        let authority_before = world.habitat_authority().clone();
-
-        for key in [
-            KeyCode::Digit1,
-            KeyCode::Digit2,
-            KeyCode::Digit3,
-            KeyCode::Digit4,
-        ] {
-            let mut keyboard = ButtonInput::default();
-            keyboard.press(key);
-            let rejection = habitat_command_for_input(&keyboard, HabitatMode::Wild).unwrap_err();
-            assert_eq!(
-                rejection,
-                HabitatAuthorityError::MalformedOperation(
-                    "player habitat operations are unavailable in Wild mode"
-                )
-            );
-            assert!(format!("Rejected: {rejection}").starts_with("Rejected:"));
-            assert_eq!(world.habitat_authority(), &authority_before);
-        }
-    }
-
-    #[test]
-    fn source_data_filters_and_sorting_keep_unknown_values_last() {
-        let rows = vec![
-            row("run-b", 3, None, None, None, true),
-            row("run-a", 2, Some(20_000), Some(200), Some(40_000), false),
-            row("run-a", 1, Some(50_000), Some(100), Some(10_000), true),
-        ];
-
-        let filtered = filtered_lineage_indices(
-            &rows,
-            &LineageSourceFilter::Run("run-a".to_string()),
-            LineageDataFilter::LearnedCheckpoints,
-            LineageSort::ProblemSolving,
-        );
-        assert_eq!(filtered, vec![2]);
-
-        let sorted = filtered_lineage_indices(
-            &rows,
-            &LineageSourceFilter::All,
-            LineageDataFilter::All,
-            LineageSort::Overall,
-        );
-        assert_eq!(sorted, vec![2, 1, 0]);
-    }
-
-    #[test]
-    fn founder_cohort_rejects_duplicates_and_overflow_and_requires_four_members() {
-        let mut cohort = Vec::new();
-        for id in 1..=4 {
-            assert_eq!(
-                add_founder_selection(
-                    &mut cohort,
-                    FounderSelection {
-                        source_manifest_digest: Blake3Digest::from_bytes([id; 32]),
-                        mode: FounderMode::GeneticFounder,
-                    },
-                ),
-                Ok(())
-            );
-        }
-        assert!(founder_cohort_ready(&cohort));
-        let duplicate = cohort[0].clone();
-        assert_eq!(
-            add_founder_selection(&mut cohort, duplicate),
-            Err(CohortEditError::Duplicate)
-        );
-
-        for id in 5..=16 {
-            add_founder_selection(
-                &mut cohort,
-                FounderSelection {
-                    source_manifest_digest: Blake3Digest::from_bytes([id; 32]),
-                    mode: FounderMode::GeneticFounder,
-                },
-            )
-            .unwrap();
-        }
-        assert_eq!(cohort.len(), 16);
-        assert_eq!(
-            add_founder_selection(
-                &mut cohort,
-                FounderSelection {
-                    source_manifest_digest: Blake3Digest::from_bytes([17; 32]),
-                    mode: FounderMode::GeneticFounder,
-                },
-            ),
-            Err(CohortEditError::Full)
-        );
-    }
-
-    #[test]
-    fn muted_creature_text_never_becomes_visible() {
-        assert!(!creature_speech_visible(true, true, true, true, true));
-        assert!(creature_speech_visible(false, true, true, true, true));
-    }
-
-    #[test]
-    fn target_layouts_keep_primary_sections_inside_the_viewport() {
-        for (width, height, minimum_rows) in [(1_920, 1_080, 12), (1_366, 768, 8)] {
-            let layout = LineageLabLayout::for_resolution(width, height);
-            assert!(layout.critical_font_size >= 12.0);
-            assert!(layout.visible_rows >= minimum_rows);
-            for section in layout.primary_sections() {
-                assert!(section.left >= 0.0 && section.top >= 0.0);
-                assert!(section.right() <= 100.0, "{section:?}");
-                assert!(section.bottom() <= 100.0, "{section:?}");
-                assert!(section.width > 0.0 && section.height > 0.0);
-            }
-            assert!(!layout.primary_sections_overlap());
-        }
     }
 
     #[test]

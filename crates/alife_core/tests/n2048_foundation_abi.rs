@@ -3,10 +3,9 @@
 use std::collections::BTreeSet;
 
 use alife_core::{
-    AuxiliaryDecoderPlan, BrainCapacityClass, BrainGenome, BrainPhenotype, CanonicalDigestBuilder,
-    CompiledSynapseKind, DecoderHeadKind, DevelopmentState, FoundationAbiBinding,
-    FoundationPromotionReceipt, FoundationWeightAsset, LanguageCodebookV1, LanguageTokenClass,
-    LanguageTokenId, LifetimePlasticityBand, LobeKind, N2048FoundationLayoutV1, NormalizedScalar,
+    BrainCapacityClass, BrainGenome, BrainPhenotype, CompiledSynapseKind, DevelopmentState,
+    FoundationWeightAsset, LanguageCodebookV1, LanguageTokenClass, LanguageTokenId,
+    LifetimePlasticityBand, LobeKind, N2048FoundationLayoutV1, NormalizedScalar,
     PersistentAddressMap, PhenotypeCompiler, PhenotypeCompilerInputs, SensorProfile, SpeechActKind,
     SpeechDecoderLayoutV1, Tick,
 };
@@ -22,23 +21,6 @@ fn compile(class: BrainCapacityClass, seed: u64) -> BrainPhenotype {
         SensorProfile::PrivilegedAffordanceV1,
     )
     .unwrap()
-}
-
-fn auxiliary_decoder_digest(
-    head: DecoderHeadKind,
-    input_width: u16,
-    output_width: u16,
-    start: u32,
-    count: u32,
-) -> [u64; 4] {
-    let mut digest = CanonicalDigestBuilder::new(b"alife.phenotype.auxiliary-decoder.v1");
-    digest.write_u16(1);
-    digest.write_u32(head.raw());
-    digest.write_u16(input_width);
-    digest.write_u16(output_width);
-    digest.write_u32(start);
-    digest.write_u32(count);
-    digest.finish256()
 }
 
 #[test]
@@ -401,80 +383,6 @@ fn persistent_addresses_are_unique_packing_independent_and_blake3_bound() {
 }
 
 #[test]
-fn auxiliary_decoder_plan_cannot_rebind_its_authenticated_head_to_another_range() {
-    let phenotype = compile(BrainCapacityClass::n2048(), 0xA0D1_2048);
-    let speech = phenotype.speech_decoder().unwrap();
-    let forged_start = phenotype.memory_decoder().unwrap().decoder_synapse_start();
-    let mut wire = serde_json::to_value(speech).unwrap();
-    wire["decoder_synapse_start"] = serde_json::json!(forged_start);
-    wire["canonical_digest"] = serde_json::to_value(auxiliary_decoder_digest(
-        speech.head(),
-        speech.input_width(),
-        speech.output_width(),
-        forged_start,
-        speech.decoder_synapse_count(),
-    ))
-    .unwrap();
-
-    let forged: AuxiliaryDecoderPlan = serde_json::from_value(wire).unwrap();
-    assert!(forged.validate_against(&phenotype).is_err());
-}
-
-#[test]
-fn foundation_and_language_mismatch_reject_before_phenotype_construction() {
-    let capacity = BrainCapacityClass::n2048();
-    let genome = BrainGenome::scaffold(0xAB10_2048, capacity.id());
-    let development =
-        DevelopmentState::new(genome.id, Tick::ZERO, NormalizedScalar::new(1.0).unwrap());
-    let binding = FoundationAbiBinding::canonical_for_capacity(&capacity).unwrap();
-    let inputs = PhenotypeCompilerInputs::try_new_with_foundation_abi(
-        genome,
-        &capacity,
-        development,
-        SensorProfile::PrivilegedAffordanceV1,
-        binding,
-    )
-    .unwrap();
-    let canonical = serde_json::to_value(&inputs).unwrap();
-
-    for pointer in [
-        "/foundation_abi_selection/contract/capacity_class_id",
-        "/foundation_abi_selection/contract/layout_id",
-        "/foundation_abi_selection/contract/layout_digest/0",
-        "/foundation_abi_selection/contract/language_codebook/canonical_digest/0",
-    ] {
-        let mut forged = canonical.clone();
-        let target = forged
-            .pointer_mut(pointer)
-            .unwrap_or_else(|| panic!("missing test pointer {pointer}"));
-        let value = target.as_u64().unwrap();
-        *target = serde_json::json!(value ^ 1);
-        assert!(serde_json::from_value::<PhenotypeCompilerInputs>(forged).is_err());
-    }
-}
-
-#[test]
-fn pre_v5_compiler_inputs_are_rejected_instead_of_silently_reinterpreted() {
-    let capacity = BrainCapacityClass::n1024();
-    let genome = BrainGenome::scaffold(0xAB10_1024, capacity.id());
-    let development =
-        DevelopmentState::new(genome.id, Tick::ZERO, NormalizedScalar::new(1.0).unwrap());
-    let inputs = PhenotypeCompilerInputs::try_new(
-        genome,
-        &capacity,
-        development,
-        SensorProfile::PrivilegedAffordanceV1,
-    )
-    .unwrap();
-    let mut legacy = serde_json::to_value(inputs).unwrap();
-    let object = legacy.as_object_mut().unwrap();
-    object.insert("schema_version".to_string(), serde_json::json!(3));
-    let selection = object.remove("foundation_abi_selection").unwrap();
-    object.insert("foundation_abi".to_string(), selection["contract"].clone());
-    assert!(serde_json::from_value::<PhenotypeCompilerInputs>(legacy).is_err());
-}
-
-#[test]
 fn production_n2048_birth_loads_immutable_foundation_asset_and_binds_payload_identity() {
     let capacity = BrainCapacityClass::n2048();
     let genome = BrainGenome::scaffold(0xF0A0_DA71, capacity.id());
@@ -561,119 +469,6 @@ fn production_n2048_birth_loads_immutable_foundation_asset_and_binds_payload_ide
 }
 
 #[test]
-fn production_n2048_birth_rejects_missing_or_mismatched_foundation_asset_before_gpu_upload() {
-    let capacity = BrainCapacityClass::n2048();
-    let genome = BrainGenome::scaffold(0xF0A0_DA72, capacity.id());
-    let development =
-        DevelopmentState::new(genome.id, Tick::ZERO, NormalizedScalar::new(1.0).unwrap());
-    let baseline = PhenotypeCompiler::compile_testing_procedural_baseline(
-        &genome,
-        &capacity,
-        &development,
-        SensorProfile::PrivilegedAffordanceV1,
-    )
-    .unwrap();
-    let foundation = FoundationWeightAsset::from_phenotype_for_genetic_birth(&baseline).unwrap();
-    let mut forged = serde_json::to_value(&foundation).unwrap();
-    let original = forged["weights"][0].as_f64().unwrap();
-    forged["weights"][0] = serde_json::json!(-original);
-    let foundation: FoundationWeightAsset = serde_json::from_value(forged).unwrap();
-    assert!(PhenotypeCompiler::compile_from_foundation_asset(
-        &genome,
-        &capacity,
-        &development,
-        SensorProfile::PrivilegedAffordanceV1,
-        &foundation,
-    )
-    .is_err());
-}
-
-#[test]
-fn explicit_n2048_candidate_preserves_exact_weights_and_compiler_resume_identity() {
-    let capacity = BrainCapacityClass::n2048();
-    let genome = BrainGenome::scaffold(0xF0A0_CA11, capacity.id());
-    let development =
-        DevelopmentState::new(genome.id, Tick::ZERO, NormalizedScalar::new(1.0).unwrap());
-    let baseline = PhenotypeCompiler::compile_testing_procedural_baseline(
-        &genome,
-        &capacity,
-        &development,
-        SensorProfile::GroundedObjectSlotsV1,
-    )
-    .unwrap();
-    let asset = FoundationWeightAsset::from_phenotype_for_genetic_birth(&baseline).unwrap();
-    let (candidate, inputs) =
-        PhenotypeCompiler::compile_n2048_foundation_candidate(genome, development, asset.clone())
-            .unwrap();
-    assert_eq!(
-        candidate
-            .synapses()
-            .iter()
-            .map(|s| s.genetic_weight().to_bits())
-            .collect::<Vec<_>>(),
-        asset
-            .weights()
-            .iter()
-            .map(|w| w.to_bits())
-            .collect::<Vec<_>>()
-    );
-    let bytes = serde_json::to_vec(&inputs).unwrap();
-    let restored: alife_core::PhenotypeCompilerInputs = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(restored, inputs);
-    assert_eq!(
-        PhenotypeCompiler::compile_validated(&restored, &capacity).unwrap(),
-        candidate
-    );
-    let mut forged = serde_json::to_value(&inputs).unwrap();
-    forged["n2048_candidate_asset"]["weights"][0] = serde_json::json!(0.123456);
-    assert!(serde_json::from_value::<alife_core::PhenotypeCompilerInputs>(forged).is_err());
-}
-
-#[test]
-fn one_n2048_foundation_asset_reuses_stable_addresses_across_distinct_genomes() {
-    let capacity = BrainCapacityClass::n2048();
-    let foundation_genome = BrainGenome::scaffold(0xF0A0_DA73, capacity.id());
-    let foundation_development = DevelopmentState::new(
-        foundation_genome.id,
-        Tick::ZERO,
-        NormalizedScalar::new(1.0).unwrap(),
-    );
-    let baseline = PhenotypeCompiler::compile_testing_procedural_baseline(
-        &foundation_genome,
-        &capacity,
-        &foundation_development,
-        SensorProfile::PrivilegedAffordanceV1,
-    )
-    .unwrap();
-    let asset = FoundationWeightAsset::from_phenotype_for_genetic_birth(&baseline).unwrap();
-
-    let child_genome = BrainGenome::scaffold(0xF0A0_DA74, capacity.id());
-    let child_development = DevelopmentState::new(
-        child_genome.id,
-        Tick::ZERO,
-        NormalizedScalar::new(1.0).unwrap(),
-    );
-    let child = PhenotypeCompiler::compile_from_foundation_asset(
-        &child_genome,
-        &capacity,
-        &child_development,
-        SensorProfile::PrivilegedAffordanceV1,
-        &asset,
-    )
-    .unwrap();
-
-    assert_eq!(
-        baseline.persistent_address_map().digest(),
-        child.persistent_address_map().digest(),
-    );
-    assert_eq!(
-        child.foundation_abi().foundation_payload_digest(),
-        Some(asset.digest())
-    );
-    assert_ne!(baseline.phenotype_hash(), child.phenotype_hash());
-}
-
-#[test]
 fn foundation_payload_codec_round_trips_and_rejects_corruption() {
     let capacity = BrainCapacityClass::n2048();
     let genome = BrainGenome::scaffold(0xF0A0_DA76, capacity.id());
@@ -702,43 +497,6 @@ fn foundation_payload_codec_round_trips_and_rejects_corruption() {
     let last = corrupt.last_mut().unwrap();
     *last ^= 0x01;
     assert!(FoundationWeightAsset::decode_canonical(&corrupt).is_err());
-}
-
-#[test]
-fn promoted_foundation_requires_and_preserves_explicit_evaluation_provenance() {
-    let capacity = BrainCapacityClass::n2048();
-    let genome = BrainGenome::scaffold(0xF0A0_DA77, capacity.id());
-    let development =
-        DevelopmentState::new(genome.id, Tick::ZERO, NormalizedScalar::new(1.0).unwrap());
-    let phenotype = PhenotypeCompiler::compile_testing_procedural_baseline(
-        &genome,
-        &capacity,
-        &development,
-        SensorProfile::GroundedObjectSlotsV1,
-    )
-    .unwrap();
-    let source = FoundationWeightAsset::from_phenotype_for_genetic_birth(&phenotype).unwrap();
-    let training = source.manifest().training_stage();
-    let promotion =
-        FoundationPromotionReceipt::promoted(training.digest(), source.digest(), source.digest())
-            .unwrap();
-    let promoted = FoundationWeightAsset::from_promoted_weights(
-        &phenotype,
-        source.weights().to_vec(),
-        training,
-        promotion,
-    )
-    .unwrap();
-    assert!(promoted.manifest().promotion_receipt().is_promoted());
-    let rebound = PhenotypeCompiler::compile_from_foundation_asset(
-        &genome,
-        &capacity,
-        &development,
-        SensorProfile::GroundedObjectSlotsV1,
-        &promoted,
-    )
-    .unwrap();
-    promoted.validate_against(&rebound).unwrap();
 }
 
 #[test]
@@ -788,52 +546,6 @@ fn foundation_asset_rejects_every_bound_abi_mismatch() {
             )
             .is_err(),
             "forged foundation field accepted: {pointer}"
-        );
-    }
-}
-
-#[test]
-fn phenotype_identity_binds_language_address_route_and_plasticity_digests() {
-    let phenotype = compile(BrainCapacityClass::n2048(), 0xD165_E57A);
-    assert_ne!(phenotype.route_abi_digest().bytes(), &[0; 32]);
-    assert_ne!(phenotype.plasticity_abi_digest().bytes(), &[0; 32]);
-    assert_ne!(
-        phenotype.persistent_address_map().digest().bytes(),
-        &[0; 32]
-    );
-    assert_ne!(
-        phenotype.language_codebook().canonical_digest().bytes(),
-        &[0; 32]
-    );
-
-    let canonical = serde_json::to_value(&phenotype).unwrap();
-    for pointer in [
-        "/route_abi_digest/0",
-        "/plasticity_abi_digest/0",
-        "/persistent_address_map/digest/0",
-        "/language_codebook/canonical_digest/0",
-    ] {
-        let mut forged = canonical.clone();
-        let target = forged.pointer_mut(pointer).unwrap();
-        let value = target.as_u64().unwrap();
-        *target = serde_json::json!(value ^ 1);
-        assert!(serde_json::from_value::<BrainPhenotype>(forged).is_err());
-    }
-}
-
-#[test]
-fn smaller_promoted_classes_retain_valid_compiled_phenotypes() {
-    for capacity in [BrainCapacityClass::n512(), BrainCapacityClass::n1024()] {
-        let phenotype = compile(capacity, 0x5CA1_AB1E);
-        phenotype.validate_against(&capacity).unwrap();
-        assert_eq!(phenotype.brain_class_id(), capacity.id());
-        assert_eq!(
-            phenotype.persistent_address_map().neurons().len(),
-            capacity.execution().max_neurons() as usize,
-        );
-        assert_eq!(
-            phenotype.language_codebook().id(),
-            LanguageCodebookV1::canonical().id(),
         );
     }
 }

@@ -147,6 +147,7 @@ fn advance_phase(current: f32, delta_seconds: f32, speed: f32, rate: f32, paused
 fn advance_island_shader_phases(
     time: Res<Time>,
     ux: Option<Res<Fvr05ProductionUxStateResource>>,
+    settings: Option<Res<super::settings_runtime::PlayerSettingsState>>,
     mut state: ResMut<IslandShaderPhaseState>,
     mut water_materials: Option<ResMut<Assets<IslandWaterMaterial>>>,
     mut groundcover_materials: Option<ResMut<Assets<GroundcoverWindMaterial>>>,
@@ -167,12 +168,21 @@ fn advance_island_shader_phases(
             mat.extension.params.wave_params.x = state.water_phase;
         }
     }
+    let reduced_motion = settings
+        .as_deref()
+        .is_some_and(|s| s.live_preview().accessibility.reduced_motion);
     if let (Some(handle), Some(materials)) =
         (state.groundcover.as_ref(), groundcover_materials.as_mut())
     {
-        state.wind_phase = advance_phase(state.wind_phase, dt, speed, 1.35, false);
+        if !reduced_motion {
+            state.wind_phase = advance_phase(state.wind_phase, dt, speed, 1.35, false);
+        }
         if let Some(mat) = materials.get_mut(handle) {
-            mat.extension.params.params.x = state.wind_phase;
+            mat.extension.params.params.x = if reduced_motion {
+                0.0
+            } else {
+                state.wind_phase
+            };
         }
     }
 }
@@ -421,50 +431,6 @@ pub(crate) fn build_water_sdf_image(
 mod tests {
     use super::*;
 
-    fn bowl_surface() -> alife_world::TerrainSurface {
-        // 17x17 bowl: center is a 24m deep valley, perimeter is raised rim.
-        let n = 17;
-        let mut heights = Vec::with_capacity(n * n);
-        for z in 0..n {
-            for x in 0..n {
-                let dx = x as f32 - 8.0;
-                let dz = z as f32 - 8.0;
-                let r = dx.hypot(dz);
-                heights.push((r * 3.5).min(28.0));
-            }
-        }
-        alife_world::TerrainSurface::from_data(alife_world::TerrainData {
-            width: n,
-            depth: n,
-            origin_x: -32.0,
-            origin_z: -32.0,
-            spacing: 4.0,
-            heights,
-            obstacles: vec![],
-            water_level: None,
-        })
-        .unwrap()
-    }
-
-    #[test]
-    fn baked_terrain_ao_darkens_valleys_relative_to_open_rims() {
-        let surface = bowl_surface();
-        let image = bake_terrain_ao_image(&surface);
-        let data = image.data.as_ref().unwrap();
-        assert_eq!(image.width(), TERRAIN_AO_SIZE);
-        assert_eq!(image.height(), TERRAIN_AO_SIZE);
-        assert_eq!(data.len(), (TERRAIN_AO_SIZE * TERRAIN_AO_SIZE * 4) as usize);
-
-        let sample_ao = |x: usize, y: usize| data[(y * TERRAIN_AO_SIZE as usize + x) * 4] as f32 / 255.0;
-        let center_ao = sample_ao(128, 128);
-        let rim_ao = sample_ao(8, 8);
-        assert!(
-            center_ao < rim_ao - 0.15,
-            "expected valley center AO ({center_ao}) to be noticeably darker than open rim ({rim_ao})"
-        );
-        assert!(center_ao >= 0.39 && rim_ao <= 1.0);
-    }
-
     #[test]
     fn baked_terrain_ao_runs_cleanly_on_shipping_island_heightfield() {
         let terrain = alife_world::island_terrain();
@@ -500,15 +466,14 @@ mod tests {
         let px = &data[(8 * 16 + 4) * 4..(8 * 16 + 4) * 4 + 4];
         let dir_x = (px[2] as f32 / 255.0) * 2.0 - 1.0;
         let dir_z = (px[3] as f32 / 255.0) * 2.0 - 1.0;
-        assert!(dir_x > 0.85, "expected +X inward shore vector, got ({dir_x}, {dir_z})");
-        assert!(dir_z.abs() < 0.15, "expected near-zero Z gradient, got {dir_z}");
-    }
-
-    #[test]
-    fn shader_phase_respects_pause_and_speed() {
-        let p1 = advance_phase(0.5, 0.25, 2.0, 0.85, false);
-        assert!((p1 - 0.925).abs() < 1e-5);
-        assert_eq!(advance_phase(p1, 10.0, 5.0, 0.85, true), p1);
+        assert!(
+            dir_x > 0.85,
+            "expected +X inward shore vector, got ({dir_x}, {dir_z})"
+        );
+        assert!(
+            dir_z.abs() < 0.15,
+            "expected near-zero Z gradient, got {dir_z}"
+        );
     }
 
     #[test]

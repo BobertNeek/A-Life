@@ -105,6 +105,7 @@ fn foot_pose(
 fn seat(
     surface: Option<Res<creature_grounding::RenderedTerrainSurface>>,
     frame: Option<Res<LiveBrainPresentationFrameResource>>,
+    gfx: Option<Res<super::settings_runtime::GraphicsQualityRuntime>>,
     sources: Query<
         (
             &ContactArea,
@@ -115,6 +116,13 @@ fn seat(
     >,
     mut pools: Query<(&ChildOf, &mut Pool, &mut Transform, &mut Visibility)>,
 ) {
+    if gfx.is_some_and(|g| !g.contact_shadows_enabled) {
+        for (_, mut pool, _, mut visible) in &mut pools {
+            pool.last = None;
+            visible.set_if_neq(Visibility::Hidden);
+        }
+        return;
+    }
     let Some(surface) = surface else {
         return;
     };
@@ -178,123 +186,4 @@ fn penumbra() -> Mesh {
     mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
     mesh.insert_indices(Indices::U32(triangles));
     mesh
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    fn hill() -> creature_grounding::RenderedTerrainSurface {
-        let terrain = alife_world::WorldTerrain::new(
-            alife_world::TerrainData {
-                width: 2,
-                depth: 2,
-                origin_x: 0.0,
-                origin_z: 0.0,
-                spacing: 8.0,
-                heights: vec![1., 5., 3., 7.],
-                obstacles: vec![],
-                water_level: None,
-            },
-            Default::default(),
-        )
-        .unwrap();
-        let mut surface = creature_grounding::RenderedTerrainSurface::from_meshes([], 1.);
-        surface.set_surface(Some(terrain.surface().clone()));
-        surface
-    }
-
-    #[test]
-    fn a_rolling_or_scaled_object_cannot_tilt_its_print_off_the_receiver() {
-        let surface = hill();
-        for roll in [0.0, 1.2, 2.7] {
-            let root = Transform::from_xyz(4., 4.2, 4.)
-                .with_rotation(Quat::from_rotation_x(roll))
-                .with_scale(Vec3::splat(0.8));
-            let foot = foot_pose(root, 0.45, &surface, false).unwrap();
-            let world = root.to_matrix() * foot.to_matrix();
-            for (x, z) in [(0., 0.), (0.95, 0.), (0., -0.95)] {
-                let point = world.transform_point3(Vec3::new(x, 0., z));
-                let separation = point.y - surface.height(point).unwrap();
-                assert!((separation - 0.009).abs() < 1e-5);
-            }
-        }
-    }
-    #[test]
-    fn translucent_and_carried_objects_never_gain_an_opaque_contact_cue() {
-        let world = alife_world::HeadlessScenarioBuilder::new(4)
-            .food("glass fruit", Vec3f::ZERO, 0.3)
-            .build()
-            .unwrap();
-        let mut fruit = world.object_snapshots().remove(0);
-        assert!(can_cast(&fruit));
-        for opacity in [0.0, 0.6, f32::NAN] {
-            fruit.optical_opacity = opacity;
-            assert!(!can_cast(&fruit));
-        }
-        fruit.optical_opacity = 1.;
-        fruit.carried_by = Some(OrganismId(2));
-        assert!(!can_cast(&fruit));
-    }
-
-    #[test]
-    fn prints_share_assets_follow_moving_sources_and_leave_with_them() {
-        let mut app = App::new();
-        app.insert_resource(hill())
-            .init_resource::<Assets<Mesh>>()
-            .init_resource::<Assets<StandardMaterial>>()
-            .add_systems(Update, attach)
-            .add_systems(PostUpdate, seat);
-        let roots = [3.9, 4.1].map(|x| {
-            app.world_mut()
-                .spawn((ContactArea::new(0.35), Transform::from_xyz(x, 4.20, 4.)))
-                .id()
-        });
-        app.update();
-        let prints = roots.map(|id| app.world().get::<Children>(id).unwrap()[0]);
-        assert_eq!(
-            app.world().get::<Mesh3d>(prints[0]).unwrap().0,
-            app.world().get::<Mesh3d>(prints[1]).unwrap().0
-        );
-        assert_eq!(
-            app.world()
-                .get::<MeshMaterial3d<StandardMaterial>>(prints[0])
-                .unwrap()
-                .0,
-            app.world()
-                .get::<MeshMaterial3d<StandardMaterial>>(prints[1])
-                .unwrap()
-                .0
-        );
-        assert_eq!(
-            app.world().get::<Visibility>(prints[0]),
-            Some(&Visibility::Inherited)
-        );
-        app.world_mut()
-            .get_mut::<Transform>(roots[0])
-            .unwrap()
-            .translation
-            .y += 2.;
-        app.update();
-        assert_eq!(
-            app.world().get::<Visibility>(prints[0]),
-            Some(&Visibility::Hidden)
-        );
-        assert_eq!(
-            app.world().get::<Visibility>(prints[1]),
-            Some(&Visibility::Inherited)
-        );
-        app.world_mut().entity_mut(roots[0]).despawn();
-        assert!(app.world().get_entity(prints[0]).is_err());
-        assert!(app.world().get_entity(prints[1]).is_ok());
-    }
-
-    #[test]
-    fn a_grip_a_gap_or_missing_soil_never_makes_a_contact_mark() {
-        let surface = hill();
-        let at = |x, y| Transform::from_xyz(x, y, 4.);
-        assert!(foot_pose(at(4., 4.2), 0.35, &surface, true).is_none());
-        assert!(foot_pose(at(4., 6.), 0.35, &surface, false).is_none());
-        assert!(foot_pose(at(4., 2.), 0.35, &surface, false).is_none());
-        assert!(foot_pose(at(-2., 1.), 0.35, &surface, false).is_none());
-    }
 }

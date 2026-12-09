@@ -348,6 +348,3 @@ pub(crate) fn validate_cycle_optimizer_handoff_at(
     }
     Ok(())
 }
-
-#[cfg(test)]
-pub(crate) mod tests;

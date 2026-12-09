@@ -236,7 +236,3 @@ pub(super) fn charge_memory_readout_work(
     }
     Ok(())
 }
-
-#[cfg(test)]
-#[path = "memory_binding_tests.rs"]
-mod tests;

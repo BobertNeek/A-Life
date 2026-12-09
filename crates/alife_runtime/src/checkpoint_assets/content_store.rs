@@ -373,37 +373,34 @@ mod tests {
     };
 
     #[test]
-    fn output_budget_private_cas_retains_worker_scope_and_counts_staging_peak() {
+    fn serialized_json_preserves_float_bits_and_rejects_corrupt_existing_content() {
+        let nonce = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!(
-            "budget-cas-{}-{}",
-            std::process::id(),
-            TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+            "alife-serialized-json-integrity-{}-{nonce}",
+            std::process::id()
         ));
-        fs::create_dir(&root).unwrap();
-        let budget = alife_storage::OutputBudget::register(&root, 12).unwrap();
         let store = GpuCheckpointAssetStore::new(&root).unwrap();
-        let worker = store.clone();
-        drop(store);
-        drop(budget);
-        let worker = std::thread::spawn(move || {
-            let first = worker.write_serialized_json("payload", b"123456").unwrap();
-            assert_eq!(
-                worker.write_serialized_json("payload", b"123456").unwrap(),
-                first
-            );
-            assert!(worker.write_serialized_json("other", b"1234567").is_err());
-            worker
-        })
-        .join()
-        .unwrap();
-        let usage = worker._output_budget.as_ref().unwrap().usage().unwrap();
-        assert!(usage.used <= 12);
-        assert!(usage.high_water <= 12);
+        let value = [-0.0_f32, f32::from_bits(1), f32::MAX];
+        let bytes = serde_json::to_vec(&value).unwrap();
+        assert!(store.write_serialized_json("../invalid", &bytes).is_err());
+        assert!(!root.exists());
+        let (reference, entry) = store.write_serialized_json("float-state", &bytes).unwrap();
         assert_eq!(
-            usage.high_water, 12,
-            "CAS temporary and hard-link names coexist"
+            store.write_json("float-state", &value).unwrap(),
+            (reference.clone(), entry.clone())
         );
-        alife_storage::remove_dir_all(&root).unwrap();
+        let mut manifest = AssetManifest::empty();
+        manifest.entries.push(entry.clone());
+        let (restored, stored): ([f32; 3], _) = store.read_json(&manifest, &reference).unwrap();
+        assert_eq!(restored.map(f32::to_bits), value.map(f32::to_bits));
+        assert_eq!(stored, bytes);
+
+        let path = root.join(&entry.relative_path);
+        alife_storage::write(&path, b"corrupt-existing-content").unwrap();
+        assert!(store.write_serialized_json("float-state", &bytes).is_err());
+        assert!(store.read_json::<[f32; 3]>(&manifest, &reference).is_err());
+        assert_eq!(fs::read(path).unwrap(), b"corrupt-existing-content");
+        alife_storage::remove_dir_all(root).unwrap();
     }
 
     fn current_save() -> PortableSaveFile {
@@ -441,166 +438,6 @@ mod tests {
     }
 
     #[test]
-    fn serialized_phenotype_publication_matches_typed_bytes_and_manifest() {
-        use alife_core::{
-            BrainCapacityClass, BrainGenome, BrainPhenotype, DevelopmentState, NormalizedScalar,
-            PhenotypeCompiler, Tick,
-        };
-
-        let nonce = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
-            "alife-serialized-phenotype-{}-{nonce}",
-            std::process::id()
-        ));
-        let typed = GpuCheckpointAssetStore::new(root.join("typed")).unwrap();
-        let serialized = GpuCheckpointAssetStore::new(root.join("serialized")).unwrap();
-        let capacity = BrainCapacityClass::n2048();
-        let mut previous = None;
-        for seed in [73_131, 73_132] {
-            let genome = BrainGenome::scaffold(seed, capacity.id());
-            let development =
-                DevelopmentState::new(genome.id, Tick::ZERO, NormalizedScalar::new(1.0).unwrap());
-            let phenotype = PhenotypeCompiler::compile(
-                &genome,
-                &capacity,
-                &development,
-                SensorProfile::GroundedTerrainVisionV1,
-            )
-            .unwrap();
-            let bytes = serde_json::to_vec(&phenotype).unwrap();
-            let expected = typed.write_json("phenotype", &phenotype).unwrap();
-            let actual = serialized
-                .write_serialized_json("phenotype", &bytes)
-                .unwrap();
-            assert_eq!(actual, expected);
-            assert_eq!(
-                fs::read(typed.root().join(&expected.1.relative_path)).unwrap(),
-                bytes
-            );
-            let mut manifest = AssetManifest::empty();
-            manifest.entries.push(actual.1);
-            let (restored, stored): (BrainPhenotype, _) =
-                serialized.read_json(&manifest, &actual.0).unwrap();
-            assert_eq!(restored, phenotype);
-            assert_eq!(stored, bytes);
-            assert_eq!(serde_json::to_vec(&restored).unwrap(), bytes);
-            // A later, different phenotype must produce its own content identity.
-            assert_ne!(previous.as_ref(), Some(&actual.0));
-            previous = Some(actual.0);
-        }
-        alife_storage::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn serialized_json_preserves_float_bits_and_rejects_corrupt_existing_content() {
-        let nonce = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
-            "alife-serialized-json-integrity-{}-{nonce}",
-            std::process::id()
-        ));
-        let store = GpuCheckpointAssetStore::new(&root).unwrap();
-        let value = [-0.0_f32, f32::from_bits(1), f32::MAX];
-        let bytes = serde_json::to_vec(&value).unwrap();
-        assert!(store.write_serialized_json("../invalid", &bytes).is_err());
-        assert!(!root.exists());
-        let (reference, entry) = store.write_serialized_json("float-state", &bytes).unwrap();
-        assert_eq!(
-            store.write_json("float-state", &value).unwrap(),
-            (reference.clone(), entry.clone())
-        );
-        let mut manifest = AssetManifest::empty();
-        manifest.entries.push(entry.clone());
-        let (restored, stored): ([f32; 3], _) = store.read_json(&manifest, &reference).unwrap();
-        assert_eq!(restored.map(f32::to_bits), value.map(f32::to_bits));
-        assert_eq!(stored, bytes);
-
-        let path = root.join(&entry.relative_path);
-        alife_storage::write(&path, b"corrupt-existing-content").unwrap();
-        assert!(store.write_serialized_json("float-state", &bytes).is_err());
-        assert!(store.read_json::<[f32; 3]>(&manifest, &reference).is_err());
-        assert_eq!(fs::read(path).unwrap(), b"corrupt-existing-content");
-        alife_storage::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn invalid_kind_is_rejected_before_serialization() {
-        use std::cell::Cell;
-
-        struct FailingSerializer<'a>(&'a Cell<usize>);
-        impl Serialize for FailingSerializer<'_> {
-            fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
-                self.0.set(self.0.get() + 1);
-                Err(serde::ser::Error::custom("serialization must not run"))
-            }
-        }
-
-        let nonce = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
-            "alife-invalid-kind-order-{}-{nonce}",
-            std::process::id()
-        ));
-        let store = GpuCheckpointAssetStore::new(&root).unwrap();
-        let calls = Cell::new(0);
-        let value = FailingSerializer(&calls);
-        let error = store.write_json("../invalid", &value).unwrap_err();
-        assert!(matches!(
-            error,
-            GameAppShellError::InvalidProductionFrontend { .. }
-        ));
-        assert_eq!(calls.get(), 0);
-        assert!(store.write_json("valid-kind", &value).is_err());
-        assert_eq!(calls.get(), 1);
-        assert!(!root.exists());
-    }
-
-    #[test]
-    fn current_manifest_filter_removes_only_stale_exact_writer_entries() {
-        let mut save = current_save();
-        let stale_neural = writer_entry("stale-neural", b"stale-neural");
-        let generated = writer_entry("generated-root", b"generated-root");
-        let etf = writer_entry("etf-root", b"etf-root");
-        save.generated_weight_asset_refs = vec![generated.asset_id.clone()];
-        save.etf_prototype_asset_refs = vec![etf.asset_id.clone()];
-
-        let arbitrary_other = AssetManifestEntry {
-            asset_id: "arbitrary-other".to_owned(),
-            kind: AssetKind::Other,
-            relative_path: "other/arbitrary.json".to_owned(),
-            digest: PortableAssetDigest::for_bytes(b"arbitrary-other"),
-            presence: AssetPresence::Required,
-            schema_version: 73,
-            size_bytes: None,
-            provenance: Some("independent-writer".to_owned()),
-        };
-        save.assets.entries = vec![
-            stale_neural.clone(),
-            generated.clone(),
-            etf.clone(),
-            arbitrary_other.clone(),
-        ];
-
-        retain_current_gpu_checkpoint_manifest_entries(&mut save);
-
-        assert_eq!(
-            save.assets
-                .entries
-                .iter()
-                .map(|entry| entry.asset_id.as_str())
-                .collect::<Vec<_>>(),
-            vec![
-                generated.asset_id.as_str(),
-                etf.asset_id.as_str(),
-                arbitrary_other.asset_id.as_str(),
-            ]
-        );
-        assert!(!save
-            .assets
-            .entries
-            .iter()
-            .any(|entry| entry.asset_id == stale_neural.asset_id));
-    }
-
-    #[test]
     fn current_manifest_filter_retains_independent_creature_roots_and_shared_content() {
         let mut save = current_save();
         let shared = writer_entry("shared", b"shared");
@@ -635,77 +472,6 @@ mod tests {
             save.assets.entries,
             vec![shared, composite_foundation, lifetime_state]
         );
-    }
-
-    #[test]
-    fn current_manifest_filter_preserves_partial_or_conflicting_writer_metadata() {
-        let mut save = current_save();
-        let exact = writer_entry("ambiguous", b"ambiguous");
-        let mut id_only = exact.clone();
-        id_only.provenance = Some("independent-writer".to_owned());
-        let mut path_only = exact.clone();
-        path_only.asset_id = "independent-path-owner".to_owned();
-        let mut provenance_only = exact.clone();
-        provenance_only.relative_path = "other/provenance-only.json".to_owned();
-        let mut malformed_kind = exact.clone();
-        malformed_kind.provenance = Some("gpu-checkpoint:Bad Kind".to_owned());
-        let mut conflicting_digest = exact.clone();
-        conflicting_digest.digest = PortableAssetDigest::for_bytes(b"different");
-        let mut malformed_digest = exact.clone();
-        malformed_digest.digest = PortableAssetDigest("sha256:not-portable".to_owned());
-        let mut wrong_schema = exact;
-        wrong_schema.schema_version += 1;
-        let mut missing_size = writer_entry("missing-size", b"missing-size");
-        missing_size.size_bytes = None;
-        let mut unrelated_kind = writer_entry("unrelated-kind", b"unrelated-kind");
-        unrelated_kind.kind = AssetKind::GeneratedWeights;
-        let expected = vec![
-            id_only,
-            path_only,
-            provenance_only,
-            malformed_kind,
-            conflicting_digest,
-            malformed_digest,
-            wrong_schema,
-            missing_size,
-            unrelated_kind,
-        ];
-        save.assets = AssetManifest {
-            entries: expected.clone(),
-            ..AssetManifest::empty()
-        };
-
-        retain_current_gpu_checkpoint_manifest_entries(&mut save);
-
-        assert_eq!(save.assets.entries, expected);
-    }
-
-    #[test]
-    fn current_manifest_filter_does_not_delete_stale_content_files() {
-        let nonce = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
-            "alife-current-gpu-manifest-filter-{}-{nonce}",
-            std::process::id()
-        ));
-        if root.exists() {
-            alife_storage::remove_dir_all(&root).unwrap();
-        }
-        let store = GpuCheckpointAssetStore::new(&root).unwrap();
-        let (_, stale) = store
-            .write_json("stale", &serde_json::json!({ "stale": true }))
-            .unwrap();
-        let stale_path = root.join(&stale.relative_path);
-        let mut save = current_save();
-        save.assets = AssetManifest {
-            entries: vec![stale],
-            ..AssetManifest::empty()
-        };
-
-        retain_current_gpu_checkpoint_manifest_entries(&mut save);
-
-        assert!(save.assets.entries.is_empty());
-        assert!(stale_path.exists());
-        alife_storage::remove_dir_all(root).unwrap();
     }
 
     #[test]

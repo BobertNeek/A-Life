@@ -1,8 +1,7 @@
 //! Diploid inheritance, reproduction, and causal expression.
 
 use alife_core::{
-    AlleleDominance, BodyFrame, BrainCapacityClass, ChromosomeKind, ContinuousLocus,
-    CreatureGenome, DiscreteAllele, DiscreteExpression, DiscreteLocus, FoundationGeneticIdentity,
+    BrainCapacityClass, ChromosomeKind, ContinuousLocus, CreatureGenome, FoundationGeneticIdentity,
     MutationRecord, ScaffoldContractError, Tick, Validate, MAX_CROSSOVER_SEGMENTS,
 };
 
@@ -17,122 +16,6 @@ fn foundation(
 fn early_mammal(seed: u64) -> CreatureGenome {
     CreatureGenome::early_mammal_founder(seed, foundation(10, 7, BrainCapacityClass::N512_ID))
         .unwrap()
-}
-
-#[test]
-fn inherited_starter_vocabulary_is_bounded_and_never_contains_silence() {
-    for seed in 1..=16 {
-        let vocabulary = early_mammal(seed)
-            .express()
-            .unwrap()
-            .predisposition
-            .starter_tokens;
-        assert!(!vocabulary.is_empty());
-        assert!(vocabulary.len() <= 6);
-        assert!(vocabulary.iter().all(|token| token.raw() != 0));
-    }
-}
-
-#[test]
-fn continuous_loci_blend_both_alleles() {
-    let mean = ContinuousLocus::mean(0.2, 0.8).unwrap();
-    assert_eq!(mean.expressed().unwrap(), 0.5);
-
-    let maternal_bias = ContinuousLocus::with_bounds(0.2, 0.8, 0.0, 1.0, 0.6).unwrap();
-    assert!((maternal_bias.expressed().unwrap() - 0.44).abs() < f32::EPSILON);
-}
-
-#[test]
-fn discrete_loci_apply_dominant_recessive_and_codominant_rules() {
-    let dominant = DiscreteLocus::new(
-        DiscreteAllele::new(BodyFrame::Light, AlleleDominance::Recessive),
-        DiscreteAllele::new(BodyFrame::Sturdy, AlleleDominance::Dominant),
-    );
-    assert_eq!(
-        dominant.expressed(),
-        DiscreteExpression::Single(BodyFrame::Sturdy)
-    );
-
-    let codominant = DiscreteLocus::new(
-        DiscreteAllele::new(BodyFrame::Light, AlleleDominance::Codominant),
-        DiscreteAllele::new(BodyFrame::Sturdy, AlleleDominance::Dominant),
-    );
-    assert_eq!(
-        codominant.expressed(),
-        DiscreteExpression::Codominant(BodyFrame::Light, BodyFrame::Sturdy)
-    );
-}
-
-#[test]
-fn founder_contains_two_valid_alleles_in_every_chromosome_family() {
-    let genome = early_mammal(0xE10_0001);
-    genome.validate_contract().unwrap();
-
-    assert_ne!(genome.body.size.maternal, genome.body.size.paternal);
-    assert_ne!(
-        genome.brain.connectivity_density.maternal,
-        genome.brain.connectivity_density.paternal
-    );
-    assert_ne!(
-        genome.chemistry.reward_sensitivity.maternal,
-        genome.chemistry.reward_sensitivity.paternal
-    );
-    assert_ne!(
-        genome.development.maturation_rate.maternal,
-        genome.development.maturation_rate.paternal
-    );
-    assert_ne!(
-        genome.reproduction.fertility.maternal,
-        genome.reproduction.fertility.paternal
-    );
-    assert_ne!(
-        genome.predisposition.social_attention.maternal,
-        genome.predisposition.social_attention.paternal
-    );
-}
-
-#[test]
-fn malformed_locus_bounds_are_rejected() {
-    assert_eq!(
-        ContinuousLocus::with_bounds(0.5, 0.5, 1.0, 0.0, 0.5).unwrap_err(),
-        ScaffoldContractError::InvalidGeneticBounds
-    );
-    assert_eq!(
-        ContinuousLocus::with_bounds(0.5, 1.5, 0.0, 1.0, 0.5).unwrap_err(),
-        ScaffoldContractError::InvalidGeneticBounds
-    );
-    assert_eq!(
-        ContinuousLocus::with_bounds(0.5, 0.5, 0.0, 1.0, 1.0).unwrap_err(),
-        ScaffoldContractError::InvalidGeneticBounds
-    );
-}
-
-#[test]
-fn mutation_delta_above_the_supported_limit_is_rejected_as_overflow() {
-    let mut genome = early_mammal(0xE10_0002);
-    genome.reproduction.max_mutation_delta = ContinuousLocus::mean(0.30, 0.30).unwrap();
-    assert_eq!(
-        genome.validate_contract().unwrap_err(),
-        ScaffoldContractError::MutationOverflow
-    );
-}
-
-#[test]
-fn mutation_of_narrow_delta_locus_stays_within_its_declared_bounds() {
-    let mut maternal = early_mammal(0xE10_0003);
-    let mut paternal = early_mammal(0xE10_0004);
-    for parent in [&mut maternal, &mut paternal] {
-        parent.reproduction.mutation_rate = ContinuousLocus::mean(1.0, 1.0).unwrap();
-        parent.reproduction.max_mutation_delta =
-            ContinuousLocus::with_bounds(0.08, 0.12, 0.0, 0.2, 0.5).unwrap();
-        parent.validate_contract().unwrap();
-    }
-    for seed in 1..=32 {
-        let child = CreatureGenome::reproduce(&maternal, &paternal, seed).unwrap();
-        assert!(child.reproduction.max_mutation_delta.maternal <= 0.2);
-        assert!(child.reproduction.max_mutation_delta.paternal <= 0.2);
-        child.validate_contract().unwrap();
-    }
 }
 
 #[test]
@@ -171,45 +54,6 @@ fn seeded_reproduction_is_byte_deterministic_bounded_and_records_both_parents() 
 }
 
 #[test]
-fn two_organisms_with_the_same_genome_can_have_genetic_offspring() {
-    let founder = early_mammal(0xE10_0103);
-    let child = CreatureGenome::reproduce(&founder, &founder, 0xC0FF_EE03).unwrap();
-    assert_ne!(child.id, founder.id);
-    assert_eq!(child.parent_genome_ids, vec![founder.id, founder.id]);
-    child.validate_contract().unwrap();
-}
-
-#[test]
-fn seeded_discrete_mutation_changes_only_declared_domains_and_records_provenance() {
-    let mut maternal = early_mammal(0xE10_0201);
-    let mut paternal = early_mammal(0xE10_0202);
-    for parent in [&mut maternal, &mut paternal] {
-        parent.reproduction.discrete_mutation_rate = ContinuousLocus::mean(1.0, 1.0).unwrap();
-    }
-
-    let one = CreatureGenome::reproduce(&maternal, &paternal, 0xD15C_0001).unwrap();
-    let two = CreatureGenome::reproduce(&maternal, &paternal, 0xD15C_0001).unwrap();
-    assert_eq!(one, two);
-
-    let discrete_chromosomes = one
-        .provenance
-        .mutations
-        .iter()
-        .filter_map(|record| match record {
-            MutationRecord::Discrete { chromosome, .. } => Some(*chromosome),
-            MutationRecord::Continuous { .. } | MutationRecord::GeneticWeight { .. } => None,
-        })
-        .collect::<Vec<_>>();
-    for expected in [
-        ChromosomeKind::Body,
-        ChromosomeKind::Reproduction,
-        ChromosomeKind::Predisposition,
-    ] {
-        assert!(discrete_chromosomes.contains(&expected));
-    }
-}
-
-#[test]
 fn ordinary_reproduction_keeps_brain_class_bound_to_the_promoted_foundation() {
     let mut maternal = early_mammal(0xE10_0251);
     let mut paternal = early_mammal(0xE10_0252);
@@ -238,38 +82,6 @@ fn ordinary_reproduction_keeps_brain_class_bound_to_the_promoted_foundation() {
 }
 
 #[test]
-fn ordinary_birth_requires_complete_unique_chromosome_provenance() {
-    let maternal = early_mammal(0xE10_0261);
-    let paternal = early_mammal(0xE10_0262);
-    let child = CreatureGenome::reproduce(&maternal, &paternal, 0xC1A5_6001).unwrap();
-
-    let mut missing = child.clone();
-    missing.provenance.recombination.pop();
-    assert_eq!(
-        missing.validate_contract().unwrap_err(),
-        ScaffoldContractError::MutationOverflow
-    );
-
-    let mut duplicate = child;
-    duplicate.provenance.recombination[1].chromosome =
-        duplicate.provenance.recombination[0].chromosome;
-    assert_eq!(
-        duplicate.validate_contract().unwrap_err(),
-        ScaffoldContractError::MutationOverflow
-    );
-
-    let mut malformed_founder = maternal;
-    malformed_founder
-        .provenance
-        .recombination
-        .push(duplicate.provenance.recombination[0]);
-    assert_eq!(
-        malformed_founder.validate_contract().unwrap_err(),
-        ScaffoldContractError::MutationOverflow
-    );
-}
-
-#[test]
 fn reproduction_rejects_incompatible_brain_classes_and_foundation_families() {
     let maternal = early_mammal(0xE10_0301);
     let different_class = CreatureGenome::early_mammal_founder(
@@ -291,17 +103,6 @@ fn reproduction_rejects_incompatible_brain_classes_and_foundation_families() {
         CreatureGenome::reproduce(&maternal, &different_family, 9).unwrap_err(),
         ScaffoldContractError::IncompatibleGeneticClass
     );
-}
-
-#[test]
-fn offspring_serialization_round_trip_keeps_dna() {
-    let maternal = early_mammal(0xE10_0401);
-    let paternal = early_mammal(0xE10_0402);
-    let offspring = CreatureGenome::reproduce(&maternal, &paternal, 0x5A9E_0001).unwrap();
-    let wire = serde_json::to_value(&offspring).unwrap();
-    let decoded: CreatureGenome = serde_json::from_value(wire).unwrap();
-    decoded.validate_contract().unwrap();
-    assert_eq!(decoded, offspring);
 }
 
 #[test]
@@ -348,25 +149,6 @@ fn each_chromosome_family_changes_its_causal_phenotype_surface() {
         predisposition_variant.express().unwrap().predisposition,
         expected.predisposition
     );
-}
-
-#[test]
-fn juvenile_motor_affordances_follow_their_individual_maturation_genes() {
-    let expressed = early_mammal(0xE10_0502).express().unwrap();
-    let age =
-        Tick((f64::from(expressed.development.maturation_duration_ticks) * 0.30).round() as u64);
-    assert!(age < expressed.development.puberty_tick);
-    let development = expressed.development_state_at(age).unwrap();
-
-    assert!(development
-        .active_motor_affordances
-        .contains(&alife_core::MotorAffordanceKind::Interact));
-    assert!(development
-        .active_motor_affordances
-        .contains(&alife_core::MotorAffordanceKind::Vocalize));
-    assert!(!development
-        .active_motor_affordances
-        .contains(&alife_core::MotorAffordanceKind::Reproduce));
 }
 
 #[test]

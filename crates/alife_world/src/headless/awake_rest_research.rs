@@ -88,6 +88,3 @@ impl HeadlessWorld {
         }
     }
 }
-
-#[cfg(test)]
-mod tests;

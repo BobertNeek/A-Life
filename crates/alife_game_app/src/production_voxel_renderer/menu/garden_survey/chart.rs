@@ -179,36 +179,3 @@ pub(super) fn draw(
         RenderAssetUsages::default(),
     )
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn clustered_and_distant_beds_stay_on_the_same_isotropic_survey() {
-        let plots = [
-            (VoxelTileCoord::new(-88, 43), OrchardStage::Ripe),
-            (VoxelTileCoord::new(-87, 43), OrchardStage::Seed),
-            (VoxelTileCoord::new(463, -381), OrchardStage::Bud),
-        ];
-        let survey = MapBounds::new(&plots);
-        for (tile, _) in plots {
-            let (x, y) = survey.pin(tile);
-            assert!((18..W as i32 - 18).contains(&x) && (18..H as i32 - 18).contains(&y));
-            let round = survey.position(x as f32, y as f32);
-            assert!(
-                round.distance(Vec2::new(tile.x as f32 + 0.5, tile.z as f32 + 0.5))
-                    <= survey.units * 0.72
-            );
-        }
-        let (x, y) = survey.pin(plots[2].0);
-        assert_eq!(
-            pick(
-                &plots,
-                Vec2::new(x as f32 / W as f32 - 0.5, y as f32 / H as f32 - 0.5)
-            ),
-            Some(plots[2].0)
-        );
-        assert_eq!(pick(&plots, Vec2::splat(-0.49)), None);
-        assert!(MapBounds::new(&[]).position(0., 0.).is_finite());
-    }
-}

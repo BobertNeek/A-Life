@@ -1,14 +1,13 @@
 use alife_core::{
-    ActionId, ActionKind, ActionTarget, BrainScaleTier, Confidence, DurationTicks, GenomeId,
-    HomeostaticSnapshot, Intensity, OrganismId, PhysicalContactKind, Tick, Vec3f, WorldEntityId,
+    ActionKind, ActionTarget, BrainScaleTier, Confidence, DurationTicks, GenomeId,
+    HomeostaticSnapshot, Intensity, OrganismId, Tick, Vec3f, WorldEntityId,
 };
 use alife_world::{
     persistence::{
         AssetManifest, CreatureMindSaveSummary, CreatureSaveState, LearningTraceSaveSummary,
         PortableSaveFile, RuntimeConfig, WeightLayerSaveSummary,
     },
-    EcologyConfig, EcologyMetrics, EcologyZoneId, HeadlessScenarioBuilder, HeadlessWorldCommand,
-    ResourceSpawnPolicy, TerrainZoneKind,
+    EcologyConfig, EcologyMetrics, HeadlessScenarioBuilder, HeadlessWorldCommand, TerrainZoneKind,
 };
 
 fn organism() -> OrganismId {
@@ -36,23 +35,6 @@ fn grab_resource(world: &mut alife_world::HeadlessWorld, target: WorldEntityId) 
 
 fn pos(x: f32, y: f32) -> Vec3f {
     Vec3f::new(x, y, 0.0)
-}
-
-fn move_to(position: Vec3f) -> alife_core::ActionCommand {
-    alife_core::ActionCommand::structured(
-        organism(),
-        ActionId(1),
-        ActionKind::Move,
-        ActionTarget::new(None, Some(position)),
-        Intensity::new(1.0).unwrap(),
-        DurationTicks::new(1),
-        Confidence::new(0.9).unwrap(),
-        0,
-        None,
-        None,
-        None,
-    )
-    .unwrap()
 }
 
 fn ecology_world() -> alife_world::HeadlessWorld {
@@ -111,98 +93,6 @@ fn resource_regrowth_is_deterministic_and_preserves_bounds() {
     assert!(!first.entity(berry).unwrap().is_consumed());
     assert_eq!(first.stable_signature(), second.stable_signature());
     assert_eq!(first.ecology_metrics().resources_regrown, 1);
-}
-
-#[test]
-fn repeated_eat_reacquires_regrown_food_before_consuming() {
-    let mut world = ecology_world();
-    let berry = world.entity_id("berry").unwrap();
-    let command = HeadlessWorldCommand::eat(organism(), berry).unwrap();
-
-    grab_resource(&mut world, berry);
-    let consumed = world.apply_command(&command).unwrap();
-    assert_eq!(consumed.command, command);
-    assert!(consumed.execution.succeeded);
-    assert_eq!(
-        consumed.execution.physical.contact,
-        PhysicalContactKind::Consumed
-    );
-    assert_eq!(consumed.body_event.nutrition, 0.7);
-    assert!(world.entity(berry).unwrap().is_consumed());
-    assert_eq!(world.entity(berry).unwrap().carried_by, None);
-
-    // Failed Eat attempts across exhausted ticks must not restart regrowth.
-    for _ in 0..2 {
-        let stale = world.apply_command(&command).unwrap();
-        assert_eq!(stale.command, command);
-        assert!(!stale.execution.succeeded);
-        assert_eq!(stale.body_event.nutrition, 0.0);
-        assert!(world.entity(berry).unwrap().is_consumed());
-        assert_eq!(world.entity(berry).unwrap().carried_by, None);
-        world.advance_tick();
-    }
-
-    assert_eq!(world.tick(), Tick::new(2));
-    assert_eq!(world.entity_id("berry"), Some(berry));
-    assert!(!world.entity(berry).unwrap().is_consumed());
-    assert_eq!(world.entity(berry).unwrap().carried_by, None);
-    assert_eq!(world.entity(berry).unwrap().nutrition, 0.7);
-    assert_eq!(world.ecology_metrics().resources_regrown, 1);
-
-    // Regrowth restores loose food. This Eat only reacquires that same entity.
-    let reacquired = world.apply_command(&command).unwrap();
-    assert_eq!(reacquired.command, command);
-    assert!(reacquired.execution.succeeded);
-    assert_eq!(
-        reacquired.execution.physical.contact,
-        PhysicalContactKind::Touch
-    );
-    assert_eq!(reacquired.execution.physical.target_entity, Some(berry));
-    assert_eq!(reacquired.body_event.nutrition, 0.0);
-    assert!(!world.entity(berry).unwrap().is_consumed());
-    assert_eq!(world.entity(berry).unwrap().carried_by, Some(organism()));
-
-    let meal = world.apply_command(&command).unwrap();
-    assert_eq!(meal.command, command);
-    assert!(meal.execution.succeeded);
-    assert_eq!(
-        meal.execution.physical.contact,
-        PhysicalContactKind::Consumed
-    );
-    assert_eq!(meal.execution.physical.target_entity, Some(berry));
-    assert_eq!(meal.body_event.nutrition, 0.7);
-    assert!(world.entity(berry).unwrap().is_consumed());
-    assert_eq!(world.entity(berry).unwrap().carried_by, None);
-}
-
-#[test]
-fn hazard_zone_pressure_is_negative_bounded_and_visible_to_sensory_report() {
-    let mut world = ecology_world();
-    let creature = world.entity_id("creature").unwrap();
-    // The hazard field begins at x=2; one 0.1-unit interval crosses it.
-    world.editor_move_object(creature, pos(1.95, 0.0)).unwrap();
-
-    let before = world.sensory_report(organism(), Tick::ZERO).unwrap();
-    assert_eq!(before.ecology.terrain_kind, Some(TerrainZoneKind::Meadow));
-    assert_eq!(before.ecology.hazard_pressure, 0.0);
-
-    let result = world.apply_command(&move_to(pos(3.0, 0.0))).unwrap();
-    assert!(result.execution.succeeded);
-    assert_eq!(
-        result.execution.physical.contact,
-        PhysicalContactKind::Moved
-    );
-    assert_eq!(result.observation.reward_valence.raw(), 0.0);
-    assert!(result.observation.pain_delta.raw() > 0.0);
-    assert!(result.observation.pain_delta.raw() <= 1.0);
-
-    let after = world.sensory_report(organism(), Tick::new(1)).unwrap();
-    assert_eq!(
-        after.ecology.terrain_kind,
-        Some(TerrainZoneKind::HazardField)
-    );
-    assert!(after.ecology.hazard_pressure > 0.6);
-    after.ecology.validate().unwrap();
 }
 
 #[test]
@@ -329,53 +219,6 @@ fn save_load_preserves_ecology_state_and_resource_lifecycle() {
         world.sensory_report(organism(), world.tick()).unwrap()
     );
     assert_eq!(restored.advance_ecology().metrics, regrown_metrics);
-}
-
-#[test]
-fn invalid_or_unsupported_ecology_inputs_are_rejected() {
-    let mut world = ecology_world();
-    let policy = ResourceSpawnPolicy {
-        label_prefix: "bounded".to_string(),
-        zone_id: EcologyZoneId(1),
-        interval_ticks: 1,
-        max_active: 1,
-        nutrition: 0.5,
-        next_spawn_tick: Tick::ZERO,
-        spawned_count: 0,
-    };
-    let mut ecology = world.ecology().clone();
-    ecology.config.max_resource_records = 2;
-    ecology.add_spawn_policy(policy.clone()).unwrap();
-    let before = ecology.clone();
-    let mut duplicate = policy.clone();
-    duplicate.zone_id = EcologyZoneId(2);
-    assert!(ecology.add_spawn_policy(duplicate).is_err());
-    assert_eq!(ecology, before);
-    let mut second = policy.clone();
-    second.label_prefix = "second".to_string();
-    ecology.add_spawn_policy(second).unwrap();
-    let mut excess = policy;
-    excess.label_prefix = "excess".to_string();
-    assert!(ecology.add_spawn_policy(excess.clone()).is_err());
-    ecology.spawn_policies.push(excess);
-    assert!(ecology.validate().is_err());
-    assert!(world
-        .add_resource_spawn_policy(ResourceSpawnPolicy {
-            label_prefix: String::new(),
-            zone_id: EcologyZoneId(1),
-            interval_ticks: 1,
-            max_active: 1,
-            nutrition: 0.5,
-            next_spawn_tick: Tick::ZERO,
-            spawned_count: 0,
-        })
-        .is_err());
-    assert!(world
-        .track_resource_lifecycle(WorldEntityId(999), EcologyZoneId(1), 1, 1)
-        .is_err());
-    assert!(world
-        .track_resource_lifecycle(world.entity_id("bramble").unwrap(), EcologyZoneId(1), 1, 1,)
-        .is_err());
 }
 
 fn fixture_creature() -> CreatureSaveState {

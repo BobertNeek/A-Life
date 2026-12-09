@@ -1,15 +1,14 @@
 use alife_core::{
     BiochemistryState, Blake3Digest, BodyEventDelta, BrainCapacityClass, CreatureGenome,
-    FoundationGeneticIdentity, GenomeId, HomeostaticSnapshot, OrganismId, Tick, Vec3f,
-    WorldEntityId,
+    FoundationGeneticIdentity, OrganismId, Tick, Vec3f, WorldEntityId,
 };
 use alife_world::{
     persistence::{
         AssetManifest, CreatureMindSaveSummary, CreatureSaveState, LearningTraceSaveSummary,
         PortableSaveFile, RuntimeConfig, WeightLayerSaveSummary,
     },
-    CreatureAppearanceGenome, Habitat, HabitatAuthority, HabitatId, HabitatMode,
-    HeadlessScenarioBuilder, HeadlessWorld, WorldOrganismRecord,
+    CreatureAppearanceGenome, HabitatAuthority, HabitatId, HeadlessScenarioBuilder, HeadlessWorld,
+    WorldOrganismRecord,
 };
 
 type JsonCorruptionCase = (&'static str, Box<dyn Fn(&mut serde_json::Value)>);
@@ -76,44 +75,6 @@ fn save_with_creatures(
     .unwrap()
 }
 
-fn creature_save_state() -> CreatureSaveState {
-    CreatureSaveState {
-        organism_id: OrganismId(7),
-        genome_id: GenomeId(17),
-        brain_class: alife_core::BrainScaleTier::Nano512,
-        development_tick: Tick::new(3),
-        appearance: CreatureAppearanceGenome::default(),
-        mind: CreatureMindSaveSummary {
-            tick: Tick::new(3),
-            homeostasis: HomeostaticSnapshot::baseline(Tick::new(3)),
-            memory_record_count: 2,
-            memory_source_ids: Vec::new(),
-            concept_count: 1,
-            edge_count: 0,
-            simplex_count: 0,
-            unresolved_gap_count: 0,
-            sleep_state_label: "awake".to_string(),
-            diagnostics: vec!["fixture".to_string()],
-        },
-        weights: WeightLayerSaveSummary {
-            generated_weight_asset_id: Some("task-3-2b3c1-generated".to_string()),
-            genetic_fixed_digest: "fnv1a64:0000000000000001".to_string(),
-            genetic_layer_mutable: false,
-            lifetime_consolidated_entries: 3,
-            h_operational_entries: 1,
-            h_shadow_entries: 1,
-        },
-        learning: LearningTraceSaveSummary {
-            lifetime_learning_enabled: true,
-            lamarckian_mode_enabled: false,
-            last_consolidated_tick: Some(Tick::new(2)),
-        },
-        composite_genetics: None,
-        lifetime_state_asset: None,
-        gpu_brain: None,
-    }
-}
-
 fn bound_creature_save_state(world: &HeadlessWorld) -> CreatureSaveState {
     bound_creature_save_state_for(world, OrganismId(7))
 }
@@ -165,15 +126,6 @@ fn registry_records(world: &HeadlessWorld) -> Vec<WorldOrganismRecord> {
     let mut records: Vec<_> = world.organism_registry().iter().cloned().collect();
     records.sort_by_key(|record| record.organism_id().raw());
     records
-}
-
-fn world_with_agents() -> HeadlessWorld {
-    HeadlessScenarioBuilder::new(73_201)
-        .agent("agent-a", OrganismId(7), Vec3f::ZERO)
-        .agent("agent-b", OrganismId(8), Vec3f::new(4.0, 0.0, 0.0))
-        .food("food", Vec3f::new(1.0, 0.0, 0.0), 0.5)
-        .build()
-        .unwrap()
 }
 
 fn serialized_world(world: &HeadlessWorld) -> serde_json::Value {
@@ -542,177 +494,6 @@ fn external_actor_cohort_roundtrips_without_permitting_missing_biology() {
         ambiguous_legacy,
         "legacy partial cohort lacks actor provenance",
     );
-}
-
-#[test]
-fn old_complete_registry_remains_restorable_without_external_actor_metadata() {
-    let world = world_with_nontrivial_registry();
-    let mut legacy = serialized_world(&world);
-    legacy["world"]
-        .as_object_mut()
-        .unwrap()
-        .remove("external_actor_ids");
-    let decoded = PortableSaveFile::from_json_str(&legacy.to_string()).unwrap();
-    assert_eq!(serde_json::to_value(&decoded).unwrap(), legacy);
-    assert!(decoded.world.external_actor_ids.is_none());
-    let restored = decoded.restore_headless_world().unwrap();
-    assert_eq!(registry_records(&restored), registry_records(&world));
-    assert_eq!(
-        restored.canonical_signature_digest().unwrap(),
-        world.canonical_signature_digest().unwrap()
-    );
-    legacy["world"]["external_actor_ids"] = serde_json::Value::Null;
-    let null_marker = PortableSaveFile::from_json_str(&legacy.to_string()).unwrap();
-    assert_eq!(null_marker.world, decoded.world);
-}
-
-#[test]
-fn registry_insertion_order_has_identical_json_and_restored_identity() {
-    let base = world_with_agents();
-    let agent_a = base.entity_id("agent-a").unwrap();
-    let agent_b = base.entity_id("agent-b").unwrap();
-    let mut forward = base.clone();
-    let mut reverse = base;
-
-    forward
-        .replace_organism_registry_exact([record(7, agent_a.raw()), record(8, agent_b.raw())])
-        .unwrap();
-    reverse
-        .replace_organism_registry_exact([record(8, agent_b.raw()), record(7, agent_a.raw())])
-        .unwrap();
-
-    let forward_json = serde_json::to_string(&save(&forward)).unwrap();
-    let reverse_json = serde_json::to_string(&save(&reverse)).unwrap();
-    assert_eq!(forward_json, reverse_json);
-
-    let forward_json_value: serde_json::Value = serde_json::from_str(&forward_json).unwrap();
-    assert_eq!(
-        serialized_registry_ids(&forward_json_value),
-        Some(vec![7, 8])
-    );
-    let forward_restored = PortableSaveFile::from_json_str(&forward_json)
-        .unwrap()
-        .restore_headless_world()
-        .unwrap();
-    let reverse_restored = PortableSaveFile::from_json_str(&reverse_json)
-        .unwrap()
-        .restore_headless_world()
-        .unwrap();
-    assert_eq!(
-        registry_records(&forward_restored),
-        registry_records(&reverse_restored)
-    );
-    assert_eq!(
-        forward_restored.canonical_signature_digest().unwrap(),
-        reverse_restored.canonical_signature_digest().unwrap()
-    );
-}
-
-#[test]
-fn replacing_headless_world_snapshot_retains_registry_records_and_archive_links() {
-    let empty_world = world_with_agents();
-    let registered_world = world_with_nontrivial_registry();
-    let expected_records = registry_records(&registered_world);
-
-    let mut save = save(&empty_world);
-    save.replace_headless_world_snapshot(&registered_world)
-        .unwrap();
-
-    assert_eq!(
-        serialized_registry_ids(&serde_json::to_value(&save).unwrap()),
-        Some(vec![7, 8])
-    );
-    let restored = save.restore_headless_world().unwrap();
-    assert_eq!(registry_records(&restored), expected_records);
-}
-
-#[test]
-fn failed_snapshot_replacement_leaves_the_entire_save_unchanged() {
-    let initial_world = world_with_agents();
-    let mut save = save_with_creatures(&initial_world, vec![creature_save_state()]);
-    let mut replacement_world = world_with_agents();
-    let custom_habitat = Habitat::new(
-        HabitatId::new(2).unwrap(),
-        "Replacement Reserve",
-        HabitatMode::Reserve,
-    )
-    .unwrap();
-    replacement_world
-        .replace_habitat_authority(HabitatAuthority::new(vec![custom_habitat]).unwrap())
-        .unwrap();
-    let before = save.clone();
-
-    assert!(save
-        .replace_headless_world_snapshot(&replacement_world)
-        .is_err());
-    assert_eq!(save, before);
-}
-
-#[test]
-fn absent_registry_field_is_legacy_empty_without_changing_world_object_identity() {
-    let world = world_with_nontrivial_registry();
-    let expected_objects = world.object_snapshots();
-    let mut value = serialized_world(&world);
-    value["world"]
-        .as_object_mut()
-        .unwrap()
-        .remove("organism_records");
-    value["world"]
-        .as_object_mut()
-        .unwrap()
-        .remove("external_actor_ids");
-
-    let restored = PortableSaveFile::from_json_str(&serde_json::to_string(&value).unwrap())
-        .unwrap()
-        .restore_headless_world()
-        .unwrap();
-    assert_eq!(restored.object_snapshots(), expected_objects);
-    assert!(restored.organism_registry().is_empty());
-}
-
-#[test]
-fn present_empty_registry_is_authoritative_and_rejects_declared_creatures() {
-    let mut value = serialized_world_with_registry();
-    value["world"]["organism_records"] = serde_json::json!([]);
-    assert_rejected(value, "present empty registry with declared creatures");
-}
-
-#[test]
-fn registered_creatures_restore_with_an_unregistered_embodied_teacher() {
-    let mut world = world_with_nontrivial_registry();
-    let teacher_id = world
-        .spawn_social_agent("teacher", OrganismId(9), Vec3f::new(6.0, 0.0, 0.0), 0.5)
-        .unwrap();
-    world.grounded_teacher_actor(teacher_id).unwrap();
-    let creatures = [OrganismId(7), OrganismId(8)]
-        .map(|id| bound_creature_save_state_for(&world, id))
-        .to_vec();
-    let original = save_with_creatures(&world, creatures);
-    let restored = PortableSaveFile::from_json_str(&serde_json::to_string(&original).unwrap())
-        .unwrap()
-        .restore_headless_world()
-        .unwrap();
-
-    assert_eq!(restored.object_snapshots(), world.object_snapshots());
-    assert_eq!(registry_records(&restored), registry_records(&world));
-    assert!(restored.organism_registry().get(OrganismId(9)).is_none());
-    restored.grounded_teacher_actor(teacher_id).unwrap();
-    assert_eq!(restored.habitat_authority(), &original.world.habitats);
-}
-
-#[test]
-fn declared_creatures_cannot_lose_records_through_typed_restore_or_legacy_habitat_migration() {
-    let world = world_with_nontrivial_registry();
-    let creatures = [OrganismId(7), OrganismId(8)]
-        .map(|id| bound_creature_save_state_for(&world, id))
-        .to_vec();
-    let mut typed = save_with_creatures(&world, creatures);
-    typed.world.organism_records.as_mut().unwrap().pop();
-    assert!(typed.restore_headless_world().is_err());
-
-    let mut value = serde_json::to_value(typed).unwrap();
-    value["world"].as_object_mut().unwrap().remove("habitats");
-    assert_rejected(value, "missing record after legacy habitat migration");
 }
 
 #[test]

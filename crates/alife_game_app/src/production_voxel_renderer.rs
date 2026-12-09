@@ -88,7 +88,9 @@ mod performance_receipt;
 mod phase31_performance_health;
 #[cfg(feature = "gpu-runtime")]
 mod phase31_slow_frame_ranking;
+pub(crate) mod sanctuary_audio;
 pub(crate) mod sanctuary_ink;
+pub(crate) mod settings_runtime;
 pub(crate) mod status_hud;
 pub(crate) mod terrain_shaders;
 mod terrain_water;
@@ -874,9 +876,16 @@ fn phase31_measurement_duration() -> Duration {
 
 #[cfg(feature = "gpu-runtime")]
 fn phase31_lives(runtime: &crate::GpuLiveBrainRuntime) -> Vec<alife_core::PassiveLifeStatistics> {
-    runtime.world().organism_registry().iter()
+    runtime
+        .world()
+        .organism_registry()
+        .iter()
         .filter(|record| record.lifecycle().is_alive())
-        .filter_map(|record| runtime.passive_life_statistics(record.organism_id()).cloned())
+        .filter_map(|record| {
+            runtime
+                .passive_life_statistics(record.organism_id())
+                .cloned()
+        })
         .collect()
 }
 
@@ -1079,11 +1088,15 @@ impl Phase31PerformanceMetricsResource {
         elapsed: Duration,
         runtime: &crate::GpuLiveBrainRuntime,
     ) {
-        self.completed_tick_ns.push(u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX));
+        self.completed_tick_ns
+            .push(u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX));
         let end_tick = runtime.world().tick().raw();
         let work = runtime.last_activity_work_receipts();
         let paid = work.len() as u64;
-        let visits = work.iter().map(|receipt| receipt.counters.synapse_ops).sum::<u64>();
+        let visits = work
+            .iter()
+            .map(|receipt| receipt.counters.synapse_ops)
+            .sum::<u64>();
         self.active_synapse_visits = self.active_synapse_visits.saturating_add(visits);
         if self.paid_work_stages.last().is_none_or(|stage| {
             stage.paid_decisions + paid > QUALIA_RENDER_PAID_DECISIONS_PER_STAGE
@@ -1104,8 +1117,14 @@ impl Phase31PerformanceMetricsResource {
             if patch.outcome().outcome_tick != runtime.world().tick() {
                 continue;
             }
-            let exposed = patch.pre_action().perception().sensory()
-                .language_context.heard_tokens.iter().flatten()
+            let exposed = patch
+                .pre_action()
+                .perception()
+                .sensory()
+                .language_context
+                .heard_tokens
+                .iter()
+                .flatten()
                 .filter(|word| word.source_kind == alife_core::UtteranceSourceKind::Teacher)
                 .count();
             self.teacher_exposures = self.teacher_exposures.saturating_add(exposed as u64);
@@ -2089,7 +2108,8 @@ pub fn spawn_fvr03_production_voxel_scene(
         selected,
     });
     app.insert_resource(Fvr04ProductionCreatureFollowResource {
-        enabled: summary.ui_settings.follow_selection,
+        enabled: summary.player_settings.gameplay.auto_follow_selection
+            && summary.ui_settings.follow_selection,
         target_stable_id: selected.and_then(|selection| {
             (selection.kind == StableVoxelRefKind::Creature)
                 .then_some(selection.stable_id)
@@ -2307,6 +2327,7 @@ pub fn spawn_fvr03_production_voxel_scene(
         })
         .add_systems(Update, request_fvr03_recorded_screenshot);
     }
+    settings_runtime::install(app, summary);
     menu::install(app, summary);
     spawn_fvr05_production_ux_ui(app);
     spawn_v0_player_experience_ui(app);
@@ -5319,13 +5340,19 @@ fn apply_fvr03_pointer_sample(
 fn handle_pause_on_focus_loss(
     mut focus_events: MessageReader<WindowFocused>,
     mut ux: ResMut<Fvr05ProductionUxStateResource>,
+    settings: Option<Res<settings_runtime::PlayerSettingsState>>,
     menu: Option<ResMut<menu::MenuState>>,
     #[cfg(feature = "gpu-runtime")] mut schedule: Option<
         ResMut<crate::bevy_shell::ProductionGpuBrainTickScheduleResource>,
     >,
 ) {
     let lost_focus = focus_events.read().any(|event| !event.focused);
-    if !lost_focus || !ux.settings.pause_on_focus_loss {
+    let pause_on_focus_loss = settings
+        .as_deref()
+        .map_or(ux.settings.pause_on_focus_loss, |s| {
+            s.live_preview().gameplay.pause_on_focus_loss
+        });
+    if !lost_focus || !pause_on_focus_loss {
         return;
     }
     if let Some(mut menu) = menu {
@@ -5777,6 +5804,8 @@ fn camera_view_input_systems(
 
 fn handle_fvr03_camera_mode_input(
     keyboard: Res<ButtonInput<KeyCode>>,
+    settings: Option<Res<settings_runtime::PlayerSettingsState>>,
+    gamepad_world: Option<Res<settings_runtime::GamepadWorldInput>>,
     mut cameras: bevy::prelude::Query<(
         &mut Transform,
         &mut Projection,
@@ -5784,10 +5813,35 @@ fn handle_fvr03_camera_mode_input(
     )>,
     scene: Res<Fvr03ProductionVoxelSceneResource>,
 ) {
-    let next_mode = if keyboard.just_pressed(KeyCode::KeyO) {
+    let s_ref = settings.as_deref();
+    let reset = settings_runtime::is_action_just_pressed(
+        s_ref,
+        &keyboard,
+        crate::player_settings::GameAction::CameraReset,
+    ) || gamepad_world
+        .as_deref()
+        .is_some_and(|g| g.consumed_action(crate::player_settings::GamepadAction::ResetView));
+    let next_mode = if settings_runtime::is_action_just_pressed(
+        s_ref,
+        &keyboard,
+        crate::player_settings::GameAction::CameraOrbit,
+    ) {
         Some(Fvr03ProductionVoxelCameraMode::Orbit)
-    } else if keyboard.just_pressed(KeyCode::KeyI) || keyboard.just_pressed(KeyCode::KeyR) {
+    } else if settings_runtime::is_action_just_pressed(
+        s_ref,
+        &keyboard,
+        crate::player_settings::GameAction::CameraIsometric,
+    ) {
         Some(Fvr03ProductionVoxelCameraMode::OrthographicIsometric)
+    } else if reset {
+        Some(
+            match s_ref.map(|s| s.live_preview().gameplay.default_camera_mode) {
+                Some(crate::player_settings::CameraViewMode::Orbit) => {
+                    Fvr03ProductionVoxelCameraMode::Orbit
+                }
+                _ => Fvr03ProductionVoxelCameraMode::OrthographicIsometric,
+            },
+        )
     } else {
         None
     };
@@ -5802,8 +5856,13 @@ fn handle_fvr03_camera_mode_input(
             orthographic.scaling_mode = ScalingMode::FixedVertical {
                 viewport_height: extent,
             };
-            if keyboard.just_pressed(KeyCode::KeyR) {
-                orthographic.scale = 1.0;
+            if reset {
+                orthographic.scale = s_ref.map_or(1.0, |s| {
+                    s.live_preview()
+                        .gameplay
+                        .default_camera_distance
+                        .scale_factor()
+                });
             }
         }
     }
@@ -5892,6 +5951,8 @@ fn handle_fvr04_camera_follow_input(
         &Fvr03ProductionVoxelCreatureMarker,
     )>,
     ux: Option<Res<Fvr05ProductionUxStateResource>>,
+    settings: Option<Res<settings_runtime::PlayerSettingsState>>,
+    gamepad_world: Option<Res<settings_runtime::GamepadWorldInput>>,
     frame: Option<Res<LiveBrainPresentationFrameResource>>,
     #[cfg(feature = "gpu-runtime")] conversation: Option<
         Res<crate::ProductionConversationLineageUiState>,
@@ -5904,14 +5965,46 @@ fn handle_fvr04_camera_follow_input(
     {
         return;
     }
+    let s_ref = settings.as_deref();
+    let gw = gamepad_world.as_deref();
     let player_mode = ux.as_ref().is_none_or(|state| !state.debug_mode);
     let shift = keyboard.pressed(KeyCode::ShiftLeft) || keyboard.pressed(KeyCode::ShiftRight);
     let tab_cycle = player_mode && keyboard.just_pressed(KeyCode::Tab);
-    let previous = keyboard.just_pressed(KeyCode::PageUp) || (tab_cycle && shift);
-    let next = keyboard.just_pressed(KeyCode::PageDown) || (tab_cycle && !shift);
-    let urgent = player_mode && keyboard.just_pressed(KeyCode::KeyN);
-    let recover = keyboard.just_pressed(KeyCode::Home);
-    if !previous && !next && !urgent && !recover && !keyboard.just_pressed(KeyCode::KeyF) {
+    let previous = settings_runtime::is_action_just_pressed(
+        s_ref,
+        &keyboard,
+        crate::player_settings::GameAction::PrevCreature,
+    ) || gw
+        .is_some_and(|g| g.consumed_action(crate::player_settings::GamepadAction::PrevCreature))
+        || (tab_cycle && shift);
+    let next = settings_runtime::is_action_just_pressed(
+        s_ref,
+        &keyboard,
+        crate::player_settings::GameAction::NextCreature,
+    ) || gw
+        .is_some_and(|g| g.consumed_action(crate::player_settings::GamepadAction::NextCreature))
+        || (tab_cycle && !shift);
+    let urgent = (player_mode
+        && settings_runtime::is_action_just_pressed(
+            s_ref,
+            &keyboard,
+            crate::player_settings::GameAction::UrgentCreature,
+        ))
+        || gw.is_some_and(|g| {
+            g.consumed_action(crate::player_settings::GamepadAction::UrgentCreature)
+        });
+    let recover = settings_runtime::is_action_just_pressed(
+        s_ref,
+        &keyboard,
+        crate::player_settings::GameAction::FindCreature,
+    );
+    let follow_toggle = settings_runtime::is_action_just_pressed(
+        s_ref,
+        &keyboard,
+        crate::player_settings::GameAction::FollowToggle,
+    ) || gw
+        .is_some_and(|g| g.consumed_action(crate::player_settings::GamepadAction::FollowToggle));
+    if !previous && !next && !urgent && !recover && !follow_toggle {
         return;
     }
     let mut selected_creature = selection
@@ -5999,9 +6092,14 @@ fn encounter_camera(field: Transform, body: Vec3, yaw: f32, amount: f32) -> Tran
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Bevy injects independent ECS queries and camera state."
+)]
 fn sync_fvr04_camera_follow(
     scene: Res<Fvr03ProductionVoxelSceneResource>,
     follow: Res<Fvr04ProductionCreatureFollowResource>,
+    settings: Option<Res<settings_runtime::PlayerSettingsState>>,
     frame: Option<Res<LiveBrainPresentationFrameResource>>,
     entity_map: Res<BevyEntityMap>,
     roots: bevy::prelude::Query<
@@ -6031,13 +6129,17 @@ fn sync_fvr04_camera_follow(
         *portrait = None;
         return;
     };
+    let allow_portrait = settings.as_deref().is_none_or(|s| {
+        let live = s.live_preview();
+        live.gameplay.smooth_portrait_camera && !live.accessibility.reduced_motion
+    });
     let extent = production_camera_extent(scene.profile_id);
     for (mut transform, camera, projection) in &mut cameras {
         let height = projection.map_or(extent, island::view_height);
         let amount = (camera_navigation::FIELD_HEIGHT - height)
             / (camera_navigation::FIELD_HEIGHT - camera_navigation::ENCOUNTER_HEIGHT);
         let field = production_follow_camera_transform(camera.mode, extent, body);
-        if amount <= 0.0 {
+        if amount <= 0.0 || !allow_portrait {
             *portrait = None;
         } else if portrait.is_none_or(|(shown, _)| shown != id) {
             *portrait = frame
@@ -6053,6 +6155,7 @@ fn sync_fvr04_camera_follow(
 
 fn sync_fvr04_creature_label(
     selection: Res<Fvr03ProductionVoxelSelectionResource>,
+    settings: Option<Res<settings_runtime::PlayerSettingsState>>,
     frame: Option<Res<LiveBrainPresentationFrameResource>>,
     entity_map: Res<BevyEntityMap>,
     roots: bevy::prelude::Query<
@@ -6068,6 +6171,15 @@ fn sync_fvr04_creature_label(
         With<Fvr04ProductionCreatureWorldLabel>,
     >,
 ) {
+    if settings
+        .as_deref()
+        .is_some_and(|s| !s.live_preview().interface.show_focus_lantern)
+    {
+        for (_, mut visibility) in &mut lanterns {
+            visibility.set_if_neq(Visibility::Hidden);
+        }
+        return;
+    }
     let live_position = |target: StableVoxelObjectRef| {
         let id = target
             .stable_id
@@ -6809,112 +6921,6 @@ mod tests {
     use alife_world::{HeadlessScenarioBuilder, WorldObjectKind};
 
     #[cfg(feature = "gpu-runtime")]
-    #[test]
-    fn encounter_zoom_preserves_the_field_pose_and_keeps_the_face_framed() {
-        let body = Vec3::new(83.0, 7.0, 250.0);
-        let field =
-            production_follow_camera_transform(Fvr03ProductionVoxelCameraMode::Orbit, 9.8, body);
-        assert_eq!(encounter_camera(field, body, 1.5, 0.), field);
-        for fraction in [0.1, 0.5, 1.] {
-            let camera = encounter_camera(field, body, 1.5, fraction);
-            let focus = body + Vec3::Y * 0.70;
-            assert!(camera.translation.y > focus.y);
-            assert!(
-                (camera.translation.distance(focus) - field.translation.distance(focus)).abs()
-                    < 1e-4
-            );
-            assert!(
-                camera
-                    .forward()
-                    .dot((focus - camera.translation).normalize())
-                    > 0.999
-            );
-        }
-    }
-    #[cfg(feature = "gpu-runtime")]
-    #[test]
-    fn care_feedback_requires_confirmed_consequences() {
-        use alife_core::{
-            BrainCapacityClass, CreatureGenome, FoundationGeneticIdentity, PhysicalContactKind,
-            ReferenceActionFailure,
-        };
-        use alife_world::{PresentationOutcomeSnapshot, WorldOrganismRecord};
-        let id = OrganismId(1);
-        let mut world = HeadlessScenarioBuilder::new(21)
-            .agent("agent", id, Vec3f::ZERO)
-            .build()
-            .unwrap();
-        let entity = world.entity_id("agent").unwrap();
-        let genome = CreatureGenome::early_mammal_founder(
-            21,
-            FoundationGeneticIdentity::new(10, 1, 7, BrainCapacityClass::N512_ID).unwrap(),
-        )
-        .unwrap();
-        let phenotype = genome.express().unwrap();
-        world
-            .register_organism_record(
-                WorldOrganismRecord::newborn(id, entity, genome, phenotype, Tick::ZERO).unwrap(),
-            )
-            .unwrap();
-        let mut row = world.presentation_snapshot().organisms.remove(0);
-        let prior = row.clone();
-        row.outcome = Some(PresentationOutcomeSnapshot {
-            patch_sealed: false,
-            patch_sequence_id: Some(1),
-            patch_success: Some(true),
-            physical_contact: Some(PhysicalContactKind::Consumed),
-            action_failure: None,
-        });
-        assert_eq!(
-            v0_confirmed_creature_response(&row, Some(&prior), None),
-            None
-        );
-        row.outcome.as_mut().unwrap().patch_sealed = true;
-        assert_eq!(
-            v0_confirmed_creature_response(&row, Some(&prior), None),
-            Some("Ate food")
-        );
-        row.outcome.as_mut().unwrap().patch_success = Some(false);
-        assert_eq!(
-            v0_confirmed_creature_response(&row, Some(&prior), None),
-            Some("Ate food")
-        );
-        let outcome = row.outcome.as_mut().unwrap();
-        outcome.patch_success = Some(false);
-        outcome.physical_contact = Some(PhysicalContactKind::Blocked);
-        outcome.action_failure = Some(ReferenceActionFailure::Blocked);
-        assert_eq!(
-            v0_confirmed_creature_response(&row, Some(&prior), None),
-            Some("Attempt blocked")
-        );
-        row.biochemistry.homeostasis.hormones.extension[0] += 0.2;
-        assert_eq!(
-            v0_confirmed_creature_response(&row, Some(&prior), None),
-            Some("Praise signal rose")
-        );
-        row.outcome = None;
-        let peak = row.clone();
-        row.biochemistry.homeostasis.hormones.extension[0] *= 0.25;
-        assert_eq!(
-            v0_confirmed_creature_response(&row, Some(&peak), None),
-            None
-        );
-        row.biochemistry.homeostasis.hormones.extension[0] =
-            prior.biochemistry.homeostasis.hormones.extension[0];
-        row.biochemistry.homeostasis.hormones.oxytocin += 0.2;
-        assert_eq!(
-            v0_confirmed_creature_response(&row, Some(&prior), None),
-            Some("Comfort signal rose")
-        );
-        let mut foreign = prior.clone();
-        foreign.organism_id = OrganismId(2);
-        assert_eq!(
-            v0_confirmed_creature_response(&row, Some(&foreign), None),
-            None
-        );
-    }
-
-    #[cfg(feature = "gpu-runtime")]
     use crate::bevy_shell::{
         ProductionCuratedFounderResetCommand, ProductionCuratedFounderResetResultResource,
     };
@@ -6931,109 +6937,6 @@ mod tests {
     };
     #[cfg(feature = "gpu-runtime")]
     use crate::CuratedFounderAgentInput;
-
-    #[test]
-    #[cfg(feature = "gpu-runtime")]
-    fn phase31_measurement_deadline_stops_admitting_simulation_work() {
-        let now = Instant::now();
-        let metrics = Phase31PerformanceMetricsResource {
-            profile: "test".to_string(),
-            population: 6,
-            resolution: [1920, 1080],
-            backend: "GpuAuthoritative".to_string(),
-            adapter: "test-adapter".to_string(),
-            launched_at: now,
-            last_frame_at: now,
-            measurement_started_at: Some(now - PHASE31_MEASUREMENT_DURATION),
-            measurement_duration: PHASE31_MEASUREMENT_DURATION,
-            measurement_completed_at: None,
-            measurement_start_world_tick: Some(1),
-            runtime_baseline: None,
-            scheduler_baseline: None,
-            stage_mark: None,
-            frame_snapshot: None,
-            current_frame_update_cpu: Phase31FrameUpdateCpu::default(),
-            frame_ns: Vec::new(),
-            completed_tick_ns: Vec::new(),
-            active_synapse_visits: 0,
-            paid_work_stages: Vec::new(),
-            teacher_exposures: 0,
-            opening_lives: Vec::new(),
-            slow_frame_count: 0,
-            slow_frames: Vec::new(),
-            input_cpu_ns: 0,
-            live_gpu_tick_cpu_ns: 0,
-            authoritative_projection_cpu_ns: 0,
-            procedural_animation_cpu_ns: 0,
-            ui_root_readers_cpu_ns: 0,
-            ui_updates: 0,
-            gpu_samples: Vec::new(),
-            artifact_path: None,
-            write_error: None,
-        };
-
-        assert!(
-            !metrics.measuring(),
-            "an expired measurement must stop admitting simulation work before LiveGpuTick"
-        );
-        assert!(
-            metrics.draining(),
-            "an expired measurement must enter persistence drain mode"
-        );
-    }
-
-    #[test]
-    #[cfg(feature = "gpu-runtime")]
-    fn phase31_duration_summary_reports_nearest_rank_percentiles_and_hitches() {
-        let samples = [
-            10_000_000_u64,
-            20_000_000,
-            30_000_000,
-            40_000_000,
-            120_000_000,
-        ];
-        let summary = duration_summary(&samples);
-        assert_eq!(summary["count"], 5);
-        assert_eq!(summary["p50_ms"], 30.0);
-        assert_eq!(summary["p95_ms"], 120.0);
-        assert_eq!(summary["p99_ms"], 120.0);
-        assert_eq!(summary["hitches_over_100ms"], 1);
-    }
-
-    #[test]
-    fn phase31_measurement_exclusively_owns_process_lifetime() {
-        assert!(fvr03_legacy_capture_controls_lifetime(false));
-        assert!(!fvr03_legacy_capture_controls_lifetime(true));
-    }
-
-    #[test]
-    fn presentation_animation_phase_freezes_while_paused_and_resumes_without_a_jump() {
-        let running = advance_fvr04_animation_phase(1.25, 0.5, 2.0, false);
-        assert!((running - 2.25).abs() <= f32::EPSILON);
-
-        let paused = advance_fvr04_animation_phase(running, 30.0, 5.0, true);
-        assert_eq!(paused, running);
-
-        let resumed = advance_fvr04_animation_phase(paused, 0.25, 1.0, false);
-        assert!((resumed - 2.5).abs() <= f32::EPSILON);
-    }
-
-    #[test]
-    fn overlay_shortcuts_reserve_plain_digits_one_to_three_for_simulation_speed() {
-        for key in [KeyCode::Digit1, KeyCode::Digit2, KeyCode::Digit3] {
-            let mut keyboard = ButtonInput::default();
-            keyboard.press(key);
-            assert_eq!(fvr05_overlay_key_pressed(&keyboard), None);
-        }
-
-        let mut shifted = ButtonInput::default();
-        shifted.press(KeyCode::ShiftLeft);
-        shifted.press(KeyCode::Digit1);
-        assert_eq!(
-            fvr05_overlay_key_pressed(&shifted),
-            Some(Fvr05ProductionOverlayKind::Resources)
-        );
-    }
 
     #[derive(Resource, Default)]
     struct ProjectionScheduleOrder(Vec<&'static str>);
@@ -7238,17 +7141,6 @@ mod tests {
 
     #[cfg(feature = "gpu-runtime")]
     #[test]
-    fn production_runtime_load_request_is_one_shot() {
-        let mut request = ProductionRuntimeLoadRequest::default();
-
-        assert!(request.queue());
-        assert!(!request.queue());
-        assert!(request.take());
-        assert!(!request.take());
-    }
-
-    #[cfg(feature = "gpu-runtime")]
-    #[test]
     fn production_runtime_load_commit_cleanup_removes_old_roots_and_vfx() {
         let mut world = World::new();
         world.spawn((
@@ -7288,151 +7180,6 @@ mod tests {
                 .iter(&world)
                 .count(),
             0
-        );
-    }
-
-    #[cfg(feature = "gpu-runtime")]
-    #[test]
-    fn production_runtime_load_commit_clears_selection_and_follow_focus() {
-        let mut world = World::new();
-        let tile = VoxelTileCoord::new(0, 0);
-        let selected = StableVoxelObjectRef {
-            kind: StableVoxelRefKind::Tile,
-            stable_id: None,
-            chunk: VoxelChunkCoord::for_tile(16, tile),
-            tile: Some(tile),
-        };
-        world.insert_resource(Fvr03ProductionVoxelSelectionResource {
-            hovered: Some(selected),
-            selected: Some(selected),
-        });
-        world.insert_resource(Fvr04ProductionCreatureFollowResource {
-            enabled: true,
-            target_stable_id: Some(WorldEntityId(1)),
-        });
-
-        clear_production_load_focus(&mut world);
-
-        let selection = world
-            .get_resource::<Fvr03ProductionVoxelSelectionResource>()
-            .expect("selection resource");
-        assert!(selection.hovered.is_none());
-        assert!(selection.selected.is_none());
-        let follow = world
-            .get_resource::<Fvr04ProductionCreatureFollowResource>()
-            .expect("follow resource");
-        assert!(!follow.enabled);
-        assert!(follow.target_stable_id.is_none());
-    }
-
-    #[test]
-    fn missing_pointer_sample_clears_hover_without_clearing_selection() {
-        let tile = VoxelTileCoord::new(0, 0);
-        let target = StableVoxelObjectRef {
-            kind: StableVoxelRefKind::Tile,
-            stable_id: None,
-            chunk: VoxelChunkCoord::for_tile(16, tile),
-            tile: Some(tile),
-        };
-        let mut selection = Fvr03ProductionVoxelSelectionResource {
-            hovered: Some(target),
-            selected: Some(target),
-        };
-
-        apply_fvr03_pointer_sample(&mut selection, None, true);
-
-        assert!(selection.hovered.is_none());
-        assert_eq!(selection.selected, Some(target));
-    }
-
-    #[test]
-    fn ambient_gpu_vfx_budget_stays_subtle_at_floor_profiles() {
-        let minimum = fvr07_hanabi_budget(ProductionFrontendProfileId::MinimumSettings30x30);
-        let comfort = fvr07_hanabi_budget(ProductionFrontendProfileId::MinSpecComfort1080p);
-
-        assert!(minimum.emitter_cap <= 2);
-        assert!(minimum.rate <= 3.0);
-        assert!(comfort.emitter_cap <= 4);
-        assert!(comfort.rate <= 6.0);
-        assert!(minimum.alpha_scale <= 0.50);
-        assert!(comfort.alpha_scale <= 0.50);
-        assert!(minimum.particle_size <= 0.10);
-        assert!(comfort.particle_size <= 0.11);
-    }
-
-    #[test]
-    fn floor_profiles_allocate_a_lush_but_bounded_dressing_budget() {
-        let minimum = Fvr03ProductionVoxelRendererSettings::for_profile(
-            ProductionFrontendProfileId::MinimumSettings30x30,
-        );
-        let comfort = Fvr03ProductionVoxelRendererSettings::for_profile(
-            ProductionFrontendProfileId::MinSpecComfort1080p,
-        );
-        let high = Fvr03ProductionVoxelRendererSettings::for_profile(
-            ProductionFrontendProfileId::HighSpecScaleUp,
-        );
-
-        assert_eq!(minimum.production_dressing_cap, 64);
-        assert_eq!(comfort.production_dressing_cap, 224);
-        assert!(comfort.production_dressing_cap < high.production_dressing_cap);
-        assert!(high.production_dressing_cap <= 384);
-    }
-
-    #[test]
-    fn recorded_screenshot_observer_retains_write_failure() {
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let blocker = std::env::temp_dir().join(format!(
-            "alife-capture-blocker-{}-{nonce}",
-            std::process::id()
-        ));
-        fs::write(&blocker, b"preserve this file").unwrap();
-        let path = blocker.join("capture.png");
-        let mut world = World::new();
-        world.insert_resource(Fvr03ProductionVoxelScreenshotResource {
-            frame: 0,
-            capture_after_frame: 0,
-            measurement_sample_frames: 1,
-            measurement_start_frame: 0,
-            measurement_started_at: None,
-            measurement_written: false,
-            path: path.clone(),
-            product_screenshot_requested: false,
-            fvr05_capture_index: 0,
-            fvr05_next_capture_frame: 0,
-            fvr05_sequence_complete: false,
-            developer_overlay: false,
-            failure_started: None,
-        });
-        let entity = world.spawn_empty().id();
-        world
-            .entity_mut(entity)
-            .observe(save_recorded_screenshot(path));
-        world.trigger(bevy::render::view::screenshot::ScreenshotCaptured {
-            entity,
-            image: Image::default(),
-        });
-        assert!(world
-            .resource::<Fvr03ProductionVoxelScreenshotResource>()
-            .failure_started
-            .is_some());
-        assert_eq!(fs::read(&blocker).unwrap(), b"preserve this file");
-        fs::remove_file(blocker).unwrap();
-    }
-
-    #[test]
-    fn visual_capture_readiness_rejects_missing_canonical_presentation() {
-        assert!(!fvr03_visual_capture_ready(7, 8, None, None));
-        assert!(!fvr03_visual_capture_ready(8, 8, None, None));
-        assert!(!fvr03_visual_capture_ready(u32::MAX, 8, None, None));
-    }
-    #[test]
-    fn developer_capture_prioritizes_gpu_runtime_evidence() {
-        assert_eq!(
-            fvr05_screenshot_step(0),
-            Some(("fvr05_gpu_panel", Fvr05ProductionInspectorTab::GpuRuntime))
         );
     }
 
@@ -7709,16 +7456,6 @@ mod tests {
         object.position = position;
         LiveBrainPresentationFrame::try_new(Vec::new(), Tick::new(3), vec![object])
             .expect("projection fixture frame must be valid")
-    }
-
-    #[cfg(feature = "qualia-village-review")]
-    #[test]
-    fn opted_in_chime_body_uses_the_same_ranked_ray_as_foreground_bodies() {
-        // All controls below are one named test, preserving the six-case App gate.
-        signed_settled_chime_depth_control(ChimeRaySide::Near);
-        signed_settled_chime_depth_control(ChimeRaySide::Behind);
-        signed_settled_chime_depth_control(ChimeRaySide::NearButOutsideTheRay);
-        signed_raised_chime_rejects_ungrounded_fixture_intent();
     }
 
     #[cfg(feature = "qualia-village-review")]

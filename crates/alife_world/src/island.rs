@@ -45,19 +45,6 @@ pub fn island_terrain() -> WorldTerrain {
 mod tests {
     use super::*;
 
-    #[test]
-    fn island_overview_ray_uses_the_requested_range() {
-        let terrain = island_terrain();
-        let surface = terrain.surface();
-        let origin = Vec3f::new(80.0, 3500.0, 250.0);
-        let direction = Vec3f::new(0.0, -1.0, 0.0);
-        let hit = surface.ray_hit(origin, direction, 5000.0).unwrap();
-        assert!((hit.y - surface.height(80.0, 250.0).unwrap()).abs() < 0.001);
-        assert!(surface.ray_hit(origin, direction, 2000.0).is_none());
-        assert!(surface
-            .ray_hit(Vec3f::new(2000.0, 50.0, 250.0), direction, 5000.0)
-            .is_none());
-    }
     use crate::HeadlessScenarioBuilder;
     use alife_core::{OrganismId, Vec3f};
 

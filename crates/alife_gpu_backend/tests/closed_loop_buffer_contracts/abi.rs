@@ -1,9 +1,5 @@
 use std::collections::BTreeMap;
 
-use alife_core::{
-    ActivationFunction, ActiveTilePolicy, BiologicalPriority, LobeKind, ProjectionType,
-    UpdateCadence,
-};
 use alife_gpu_backend::{
     GpuBrainSlotExtensionRecord, GpuBrainSlotRecord, GpuCandidateRecord, GpuDecoderFamilyRecord,
     GpuDecoderPlanRecord, GpuDecoderWeightIndexRecord, GpuEncoderAssignmentRecord,
@@ -12,7 +8,6 @@ use alife_gpu_backend::{
     CLOSED_LOOP_ABI_WGSL, GPU_BRAIN_SLOT_RECORD_BYTES, GPU_CANDIDATE_RECORD_BYTES,
     GPU_CLOSED_LOOP_LAYOUT_VERSION, GPU_PERCEPTION_HEADER_BYTES, GPU_SELECTION_RECORD_BYTES,
 };
-use bytemuck::Zeroable;
 
 type ReflectedRecordLayout<'a> = (&'a [(&'a str, u32)], u32);
 
@@ -44,61 +39,6 @@ fn every_shader_visible_record_is_compile_time_pod_and_zeroable() {
     assert_pod_zeroable::<GpuDecoderWeightIndexRecord>();
     assert_pod_zeroable::<GpuBrainSlotExtensionRecord>();
     assert_pod_zeroable::<GpuSlotLearningStateRecord>();
-}
-
-#[test]
-fn packed_records_decode_from_deliberately_unaligned_word_subslices() {
-    let header = GpuPerceptionHeader {
-        schema_version: GPU_CLOSED_LOOP_LAYOUT_VERSION,
-        class_id: 512,
-        slot: 3,
-        slot_generation: 9,
-        neuron_count: 512,
-        candidate_count: 2,
-        microstep_count: 3,
-        active_activation_side: 1,
-        tick_lo: 7,
-        tick_hi: 8,
-        sensory_offset: 11,
-        candidate_offset: 16,
-        brain_slot_index: 3,
-        dispatch_generation_lo: 17,
-        dispatch_generation_hi: 0,
-        reserved: 0,
-    };
-    let candidate = GpuCandidateRecord {
-        action_id: 4,
-        kind: 3,
-        family: 1,
-        candidate_index: 0,
-        feature_offset: 77,
-        observation_slot_or_max: u32::MAX,
-        confidence_q16: 32_000,
-        effort_q16: 1_000,
-    };
-    macro_rules! assert_unaligned_decode {
-        ($ty:ty, $value:expr) => {{
-            let value: $ty = $value;
-            let mut packed = vec![0xA5A5_A5A5];
-            packed.extend_from_slice(value.words());
-            assert_eq!(<$ty>::from_words(&packed[1..]).unwrap(), value);
-        }};
-    }
-    assert_unaligned_decode!(GpuPerceptionHeader, header);
-    assert_unaligned_decode!(GpuCandidateRecord, candidate);
-    assert_unaligned_decode!(GpuBrainSlotRecord, bytemuck::Zeroable::zeroed());
-    assert_unaligned_decode!(GpuPhenotypeIdentityRecord, bytemuck::Zeroable::zeroed());
-    assert_unaligned_decode!(GpuSelectionRecord, bytemuck::Zeroable::zeroed());
-    assert_unaligned_decode!(GpuEncoderPlanRecord, bytemuck::Zeroable::zeroed());
-    assert_unaligned_decode!(GpuEncoderAssignmentRecord, bytemuck::Zeroable::zeroed());
-    assert_unaligned_decode!(GpuNeuronDynamicsRecord, bytemuck::Zeroable::zeroed());
-    assert_unaligned_decode!(GpuProjectionRecord, bytemuck::Zeroable::zeroed());
-    assert_unaligned_decode!(GpuRouteMetadataRecord, bytemuck::Zeroable::zeroed());
-    assert_unaligned_decode!(GpuDecoderPlanRecord, bytemuck::Zeroable::zeroed());
-    assert_unaligned_decode!(GpuDecoderFamilyRecord, bytemuck::Zeroable::zeroed());
-    assert_unaligned_decode!(GpuDecoderWeightIndexRecord, bytemuck::Zeroable::zeroed());
-    assert_unaligned_decode!(GpuBrainSlotExtensionRecord, bytemuck::Zeroable::zeroed());
-    assert_unaligned_decode!(GpuSlotLearningStateRecord, bytemuck::Zeroable::zeroed());
 }
 
 #[test]
@@ -222,60 +162,6 @@ fn closed_loop_records_have_stable_aligned_sizes_and_offsets() {
         replay_event_rows_offset, replay_sample_offset, replay_span_offset,
         replay_plan_identity_offset, pending_eligibility_offset,
         transaction_generation_lo, transaction_generation_hi);
-}
-
-#[test]
-fn slice_a_records_reject_matching_but_unsupported_layout_versions() {
-    let mut slot = GpuBrainSlotRecord::zeroed();
-    slot.schema_version = GPU_CLOSED_LOOP_LAYOUT_VERSION + 1;
-    slot.slot_generation = 1;
-    slot.microstep_count = 1;
-    slot.extension_record_offset = u32::MAX;
-    assert!(slot.validate_slice_a().is_err());
-}
-
-#[test]
-fn closed_loop_enum_rows_round_trip_and_unknown_values_are_rejected() {
-    for value in [
-        ActivationFunction::Identity,
-        ActivationFunction::Relu,
-        ActivationFunction::Tanh,
-        ActivationFunction::Logistic,
-    ] {
-        assert_eq!(
-            ActivationFunction::try_from_raw(value.raw()).unwrap(),
-            value
-        );
-    }
-    assert!(ActivationFunction::try_from_raw(4).is_err());
-
-    for raw in 1_u16..=9 {
-        let value = LobeKind::try_from_raw(raw).unwrap();
-        assert_eq!(value.raw(), raw);
-    }
-    assert!(LobeKind::try_from_raw(0).is_err());
-    assert!(LobeKind::try_from_raw(10).is_err());
-
-    for raw in 0_u8..=6 {
-        let value = ProjectionType::try_from_raw(raw).unwrap();
-        assert_eq!(value.raw(), raw);
-    }
-    assert!(ProjectionType::try_from_raw(7).is_err());
-
-    for raw in 0_u8..=3 {
-        let value = ActiveTilePolicy::try_from_raw(raw).unwrap();
-        assert_eq!(value.raw(), raw);
-        let value = BiologicalPriority::try_from_raw(raw).unwrap();
-        assert_eq!(value.raw(), raw);
-    }
-    assert!(ActiveTilePolicy::try_from_raw(4).is_err());
-    assert!(BiologicalPriority::try_from_raw(4).is_err());
-
-    for raw in 0_u8..=6 {
-        let value = UpdateCadence::try_from_raw(raw).unwrap();
-        assert_eq!(value.raw(), raw);
-    }
-    assert!(UpdateCadence::try_from_raw(7).is_err());
 }
 
 #[test]

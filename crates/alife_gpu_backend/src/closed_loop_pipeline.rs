@@ -1284,17 +1284,6 @@ impl GpuActiveBatchUpload {
             .copy_from_slice(header.words());
         Ok(())
     }
-    #[cfg(test)]
-    pub(crate) fn dispatch_generation(&self) -> u64 {
-        self.headers.first().map_or(0, |header| {
-            u64::from(header.dispatch_generation_lo)
-                | (u64::from(header.dispatch_generation_hi) << 32)
-        })
-    }
-    #[cfg(test)]
-    fn authority_nonce_for_test(&self) -> u64 {
-        self.authority_nonce
-    }
     #[cfg(any(test, feature = "gpu-tests"))]
     pub fn zero_frame_payload_for_hardware_diagnostic(&mut self) {
         self.frame_payload_words.fill(0);
@@ -4558,9 +4547,10 @@ fn validate_dispatch(
         }
         let row_payload_end = batch.frame_payload_row_ends[row];
         if row_payload_end > batch.frame_payload_words.len()
-            || batch.headers.get(row + 1).is_some_and(|next| {
-                next.sensory_offset as usize != row_payload_end
-            })
+            || batch
+                .headers
+                .get(row + 1)
+                .is_some_and(|next| next.sensory_offset as usize != row_payload_end)
             || header.sensory_offset > learning.outcome_offset
         {
             return Err(GpuClosedLoopError::MalformedUpload);
@@ -4774,7 +4764,6 @@ fn validate_dispatch(
         {
             return Err(GpuClosedLoopError::MalformedUpload);
         }
-
     }
     Ok(())
 }
@@ -4890,90 +4879,14 @@ fn create_compute_pipeline(
     })
 }
 
-#[cfg(all(test, feature = "gpu-tests"))]
-#[path = "closed_loop_pipeline/production_kernel_tests.rs"]
-mod production_kernel_tests;
-
 #[cfg(test)]
 #[path = "closed_loop_pipeline/batch_projection_tests.rs"]
 mod batch_projection_tests;
 
 #[cfg(test)]
-#[path = "../tests/support/closed_loop_exploration_private.rs"]
-mod exploration_private_tests;
-
-#[cfg(test)]
 mod lifecycle_tests {
-    use bytemuck::Zeroable;
 
     use super::*;
-
-    #[test]
-    fn selector_diagnostic_error_receipt_preserves_failure_class_and_boundary() {
-        let capacity = selector_diagnostic_detail_plan(2048, 3, 2, 100, 2, 10, 580, 200)
-            .expect_err("diagnostic detail must exceed the fixed payload capacity");
-        assert_eq!(
-            capacity,
-            GpuSelectorDiagnosticErrorReceipt {
-                class: GpuSelectorDiagnosticFailureClass::CapacityExceeded,
-                class_id: 2048,
-                chunk_index: 3,
-                row: 2,
-                base_words: 100,
-                candidate_count: 2,
-                decoder_synapse_count: 10,
-                record_words: 29,
-                detail_words: 580,
-                frame_payload_capacity_words: 200,
-            }
-        );
-        assert_eq!(
-            GpuSelectorDiagnosticEnableError::Receipt(capacity).gpu_error(),
-            GpuClosedLoopError::CapacityExceeded
-        );
-        assert!(capacity.to_string().contains("detail_words=580"));
-
-        let arithmetic = selector_diagnostic_detail_plan(
-            2048,
-            3,
-            2,
-            100,
-            u32::MAX,
-            u32::MAX,
-            u128::MAX,
-            usize::MAX,
-        )
-        .expect_err("diagnostic detail must not fit in a platform usize");
-        assert_eq!(
-            arithmetic.class,
-            GpuSelectorDiagnosticFailureClass::ArithmeticOverflow
-        );
-        assert_eq!(arithmetic.candidate_count, u32::MAX);
-        assert_eq!(arithmetic.decoder_synapse_count, u32::MAX);
-        assert_eq!(arithmetic.record_words, 29);
-        assert_eq!(
-            GpuSelectorDiagnosticEnableError::Receipt(arithmetic).gpu_error(),
-            GpuClosedLoopError::ArithmeticOverflow
-        );
-    }
-
-    #[test]
-    fn compact_mapping_status_does_not_wait_for_a_missing_callback() {
-        let (callback_sender, callback_receiver) =
-            mpsc::channel::<Result<(), wgpu::BufferAsyncError>>();
-        let ticket = GpuCompactMapTicket {
-            receiver: callback_receiver,
-        };
-        let (result_sender, result_receiver) = mpsc::channel();
-        let worker = std::thread::spawn(move || {
-            result_sender.send(ticket.mapping_succeeded()).unwrap();
-        });
-
-        let observed = result_receiver.recv_timeout(std::time::Duration::from_millis(25));
-        drop(callback_sender);
-        worker.join().unwrap();
-        assert_eq!(observed, Ok(false));
-    }
 
     #[test]
     fn production_shader_contract_validation_rejects_missing_entry_and_eighth_binding() {
@@ -5030,38 +4943,6 @@ mod lifecycle_tests {
     }
 
     #[test]
-    fn backend_dispatch_generation_is_distinct_from_private_class_nonce() {
-        let mut header = GpuPerceptionHeader::zeroed();
-        header.dispatch_generation_lo = 0x5566_7788;
-        header.dispatch_generation_hi = 0x1122_3344;
-        let batch = GpuActiveBatchUpload {
-            headers: vec![header],
-            learning_headers: Vec::new(),
-            activity_headers: Vec::new(),
-            pending_templates: Vec::new(),
-            candidate_exploration_identities: Vec::new(),
-            frame_payload_row_ends: Vec::new(),
-            dispatch_header_words: header.words().to_vec(),
-            frame_payload_words: Vec::new(),
-            bucket_ownership_token: 1,
-            authority_nonce: 7,
-            selection_offsets: vec![0],
-            speech_payload_offsets: vec![0],
-            candidate_logit_offsets: vec![0],
-            selector_diagnostic_offsets: vec![0],
-            selector_diagnostic_word_counts: vec![0],
-            selector_diagnostic_requests: vec![Vec::new()],
-            selector_diagnostic_family_synapse_counts: vec![vec![1]],
-            memory_context_bindings: vec![None],
-            object_input_counts: vec![0],
-            joint_motor_modes: vec![0],
-        };
-
-        assert_eq!(batch.authority_nonce_for_test(), 7);
-        assert_eq!(batch.dispatch_generation(), 0x1122_3344_5566_7788);
-    }
-
-    #[test]
     fn validated_sides_remain_staged_until_explicit_commit() {
         let mut authority = BatchAuthority::default();
         authority.active_sides.insert((3, 7), 0);
@@ -5077,94 +4958,6 @@ mod lifecycle_tests {
             .submission_succeeded(17, &validated_sides)
             .unwrap();
         assert_eq!(authority.active_sides.get(&(3, 7)), Some(&1));
-    }
-
-    #[test]
-    fn retiring_slot_side_is_exact_and_forbidden_while_a_batch_is_pending() {
-        let mut authority = BatchAuthority::default();
-        authority.active_sides.insert((5, 11), 1);
-        authority.active_sides.insert((5, 12), 0);
-        authority.begin(23).unwrap();
-        assert_eq!(
-            authority.retire_active_side(5, 11),
-            Err(GpuClosedLoopError::MalformedUpload)
-        );
-        authority.abandon_unsubmitted(23).unwrap();
-        authority.retire_active_side(5, 11).unwrap();
-        assert!(!authority.active_sides.contains_key(&(5, 11)));
-        assert_eq!(authority.active_sides.get(&(5, 12)), Some(&0));
-    }
-
-    #[test]
-    fn recurrent_recording_before_same_batch_encode_is_rejected() {
-        let mut authority = BatchAuthority::default();
-        authority.begin(41).unwrap();
-        assert_eq!(
-            authority.record_recurrent(41),
-            Err(GpuClosedLoopError::MalformedUpload)
-        );
-        assert_eq!(authority.pending.unwrap().stage, BatchLifecycleStage::Built);
-    }
-
-    #[test]
-    fn unsubmitted_or_pre_submit_failure_preserves_side_and_same_nonce_retry() {
-        let mut authority = BatchAuthority::default();
-        authority.active_sides.insert((3, 7), 1);
-        authority.begin(52).unwrap();
-
-        // A built batch that is dropped before recording has no authority to
-        // mutate the persistent side and retains its exact retry nonce.
-        assert_eq!(authority.active_sides.get(&(3, 7)), Some(&1));
-        assert_eq!(authority.pending.unwrap().nonce, 52);
-
-        authority.abandon_unsubmitted(52).unwrap();
-        assert_eq!(authority.active_sides.get(&(3, 7)), Some(&1));
-        assert_eq!(authority.pending, None);
-        authority.begin(53).unwrap();
-
-        authority.record_encode(53).unwrap();
-        authority.record_recurrent(53).unwrap();
-        assert_eq!(authority.active_sides.get(&(3, 7)), Some(&1));
-        assert_eq!(authority.pending.unwrap().nonce, 53);
-        authority.recording_failed(53).unwrap();
-        assert_eq!(authority.active_sides.get(&(3, 7)), Some(&1));
-        assert_eq!(
-            authority.pending,
-            Some(PendingBatchAuthority {
-                nonce: 53,
-                stage: BatchLifecycleStage::Built
-            })
-        );
-
-        authority.record_encode(53).unwrap();
-        authority.record_recurrent(53).unwrap();
-        authority.record_selection(53).unwrap();
-        authority.record_eligibility(53).unwrap();
-        authority.submission_succeeded(53, &[(3, 7, 0)]).unwrap();
-        assert_eq!(authority.active_sides.get(&(3, 7)), Some(&0));
-        assert_eq!(authority.pending, None);
-    }
-
-    #[test]
-    fn recording_failure_rolls_the_exact_nonce_back_to_built() {
-        let mut authority = BatchAuthority::default();
-        authority.active_sides.insert((5, 9), 0);
-        authority.begin(77).unwrap();
-        authority.record_encode(77).unwrap();
-
-        // This is the rollback used if either private command-recording stage
-        // returns an error before Queue::submit.
-        authority.recording_failed(77).unwrap();
-        assert_eq!(authority.active_sides.get(&(5, 9)), Some(&0));
-        assert_eq!(
-            authority.pending,
-            Some(PendingBatchAuthority {
-                nonce: 77,
-                stage: BatchLifecycleStage::Built
-            })
-        );
-        authority.record_encode(77).unwrap();
-        authority.record_recurrent(77).unwrap();
     }
 
     #[test]

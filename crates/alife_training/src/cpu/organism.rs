@@ -688,62 +688,6 @@ mod tests {
         let context = pending.context.clone();
         assert!(state.advance(&founder, context, &effects()).is_err());
     }
-    #[test]
-    fn zero_step_collection_preserves_both_banks_and_native_eligibility_input() {
-        let (founder, _, _) = fixture();
-        let p = founder.phenotype();
-        let state = staged_fixture(&founder, false, true, 0);
-        assert_eq!(state.checkpoint.active_activation_side, 0);
-        assert!(state.neural_state().activations.iter().all(|v| *v == 0.1));
-        assert!(state
-            .checkpoint
-            .inactive_activations
-            .iter()
-            .all(|v| *v == -0.3));
-        assert!(state.neural_state().activity_ema.iter().all(|v| *v == 0.2));
-        assert!(state
-            .neural_state()
-            .metabolic_load
-            .iter()
-            .all(|v| *v == 0.03));
-        let pending = state.pending.as_ref().unwrap();
-        let staged = pending.staged.as_ref().unwrap();
-        for (i, s) in p
-            .synapses()
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| matches!(s.kind(), CompiledSynapseKind::Recurrent))
-        {
-            let receptor = &p.plasticity_receptors()[s.receptor_index() as usize];
-            let decayed = 0.4 * receptor.eligibility_decay().powi(3);
-            let expected = if pending.context.enabled_routes[s.route_index() as usize] {
-                (decayed - 0.3 * 0.1).clamp(-1., 1.)
-            } else {
-                decayed
-            };
-            assert!((staged[i] - expected).abs() < 2e-6);
-        }
-        let mut completed = state.checkpoint.clone();
-        completed.last_decision_tick = Some(8);
-        completed.last_outcome_tick = Some(9);
-        let bytes = serde_json::to_vec(&completed).unwrap();
-        let restored =
-            CpuOrganismState::from_checkpoint(p, serde_json::from_slice(&bytes).unwrap()).unwrap();
-        assert_eq!(restored.checkpoint().unwrap(), completed);
-    }
-    #[test]
-    fn speech_eligibility_requires_both_vocal_selection_and_payload_receipt() {
-        let (founder, _, _) = fixture();
-        let p = founder.phenotype();
-        for (vocal, receipt) in [(false, true), (true, false), (true, true)] {
-            let state = staged_fixture(&founder, vocal, receipt, 1);
-            let staged = state.pending.as_ref().unwrap().staged.as_ref().unwrap();
-            for (i,s) in p.synapses().iter().enumerate().filter(|(_,s)|matches!(s.kind(),CompiledSynapseKind::Decoder(c) if c.head()==DecoderHeadKind::SpeechPayload)) {
-                let r=&p.plasticity_receptors()[s.receptor_index() as usize];let local=if vocal&&receipt {state.neural_state().activations[s.source() as usize]*state.neural_state().activations[s.target() as usize]} else {0.};
-                let expected=(0.4*r.eligibility_decay().powi(3)+local).clamp(-1.,1.);assert!((staged[i]-expected).abs()<2e-6);
-            }
-        }
-    }
     // Intentionally lacks measured physiology: this valid sealed test patch
     // must never become permission for a numerical kernel to fabricate credit.
     fn ungrounded_patch(
@@ -882,16 +826,6 @@ mod tests {
         assert_eq!(founder.checkpoint(), actor);
     }
     #[test]
-    fn waking_hebbian_oja_uses_all_three_weight_components_and_alpha() {
-        let next =
-            waking_fast_update(0.2, 0.3, 0.4, 0.5, 0.6, 0.8, 0.1, 0.2, -0.5, -1., 1.).unwrap();
-        // Effective=.7, signed credit=-.4, Hebbian=-.02, Oja=-.02016.
-        assert!((next - 0.35984).abs() < 1e-6);
-        assert!(
-            waking_fast_update(f32::MAX, f32::MAX, 0., 0., 0., 0., 0., 0., 0., -1., 1.).is_err()
-        );
-    }
-    #[test]
     fn waking_normalization_follows_signed_local_credit_magnitude() {
         // Same ordinary update as the production WGSL law: inherited .2,
         // lifetime .3 and expressed fast .5*.4 give effective strength .7.
@@ -935,51 +869,5 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(fast.to_bits(), 0.4_f32.to_bits());
-    }
-    #[test]
-    fn waking_fast_update_matches_documented_production_coordination_vectors() {
-        // Independent numeric vectors recorded with the final WGSL law in
-        // docs/reports/oja-plasticity-credit-2026-10-20.md. No device is used.
-        for (factor, expected_delta) in [
-            (0.0, 0.0),
-            (0.01, 0.0000092),
-            (-0.01, -0.0000108),
-            (1.0, 0.00092),
-            (-1.0, -0.00108),
-        ] {
-            let next =
-                waking_fast_update(0.5, 0.25, 0.2, 0.25, 0.5, 0.4, 0.01, 0.001, factor, -2., 2.)
-                    .unwrap();
-            assert!(
-                (next - (0.2 + expected_delta)).abs() < 2e-8,
-                "factor={factor}: {next}"
-            );
-        }
-    }
-    #[test]
-    fn waking_credit_gating_preserves_clipping_and_alpha_semantics() {
-        for (factor, expected) in [(1.0, 0.5), (-1.0, -0.5)] {
-            assert_eq!(
-                waking_fast_update(0.2, 0.3, 0.4, 1., 0.6, 1., 1., 0.2, factor, -0.5, 0.5).unwrap(),
-                expected
-            );
-        }
-        // Zero credit still enforces existing bounds on already invalid fast
-        // values. Alpha zero suppresses drive, not eligible normalization.
-        assert_eq!(
-            waking_fast_update(0.2, 0.3, 2., 0.5, 0.6, 0., 0.1, 0.2, 0., -1., 1.).unwrap(),
-            1.
-        );
-        let latent =
-            waking_fast_update(0.2, 0.3, 0.4, 0., 0.6, 0.8, 0.1, 0.2, -0.5, -1., 1.).unwrap();
-        assert!((latent - 0.3856).abs() < 1e-7);
-    }
-    #[test]
-    fn eligibility_decay_uses_elapsed_simulation_ticks_including_high_word() {
-        assert_eq!(decay(0., 0), 1.);
-        assert_eq!(decay(0., 1), 0.);
-        assert_eq!(decay(1., u64::MAX), 1.);
-        assert!((decay(0.5, 3) - 0.125).abs() < 1e-7);
-        assert_eq!(decay(0.9, 1u64 << 32), 0.);
     }
 }

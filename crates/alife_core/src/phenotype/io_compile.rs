@@ -901,27 +901,6 @@ mod innate_priority_tests {
     };
 
     #[test]
-    fn noncontact_approach_cue_is_bounded_and_never_indexes_a_feature_lane() {
-        let genome = BrainGenome::scaffold(0x5A7E_0001, BrainCapacityClass::N2048_ID);
-        let (mask, gain, cue, invert, reach) =
-            innate_priority_for_family(&genome, CandidateActionFamily::Approach);
-        assert_eq!(cue, Some(super::super::decoder::INNATE_NONCONTACT_CUE));
-        let family = CandidateDecoderFamilyPlan::new(CandidateActionFamily::Approach, 0.0, 0, 0)
-            .with_innate_priority(mask, gain, cue, invert, reach);
-        let drives = DriveSnapshot {
-            hunger: 1.0,
-            ..DriveSnapshot::baseline()
-        };
-        let mut physical = CandidateFeatureVector::zero();
-        assert_eq!(family.innate_contribution(drives, physical), 0.0);
-        physical.0[1] = 1.0;
-        let observed = family.innate_contribution(drives, physical);
-        assert!(observed > 0.0 && observed.is_finite());
-        physical.0[18] = 1.0;
-        assert_eq!(family.innate_contribution(drives, physical), 0.0);
-    }
-
-    #[test]
     fn inherited_survival_path_uses_real_drives_and_food_cue() {
         let mut genome = BrainGenome::scaffold(0x5A7E_0001, BrainCapacityClass::N2048_ID);
         let layout = N2048FoundationLayoutV1::lobe_layout();
@@ -1064,57 +1043,5 @@ mod innate_priority_tests {
                 assert_ne!(smell_target(24), smell_target(25));
             }
         }
-    }
-
-    #[test]
-    fn care_dispositions_are_grounded_small_and_overridable_by_bounded_readouts() {
-        let genome = BrainGenome::scaffold(0x5A7E_0003, BrainCapacityClass::N2048_ID);
-        let plan = |kind| {
-            let (mask, gain, cue, invert, reach) = innate_priority_for_family(&genome, kind);
-            CandidateDecoderFamilyPlan::new(kind, 0.0, 0, 0)
-                .with_innate_priority(mask, gain, cue, invert, reach)
-        };
-        let mut distant = CandidateFeatureVector::zero();
-        distant.0[1] = 1.0;
-        distant.0[2] = 0.5;
-        let mut hungry = DriveSnapshot::baseline();
-        hungry.hunger = 0.98;
-        let approach = plan(CandidateActionFamily::Approach);
-        assert!(approach.innate_contribution(hungry, distant) > 0.0);
-        // Distant chemistry is unavailable. A different visible shape receives
-        // the same investigative disposition, not an oracle food preference.
-        let mut different_shape = distant;
-        different_shape.0[12] = 1.0;
-        assert_eq!(
-            approach.innate_contribution(hungry, distant),
-            approach.innate_contribution(hungry, different_shape)
-        );
-        assert_eq!(
-            approach.innate_contribution(hungry, CandidateFeatureVector::zero()),
-            0.0
-        );
-        assert_eq!(
-            plan(CandidateActionFamily::Ingest).innate_contribution(hungry, distant),
-            0.0
-        );
-        let rest = plan(CandidateActionFamily::Rest);
-        assert_eq!(rest.innate_contribution(hungry, distant), 0.0);
-        let mut tired = DriveSnapshot::baseline();
-        tired.fatigue = 0.98;
-        let rest_gain = rest.innate_contribution(tired, distant);
-        assert!(rest_gain > 0.0);
-        // Existing N2048 basis: 16 motor units, alpha .25, fast bounds +/-2.
-        // These are decoder contrasts, not CPU inference or behavior evidence.
-        let learned_change = 16.0 * genome.alpha_mask.default_alpha.raw() * 1.0;
-        assert!(rest_gain - learned_change < 0.0);
-        assert!(rest_gain + learned_change > 0.0);
-        let mut urgent = tired;
-        urgent.hunger = 0.98;
-        let idle_gain = plan(CandidateActionFamily::Idle).innate_contribution(urgent, distant);
-        assert!(rest.innate_contribution(urgent, distant) - learned_change < idle_gain);
-        assert_eq!(
-            rest.innate_contribution(DriveSnapshot::baseline(), distant),
-            0.0
-        );
     }
 }

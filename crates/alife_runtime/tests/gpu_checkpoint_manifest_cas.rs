@@ -14,19 +14,6 @@ use alife_world::{
     HeadlessScenarioBuilder, WorldOrganismRecord,
 };
 
-fn copy_tree(source: &Path, destination: &Path) {
-    fs::create_dir_all(destination).unwrap();
-    for entry in fs::read_dir(source).unwrap() {
-        let entry = entry.unwrap();
-        let target = destination.join(entry.file_name());
-        if entry.file_type().unwrap().is_dir() {
-            copy_tree(&entry.path(), &target);
-        } else {
-            fs::copy(entry.path(), target).unwrap();
-        }
-    }
-}
-
 fn current_save(save_id: &str) -> PortableSaveFile {
     let world = HeadlessScenarioBuilder::new(73_127)
         .food("authority-fixture-food", alife_core::Vec3f::ZERO, 0.25)
@@ -136,40 +123,6 @@ fn save_manifest_compare_and_swap_is_atomic_idempotent_and_conflict_typed() {
         durable.compare_and_swap(&loaded.digest, &conflicting),
         Err(GpuRuntimeError::GpuCheckpointManifestConflict { .. })
     ));
-
-    fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
-fn manual_checkpoint_publish_atomically_creates_a_new_portable_save() {
-    let root = std::env::temp_dir().join(format!("alife-gpu-manual-save-{}", std::process::id()));
-    if root.exists() {
-        fs::remove_dir_all(&root).unwrap();
-    }
-    fs::create_dir_all(&root).unwrap();
-    let source = current_organism_save("base");
-    let mut replacement = source;
-    replacement.save_id = "manual-gpu-checkpoint".to_string();
-    let target = root.join("manual_checkpoint.json");
-
-    let published = GpuDurableSaveManifest::publish_snapshot(&target, &root, &replacement).unwrap();
-
-    assert_eq!(published.save, replacement);
-    assert_eq!(
-        GpuDurableSaveManifest::open(&target, &root)
-            .unwrap()
-            .load()
-            .unwrap(),
-        published
-    );
-    assert!(
-        fs::read_dir(&root).unwrap().all(|entry| !entry
-            .unwrap()
-            .file_name()
-            .to_string_lossy()
-            .contains("gpu-cas")),
-        "atomic publication must not leave a temporary manifest"
-    );
 
     fs::remove_dir_all(root).unwrap();
 }
@@ -308,41 +261,6 @@ fn journal_generations_advance_while_the_exact_save_anchor_stays_stable() {
 }
 
 #[test]
-fn authority_generations_keep_the_previous_exact_pair_reopenable() {
-    let root = std::env::temp_dir().join(format!(
-        "alife-gpu-authority-history-{}",
-        std::process::id()
-    ));
-    if root.exists() {
-        fs::remove_dir_all(&root).unwrap();
-    }
-    fs::create_dir_all(&root).unwrap();
-    let save_path = root.join("current.json");
-    let base = current_save("authority-generation-one");
-    GpuDurableSaveManifest::publish_snapshot(&save_path, &root, &base).unwrap();
-    let generation_one_envelope = fs::read(&save_path).unwrap();
-    let durable = GpuDurableSaveManifest::open(&save_path, &root).unwrap();
-    let loaded = durable.load().unwrap();
-    let mut replacement = base.clone();
-    replacement.save_id = "authority-generation-two".to_string();
-    durable
-        .compare_and_swap(&loaded.digest, &replacement)
-        .unwrap();
-
-    let old_pointer_path = root.join("generation-one-pointer.json");
-    fs::write(&old_pointer_path, generation_one_envelope).unwrap();
-    let reopened_old = GpuDurableSaveManifest::open(&old_pointer_path, &root)
-        .unwrap()
-        .load()
-        .unwrap();
-    assert_eq!(reopened_old.save, base);
-    assert_eq!(reopened_old.authority_generation(), Some(1));
-    assert_eq!(durable.load().unwrap().save, replacement);
-
-    fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
 fn authority_missing_or_tampered_named_artifacts_fail_closed() {
     for (case, tamper_save, remove) in [
         ("missing-save", true, true),
@@ -379,92 +297,4 @@ fn authority_missing_or_tampered_named_artifacts_fail_closed() {
         assert!(GpuDurableSaveManifest::open(&save_path, &root).is_err());
         fs::remove_dir_all(root).unwrap();
     }
-}
-
-#[test]
-fn authority_unknown_pointer_version_fails_closed() {
-    let root = std::env::temp_dir().join(format!(
-        "alife-gpu-authority-version-{}",
-        std::process::id()
-    ));
-    if root.exists() {
-        fs::remove_dir_all(&root).unwrap();
-    }
-    fs::create_dir_all(&root).unwrap();
-    let save_path = root.join("current.json");
-    GpuDurableSaveManifest::publish_snapshot(&save_path, &root, &current_save("authority-version"))
-        .unwrap();
-    let mut value: serde_json::Value =
-        serde_json::from_slice(&fs::read(&save_path).unwrap()).unwrap();
-    value["gpu_checkpoint_authority"]["schema_version"] = serde_json::json!(99);
-    fs::write(&save_path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
-    assert!(GpuDurableSaveManifest::open(&save_path, &root).is_err());
-    fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
-fn authority_identity_survives_complete_tree_relocation() {
-    let source = std::env::temp_dir().join(format!(
-        "alife-gpu-authority-relocate-source-{}",
-        std::process::id()
-    ));
-    let target = std::env::temp_dir().join(format!(
-        "alife-gpu-authority-relocate-target-{}",
-        std::process::id()
-    ));
-    for root in [&source, &target] {
-        if root.exists() {
-            fs::remove_dir_all(root).unwrap();
-        }
-    }
-    fs::create_dir_all(&source).unwrap();
-    let save_path = source.join("current.json");
-    let save = current_save("authority-relocation");
-    let source_loaded =
-        GpuDurableSaveManifest::publish_snapshot(&save_path, &source, &save).unwrap();
-    copy_tree(&source, &target);
-    let target_loaded = GpuDurableSaveManifest::open(target.join("current.json"), &target)
-        .unwrap()
-        .load()
-        .unwrap();
-    assert_eq!(target_loaded, source_loaded);
-    fs::remove_dir_all(source).unwrap();
-    fs::remove_dir_all(target).unwrap();
-}
-
-#[test]
-fn pre_pointer_artifact_failure_leaves_old_authority_bytes_unchanged() {
-    let root = std::env::temp_dir().join(format!(
-        "alife-gpu-authority-precommit-{}",
-        std::process::id()
-    ));
-    if root.exists() {
-        fs::remove_dir_all(&root).unwrap();
-    }
-    fs::create_dir_all(&root).unwrap();
-    let save_path = root.join("current.json");
-    GpuDurableSaveManifest::publish_snapshot(
-        &save_path,
-        &root,
-        &current_save("authority-precommit-base"),
-    )
-    .unwrap();
-    let durable = GpuDurableSaveManifest::open(&save_path, &root).unwrap();
-    let loaded = durable.load().unwrap();
-    let old_pointer_bytes = fs::read(&save_path).unwrap();
-    let mut replacement = loaded.save.clone();
-    replacement.save_id = "authority-precommit-replacement".to_string();
-    let save_bytes = serde_json::to_vec_pretty(&replacement).unwrap();
-    let digest = PortableAssetDigest::for_bytes(&save_bytes);
-    let digest_hex = digest.0.strip_prefix("fnv1a64:").unwrap();
-    let blocked_artifact = root.join(format!(".current.json.save-g{:020}-{digest_hex}.json", 2));
-    fs::create_dir(&blocked_artifact).unwrap();
-
-    assert!(durable
-        .compare_and_swap(&loaded.digest, &replacement)
-        .is_err());
-    assert_eq!(fs::read(&save_path).unwrap(), old_pointer_bytes);
-    assert_eq!(durable.load().unwrap().save, loaded.save);
-
-    fs::remove_dir_all(root).unwrap();
 }

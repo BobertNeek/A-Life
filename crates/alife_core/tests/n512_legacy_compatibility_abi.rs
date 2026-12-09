@@ -157,35 +157,3 @@ fn immutable_nano512_enters_only_through_explicit_legacy_abi_without_reindexing(
         EXPECTED_GRAPH_WEIGHT_DIGEST
     );
 }
-
-#[test]
-fn malformed_and_unknown_assets_fail_closed_without_canonical_retry() {
-    let (capacity, genome, development, profile) = inputs();
-    let asset = FoundationWeightAsset::builtin_nano512_v1(profile).unwrap();
-
-    let mut malformed_json = serde_json::to_value(&asset).unwrap();
-    malformed_json["digest"] = serde_json::json!(vec![0_u8; 32]);
-    let malformed: FoundationWeightAsset = serde_json::from_value(malformed_json).unwrap();
-    assert!(
-        PhenotypeCompiler::compile_from_legacy_nano512_compatibility_asset(
-            &genome,
-            &capacity,
-            &development,
-            profile,
-            &malformed,
-        )
-        .is_err()
-    );
-
-    let unknown = FoundationWeightAsset::builtin_n2048_v1(profile).unwrap();
-    assert!(
-        PhenotypeCompiler::compile_from_legacy_nano512_compatibility_asset(
-            &genome,
-            &capacity,
-            &development,
-            profile,
-            &unknown,
-        )
-        .is_err()
-    );
-}

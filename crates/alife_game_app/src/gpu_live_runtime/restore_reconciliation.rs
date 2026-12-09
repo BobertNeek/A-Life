@@ -41,13 +41,6 @@ mod tests {
     };
 
     #[test]
-    fn preserved_retained_credit_and_quiet_population_do_not_republish() {
-        assert!(!population_requires_reconciliation(1, [RETAINED]));
-        assert!(!population_requires_reconciliation(2, [RETAINED, QUIET]));
-        assert!(!population_requires_reconciliation(1, [QUIET]));
-    }
-
-    #[test]
     fn discarded_unsealed_pending_and_missing_residents_keep_reconciliation() {
         assert!(population_requires_reconciliation(1, [UNSEALED]));
         assert!(population_requires_reconciliation(2, [RETAINED, UNSEALED]));

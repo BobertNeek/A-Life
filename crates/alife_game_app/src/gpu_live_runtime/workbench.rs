@@ -167,8 +167,12 @@ impl GpuLiveBrainRuntime {
         vnext_sparse_edges: Option<&[alife_gpu_backend::GpuV11SparseEdge]>,
     ) -> Result<()> {
         let handle = *self.handles.get(&actor.raw()).ok_or("GPU handle missing")?;
-        self.backend
-            .set_v11_vnext_for_workbench_export(handle, branches, vnext_config, vnext_sparse_edges)?;
+        self.backend.set_v11_vnext_for_workbench_export(
+            handle,
+            branches,
+            vnext_config,
+            vnext_sparse_edges,
+        )?;
         Ok(())
     }
 
@@ -335,8 +339,12 @@ impl WorkbenchRoom {
         let slot = backend.memory_context_slot(handle, self.actor, self.sensor_profile)?;
         if let (Some(tp0), Some(tp1)) = (tp0, tp1) {
             let p = &WORKBENCH_PROFILE;
-            p.prep_sync_ns.fetch_add(tp1.duration_since(tp0).as_nanos() as u64, AtomicOrdering::Relaxed);
-            p.prep_bio_ns.fetch_add(tp1.elapsed().as_nanos() as u64, AtomicOrdering::Relaxed);
+            p.prep_sync_ns.fetch_add(
+                tp1.duration_since(tp0).as_nanos() as u64,
+                AtomicOrdering::Relaxed,
+            );
+            p.prep_bio_ns
+                .fetch_add(tp1.elapsed().as_nanos() as u64, AtomicOrdering::Relaxed);
         }
         Ok(slot)
     }
@@ -377,7 +385,10 @@ impl WorkbenchRoom {
         let captured = cpu_preparation::CapturedCpuPreparation {
             forecast_enabled: true,
             lookahead_enabled: false,
-            alias_evidence: alife_runtime::canonical_preparation::bound_alias_evidence(&draft, &resident.language_grounding),
+            alias_evidence: alife_runtime::canonical_preparation::bound_alias_evidence(
+                &draft,
+                &resident.language_grounding,
+            ),
             approximate_cache: None,
             draft,
             candidate_binding,
@@ -401,8 +412,12 @@ impl WorkbenchRoom {
         )?;
         if let (Some(tp2), Some(tp3)) = (tp2, tp3) {
             let p = &WORKBENCH_PROFILE;
-            p.prep_perc_ns.fetch_add(tp3.duration_since(tp2).as_nanos() as u64, AtomicOrdering::Relaxed);
-            p.prep_mem_ns.fetch_add(tp3.elapsed().as_nanos() as u64, AtomicOrdering::Relaxed);
+            p.prep_perc_ns.fetch_add(
+                tp3.duration_since(tp2).as_nanos() as u64,
+                AtomicOrdering::Relaxed,
+            );
+            p.prep_mem_ns
+                .fetch_add(tp3.elapsed().as_nanos() as u64, AtomicOrdering::Relaxed);
         }
         let outcome = prepared.pop().ok_or("CPU preparation returned no row")?;
         let row = outcome.result?;
@@ -554,10 +569,20 @@ impl WorkbenchRoom {
         )?;
         if let (Some(tf0), Some(tf1), Some(tf2), Some(tf3)) = (tf0, tf1, tf2, tf3) {
             let p = &WORKBENCH_PROFILE;
-            p.fin_mem_ns.fetch_add(tf1.duration_since(tf0).as_nanos() as u64, AtomicOrdering::Relaxed);
-            p.fin_topo_ns.fetch_add(tf2.duration_since(tf1).as_nanos() as u64, AtomicOrdering::Relaxed);
-            p.fin_seal_ns.fetch_add(tf3.duration_since(tf2).as_nanos() as u64, AtomicOrdering::Relaxed);
-            p.fin_world_ns.fetch_add(tf3.elapsed().as_nanos() as u64, AtomicOrdering::Relaxed);
+            p.fin_mem_ns.fetch_add(
+                tf1.duration_since(tf0).as_nanos() as u64,
+                AtomicOrdering::Relaxed,
+            );
+            p.fin_topo_ns.fetch_add(
+                tf2.duration_since(tf1).as_nanos() as u64,
+                AtomicOrdering::Relaxed,
+            );
+            p.fin_seal_ns.fetch_add(
+                tf3.duration_since(tf2).as_nanos() as u64,
+                AtomicOrdering::Relaxed,
+            );
+            p.fin_world_ns
+                .fetch_add(tf3.elapsed().as_nanos() as u64, AtomicOrdering::Relaxed);
         }
         let resident = self
             .residents
@@ -569,7 +594,9 @@ impl WorkbenchRoom {
             + displacement.z * displacement.z)
             .sqrt()
             .clamp(0.0, 1.0);
-        resident.life_statistics.observe_sealed_patch_runtime(patch)?;
+        resident
+            .life_statistics
+            .observe_sealed_patch_runtime(patch)?;
         resident
             .life_statistics
             .observe(PassiveLifeEvent::SurvivalTick {
@@ -664,22 +691,53 @@ pub(crate) fn dump_workbench_profile() {
     let calls = p.calls.load(AtomicOrdering::Relaxed);
     let rooms = p.rooms_ticked.load(AtomicOrdering::Relaxed);
     let rows = [
-        ("before_tick", p.before_tick_ns.load(AtomicOrdering::Relaxed)),
+        (
+            "before_tick",
+            p.before_tick_ns.load(AtomicOrdering::Relaxed),
+        ),
         ("room_prepare", p.prepare_ns.load(AtomicOrdering::Relaxed)),
-        ("gpu_tick_batch", p.gpu_tick_ns.load(AtomicOrdering::Relaxed)),
+        (
+            "gpu_tick_batch",
+            p.gpu_tick_ns.load(AtomicOrdering::Relaxed),
+        ),
         ("room_seal_cpu", p.seal_ns.load(AtomicOrdering::Relaxed)),
         ("bind_outcome", p.bind_ns.load(AtomicOrdering::Relaxed)),
-        ("gpu_apply_batch", p.gpu_apply_ns.load(AtomicOrdering::Relaxed)),
+        (
+            "gpu_apply_batch",
+            p.gpu_apply_ns.load(AtomicOrdering::Relaxed),
+        ),
         ("room_finish", p.finish_ns.load(AtomicOrdering::Relaxed)),
-        ("after_tick_json", p.after_tick_ns.load(AtomicOrdering::Relaxed)),
-        ("rpc_json_write", p.json_write_ns.load(AtomicOrdering::Relaxed)),
+        (
+            "after_tick_json",
+            p.after_tick_ns.load(AtomicOrdering::Relaxed),
+        ),
+        (
+            "rpc_json_write",
+            p.json_write_ns.load(AtomicOrdering::Relaxed),
+        ),
     ];
     let tot: u64 = rows.iter().map(|(_, v)| *v).sum();
-    eprintln!("=== ALIFE_PROFILE (waves={calls}, room_ticks={rooms}, total={:.2} ms) ===", tot as f64 / 1e6);
+    eprintln!(
+        "=== ALIFE_PROFILE (waves={calls}, room_ticks={rooms}, total={:.2} ms) ===",
+        tot as f64 / 1e6
+    );
     for (name, ns) in rows {
-        let pct = if tot > 0 { 100.0 * (ns as f64) / (tot as f64) } else { 0.0 };
-        let us_per_rt = if rooms > 0 { (ns as f64) / 1e3 / (rooms as f64) } else { 0.0 };
-        eprintln!("  {name:18}: {:9.2} ms ({:5.1}%)  [{:6.1} us/room-tick]", ns as f64 / 1e6, pct, us_per_rt);
+        let pct = if tot > 0 {
+            100.0 * (ns as f64) / (tot as f64)
+        } else {
+            0.0
+        };
+        let us_per_rt = if rooms > 0 {
+            (ns as f64) / 1e3 / (rooms as f64)
+        } else {
+            0.0
+        };
+        eprintln!(
+            "  {name:18}: {:9.2} ms ({:5.1}%)  [{:6.1} us/room-tick]",
+            ns as f64 / 1e6,
+            pct,
+            us_per_rt
+        );
     }
     eprintln!(
         "  -- prepare split  : sync={:.1}ms bio={:.1}ms perc={:.1}ms mem={:.1}ms",
@@ -742,6 +800,7 @@ pub(crate) fn tick_rooms(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn tick_rooms_with_replay(
     backend: &mut GpuClosedLoopBackend,
     rooms: &mut [&mut WorkbenchRoom],
@@ -856,11 +915,8 @@ pub(crate) fn tick_rooms_with_replay(
     let mut throttled = Vec::with_capacity(rooms.len());
     let mut tokens = Vec::with_capacity(rooms.len());
     let mut raw_ticks = Vec::with_capacity(rooms.len());
-    for (index, ((room, &handle), (tick, token))) in rooms
-        .iter_mut()
-        .zip(handles)
-        .zip(ticks)
-        .enumerate()
+    for (index, ((room, &handle), (tick, token))) in
+        rooms.iter_mut().zip(handles).zip(ticks).enumerate()
     {
         if token.handle() != handle
             || token.room_index() != index
@@ -997,11 +1053,8 @@ pub(crate) fn tick_rooms_with_replay(
                 (rc_it.next(), ev_it.next(), rec_it.next(), th_it.next())
             {
                 futs.push(scope.spawn(move || {
-                    for (((room, row), rec_opt), &thr) in rc
-                        .iter_mut()
-                        .zip(evc)
-                        .zip(recc.iter_mut())
-                        .zip(thc)
+                    for (((room, row), rec_opt), &thr) in
+                        rc.iter_mut().zip(evc).zip(recc.iter_mut()).zip(thc)
                     {
                         room.finish(&row.patch, rec_opt.take().expect("receipt"), thr)
                             .map_err(|e| e.to_string())?;
@@ -1020,14 +1073,32 @@ pub(crate) fn tick_rooms_with_replay(
     {
         let p = &WORKBENCH_PROFILE;
         p.calls.fetch_add(1, AtomicOrdering::Relaxed);
-        p.rooms_ticked.fetch_add(rooms.len() as u64, AtomicOrdering::Relaxed);
-        p.prepare_ns.fetch_add(t1.duration_since(t0).as_nanos() as u64, AtomicOrdering::Relaxed);
-        p.gpu_tick_ns.fetch_add(t2.duration_since(t1).as_nanos() as u64, AtomicOrdering::Relaxed);
-        p.gpu_inner_wall_ns.fetch_add(gpu_ns_delta, AtomicOrdering::Relaxed);
-        p.seal_ns.fetch_add(tb_all.duration_since(ts_all).as_nanos() as u64, AtomicOrdering::Relaxed);
-        p.bind_ns.fetch_add(t3.duration_since(tb_all).as_nanos() as u64, AtomicOrdering::Relaxed);
-        p.gpu_apply_ns.fetch_add(t4.duration_since(t3).as_nanos() as u64, AtomicOrdering::Relaxed);
-        p.finish_ns.fetch_add(t4.elapsed().as_nanos() as u64, AtomicOrdering::Relaxed);
+        p.rooms_ticked
+            .fetch_add(rooms.len() as u64, AtomicOrdering::Relaxed);
+        p.prepare_ns.fetch_add(
+            t1.duration_since(t0).as_nanos() as u64,
+            AtomicOrdering::Relaxed,
+        );
+        p.gpu_tick_ns.fetch_add(
+            t2.duration_since(t1).as_nanos() as u64,
+            AtomicOrdering::Relaxed,
+        );
+        p.gpu_inner_wall_ns
+            .fetch_add(gpu_ns_delta, AtomicOrdering::Relaxed);
+        p.seal_ns.fetch_add(
+            tb_all.duration_since(ts_all).as_nanos() as u64,
+            AtomicOrdering::Relaxed,
+        );
+        p.bind_ns.fetch_add(
+            t3.duration_since(tb_all).as_nanos() as u64,
+            AtomicOrdering::Relaxed,
+        );
+        p.gpu_apply_ns.fetch_add(
+            t4.duration_since(t3).as_nanos() as u64,
+            AtomicOrdering::Relaxed,
+        );
+        p.finish_ns
+            .fetch_add(t4.elapsed().as_nanos() as u64, AtomicOrdering::Relaxed);
     }
     Ok(evidence)
 }

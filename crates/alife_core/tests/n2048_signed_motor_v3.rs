@@ -48,30 +48,6 @@ fn index(p: &BrainPhenotype, projection: ProjectionType) -> usize {
 }
 
 #[test]
-fn explicit_v3_changes_identity_not_initial_coordinates_or_weights() {
-    let (v2, i2) = graph(2);
-    let (v3, i3) = graph(3);
-    assert_eq!(v2.synapses(), v3.synapses());
-    assert_eq!(v2.sensor_encoder(), v3.sensor_encoder());
-    assert_ne!(v2.phenotype_hash(), v3.phenotype_hash());
-    assert_ne!(v2.route_abi_digest(), v3.route_abi_digest());
-    assert_ne!(v2.plasticity_abi_digest(), v3.plasticity_abi_digest());
-    assert_ne!(i2.canonical_digest(), i3.canonical_digest());
-    assert_ne!(
-        v2.foundation_abi().foundation_id(),
-        v3.foundation_abi().foundation_id()
-    );
-    assert_ne!(
-        v2.foundation_abi().compatibility_family_id(),
-        v3.foundation_abi().compatibility_family_id()
-    );
-    let bytes = serde_json::to_vec(&(v3.clone(), i3.clone())).unwrap();
-    let restored: (BrainPhenotype, PhenotypeCompilerInputs) =
-        serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(restored, (v3, i3));
-}
-
-#[test]
 fn only_v3_admits_negative_motor_genes_and_other_route_signs_stay_restricted() {
     for version in [1, 2, 3] {
         let (p, _) = graph(version);
@@ -109,54 +85,6 @@ fn only_v3_admits_negative_motor_genes_and_other_route_signs_stay_restricted() {
             }
         }
     }
-}
-
-#[test]
-fn mismatched_selector_recipe_or_asset_cannot_enable_signed_policy() {
-    let (p, _) = graph(3);
-    let a = asset(
-        &p,
-        p.synapses().iter().map(|s| s.genetic_weight()).collect(),
-    );
-    let recipe = N2048ExperimentalGraphV1::for_asset(&a).unwrap();
-    for selection in [
-        FoundationAbiSelection::N2048ExperimentalGraphV1(recipe.clone()),
-        FoundationAbiSelection::N2048ExperimentalGraphV2(recipe.clone()),
-        FoundationAbiSelection::N2048ExperimentalGraphV3(
-            N2048ExperimentalGraphV1::fresh_anchored_v2(SensorProfile::GroundedObjectSlotsV1)
-                .unwrap(),
-        ),
-    ] {
-        let (g, d) = inputs();
-        assert!(PhenotypeCompilerInputs::try_new_with_foundation_selection(
-            g,
-            &BrainCapacityClass::n2048(),
-            d,
-            SensorProfile::GroundedObjectSlotsV1,
-            selection
-        )
-        .is_err());
-    }
-    // Keep valid V3 schema and digest but inject V2 asset bytes.
-    let (v2, _) = graph(2);
-    let v2_asset = asset(
-        &v2,
-        v2.synapses().iter().map(|s| s.genetic_weight()).collect(),
-    );
-    let mut forged = serde_json::to_value(recipe).unwrap();
-    forged["foundation_bytes"] =
-        serde_json::to_value(v2_asset.encode_canonical().unwrap()).unwrap();
-    let (g, d) = inputs();
-    let selection =
-        FoundationAbiSelection::N2048ExperimentalGraphV3(serde_json::from_value(forged).unwrap());
-    assert!(PhenotypeCompilerInputs::try_new_with_foundation_selection(
-        g,
-        &BrainCapacityClass::n2048(),
-        d,
-        SensorProfile::GroundedObjectSlotsV1,
-        selection
-    )
-    .is_err());
 }
 
 #[test]

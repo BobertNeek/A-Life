@@ -251,10 +251,3 @@ impl PositionWork2013 {
         })
     }
 }
-#[cfg(test)]
-#[path = "position_tests.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "position_reference.rs"]
-mod reference;

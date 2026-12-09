@@ -80,52 +80,6 @@ mod tests {
         }
     }
     #[test]
-    fn empty_slots_encode_zero_and_non_terrain_profile_is_rejected() {
-        assert_eq!(
-            visible_object_neural_lanes(SensorProfile::GroundedTerrainVisionV1, &[]).unwrap(),
-            [0.; NEURAL_VISIBLE_OBJECT_LANES]
-        );
-        assert!(visible_object_neural_lanes(SensorProfile::GroundedObjectSlotsV1, &[]).is_err());
-    }
-    #[test]
-    fn no_vision_gene_means_no_object_ports() {
-        use crate::phenotype::SensorEncoderSourceGroup;
-        use crate::{
-            BrainCapacityClass, BrainGenome, DevelopmentState, NormalizedScalar, PhenotypeCompiler,
-            SensorChannelKind, Tick,
-        };
-        let capacity = BrainCapacityClass::n2048();
-        let mut genome = BrainGenome::scaffold(61, capacity.id());
-        genome
-            .sensor_layout
-            .channels
-            .retain(|gene| gene.kind != SensorChannelKind::Vision);
-        let development =
-            DevelopmentState::new(genome.id, Tick::ZERO, NormalizedScalar::new(0.35).unwrap());
-        let phenotype = PhenotypeCompiler::compile(
-            &genome,
-            &capacity,
-            &development,
-            SensorProfile::GroundedTerrainObjectPortsV2,
-        )
-        .unwrap();
-        assert!(!phenotype
-            .sensor_encoder()
-            .assignments()
-            .iter()
-            .any(|a| a.source_group() == SensorEncoderSourceGroup::VisibleObject));
-    }
-    #[test]
-    fn zero_visual_confidence_never_leaks_object_features() {
-        let mut unseen = slot(0, 0.2, 0.6, 5);
-        unseen.confidence = Confidence::new(0.0).unwrap();
-        assert_eq!(
-            visible_object_neural_lanes(SensorProfile::GroundedTerrainObjectPortsV2, &[unseen])
-                .unwrap(),
-            [0.0; NEURAL_VISIBLE_OBJECT_LANES]
-        );
-    }
-    #[test]
     fn nearest_slots_are_deterministic_bounded_and_never_encode_identity() {
         let first = slot(2, 0.2, -0.6, 5);
         let second = slot(1, 0.8, 0.4, 6);

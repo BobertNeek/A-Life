@@ -925,23 +925,3 @@ fn sync_focus(world: &mut World, open: bool, help: bool) {
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-pub(crate) fn image_path(world: &World, handle: &Handle<Image>) -> Option<String> {
-    world
-        .get_resource::<Icons>()?
-        .0
-        .iter()
-        .find_map(|(name, image)| {
-            (image == handle).then(|| {
-                format!(
-                    "assets/ui/{}/{name}.png",
-                    if ["pending", "failed", "unavailable"].contains(name) {
-                        "care_dock"
-                    } else {
-                        "speech_composer"
-                    }
-                )
-            })
-        })
-}

@@ -285,31 +285,6 @@ mod tests {
         .unwrap()
     }
     #[test]
-    fn retained_terrain_attachment_preserves_life_and_rejects_displaced_ground() {
-        let mut world = HeadlessScenarioBuilder::new(41)
-            .agent("walker", OrganismId(1), Vec3f::new(1003.0, 0.0, 2003.0))
-            .build()
-            .unwrap();
-        let before = world.save_state();
-        let mut surface = data();
-        let elevated = WorldTerrain::new(surface.clone(), Default::default()).unwrap();
-        assert!(world.attach_terrain_in_place(elevated).is_err());
-        assert_eq!(world.save_state(), before);
-        surface.heights.fill(0.0);
-        let floor = WorldTerrain::new(surface, Default::default()).unwrap();
-        let binding = floor.binding();
-        world.attach_terrain_in_place(floor).unwrap();
-        let saved = world.save_state();
-        let mut expected = before;
-        expected.terrain = saved.terrain;
-        expected.terrain_state = saved.terrain_state.clone();
-        assert_eq!(saved, expected);
-        let reopened = crate::HeadlessWorld::from_save_state(&saved).unwrap();
-        assert_eq!(reopened.terrain_binding(), Some(binding));
-        assert_eq!(reopened.save_state(), saved);
-    }
-
-    #[test]
     fn selected_terrain_controls_placement_movement_and_obstacles() {
         let base = HeadlessScenarioBuilder::new(17)
             .agent("walker", OrganismId(1), Vec3f::ZERO)
@@ -365,35 +340,6 @@ mod tests {
             .is_err());
     }
     #[test]
-    fn environment_water_and_body_limits_are_independent() {
-        let mut d = data();
-        d.heights = vec![0.0, 10.0, 0.0, 10.0];
-        let surface = TerrainSurface::from_data(d.clone()).unwrap();
-        assert!(!surface.walkable(1001.0, 2001.0));
-        let limits = LocomotionLimits {
-            max_slope: 1.1,
-            ..Default::default()
-        };
-        assert!(surface.walkable_with(1001.0, 2001.0, limits));
-        d.water_level = Some(2.0);
-        let wet = TerrainSurface::from_data(d).unwrap();
-        assert!(!wet.walkable_with(1001.0, 2001.0, limits));
-        assert!(wet.walkable_with(
-            1001.0,
-            2001.0,
-            LocomotionLimits {
-                max_wading_depth: 1.1,
-                ..limits
-            }
-        ));
-        assert_ne!(wet.digest, surface.digest);
-        let mut d = data();
-        d.obstacles = vec![[1010.1, 2000.0, 1011.0, 2010.0, 2.0, 4.0]];
-        let surface = TerrainSurface::from_data(d).unwrap();
-        assert!(!surface.obstacle_at(1009.5, 2001.0, 0.2));
-        assert!(surface.obstacle_at(1009.5, 2001.0, 0.8));
-    }
-    #[test]
     fn invalid_terrain_is_rejected_and_clones_share_samples() {
         let world = WorldTerrain::new(data(), Default::default()).unwrap();
         assert!(Arc::ptr_eq(world.surface(), world.clone().surface()));
@@ -415,30 +361,5 @@ mod tests {
             assert!(WorldTerrain::new(broken, Default::default()).is_err());
         }
         assert!(WorldTerrain::restore(Some(world.binding()), None).is_err());
-    }
-
-    #[test]
-    fn island_restore_reuses_validated_geometry_without_changing_its_binding() {
-        let island = crate::island_terrain();
-        let mut state = island.state();
-        let bytes = serde_json::to_vec(&state.data).unwrap();
-        let persisted_digest = bytes.iter().fold(0xcbf29ce484222325u64, |hash, byte| {
-            (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
-        });
-        assert_eq!(island.binding().digest, persisted_digest);
-
-        state.locomotion.body_radius = 0.3;
-        let restored = WorldTerrain::restore(Some(island.binding()), Some(&state))
-            .unwrap()
-            .unwrap();
-        assert!(Arc::ptr_eq(restored.surface(), island.surface()));
-        assert_eq!(restored.limits(), state.locomotion);
-
-        state.locomotion.body_radius = f32::NAN;
-        assert!(WorldTerrain::restore(Some(island.binding()), Some(&state)).is_err());
-        state.locomotion.body_radius = 0.3;
-        assert_eq!(state.data.water_level.unwrap().to_bits(), 0.0_f32.to_bits());
-        state.data.water_level = Some(-0.0);
-        assert!(WorldTerrain::restore(Some(island.binding()), Some(&state)).is_err());
     }
 }

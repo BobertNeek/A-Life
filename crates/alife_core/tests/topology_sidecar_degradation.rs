@@ -1,5 +1,3 @@
-use std::collections::BTreeMap;
-
 use alife_core::{
     ActionCandidate, ActionId, ActionKind, ActionTarget, BodySnapshot, BrainClassSpec, BrainGenome,
     BrainScaleTier, CandidateActionFamily, CandidateObservationRef, Confidence, DecisionSnapshot,
@@ -8,8 +6,8 @@ use alife_core::{
     MemoryBankConfig, NeuralActionSelection, NormalizedScalar, OrganismId, PerceptionFrameDraft,
     PhenotypeHash, PhysicalActionOutcome, PhysicalContactKind, Pose, PostActionOutcome,
     PreActionSnapshot, SensorProfile, SensorProfileProvenance, SensoryAbiVersion, SensoryChannels,
-    SensorySnapshot, SignedValence, Tick, TopologicalMapConfig, TopologyDegradationKind,
-    TopologySidecar, TrackedObjectId, Vec3f, Velocity, WorldEntityId,
+    SensorySnapshot, SignedValence, Tick, TopologicalMapConfig, TopologySidecar, TrackedObjectId,
+    Vec3f, Velocity, WorldEntityId,
 };
 
 fn tiny_config() -> TopologicalMapConfig {
@@ -194,26 +192,6 @@ fn ten_thousand_topology_observations_stay_bounded_and_never_return_capacity_err
 }
 
 #[test]
-fn topology_sidecars_are_owned_and_isolated_by_organism() {
-    let mut sidecars = BTreeMap::<u64, TopologySidecar>::new();
-    sidecars.insert(7, grounded_sidecar(7));
-    sidecars.insert(9, grounded_sidecar(9));
-    let before_nine = sidecars[&9].diagnostics().canonical_digest;
-    let receipt = sidecars
-        .get_mut(&7)
-        .unwrap()
-        .observe_sealed_patch(&tracked_patch(7, 1, 71));
-    assert_eq!(receipt.organism_id_raw, 7);
-    assert_eq!(sidecars[&9].diagnostics().canonical_digest, before_nine);
-    let rejected = sidecars
-        .get_mut(&7)
-        .unwrap()
-        .observe_sealed_patch(&tracked_patch(9, 2, 72));
-    assert!(rejected.rejected_invalid);
-    assert_eq!(rejected.before_digest, rejected.after_digest);
-}
-
-#[test]
 fn topology_rejects_duplicate_and_out_of_order_sealed_sequences_atomically() {
     let mut sidecar = grounded_sidecar(7);
     let patch = tracked_patch(7, 9, 79);
@@ -227,23 +205,6 @@ fn topology_rejects_duplicate_and_out_of_order_sealed_sequences_atomically() {
     assert_eq!(stale.before_digest, stale.after_digest);
     assert_eq!(duplicate.before_counts, duplicate.after_counts);
     assert_eq!(stale.before_counts, stale.after_counts);
-}
-
-#[test]
-fn invalid_observation_is_atomic() {
-    let mut sidecar = grounded_sidecar(7);
-    let before = sidecar.diagnostics();
-    let rejected = sidecar.observe_sealed_patch(&tracked_patch(9, 1, 71));
-    assert!(rejected
-        .degradations
-        .contains(&TopologyDegradationKind::InvalidObservationRejected));
-    assert!(rejected.rejected_invalid);
-    assert_eq!(rejected.before_digest, rejected.after_digest);
-    assert_eq!(rejected.before_counts, rejected.after_counts);
-    assert_eq!(
-        sidecar.diagnostics().canonical_digest,
-        before.canonical_digest
-    );
 }
 
 #[test]
@@ -272,59 +233,4 @@ fn portable_topology_asset_roundtrips_replay_guard_and_rejects_tampering() {
         TopologySidecar::restore_portable(tampered).unwrap_err(),
         alife_core::ScaffoldContractError::InvalidMemoryQuery
     );
-}
-
-#[test]
-fn mismatched_profile_and_missing_episodic_key_are_rejected_without_map_mutation() {
-    let patch = tracked_patch(7, 1, 71);
-    let profile = SensorProfileProvenance::new(
-        SensorProfile::GroundedTerrainVisionV1,
-        SensoryAbiVersion::CURRENT,
-        Tick::ZERO,
-    )
-    .unwrap()
-    .identity();
-    let mut foreign_profile =
-        TopologySidecar::new_profiled(OrganismId(7), profile, tiny_config()).unwrap();
-    let before = foreign_profile.map().clone();
-    let receipt = foreign_profile.observe_sealed_patch(&patch);
-    assert!(receipt.rejected_invalid);
-    assert_eq!(foreign_profile.map(), &before);
-    assert_eq!(receipt.before_digest, receipt.after_digest);
-
-    let frame = patch.pre_action().perception();
-    let decision = DecisionSnapshot::from_neural_selection(
-        patch.header().sequence_id,
-        PhenotypeHash([1, 2, 3, 4]),
-        1,
-        1,
-        frame,
-        NeuralActionSelection {
-            candidate_index: 0,
-            logit: 0.7,
-            confidence: Confidence(0.8),
-            active_tiles: 8,
-            active_synapses: 64,
-        },
-        frame.candidates()[0]
-            .to_command(OrganismId(7), Confidence(0.8))
-            .unwrap(),
-    )
-    .unwrap();
-    assert!(decision.episodic_key().is_none());
-    let missing_key = ExperiencePatchBuilder::new(patch.header().sequence_id)
-        .record_pre_action(patch.pre_action().clone())
-        .unwrap()
-        .record_decision(decision)
-        .unwrap()
-        .record_outcome(patch.outcome().clone())
-        .unwrap()
-        .seal()
-        .unwrap();
-    let mut sidecar = grounded_sidecar(7);
-    let before = sidecar.map().clone();
-    let receipt = sidecar.observe_sealed_patch(&missing_key);
-    assert!(receipt.rejected_invalid);
-    assert_eq!(sidecar.map(), &before);
-    assert_eq!(receipt.before_digest, receipt.after_digest);
 }

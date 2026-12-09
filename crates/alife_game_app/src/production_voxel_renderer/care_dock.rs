@@ -43,6 +43,7 @@ impl Action {
             Self::Speech => "speech",
         }
     }
+    #[cfg(test)]
     pub(super) fn key(self) -> KeyCode {
         match self {
             Self::Food => KeyCode::KeyE,
@@ -956,6 +957,7 @@ fn dispatch_core(
         alife_world::PlayerInteractionQueueOutcomeV1::NoReceivedDose => Ok(Evidence::None),
     }
 }
+#[cfg(test)]
 pub(super) fn requested(
     action: Action,
     pointer: Option<Action>,
@@ -965,6 +967,32 @@ pub(super) fn requested(
     action != Action::Speech
         && (pointer == Some(action)
             || (keyboard.just_pressed(action.key()) && (action == Action::Food || !debug)))
+}
+
+pub(super) fn requested_with_settings(
+    action: Action,
+    pointer: Option<Action>,
+    keyboard: &ButtonInput<KeyCode>,
+    debug: bool,
+    settings: Option<&super::settings_runtime::PlayerSettingsState>,
+) -> bool {
+    if action == Action::Speech {
+        return false;
+    }
+    if pointer == Some(action) {
+        return true;
+    }
+    let game_action = match action {
+        Action::Food => crate::player_settings::GameAction::PlaceFood,
+        Action::Pet => crate::player_settings::GameAction::Pet,
+        Action::Toy => crate::player_settings::GameAction::OfferToy,
+        Action::Praise => crate::player_settings::GameAction::Praise,
+        Action::Scold => crate::player_settings::GameAction::Scold,
+        Action::Slap => crate::player_settings::GameAction::Slap,
+        Action::Speech => return false,
+    };
+    super::settings_runtime::is_action_just_pressed(settings, keyboard, game_action)
+        && (action == Action::Food || !debug)
 }
 
 /// The one frontend dispatcher used by E/C/J/K/V/B and real pointer controls.
@@ -1084,8 +1112,28 @@ pub(super) fn sync(world: &mut World) {
         .map_or(Vec2::new(1280.0, 720.0), |w| {
             Vec2::new(w.width(), w.height())
         });
-    for (mut node, mut visible, mut accessible) in world
-        .query_filtered::<(&mut Node, &mut Visibility, &mut AccessibilityNode), With<DockRoot>>()
+    let (show_care_dock, hud_opacity, safe_area_pct, contextual_hints, high_contrast) = world
+        .get_resource::<super::settings_runtime::PlayerSettingsState>()
+        .map(|s| {
+            let live = s.live_preview();
+            (
+                live.interface.show_care_dock,
+                f32::from(live.interface.hud_opacity_percent.clamp(25, 100)) / 100.0,
+                live.display.safe_area_percent.clamp(85, 100),
+                live.gameplay.contextual_hints,
+                live.accessibility.high_contrast_mode,
+            )
+        })
+        .unwrap_or((true, 1.0, 100, true, false));
+    let safe_bottom = BOTTOM + ((100.0 - f32::from(safe_area_pct)) * 0.5) * 0.01 * size.y;
+    for (mut node, mut visible, mut accessible, mut bg, mut border) in world
+        .query_filtered::<(
+            &mut Node,
+            &mut Visibility,
+            &mut AccessibilityNode,
+            &mut BackgroundColor,
+            &mut BorderColor,
+        ), With<DockRoot>>()
         .iter_mut(world)
     {
         let dock = dock_size(size);
@@ -1095,12 +1143,21 @@ pub(super) fn sync(world: &mut World) {
         node.width = Val::Px(dock.x);
         node.height = Val::Px(dock.y);
         node.left = Val::Px(((size.x - dock.x) / 2.0).max(0.0));
-        if debug {
+        node.bottom = Val::Px(safe_bottom);
+        let base_alpha = ink::GLASS.alpha();
+        bg.0 = ink::GLASS.with_alpha(base_alpha * hud_opacity);
+        *border = if high_contrast {
+            BorderColor::all(Color::WHITE)
+        } else {
+            ink::bevel(true)
+        };
+        let hidden = debug || !show_care_dock;
+        if hidden {
             accessible.set_hidden();
         } else {
             accessible.clear_hidden();
         }
-        *visible = if debug {
+        *visible = if hidden {
             Visibility::Hidden
         } else {
             Visibility::Inherited
@@ -1179,6 +1236,7 @@ pub(super) fn sync(world: &mut World) {
         .unwrap_or([false; 7]);
     #[cfg(not(feature = "gpu-runtime"))]
     let availability = [false; 7];
+    #[cfg_attr(not(feature = "gpu-runtime"), allow(unused_mut))]
     let mut evidence = world.resource::<State>().evidence;
     #[cfg(feature = "gpu-runtime")]
     if let Some(conversation) = world.get_resource::<ProductionConversationLineageUiState>() {
@@ -1222,10 +1280,11 @@ pub(super) fn sync(world: &mut World) {
     #[cfg(not(feature = "gpu-runtime"))]
     let unknown = false;
     let delta = world.get_resource::<Time>().map_or(0., |t| t.delta_secs());
-    let invite = world
-        .resource_mut::<State>()
-        .invitation
-        .visible(eligible, unknown, delta);
+    let invite = contextual_hints
+        && world
+            .resource_mut::<State>()
+            .invitation
+            .visible(eligible, unknown, delta);
     for (mut visible, mut node) in world
         .query_filtered::<(&mut Visibility, &mut AccessibilityNode), With<Invitation>>()
         .iter_mut(world)

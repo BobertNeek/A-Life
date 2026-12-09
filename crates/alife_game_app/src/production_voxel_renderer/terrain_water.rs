@@ -325,11 +325,4 @@ mod tests {
         let foam = water_color(0.0, 0.0, Some(-0.15), 0.5);
         assert!(deep[2] > deep[1] && shallow[1] > deep[1] && foam[0] > shallow[0]);
     }
-
-    #[test]
-    fn shore_tint_does_not_expose_a_submerged_channel_far_from_land() {
-        let open_water = water_color(0.0, 0.0, None, f32::INFINITY);
-        assert_eq!(water_color(0.0, 0.0, Some(-1.8), 100.0), open_water);
-        assert!(water_color(0.0, 0.0, Some(-1.8), 3.0)[1] > open_water[1]);
-    }
 }

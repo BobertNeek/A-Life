@@ -47,21 +47,33 @@ fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
                 let req: DaemonRequest = match serde_json::from_str(&line) {
                     Ok(r) => r,
                     Err(e) => {
-                        writeln!(stdout, "{}", serde_json::json!({"ok": false, "error": e.to_string()}))
-                            .map_err(|e| e.to_string())?;
+                        writeln!(
+                            stdout,
+                            "{}",
+                            serde_json::json!({"ok": false, "error": e.to_string()})
+                        )
+                        .map_err(|e| e.to_string())?;
                         stdout.flush().map_err(|e| e.to_string())?;
                         continue;
                     }
                 };
                 if req.op == "shutdown" {
-                    writeln!(stdout, "{}", serde_json::json!({"ok": true, "shutdown": true}))
-                        .map_err(|e| e.to_string())?;
+                    writeln!(
+                        stdout,
+                        "{}",
+                        serde_json::json!({"ok": true, "shutdown": true})
+                    )
+                    .map_err(|e| e.to_string())?;
                     stdout.flush().map_err(|e| e.to_string())?;
                     break;
                 }
                 if req.op != "run" {
-                    writeln!(stdout, "{}", serde_json::json!({"ok": false, "error": "unknown op"}))
-                        .map_err(|e| e.to_string())?;
+                    writeln!(
+                        stdout,
+                        "{}",
+                        serde_json::json!({"ok": false, "error": "unknown op"})
+                    )
+                    .map_err(|e| e.to_string())?;
                     stdout.flush().map_err(|e| e.to_string())?;
                     continue;
                 }
@@ -89,10 +101,7 @@ fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
                         )
                     } else {
                         alife_game_app::run_qualia_stage_with_backend(
-                            backend,
-                            &source,
-                            &output,
-                            &bytes,
+                            backend, &source, &output, &bytes,
                         )
                     }
                     .map_err(|e| e.to_string())
@@ -127,7 +136,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         [mode, source, output, request] if mode.as_os_str() == "--population" => {
             (true, source, output, request)
         }
-        _ => return Err("usage: qualia_v3_stage [--daemon | [--population] SOURCE OUTPUT STAGE.json]".into()),
+        _ => {
+            return Err(
+                "usage: qualia_v3_stage [--daemon | [--population] SOURCE OUTPUT STAGE.json]"
+                    .into(),
+            )
+        }
     };
     let mut bytes = Vec::new();
     File::open(request)?.take(262145).read_to_end(&mut bytes)?;

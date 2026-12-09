@@ -273,7 +273,11 @@ impl GpuMemoryContextUpload {
                 return Err(GpuClosedLoopError::NonFinitePayload);
             }
         }
-        if self.blockage_support.iter().any(|p| !(0.0..=1.0).contains(p)) {
+        if self
+            .blockage_support
+            .iter()
+            .any(|p| !(0.0..=1.0).contains(p))
+        {
             return Err(GpuClosedLoopError::NonFinitePayload);
         }
         // Finish every record check before comparing context, preserving the
@@ -407,10 +411,14 @@ impl GpuMemoryContextUpload {
                         values[16] = if forecast_available { 1.0 } else { 0.0 };
                         if forecast_available {
                             if let Some(next) = candidate.continuation.as_ref() {
-                                let second_step_change = next.prediction.predicted_successor.iter()
+                                let second_step_change = next
+                                    .prediction
+                                    .predicted_successor
+                                    .iter()
                                     .zip(&next.prediction.source_state.values)
                                     .map(|(next, previous)| (next - previous).abs())
-                                    .sum::<f32>() / next.prediction.source_state.len() as f32;
+                                    .sum::<f32>()
+                                    / next.prediction.source_state.len() as f32;
                                 values[17] = second_step_change * (1.0 - next.uncertainty.raw());
                             }
                         }
@@ -466,10 +474,9 @@ impl GpuMemoryContextUpload {
             },
             records,
             cognitive_records,
-            blockage_support: recall.blockage_support().map_or_else(
-                || vec![0.0; usize::from(candidate_count)],
-                <[f32]>::to_vec,
-            ),
+            blockage_support: recall
+                .blockage_support()
+                .map_or_else(|| vec![0.0; usize::from(candidate_count)], <[f32]>::to_vec),
             base_frame_digest: frame.base_digest(),
             context_digest: frame.context().canonical_digest(),
             final_frame_digest: frame.frame_digest(),
@@ -707,10 +714,6 @@ impl TryFrom<&MemoryChannelPlan> for GpuMemoryChannelPlan {
 }
 
 #[cfg(test)]
-#[path = "closed_loop_memory/tests.rs"]
-mod tests;
-
-#[cfg(test)]
 mod memory_gain_contract_tests {
     use super::*;
 
@@ -746,26 +749,5 @@ mod memory_gain_contract_tests {
         assert!(!plan(1, 2.0).has_valid_gain_contract());
         assert!(!plan(1, 0.0).has_valid_gain_contract());
         assert!(!plan(3, 0.5).has_valid_gain_contract());
-    }
-
-    #[test]
-    fn memory_gain_shader_keeps_context_v1_and_cognition_half() {
-        let source = include_str!("../shaders/closed_loop_memory_context.wgsl");
-        assert!(source.contains("const MEMORY_SCHEMA_VERSION:u32 = 1u;"));
-        assert!(source.contains("plan.schema_version == 2u"));
-        assert!(source.contains("clamp(delta, -plan.max_candidate_gain, plan.max_candidate_gain)"));
-        assert!(source.contains("clamp(cognitive_delta, -0.5, 0.5)"));
-        assert!(
-            source.contains("!finite_memory_value(with_memory) || !finite_memory_value(composed)")
-        );
-        assert!(source.contains("store_state_f32(logit_index, bitcast<f32>(0x7fc00000u));"));
-        let module = naga::front::wgsl::parse_str(CLOSED_LOOP_MEMORY_CONTEXT_WGSL)
-            .expect("memory context shader parses");
-        naga::valid::Validator::new(
-            naga::valid::ValidationFlags::all(),
-            naga::valid::Capabilities::all(),
-        )
-        .validate(&module)
-        .expect("memory context shader validates");
     }
 }

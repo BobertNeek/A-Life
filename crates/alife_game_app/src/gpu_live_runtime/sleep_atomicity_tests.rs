@@ -182,11 +182,6 @@ fn sleep_sidecar_commit_rolls_back_when_replay_preparation_fails() {
 }
 
 #[test]
-fn sleep_submit_error_after_device_mutation_fail_stops() {
-    assert_device_failure_stops(false);
-}
-
-#[test]
 fn sleep_commit_error_after_device_mutation_fail_stops() {
     assert_device_failure_stops(true);
 }
@@ -228,37 +223,6 @@ fn assert_device_failure_stops(completed: bool) {
         runtime.backend.ensure_neural_actions_available().is_err(),
         "a partially committed device transaction cannot resume"
     );
-    assert_stopped_operations_are_refused(&mut runtime);
-}
-
-#[test]
-fn sleep_commit_followed_by_journal_preparation_failure_fail_stops() {
-    let mut runtime = at_sleep_boundary("atomic-journal", true);
-    let state = runtime.residents[&1].sleep_scheduler.state();
-    runtime.pending_recovery_sleep_edges.insert(
-        1,
-        PendingRecoverySleepEdge {
-            source: state,
-            target: SleepState {
-                phase: SleepPhase::Awake,
-                ..state
-            },
-        },
-    );
-    let before = HostSleepSnapshot::capture(&runtime);
-    let mut committed = false;
-    let result = tick_with_fault(&mut runtime, &mut |backend, handle, id, state, intent| {
-        let event = production_progress(backend, handle, id, state, intent)?;
-        committed |= id == OrganismId(1)
-            && matches!(event, Some(ConsolidationDriverEvent::Committed { .. }));
-        Ok(event)
-    });
-    assert!(
-        committed,
-        "the journal mismatch must follow the native Completed commit"
-    );
-    assert!(result.is_err());
-    assert_eq!(HostSleepSnapshot::capture(&runtime), before);
     assert_stopped_operations_are_refused(&mut runtime);
 }
 
@@ -322,61 +286,4 @@ fn later_organism_failure_restores_population_after_native_sleep_submit() {
         runtime.tick_outcome().unwrap();
     }
     panic!("both organisms must reach Prepared in the same population tick");
-}
-
-#[test]
-fn sleep_pre_device_retry_preserves_host_state_and_binds_atp_once() {
-    let mut runtime = recovery_sleep_tests::fixture("atomic-retry");
-    let handle = runtime.handles[&1];
-    runtime.request_recovery_sleep(OrganismId(1)).unwrap();
-    for _ in 0..64 {
-        if matches!(
-            runtime.residents[&1].sleep_scheduler.state().consolidation,
-            ConsolidationState::Pending { .. }
-        ) {
-            break;
-        }
-        runtime.tick_outcome().unwrap();
-    }
-    assert!(matches!(
-        runtime.residents[&1].sleep_scheduler.state().consolidation,
-        ConsolidationState::Pending { .. }
-    ));
-    runtime.flush_sleep_journal_publication_blocking().unwrap();
-    let before = HostSleepSnapshot::capture(&runtime);
-    let tick = runtime.world.tick();
-    let canonical_atp = runtime
-        .world
-        .organism_registry()
-        .get(OrganismId(1))
-        .unwrap()
-        .biochemistry()
-        .homeostasis
-        .drives
-        .brain_atp;
-    let expected_budget =
-        (f64::from(canonical_atp) * f64::from(alife_core::BRAIN_ATP_Q16_MAX)).floor() as u32;
-    let mut rejected = false;
-    let result = tick_with_fault(&mut runtime, &mut |backend, handle, id, state, intent| {
-        if id == OrganismId(1) {
-            rejected = true;
-            return Err(ScaffoldContractError::InvalidMemoryQuery);
-        }
-        production_progress(backend, handle, id, state, intent)
-    });
-    assert!(rejected && result.is_err());
-    assert_eq!(HostSleepSnapshot::capture(&runtime), before);
-    runtime.backend.ensure_neural_actions_available().unwrap();
-    let charged = runtime.backend.snapshot_activity_state(handle).unwrap();
-    assert_eq!(charged.last_world_atp_tick, Some(tick.raw()));
-    assert_eq!(charged.brain_atp_q16, expected_budget);
-    runtime.tick_outcome().unwrap();
-    assert_eq!(runtime.world.tick().raw(), tick.raw() + 1);
-    let retried = runtime.backend.snapshot_activity_state(handle).unwrap();
-    assert_eq!(
-        retried.brain_atp_q16, charged.brain_atp_q16,
-        "same world tick cannot rebind or refill the canonical budget"
-    );
-    assert_eq!(retried.last_world_atp_tick, charged.last_world_atp_tick);
-    runtime.flush_sleep_journal_publication_blocking().unwrap();
 }

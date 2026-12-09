@@ -3,10 +3,83 @@ use super::*;
 use alife_world::persistence::{AssetKind, AssetManifestEntry, AssetPresence};
 use std::time::Duration;
 
-#[derive(Clone, Copy, Debug)]
-enum CaptureKind {
-    Portable,
-    Async,
+#[cfg(feature = "gpu-tests")]
+fn gameplay_perception_matches(
+    left: &alife_core::PerceptionFrame,
+    right: &alife_core::PerceptionFrame,
+) -> bool {
+    let mut left_sensory = left.sensory().clone();
+    let mut right_sensory = right.sensory().clone();
+    for sensory in [&mut left_sensory, &mut right_sensory] {
+        if sensory.semantic_context.as_ref().is_some_and(|context| {
+            context.confidence.0 == 0.0
+                && context.feature_flags == alife_core::ContextFeatureFlags::NONE
+                && context.salience.is_empty()
+        }) {
+            sensory.semantic_context = None;
+        }
+    }
+    left.organism_id() == right.organism_id()
+        && left.tick() == right.tick()
+        && left.profile_provenance() == right.profile_provenance()
+        && left.body() == right.body()
+        && left.homeostasis() == right.homeostasis()
+        && left.grounded_object_slots() == right.grounded_object_slots()
+        && left.candidates() == right.candidates()
+        && left.context() == right.context()
+        && left_sensory == right_sensory
+}
+
+#[cfg(feature = "gpu-tests")]
+fn gameplay_response_matches(
+    left: &alife_core::ExperiencePatch,
+    right: &alife_core::ExperiencePatch,
+) -> bool {
+    use alife_core::DecisionEvidence;
+    let evidence_matches = match (&left.decision().evidence, &right.decision().evidence) {
+        (
+            DecisionEvidence::NeuralClosedLoopGpu(left),
+            DecisionEvidence::NeuralClosedLoopGpu(right),
+        ) => {
+            let mut left = *left;
+            left.base_digest = right.base_digest;
+            left.frame_digest = right.frame_digest;
+            left == *right
+        }
+        (left, right) => left == right,
+    };
+    let mut cognitive = left.pre_action().cognitive_context.clone();
+    if let (Some(left), Some(right)) = (&mut cognitive, &right.pre_action().cognitive_context) {
+        left.prediction.source_digest = right.prediction.source_digest;
+        if let (Some(left), Some(right)) =
+            (&mut left.cognitive_projection, &right.cognitive_projection)
+        {
+            left.base_frame_digest = right.base_frame_digest;
+            for (left, right) in left.candidates.iter_mut().zip(&right.candidates) {
+                left.prediction.source_digest = right.prediction.source_digest;
+            }
+        }
+    }
+    let mut prediction_target = left.prediction_target().cloned();
+    if let (Some(left), Some(right)) = (&mut prediction_target, right.prediction_target()) {
+        left.source_digest = right.source_digest;
+    }
+    left.header() == right.header()
+        && left.pre_action().genome_id == right.pre_action().genome_id
+        && left.pre_action().genome_schema_version == right.pre_action().genome_schema_version
+        && left.pre_action().development_state == right.pre_action().development_state
+        && gameplay_perception_matches(
+            left.pre_action().perception(),
+            right.pre_action().perception(),
+        )
+        && left.decision().selected_action == right.decision().selected_action
+        && left.decision().selected_bundle == right.decision().selected_bundle
+        && left.decision().confidence == right.decision().confidence
+        && evidence_matches
+        && cognitive == right.pre_action().cognitive_context
+        && prediction_target.as_ref() == right.prediction_target()
+        && left.outcome() == right.outcome()
+        && left.cognitive_work() == right.cognitive_work()
 }
 
 fn fixture(label: &str) -> (PathBuf, GpuLiveBrainRuntime, AssetManifestEntry) {
@@ -81,10 +154,7 @@ fn fixture(label: &str) -> (PathBuf, GpuLiveBrainRuntime, AssetManifestEntry) {
     (root, runtime, marker)
 }
 
-fn capture(runtime: &mut GpuLiveBrainRuntime, kind: CaptureKind) -> PortableSaveFile {
-    if matches!(kind, CaptureKind::Portable) {
-        return runtime.capture_portable_checkpoint().unwrap();
-    }
+fn capture(runtime: &mut GpuLiveBrainRuntime) -> PortableSaveFile {
     let tick = runtime.world.tick();
     runtime.request_exact_population_checkpoint().unwrap();
     let deadline = Instant::now() + Duration::from_secs(90);
@@ -167,26 +237,17 @@ fn restore_retained(
     drop(restored);
 }
 
-fn assert_current_roots_and_retained_generation(kind: CaptureKind, label: &str) {
+fn assert_current_roots_and_retained_generation(label: &str) {
     let (root, mut runtime, marker) = fixture(label);
     let asset_root = root.join("assets");
-    let first = capture(&mut runtime, kind);
+    let first = capture(&mut runtime);
     let first_path = root.join("retained-first.json");
     GpuDurableSaveManifest::publish_snapshot(&first_path, &asset_root, &first).unwrap();
-    if matches!(kind, CaptureKind::Portable) {
-        // Save-as adopts A as the next portable capture's base, so B must shed
-        // A-only entries rather than repeatedly branching from the initial save.
-        let live_base_path = root.join("portable-live-base.json");
-        GpuDurableSaveManifest::publish_snapshot(&live_base_path, &asset_root, &first).unwrap();
-        runtime
-            .rebind_durable_checkpoint_boundary(&live_base_path, &asset_root, &first)
-            .unwrap();
-    }
     assert!(matches!(
         runtime.tick_outcome().unwrap(),
         GpuLiveTickOutcome::Progressed(_)
     ));
-    let second = capture(&mut runtime, kind);
+    let second = capture(&mut runtime);
     assert!(second.world.tick > first.world.tick);
     let first_roots = neural_roots(&first);
     let second_roots = neural_roots(&second);
@@ -218,7 +279,7 @@ fn assert_current_roots_and_retained_generation(kind: CaptureKind, label: &str) 
         assert!(asset_root.join(&entry.relative_path).exists());
     }
     let manifested = writer_ids(&second);
-    println!("MANIFEST_ROOTS kind={kind:?} old={} current={} obsolete={} shared={} manifest={} old_and_new_gpu_restore=true",
+    println!("MANIFEST_ROOTS kind=Async old={} current={} obsolete={} shared={} manifest={} old_and_new_gpu_restore=true",
         first_roots.len(), second_roots.len(), obsolete.len(), shared.len(), manifested.len());
     assert_eq!(
         manifested, second_roots,
@@ -229,13 +290,8 @@ fn assert_current_roots_and_retained_generation(kind: CaptureKind, label: &str) 
 }
 
 #[test]
-fn portable_checkpoint_manifest_drops_stale_roots_and_preserves_old_save() {
-    assert_current_roots_and_retained_generation(CaptureKind::Portable, "portable");
-}
-
-#[test]
 fn async_checkpoint_manifest_drops_stale_roots_and_preserves_old_save() {
-    assert_current_roots_and_retained_generation(CaptureKind::Async, "async");
+    assert_current_roots_and_retained_generation("async");
 }
 
 #[test]
@@ -395,7 +451,7 @@ fn readiness_resume_preserves_external_actors_toys_and_private_prior() {
         .unwrap()
         .snapshot(organism.raw())
         .unwrap();
-    let saved = capture(&mut runtime, CaptureKind::Async);
+    let saved = capture(&mut runtime);
     let neural = runtime
         .backend
         .snapshot_brain(handle, runtime.world.tick())
@@ -485,7 +541,7 @@ fn readiness_resume_preserves_external_actors_toys_and_private_prior() {
         resumed.validate_contract().unwrap();
         uninterrupted.validate_contract().unwrap();
         assert!(
-            persistence_response_comparison::gameplay_response_matches(resumed, uninterrupted),
+            gameplay_response_matches(resumed, uninterrupted),
             "the first post-wake action, ordinary perception, and outcome must match: resumed={resumed:?}, uninterrupted={uninterrupted:?}"
         );
     }

@@ -37,12 +37,4 @@ impl CadenceRows {
         let c = class(step);
         &self.ids[c][self.offsets[c][target]..self.offsets[c][target + 1]]
     }
-    #[cfg(test)]
-    pub(super) fn payload_bytes(&self) -> usize {
-        self.offsets
-            .iter()
-            .chain(&self.ids)
-            .map(|v| v.len() * size_of::<usize>())
-            .sum()
-    }
 }

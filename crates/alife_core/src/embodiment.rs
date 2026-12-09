@@ -285,7 +285,12 @@ impl EmbodimentState {
         if adapter_id == 0 || adapter_id == self.adapter_id {
             return Err(ScaffoldContractError::InvalidId);
         }
-        self.replace_calibration(source_tick, sensor_calibration, effector_controllability, body_schema)?;
+        self.replace_calibration(
+            source_tick,
+            sensor_calibration,
+            effector_controllability,
+            body_schema,
+        )?;
         self.adapter_id = adapter_id;
         Ok(())
     }

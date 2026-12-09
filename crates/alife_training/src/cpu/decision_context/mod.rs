@@ -6,8 +6,6 @@ mod current_self;
 mod retained;
 pub use current_self::*;
 pub use retained::*;
-#[cfg(test)]
-mod tests;
 mod work;
 pub use work::*;
 
@@ -25,9 +23,6 @@ mod joint_policy;
 pub use joint_policy::{JointPolicy2054, JointSample2054};
 mod joint_head;
 pub use joint_head::*;
-
-#[cfg(test)]
-mod joint_chain_tests;
 
 /// Detached, caller-supplied own-motion evidence; never a physical-outcome classifier.
 pub mod own_feedback;

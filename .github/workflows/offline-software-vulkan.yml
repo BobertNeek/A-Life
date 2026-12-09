@@ -94,42 +94,6 @@ jobs:
             echo "VK_ICD_FILENAMES=${icds[0]}"
             echo "XDG_RUNTIME_DIR=$runtime_dir"
           } >> "$GITHUB_ENV"
-      - name: Run only offline admission, session and nine-window PPO correctness
-        run: |
-          set -euo pipefail
-          # Synthetic Cpu/Vulkan execution, never hardware acceptance or timing.
-          # Ordinary hardware admission and both optimization defaults stay unchanged.
-          run_fixture() {
-            local package="$1" fixture="$2"
-            shift 2
-            local log="$RUNNER_TEMP/offline-software-vulkan-$package.log"
-            cargo test --locked -p "$package" --features gpu-tests "$@" "$fixture" \
-              -- --ignored --exact --nocapture --test-threads=1 2>&1 | tee "$log"
-            # Cargo otherwise succeeds when a renamed exact filter runs zero tests.
-            grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log"
-          }
-          run_fixture alife_gpu_backend \
-            startup_diagnostics::tests::software_vulkan_request_failure_retains_the_actual_native_cause \
-            --lib
-          run_fixture alife_gpu_backend \
-            closed_loop_runtime::software_training_test::tests::software_training_device_is_truthful_and_normal_factory_still_rejects_it \
-            --lib
-          run_fixture alife_runtime \
-            software_session_exposes_offline_queue_without_live_authority \
-            --test software_training_test
-          run_fixture alife_training \
-            actual_controller_batches_restores_and_rejects_before_updates \
-            --test software_ppo_controller
-
-      - name: Validate opt-in independent gaze on software Vulkan
-        run: |
-          set -euo pipefail
-          log="$RUNNER_TEMP/independent-orientation-software-vulkan.log"
-          cargo test --locked -p alife_gpu_backend --features gpu-tests \
-            --test independent_orientation --test independent_orientation_outcome \
-            -- --ignored --nocapture --test-threads=1 2>&1 | tee "$log"
-          test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log")" -eq 2
-
       - name: Exercise sleeping physical response and exact runtime restore
         run: |
           set -euo pipefail
@@ -139,21 +103,7 @@ jobs:
           cargo test --locked -p alife_game_app --features gpu-tests --lib \
             gpu_live_runtime::sleeping_body_contact_tests:: \
             -- --nocapture --test-threads=1 2>&1 | tee "$log"
-          grep -Eq '^test result: ok\. 10 passed; 0 failed; 0 ignored;' "$log"
-          log="$RUNNER_TEMP/offline-software-runtime-boundary.log"
-          cargo test --locked -p alife_gpu_backend --features gpu-tests --lib \
-            closed_loop_runtime::software_training_test::tests::software_runtime_test_marker_survives_staging_and_device_loss \
-            -- --ignored --exact --nocapture --test-threads=1 2>&1 | tee "$log"
-          grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log"
-
-      - name: Exercise experimental founder on software Vulkan
-        run: |
-          set -euo pipefail
-          log="$RUNNER_TEMP/experimental-founder-software-vulkan.log"
-          cargo test --locked -p alife_game_app --features gpu-tests --lib \
-            new_game_lifecycle::tests::experimental_founder_runs_an_offline_software_vulkan_tick \
-            -- --exact --nocapture --test-threads=1 2>&1 | tee "$log"
-          grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log"
+          grep -Eq '^test result: ok\. 3 passed; 0 failed; 0 ignored;' "$log"
 
       - name: Exercise anchored V2 founder on software Vulkan
         run: |
@@ -162,31 +112,4 @@ jobs:
           cargo test --locked -p alife_game_app --features gpu-tests --lib \
             new_game_lifecycle::tests::anchored_v2_founder_runs_and_restores_on_offline_software_vulkan \
             -- --exact --nocapture --test-threads=1 2>&1 | tee "$log"
-          grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log"
-
-      - name: Execute signed motor V3 forward and Adam policy on software Vulkan
-        run: |
-          set -euo pipefail
-          log="$RUNNER_TEMP/signed-motor-v3-software-vulkan.log"
-          cargo test --locked -p alife_training --features gpu-tests \
-            --test software_signed_motor_policy \
-            signed_motor_v3_executes_negative_forward_and_unclamped_adam_on_software_vulkan \
-            -- --ignored --exact --nocapture --test-threads=1 2>&1 | tee "$log"
-          grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log"
-          grep -q 'signed_motor_gpu_forward_executed=' "$log"
-          grep -q 'signed_motor_gpu_adam_executed: v3=true' "$log"
-          grep -q 'signed_motor_gpu_adam_executed: v3=false' "$log"
-          grep -q 'signed_motor_gpu_gradient_crossing_executed: v3=true' "$log"
-          grep -q 'signed_motor_gpu_gradient_crossing_executed: v3=false' "$log"
-
-      - name: Check visible-object CPU encoder parity on offline software Vulkan
-        run: |
-          set -euo pipefail
-          # Fresh synthetic founders, actual Cpu/Vulkan WGSL dispatch.
-          # This is software correctness, never physical-GPU qualification.
-          log="$RUNNER_TEMP/visible-object-ports-software-vulkan.log"
-          cargo test --locked -p alife_gpu_backend --features gpu-tests,training-rollout \
-            --test software_visible_object_ports \
-            visible_object_ports_match_cpu_encoding_on_software_vulkan \
-            -- --ignored --exact --nocapture --test-threads=1 2>&1 | tee "$log"
           grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log"

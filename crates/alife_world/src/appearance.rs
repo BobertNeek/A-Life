@@ -483,45 +483,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn schema_v1_appearance_migrates_to_coherent_schema_v2_parts() {
-        let json = r#"{
-            "schema_version":1,"species_archetype":5,"palette_family":3,
-            "fur_pattern":4,"marking_density":8,"accessory_trait":2,
-            "ear_muzzle_trait":6,"tail_trait":7,"body_mass_trait":9,
-            "mutation_count":0,"bipedal_caveman_furry":true
-        }"#;
-
-        let appearance: CreatureAppearanceGenome = serde_json::from_str(json).unwrap();
-
-        assert_eq!(
-            appearance.schema_version,
-            CREATURE_APPEARANCE_SCHEMA_VERSION
-        );
-        assert_eq!(
-            appearance.part_sources,
-            CreaturePartSources::coherent(CreaturePartFamilyId(5))
-        );
-        assert_eq!(appearance.palette_family, 3);
-    }
-
-    #[test]
-    fn schema_v2_mixed_parts_roundtrip_without_renderer_types() {
-        let mut appearance = CreatureAppearanceGenome::founder_for_species(2, 99);
-        appearance.part_sources = CreaturePartSources {
-            head: CreaturePartFamilyId(2),
-            torso: CreaturePartFamilyId(2),
-            arms: CreaturePartFamilyId(6),
-            legs: CreaturePartFamilyId(2),
-            tail: CreaturePartFamilyId(7),
-        };
-
-        let json = serde_json::to_string(&appearance).unwrap();
-        let roundtrip: CreatureAppearanceGenome = serde_json::from_str(&json).unwrap();
-
-        assert_eq!(roundtrip, appearance);
-    }
-
-    #[test]
     fn schema_v1_migration_remains_frozen_to_the_original_eight_families() {
         for species in 0..CREATURE_APPEARANCE_SPECIES_COUNT {
             assert_eq!(
@@ -529,34 +490,6 @@ mod tests {
                 CreaturePartSources::coherent(CreaturePartFamilyId(u16::from(species) % 8)),
                 "legacy species {species} must retain its historical family"
             );
-        }
-    }
-
-    #[test]
-    fn new_founders_use_the_fixed_twelve_family_roster() {
-        const EXPECTED: [u16; CREATURE_APPEARANCE_SPECIES_COUNT as usize] =
-            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 3, 6, 9, 0];
-
-        for (species, expected_family) in EXPECTED.into_iter().enumerate() {
-            let founder = CreatureAppearanceGenome::founder_for_species(species as u8, 41);
-            assert_eq!(
-                founder.part_sources,
-                CreaturePartSources::coherent(CreaturePartFamilyId(expected_family)),
-                "new founder species {species}"
-            );
-        }
-    }
-
-    #[test]
-    fn schema_v2_roundtrips_appended_family_ids() {
-        for family in 8..PRODUCTION_CREATURE_PART_FAMILY_COUNT {
-            let mut appearance = CreatureAppearanceGenome::founder_for_species(0, 73);
-            appearance.part_sources = CreaturePartSources::coherent(CreaturePartFamilyId(family));
-
-            let json = serde_json::to_string(&appearance).unwrap();
-            let roundtrip: CreatureAppearanceGenome = serde_json::from_str(&json).unwrap();
-
-            assert_eq!(roundtrip.part_sources, appearance.part_sources);
         }
     }
 

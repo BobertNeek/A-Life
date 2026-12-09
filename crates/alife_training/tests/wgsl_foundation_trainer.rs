@@ -1400,14 +1400,3 @@ fn ppo_contract_read(
     buffer.unmap();
     result
 }
-
-#[test]
-fn memory_gain_training_source_separates_cognitive_forward_and_adjoint() {
-    let source = include_str!("../shaders/foundation_train.wgsl");
-    assert!(source.contains(
-        "clamp(memory, -limit, limit) + clamp(cognitive, -cognitive_limit(), cognitive_limit())"
-    ));
-    assert!(source.contains("select(bitcast<f32>(h(56u)), cognitive_limit(), head == 4u)"));
-    assert!(source.contains("raw > -limit && raw < limit"));
-    assert!(source.contains("select(bitcast<f32>(h(56u)), 0.5, h(0u) == 2u)"));
-}

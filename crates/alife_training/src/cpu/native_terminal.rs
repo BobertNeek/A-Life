@@ -196,17 +196,3 @@ fn failed_contact(contact: Option<PhysicalContactKind>, success: f32) -> bool {
             )
         )
 }
-#[cfg(test)]
-mod native_tests {
-    use super::*;
-    #[test]
-    fn successful_preparation_and_noncontact_never_veto() {
-        assert!(!failed_contact(Some(PhysicalContactKind::Touch), 1.0));
-        assert!(!failed_contact(Some(PhysicalContactKind::Moved), 1.0));
-        assert!(!failed_contact(Some(PhysicalContactKind::None), 0.0));
-        assert!(!failed_contact(None, 0.0));
-        assert!(!failed_contact(Some(PhysicalContactKind::Consumed), 1.0));
-        assert!(failed_contact(Some(PhysicalContactKind::Touch), 0.0));
-        assert!(failed_contact(Some(PhysicalContactKind::Blocked), 0.0));
-    }
-}

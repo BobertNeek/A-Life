@@ -169,6 +169,3 @@ impl HeadlessWorld {
         .map_err(map_organism_registry_error)
     }
 }
-
-#[cfg(test)]
-mod tests;

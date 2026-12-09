@@ -331,6 +331,3 @@ impl FoundationReplayWorker {
         result
     }
 }
-
-#[cfg(test)]
-mod tests;

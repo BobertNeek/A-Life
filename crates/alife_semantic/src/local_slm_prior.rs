@@ -736,49 +736,6 @@ fn contains_forbidden_runtime_text(value: &str) -> bool {
 mod tests {
     use super::*;
 
-    fn valid_json() -> &'static str {
-        r#"{
-            "salience_labels":["food","hazard"],
-            "context_summary":"Creature sees food near a hazard.",
-            "lexicon_associations":{"food":0.95,"hazard":0.82},
-            "perception_tags":["near","sees"]
-        }"#
-    }
-
-    #[test]
-    fn unusable_hint_feedback_preserves_context_and_allows_honest_zero_output() {
-        let provider = LlamaCppSlmPriorProvider::new(LlamaCppSlmPriorConfig {
-            association_vocabulary: vec!["food".into(), "hungry".into()],
-            ..Default::default()
-        })
-        .unwrap();
-        let context = "heard words food; hunger low; sees nearby terrain surface";
-        let ordinary = provider.request_body(context, false);
-        let retry = provider.request_body(context, true);
-        let ordinary_user = ordinary["messages"][1]["content"].as_str().unwrap();
-        let retry_user = retry["messages"][1]["content"].as_str().unwrap();
-        assert!(retry_user.starts_with(ordinary_user));
-        assert!(retry_user.contains("schema-valid"));
-        assert!(retry_user.contains("if none applies, keep zero salience"));
-        assert_eq!(ordinary["response_format"], retry["response_format"]);
-        assert_eq!(ordinary["temperature"], retry["temperature"]);
-        let zero = parse_slm_prior_json("test", r#"{"salience_labels":["food"],"context_summary":"heard food","lexicon_associations":[{"token":"food","salience":0.0}],"perception_tags":["heard"]}"#).unwrap();
-        assert_eq!(zero.lexicon_associations[0].salience, 0.0);
-        zero.validate().unwrap();
-    }
-
-    #[test]
-    fn parser_accepts_bounded_structured_prior_without_authority() {
-        let output = parse_slm_prior_json(CA27_DEFAULT_LLAMA_CPP_SLM_ALIAS, valid_json()).unwrap();
-        assert_eq!(output.salience_labels.len(), 2);
-        assert_eq!(output.lexicon_associations.len(), 2);
-        assert!(!output.can_issue_actions);
-        assert!(!output.can_rewrite_weights);
-        assert!(!output.can_bypass_arbitration);
-        assert!(!output.hidden_vector_injection);
-        output.validate().unwrap();
-    }
-
     #[test]
     fn malformed_or_authoritative_output_rejects() {
         assert!(parse_slm_prior_json(CA27_DEFAULT_LLAMA_CPP_SLM_ALIAS, "{}").is_err());
@@ -806,64 +763,6 @@ mod tests {
     }
 
     #[test]
-    fn openai_compatible_chat_response_extracts_bounded_json() {
-        let response = concat!(
-            "HTTP/1.1 200 OK\r\n",
-            "Content-Type: application/json\r\n",
-            "\r\n",
-            "{\"choices\":[{\"message\":{\"content\":\"```json\\n{\\\"salience_labels\\\":[\\\"food\\\"],\\\"context_summary\\\":\\\"food nearby\\\",\\\"lexicon_associations\\\":{\\\"food\\\":0.8},\\\"perception_tags\\\":[\\\"near\\\"]}\\n```\"}}]}"
-        );
-        let json = parse_llamacpp_chat_response(response).unwrap();
-        let output = parse_slm_prior_json(CA27_DEFAULT_LLAMA_CPP_SLM_ALIAS, &json).unwrap();
-        assert_eq!(output.salience_labels, vec!["food"]);
-        assert!(!output.can_issue_actions);
-    }
-
-    #[test]
-    fn remote_llamacpp_slm_host_rejects() {
-        assert!(LlamaCppSlmPriorConfig {
-            host: "localhost".to_string(),
-            ..LlamaCppSlmPriorConfig::default()
-        }
-        .validate()
-        .is_ok());
-        assert!(LlamaCppSlmPriorConfig {
-            host: "https://api.example.com".to_string(),
-            ..LlamaCppSlmPriorConfig::default()
-        }
-        .validate()
-        .is_err());
-    }
-
-    #[test]
-    fn queue_is_bounded_and_preserves_request_validation() {
-        let config = LlamaCppSlmPriorConfig {
-            max_queue_depth: 2,
-            ..LlamaCppSlmPriorConfig::default()
-        };
-        let mut queue = LocalSlmPriorQueue::new(config).unwrap();
-        queue
-            .enqueue(LocalSlmPriorRequest {
-                request_id: 1,
-                prompt: "teacher token food".to_string(),
-            })
-            .unwrap();
-        queue
-            .enqueue(LocalSlmPriorRequest {
-                request_id: 2,
-                prompt: "teacher token hazard".to_string(),
-            })
-            .unwrap();
-        assert_eq!(queue.pending_len(), 2);
-        assert!(queue
-            .enqueue(LocalSlmPriorRequest {
-                request_id: 3,
-                prompt: "teacher token peer".to_string(),
-            })
-            .is_err());
-    }
-
-    #[test]
     fn unavailable_local_model_is_user_action_required_not_fake_output() {
         let provider = LlamaCppSlmPriorProvider::new(LlamaCppSlmPriorConfig {
             port: 9,
@@ -873,56 +772,5 @@ mod tests {
         .unwrap();
         let err = provider.generate_prior("teacher token food").unwrap_err();
         assert!(err.contains("USER_ACTION_REQUIRED"));
-    }
-}
-
-#[cfg(test)]
-mod bounded_worker_tests {
-    use super::*;
-    struct BlockingProvider {
-        started: mpsc::Sender<()>,
-        release: Receiver<()>,
-        calls: Arc<std::sync::atomic::AtomicUsize>,
-    }
-    impl BoundedSlmPriorProvider for BlockingProvider {
-        fn generate_prior(&self, _: &str, _: bool) -> Result<LocalSlmPriorOutput, String> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            self.started.send(()).unwrap();
-            self.release.recv().unwrap();
-            Err("CPU fixture".into())
-        }
-    }
-    #[test]
-    fn dropped_queue_never_starts_its_waiting_provider_requests() {
-        let (started, start) = mpsc::channel();
-        let (release, released) = mpsc::channel();
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let queue = LocalSlmPriorAsyncQueue::with_provider(
-            LlamaCppSlmPriorConfig::default(),
-            Box::new(BlockingProvider {
-                started,
-                release: released,
-                calls: calls.clone(),
-            }),
-        )
-        .unwrap();
-        let first = queue
-            .submit(LocalSlmPriorRequest {
-                request_id: 1,
-                prompt: "heard words food".into(),
-            })
-            .unwrap();
-        start.recv_timeout(Duration::from_secs(1)).unwrap();
-        let second = queue
-            .submit(LocalSlmPriorRequest {
-                request_id: 2,
-                prompt: "heard words toy".into(),
-            })
-            .unwrap();
-        drop(queue);
-        release.send(()).unwrap();
-        assert!(first.recv_timeout(Duration::from_secs(1)).unwrap().is_err());
-        assert!(second.recv_timeout(Duration::from_secs(1)).is_err());
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }

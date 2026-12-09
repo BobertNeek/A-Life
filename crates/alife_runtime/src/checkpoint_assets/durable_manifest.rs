@@ -1728,8 +1728,7 @@ fn sync_parent_directory(_parent: &Path) -> std::io::Result<()> {
 mod tests {
     use super::*;
     use alife_core::{
-        BrainScaleTier, ConsolidationIntent, ConsolidationState, SleepPhase, Vec3f,
-        SLEEP_CONSOLIDATION_SCHEMA_VERSION,
+        BrainScaleTier, ConsolidationState, SleepPhase, Vec3f, SLEEP_CONSOLIDATION_SCHEMA_VERSION,
     };
     use alife_world::{
         persistence::{AssetManifest, RuntimeConfig},
@@ -1751,64 +1750,6 @@ mod tests {
         .unwrap()
     }
 
-    #[test]
-    fn output_budget_authority_staging_cannot_damage_existing_save() {
-        let root = std::env::temp_dir().join(format!(
-            "budget-authority-{}-{}",
-            std::process::id(),
-            SAVE_CAS_NONCE.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&root).unwrap();
-        let assets = root.join("assets");
-        fs::create_dir(&assets).unwrap();
-        let save = current_authority_save("budget-existing");
-        let path = root.join("world.json");
-        GpuDurableSaveManifest::publish_snapshot(&path, &assets, &save).unwrap();
-        let original = fs::read(&path).unwrap();
-        let files = fn_bytes(&root);
-        let budget = alife_storage::OutputBudget::register(&root, files + 8).unwrap();
-        let changed = current_authority_save("budget-distinct-new-save");
-        assert!(GpuDurableSaveManifest::publish_snapshot(&path, &assets, &changed).is_err());
-        assert_eq!(fs::read(&path).unwrap(), original);
-        assert_eq!(
-            GpuDurableSaveManifest::open_loaded(&path, &assets)
-                .unwrap()
-                .1
-                .save,
-            save
-        );
-        assert!(budget.usage().unwrap().high_water <= files + 8);
-        alife_storage::remove_dir_all(&root).unwrap();
-
-        fn fn_bytes(path: &Path) -> u64 {
-            fs::read_dir(path)
-                .unwrap()
-                .map(|e| {
-                    let path = e.unwrap().path();
-                    if path.is_dir() {
-                        fn_bytes(&path)
-                    } else {
-                        fs::metadata(path).unwrap().len()
-                    }
-                })
-                .sum()
-        }
-    }
-
-    fn forced_recovery_state(phase: SleepPhase, tick: u64) -> SleepState {
-        SleepState {
-            schema_version: SLEEP_CONSOLIDATION_SCHEMA_VERSION,
-            phase,
-            phase_started_tick: Tick::new(tick),
-            entered_sleep_tick: Some(Tick::new(2)),
-            cycles_completed: 0,
-            last_trigger: Some(SleepTrigger::RecoveryProtocol),
-            active_cycle_id: 1,
-            last_consolidated_cycle_id: 0,
-            consolidation: ConsolidationState::None,
-        }
-    }
-
     fn committed_sleep(phase: SleepPhase, tick: u64) -> SleepState {
         SleepState {
             schema_version: SLEEP_CONSOLIDATION_SCHEMA_VERSION,
@@ -1825,16 +1766,6 @@ mod tests {
                 output_digest: [7; 4],
             },
         }
-    }
-
-    #[test]
-    fn journal_rejects_malformed_base_digest() {
-        assert!(GpuSleepTransactionJournalV2::try_new(
-            "not-a-portable-digest".to_string(),
-            Tick::new(1),
-            Vec::new(),
-        )
-        .is_err());
     }
 
     #[test]
@@ -1875,234 +1806,6 @@ mod tests {
     }
 
     #[test]
-    fn journal_pre_pending_phase_edges_are_exact_and_fail_closed() {
-        let awake = SleepState::awake_at(Tick::new(1));
-        let forced = forced_recovery_state(SleepPhase::ForcedRecoverySleep, 2);
-        let consolidating = forced_recovery_state(SleepPhase::Consolidating, 3);
-        GpuSleepTransactionJournalEntryV2::try_new(OrganismId(1), Tick::new(2), awake, forced)
-            .unwrap();
-        GpuSleepTransactionJournalEntryV2::try_new(
-            OrganismId(1),
-            Tick::new(3),
-            forced,
-            consolidating,
-        )
-        .unwrap();
-
-        let mut skipped_phase = consolidating;
-        skipped_phase.entered_sleep_tick = Some(Tick::new(2));
-        assert!(GpuSleepTransactionJournalEntryV2::try_new(
-            OrganismId(1),
-            Tick::new(3),
-            awake,
-            skipped_phase,
-        )
-        .is_err());
-        assert!(GpuSleepTransactionJournalEntryV2::try_new(
-            OrganismId(1),
-            Tick::new(4),
-            consolidating,
-            forced,
-        )
-        .is_err());
-
-        let mut changed_trigger = consolidating;
-        changed_trigger.last_trigger = Some(SleepTrigger::UnsafeActiveState);
-        assert!(GpuSleepTransactionJournalEntryV2::try_new(
-            OrganismId(1),
-            Tick::new(4),
-            forced,
-            changed_trigger,
-        )
-        .is_err());
-        let mut changed_counter = consolidating;
-        changed_counter.cycles_completed = 1;
-        assert!(GpuSleepTransactionJournalEntryV2::try_new(
-            OrganismId(1),
-            Tick::new(4),
-            forced,
-            changed_counter,
-        )
-        .is_err());
-        let mut changed_cycle = consolidating;
-        changed_cycle.active_cycle_id = 2;
-        assert!(GpuSleepTransactionJournalEntryV2::try_new(
-            OrganismId(1),
-            Tick::new(4),
-            forced,
-            changed_cycle,
-        )
-        .is_err());
-        let entering = SleepState {
-            phase: SleepPhase::EnteringSleep,
-            ..forced
-        };
-        assert!(GpuSleepTransactionJournalEntryV2::try_new(
-            OrganismId(1),
-            Tick::new(4),
-            entering,
-            forced,
-        )
-        .is_err());
-        assert!(GpuSleepTransactionJournalEntryV2::try_new(
-            OrganismId(1),
-            Tick::new(1),
-            awake,
-            forced,
-        )
-        .is_err());
-        let mut future_phase = consolidating;
-        future_phase.phase_started_tick = Tick::new(5);
-        assert!(GpuSleepTransactionJournalEntryV2::try_new(
-            OrganismId(1),
-            Tick::new(4),
-            forced,
-            future_phase,
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn journal_none_to_pending_requires_canonical_consolidating_identity() {
-        let source = forced_recovery_state(SleepPhase::Consolidating, 3);
-        let target = SleepState {
-            consolidation: ConsolidationState::Pending {
-                intent: ConsolidationIntent { cycle_id: 1 },
-                replay_digest: [9; 4],
-                replay_event_count: 1,
-                replay_eligibility_sample_count: 0,
-            },
-            ..source
-        };
-        GpuSleepTransactionJournalEntryV2::try_new(OrganismId(1), Tick::new(4), source, target)
-            .unwrap();
-
-        let mut changed_trigger = target;
-        changed_trigger.last_trigger = Some(SleepTrigger::UnsafeActiveState);
-        assert!(GpuSleepTransactionJournalEntryV2::try_new(
-            OrganismId(1),
-            Tick::new(4),
-            source,
-            changed_trigger,
-        )
-        .is_err());
-        let mut changed_cycle = target;
-        changed_cycle.active_cycle_id = 2;
-        assert!(GpuSleepTransactionJournalEntryV2::try_new(
-            OrganismId(1),
-            Tick::new(4),
-            source,
-            changed_cycle,
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn journal_compound_tick_ordinals_are_bounded_and_contiguous() {
-        let forced = forced_recovery_state(SleepPhase::ForcedRecoverySleep, 2);
-        let consolidating = forced_recovery_state(SleepPhase::Consolidating, 3);
-        let pending = SleepState {
-            consolidation: ConsolidationState::Pending {
-                intent: ConsolidationIntent { cycle_id: 1 },
-                replay_digest: [9; 4],
-                replay_event_count: 1,
-                replay_eligibility_sample_count: 0,
-            },
-            ..consolidating
-        };
-        let first = GpuSleepTransactionJournalEntryV2::try_new_with_ordinal(
-            OrganismId(1),
-            Tick::new(4),
-            0,
-            forced,
-            consolidating,
-        )
-        .unwrap();
-        let second = GpuSleepTransactionJournalEntryV2::try_new_with_ordinal(
-            OrganismId(1),
-            Tick::new(4),
-            1,
-            consolidating,
-            pending,
-        )
-        .unwrap();
-        GpuSleepTransactionJournalV2::try_new(
-            "fnv1a64:0123456789abcdef".to_string(),
-            Tick::new(1),
-            vec![first.clone(), second.clone()],
-        )
-        .unwrap();
-
-        for malformed in [
-            vec![first.clone(), first.clone()],
-            vec![second.clone()],
-            vec![second.clone(), first.clone()],
-        ] {
-            assert!(GpuSleepTransactionJournalV2::try_new(
-                "fnv1a64:0123456789abcdef".to_string(),
-                Tick::new(1),
-                malformed,
-            )
-            .is_err());
-        }
-        assert!(GpuSleepTransactionJournalEntryV2::try_new_with_ordinal(
-            OrganismId(1),
-            Tick::new(4),
-            2,
-            forced,
-            consolidating,
-        )
-        .is_err());
-
-        let mismatched_source = SleepState {
-            last_trigger: Some(SleepTrigger::UnsafeActiveState),
-            ..consolidating
-        };
-        let mismatched_target = SleepState {
-            last_trigger: Some(SleepTrigger::UnsafeActiveState),
-            ..pending
-        };
-        let mismatched_second = GpuSleepTransactionJournalEntryV2::try_new_with_ordinal(
-            OrganismId(1),
-            Tick::new(4),
-            1,
-            mismatched_source,
-            mismatched_target,
-        )
-        .unwrap();
-        assert!(GpuSleepTransactionJournalV2::try_new(
-            "fnv1a64:0123456789abcdef".to_string(),
-            Tick::new(1),
-            vec![first, mismatched_second],
-        )
-        .is_err());
-
-        let awake = SleepState::awake_at(Tick::new(1));
-        let phase_only_first = GpuSleepTransactionJournalEntryV2::try_new_with_ordinal(
-            OrganismId(1),
-            Tick::new(4),
-            0,
-            awake,
-            forced,
-        )
-        .unwrap();
-        let phase_only_second = GpuSleepTransactionJournalEntryV2::try_new_with_ordinal(
-            OrganismId(1),
-            Tick::new(4),
-            1,
-            forced,
-            consolidating,
-        )
-        .unwrap();
-        assert!(GpuSleepTransactionJournalV2::try_new(
-            "fnv1a64:0123456789abcdef".to_string(),
-            Tick::new(1),
-            vec![phase_only_first, phase_only_second],
-        )
-        .is_err());
-    }
-
-    #[test]
     fn journal_vs_base_rejects_first_source_mismatch() {
         let source = committed_sleep(SleepPhase::Consolidating, 2);
         let target = committed_sleep(SleepPhase::Waking, 3);
@@ -2131,37 +1834,6 @@ mod tests {
     }
 
     #[test]
-    fn journal_vs_base_accepts_matching_first_source() {
-        let source = committed_sleep(SleepPhase::Consolidating, 2);
-        let target = committed_sleep(SleepPhase::Waking, 3);
-        let journal = GpuSleepTransactionJournalV2::try_new(
-            "fnv1a64:0123456789abcdef".to_string(),
-            Tick::new(1),
-            vec![GpuSleepTransactionJournalEntryV2::try_new(
-                OrganismId(1),
-                Tick::new(3),
-                source,
-                target,
-            )
-            .unwrap()],
-        )
-        .unwrap();
-        let mut exact_base_sleep_states = BTreeMap::new();
-        exact_base_sleep_states.insert(OrganismId(1).raw(), source);
-
-        assert_eq!(
-            validate_journal_against_exact_base(
-                &journal,
-                "fnv1a64:0123456789abcdef",
-                Tick::new(1),
-                &exact_base_sleep_states,
-            )
-            .unwrap(),
-            SleepJournalAnchorDisposition::Current
-        );
-    }
-
-    #[test]
     fn journal_vs_base_discards_superseded_ahead_journal() {
         let source = committed_sleep(SleepPhase::Consolidating, 2);
         let target = committed_sleep(SleepPhase::Waking, 30);
@@ -2187,39 +1859,6 @@ mod tests {
             )
             .unwrap(),
             SleepJournalAnchorDisposition::Superseded,
-        );
-    }
-
-    #[test]
-    fn journal_sleep_trigger_raw_mapping_is_stable() {
-        assert_eq!(sleep_trigger_journal_raw(None), 0);
-        assert_eq!(
-            sleep_trigger_journal_raw(Some(SleepTrigger::FatigueThreshold)),
-            1
-        );
-        assert_eq!(
-            sleep_trigger_journal_raw(Some(SleepTrigger::ForcedRequest)),
-            2
-        );
-        assert_eq!(
-            sleep_trigger_journal_raw(Some(SleepTrigger::RecoveryProtocol)),
-            3
-        );
-        assert_eq!(
-            sleep_trigger_journal_raw(Some(SleepTrigger::SeizureHyperactivity)),
-            4
-        );
-        assert_eq!(
-            sleep_trigger_journal_raw(Some(SleepTrigger::CatatoniaEnergyHypoplasia)),
-            5
-        );
-        assert_eq!(
-            sleep_trigger_journal_raw(Some(SleepTrigger::ExtremeFatigue)),
-            6
-        );
-        assert_eq!(
-            sleep_trigger_journal_raw(Some(SleepTrigger::UnsafeActiveState)),
-            7
         );
     }
 

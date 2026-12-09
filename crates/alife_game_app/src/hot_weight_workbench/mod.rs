@@ -31,10 +31,6 @@ pub use patch::{
     ExportCheckpointArgs, ExportCheckpointResult, ExportRecipeResult, HotWeightRecipeV1,
     PatchWeightsArgs, PatchWeightsResult,
 };
-pub use vnext_ppo::{
-    PpoCollectArgs, PpoCollectResult, PpoInitArgs, PpoInitResult, PpoRollbackResult, PpoUpdateArgs,
-    PpoUpdateResult,
-};
 pub use protocol::{run_daemon, run_daemon_with_io};
 pub use scenario::{
     MarginMask, MovePropSpec, NavigationTaskSpec, RoomEvaluationOutcome, RoomScenarioSpec,
@@ -49,6 +45,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc,
+};
+pub use vnext_ppo::{
+    PpoCollectArgs, PpoCollectResult, PpoInitArgs, PpoInitResult, PpoRollbackResult, PpoUpdateArgs,
+    PpoUpdateResult,
 };
 
 const MAX_ROOMS: usize = 64;
@@ -1170,9 +1170,7 @@ impl HotWeightWorkbench {
             ));
         }
         if args.candidates.is_empty() || args.candidates.len() > 256 {
-            return Err(Error::request(
-                "population must contain 1..=256 candidates",
-            ));
+            return Err(Error::request("population must contain 1..=256 candidates"));
         }
         let session = self.session_mut()?;
         let cut = session
@@ -1270,9 +1268,10 @@ impl HotWeightWorkbench {
             let needed_slots = validated_candidates.len().min(cands_per_wave) * r_count;
 
             // Ensure a reusable pinned pool of >= needed_slots exact base_cut clones.
-            let need_repin = session.pinned.as_ref().is_none_or(|pin| {
-                !pin.exact_source_slots || pin.handles.len() < needed_slots
-            });
+            let need_repin = session
+                .pinned
+                .as_ref()
+                .is_none_or(|pin| !pin.exact_source_slots || pin.handles.len() < needed_slots);
             if need_repin {
                 session.unpin()?;
                 let pool_slots = slots.max(needed_slots);
@@ -1282,7 +1281,8 @@ impl HotWeightWorkbench {
                     let mut handles = Vec::with_capacity(pool_slots);
                     let admit_res = (|| {
                         for _ in 0..pool_slots {
-                            handles.push(backend.restore_workbench_clone_from_typed_cut(&base_cut)?);
+                            handles
+                                .push(backend.restore_workbench_clone_from_typed_cut(&base_cut)?);
                         }
                         if transition.is_some()
                             || base_policy.branches != current.branches
@@ -1384,11 +1384,7 @@ impl HotWeightWorkbench {
                     backend.install_workbench_per_group_vnext_policies(&groups)?;
                     pin.policy_uniform = false;
 
-                    let cut_rooms = &session
-                        .cuts
-                        .get(&args.cut_id)
-                        .expect("cut validated")
-                        .rooms;
+                    let cut_rooms = &session.cuts.get(&args.cut_id).expect("cut validated").rooms;
                     let mut wave_runs = Vec::with_capacity(n_active);
                     for _ in 0..k {
                         for room in cut_rooms {

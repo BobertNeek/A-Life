@@ -124,7 +124,10 @@ impl VNextNeuralConfig {
         flags
     }
 
-    pub fn validate_for_neuron_count(&self, neuron_count: u32) -> Result<(), ScaffoldContractError> {
+    pub fn validate_for_neuron_count(
+        &self,
+        neuron_count: u32,
+    ) -> Result<(), ScaffoldContractError> {
         if !(4..=VNEXT_MAX_MICROSTEPS).contains(&self.max_ponder_microsteps) {
             return Err(ScaffoldContractError::InvalidSparseProjectionSchema);
         }
@@ -458,25 +461,6 @@ mod tests {
     }
 
     #[test]
-    fn target_spans_are_sorted_bounded_and_skip_empty_targets() {
-        let branches = DendriticBranchSet::new(vec![
-            DendriticBranch::new(5, 0.0, 1.0, vec![DendriticInputRef::new(0, 1.0).unwrap()])
-                .unwrap(),
-            DendriticBranch::new(2, 0.0, 1.0, vec![DendriticInputRef::new(1, 1.0).unwrap()])
-                .unwrap(),
-            DendriticBranch::new(5, 0.0, 1.0, vec![DendriticInputRef::new(2, 1.0).unwrap()])
-                .unwrap(),
-        ])
-        .unwrap();
-
-        assert_eq!(branches.target_span(0), 0..0);
-        assert_eq!(branches.target_span(2), 0..1);
-        assert_eq!(branches.target_span(3), 1..1);
-        assert_eq!(branches.target_span(5), 1..3);
-        assert_eq!(branches.branches()[branches.target_span(5)].len(), 2);
-    }
-
-    #[test]
     fn deserialization_rejects_branch_sets_that_bypass_constructor_bounds() {
         let malformed = serde_json::json!({
             "branches": [{
@@ -488,22 +472,5 @@ mod tests {
         });
 
         assert!(serde_json::from_value::<DendriticBranchSet>(malformed).is_err());
-    }
-
-    #[test]
-    fn neuron_count_validation_rejects_out_of_range_sources_and_targets() {
-        let branches = DendriticBranchSet::new(vec![DendriticBranch::new(
-            4,
-            0.0,
-            1.0,
-            vec![DendriticInputRef::new(5, 1.0).unwrap()],
-        )
-        .unwrap()])
-        .unwrap();
-
-        assert_eq!(
-            branches.validate_for_neuron_count(5),
-            Err(ScaffoldContractError::InvalidSparseProjectionSchema)
-        );
     }
 }

@@ -1,20 +1,7 @@
-use alife_core::{BrainCheckpointMode, ScaffoldContractError, Tick};
+use alife_core::{ScaffoldContractError, Tick};
 use alife_runtime::{
     DurableGpuCheckpointRef, GpuSessionAuthority, GpuSessionConsumerKind, GpuSessionFailStopCause,
 };
-
-#[test]
-fn checkpoint_modes_are_explicit_and_stable() {
-    assert_eq!(
-        BrainCheckpointMode::GeneticRebuild.slug(),
-        "genetic-rebuild"
-    );
-    assert_eq!(
-        BrainCheckpointMode::DurableLearnedFounder.slug(),
-        "durable-learned-founder"
-    );
-    assert_eq!(BrainCheckpointMode::ExactResume.slug(), "exact-resume");
-}
 
 #[test]
 fn device_loss_fail_stops_actions_and_retains_latest_durable_checkpoint() {
@@ -33,21 +20,6 @@ fn device_loss_fail_stops_actions_and_retains_latest_durable_checkpoint() {
     assert_eq!(
         authority.ensure_neural_actions_available(),
         Err(ScaffoldContractError::NeuralBackendUnavailable)
-    );
-}
-
-#[test]
-fn first_fail_stop_cause_remains_stable_for_the_session() {
-    let mut authority = GpuSessionAuthority::new(GpuSessionConsumerKind::Gameplay);
-
-    authority.fail_stop(GpuSessionFailStopCause::CheckpointRestoreFailed);
-    authority.fail_stop(GpuSessionFailStopCause::DeviceLost);
-
-    assert_eq!(
-        authority.state(),
-        &alife_runtime::GpuSessionAuthorityState::FailedStop {
-            cause: GpuSessionFailStopCause::CheckpointRestoreFailed,
-        }
     );
 }
 

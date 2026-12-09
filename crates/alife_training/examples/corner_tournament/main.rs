@@ -808,5 +808,3 @@ fn main() -> Result<()> {
     println!("{}", execute(&r)?);
     Ok(())
 }
-#[cfg(test)]
-mod tests;

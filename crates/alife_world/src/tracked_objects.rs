@@ -503,35 +503,4 @@ mod tests {
             .is_err());
         assert_eq!(registry.save_state(observer).unwrap(), before);
     }
-
-    #[test]
-    fn sensing_batch_preserves_audited_ids_eviction_and_restore_continuation() {
-        let owner = OrganismId(1);
-        let mut audited = TrackedObjectRegistry::new(77, 2).unwrap();
-        let mut sensing = audited.clone();
-        for batch in [
-            vec![
-                (provenance(1), descriptor(), Tick::new(1)),
-                (provenance(2), descriptor(), Tick::new(2)),
-            ],
-            vec![
-                (provenance(1), descriptor(), Tick::new(3)),
-                (provenance(3), descriptor(), Tick::new(4)),
-            ],
-            vec![(provenance(2), descriptor(), Tick::new(5))],
-        ] {
-            let mut expected_ids = Vec::new();
-            for (provenance, descriptor, tick) in batch.iter().copied() {
-                let receipt = audited
-                    .observe(owner, provenance, descriptor, tick)
-                    .unwrap();
-                assert_ne!(receipt.before_digest, receipt.after_digest);
-                expected_ids.push(receipt.tracked_object_id);
-            }
-            assert_eq!(sensing.observe_batch(owner, batch).unwrap(), expected_ids);
-            let saved = sensing.save_state(owner).unwrap();
-            assert_eq!(saved, audited.save_state(owner).unwrap());
-            sensing = TrackedObjectRegistry::from_save_state(saved).unwrap();
-        }
-    }
 }

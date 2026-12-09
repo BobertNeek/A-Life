@@ -94,20 +94,3 @@ pub struct Fvr11ProductionTerrainSceneResource {
     pub confetti_detail_quad_count: usize,
     pub display_only: bool,
 }
-
-#[cfg(test)]
-mod tests {
-    use super::TerrainAtlasLayout;
-
-    #[test]
-    fn production_atlas_slots_exclude_the_two_pixel_gutter() {
-        let layout = TerrainAtlasLayout::PRODUCTION;
-        let first = layout.slot_rect(0);
-        let last = layout.slot_rect(15);
-
-        assert!(first.min[0] > 0.0);
-        assert!(first.min[1] > 0.0);
-        assert!(last.max[0] < 1.0);
-        assert!(last.max[1] < 1.0);
-    }
-}

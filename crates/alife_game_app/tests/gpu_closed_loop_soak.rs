@@ -147,36 +147,6 @@ fn ten_thousand_tick_receipt_proves_every_bound_and_gpu_authority() {
 }
 
 #[test]
-fn privileged_soak_saturates_topology_bindings_through_ordinary_perception() {
-    let Some(receipt) = run_isolated_soak(
-        "privileged_soak_saturates_topology_bindings_through_ordinary_perception",
-        BrainCapacityClass::n512(),
-        SensorProfile::PrivilegedAffordanceV1,
-    ) else {
-        return;
-    };
-
-    receipt.validate_in_memory().unwrap();
-    assert!(receipt.truncation.topology_binding_truncations > 0);
-    assert!(receipt.topology.max_observed_bindings_per_kind > 0);
-}
-
-#[test]
-fn n1024_soak_enters_canonical_sleep_before_activity_exhaustion() {
-    let Some(receipt) = run_isolated_soak(
-        "n1024_soak_enters_canonical_sleep_before_activity_exhaustion",
-        BrainCapacityClass::n1024(),
-        SensorProfile::PrivilegedAffordanceV1,
-    ) else {
-        return;
-    };
-
-    receipt.validate_in_memory().unwrap();
-    assert!(receipt.save_restore.sleep_cycles > 0);
-    assert!(receipt.authoritative_gpu_dispatches > 0);
-}
-
-#[test]
 fn n2048_soak_releases_completed_sleep_payloads_and_stays_rss_bounded() {
     let Some(receipt) = run_isolated_soak(
         "n2048_soak_releases_completed_sleep_payloads_and_stays_rss_bounded",

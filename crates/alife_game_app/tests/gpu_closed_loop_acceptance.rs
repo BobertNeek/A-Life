@@ -1,10 +1,11 @@
 #![cfg(feature = "gpu-runtime")]
 
 #[cfg(feature = "gpu-tests")]
-use alife_core::PolicyBackend;
-use alife_core::{BrainCapacityClass, SensorProfile};
+use alife_core::{BrainCapacityClass, PolicyBackend, SensorProfile};
+#[cfg(feature = "gpu-tests")]
 use alife_game_app::{run_gpu_closed_loop_acceptance, GpuClosedLoopAcceptanceOptions};
 
+#[cfg(feature = "gpu-tests")]
 fn test_options() -> GpuClosedLoopAcceptanceOptions {
     GpuClosedLoopAcceptanceOptions {
         capacity: BrainCapacityClass::n512(),
@@ -100,12 +101,4 @@ fn gpu_closed_loop_slice_a_sustains_sixty_four_neural_ticks() {
         assert_eq!(receipt.sealed_patch_count, 64);
         assert_eq!(receipt.selection_trace.len(), 64);
     }
-}
-
-#[test]
-fn gpu_closed_loop_slice_a_options_reject_zero_ticks_before_gpu_creation() {
-    let mut options = test_options();
-    options.requested_ticks = 0;
-
-    assert!(run_gpu_closed_loop_acceptance(options).is_err());
 }

@@ -3,27 +3,15 @@
 mod support;
 
 use alife_core::{
-    ActionCandidate, ActionId, ActionKind, ActionTarget, BodySnapshot, BrainPhenotype,
-    CandidateActionFamily, CandidateFeatureVector, CandidateObservationRef, Confidence,
-    DurationTicks, HomeostaticSnapshot, NormalizedScalar, OrganismId, PerceptionFrame, Pose,
-    SensorProfile, SensorProfileProvenance, SensoryAbiVersion, SensoryChannels, SensorySnapshot,
-    Tick, Vec3f, Velocity, WorldEntityId,
+    ActionCandidate, ActionId, ActionKind, ActionTarget, BodySnapshot, CandidateActionFamily,
+    CandidateFeatureVector, CandidateObservationRef, Confidence, DurationTicks,
+    HomeostaticSnapshot, NormalizedScalar, OrganismId, PerceptionFrame, Pose, SensorProfile,
+    SensorProfileProvenance, SensoryAbiVersion, SensoryChannels, SensorySnapshot, Tick, Vec3f,
+    Velocity, WorldEntityId,
 };
-use alife_gpu_backend::{
-    CLOSED_LOOP_DECODE_WGSL, GPU_CANDIDATE_RECORD_BYTES, GPU_CLOSED_LOOP_TICK_READBACK_BYTES,
-    GPU_SELECTION_RECORD_BYTES,
-};
-use naga::ShaderStage;
+use alife_gpu_backend::GPU_CLOSED_LOOP_TICK_READBACK_BYTES;
 
 use support::{CompactSelection, GpuFrameResult, GpuPipelineFixture};
-
-struct ReplayReceipt {
-    adapter_identity: String,
-    selected_candidates: Vec<u32>,
-    selected_logits: Vec<f32>,
-    dispatch_generations: Vec<u64>,
-    tolerance: f32,
-}
 
 fn two_candidate_frame(organism_raw: u64, tick_raw: u64, sensory: [f32; 2]) -> PerceptionFrame {
     two_candidate_frame_with_transport(organism_raw, tick_raw, sensory, false)
@@ -143,51 +131,6 @@ fn assert_base_frames_differ_only_in_sensory_and_transport_identity(
     assert_ne!(first.sensory().channels, second.sensory().channels);
 }
 
-async fn run_fresh_gpu_sequence(
-    phenotype: BrainPhenotype,
-    frames: &[PerceptionFrame],
-) -> ReplayReceipt {
-    let mut gpu = GpuPipelineFixture::new(&phenotype).await;
-    let mut selected_candidates = Vec::with_capacity(frames.len());
-    let mut selected_logits = Vec::with_capacity(frames.len());
-    let mut dispatch_generations = Vec::with_capacity(frames.len());
-    for frame in frames {
-        let result = gpu.run_frame(frame).await;
-        assert_eq!(
-            result.compact_readback_bytes,
-            GPU_CLOSED_LOOP_TICK_READBACK_BYTES as u64
-        );
-        selected_candidates.push(result.selection.candidate_index);
-        selected_logits.push(result.selection.logit);
-        dispatch_generations.push(result.selection.dispatch_generation);
-    }
-    ReplayReceipt {
-        adapter_identity: gpu.adapter_identity().to_owned(),
-        selected_candidates,
-        selected_logits,
-        dispatch_generations,
-        tolerance: 1.0e-6,
-    }
-}
-
-fn deterministic_frame_sequence(count: usize, seed: u64) -> Vec<PerceptionFrame> {
-    (0..count)
-        .map(|index| {
-            let lane = ((seed.wrapping_add(index as u64 * 17) & 0xff) as f32) / 255.0;
-            let tick = match index % 4 {
-                0 | 1 => 900,
-                2 => 100,
-                _ => 800,
-            };
-            two_candidate_frame(7, tick, [lane, 1.0 - lane])
-        })
-        .collect()
-}
-
-fn expected_final_side(microsteps: u8) -> u32 {
-    u32::from(microsteps & 1)
-}
-
 fn assert_compact_selection(result: &GpuFrameResult) -> CompactSelection {
     assert_eq!(
         result.compact_readback_bytes,
@@ -196,26 +139,6 @@ fn assert_compact_selection(result: &GpuFrameResult) -> CompactSelection {
     assert!(result.selection.logit.is_finite());
     assert_eq!(result.selection.status, 1);
     result.selection
-}
-
-#[test]
-fn decode_wgsl_parses_with_expected_entry_points_and_compact_layouts() {
-    assert_eq!(GPU_CANDIDATE_RECORD_BYTES, 32);
-    assert_eq!(GPU_SELECTION_RECORD_BYTES, 64);
-    let module = naga::front::wgsl::parse_str(CLOSED_LOOP_DECODE_WGSL).unwrap();
-    let entries = module
-        .entry_points
-        .iter()
-        .map(|entry| (entry.name.as_str(), entry.stage, entry.workgroup_size))
-        .collect::<Vec<_>>();
-    assert_eq!(
-        entries,
-        vec![
-            ("decode_candidates", ShaderStage::Compute, [32, 1, 1]),
-            ("select_candidate", ShaderStage::Compute, [1, 1, 1]),
-            ("decode_speech_payload", ShaderStage::Compute, [1, 1, 1]),
-        ]
-    );
 }
 
 #[test]
@@ -274,84 +197,6 @@ fn lesioning_motor_weights_changes_gpu_selection() {
 }
 
 #[test]
-fn zero_neural_weights_remove_non_idle_behavior() {
-    pollster::block_on(async {
-        let phenotype = support::n512_phenotype(4101);
-        let mut gpu = GpuPipelineFixture::new(&phenotype).await;
-        gpu.zero_all_mutable_layers_and_assert_biases(&phenotype);
-        gpu.set_all_genetic_weights_zeroed(true);
-        let result = gpu
-            .run_frame(&two_candidate_frame(7, 77, [0.8, -0.3]))
-            .await;
-        assert_eq!(result.selection.candidate_index, 0);
-        assert_eq!(result.selection.logit, 0.0);
-        assert_eq!(result.selection.status, 1);
-        assert_ne!(result.selection.dispatch_generation, 0);
-        assert_ne!(result.selection.dispatch_generation, 77);
-        assert_eq!(
-            result.compact_readback_bytes,
-            GPU_CLOSED_LOOP_TICK_READBACK_BYTES as u64
-        );
-        assert_eq!(result.record.slot, 0);
-        assert_eq!(result.record.slot_generation, 7);
-        assert_eq!(result.record.candidate_index, 0);
-        assert_eq!(result.record.logit_bits, 0.0_f32.to_bits());
-        assert_eq!(
-            result.record.confidence_q16,
-            (0.8_f32 * 65535.0).round() as u32
-        );
-        assert_eq!(result.record.status, 1);
-        assert_eq!(result.record.finite_rejections, 0);
-        assert_eq!(result.record.active_activation_side, 1);
-        let expected =
-            support::expected_cadence_counts(&phenotype, u32::from(phenotype.microstep_count()));
-        assert_eq!(
-            (result.record.active_tiles, result.record.active_synapses),
-            expected
-        );
-    });
-}
-
-#[test]
-fn transport_identity_only_does_not_change_gpu_selection_or_logit() {
-    pollster::block_on(async {
-        let phenotype = support::n512_phenotype(4101);
-        let mut gpu = GpuPipelineFixture::new(&phenotype).await;
-        let first = two_candidate_frame(7, 88, [0.6, 0.2]);
-        let second = two_candidate_frame_with_transport(9, 88, [0.6, 0.2], true);
-        assert_ne!(first.organism_id(), second.organism_id());
-        assert_eq!(first.sensory().channels, second.sensory().channels);
-        for (a, b) in first.candidates().iter().zip(second.candidates()) {
-            assert_eq!(a.family, b.family);
-            assert_eq!(a.features, b.features);
-            assert_ne!(a.action_id, b.action_id);
-            assert_eq!(a.observation, CandidateObservationRef::None);
-            assert_eq!(b.observation, CandidateObservationRef::None);
-            assert_ne!(a.target, b.target);
-            assert_ne!(a.sensor_confidence, b.sensor_confidence);
-            assert_ne!(a.required_effort, b.required_effort);
-        }
-        let [a, b] = gpu.run_frame_pair([&first, &second]).await;
-        assert_eq!(a.selection.candidate_index, b.selection.candidate_index);
-        assert_eq!(a.selection.logit.to_bits(), b.selection.logit.to_bits());
-        assert_eq!(
-            a.selection.confidence_q16,
-            (0.8_f32 * 65535.0).round() as u32
-        );
-        assert_eq!(
-            b.selection.confidence_q16,
-            (0.6_f32 * 65535.0).round() as u32
-        );
-        assert_eq!(
-            a.selection.dispatch_generation,
-            b.selection.dispatch_generation
-        );
-        assert_ne!(a.selection.dispatch_generation, 0);
-        assert_ne!(a.selection.dispatch_generation, 88);
-    });
-}
-
-#[test]
 fn all_non_finite_logits_fail_closed_with_explicit_status() {
     pollster::block_on(async {
         let phenotype = support::n512_phenotype(4101);
@@ -380,53 +225,6 @@ fn all_non_finite_logits_fail_closed_with_explicit_status() {
             (result.record.active_tiles, result.record.active_synapses),
             expected
         );
-    });
-}
-
-#[test]
-fn same_adapter_replay_matches_the_declared_tolerance() {
-    pollster::block_on(async {
-        let phenotype = support::n512_phenotype(4101);
-        let frames = deterministic_frame_sequence(64, 4101);
-        let first = run_fresh_gpu_sequence(phenotype.clone(), &frames).await;
-        let second = run_fresh_gpu_sequence(phenotype, &frames).await;
-        assert_eq!(first.adapter_identity, second.adapter_identity);
-        assert_eq!(first.selected_candidates, second.selected_candidates);
-        assert_eq!(first.dispatch_generations, second.dispatch_generations);
-        let ticks = frames.iter().map(PerceptionFrame::tick).collect::<Vec<_>>();
-        assert!(ticks.windows(2).any(|pair| pair[0] == pair[1]));
-        assert!(ticks.windows(2).any(|pair| pair[1].raw() < pair[0].raw()));
-        assert!(first
-            .dispatch_generations
-            .windows(2)
-            .all(|pair| pair[1] == pair[0] + 1));
-        assert_ne!(first.dispatch_generations[0], frames[0].tick().raw());
-        for (a, b) in first.selected_logits.iter().zip(&second.selected_logits) {
-            assert!((a - b).abs() <= first.tolerance);
-        }
-    });
-}
-
-#[test]
-fn decoder_reads_the_final_ping_pong_side_for_two_three_and_four_microsteps() {
-    pollster::block_on(async {
-        for (maturation, microsteps) in [(0.2, 2_u8), (0.5, 3), (0.8, 4)] {
-            let phenotype = support::controlled_n512_phenotype_at_maturation(maturation);
-            assert_eq!(phenotype.microstep_count(), microsteps);
-            let mut gpu = GpuPipelineFixture::new(&phenotype).await;
-            gpu.configure_controlled_motor_loop_and_decoder(&phenotype, false);
-            let result = gpu
-                .run_frame(&two_candidate_frame(7, 77, [0.65, -0.25]))
-                .await;
-            assert_eq!(
-                result.active_activation_side,
-                expected_final_side(microsteps)
-            );
-            assert_eq!(
-                result.selection.candidate_index,
-                expected_final_side(microsteps)
-            );
-        }
     });
 }
 

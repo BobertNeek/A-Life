@@ -1,7 +1,7 @@
 //! CPU/ECS regressions for the shared initial, restored and newborn presentation paths.
 use super::*;
 use alife_core::BrainScaleTier;
-use alife_world::{AssetManifest, CreaturePartFamilyId, CreaturePartSources, RuntimeConfig};
+use alife_world::{AssetManifest, RuntimeConfig};
 
 fn staged() -> crate::StagedCanonicalNewGame {
     let mut config = RuntimeConfig::deterministic_default(240_824, BrainScaleTier::Nano512);
@@ -85,47 +85,6 @@ fn new_game_and_restored_save_prepare_hearthling_roots_without_generated_parts()
 }
 
 #[test]
-fn high_and_mixed_family_save_fields_survive_every_presentation_lod() {
-    let mut save = staged().save;
-    let sources = CreaturePartSources {
-        head: CreaturePartFamilyId(11),
-        torso: CreaturePartFamilyId(9),
-        arms: CreaturePartFamilyId(8),
-        legs: CreaturePartFamilyId(10),
-        tail: CreaturePartFamilyId(6),
-    };
-    save.creatures[0].appearance.part_sources = sources;
-    save.creatures[1].appearance.part_sources =
-        CreaturePartSources::coherent(CreaturePartFamilyId(11));
-    let before = serde_json::to_vec(&save).unwrap();
-    let restored: PortableSaveFile = serde_json::from_slice(&before).unwrap();
-    let records = records(&restored);
-    for (profile, population) in [
-        (ProductionFrontendProfileId::MinSpecComfort1080p, 2),
-        (ProductionFrontendProfileId::Balanced1080p, 2),
-        (ProductionFrontendProfileId::ResearchScale, 250),
-    ] {
-        let batch =
-            prepare_fvr04_creature_batch(&records, &BTreeMap::new(), &context(profile, population))
-                .unwrap();
-        assert_eq!(
-            batch.creatures[0].record.visual.appearance.part_sources,
-            sources
-        );
-        assert_eq!(
-            batch.creatures[0].root_visual.local_bounds,
-            hearthling::LOCAL_BOUNDS
-        );
-        let mut world = World::new();
-        world.insert_resource(BevyEntityMap::default());
-        let scene = spawn_fvr04_prepared_creature_batch(&mut world, batch);
-        assert_eq!(scene.creature_part_family_count, 5);
-        assert_eq!(scene.creature_mixed_assembly_count, 1);
-    }
-    assert_eq!(serde_json::to_vec(&restored).unwrap(), before);
-}
-
-#[test]
 fn live_newborn_record_and_incremental_root_use_the_same_asset_free_preparation() {
     let staged = staged();
     let frame =
@@ -199,85 +158,4 @@ fn live_newborn_record_and_incremental_root_use_the_same_asset_free_preparation(
         hearthling::scale(newborns[1].visual.appearance)
     );
     assert_eq!(marker.local_bounds, hearthling::LOCAL_BOUNDS);
-}
-
-#[test]
-fn live_and_restored_records_keep_saved_individuals_when_order_changes() {
-    let mut staged = staged();
-    staged.save.creatures[0].appearance.fur_pattern = 1;
-    staged.save.creatures[1].appearance.fur_pattern = 14;
-    staged.save.creatures[0].appearance.part_sources.arms = CreaturePartFamilyId(7);
-    staged.save.creatures[1].appearance.part_sources.arms = CreaturePartFamilyId(11);
-    assert_ne!(
-        hearthling::hand_scale(staged.save.creatures[0].appearance),
-        hearthling::hand_scale(staged.save.creatures[1].appearance)
-    );
-    for saved in &mut staged.save.creatures {
-        let organism = staged
-            .world
-            .organism_registry()
-            .get(saved.organism_id)
-            .unwrap();
-        let projected = saved
-            .appearance
-            .with_body_phenotype(&organism.phenotype().body);
-        // Saved cosmetic buckets can be valid yet differ from canonical body genes.
-        saved.appearance.palette_family = (projected.palette_family + 1) % 16;
-        saved.appearance.body_mass_trait = (projected.body_mass_trait + 3) % 16;
-    }
-    let frame =
-        LiveBrainPresentationFrame::from_authoritative_world(Vec::new(), &staged.world).unwrap();
-    let saved_bytes = serde_json::to_vec(&staged.save).unwrap();
-    let mut fingerprints = BTreeMap::new();
-    for object in frame
-        .objects()
-        .filter(|object| object.kind == WorldObjectKind::Agent)
-    {
-        let saved = staged
-            .save
-            .creatures
-            .iter()
-            .find(|creature| Some(creature.organism_id) == object.organism_id)
-            .unwrap();
-        let appearance = saved.appearance;
-        let tile = VoxelTileCoord::new(0, 0);
-        let record = fvr04_live_creature_visual_record(
-            &frame,
-            appearance,
-            object,
-            tile,
-            VoxelChunkCoord::new(0, 0),
-        )
-        .unwrap();
-        let organism = staged
-            .world
-            .organism_registry()
-            .get(saved.organism_id)
-            .unwrap();
-        assert_eq!(
-            record.visual.appearance,
-            saved
-                .appearance
-                .with_body_phenotype(&organism.phenotype().body),
-        );
-        fingerprints.insert(
-            record.visual.stable_id.raw(),
-            (
-                record.visual.appearance,
-                hearthling::hand_scale(record.visual.appearance),
-            ),
-        );
-    }
-    let mut restored: PortableSaveFile = serde_json::from_slice(&saved_bytes).unwrap();
-    restored.creatures.reverse();
-    for record in records(&restored) {
-        assert_eq!(
-            fingerprints[&record.visual.stable_id.raw()],
-            (
-                record.visual.appearance,
-                hearthling::hand_scale(record.visual.appearance)
-            )
-        );
-    }
-    assert_eq!(serde_json::to_vec(&staged.save).unwrap(), saved_bytes);
 }

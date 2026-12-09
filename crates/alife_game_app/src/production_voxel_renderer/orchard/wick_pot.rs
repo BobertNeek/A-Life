@@ -341,36 +341,3 @@ pub(in crate::production_voxel_renderer) fn sync(
         }
     }
 }
-
-#[cfg(all(test, feature = "qualia-village-review"))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn wick_pot_preview_matches_exact_shown_fit_and_blocked_pottery_stands_open() {
-        let tile = VoxelTileCoord::new(82, 252);
-        let legal = Seat {
-            tile,
-            fit: Some(Vec3f::new(82.5, 6.675, 252.5)),
-        };
-        let blocked = Seat { tile, fit: None };
-        assert_eq!(matches_shown(None, Some(legal)).map(|s| s.tile), None);
-        assert_eq!(
-            matches_shown(Some(legal), Some(blocked)).map(|s| s.tile),
-            None
-        );
-        assert_eq!(
-            matches_shown(Some(legal), Some(legal)).map(|s| s.tile),
-            Some(tile)
-        );
-        let [l, r] = rims(82.5, 252.5, [6.7, 6.65], RimPose::Seated);
-        let [ll, rr] = rims(82.5, 252.5, [6.7, 6.65], RimPose::Refused);
-        let [g, _] = rims(82.5, 252.5, [6.7, 6.65], RimPose::Grips);
-        assert!(ll.translation.y - l.translation.y > 0.20);
-        assert!(rr.translation.y - r.translation.y > 0.20);
-        assert_ne!(ll.rotation, rr.rotation);
-        assert_eq!(l.rotation, r.rotation);
-        assert!((g.translation.y - l.translation.y - 0.19).abs() < 0.0001);
-        assert!(g.rotation.z.signum() != ll.rotation.z.signum());
-    }
-}

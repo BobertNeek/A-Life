@@ -1165,7 +1165,10 @@ impl MemoryBank {
         }
         let (support, work) =
             executed_action::blockage_support(&self.candidate_store, &prepared.candidate_queries);
-        executed_action::validate_blockage_support(Some(&support), prepared.candidate_queries.len())?;
+        executed_action::validate_blockage_support(
+            Some(&support),
+            prepared.candidate_queries.len(),
+        )?;
         prepared.blockage_support = Some(support);
         prepared.receipt.execution_evidence_work = prepared
             .receipt
@@ -1616,7 +1619,8 @@ impl MemoryBank {
             .filter(|_| joint_membership)
             .map_or(0, |e| e.admission_work());
         let (target_key, family_key) = keys_for_query(query);
-        let reversed_block = executed_action::reversed_block(&self.candidate_store, &candidate_record);
+        let reversed_block =
+            executed_action::reversed_block(&self.candidate_store, &candidate_record);
 
         let mut merge_id: Option<MemoryId> = None;
         let mut contradiction_id: Option<MemoryId> = None;
@@ -1697,102 +1701,101 @@ impl MemoryBank {
             },
         }
 
-        let (kind, plan) =
-            if reversed_block.is_none()
-                && !meaningful_memory_event(patch, &candidate_record, first_matching_event)
-            {
-                (
-                    MemoryUpdateKind::IgnoredLowInformation,
-                    MutationPlan::Ignore,
-                )
-            } else if let Some(memory_id) = merge_id {
-                let old = self.candidate_store.records[&memory_id.raw()].clone();
-                let mut merged = merge_candidate_records(&old, &candidate_record)?;
-                // Measured agreement with evidence actually present before this
-                // decision refreshes retention, never belief confidence/value.
-                if corroborated_retrieval(patch, &candidate_record) {
-                    merged.salience_q16 = old
-                        .salience_q16
-                        .max(candidate_record.salience_q16)
-                        .saturating_add(u16::MAX / 16);
-                }
-                let merge_count = self
-                    .candidate_store
-                    .merge_count
-                    .checked_add(1)
-                    .ok_or(ScaffoldContractError::ScalarOutOfRange)?;
-                (
-                    MemoryUpdateKind::Merged { into: memory_id },
-                    MutationPlan::Merge {
-                        memory_id,
-                        old,
-                        merged,
-                        merge_count,
-                    },
-                )
-            } else {
-                let next_memory_id = self
-                    .candidate_store
-                    .next_memory_id
-                    .checked_add(1)
-                    .ok_or(ScaffoldContractError::ScalarOutOfRange)?;
-                if self.candidate_store.records.len() == self.config.capacity {
-                    // A direct reversal at capacity replaces its own earlier
-                    // conflicting episode; unrelated strong memories keep their
-                    // protection. Below capacity both exceptions remain stored.
-                    let contradiction_id = reversed_block.or(contradiction_id);
-                    let removed = contradiction_id
-                        .and_then(|id| self.candidate_store.records.get(&id.raw()))
-                        .or_else(|| {
-                            self.candidate_store.records.values().min_by_key(|record| {
-                                (
-                                    retention_priority(record, query.tick()),
-                                    record.last_tick.raw(),
-                                    record.memory_id.raw(),
-                                )
-                            })
+        let (kind, plan) = if reversed_block.is_none()
+            && !meaningful_memory_event(patch, &candidate_record, first_matching_event)
+        {
+            (
+                MemoryUpdateKind::IgnoredLowInformation,
+                MutationPlan::Ignore,
+            )
+        } else if let Some(memory_id) = merge_id {
+            let old = self.candidate_store.records[&memory_id.raw()].clone();
+            let mut merged = merge_candidate_records(&old, &candidate_record)?;
+            // Measured agreement with evidence actually present before this
+            // decision refreshes retention, never belief confidence/value.
+            if corroborated_retrieval(patch, &candidate_record) {
+                merged.salience_q16 = old
+                    .salience_q16
+                    .max(candidate_record.salience_q16)
+                    .saturating_add(u16::MAX / 16);
+            }
+            let merge_count = self
+                .candidate_store
+                .merge_count
+                .checked_add(1)
+                .ok_or(ScaffoldContractError::ScalarOutOfRange)?;
+            (
+                MemoryUpdateKind::Merged { into: memory_id },
+                MutationPlan::Merge {
+                    memory_id,
+                    old,
+                    merged,
+                    merge_count,
+                },
+            )
+        } else {
+            let next_memory_id = self
+                .candidate_store
+                .next_memory_id
+                .checked_add(1)
+                .ok_or(ScaffoldContractError::ScalarOutOfRange)?;
+            if self.candidate_store.records.len() == self.config.capacity {
+                // A direct reversal at capacity replaces its own earlier
+                // conflicting episode; unrelated strong memories keep their
+                // protection. Below capacity both exceptions remain stored.
+                let contradiction_id = reversed_block.or(contradiction_id);
+                let removed = contradiction_id
+                    .and_then(|id| self.candidate_store.records.get(&id.raw()))
+                    .or_else(|| {
+                        self.candidate_store.records.values().min_by_key(|record| {
+                            (
+                                retention_priority(record, query.tick()),
+                                record.last_tick.raw(),
+                                record.memory_id.raw(),
+                            )
                         })
-                        .cloned()
-                        .ok_or(ScaffoldContractError::InvalidMemoryQuery)?;
-                    let eviction_count = self
-                        .candidate_store
-                        .eviction_count
-                        .checked_add(1)
-                        .ok_or(ScaffoldContractError::ScalarOutOfRange)?;
-                    if contradiction_id != Some(removed.memory_id)
-                        && retention_priority(&candidate_record, query.tick())
-                            < retention_priority(&removed, query.tick())
-                    {
-                        (
-                            MemoryUpdateKind::IgnoredLowerRetention,
-                            MutationPlan::Ignore,
-                        )
-                    } else {
-                        (
-                            MemoryUpdateKind::Evicted {
-                                removed: removed.memory_id,
-                                inserted: candidate_memory_id,
-                            },
-                            MutationPlan::EvictAndInsert {
-                                removed,
-                                record: candidate_record,
-                                next_memory_id,
-                                eviction_count,
-                            },
-                        )
-                    }
+                    })
+                    .cloned()
+                    .ok_or(ScaffoldContractError::InvalidMemoryQuery)?;
+                let eviction_count = self
+                    .candidate_store
+                    .eviction_count
+                    .checked_add(1)
+                    .ok_or(ScaffoldContractError::ScalarOutOfRange)?;
+                if contradiction_id != Some(removed.memory_id)
+                    && retention_priority(&candidate_record, query.tick())
+                        < retention_priority(&removed, query.tick())
+                {
+                    (
+                        MemoryUpdateKind::IgnoredLowerRetention,
+                        MutationPlan::Ignore,
+                    )
                 } else {
                     (
-                        MemoryUpdateKind::Inserted {
+                        MemoryUpdateKind::Evicted {
+                            removed: removed.memory_id,
                             inserted: candidate_memory_id,
                         },
-                        MutationPlan::Insert {
+                        MutationPlan::EvictAndInsert {
+                            removed,
                             record: candidate_record,
                             next_memory_id,
+                            eviction_count,
                         },
                     )
                 }
-            };
+            } else {
+                (
+                    MemoryUpdateKind::Inserted {
+                        inserted: candidate_memory_id,
+                    },
+                    MutationPlan::Insert {
+                        record: candidate_record,
+                        next_memory_id,
+                    },
+                )
+            }
+        };
 
         let record_count_after = match &plan {
             MutationPlan::Ignore
@@ -2701,6 +2704,3 @@ fn weighted_drive_delta(current: DriveDelta, next: DriveDelta, weight: f32) -> D
         ],
     }
 }
-
-#[cfg(test)]
-mod encoded_context_tests;

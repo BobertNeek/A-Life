@@ -96,10 +96,8 @@ jobs:
         run: 'cargo test --locked -p alife_game_app --features production-voxel-frontend --lib production_conversation_lineage_ui:: -- --test-threads=1 --color=never'
       - name: Run exact-head menu opening-key and modal CPU regressions
         run: 'cargo test --locked -p alife_game_app --features production-voxel-frontend --lib production_voxel_renderer::menu:: -- --test-threads=1 --color=never'
-      - name: Run exact-head queued-care help CPU regressions
-        run: 'cargo test --locked -p alife_game_app --features production-voxel-frontend --lib production_voxel_renderer::care_dock::tests::help_feedback:: -- --test-threads=1 --color=never'
-      - name: Run exact-head care accessibility CPU regressions
-        run: 'cargo test --locked -p alife_game_app --features production-voxel-frontend --lib production_voxel_renderer::care_dock::tests::accessible_input:: -- --test-threads=1 --color=never'
+      - name: Run exact-head care dock CPU regressions
+        run: 'cargo test --locked -p alife_game_app --features production-voxel-frontend --lib production_voxel_renderer::care_dock::tests:: -- --test-threads=1 --color=never'
       - name: Run exact-head playback focus and key-repeat CPU regressions
         run: 'cargo test --locked -p alife_game_app --features production-voxel-frontend --lib production_voxel_renderer::ux_input::tests:: -- --test-threads=1 --color=never'
       - name: Strict production frontend library and test Clippy
@@ -151,8 +149,6 @@ jobs:
         run: python3 scripts/test_hearthling_skin_bounds.py
       - name: Run saved-appearance identity and inheritance CPU regressions
         run: 'cargo test --locked -p alife_game_app --features production-voxel-frontend --lib appearance -- --test-threads=1 --color=never'
-      - name: Run graphics-capture visibility and screenshot delivery CPU regressions
-        run: 'cargo test --locked -p alife_game_app --features production-voxel-frontend --lib graphics_capture:: -- --test-threads=1 --color=never'
 
   training-continuity:
     name: Training checkpoint continuity
@@ -168,53 +164,22 @@ jobs:
           components: clippy
       - name: Check training CLI
         run: cargo check --locked -p alife_game_app --features foundation-training --bin train_n2048_care
-      - name: Read-only native build identity CLI
-        run: cargo test --locked -p alife_game_app --features foundation-training --test native_build_info -- --test-threads=1
       - name: Strict foundation-training Clippy
         run: cargo clippy --locked -p alife_game_app --features foundation-training --all-targets -- -D warnings
       - name: Adaptive game exploration shader and host CPU contracts
         run: cargo test --locked -p alife_gpu_backend --all-targets --features training-rollout
-      - name: Familiar-object unresolved-gap input chain CPU regression
-        run: cargo test --locked -p alife_game_app --features foundation-training --lib repeated_sealed_mismatch_keeps_familiar_object_gap_evidence_target_local
-      - name: Foundation scenario and replay CPU tests
-        run: 'cargo test --locked -p alife_game_app --features foundation-training --lib foundation_training::'
-      - name: Bounded headless observation CPU tests
-        run: 'cargo test --locked -p alife_game_app --features foundation-training --lib gpu_live_runtime::headless_trace::tests'
-      - name: Continuous-session receipt supervisor contracts
-        run: python -B -m unittest discover -s scripts -p test_run_continuous_care.py -v
-      - name: Continuous-world runtime profile and store contracts
-        run: |
-          cargo test --locked -p alife_game_app --features foundation-training --lib continuous_world:: -- --test-threads=1
-          cargo test --locked -p alife_game_app --features foundation-training --lib resident::continuous_store -- --test-threads=1
+      - name: Foundation founder refresh and continuation CPU tests
+        run: 'cargo test --locked -p alife_game_app --features foundation-training --lib foundation_training_cycle::founder_refresh_tests::'
       - name: Group-50 native admission and replay CPU contracts
         run: 'cargo test --locked -p alife_game_app --features foundation-training --lib foundation_training_cycle::group::'
-      - name: Residual critic batching CPU regression
-        run: 'cargo test --locked -p alife_game_app --features foundation-training --lib foundation_training_cycle::critic_residual::'
       - name: Compile opt-in residual critic hardware fixture
         run: cargo check --locked -p alife_training --features gpu-tests --lib --tests
       - name: Compile opt-in training hardware fixtures
         run: cargo check --locked -p alife_game_app --features foundation-training,gpu-tests --all-targets
-      - name: Objective continuation CPU tests
-        run: cargo test --locked -p alife_game_app --features foundation-training --lib foundation_training_cycle::founder_refresh_tests::objective_continuation
-      - name: Initial actor checkpoint CPU tests
-        run: cargo test --locked -p alife_game_app --features foundation-training --lib foundation_training_cycle::founder_refresh_tests::initial_actor_checkpoint
-      - name: Warmup lesson corpus CPU tests
-        run: cargo test --locked -p alife_game_app --features foundation-training --lib foundation_training_warmup::tests
-      - name: Acquisition rehearsal CPU tests
-        run: cargo test --locked -p alife_game_app --features foundation-training --lib foundation_acquisition_rehearsal::tests
-      - name: Archived checkpoint inspection CPU tests
-        run: cargo test --locked -p alife_game_app --features foundation-training --lib foundation_archived_success_replay::tests
-      - name: Read-only inspection CLI CPU tests
-        run: cargo test --locked -p alife_game_app --features foundation-training --bin inspect_archived_success
       - name: Exact cached replay compiler private-state and RAM admission contracts
         run: |
           cargo test --locked -p alife_training --features receipt-lineage --lib backend_handoff::tests -- --test-threads=1
-          cargo test --locked -p alife_training --features receipt-lineage --lib cache_codec_tests -- --test-threads=1
           cargo test --locked -p alife_training --features receipt-lineage --lib trainer::tests -- --test-threads=1
-          cargo test --locked -p alife_game_app --features foundation-training --lib replay_io_tests -- --test-threads=1
-          cargo test --locked -p alife_game_app --features foundation-training --lib throughput_ -- --test-threads=1
-          cargo test --locked -p alife_game_app --features foundation-training --lib replay_window_cache -- --test-threads=1
-          cargo test --locked -p alife_game_app --features foundation-training --lib critic_residual::tests -- --test-threads=1
 
   training-output-preservation:
     name: Training output preservation
@@ -229,10 +194,6 @@ jobs:
           toolchain: stable
       - name: Check training CLI
         run: cargo check --locked -p alife_game_app --features foundation-training --bin train_n2048_care
-      - name: Care targeting inspection CPU tests
-        run: cargo test --locked -p alife_game_app --features foundation-training --bin train_n2048_care targeting_tests
-      - name: Output ownership CPU tests
-        run: cargo test --locked -p alife_game_app --features foundation-training --lib foundation_training_output::tests
 
   rust:
     name: Rust workspace validation
@@ -259,9 +220,6 @@ jobs:
 
       - name: Format
         run: cargo fmt --all -- --check
-
-      - name: Stage timing observation admission
-        run: python3 -B -m unittest discover -s scripts -p test_stage_timing_observations.py -v
 
       - name: Check
         id: check

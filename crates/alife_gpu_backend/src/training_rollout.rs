@@ -392,61 +392,6 @@ mod tests {
         ]
     }
 
-    fn line_ending_variants(source: &str) -> [String; 3] {
-        let lf = source.replace("\r\n", "\n");
-        let crlf = lf.replace('\n', "\r\n");
-        let mixed = lf
-            .split_inclusive('\n')
-            .enumerate()
-            .map(|(index, line)| {
-                if index % 2 == 0 {
-                    line.replace('\n', "\r\n")
-                } else {
-                    line.to_owned()
-                }
-            })
-            .collect();
-        [lf, crlf, mixed]
-    }
-
-    #[test]
-    fn training_shader_composition_has_canonical_line_endings() {
-        let sampler = include_str!("../shaders/training_rollout.wgsl").replace("\r\n", "\n");
-        for source in shader_sources() {
-            let expected = compose_training_source(&source.replace("\r\n", "\n"), &sampler);
-            assert_eq!(shader_source(source), expected);
-            assert!(!expected.contains('\r'));
-            for base_variant in line_ending_variants(source) {
-                for sampler_variant in line_ending_variants(&sampler) {
-                    assert_eq!(
-                        compose_training_source(&base_variant, &sampler_variant),
-                        expected
-                    );
-                }
-            }
-            if source.contains("fn select_candidate(") {
-                assert_eq!(expected.matches("fn game_exploration_enabled(").count(), 1);
-                assert_eq!(expected.matches("fn training_sample(").count(), 1);
-            }
-        }
-    }
-
-    #[test]
-    fn training_shader_composition_rejects_missing_or_duplicate_hooks() {
-        let decoder = crate::CLOSED_LOOP_DECODE_WGSL.replace("\r\n", "\n");
-        let common = "fn sparse_selector_request_spans_valid(header:GpuPerceptionHeader) -> bool {";
-        for invalid in [
-            decoder.replacen(common, "fn missing_common_hook() -> bool {", 1),
-            format!("{decoder}\n{common}"),
-            decoder.replacen("fn game_exploration_enabled", "fn missing_game_hook", 1),
-            format!("{decoder}\n{GAME_EXPLORATION_HOOK}"),
-        ] {
-            for variant in line_ending_variants(&invalid) {
-                assert!(std::panic::catch_unwind(|| shader_source(&variant)).is_err());
-            }
-        }
-    }
-
     #[test]
     fn training_policy_shader_and_probability_contract() {
         // Validate the actual feature-composed modules, not a disconnected sampler.

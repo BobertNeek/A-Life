@@ -101,6 +101,9 @@ pub use environment_launcher::*;
 mod production_voxel_frontend;
 pub use production_voxel_frontend::*;
 
+mod player_settings;
+pub use player_settings::*;
+
 #[cfg(feature = "foundation-training")]
 mod foundation_acquisition_rehearsal;
 #[cfg(feature = "foundation-training")]

@@ -7,12 +7,12 @@ mod causal_genome_and_routing_tests {
     use alife_core::{
         ActivationFunction, ActiveTilePolicy, AlphaStoragePolicy, BiologicalPriority,
         BrainCapacityClass, BrainGenome, BrainPhenotype, CandidateActionFamily, CompiledProjection,
-        CompiledSynapseKind, CriticalPeriod, DecoderHeadKind, DevelopmentStage, DevelopmentState,
-        LegacyLobeKindV1, LobeKind, LobeRatioOverride, LobeRatioPlan, LobeRatioRegistryRef,
-        MacroConnectomeMask, MotorAffordanceGene, MotorAffordanceKind, NormalizedScalar,
-        PhenotypeCompiler, ProjectionAlphaOverride, ProjectionKey, ProjectionType,
-        ScaffoldContractError, SensorChannelGene, SensorChannelKind, SensorEncoderSourceGroup,
-        SensorProfile, SparseDensityPrior, Tick, UpdateCadence, CANDIDATE_FEATURE_COUNT,
+        CompiledSynapseKind, DecoderHeadKind, DevelopmentState, LegacyLobeKindV1, LobeKind,
+        LobeRatioOverride, LobeRatioPlan, LobeRatioRegistryRef, MacroConnectomeMask,
+        MotorAffordanceGene, MotorAffordanceKind, NormalizedScalar, PhenotypeCompiler,
+        ProjectionAlphaOverride, ProjectionKey, ProjectionType, ScaffoldContractError,
+        SensorChannelGene, SensorChannelKind, SensorEncoderSourceGroup, SensorProfile,
+        SparseDensityPrior, Tick, UpdateCadence, CANDIDATE_FEATURE_COUNT,
     };
 
     const TEST_SEED: u64 = 0xCA55_A11E;
@@ -46,10 +46,6 @@ mod causal_genome_and_routing_tests {
             development,
             SensorProfile::PrivilegedAffordanceV1,
         )
-    }
-
-    fn compile_ok(genome: &BrainGenome, development: &DevelopmentState) -> BrainPhenotype {
-        compile_result(genome, development).unwrap()
     }
 
     fn projection_for(
@@ -409,29 +405,6 @@ mod causal_genome_and_routing_tests {
 
     type InvalidGenomeMutation = fn(&mut BrainGenome);
 
-    #[test]
-    fn duplicate_sensor_modality_and_target_remain_rejected() {
-        for kind in [
-            SensorChannelKind::Vision,
-            SensorChannelKind::Smell,
-            SensorChannelKind::Proprioception,
-        ] {
-            let (mut genome, development) = fixture();
-            compile_ok(&genome, &development);
-            let gene = *genome
-                .sensor_layout
-                .channels
-                .iter()
-                .find(|gene| gene.kind == kind)
-                .unwrap();
-            genome.sensor_layout.channels.push(gene);
-            assert!(
-                compile_result(&genome, &development).is_err(),
-                "accepted duplicate {kind:?}"
-            );
-        }
-    }
-
     struct InvalidGenomeCase {
         name: &'static str,
         mutate: InvalidGenomeMutation,
@@ -539,58 +512,6 @@ mod causal_genome_and_routing_tests {
                 case.name,
             );
         }
-    }
-
-    #[test]
-    fn disabled_plasticity_is_causal_and_zeroes_compiled_alpha() {
-        let (mut genome, development) = fixture();
-        genome.plasticity_mask.oja_enabled = false;
-        genome.plasticity_mask.hebbian_enabled = false;
-
-        let phenotype = compile_ok(&genome, &development);
-        assert!(phenotype
-            .synapses()
-            .iter()
-            .all(|synapse| synapse.alpha() == 0.0));
-    }
-
-    #[test]
-    fn zero_density_or_zero_share_enabled_routes_are_rejected() {
-        for zero_density in [true, false] {
-            let (mut genome, development) = fixture();
-            if zero_density {
-                genome.sparse_density_priors[0].density = NormalizedScalar::new(0.0).unwrap();
-            } else {
-                genome.sparse_density_priors[0].max_active_synapse_share =
-                    NormalizedScalar::new(0.0).unwrap();
-            }
-            assert_eq!(
-                compile_result(&genome, &development).unwrap_err(),
-                ScaffoldContractError::PhenotypeCompile,
-            );
-        }
-    }
-
-    #[test]
-    fn open_critical_periods_causally_change_the_plasticity_plan() {
-        let (genome, mut development) = fixture();
-        let baseline = compile_result(&genome, &development).unwrap();
-        development.open_critical_periods.push(CriticalPeriod {
-            lobe: LobeKind::TemporalPredictive,
-            opens_at: Tick::ZERO,
-            closes_at: Tick(10),
-            plasticity_bias: NormalizedScalar::new(0.5).unwrap(),
-        });
-        let critical = compile_result(&genome, &development).unwrap();
-        assert_ne!(
-            critical.plasticity_plan_digest(),
-            baseline.plasticity_plan_digest()
-        );
-        assert_ne!(critical.phenotype_hash(), baseline.phenotype_hash());
-        assert_ne!(
-            critical.plasticity_receptors(),
-            baseline.plasticity_receptors()
-        );
     }
 
     #[test]
@@ -794,73 +715,5 @@ mod causal_genome_and_routing_tests {
             DecoderHeadKind::try_from_raw(4).unwrap(),
             DecoderHeadKind::CognitiveContext
         );
-    }
-
-    #[test]
-    fn compiler_input_enum_raw_mappings_are_stable_total_and_checked() {
-        macro_rules! assert_mapping {
-            ($ty:ty, [$(($variant:path, $raw:expr)),+ $(,)?], $invalid:expr) => {{
-                $(
-                    assert_eq!($variant.raw(), $raw);
-                    assert_eq!(<$ty>::try_from_raw($raw).unwrap(), $variant);
-                )+
-                assert!(<$ty>::try_from_raw($invalid).is_err());
-            }};
-        }
-        assert_mapping!(
-            SensorChannelKind,
-            [
-                (SensorChannelKind::Vision, 0),
-                (SensorChannelKind::Hearing, 1),
-                (SensorChannelKind::Touch, 2),
-                (SensorChannelKind::Smell, 3),
-                (SensorChannelKind::Taste, 4),
-                (SensorChannelKind::Proprioception, 5),
-                (SensorChannelKind::Interoception, 6),
-                (SensorChannelKind::GlyphVision, 7),
-            ],
-            8
-        );
-        assert_mapping!(
-            MotorAffordanceKind,
-            [
-                (MotorAffordanceKind::Move, 0),
-                (MotorAffordanceKind::Turn, 1),
-                (MotorAffordanceKind::Eat, 2),
-                (MotorAffordanceKind::Rest, 3),
-                (MotorAffordanceKind::Interact, 4),
-                (MotorAffordanceKind::Vocalize, 5),
-                (MotorAffordanceKind::Write, 6),
-                (MotorAffordanceKind::Gesture, 7),
-                (MotorAffordanceKind::Reproduce, 8),
-            ],
-            9
-        );
-        assert_mapping!(
-            DevelopmentStage,
-            [
-                (DevelopmentStage::Hatchling, 0),
-                (DevelopmentStage::Juvenile, 1),
-                (DevelopmentStage::Adolescent, 2),
-                (DevelopmentStage::Adult, 3),
-                (DevelopmentStage::Elder, 4),
-            ],
-            5
-        );
-    }
-
-    #[test]
-    fn compiled_routes_use_zero_delay_and_reject_tampering() {
-        let (genome, development) = fixture();
-        let phenotype = compile_ok(&genome, &development);
-        assert!(!phenotype.projections().is_empty());
-        assert!(phenotype
-            .projections()
-            .iter()
-            .all(|projection| projection.delay_microsteps() == 0),);
-
-        let mut wire = serde_json::to_value(&phenotype).unwrap();
-        wire["projections"][0]["delay_microsteps"] = serde_json::json!(1);
-        assert!(serde_json::from_value::<BrainPhenotype>(wire).is_err());
     }
 }

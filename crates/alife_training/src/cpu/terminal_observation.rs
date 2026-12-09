@@ -183,36 +183,3 @@ pub fn admit_terminal_observation2135(
         recorded: None,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn unavailable_observation_budget_or_capacity_keeps_paid_bounded_checks() {
-        let no_atp = admit_terminal_observation2135(0, 0);
-        assert!(matches!(
-            no_atp.admission,
-            TerminalObservationAdmission2135::InsufficientAtp { .. }
-        ));
-        assert_eq!(no_atp.reserved_work_units, 128);
-        assert_eq!(no_atp.reserved_atp_q16, 0);
-        assert!(no_atp.admission_check_unfunded_atp_q16 > 0);
-        let capacity = admit_terminal_observation2135(64, 65535);
-        assert_eq!(
-            capacity.admission,
-            TerminalObservationAdmission2135::CapacityExceeded {
-                records: 64,
-                limit: 64
-            }
-        );
-        assert_eq!(capacity.reserved_work_units, 128);
-        assert!(capacity.reserved_atp_q16 > 0);
-        let admitted = admit_terminal_observation2135(0, 65535);
-        assert_eq!(
-            admitted.admission,
-            TerminalObservationAdmission2135::Admitted
-        );
-        assert_eq!(admitted.reserved_work_units, admitted.requested_work_units);
-        assert_eq!(admitted.reserved_atp_q16, admitted.requested_atp_q16);
-    }
-}

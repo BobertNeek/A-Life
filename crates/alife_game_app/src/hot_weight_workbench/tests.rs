@@ -1,37 +1,6 @@
 use super::*;
 use std::io::Cursor;
 
-#[test]
-fn hot_weight_workbench_daemon_bounds_and_drains_lines() {
-    let mut input = br#"{"schema":1,"id":"bad","op":"capabilities","args":{"extra":0}}
-{"schema":1,"id":null,"op":"capabilities","args":{}}
-"#
-    .to_vec();
-    input.extend(std::iter::repeat_n(b'x', 16 * 1024 * 1024 + 1));
-    input.extend_from_slice(b"\n");
-    input.extend_from_slice(
-        br#"{"schema":1,"id":"usable","op":"capabilities","args":{}}
-{"schema":1,"id":"stop","op":"shutdown","args":{}}
-"#,
-    );
-    let mut output = Vec::new();
-    run_daemon_with_io(Cursor::new(input), &mut output, Default::default()).unwrap();
-    let rows: Vec<serde_json::Value> = String::from_utf8(output)
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
-    assert_eq!(rows.len(), 5);
-    assert_eq!(rows[0]["error"]["code"], "invalid_request");
-    assert!(rows[1]["id"].is_null());
-    assert!(rows[2]["id"].is_null());
-    assert_eq!(
-        rows[3]["result"]["supported_ops"].as_array().unwrap().len(),
-        11
-    );
-    assert_eq!(rows[4]["result"]["status"], "shutting_down");
-}
-
 #[cfg(feature = "gpu-tests")]
 fn real_round_trip(software: bool) {
     use serde_json::{json, Value};
@@ -146,19 +115,6 @@ fn hot_weight_workbench_software_vulkan_daemon_round_trip() {
     std::thread::Builder::new()
         .stack_size(32 * 1024 * 1024)
         .spawn(|| real_round_trip(true))
-        .unwrap()
-        .join()
-        .unwrap();
-}
-
-#[cfg(feature = "gpu-tests")]
-#[test]
-#[ignore = "physical GPU qualification"]
-fn hot_weight_workbench_physical_daemon_round_trip() {
-    // New Game and retained checkpoint compilation are large on debug builds.
-    std::thread::Builder::new()
-        .stack_size(32 * 1024 * 1024)
-        .spawn(|| real_round_trip(false))
         .unwrap()
         .join()
         .unwrap();

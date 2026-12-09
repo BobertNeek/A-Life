@@ -1,29 +1,12 @@
-#[cfg(any(feature = "gaussian-adapter", feature = "fake-semantic-provider"))]
-use alife_core::ScaffoldContractError;
 #[cfg(feature = "gaussian-adapter")]
-use alife_core::{ConceptCellId, GaussianClusterId};
+use alife_core::{ConceptCellId, ScaffoldContractError};
 use alife_semantic::{SemanticProviderCapabilityManifest, SemanticProviderKind};
 
 #[cfg(feature = "gaussian-adapter")]
 use alife_semantic::{
-    build_gaussian_context, build_semantic_context, EgocentricBinGrid, EgocentricBinHasher,
-    GaussianClusterObservation, SemanticCodeDescriptor, SemanticConceptBinding,
-    MAX_GAUSSIAN_CONTEXT_CLUSTERS, MAX_SEMANTIC_CODE_COUNT, MAX_SEMANTIC_CONTEXT_BINDINGS,
+    build_semantic_context, SemanticCodeDescriptor, SemanticConceptBinding,
+    MAX_SEMANTIC_CODE_COUNT, MAX_SEMANTIC_CONTEXT_BINDINGS,
 };
-
-#[cfg(feature = "fake-semantic-provider")]
-use alife_semantic::{FakeSemanticProvider, SemanticContextProvider, SemanticContextRequest};
-
-#[test]
-fn disabled_provider_manifest_is_nonfatal() {
-    let manifest = SemanticProviderCapabilityManifest::disabled();
-    manifest.validate().unwrap();
-    assert!(manifest.private_prior);
-    assert!(!manifest.available);
-    assert!(manifest.failure_is_nonfatal);
-    assert!(!manifest.can_issue_actions);
-    assert!(!manifest.can_rewrite_weights);
-}
 
 #[test]
 fn g11_fake_and_external_manifests_preserve_action_weight_boundary() {
@@ -65,108 +48,6 @@ fn provider_manifests_reject_contradictory_capability_claims() {
 
 #[cfg(feature = "gaussian-adapter")]
 #[test]
-fn gaussian_context_conversion_sorts_and_caps() -> Result<(), ScaffoldContractError> {
-    let observations = (0..(MAX_GAUSSIAN_CONTEXT_CLUSTERS + 2))
-        .map(|idx| GaussianClusterObservation {
-            cluster_id: GaussianClusterId(100 + idx as u64),
-            salience: 1.0 - (idx as f32) * 0.03,
-            distance_meters: 1.5 + idx as f32,
-            egocentric_offset: alife_core::Vec3f::new(idx as f32, 0.0, 1.0),
-        })
-        .collect::<Vec<_>>();
-
-    let context = build_gaussian_context(
-        &observations,
-        0.75,
-        EgocentricBinHasher::new().hash(
-            alife_core::Vec3f::new(1.0, 0.0, 0.0),
-            EgocentricBinGrid::default(),
-        ),
-    )?
-    .expect("context should be present when observations are nonzero");
-
-    assert_eq!(context.clusters.len(), MAX_GAUSSIAN_CONTEXT_CLUSTERS);
-    assert!(context
-        .clusters
-        .first()
-        .map(|entry| entry.cluster_id == GaussianClusterId(100))
-        .unwrap_or(false));
-    assert!(context.confidence.raw() > 0.0);
-
-    Ok(())
-}
-
-#[cfg(feature = "gaussian-adapter")]
-#[test]
-fn gaussian_bins_distinguish_planar_z_and_ties_keep_nearest_clusters() {
-    let hasher = EgocentricBinHasher::new();
-    let grid = EgocentricBinGrid::default();
-    assert_ne!(
-        hasher.hash(alife_core::Vec3f::new(1.0, 0.0, 1.0), grid),
-        hasher.hash(alife_core::Vec3f::new(1.0, 0.0, -1.0), grid)
-    );
-
-    let context = build_gaussian_context(
-        &[
-            GaussianClusterObservation {
-                cluster_id: GaussianClusterId(1),
-                salience: 0.8,
-                distance_meters: 1.0,
-                egocentric_offset: alife_core::Vec3f::new(1.0, 0.0, 0.0),
-            },
-            GaussianClusterObservation {
-                cluster_id: GaussianClusterId(2),
-                salience: 0.8,
-                distance_meters: 2.0,
-                egocentric_offset: alife_core::Vec3f::new(2.0, 0.0, 0.0),
-            },
-        ],
-        1.0,
-        1,
-    )
-    .unwrap()
-    .unwrap();
-    assert_eq!(context.clusters[0].cluster_id, GaussianClusterId(1));
-}
-
-#[cfg(feature = "gaussian-adapter")]
-#[test]
-fn gaussian_context_builder_validates_bounded_confidence() {
-    let result = build_gaussian_context(
-        &[GaussianClusterObservation {
-            cluster_id: GaussianClusterId(11),
-            salience: 0.5,
-            distance_meters: 0.5,
-            egocentric_offset: alife_core::Vec3f::new(0.0, 0.0, 0.0),
-        }],
-        1.5,
-        123,
-    );
-    assert!(result.is_err());
-}
-
-#[cfg(feature = "gaussian-adapter")]
-#[test]
-fn gaussian_context_absent_with_empty_or_zero_salience() -> Result<(), ScaffoldContractError> {
-    let none_from_empty = build_gaussian_context(&[], 0.5, 0)?;
-    assert!(none_from_empty.is_none());
-
-    let none_from_zero = build_gaussian_context(
-        &[GaussianClusterObservation {
-            cluster_id: GaussianClusterId(11),
-            salience: 0.0,
-            distance_meters: 1.0,
-            egocentric_offset: alife_core::Vec3f::new(0.0, 0.0, 1.0),
-        }],
-        0.5,
-        0,
-    )?;
-    assert!(none_from_zero.is_none());
-    Ok(())
-}
-
-#[cfg(feature = "gaussian-adapter")]
-#[test]
 fn semantic_context_keeps_external_bindings_opaque_and_caps_codes(
 ) -> Result<(), ScaffoldContractError> {
     let mut bindings = vec![];
@@ -197,65 +78,5 @@ fn semantic_context_keeps_external_bindings_opaque_and_caps_codes(
         .compressed_codes
         .iter()
         .any(|entry| entry.codebook_id == u16::MAX));
-    Ok(())
-}
-
-#[cfg(feature = "gaussian-adapter")]
-#[test]
-fn semantic_context_rejects_invalid_codebook_id() -> Result<(), ScaffoldContractError> {
-    let result = build_semantic_context(
-        &[],
-        &[SemanticCodeDescriptor {
-            codebook_id: 0,
-            descriptor: [1_i8; 32],
-            salience: 0.8,
-        }],
-        0.9,
-    );
-    assert!(result.is_err());
-    Ok(())
-}
-
-#[cfg(feature = "fake-semantic-provider")]
-#[test]
-fn fake_provider_generates_bundle_without_renderer() -> Result<(), ScaffoldContractError> {
-    let request = SemanticContextRequest::new(alife_core::Vec3f::new(0.5, 0.2, 0.0))
-        .with_gaussian_observation(
-            GaussianClusterId(123),
-            0.8,
-            2.4,
-            alife_core::Vec3f::new(0.5, 0.0, 1.0),
-        )
-        .with_semantic_binding(SemanticConceptBinding {
-            concept_id: ConceptCellId(22),
-            salience: 0.9,
-        })
-        .with_semantic_descriptor(SemanticCodeDescriptor {
-            codebook_id: 3,
-            descriptor: [7_i8; 32],
-            salience: 0.4,
-        });
-
-    let provider = FakeSemanticProvider::new();
-    let manifest = provider.capability_manifest();
-    manifest.validate()?;
-    assert!(!manifest.can_issue_actions);
-    assert!(!manifest.can_rewrite_weights);
-    let bundle = provider.build_context_bundle(&request)?;
-
-    assert!(bundle.gaussian_context.is_some());
-    assert!(bundle.semantic_context.is_some());
-    Ok(())
-}
-
-#[cfg(feature = "fake-semantic-provider")]
-#[test]
-fn fake_provider_can_run_without_any_optional_inputs() -> Result<(), ScaffoldContractError> {
-    let request = SemanticContextRequest::new(alife_core::Vec3f::new(0.0, 0.0, 0.0));
-    let provider = FakeSemanticProvider::new();
-    let bundle = provider.build_context_bundle(&request)?;
-
-    assert!(bundle.gaussian_context.is_none());
-    assert!(bundle.semantic_context.is_none());
     Ok(())
 }

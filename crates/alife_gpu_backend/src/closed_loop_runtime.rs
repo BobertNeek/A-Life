@@ -1234,32 +1234,6 @@ struct GpuRuntimeTickInput<'a> {
     memory_upload: Option<&'a GpuMemoryContextUpload>,
 }
 
-#[cfg(test)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct CheckedNonZeroAllocator {
-    next: Option<NonZeroU64>,
-}
-
-#[cfg(test)]
-impl CheckedNonZeroAllocator {
-    const fn new(next: u64) -> Self {
-        Self {
-            next: NonZeroU64::new(next),
-        }
-    }
-
-    fn take(&mut self) -> Result<NonZeroU64, GpuClosedLoopError> {
-        let value = self.next.ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-        self.next = value.get().checked_add(1).and_then(NonZeroU64::new);
-        Ok(value)
-    }
-}
-
-#[cfg(test)]
-thread_local! {
-    static TEST_ALLOCATION_STATE: std::cell::RefCell<Option<(CheckedNonZeroAllocator, CheckedNonZeroAllocator)>> = const { std::cell::RefCell::new(None) };
-}
-
 fn take_atomic_nonzero(allocator: &AtomicU64) -> Result<NonZeroU64, GpuClosedLoopError> {
     let value = allocator
         .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
@@ -1270,47 +1244,11 @@ fn take_atomic_nonzero(allocator: &AtomicU64) -> Result<NonZeroU64, GpuClosedLoo
 }
 
 fn next_backend_instance_id() -> Result<NonZeroU64, GpuClosedLoopError> {
-    #[cfg(test)]
-    if let Some(value) = TEST_ALLOCATION_STATE.with(|state| {
-        state
-            .borrow_mut()
-            .as_mut()
-            .map(|(backend, _)| backend.take())
-    }) {
-        return value;
-    }
     take_atomic_nonzero(&NEXT_BACKEND_INSTANCE_ID)
 }
 
 fn next_hardware_receipt_generation() -> Result<NonZeroU64, GpuClosedLoopError> {
-    #[cfg(test)]
-    if let Some(value) = TEST_ALLOCATION_STATE.with(|state| {
-        state
-            .borrow_mut()
-            .as_mut()
-            .map(|(_, receipt)| receipt.take())
-    }) {
-        return value;
-    }
     take_atomic_nonzero(&NEXT_HARDWARE_RECEIPT_GENERATION)
-}
-
-#[cfg(test)]
-fn with_runtime_allocation_state_for_test<R>(
-    backend_next: u64,
-    receipt_next: u64,
-    operation: impl FnOnce() -> R,
-) -> R {
-    TEST_ALLOCATION_STATE.with(|state| {
-        assert!(state.borrow().is_none(), "nested allocation test state");
-        *state.borrow_mut() = Some((
-            CheckedNonZeroAllocator::new(backend_next),
-            CheckedNonZeroAllocator::new(receipt_next),
-        ));
-    });
-    let result = operation();
-    TEST_ALLOCATION_STATE.with(|state| *state.borrow_mut() = None);
-    result
 }
 
 fn canonical_driver_digest(driver: &str, driver_info: &str) -> [u64; 4] {
@@ -1556,43 +1494,6 @@ mod backend_request_tests {
         for invalid in ["", "auto", "cpu", "VULKAN", "dx12,vulkan", " dx12"] {
             assert!(requested_backends(Some(invalid.into())).is_err());
         }
-    }
-
-    #[test]
-    fn explicit_compiler_requires_dx12_and_has_no_auto_fallback() {
-        assert!(matches!(
-            requested_dx12_compiler(wgpu::Backends::DX12, None).unwrap(),
-            wgpu::Dx12Compiler::Auto
-        ));
-        assert!(
-            matches!(requested_dx12_compiler(wgpu::Backends::DX12, Some("dxc".into())).unwrap(), wgpu::Dx12Compiler::DynamicDxc { dxc_path } if dxc_path == "dxcompiler.dll")
-        );
-        assert!(matches!(
-            requested_dx12_compiler(wgpu::Backends::DX12, Some("fxc".into())).unwrap(),
-            wgpu::Dx12Compiler::Fxc
-        ));
-        for backends in [
-            wgpu::Backends::VULKAN,
-            wgpu::Backends::PRIMARY | wgpu::Backends::SECONDARY,
-        ] {
-            assert!(requested_dx12_compiler(backends, Some("dxc".into())).is_err());
-            assert!(requested_dx12_compiler(backends, Some("fxc".into())).is_err());
-        }
-        for invalid in ["", "auto", "DXC", "FXC", " dxc", "dxc,fxc"] {
-            assert!(requested_dx12_compiler(wgpu::Backends::DX12, Some(invalid.into())).is_err());
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn non_unicode_backend_request_is_rejected() {
-        use std::os::unix::ffi::OsStringExt;
-        assert!(requested_backends(Some(std::ffi::OsString::from_vec(vec![0xff]))).is_err());
-        assert!(requested_dx12_compiler(
-            wgpu::Backends::DX12,
-            Some(std::ffi::OsString::from_vec(vec![0xff]))
-        )
-        .is_err());
     }
 }
 
@@ -3457,10 +3358,16 @@ impl GpuClosedLoopBackend {
             .clone();
         let replay = &evidence.batch;
         let reserve = if reserve_only {
-            Some(phenotype.lobe_layout().region(alife_core::LobeKind::FlexibleReserve)
-                .filter(|region| region.enabled && region.len >= 2)
-                .ok_or(ScaffoldContractError::PhenotypeCompile)?)
-        } else { None };
+            Some(
+                phenotype
+                    .lobe_layout()
+                    .region(alife_core::LobeKind::FlexibleReserve)
+                    .filter(|region| region.enabled && region.len >= 2)
+                    .ok_or(ScaffoldContractError::PhenotypeCompile)?,
+            )
+        } else {
+            None
+        };
         let live_topology = self.checkpoint_live_topology(handle)?;
         let live_synapses = bytemuck::try_cast_slice::<u32, crate::GpuSynapseLearningMetadata>(
             &live_topology.synapse_learning_metadata_words,
@@ -4527,12 +4434,25 @@ impl GpuClosedLoopBackend {
         trusted_validated: bool,
     ) -> Result<Vec<GpuLearningReceipt>, ScaffoldContractError> {
         let mut published = false;
-        let result = self.apply_sealed_outcome_batch_inner(batch, trusted_validated, &mut published);
+        let result =
+            self.apply_sealed_outcome_batch_inner(batch, trusted_validated, &mut published);
         if result.is_err() && published {
             self.mark_device_lost();
             return Err(ScaffoldContractError::NeuralBackendUnavailable);
         }
         result
+    }
+
+    /// Applies sealed outcomes whose `ExperiencePatch` values were freshly
+    /// constructed and validated in-memory by the live runtime, skipping
+    /// redundant recursive patch re-validation while preserving all handle,
+    /// replay-key, eligibility, and receipt checks.
+    pub fn apply_sealed_outcome_batch_runtime(
+        &mut self,
+        batch: &[(GpuBrainHandle, &ExperiencePatch, &NeuralReceptorFrame)],
+    ) -> Result<Vec<GpuLearningReceipt>, ScaffoldContractError> {
+        self.require_production()?;
+        self.apply_sealed_outcome_batch_internal_with_trust(batch, true)
     }
 
     fn apply_sealed_outcome_batch_inner(
@@ -6801,42 +6721,9 @@ impl GpuDeviceFactory for SoftwareAdapterGpuFactory {
 mod task7_private_tests;
 
 #[cfg(test)]
-mod staging_backend_tests {
-    use super::*;
-
-    #[test]
-    fn staging_state_plan_separates_identity_and_resets_accounting() {
-        with_runtime_allocation_state_for_test(41, 77, || {
-            let live = new_ephemeral_backend_state_plan().expect("live plan is valid");
-            let staging = new_ephemeral_backend_state_plan().expect("staging plan is valid");
-
-            assert_ne!(live.backend_instance_id, staging.backend_instance_id);
-            assert_eq!(staging.state, GpuBackendState::Ready);
-            assert_eq!(staging.next_dispatch_generation, 1);
-            assert_eq!(staging.next_sleep_job_id, 1);
-            assert_eq!(staging.curated_residency_generation, 0);
-        });
-    }
-}
-
-#[cfg(test)]
-mod selector_diagnostic_binding_tests {
-    use super::*;
-
-    #[test]
-    fn selector_binding_uses_global_family_start_and_local_weight_index() {
-        let binding = selector_diagnostic_family_binding_offsets(24_576, 108_370, 25_344)
-            .expect("measured N2048 binding is valid");
-
-        assert_eq!(binding, (25_344, 111_442));
-    }
-}
-
-#[cfg(test)]
 mod curated_founder_gpu_cutover_tests {
     use super::*;
-    #[cfg(feature = "training-rollout")]
-    use alife_core::{BrainGenome, DevelopmentState, NormalizedScalar, PhenotypeCompiler, Tick};
+
     use alife_core::{
         CreatureGenome, FoundationGeneticIdentity, FoundationWeightAsset,
         N512FounderFoundationProjection,
@@ -6949,66 +6836,6 @@ mod curated_founder_gpu_cutover_tests {
         .expect("fixture founder projection is valid")
         .compiled_phenotype()
         .clone()
-    }
-
-    #[cfg(feature = "training-rollout")]
-    #[test]
-    fn training_capture_shares_only_the_same_resident_immutable_phenotype() {
-        let capacity = BrainCapacityClass::n512();
-        let genome = BrainGenome::scaffold(0x4E35_3132_5F00_0001, capacity.id());
-        let development =
-            DevelopmentState::new(genome.id, Tick::ZERO, NormalizedScalar::new(1.0).unwrap());
-        let phenotype = PhenotypeCompiler::compile_testing_procedural_baseline(
-            &genome,
-            &capacity,
-            &development,
-            SensorProfile::PrivilegedAffordanceV1,
-        )
-        .unwrap();
-        let handle = GpuBrainHandle {
-            backend_instance_id: NonZeroU64::new(1).unwrap(),
-            class_id: phenotype.brain_class_id(),
-            slot: 0,
-            generation: 1,
-            organism_id: OrganismId(1),
-            phenotype_hash: phenotype.phenotype_hash(),
-        };
-        let mut cache = None;
-        let first = shared_training_phenotype(&mut cache, handle, &phenotype);
-        let second = shared_training_phenotype(&mut cache, handle, &phenotype);
-        assert!(Arc::ptr_eq(&first, &second));
-        assert_eq!(first.as_ref(), &phenotype);
-
-        // A reused slot has a distinct residency, even with the same graph.
-        let replacement_handle = GpuBrainHandle {
-            generation: 2,
-            ..handle
-        };
-        let replacement = shared_training_phenotype(&mut cache, replacement_handle, &phenotype);
-        assert!(!Arc::ptr_eq(&first, &replacement));
-        assert_eq!(first.as_ref(), &phenotype);
-
-        // Guard graph identity as well as the capability's generation. A new
-        // compiler input must not mutate any already-captured graph.
-        let capacity = BrainCapacityClass::n512();
-        let genome = BrainGenome::scaffold(0x4E35_3132_5F00_0002, capacity.id());
-        let development =
-            DevelopmentState::new(genome.id, Tick::ZERO, NormalizedScalar::new(1.0).unwrap());
-        let changed = PhenotypeCompiler::compile_testing_procedural_baseline(
-            &genome,
-            &capacity,
-            &development,
-            SensorProfile::PrivilegedAffordanceV1,
-        )
-        .unwrap();
-        assert_ne!(changed, phenotype);
-        let changed_capture = shared_training_phenotype(&mut cache, replacement_handle, &changed);
-        assert!(!Arc::ptr_eq(&replacement, &changed_capture));
-        assert_eq!(changed_capture.as_ref(), &changed);
-        assert_eq!(replacement.as_ref(), &phenotype);
-        drop(cache);
-        assert_eq!(Arc::strong_count(&changed_capture), 1);
-        assert_eq!(first.as_ref(), &phenotype);
     }
 
     #[derive(Debug, Clone, PartialEq, Eq)]

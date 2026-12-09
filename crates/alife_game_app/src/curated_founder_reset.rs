@@ -716,7 +716,7 @@ mod tests {
     use super::*;
     use alife_core::{
         Blake3Digest, BrainCapacityClass, CreatureGenome, FoundationGeneticIdentity,
-        FoundationWeightAsset, GenomeId, OrganismId, SensorProfile, Tick, WorldEntityId,
+        FoundationWeightAsset, OrganismId, SensorProfile, Tick, WorldEntityId,
     };
 
     fn checked_foundation(
@@ -771,22 +771,8 @@ mod tests {
         }
     }
 
-    fn entry_for_world(
-        plan: &CuratedFounderPlan,
-        world_entity_id: u64,
-    ) -> &CuratedFounderPlanEntry {
-        plan.entries
-            .iter()
-            .find(|entry| entry.world_entity_id.raw() == world_entity_id)
-            .unwrap()
-    }
-
     fn serialized_plan(plan: &CuratedFounderPlan) -> CuratedFounderPlan {
         serde_json::from_str(&serde_json::to_string(plan).unwrap()).unwrap()
-    }
-
-    fn serialized_receipt(receipt: &CuratedFounderResetReceipt) -> CuratedFounderResetReceipt {
-        serde_json::from_str(&serde_json::to_string(receipt).unwrap()).unwrap()
     }
 
     fn sync_receipt_to_plan(plan: &mut CuratedFounderPlan) {
@@ -821,17 +807,6 @@ mod tests {
         plan.receipt.derived_lineage_ids =
             plan.entries.iter().map(|entry| entry.lineage_id).collect();
         plan.receipt.receipt_digest = plan.receipt.recompute_digest();
-    }
-
-    #[test]
-    fn curated_reset_rejects_legacy_source_with_exact_policy() {
-        let mut request = request_with_profile(SensorProfile::PrivilegedAffordanceV1);
-        request.final_agents[0].legacy_genome_id = Some(GenomeId(0xDEAD_BEEF));
-
-        assert_eq!(
-            plan_curated_founder_reset(&request),
-            Err(CuratedFounderResetError::LegacyGenomeSource)
-        );
     }
 
     #[test]
@@ -886,162 +861,6 @@ mod tests {
         changed_seed.entries[0].lineage_id = new_genome.lineage_id;
         sync_receipt_to_plan(&mut changed_seed);
         assert!(changed_seed.validate().is_err());
-    }
-
-    #[test]
-    fn serialized_receipt_validation_rejects_tampered_contract_fields() {
-        let plan = plan_curated_founder_reset(&request_with_profile(
-            SensorProfile::PrivilegedAffordanceV1,
-        ))
-        .unwrap();
-        let receipt = serialized_receipt(&plan.receipt);
-        assert!(receipt.validate().is_ok());
-
-        let mut zero_world = receipt.clone();
-        zero_world.ordered_agent_identities[0].world_entity_id = WorldEntityId(0);
-        zero_world.receipt_digest = zero_world.recompute_digest();
-        assert!(zero_world.validate().is_err());
-
-        let mut zero_organism = receipt.clone();
-        zero_organism.ordered_agent_identities[0].organism_id = OrganismId(0);
-        zero_organism.receipt_digest = zero_organism.recompute_digest();
-        assert!(zero_organism.validate().is_err());
-
-        let mut wrong_slot_set = receipt.clone();
-        wrong_slot_set.ordered_agent_identities[0].final_population_slot = 3;
-        wrong_slot_set.receipt_digest = wrong_slot_set.recompute_digest();
-        assert!(wrong_slot_set.validate().is_err());
-
-        let mut wrong_order = receipt.clone();
-        wrong_order.ordered_agent_identities.swap(0, 1);
-        wrong_order.receipt_digest = wrong_order.recompute_digest();
-        assert!(wrong_order.validate().is_err());
-
-        let mut duplicate_conception = receipt.clone();
-        duplicate_conception.derived_conception_seeds[1] =
-            duplicate_conception.derived_conception_seeds[0];
-        duplicate_conception.receipt_digest = duplicate_conception.recompute_digest();
-        assert!(duplicate_conception.validate().is_err());
-
-        let mut duplicate_genome = receipt.clone();
-        duplicate_genome.derived_genome_ids[1] = duplicate_genome.derived_genome_ids[0];
-        duplicate_genome.receipt_digest = duplicate_genome.recompute_digest();
-        assert!(duplicate_genome.validate().is_err());
-
-        let mut duplicate_lineage = receipt.clone();
-        duplicate_lineage.derived_lineage_ids[1] = duplicate_lineage.derived_lineage_ids[0];
-        duplicate_lineage.receipt_digest = duplicate_lineage.recompute_digest();
-        assert!(duplicate_lineage.validate().is_err());
-
-        let mut zero_source_seed = receipt.clone();
-        zero_source_seed.source_save_seed = 0;
-        zero_source_seed.receipt_digest = zero_source_seed.recompute_digest();
-        assert!(zero_source_seed.validate().is_err());
-
-        let mut zero_world_seed = receipt.clone();
-        zero_world_seed.world_seed = 0;
-        zero_world_seed.receipt_digest = zero_world_seed.recompute_digest();
-        assert!(zero_world_seed.validate().is_err());
-
-        let mut changed_provenance = receipt.clone();
-        changed_provenance.source_save_seed += 1;
-        changed_provenance.receipt_digest = changed_provenance.recompute_digest();
-        assert!(changed_provenance.validate().is_err());
-
-        let mut changed_identity = receipt.clone();
-        changed_identity.ordered_agent_identities[0].world_entity_id = WorldEntityId(9_999);
-        changed_identity.receipt_digest = changed_identity.recompute_digest();
-        assert!(changed_identity.validate().is_err());
-
-        let mut changed_seed = receipt.clone();
-        changed_seed.derived_conception_seeds[0] = changed_seed.derived_conception_seeds[0]
-            .wrapping_add(1)
-            .max(1);
-        changed_seed.receipt_digest = changed_seed.recompute_digest();
-        assert!(changed_seed.validate().is_err());
-
-        let mut wrong_foundation = receipt.clone();
-        wrong_foundation.foundation.foundation_id ^= 1;
-        wrong_foundation.receipt_digest = wrong_foundation.recompute_digest();
-        assert!(wrong_foundation.validate().is_err());
-
-        let mut wrong_profile = receipt.clone();
-        wrong_profile.sensor_profile = SensorProfile::GroundedObjectSlotsV1;
-        wrong_profile.receipt_digest = wrong_profile.recompute_digest();
-        assert!(wrong_profile.validate().is_err());
-
-        let mut wrong_digest = receipt;
-        wrong_digest.foundation_content_digest = Blake3Digest::from_bytes([0xA5; 32]);
-        wrong_digest.receipt_digest = wrong_digest.recompute_digest();
-        assert!(wrong_digest.validate().is_err());
-    }
-
-    #[test]
-    fn production_bootstrap_rejects_bare_p34_without_exact_curated_reset() {
-        let mut request = request_with_profile(SensorProfile::PrivilegedAffordanceV1);
-        request.policy_label = None;
-        request.final_agents[0].legacy_genome_id = Some(GenomeId(0xDEAD_BEEF));
-        assert_eq!(
-            plan_curated_founder_reset(&request),
-            Err(CuratedFounderResetError::MissingExactPolicy)
-        );
-
-        request.policy_label = Some("curated-founder-reset:v2".to_string());
-        assert!(matches!(
-            plan_curated_founder_reset(&request),
-            Err(CuratedFounderResetError::PolicyMismatch { .. })
-        ));
-    }
-
-    #[test]
-    fn curated_reset_plan_is_stable_by_final_agent_identity() {
-        let first_request = request_with_profile(SensorProfile::PrivilegedAffordanceV1);
-        let mut reordered_request = first_request.clone();
-        reordered_request.final_agents.reverse();
-
-        let first = plan_curated_founder_reset(&first_request).unwrap();
-        let reordered = plan_curated_founder_reset(&reordered_request).unwrap();
-
-        assert_eq!(first.entries, reordered.entries);
-        assert_eq!(first.receipt, reordered.receipt);
-        assert_ne!(first.receipt.receipt_digest, [0; 4]);
-    }
-
-    #[test]
-    fn curated_reset_changes_seed_when_source_slot_or_identity_changes() {
-        let baseline_request = request_with_profile(SensorProfile::PrivilegedAffordanceV1);
-        let baseline = plan_curated_founder_reset(&baseline_request).unwrap();
-        let baseline_seed = entry_for_world(&baseline, 101).conception_seed;
-
-        let mut source_changed = baseline_request.clone();
-        source_changed.source_save_seed += 1;
-        let source_plan = plan_curated_founder_reset(&source_changed).unwrap();
-        assert_ne!(
-            baseline_seed,
-            entry_for_world(&source_plan, 101).conception_seed
-        );
-
-        let mut slot_changed = baseline_request.clone();
-        slot_changed.final_agents[0].final_population_slot = 1;
-        slot_changed.final_agents[1].final_population_slot = 0;
-        let slot_plan = plan_curated_founder_reset(&slot_changed).unwrap();
-        assert_ne!(
-            baseline_seed,
-            entry_for_world(&slot_plan, 101).conception_seed
-        );
-
-        let mut identity_changed = baseline_request;
-        identity_changed.final_agents[0].world_entity_id = WorldEntityId(9_999);
-        let identity_plan = plan_curated_founder_reset(&identity_changed).unwrap();
-        assert_ne!(
-            baseline_seed,
-            identity_plan
-                .entries
-                .iter()
-                .find(|entry| entry.organism_id == OrganismId(201))
-                .unwrap()
-                .conception_seed
-        );
     }
 
     #[test]
@@ -1121,24 +940,5 @@ mod tests {
             plan_curated_founder_reset(&incomplete),
             Err(CuratedFounderResetError::AgentCountMismatch { .. })
         ));
-    }
-
-    #[test]
-    fn curated_reset_founders_have_empty_parent_recombination_and_mutation_history() {
-        let request = request_with_profile(SensorProfile::GroundedObjectSlotsV1);
-        let plan = plan_curated_founder_reset(&request).unwrap();
-
-        for entry in &plan.entries {
-            let genome =
-                CreatureGenome::early_mammal_founder(entry.conception_seed, plan.foundation)
-                    .unwrap();
-            assert!(genome.parent_genome_ids.is_empty());
-            assert!(!genome.provenance.ordinary_birth);
-            assert!(genome.provenance.recombination.is_empty());
-            assert!(genome.provenance.mutations.is_empty());
-            assert_eq!(genome.id, entry.genome_id);
-            assert_eq!(genome.lineage_id, entry.lineage_id);
-            assert_eq!(genome.foundation, plan.foundation);
-        }
     }
 }

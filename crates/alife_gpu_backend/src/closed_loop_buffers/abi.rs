@@ -416,12 +416,15 @@ pub struct GpuConsolidationRequestRecord {
     pub reserved_tail: [u32; 2],
 }
 
-gpu_record!(#[derive(serde::Serialize, serde::Deserialize)] GpuReplaySynapseSpanRecord {
-    local_synapse_id: u32,
-    sample_start: u32,
-    sample_count: u32,
-    reserved: u32
-});
+gpu_record!(
+    #[derive(serde::Serialize, serde::Deserialize)]
+    GpuReplaySynapseSpanRecord {
+        local_synapse_id: u32,
+        sample_start: u32,
+        sample_count: u32,
+        reserved: u32
+    }
+);
 gpu_record!(GpuSlotLearningStateRecord {
     schema_version: u32,
     active_weight_bank: u32,

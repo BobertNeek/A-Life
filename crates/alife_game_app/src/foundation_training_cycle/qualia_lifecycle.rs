@@ -11,11 +11,11 @@ use alife_world::{
     QuarantineProvenance, SelectionExposureProvenance,
 };
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::path::Path;
 
 use super::Result;
-use crate::{GameAppShellError, gpu_live_runtime::GpuLiveBrainRuntime};
+use crate::{gpu_live_runtime::GpuLiveBrainRuntime, GameAppShellError};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

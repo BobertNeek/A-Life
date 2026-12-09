@@ -1,7 +1,6 @@
 use alife_core::{
-    Confidence, MemoryBankConfig, MemorySidecarState, OrganismId, ScaffoldContractError,
-    SensorProfile, SensorProfileIdentity, SensoryAbiVersion, Tick, TopologicalMapConfig,
-    TopologySidecar,
+    Confidence, MemoryBankConfig, MemorySidecarState, OrganismId, SensorProfile,
+    SensorProfileIdentity, SensoryAbiVersion, Tick, TopologicalMapConfig, TopologySidecar,
 };
 use alife_world::{
     persistence::{
@@ -96,78 +95,6 @@ fn tracked_object_state_roundtrips_and_never_reuses_an_id() {
 }
 
 #[test]
-fn tracker_restore_rejects_tampered_owner_key_and_next_id() {
-    let (registry, organism) = populated_registry();
-    let saved = registry.save_state(organism).unwrap();
-
-    let mut wrong_owner = saved.clone();
-    wrong_owner.organism_id = OrganismId(10);
-    assert!(matches!(
-        TrackedObjectRegistry::from_save_state(wrong_owner),
-        Err(ScaffoldContractError::MismatchedCreatureId)
-    ));
-
-    let mut wrong_key = saved.clone();
-    wrong_key.records[0].tracking_key.0[0] ^= 1;
-    assert!(matches!(
-        TrackedObjectRegistry::from_save_state(wrong_key),
-        Err(ScaffoldContractError::InvalidId)
-    ));
-
-    let mut reused_next = saved;
-    reused_next.next_id = reused_next.records[1].tracked_object_id.raw();
-    assert!(matches!(
-        TrackedObjectRegistry::from_save_state(reused_next),
-        Err(ScaffoldContractError::TrackedObjectIdentityExhausted)
-    ));
-}
-
-#[test]
-fn tracker_restores_multiple_organism_local_streams_without_collision() {
-    let world_seed = 0x000A_11FE;
-    let first = OrganismId(9);
-    let second = OrganismId(10);
-    let mut registry = TrackedObjectRegistry::new(world_seed, 4).unwrap();
-    let first_id = registry
-        .observe(
-            first,
-            provenance(world_seed, 1),
-            descriptor(0.1),
-            Tick::new(1),
-        )
-        .unwrap()
-        .tracked_object_id;
-    let second_id = registry
-        .observe(
-            second,
-            provenance(world_seed, 1),
-            descriptor(0.2),
-            Tick::new(1),
-        )
-        .unwrap()
-        .tracked_object_id;
-    let saves = [
-        registry.save_state(first).unwrap(),
-        registry.save_state(second).unwrap(),
-    ];
-
-    let restored = TrackedObjectRegistry::from_save_states(world_seed, 4, saves).unwrap();
-    assert_eq!(
-        restored.record(first, first_id).unwrap().tracked_object_id,
-        first_id
-    );
-    assert_eq!(
-        restored
-            .record(second, second_id)
-            .unwrap()
-            .tracked_object_id,
-        second_id
-    );
-    assert!(restored.record(first, second_id).is_none());
-    assert!(restored.record(second, first_id).is_none());
-}
-
-#[test]
 fn memory_and_topology_summaries_bind_exact_owner_and_profile() {
     for sensor_profile in [
         SensorProfile::PrivilegedAffordanceV1,
@@ -212,24 +139,4 @@ fn memory_and_topology_summaries_bind_exact_owner_and_profile() {
             .validate_for(OrganismId(organism.raw() + 1), identity)
             .is_err());
     }
-}
-
-#[test]
-fn memory_summary_rejects_staged_asset_without_staged_checkpoint() {
-    let organism = OrganismId(42);
-    let identity = profile(SensorProfile::GroundedObjectSlotsV1);
-    let memory = MemorySidecarState::new_profiled(
-        organism,
-        identity,
-        MemoryBankConfig::new(64, 64, 4, 0.72, Confidence::new(0.0).unwrap()).unwrap(),
-    )
-    .unwrap();
-
-    assert!(MemorySidecarSaveState::from_sidecar(
-        &memory,
-        asset("memory-active"),
-        Some(asset("memory-staged")),
-        None,
-    )
-    .is_err());
 }

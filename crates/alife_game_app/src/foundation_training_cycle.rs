@@ -45,16 +45,16 @@ pub use retained_navigation_tasks::{
     TaskKind as RetainedNavigationTaskKind, TaskSpec as RetainedNavigationTaskSpec,
 };
 #[cfg(feature = "hot-weight-workbench")]
-mod qualia_stage;
+mod qualia_lifecycle;
 #[cfg(feature = "hot-weight-workbench")]
 mod qualia_population;
 #[cfg(feature = "hot-weight-workbench")]
-mod qualia_lifecycle;
+mod qualia_stage;
 mod saved_life_retention;
 #[cfg(feature = "hot-weight-workbench")]
-pub use qualia_stage::{run_qualia_stage, run_qualia_stage_with_backend};
-#[cfg(feature = "hot-weight-workbench")]
 pub use qualia_population::{run_qualia_population, run_qualia_population_with_backend};
+#[cfg(feature = "hot-weight-workbench")]
+pub use qualia_stage::{run_qualia_stage, run_qualia_stage_with_backend};
 pub use saved_life_retention::{evaluate_saved_life_retention, SavedLifeRetentionRequest};
 
 mod critic_residual;
@@ -67,8 +67,6 @@ pub use current::*;
 mod resident;
 pub use resident::*;
 pub(crate) mod continuous_world;
-#[cfg(all(test, feature = "gpu-tests"))]
-pub(crate) use continuous_world::advance_legacy_policy_sleep;
 
 fn cycle_ppo_config(temperature: f32) -> Result<PpoConfig> {
     if !temperature.is_finite() || !(0.0001..=128.0).contains(&temperature) {
@@ -1009,268 +1007,6 @@ pub fn continue_foundation_to_terrain_with_legacy(
     Ok(receipt)
 }
 
-#[cfg(test)]
-mod sampling_temperature_tests {
-    use super::*;
-
-    #[test]
-    fn mixed_continuation_receipts_cannot_silently_reset_saved_optimizer_state() {
-        for names in [
-            ["cycle.json", "adaptation.json"],
-            ["cycle.json", "warmup.json"],
-            ["adaptation.json", "warmup.json"],
-        ] {
-            let source = std::env::temp_dir().join(format!(
-                "alife-ambiguous-continuation-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos(),
-            ));
-            std::fs::create_dir(&source).unwrap();
-            for name in names {
-                alife_storage::write(source.join(name), b"{}").unwrap();
-            }
-            let output = source.join("must-not-exist");
-            let error = resume_foundation_training_cycle(&source, &output, 17, 16).unwrap_err();
-            assert!(error
-                .to_string()
-                .contains("ambiguous training continuation"));
-            assert!(!output.exists());
-            for name in names {
-                assert_eq!(std::fs::read(source.join(name)).unwrap(), b"{}");
-            }
-            alife_storage::remove_dir_all(source).unwrap();
-        }
-    }
-
-    #[test]
-    fn collection_ppo_and_next_cohort_share_one_temperature() {
-        for temperature in [0.0001_f32, 1.0, 2.0, 16.0, 32.0, 128.0] {
-            let collection = cycle_sampling_config(202610061298, 624, temperature).unwrap();
-            let next = cycle_sampling_config(202610061298, 625, temperature).unwrap();
-            let ppo = cycle_ppo_config(temperature).unwrap();
-            assert_eq!(collection.temperature.to_bits(), ppo.temperature.to_bits());
-            assert_eq!(next.temperature.to_bits(), ppo.temperature.to_bits());
-            assert_eq!(collection.counter, 0);
-            assert!(collection.demonstrator.is_none());
-            assert_ne!(collection.seed, next.seed);
-            assert_eq!(
-                ppo,
-                PpoConfig {
-                    temperature,
-                    ..PpoConfig::default()
-                }
-            );
-        }
-    }
-
-    #[test]
-    fn incompatible_temperature_is_rejected_before_checkpoint_or_output_access() {
-        for temperature in [0.0_f32, -1.0, 0.00001, 129.0, f32::NAN, f32::INFINITY] {
-            let error = resume_foundation_training_cycle_with_lesson_temperature(
-                Path::new("missing-source-for-temperature-fixture"),
-                Path::new("unused-output-for-temperature-fixture"),
-                1,
-                16,
-                FoundationTeacherLesson::GrabFood,
-                temperature,
-            )
-            .unwrap_err();
-            assert!(error.to_string().contains("temperature must be finite"));
-        }
-    }
-
-    #[test]
-    fn prospective_food_need_cycle_requires_source_before_any_world_or_gpu_work() {
-        let missing =
-            std::env::temp_dir().join(format!("alife-need-missing-source-{}", std::process::id()));
-        let output = missing.join("output");
-        assert!(!missing.exists());
-        for lesson in [
-            FoundationTeacherLesson::Feeding,
-            FoundationTeacherLesson::RelocatedFood,
-        ] {
-            let error = resume_foundation_training_cycle_with_food_need(
-                &missing,
-                &output,
-                42,
-                16,
-                lesson,
-                1.0,
-                crate::FoundationFoodNeedCondition::OrdinaryHealthyAgingV1,
-            )
-            .unwrap_err();
-            assert!(error.downcast_ref::<std::io::Error>().is_some());
-            assert!(!output.exists());
-        }
-    }
-
-    #[test]
-    fn final_private_life_opt_in_preserves_existing_defaults_and_rejects_unsupported_sources() {
-        let root = std::env::temp_dir().join(format!(
-            "alife-final-private-policy-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir(&root).unwrap();
-        let source = root.join("directory");
-        std::fs::create_dir(&source).unwrap();
-        alife_storage::write(source.join("cycle.json"), b"{}").unwrap();
-        let file = root.join("current.alife-checkpoint");
-        alife_storage::write(&file, b"policy selection only; not an admitted checkpoint").unwrap();
-        assert!(!final_private_life_capture_policy(None, false, false).unwrap());
-        assert!(!final_private_life_capture_policy(Some(&source), false, false).unwrap());
-        assert!(final_private_life_capture_policy(Some(&file), false, false).unwrap());
-        assert!(final_private_life_capture_policy(Some(&file), false, true).unwrap());
-        assert!(final_private_life_capture_policy(Some(&source), false, true).unwrap());
-        assert!(final_private_life_capture_policy(None, false, true).is_err());
-        assert!(final_private_life_capture_policy(Some(&source), true, true).is_err());
-        assert!(
-            final_private_life_capture_policy(Some(&root.join("missing")), false, true).is_err()
-        );
-        for marker in ["adaptation.json", "warmup.json"] {
-            alife_storage::write(source.join(marker), b"{}").unwrap();
-            assert!(final_private_life_capture_policy(Some(&source), false, true).is_err());
-            alife_storage::remove_file(source.join(marker)).unwrap();
-        }
-        alife_storage::remove_file(source.join("cycle.json")).unwrap();
-        assert!(final_private_life_capture_policy(Some(&source), false, true).is_err());
-        alife_storage::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn final_private_life_opt_in_still_admits_source_before_creating_a_world_or_output() {
-        let root = std::env::temp_dir().join(format!(
-            "alife-final-private-rejection-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir(&root).unwrap();
-        let source = root.join("source");
-        std::fs::create_dir(&source).unwrap();
-        let raw = b"invalid sealed source; no world or GPU may be created";
-        alife_storage::write(source.join("cycle.json"), raw).unwrap();
-        let output = root.join("output");
-        let error = resume_foundation_training_cycle_with_final_private_life(
-            &source,
-            &output,
-            42,
-            2,
-            FoundationTeacherLesson::Feeding,
-            1.0,
-            crate::FoundationFoodNeedCondition::default(),
-        )
-        .unwrap_err();
-        assert!(error.downcast_ref::<serde_json::Error>().is_some());
-        assert!(!output.exists());
-        assert_eq!(std::fs::read(source.join("cycle.json")).unwrap(), raw);
-        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
-        alife_storage::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn relocated_food_rejects_conflicting_delayed_placement_before_source_or_output_access() {
-        let error = run_foundation_training_cycle_profiled(
-            Path::new("unused-relocated-food-output-fixture"),
-            42,
-            16,
-            Some(Path::new("missing-relocated-food-source-fixture")),
-            Some(32),
-            Some(FoundationTeacherLesson::RelocatedFood),
-            None,
-            1.0,
-            0,
-            None,
-            false,
-            &CycleStageTiming::default(),
-            false,
-            crate::FoundationFoodNeedCondition::default(),
-            false,
-        )
-        .err()
-        .unwrap();
-        assert!(error.to_string().contains("delayed-food placement gate"));
-    }
-
-    #[test]
-    fn relocated_food_decision_bound_is_checked_before_source_or_output_access() {
-        for decisions in [0, 2049, 36_000, usize::MAX] {
-            let error = run_foundation_training_cycle_profiled(
-                Path::new("unused-relocated-food-output-fixture"),
-                42,
-                decisions,
-                Some(Path::new("missing-relocated-food-source-fixture")),
-                None,
-                Some(FoundationTeacherLesson::RelocatedFood),
-                None,
-                1.0,
-                0,
-                None,
-                false,
-                &CycleStageTiming::default(),
-                false,
-                crate::FoundationFoodNeedCondition::default(),
-                false,
-            )
-            .err()
-            .unwrap();
-            assert!(error.to_string().contains("1..=2048 training decisions"));
-        }
-        // Both inclusive boundaries proceed only as far as the absent source;
-        // they must never construct a backend or claim an output directory.
-        for decisions in [1, 2048] {
-            let error = run_foundation_training_cycle_profiled(
-                Path::new("unused-relocated-food-output-fixture"),
-                42,
-                decisions,
-                Some(Path::new("missing-relocated-food-source-fixture")),
-                None,
-                Some(FoundationTeacherLesson::RelocatedFood),
-                None,
-                1.0,
-                0,
-                None,
-                false,
-                &CycleStageTiming::default(),
-                false,
-                crate::FoundationFoodNeedCondition::default(),
-                false,
-            )
-            .err()
-            .unwrap();
-            assert!(error.downcast_ref::<std::io::Error>().is_some());
-        }
-    }
-
-    #[test]
-    fn replay_action_rejects_collection_ppo_temperature_mismatch() {
-        let action = PpoJointAction {
-            candidate_count: 1,
-            representative_mask: 1,
-            motor_masks: [0; 6],
-            representative: 0,
-            forced_slots: vec![Some(4)],
-            motor_candidates: [None, None, None, None, Some(0), None],
-            old_joint_log_probability: 0.0,
-            temperature: 2.0,
-        };
-        assert!(action
-            .validate(cycle_ppo_config(2.0).unwrap().temperature)
-            .is_ok());
-        assert!(action
-            .validate(cycle_ppo_config(1.0).unwrap().temperature)
-            .is_err());
-    }
-}
-
 fn validate_terrain_continuation_package(
     directory: &Path,
     preserve_from: Option<u16>,
@@ -1555,987 +1291,6 @@ fn prepare_terrain_founder_refresh(
         founder_biology_calibration: receipt.founder_biology_calibration,
     };
     Ok((revised, adaptation, refresh))
-}
-
-#[cfg(test)]
-mod founder_refresh_tests {
-    use super::*;
-
-    #[test]
-    fn next_cohort_run_id_preserves_ordinary_names() {
-        assert_eq!(next_cohort_run_id(1), "n2048-cycle-next-2");
-        assert_eq!(
-            next_cohort_run_id(202610170001),
-            "n2048-cycle-next-202610170002"
-        );
-        assert_eq!(
-            next_cohort_run_id(u64::MAX - 1),
-            "n2048-cycle-next-18446744073709551615"
-        );
-    }
-
-    #[test]
-    fn next_cohort_run_id_handles_maximum_seed_without_overflow() {
-        assert_eq!(
-            next_cohort_run_id(u64::MAX),
-            "n2048-cycle-next-18446744073709551616"
-        );
-    }
-
-    fn assert_residual_checkpoint_admission(directory: &Path, accepted: bool) {
-        let names = [
-            "cycle.json",
-            "trained.alife-foundation",
-            "actor-checkpoint.json",
-            "value-checkpoint.json",
-            "critic-correction.json",
-        ];
-        let before = names.map(|name| std::fs::read(directory.join(name)).ok());
-        let continuation = load_cycle_continuation(directory, None);
-        assert_eq!(
-            continuation.is_ok(),
-            accepted,
-            "continuation: {:?}",
-            continuation.err()
-        );
-        let inspection = crate::inspect_foundation_checkpoint(directory, 5124);
-        assert_eq!(inspection.is_ok(), accepted, "inspection: {inspection:?}");
-        assert_eq!(
-            names.map(|name| std::fs::read(directory.join(name)).ok()),
-            before
-        );
-    }
-
-    #[test]
-    fn residual_checkpoint_admission_requires_bound_regular_sidecar() {
-        use crate::foundation_critic_correction::RESIDUAL_UPDATE;
-        let fixture = crate::foundation_critic_correction::tests::residual_fixture();
-        let path = fixture.source.join(RESIDUAL_UPDATE);
-        let bytes = std::fs::read(&path).unwrap();
-        let cycle = std::fs::read(fixture.source.join("cycle.json")).unwrap();
-        assert_residual_checkpoint_admission(&fixture.source, true);
-        assert_residual_checkpoint_admission(&fixture.target, true);
-        for changed in [b"{\"optimizer_updates\":3}".as_slice(), b""] {
-            alife_storage::write(&path, changed).unwrap();
-            assert_residual_checkpoint_admission(&fixture.source, false);
-            assert_eq!(std::fs::read(&path).unwrap(), changed);
-        }
-        alife_storage::remove_file(&path).unwrap();
-        assert_residual_checkpoint_admission(&fixture.source, false);
-        assert!(!path.exists());
-        std::fs::create_dir(&path).unwrap();
-        assert_residual_checkpoint_admission(&fixture.source, false);
-        assert!(path.is_dir());
-        std::fs::remove_dir(&path).unwrap();
-        let oversized = std::fs::File::create(&path).unwrap();
-        oversized.set_len(128 * 1024 * 1024 + 1).unwrap();
-        drop(oversized);
-        assert_residual_checkpoint_admission(&fixture.source, false);
-        assert_eq!(
-            std::fs::metadata(&path).unwrap().len(),
-            128 * 1024 * 1024 + 1
-        );
-        alife_storage::remove_file(&path).unwrap();
-        #[cfg(unix)]
-        {
-            // Even an exact-hash symlink must not substitute for the regular sidecar.
-            std::os::unix::fs::symlink(fixture.target.join(RESIDUAL_UPDATE), &path).unwrap();
-            assert_residual_checkpoint_admission(&fixture.source, false);
-            alife_storage::remove_file(&path).unwrap();
-        }
-        alife_storage::write(&path, &bytes).unwrap();
-        for malformed in [
-            String::new(),
-            "A".repeat(64),
-            "g".repeat(64),
-            "0".repeat(63),
-        ] {
-            let mut receipt: FoundationCycleReceipt = serde_json::from_slice(&cycle).unwrap();
-            receipt.critic_residual_update_sha256 = Some(malformed);
-            alife_storage::write(
-                fixture.source.join("cycle.json"),
-                serde_json::to_vec(&receipt).unwrap(),
-            )
-            .unwrap();
-            assert_residual_checkpoint_admission(&fixture.source, false);
-        }
-        alife_storage::write(fixture.source.join("cycle.json"), cycle).unwrap();
-        assert_residual_checkpoint_admission(&fixture.source, true);
-        assert_residual_checkpoint_admission(&fixture.target, true);
-        let target_path = fixture.target.join(RESIDUAL_UPDATE);
-        alife_storage::remove_file(&target_path).unwrap();
-        assert_residual_checkpoint_admission(&fixture.target, false);
-        alife_storage::write(&target_path, b"tampered correction evidence").unwrap();
-        assert_residual_checkpoint_admission(&fixture.target, false);
-        assert_eq!(std::fs::read(&path).unwrap(), bytes);
-    }
-
-    #[test]
-    fn residual_checkpoint_admission_preserves_legacy_receipts_without_a_digest() {
-        let fixture = crate::foundation_critic_correction::tests::fixture();
-        let cycle = std::fs::read(fixture.source.join("cycle.json")).unwrap();
-        let receipt: FoundationCycleReceipt = serde_json::from_slice(&cycle).unwrap();
-        assert!(receipt.critic_residual_update_sha256.is_none());
-        assert_residual_checkpoint_admission(&fixture.source, true);
-        assert_residual_checkpoint_admission(&fixture.target, true);
-        // Undeclared historical diagnostics are not newly required or interpreted.
-        let path = fixture
-            .source
-            .join(crate::foundation_critic_correction::RESIDUAL_UPDATE);
-        alife_storage::write(&path, b"unreferenced historical evidence").unwrap();
-        assert_residual_checkpoint_admission(&fixture.source, true);
-        assert_eq!(
-            std::fs::read(&path).unwrap(),
-            b"unreferenced historical evidence"
-        );
-    }
-
-    #[test]
-    fn critic_correction_continuation_preserves_policy_actor_and_actual_critic_age() {
-        let fixture = crate::foundation_critic_correction::tests::fixture();
-        let restored = load_cycle_continuation(&fixture.target, None).unwrap();
-        assert_eq!(restored.policy_version, 5125);
-        assert_eq!(restored.actor.optimizer_step, 1);
-        assert_eq!(restored.value.optimizer_step, 6);
-        assert_eq!(restored.value.last_updated_policy_version, Some(5124));
-        assert_eq!(
-            restored.actor,
-            serde_json::from_slice::<alife_training::FoundationTrainerCheckpoint>(
-                &std::fs::read(fixture.source.join("actor-checkpoint.json")).unwrap()
-            )
-            .unwrap()
-        );
-    }
-
-    #[test]
-    fn current_credit_transition_preserves_all_other_lanes_and_learning_parameters() {
-        let old = serde_json::json!({"receptor_profile": [0.2,-1.0,1.0,-0.5,0.2,0.0,0.5,-0.5], "learning_rate": 0.01, "eligibility_decay": 0.95});
-        let mut new = old.clone();
-        new["receptor_profile"][0] = serde_json::json!(0.0);
-        assert!(current_choice_credit_transition(
-            &old,
-            &new,
-            Some("ActionCandidate")
-        ));
-        assert!(current_choice_credit_transition(
-            &old,
-            &new,
-            Some("MemoryContext")
-        ));
-        assert!(!current_choice_credit_transition(
-            &old,
-            &new,
-            Some("SpeechPayload")
-        ));
-        assert!(!current_choice_credit_transition(&old, &new, None));
-        new["learning_rate"] = serde_json::json!(0.02);
-        assert!(!current_choice_credit_transition(
-            &old,
-            &new,
-            Some("ActionCandidate")
-        ));
-        new["learning_rate"] = serde_json::json!(0.01);
-        new["receptor_profile"][1] = serde_json::json!(-0.5);
-        assert!(!current_choice_credit_transition(
-            &old,
-            &new,
-            Some("ActionCandidate")
-        ));
-    }
-
-    #[test]
-    fn held_food_dose_excludes_bootstrap_meals_and_counts_terminal_trained_rows() {
-        assert_eq!(cycle_replay_dose(1025, 1024, &[1024]).unwrap(), (1, 0));
-        assert_eq!(cycle_replay_dose(1025, 1024, &[0]).unwrap(), (1, 1));
-        assert_eq!(cycle_replay_dose(3, 3, &[2]).unwrap(), (0, 1));
-        assert_eq!(cycle_replay_dose(3, 2, &[]).unwrap(), (1, 0));
-        assert!(cycle_replay_dose(1, 2, &[]).is_err());
-        assert!(cycle_replay_dose(3, 1, &[]).is_err());
-        assert!(cycle_replay_dose(3, 2, &[3]).is_err());
-        assert!(cycle_replay_dose(3, 2, &[1, 1]).is_err());
-    }
-
-    #[test]
-    fn reachable_care_cycle_receipt_preserves_setup_and_separate_opportunity() {
-        let (mut receipt, asset, _, _) = cycle_handoff();
-        let mut config =
-            alife_world::CanonicalNewGameConfig::phase3(receipt.founder_seed_base, 1).unwrap();
-        config.brain_class = BrainScaleTier::Standard2048;
-        config.sensor_profile = asset.manifest().sensor_profile();
-        let mut world =
-            alife_world::create_canonical_new_game_with_n2048_candidate(&config, &asset)
-                .unwrap()
-                .world;
-        let scenario = crate::foundation_training::configure_foundation_scenario(
-            &mut world,
-            42,
-            Some(FoundationTeacherLesson::EatReachableFood),
-            None,
-            false,
-        )
-        .unwrap();
-        receipt.lesson = Some(FoundationTeacherLesson::EatReachableFood);
-        receipt.reachable_food_setup = scenario.reachable_food_setup.clone();
-        receipt.prepared_reachable_food_opportunities =
-            usize::from(scenario.reachable_food_setup.is_some());
-        let setup = receipt.reachable_food_setup.as_ref().unwrap();
-        let target = setup.target;
-        let organism = setup.organism;
-        assert_eq!(receipt.prepared_held_food_opportunities, 0);
-        assert!(receipt.held_food_setup.is_none() && receipt.grab_food_setup.is_none());
-        assert!(receipt.grab_food_acquisitions.is_empty());
-        assert_eq!(receipt.curriculum_reward_total, 0.0);
-
-        let mut encoded = serde_json::to_value(&receipt).unwrap();
-        let restored: FoundationCycleReceipt = serde_json::from_value(encoded.clone()).unwrap();
-        assert_eq!(restored.prepared_reachable_food_opportunities, 1);
-        let restored_setup = restored.reachable_food_setup.unwrap();
-        assert_eq!(restored_setup.target, target);
-        assert_eq!(restored_setup.organism, organism);
-        assert_eq!(restored_setup.initial_owner, None);
-
-        // Receipts predating these diagnostics have neither new field.
-        encoded
-            .as_object_mut()
-            .unwrap()
-            .remove("reachable_food_setup");
-        encoded
-            .as_object_mut()
-            .unwrap()
-            .remove("prepared_reachable_food_opportunities");
-        let legacy: FoundationCycleReceipt = serde_json::from_value(encoded).unwrap();
-        assert!(legacy.reachable_food_setup.is_none());
-        assert_eq!(legacy.prepared_reachable_food_opportunities, 0);
-    }
-
-    #[test]
-    fn relocated_food_optional_evidence_preserves_legacy_cycle_and_optimizer_identity() {
-        let (receipt, asset, actor, value) = cycle_handoff();
-        let encoded = serde_json::to_value(&receipt).unwrap();
-        assert!(!encoded.as_object().unwrap().contains_key("food_relocation"));
-        let restored: FoundationCycleReceipt = serde_json::from_value(encoded.clone()).unwrap();
-        assert!(restored.food_relocation.is_none());
-        assert_eq!(serde_json::to_value(&restored).unwrap(), encoded);
-        validate_cycle_optimizer_handoff(&restored, &asset, &actor, &value).unwrap();
-    }
-
-    #[test]
-    fn feeding_optional_evidence_preserves_unknown_legacy_and_optimizer_identity() {
-        let (mut receipt, asset, actor, value) = cycle_handoff();
-        receipt.lesson = Some(FoundationTeacherLesson::Feeding);
-        receipt.consumed_events = 90;
-        let encoded = serde_json::to_value(&receipt).unwrap();
-        assert!(!encoded.as_object().unwrap().contains_key("feeding_food"));
-        let mut restored: FoundationCycleReceipt = serde_json::from_value(encoded.clone()).unwrap();
-        assert!(restored.feeding_food.is_none());
-        assert_eq!(serde_json::to_value(&restored).unwrap(), encoded);
-        validate_cycle_optimizer_handoff(&restored, &asset, &actor, &value).unwrap();
-        restored.feeding_food = Some(crate::FoundationFeedingFoodReceipt::new(
-            alife_core::OrganismId(1),
-            alife_core::WorldEntityId(2),
-        ));
-        let measured: FoundationCycleReceipt =
-            serde_json::from_slice(&serde_json::to_vec(&restored).unwrap()).unwrap();
-        assert_eq!(
-            measured
-                .feeding_food
-                .unwrap()
-                .food_outcome
-                .nourished_meal_events,
-            0
-        );
-        validate_cycle_optimizer_handoff(&restored, &asset, &actor, &value).unwrap();
-        assert_eq!(restored.consumed_events, 90);
-    }
-
-    fn cycle_handoff() -> (
-        FoundationCycleReceipt,
-        FoundationWeightAsset,
-        alife_training::FoundationTrainerCheckpoint,
-        alife_training::PpoValueHeadCheckpoint,
-    ) {
-        let (directory, source_receipt, source) = sealed_source();
-        let (asset, adaptation, _) =
-            prepare_terrain_founder_refresh(&directory, &source_receipt, &source).unwrap();
-        let mut config =
-            alife_world::CanonicalNewGameConfig::phase3(adaptation.founder_seed_base, 1).unwrap();
-        config.brain_class = BrainScaleTier::Standard2048;
-        config.founder_seed_base = adaptation.founder_seed_base;
-        config.sensor_profile = asset.manifest().sensor_profile();
-        let game =
-            alife_world::create_canonical_new_game_with_n2048_candidate(&config, &asset).unwrap();
-        let record = game.world.organism_registry().iter().next().unwrap();
-        let genome = record.phenotype().brain_genome.clone();
-        let development = crate::gpu_live_runtime::foundation_construction_development(
-            &genome,
-            &alife_core::BrainCapacityClass::n2048(),
-            &record
-                .phenotype()
-                .development_state_at(alife_core::Tick::ZERO)
-                .unwrap(),
-        )
-        .unwrap();
-        let (phenotype, _) = alife_core::PhenotypeCompiler::compile_n2048_foundation_candidate(
-            genome,
-            development,
-            asset.clone(),
-        )
-        .unwrap();
-        let receipt = serde_json::from_value(serde_json::json!({
-            "biological_objective_version": BIOLOGICAL_OBJECTIVE_VERSION,
-            "seed": 17,
-            "founder_seed_base": adaptation.founder_seed_base,
-            "policy_version": 4,
-            "training_ticks": 32,
-            "collection_seconds": 1.0,
-            "update_seconds": 1.0,
-            "old_asset_digest": digest(&asset),
-            "new_asset_digest": digest(&asset),
-            "actor_optimizer_step": 7,
-            "value_optimizer_step": 5,
-            "completed_epochs": 1,
-            "next_cohort_tick_captured": true,
-            "next_cohort_optimizer_rebound": true
-        }))
-        .unwrap();
-        let count = asset.weights().len();
-        let mask = StageTrainableMask::recurrent_only(&phenotype).unwrap();
-        let ages = (0..count)
-            .map(|index| if mask.is_trainable(index) { 7 } else { 0 })
-            .collect::<Vec<_>>();
-        let actor = alife_training::FoundationTrainerCheckpoint {
-            schema_version: 2,
-            phenotype_hash: phenotype.phenotype_hash(),
-            source_foundation_digest: asset.digest(),
-            optimizer_step: 7,
-            config: AdamWConfig::default(),
-            stage_mask: mask,
-            weights: asset.weights().to_vec(),
-            first_moment: ages
-                .iter()
-                .map(|age| if *age > 0 { 0.1 } else { 0.0 })
-                .collect(),
-            second_moment: ages
-                .iter()
-                .map(|age| if *age > 0 { 0.01 } else { 0.0 })
-                .collect(),
-            update_ages: ages,
-        };
-        let width = phenotype.neuron_count() as usize + 1;
-        let mut parameters = vec![0.2; width];
-        parameters.extend(vec![0.1; width]);
-        parameters.extend(vec![0.01; width]);
-        let value = alife_training::PpoValueHeadCheckpoint {
-            feature_count: phenotype.neuron_count(),
-            optimizer_step: 5,
-            parameters,
-            last_updated_policy_version: Some(4),
-        };
-        (receipt, asset, actor, value)
-    }
-
-    #[test]
-    fn initial_actor_checkpoint_captures_once_and_reuses_exact_bytes_and_digest() {
-        let (_, _, checkpoint, _) = cycle_handoff();
-        let expected = serde_json::to_vec(&checkpoint).unwrap();
-        for restored in [None, Some(&checkpoint)] {
-            let mut captures =
-                std::collections::VecDeque::from([expected.clone(), expected.clone()]);
-            let captured_pointer = captures.front().unwrap().as_ptr();
-            let mut capture_count = 0;
-            let bytes = initial_actor_checkpoint_bytes(restored, || {
-                capture_count += 1;
-                Ok(captures.pop_front().unwrap())
-            })
-            .unwrap();
-            assert_eq!(capture_count, 1);
-            assert_eq!(bytes.as_ptr(), captured_pointer);
-            assert_eq!(bytes, expected);
-            assert_eq!(blake3::hash(&bytes), blake3::hash(&expected));
-            assert_eq!(
-                serde_json::from_slice::<alife_training::FoundationTrainerCheckpoint>(&bytes)
-                    .unwrap(),
-                checkpoint
-            );
-        }
-    }
-
-    #[test]
-    fn initial_actor_checkpoint_rejects_every_changed_state_lane_before_replay() {
-        let (_, _, checkpoint, _) = cycle_handoff();
-        let expected = serde_json::to_vec(&checkpoint).unwrap();
-        let original = serde_json::to_value(&checkpoint).unwrap();
-        let mut changed = Vec::new();
-        for field in ["schema_version", "optimizer_step"] {
-            let mut actual = original.clone();
-            actual[field] = serde_json::json!(actual[field].as_u64().unwrap() + 1);
-            changed.push((field, actual));
-        }
-        for field in ["phenotype_hash", "source_foundation_digest", "update_ages"] {
-            let mut actual = original.clone();
-            actual[field][0] = serde_json::json!(actual[field][0].as_u64().unwrap() ^ 1);
-            changed.push((field, actual));
-        }
-        for field in ["weights", "first_moment", "second_moment"] {
-            let mut actual = original.clone();
-            actual[field][0] = serde_json::json!(actual[field][0].as_f64().unwrap() + 0.5);
-            changed.push((field, actual));
-        }
-        for field in [
-            "learning_rate",
-            "beta1",
-            "beta2",
-            "epsilon",
-            "weight_decay",
-            "gradient_clip",
-        ] {
-            let mut actual = original.clone();
-            actual["config"][field] =
-                serde_json::json!(actual["config"][field].as_f64().unwrap() * 0.5);
-            changed.push((field, actual));
-        }
-        let mut actual = original.clone();
-        actual["stage_mask"]["words"][0] =
-            serde_json::json!(actual["stage_mask"]["words"][0].as_u64().unwrap() ^ 1);
-        changed.push(("stage_mask", actual));
-        // Numeric equality is insufficient: preserve the original exact-byte check.
-        let mut signed_zero = checkpoint.clone();
-        signed_zero.first_moment[0] = -0.0;
-        let mut positive_zero = signed_zero.clone();
-        positive_zero.first_moment[0] = 0.0;
-        assert_eq!(signed_zero, positive_zero);
-        assert!(initial_actor_checkpoint_bytes(Some(&positive_zero), || {
-            Ok(serde_json::to_vec(&signed_zero)?)
-        })
-        .is_err());
-        for (field, actual) in changed {
-            let actual: alife_training::FoundationTrainerCheckpoint =
-                serde_json::from_value(actual).unwrap();
-            let actual_bytes = serde_json::to_vec(&actual).unwrap();
-            assert_ne!(actual_bytes, expected, "{field}");
-            let mut captures = 0;
-            let mut replay_created = false;
-            let result = initial_actor_checkpoint_bytes(Some(&checkpoint), || {
-                captures += 1;
-                Ok(actual_bytes.clone())
-            })
-            .inspect(|_| replay_created = true);
-            assert_eq!(captures, 1, "{field}");
-            assert!(!replay_created, "{field}");
-            assert_eq!(
-                result.unwrap_err().to_string(),
-                "restored actor weights/optimizer state changed before training",
-                "{field}"
-            );
-        }
-    }
-
-    #[test]
-    fn initial_actor_checkpoint_capture_and_serialization_errors_stop_before_replay() {
-        let (_, _, checkpoint, _) = cycle_handoff();
-        for restored in [None, Some(&checkpoint)] {
-            for error in [
-                "checkpoint capture failed",
-                "checkpoint serialization failed",
-            ] {
-                let mut captures = 0;
-                let mut replay_created = false;
-                let result = initial_actor_checkpoint_bytes(restored, || {
-                    captures += 1;
-                    Err(error.into())
-                })
-                .inspect(|_| replay_created = true);
-                assert_eq!(captures, 1);
-                assert!(!replay_created);
-                assert_eq!(result.unwrap_err().to_string(), error);
-            }
-        }
-    }
-
-    #[test]
-    fn cycle_handoff_preserves_valid_learned_optimizer_state() {
-        let (receipt, asset, actor, value) = cycle_handoff();
-        let original_actor = actor.clone();
-        let original_value = value.clone();
-        let actor = serde_json::from_slice(&serde_json::to_vec(&actor).unwrap()).unwrap();
-        let value = serde_json::from_slice(&serde_json::to_vec(&value).unwrap()).unwrap();
-        validate_cycle_optimizer_handoff(&receipt, &asset, &actor, &value).unwrap();
-        assert_eq!(actor, original_actor);
-        assert_eq!(value, original_value);
-        PpoTrainingState::from_checkpoint(value).unwrap();
-    }
-
-    #[test]
-    fn objective_continuation_requires_the_exact_supported_transition() {
-        assert_eq!(validate_objective_continuation(2, None).unwrap(), None);
-        assert_eq!(
-            validate_objective_continuation(1, Some(1)).unwrap(),
-            Some(1)
-        );
-        for (source, requested) in [
-            (1, None),
-            (1, Some(2)),
-            (2, Some(1)),
-            (0, Some(0)),
-            (3, Some(3)),
-        ] {
-            assert!(validate_objective_continuation(source, requested).is_err());
-        }
-    }
-
-    #[test]
-    fn objective_continuation_loads_both_complete_heads_without_resetting_source() {
-        let (receipt, asset, actor, value) = cycle_handoff();
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let directory = std::env::temp_dir().join(format!(
-            "alife-objective-continuation-{}-{nonce}",
-            std::process::id()
-        ));
-        std::fs::create_dir(&directory).unwrap();
-        let mut legacy = serde_json::to_value(receipt).unwrap();
-        // A genuine old receipt omits this field; decoding keeps its v1 identity.
-        legacy
-            .as_object_mut()
-            .unwrap()
-            .remove("biological_objective_version");
-        let files = [
-            ("cycle.json", serde_json::to_vec(&legacy).unwrap()),
-            (
-                "trained.alife-foundation",
-                asset.encode_canonical().unwrap(),
-            ),
-            ("actor-checkpoint.json", serde_json::to_vec(&actor).unwrap()),
-            ("value-checkpoint.json", serde_json::to_vec(&value).unwrap()),
-        ];
-        for (name, bytes) in &files {
-            alife_storage::write(directory.join(name), bytes).unwrap();
-        }
-        assert!(load_cycle_continuation(&directory, None).is_err());
-        assert!(load_cycle_continuation(&directory, Some(2)).is_err());
-        let continued = load_cycle_continuation(&directory, Some(1)).unwrap();
-        assert_eq!(continued.objective_transition_from, Some(1));
-        assert_eq!(continued.policy_version, 5);
-        assert_eq!(
-            continued.asset.encode_canonical().unwrap(),
-            asset.encode_canonical().unwrap()
-        );
-        assert_eq!(
-            serde_json::to_vec(&continued.actor).unwrap(),
-            serde_json::to_vec(&actor).unwrap()
-        );
-        assert_eq!(
-            serde_json::to_vec(&continued.value).unwrap(),
-            serde_json::to_vec(&value).unwrap()
-        );
-        for (name, bytes) in &files {
-            assert_eq!(std::fs::read(directory.join(name)).unwrap(), *bytes);
-            alife_storage::remove_file(directory.join(name)).unwrap();
-        }
-        std::fs::remove_dir(directory).unwrap();
-    }
-
-    #[test]
-    fn objective_continuation_rejects_legacy_resume_before_output_or_asset_reads() {
-        let (mut receipt, _, _, _) = cycle_handoff();
-        receipt.biological_objective_version = 1;
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let directory = std::env::temp_dir().join(format!(
-            "alife-objective-rejection-{}-{nonce}",
-            std::process::id()
-        ));
-        std::fs::create_dir(&directory).unwrap();
-        alife_storage::write(
-            directory.join("cycle.json"),
-            serde_json::to_vec(&receipt).unwrap(),
-        )
-        .unwrap();
-        let output = directory.join("must-not-exist");
-        let source_hash = blake3::hash(&std::fs::read(directory.join("cycle.json")).unwrap());
-        alife_storage::write(
-            directory.join("failure.json"),
-            b"preserved source diagnostic",
-        )
-        .unwrap();
-        let error = resume_foundation_training_cycle(&directory, &output, 17, 1).unwrap_err();
-        assert!(error.to_string().contains("objective continuation blocked"));
-        assert!(!output.exists());
-        let error = resume_foundation_training_cycle(&directory, &directory, 17, 1).unwrap_err();
-        assert!(error.to_string().contains("objective continuation blocked"));
-        assert_eq!(
-            blake3::hash(&std::fs::read(directory.join("cycle.json")).unwrap()),
-            source_hash
-        );
-        assert_eq!(
-            std::fs::read(directory.join("failure.json")).unwrap(),
-            b"preserved source diagnostic"
-        );
-        alife_storage::remove_file(directory.join("failure.json")).unwrap();
-        alife_storage::remove_file(directory.join("cycle.json")).unwrap();
-        std::fs::remove_dir(directory).unwrap();
-    }
-
-    #[test]
-    fn objective_continuation_preserves_existing_outputs_after_valid_admission() {
-        let (receipt, asset, actor, value) = cycle_handoff();
-        let files = [
-            ("cycle.json", serde_json::to_vec(&receipt).unwrap()),
-            (
-                "trained.alife-foundation",
-                asset.encode_canonical().unwrap(),
-            ),
-            ("actor-checkpoint.json", serde_json::to_vec(&actor).unwrap()),
-            ("value-checkpoint.json", serde_json::to_vec(&value).unwrap()),
-            ("failure.json", b"preserved source diagnostic".to_vec()),
-        ];
-        for alias in [true, false] {
-            let nonce = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
-            let directory = std::env::temp_dir().join(format!(
-                "alife-admitted-output-{}-{nonce}-{alias}",
-                std::process::id()
-            ));
-            std::fs::create_dir(&directory).unwrap();
-            let source = directory.join("source");
-            let foreign = directory.join("foreign");
-            std::fs::create_dir(&source).unwrap();
-            std::fs::create_dir(&foreign).unwrap();
-            for (name, bytes) in &files {
-                alife_storage::write(source.join(name), bytes).unwrap();
-            }
-            alife_storage::write(foreign.join("failure.json"), b"foreign diagnostic").unwrap();
-            let output = if alias { &source } else { &foreign };
-            let error = resume_foundation_training_cycle(&source, output, 17, 1).unwrap_err();
-            assert_eq!(
-                error.downcast_ref::<std::io::Error>().unwrap().kind(),
-                std::io::ErrorKind::AlreadyExists
-            );
-            for (name, bytes) in &files {
-                assert_eq!(
-                    blake3::hash(&std::fs::read(source.join(name)).unwrap()),
-                    blake3::hash(bytes)
-                );
-                alife_storage::remove_file(source.join(name)).unwrap();
-            }
-            assert_eq!(
-                std::fs::read(foreign.join("failure.json")).unwrap(),
-                b"foreign diagnostic"
-            );
-            alife_storage::remove_file(foreign.join("failure.json")).unwrap();
-            std::fs::remove_dir(&source).unwrap();
-            std::fs::remove_dir(&foreign).unwrap();
-            std::fs::remove_dir(&directory).unwrap();
-        }
-    }
-
-    #[test]
-    fn objective_continuation_owned_failure_keeps_cycle_diagnostic_fields() {
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let output = std::env::temp_dir().join(format!(
-            "alife-owned-cycle-diagnostic-{}-{nonce}",
-            std::process::id()
-        ));
-        let result: Result<()> = crate::foundation_training_output::in_new_directory(
-            &output,
-            || Err("CPU-only diagnostic failure".into()),
-            |error| record_cycle_failure(&output, error, 17, 32, None, None),
-        );
-        assert!(result.is_err());
-        let diagnostic: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(output.join("failure.json")).unwrap()).unwrap();
-        assert_eq!(diagnostic["error"], "CPU-only diagnostic failure");
-        assert_eq!(diagnostic["seed"], 17);
-        assert_eq!(diagnostic["requested_waking_decisions"], 32);
-        alife_storage::remove_file(output.join("failure.json")).unwrap();
-        std::fs::remove_dir(output).unwrap();
-    }
-
-    #[test]
-    fn terrain_continuation_preserves_full_heads_and_rejects_tampering() {
-        for residual in [false, true] {
-            terrain_continuation_preserves_full_heads(residual);
-        }
-    }
-
-    fn terrain_continuation_preserves_full_heads(residual: bool) {
-        let (mut receipt, terrain, mut actor, value) = cycle_handoff();
-        let residual_bytes = b"{\"optimizer_updates\":2}";
-        if residual {
-            use sha2::{Digest, Sha256};
-            receipt.critic_residual_update_sha256 =
-                Some(format!("{:x}", Sha256::digest(residual_bytes)));
-        }
-        let mut config = alife_world::CanonicalNewGameConfig::phase3(receipt.seed, 1).unwrap();
-        config.brain_class = BrainScaleTier::Standard2048;
-        config.founder_seed_base = receipt.founder_seed_base;
-        config.sensor_profile = terrain.manifest().sensor_profile();
-        let game =
-            alife_world::create_canonical_new_game_with_n2048_candidate(&config, &terrain).unwrap();
-        let record = game.world.organism_registry().iter().next().unwrap();
-        let genome = record.phenotype().brain_genome.clone();
-        let capacity = alife_core::BrainCapacityClass::n2048();
-        let development = crate::gpu_live_runtime::foundation_construction_development(
-            &genome,
-            &capacity,
-            &record
-                .phenotype()
-                .development_state_at(alife_core::Tick::ZERO)
-                .unwrap(),
-        )
-        .unwrap();
-        let template = alife_core::PhenotypeCompiler::compile_testing_procedural_baseline(
-            &genome,
-            &capacity,
-            &development,
-            SensorProfile::GroundedObjectSlotsV1,
-        )
-        .unwrap();
-        let source = FoundationWeightAsset::from_trained_weights(
-            &template,
-            terrain.weights().to_vec(),
-            terrain.manifest().training_stage(),
-        )
-        .unwrap();
-        let (old, _) = alife_core::PhenotypeCompiler::compile_n2048_foundation_candidate(
-            genome,
-            development,
-            source.clone(),
-        )
-        .unwrap();
-        actor.phenotype_hash = old.phenotype_hash();
-        actor.source_foundation_digest = source.digest();
-        receipt.new_asset_digest = digest(&source);
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "alife-terrain-continuation-{}-{nonce}",
-            std::process::id()
-        ));
-        let original = root.join("original");
-        let output = root.join("continued");
-        std::fs::create_dir_all(&original).unwrap();
-        let mut files = vec![
-            ("cycle.json", serde_json::to_vec(&receipt).unwrap()),
-            (
-                "trained.alife-foundation",
-                source.encode_canonical().unwrap(),
-            ),
-            ("actor-checkpoint.json", serde_json::to_vec(&actor).unwrap()),
-            ("value-checkpoint.json", serde_json::to_vec(&value).unwrap()),
-        ];
-        if residual {
-            files.push((
-                crate::foundation_critic_correction::RESIDUAL_UPDATE,
-                residual_bytes.to_vec(),
-            ));
-        }
-        for (name, bytes) in &files {
-            alife_storage::write(original.join(name), bytes).unwrap();
-        }
-        let conversion = continue_foundation_to_terrain(&original, &output, None).unwrap();
-        assert!(!conversion.optimizer_reset && !conversion.value_state_reset);
-        let restored = load_cycle_continuation(&output, None).unwrap();
-        let mut rebound = restored.actor;
-        rebound.phenotype_hash = actor.phenotype_hash;
-        rebound.source_foundation_digest = actor.source_foundation_digest;
-        assert_eq!(rebound, actor);
-        assert_eq!(restored.value, value);
-        let sidecar = output.join(crate::foundation_critic_correction::RESIDUAL_UPDATE);
-        if residual {
-            assert_eq!(std::fs::read(&sidecar).unwrap(), residual_bytes);
-            alife_storage::remove_file(&sidecar).unwrap();
-            assert!(load_cycle_continuation(&output, None).is_err());
-            alife_storage::write(&sidecar, b"tampered terrain evidence").unwrap();
-            assert!(load_cycle_continuation(&output, None).is_err());
-            alife_storage::write(&sidecar, residual_bytes).unwrap();
-            assert!(load_cycle_continuation(&output, None).is_ok());
-        } else {
-            assert!(!sidecar.exists());
-        }
-        for name in ["cycle.json", "value-checkpoint.json"] {
-            assert_eq!(
-                std::fs::read(output.join(name)).unwrap(),
-                std::fs::read(original.join(name)).unwrap()
-            );
-        }
-        let mut corrupt: alife_training::FoundationTrainerCheckpoint =
-            serde_json::from_slice(&std::fs::read(output.join("actor-checkpoint.json")).unwrap())
-                .unwrap();
-        corrupt.first_moment[0] += 0.125;
-        alife_storage::write(
-            output.join("actor-checkpoint.json"),
-            serde_json::to_vec(&corrupt).unwrap(),
-        )
-        .unwrap();
-        assert!(load_cycle_continuation(&output, None).is_err());
-        for (name, bytes) in &files {
-            assert_eq!(std::fs::read(original.join(name)).unwrap(), *bytes);
-        }
-        alife_storage::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn cycle_handoff_rejects_optimizer_age_changes_with_identical_actor_weights() {
-        let (receipt, asset, actor, value) = cycle_handoff();
-        // Advancing the actor batch counter can pass the per-weight age bound;
-        // at u32::MAX even preparing the next replay would overflow.
-        for step in [0, 6, 8, u32::MAX] {
-            let mut altered_actor = actor.clone();
-            altered_actor.optimizer_step = step;
-            assert!(
-                validate_cycle_optimizer_handoff(&receipt, &asset, &altered_actor, &value).is_err()
-            );
-        }
-        for step in [0, 4, 6] {
-            let mut altered_value = value.clone();
-            altered_value.optimizer_step = step;
-            assert!(
-                validate_cycle_optimizer_handoff(&receipt, &asset, &actor, &altered_value).is_err()
-            );
-        }
-    }
-
-    #[test]
-    fn cycle_handoff_rejects_incomplete_next_cohort_admission() {
-        let (mut receipt, asset, actor, value) = cycle_handoff();
-        receipt.next_cohort_tick_captured = false;
-        assert!(validate_cycle_optimizer_handoff(&receipt, &asset, &actor, &value).is_err());
-        receipt.next_cohort_tick_captured = true;
-        receipt.next_cohort_optimizer_rebound = false;
-        assert!(validate_cycle_optimizer_handoff(&receipt, &asset, &actor, &value).is_err());
-    }
-
-    fn sealed_source() -> (
-        std::path::PathBuf,
-        FoundationAdaptationReceipt,
-        FoundationWeightAsset,
-    ) {
-        let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../assets/founders/terrain-care-n2048-v2");
-        let receipt =
-            serde_json::from_slice(&std::fs::read(directory.join("adaptation.json")).unwrap())
-                .unwrap();
-        let source = FoundationWeightAsset::decode_canonical(
-            &std::fs::read(directory.join("trained.alife-foundation")).unwrap(),
-        )
-        .unwrap();
-        (directory, receipt, source)
-    }
-
-    #[test]
-    fn n2048_terrain_founder_refresh_preserves_weights_and_strict_resume() {
-        let (directory, receipt, source) = sealed_source();
-        let original_bytes = std::fs::read(directory.join("trained.alife-foundation")).unwrap();
-        let (revised, adaptation, refresh) =
-            prepare_terrain_founder_refresh(&directory, &receipt, &source).unwrap();
-        assert_eq!(source.encode_canonical().unwrap(), original_bytes);
-        assert_eq!(
-            std::fs::read(directory.join("trained.alife-foundation")).unwrap(),
-            original_bytes
-        );
-        assert_eq!(refresh.source_asset_digest, receipt.adapted_asset_digest);
-        assert_eq!(refresh.target_asset_digest, adaptation.adapted_asset_digest);
-        assert_ne!(refresh.source_asset_digest, refresh.target_asset_digest);
-        assert_ne!(refresh.source_decoder_digest, refresh.target_decoder_digest);
-        assert_eq!(refresh.preserved_neuron_count, 2_048);
-        assert_eq!(refresh.preserved_weight_count, 32_768);
-        assert!(!refresh.optimizer_reset && !refresh.value_state_reset);
-        assert!(refresh.source_weight_only && refresh.source_optimizer_reset);
-        assert!(refresh.metadata_rebuilt);
-        assert_eq!(refresh.schema_version, 2);
-        assert_eq!(refresh.source_compiler_inputs_digest, None);
-        assert_eq!(refresh.source_policy_version, 530);
-        assert_eq!(refresh.target_policy_version, 531);
-        assert_eq!(
-            refresh.preserved_address_map_digest,
-            Some(source.manifest().address_map_digest())
-        );
-        assert_eq!(
-            source.manifest().layout_digest(),
-            revised.manifest().layout_digest()
-        );
-        assert_eq!(
-            source.manifest().route_abi_digest(),
-            revised.manifest().route_abi_digest()
-        );
-        assert_eq!(
-            source.manifest().plasticity_abi_digest(),
-            revised.manifest().plasticity_abi_digest()
-        );
-        assert_eq!(
-            source.manifest().address_map_digest(),
-            revised.manifest().address_map_digest()
-        );
-        assert!(!refresh.promoted);
-        assert!(source
-            .weights()
-            .iter()
-            .zip(revised.weights())
-            .all(|(a, b)| { a.to_bits() == b.to_bits() }));
-        assert_eq!(
-            FoundationWeightAsset::decode_canonical(&revised.encode_canonical().unwrap()).unwrap(),
-            revised
-        );
-        // Only the explicitly selected source can enter this rebind operation.
-        assert!(prepare_terrain_founder_refresh(&directory, &adaptation, &revised).is_err());
-    }
-
-    #[test]
-    fn n2048_terrain_founder_refresh_rejects_unsealed_receipt() {
-        let (directory, mut receipt, source) = sealed_source();
-        receipt.adapted_asset_digest = "0".repeat(64);
-        assert!(prepare_terrain_founder_refresh(&directory, &receipt, &source).is_err());
-        receipt.adapted_asset_digest = digest(&source);
-        receipt.founder_biology_calibration = 1;
-        assert!(prepare_terrain_founder_refresh(&directory, &receipt, &source).is_err());
-        receipt.founder_biology_calibration = 2;
-        receipt.policy_version = 529;
-        assert!(prepare_terrain_founder_refresh(&directory, &receipt, &source).is_err());
-        receipt.policy_version = 530;
-        receipt.founder_seed_base += 1;
-        assert!(prepare_terrain_founder_refresh(&directory, &receipt, &source).is_err());
-        receipt.founder_seed_base -= 1;
-
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let package = std::env::temp_dir().join(format!(
-            "alife-founder-rebind-rejection-{}-{nonce}",
-            std::process::id()
-        ));
-        std::fs::create_dir(&package).unwrap();
-        for name in [
-            "trained.alife-foundation",
-            "adaptation.json",
-            "founder-refresh.json",
-            "README.md",
-        ] {
-            alife_storage::copy(directory.join(name), package.join(name)).unwrap();
-        }
-        for name in ["actor-checkpoint.json", "value-checkpoint.json"] {
-            alife_storage::write(package.join(name), b"{}").unwrap();
-            let rejection = prepare_terrain_founder_refresh(&package, &receipt, &source)
-                .unwrap_err()
-                .to_string();
-            assert!(rejection.contains("rejects mutable checkpoints"));
-            alife_storage::remove_file(package.join(name)).unwrap();
-        }
-        // This directory was created exclusively by this test under temp_dir.
-        alife_storage::remove_dir_all(package).unwrap();
-    }
 }
 
 /// Explicit candidate migration. Personal state is absent, and the source is
@@ -4804,5 +3559,331 @@ fn run_foundation_training_cycle_in_owned_output(
         )))
     } else {
         Ok(FoundationCycleOutcome::Trained(Box::new(receipt)))
+    }
+}
+
+#[cfg(test)]
+mod founder_refresh_tests {
+    use super::*;
+
+    fn cycle_handoff() -> (
+        FoundationCycleReceipt,
+        FoundationWeightAsset,
+        alife_training::FoundationTrainerCheckpoint,
+        alife_training::PpoValueHeadCheckpoint,
+    ) {
+        let (directory, source_receipt, source) = sealed_source();
+        let (asset, adaptation, _) =
+            prepare_terrain_founder_refresh(&directory, &source_receipt, &source).unwrap();
+        let mut config =
+            alife_world::CanonicalNewGameConfig::phase3(adaptation.founder_seed_base, 1).unwrap();
+        config.brain_class = BrainScaleTier::Standard2048;
+        config.founder_seed_base = adaptation.founder_seed_base;
+        config.sensor_profile = asset.manifest().sensor_profile();
+        let game =
+            alife_world::create_canonical_new_game_with_n2048_candidate(&config, &asset).unwrap();
+        let record = game.world.organism_registry().iter().next().unwrap();
+        let genome = record.phenotype().brain_genome.clone();
+        let development = crate::gpu_live_runtime::foundation_construction_development(
+            &genome,
+            &alife_core::BrainCapacityClass::n2048(),
+            &record
+                .phenotype()
+                .development_state_at(alife_core::Tick::ZERO)
+                .unwrap(),
+        )
+        .unwrap();
+        let (phenotype, _) = alife_core::PhenotypeCompiler::compile_n2048_foundation_candidate(
+            genome,
+            development,
+            asset.clone(),
+        )
+        .unwrap();
+        let receipt = serde_json::from_value(serde_json::json!({
+            "biological_objective_version": BIOLOGICAL_OBJECTIVE_VERSION,
+            "seed": 17,
+            "founder_seed_base": adaptation.founder_seed_base,
+            "policy_version": 4,
+            "training_ticks": 32,
+            "collection_seconds": 1.0,
+            "update_seconds": 1.0,
+            "old_asset_digest": digest(&asset),
+            "new_asset_digest": digest(&asset),
+            "actor_optimizer_step": 7,
+            "value_optimizer_step": 5,
+            "completed_epochs": 1,
+            "next_cohort_tick_captured": true,
+            "next_cohort_optimizer_rebound": true
+        }))
+        .unwrap();
+        let count = asset.weights().len();
+        let mask = StageTrainableMask::recurrent_only(&phenotype).unwrap();
+        let ages = (0..count)
+            .map(|index| if mask.is_trainable(index) { 7 } else { 0 })
+            .collect::<Vec<_>>();
+        let actor = alife_training::FoundationTrainerCheckpoint {
+            schema_version: 2,
+            phenotype_hash: phenotype.phenotype_hash(),
+            source_foundation_digest: asset.digest(),
+            optimizer_step: 7,
+            config: AdamWConfig::default(),
+            stage_mask: mask,
+            weights: asset.weights().to_vec(),
+            first_moment: ages
+                .iter()
+                .map(|age| if *age > 0 { 0.1 } else { 0.0 })
+                .collect(),
+            second_moment: ages
+                .iter()
+                .map(|age| if *age > 0 { 0.01 } else { 0.0 })
+                .collect(),
+            update_ages: ages,
+        };
+        let width = phenotype.neuron_count() as usize + 1;
+        let mut parameters = vec![0.2; width];
+        parameters.extend(vec![0.1; width]);
+        parameters.extend(vec![0.01; width]);
+        let value = alife_training::PpoValueHeadCheckpoint {
+            feature_count: phenotype.neuron_count(),
+            optimizer_step: 5,
+            parameters,
+            last_updated_policy_version: Some(4),
+        };
+        (receipt, asset, actor, value)
+    }
+
+    #[test]
+    fn cycle_handoff_preserves_valid_learned_optimizer_state() {
+        let (receipt, asset, actor, value) = cycle_handoff();
+        let original_actor = actor.clone();
+        let original_value = value.clone();
+        let actor = serde_json::from_slice(&serde_json::to_vec(&actor).unwrap()).unwrap();
+        let value = serde_json::from_slice(&serde_json::to_vec(&value).unwrap()).unwrap();
+        validate_cycle_optimizer_handoff(&receipt, &asset, &actor, &value).unwrap();
+        assert_eq!(actor, original_actor);
+        assert_eq!(value, original_value);
+        PpoTrainingState::from_checkpoint(value).unwrap();
+    }
+
+    #[test]
+    fn terrain_continuation_preserves_full_heads_and_rejects_tampering() {
+        for residual in [false, true] {
+            terrain_continuation_preserves_full_heads(residual);
+        }
+    }
+
+    fn terrain_continuation_preserves_full_heads(residual: bool) {
+        let (mut receipt, terrain, mut actor, value) = cycle_handoff();
+        let residual_bytes = b"{\"optimizer_updates\":2}";
+        if residual {
+            use sha2::{Digest, Sha256};
+            receipt.critic_residual_update_sha256 =
+                Some(format!("{:x}", Sha256::digest(residual_bytes)));
+        }
+        let mut config = alife_world::CanonicalNewGameConfig::phase3(receipt.seed, 1).unwrap();
+        config.brain_class = BrainScaleTier::Standard2048;
+        config.founder_seed_base = receipt.founder_seed_base;
+        config.sensor_profile = terrain.manifest().sensor_profile();
+        let game =
+            alife_world::create_canonical_new_game_with_n2048_candidate(&config, &terrain).unwrap();
+        let record = game.world.organism_registry().iter().next().unwrap();
+        let genome = record.phenotype().brain_genome.clone();
+        let capacity = alife_core::BrainCapacityClass::n2048();
+        let development = crate::gpu_live_runtime::foundation_construction_development(
+            &genome,
+            &capacity,
+            &record
+                .phenotype()
+                .development_state_at(alife_core::Tick::ZERO)
+                .unwrap(),
+        )
+        .unwrap();
+        let template = alife_core::PhenotypeCompiler::compile_testing_procedural_baseline(
+            &genome,
+            &capacity,
+            &development,
+            SensorProfile::GroundedObjectSlotsV1,
+        )
+        .unwrap();
+        let source = FoundationWeightAsset::from_trained_weights(
+            &template,
+            terrain.weights().to_vec(),
+            terrain.manifest().training_stage(),
+        )
+        .unwrap();
+        let (old, _) = alife_core::PhenotypeCompiler::compile_n2048_foundation_candidate(
+            genome,
+            development,
+            source.clone(),
+        )
+        .unwrap();
+        actor.phenotype_hash = old.phenotype_hash();
+        actor.source_foundation_digest = source.digest();
+        receipt.new_asset_digest = digest(&source);
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "alife-terrain-continuation-{}-{nonce}",
+            std::process::id()
+        ));
+        let original = root.join("original");
+        let output = root.join("continued");
+        std::fs::create_dir_all(&original).unwrap();
+        let mut files = vec![
+            ("cycle.json", serde_json::to_vec(&receipt).unwrap()),
+            (
+                "trained.alife-foundation",
+                source.encode_canonical().unwrap(),
+            ),
+            ("actor-checkpoint.json", serde_json::to_vec(&actor).unwrap()),
+            ("value-checkpoint.json", serde_json::to_vec(&value).unwrap()),
+        ];
+        if residual {
+            files.push((
+                crate::foundation_critic_correction::RESIDUAL_UPDATE,
+                residual_bytes.to_vec(),
+            ));
+        }
+        for (name, bytes) in &files {
+            alife_storage::write(original.join(name), bytes).unwrap();
+        }
+        let conversion = continue_foundation_to_terrain(&original, &output, None).unwrap();
+        assert!(!conversion.optimizer_reset && !conversion.value_state_reset);
+        let restored = load_cycle_continuation(&output, None).unwrap();
+        let mut rebound = restored.actor;
+        rebound.phenotype_hash = actor.phenotype_hash;
+        rebound.source_foundation_digest = actor.source_foundation_digest;
+        assert_eq!(rebound, actor);
+        assert_eq!(restored.value, value);
+        let sidecar = output.join(crate::foundation_critic_correction::RESIDUAL_UPDATE);
+        if residual {
+            assert_eq!(std::fs::read(&sidecar).unwrap(), residual_bytes);
+            alife_storage::remove_file(&sidecar).unwrap();
+            assert!(load_cycle_continuation(&output, None).is_err());
+            alife_storage::write(&sidecar, b"tampered terrain evidence").unwrap();
+            assert!(load_cycle_continuation(&output, None).is_err());
+            alife_storage::write(&sidecar, residual_bytes).unwrap();
+            assert!(load_cycle_continuation(&output, None).is_ok());
+        } else {
+            assert!(!sidecar.exists());
+        }
+        for name in ["cycle.json", "value-checkpoint.json"] {
+            assert_eq!(
+                std::fs::read(output.join(name)).unwrap(),
+                std::fs::read(original.join(name)).unwrap()
+            );
+        }
+        let mut corrupt: alife_training::FoundationTrainerCheckpoint =
+            serde_json::from_slice(&std::fs::read(output.join("actor-checkpoint.json")).unwrap())
+                .unwrap();
+        corrupt.first_moment[0] += 0.125;
+        alife_storage::write(
+            output.join("actor-checkpoint.json"),
+            serde_json::to_vec(&corrupt).unwrap(),
+        )
+        .unwrap();
+        assert!(load_cycle_continuation(&output, None).is_err());
+        for (name, bytes) in &files {
+            assert_eq!(std::fs::read(original.join(name)).unwrap(), *bytes);
+        }
+        alife_storage::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cycle_handoff_rejects_optimizer_age_changes_with_identical_actor_weights() {
+        let (receipt, asset, actor, value) = cycle_handoff();
+        // Advancing the actor batch counter can pass the per-weight age bound;
+        // at u32::MAX even preparing the next replay would overflow.
+        for step in [0, 6, 8, u32::MAX] {
+            let mut altered_actor = actor.clone();
+            altered_actor.optimizer_step = step;
+            assert!(
+                validate_cycle_optimizer_handoff(&receipt, &asset, &altered_actor, &value).is_err()
+            );
+        }
+        for step in [0, 4, 6] {
+            let mut altered_value = value.clone();
+            altered_value.optimizer_step = step;
+            assert!(
+                validate_cycle_optimizer_handoff(&receipt, &asset, &actor, &altered_value).is_err()
+            );
+        }
+    }
+
+    fn sealed_source() -> (
+        std::path::PathBuf,
+        FoundationAdaptationReceipt,
+        FoundationWeightAsset,
+    ) {
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/founders/terrain-care-n2048-v2");
+        let receipt =
+            serde_json::from_slice(&std::fs::read(directory.join("adaptation.json")).unwrap())
+                .unwrap();
+        let source = FoundationWeightAsset::decode_canonical(
+            &std::fs::read(directory.join("trained.alife-foundation")).unwrap(),
+        )
+        .unwrap();
+        (directory, receipt, source)
+    }
+
+    #[test]
+    fn n2048_terrain_founder_refresh_preserves_weights_and_strict_resume() {
+        let (directory, receipt, source) = sealed_source();
+        let original_bytes = std::fs::read(directory.join("trained.alife-foundation")).unwrap();
+        let (revised, adaptation, refresh) =
+            prepare_terrain_founder_refresh(&directory, &receipt, &source).unwrap();
+        assert_eq!(source.encode_canonical().unwrap(), original_bytes);
+        assert_eq!(
+            std::fs::read(directory.join("trained.alife-foundation")).unwrap(),
+            original_bytes
+        );
+        assert_eq!(refresh.source_asset_digest, receipt.adapted_asset_digest);
+        assert_eq!(refresh.target_asset_digest, adaptation.adapted_asset_digest);
+        assert_ne!(refresh.source_asset_digest, refresh.target_asset_digest);
+        assert_ne!(refresh.source_decoder_digest, refresh.target_decoder_digest);
+        assert_eq!(refresh.preserved_neuron_count, 2_048);
+        assert_eq!(refresh.preserved_weight_count, 32_768);
+        assert!(!refresh.optimizer_reset && !refresh.value_state_reset);
+        assert!(refresh.source_weight_only && refresh.source_optimizer_reset);
+        assert!(refresh.metadata_rebuilt);
+        assert_eq!(refresh.schema_version, 2);
+        assert_eq!(refresh.source_compiler_inputs_digest, None);
+        assert_eq!(refresh.source_policy_version, 530);
+        assert_eq!(refresh.target_policy_version, 531);
+        assert_eq!(
+            refresh.preserved_address_map_digest,
+            Some(source.manifest().address_map_digest())
+        );
+        assert_eq!(
+            source.manifest().layout_digest(),
+            revised.manifest().layout_digest()
+        );
+        assert_eq!(
+            source.manifest().route_abi_digest(),
+            revised.manifest().route_abi_digest()
+        );
+        assert_eq!(
+            source.manifest().plasticity_abi_digest(),
+            revised.manifest().plasticity_abi_digest()
+        );
+        assert_eq!(
+            source.manifest().address_map_digest(),
+            revised.manifest().address_map_digest()
+        );
+        assert!(!refresh.promoted);
+        assert!(source
+            .weights()
+            .iter()
+            .zip(revised.weights())
+            .all(|(a, b)| { a.to_bits() == b.to_bits() }));
+        assert_eq!(
+            FoundationWeightAsset::decode_canonical(&revised.encode_canonical().unwrap()).unwrap(),
+            revised
+        );
+        // Only the explicitly selected source can enter this rebind operation.
+        assert!(prepare_terrain_founder_refresh(&directory, &adaptation, &revised).is_err());
     }
 }

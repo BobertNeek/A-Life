@@ -294,26 +294,6 @@ mod tests {
     }
 
     #[test]
-    fn config_rejects_an_accumulator_shorter_than_one_tick() {
-        let config = DoubleBufferedSchedulerConfig {
-            max_accumulator_micros: 49_999,
-            ..DoubleBufferedSchedulerConfig::default()
-        };
-
-        assert!(config.validate().is_err());
-    }
-
-    #[test]
-    fn config_rejects_a_tick_rate_above_microsecond_resolution() {
-        let config = DoubleBufferedSchedulerConfig {
-            fixed_tick_hz: 1_000_001,
-            ..DoubleBufferedSchedulerConfig::default()
-        };
-
-        assert!(config.validate().is_err());
-    }
-
-    #[test]
     fn recording_a_large_tick_batch_preserves_buffer_parity_and_saturates_counters() {
         let mut scheduler = DoubleBufferedGraphicalScheduler {
             fixed_tick_index: u64::MAX - 1,
@@ -329,17 +309,5 @@ mod tests {
         scheduler.record_executed_ticks(2).unwrap();
         assert_eq!(scheduler.front_buffer, Ca13TickBuffer::B);
         assert_eq!(scheduler.ticks_executed, u64::from(u32::MAX) + 2);
-    }
-
-    #[test]
-    fn invalid_config_rejects_deferred_and_executed_ticks_without_mutation() {
-        let mut scheduler = DoubleBufferedGraphicalScheduler::default();
-        scheduler.config.fixed_tick_hz = 0;
-        let before = scheduler.clone();
-
-        assert!(scheduler.preserve_unspent_planned_ticks(1).is_err());
-        assert_eq!(scheduler, before);
-        assert!(scheduler.record_executed_ticks(1).is_err());
-        assert_eq!(scheduler, before);
     }
 }

@@ -12,7 +12,7 @@ use alife_world::{
     WorldEditorSpawnSpec, WorldObjectKind,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
@@ -469,13 +469,11 @@ impl StageObserver for Recorder {
         if !retired_hazards.is_empty() {
             frame["retired_hazards"] = json!(retired_hazards);
         }
-        frame["player_utterances"] = json!(
-            world
-                .audible_utterances()
-                .iter()
-                .filter(|u| u.source_kind == alife_core::UtteranceSourceKind::Player)
-                .collect::<Vec<_>>()
-        );
+        frame["player_utterances"] = json!(world
+            .audible_utterances()
+            .iter()
+            .filter(|u| u.source_kind == alife_core::UtteranceSourceKind::Player)
+            .collect::<Vec<_>>());
         self.before = Some(frame);
         Ok(())
     }
@@ -614,13 +612,11 @@ impl StageObserver for Recorder {
             }
         }
         if self.stage.observe_recall_sources {
-            line["memory_compactions"] = json!(
-                runtime
-                    .last_memory_compaction_receipts()
-                    .iter()
-                    .filter(|r| r.identity.organism_id_raw == actor.raw())
-                    .collect::<Vec<_>>()
-            );
+            line["memory_compactions"] = json!(runtime
+                .last_memory_compaction_receipts()
+                .iter()
+                .filter(|r| r.identity.organism_id_raw == actor.raw())
+                .collect::<Vec<_>>());
         }
         let mut bytes = serde_json::to_vec(&line)?;
         bytes.push(b'\n');
@@ -648,7 +644,8 @@ impl Recorder {
         let Some((origin, yaw)) = self.scene_anchor else {
             return Ok(position);
         };
-        if !(position.x.hypot(position.z).hypot(position.y) <= 32.0) {
+        let dist = position.x.hypot(position.z).hypot(position.y);
+        if dist.is_nan() || dist > 32.0 {
             return Err("relative scene position outside fixture bounds".into());
         }
         let (sin, cos) = yaw.sin_cos();
@@ -676,7 +673,8 @@ impl Recorder {
         let (sin, cos) = body.body_yaw.sin_cos();
         let mut moves = Vec::new();
         for p in &self.stage.relative_moves {
-            if !(p.forward.hypot(p.left) <= 32.0) {
+            let dist = p.forward.hypot(p.left);
+            if dist.is_nan() || dist > 32.0 {
                 return Err("relative move outside fixture bounds".into());
             }
             let id = self
@@ -770,7 +768,8 @@ fn run_qualia_stage_inner(
         return Err("a stage must select one semantic prior backend".into());
     }
     if (request.stage.disable_sleep_structural_edits || request.stage.sleep_reserve_recruitment)
-        && !request.stage.observe_sleep_structure {
+        && !request.stage.observe_sleep_structure
+    {
         return Err("structural comparison requires native sleep evidence".into());
     }
     if (request.stage.disable_candidate_forecasts || request.stage.enable_candidate_lookahead)

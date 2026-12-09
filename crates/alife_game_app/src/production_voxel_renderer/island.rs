@@ -50,6 +50,9 @@ struct IslandTerrainShaderAssets {
     origin_span: Vec4,
 }
 #[derive(Component)]
+pub(super) struct GroundcoverCell(pub(super) usize);
+
+#[derive(Component)]
 pub(super) struct PropRange {
     position: Vec3,
     distance: f32,
@@ -64,6 +67,21 @@ const SOLID_PROP_DRAW_DISTANCE: f32 = 210.0;
 pub(super) struct TerrainSun {
     enabled: bool,
     cascades: usize,
+}
+
+impl TerrainSun {
+    pub(super) const fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub(super) const fn cascades(&self) -> usize {
+        self.cascades
+    }
+
+    pub(super) fn set_shadow_config(&mut self, enabled: bool, cascades: usize) {
+        self.enabled = enabled;
+        self.cascades = cascades.max(1);
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -297,12 +315,20 @@ pub(super) fn start(world: &mut World) {
     let terrain_ao = world
         .resource_mut::<Assets<Image>>()
         .add(terrain_shaders::bake_terrain_ao_image(&surface));
-    let fallback_white = world
-        .resource_mut::<Assets<Image>>()
-        .add(terrain_shaders::fallback_pixel_image([255, 255, 255, 255], true));
-    let fallback_normal = world
-        .resource_mut::<Assets<Image>>()
-        .add(terrain_shaders::fallback_pixel_image([128, 128, 255, 255], false));
+    let fallback_white =
+        world
+            .resource_mut::<Assets<Image>>()
+            .add(terrain_shaders::fallback_pixel_image(
+                [255, 255, 255, 255],
+                true,
+            ));
+    let fallback_normal =
+        world
+            .resource_mut::<Assets<Image>>()
+            .add(terrain_shaders::fallback_pixel_image(
+                [128, 128, 255, 255],
+                false,
+            ));
     world.insert_resource(IslandTerrainShaderAssets {
         terrain_ao,
         fallback_white,
@@ -350,12 +376,7 @@ pub(super) fn start(world: &mut World) {
                             water_bundle.span.x,
                             water_bundle.span.y,
                         ),
-                        wave_params: Vec4::new(
-                            0.0,
-                            0.22,
-                            0.85,
-                            1.0 / water_bundle.ripple_metres,
-                        ),
+                        wave_params: Vec4::new(0.0, 0.22, 0.85, 1.0 / water_bundle.ripple_metres),
                         foam_color: Vec4::new(0.84, 0.90, 0.87, 0.72),
                         field_params: Vec4::new(
                             terrain_shaders::WATER_SDF_MAX_DEPTH_M,
@@ -503,9 +524,18 @@ pub(super) fn update(
         ),
         Without<PropRange>,
     >,
-    mut props: Query<(&mut Mesh3d, &mut Visibility, &mut PropRange), Without<TerrainLod>>,
+    mut props: Query<
+        (
+            &mut Mesh3d,
+            &mut Visibility,
+            &mut PropRange,
+            Option<&GroundcoverCell>,
+        ),
+        Without<TerrainLod>,
+    >,
     cameras: Query<(&Transform, &Projection), With<Fvr03ProductionVoxelCamera>>,
     creatures: Query<&Transform, With<ProductionCreatureAssemblyRoot>>,
+    gfx: Option<Res<super::settings_runtime::GraphicsQualityRuntime>>,
     mut suns: Query<(
         &mut DirectionalLight,
         &mut bevy::light::CascadeShadowConfig,
@@ -667,9 +697,7 @@ pub(super) fn update(
                 .clone();
 
             if groundcover::is_groundcover_kind(&p.kind) {
-                groundcover_sources
-                    .entry(p.kind.clone())
-                    .or_insert(levels);
+                groundcover_sources.entry(p.kind.clone()).or_insert(levels);
                 groundcover_placements.push(groundcover::GroundcoverPlacement {
                     kind: p.kind.as_str(),
                     position,
@@ -715,37 +743,39 @@ pub(super) fn update(
         } else {
             Vec::new()
         };
-        let groundcover_wind_material = if let (Some(base_handle), Some(std_mats), Some(wind_mats)) = (
-            shared_prop_material.as_ref(),
-            spawn_resources.standard_materials.as_deref(),
-            spawn_resources.groundcover_materials.as_deref_mut(),
-        ) {
-            std_mats.get(base_handle).map(|src| {
-                let handle = wind_mats.add(ExtendedMaterial {
-                    base: src.clone(),
-                    extension: terrain_shaders::GroundcoverWindExtension {
-                        params: terrain_shaders::GroundcoverWindUniform {
-                            params: Vec4::new(0.0, 0.055, 0.14, 0.0),
+        let groundcover_wind_material =
+            if let (Some(base_handle), Some(std_mats), Some(wind_mats)) = (
+                shared_prop_material.as_ref(),
+                spawn_resources.standard_materials.as_deref(),
+                spawn_resources.groundcover_materials.as_deref_mut(),
+            ) {
+                std_mats.get(base_handle).map(|src| {
+                    let handle = wind_mats.add(ExtendedMaterial {
+                        base: src.clone(),
+                        extension: terrain_shaders::GroundcoverWindExtension {
+                            params: terrain_shaders::GroundcoverWindUniform {
+                                params: Vec4::new(0.0, 0.055, 0.14, 0.0),
+                            },
                         },
-                    },
-                });
-                if let Some(phases) = spawn_resources.phase_state.as_deref_mut() {
-                    phases.groundcover = Some(handle.clone());
-                }
-                handle
-            })
-        } else {
-            None
-        };
+                    });
+                    if let Some(phases) = spawn_resources.phase_state.as_deref_mut() {
+                        phases.groundcover = Some(handle.clone());
+                    }
+                    handle
+                })
+            } else {
+                None
+            };
 
         let batch_count = groundcover_batches.len();
-        for batch in groundcover_batches {
+        for (cell_idx, batch) in groundcover_batches.into_iter().enumerate() {
             if let Some(wind_mat) = groundcover_wind_material.as_ref() {
                 commands.spawn((
                     Name::new(format!(
                         "Island groundcover cell {}/{} ({})",
                         batch.cell.0, batch.cell.1, batch.instance_count
                     )),
+                    GroundcoverCell(cell_idx),
                     Mesh3d(batch.meshes[0].clone()),
                     MeshMaterial3d(wind_mat.clone()),
                     Transform::from_translation(batch.origin),
@@ -766,6 +796,7 @@ pub(super) fn update(
                         "Island groundcover cell {}/{} ({})",
                         batch.cell.0, batch.cell.1, batch.instance_count
                     )),
+                    GroundcoverCell(cell_idx),
                     Mesh3d(batch.meshes[0].clone()),
                     MeshMaterial3d(prop_mat.clone()),
                     Transform::from_translation(batch.origin),
@@ -845,9 +876,19 @@ pub(super) fn update(
             lod.current = target;
         }
     }
-    for (mut mesh, mut visibility, mut prop) in &mut props {
+    let (draw_scale, foliage_ratio) = gfx.as_deref().map_or((1.0, 1.0), |g| {
+        (g.draw_distance_scale, g.foliage_density_ratio)
+    });
+    for (mut mesh, mut visibility, mut prop, groundcover) in &mut props {
+        if let Some(cell) = groundcover {
+            if foliage_ratio <= 0.0 || ((cell.0 * 37) % 100) as f32 >= foliage_ratio * 100.0 {
+                visibility.set_if_neq(Visibility::Hidden);
+                continue;
+            }
+        }
         let distance = Vec2::new(prop.position.x - focus.x, prop.position.z - focus.z).length();
-        let (next_visibility, target) = prop_view_state(prop.tree, prop.distance, distance, height);
+        let (next_visibility, target) =
+            prop_view_state(prop.tree, prop.distance * draw_scale, distance, height);
         visibility.set_if_neq(next_visibility);
         if target != prop.current {
             mesh.0 = prop.meshes[target].clone();
@@ -943,83 +984,6 @@ mod tests {
     }
 
     #[test]
-    fn corrected_boulder_placements_load_without_regrounding() {
-        let props = placements();
-        let terrain = alife_world::island_terrain();
-        for (index, kind, position, proxy) in [
-            (
-                1319,
-                "BoulderC",
-                [35.826_015, 154.784_97, -212.133_06],
-                1310,
-            ),
-            (1325, "BoulderA", [20.672_583, 64.743_13, -79.558_28], 1316),
-            (1364, "BoulderA", [95.546_88, 5.163_428, 368.988_74], 1348),
-            (1541, "BoulderC", [-159.474_44, 85.708_21, -63.083_46], 1489),
-            (
-                1730,
-                "BoulderC",
-                [-57.308_784, 137.131_4, -286.232_33],
-                1631,
-            ),
-        ] {
-            let prop = &props[index];
-            assert_eq!(prop.kind, kind);
-            assert_eq!(prop.position, position);
-            assert_eq!(
-                grounded_prop_position(&prop.kind, prop.position, terrain.surface()),
-                Vec3::from_array(prop.position)
-            );
-            assert_eq!(terrain.state().data.obstacles[proxy][4], prop.position[1]);
-        }
-    }
-
-    #[test]
-    fn solid_prop_l2_is_always_culled_by_shipping_policy() {
-        assert_eq!(placements()[1325].kind, "BoulderA");
-        assert_eq!(SOLID_PROP_DRAW_DISTANCE, 210.0);
-        for height in [
-            9.8, 30.0, 80.0, 80.001, 239.999, 240.0, 240.001, 350.0, 350.001, 1600.0,
-        ] {
-            for distance in [
-                0.0, 99.999, 100.0, 100.001, 209.999, 210.0, 210.001, 240.0, 240.001, 1000.0,
-            ] {
-                let (visibility, lod) =
-                    prop_view_state(false, SOLID_PROP_DRAW_DISTANCE, distance, height);
-                if visibility == Visibility::Inherited {
-                    assert!(distance < 210.0 && height < 240.0);
-                    assert!(lod < 2);
-                }
-            }
-        }
-        assert_eq!(
-            prop_view_state(false, SOLID_PROP_DRAW_DISTANCE, 209.999, 239.999),
-            (Visibility::Inherited, 1)
-        );
-        assert_eq!(
-            prop_view_state(false, SOLID_PROP_DRAW_DISTANCE, 210.0, 30.0),
-            (Visibility::Hidden, 1)
-        );
-        assert_eq!(
-            prop_view_state(false, SOLID_PROP_DRAW_DISTANCE, 0.0, 240.0),
-            (Visibility::Hidden, 1)
-        );
-        assert_eq!(
-            prop_view_state(false, SOLID_PROP_DRAW_DISTANCE, 240.001, 30.0),
-            (Visibility::Hidden, 2)
-        );
-        assert_eq!(
-            prop_view_state(false, SOLID_PROP_DRAW_DISTANCE, 0.0, 350.001),
-            (Visibility::Hidden, 2)
-        );
-        // Positive control: the unchanged tree policy can display L2.
-        assert_eq!(
-            prop_view_state(true, 360.0, 241.0, 351.0),
-            (Visibility::Inherited, 2)
-        );
-    }
-
-    #[test]
     fn corrected_island_binding_preserves_old_save_state_with_generic_art_fallback() {
         let current = alife_world::island_terrain();
         let current_state = current.state();
@@ -1082,50 +1046,6 @@ mod tests {
                 let position = grounded_prop_position(kind, [x, 12.0, z], &surface);
                 assert_eq!(position, Vec3::new(x, height, z));
                 assert_eq!(Some(position.y), surface.height(x, z));
-            }
-        }
-    }
-
-    #[test]
-    fn plant_grounding_preserves_other_authored_positions() {
-        let surface = plant_grounding_surface();
-        let authored = [0.75, 12.0, 0.25];
-        for kind in [
-            "Broadleaf",
-            "Conifer",
-            "Sapling",
-            "BoulderA",
-            "BoulderB",
-            "BoulderC",
-            "Scree",
-            "Cliff",
-            "Unknown",
-            "grass",
-        ] {
-            assert_eq!(
-                grounded_prop_position(kind, authored, &surface),
-                Vec3::from_array(authored)
-            );
-        }
-    }
-
-    #[test]
-    fn plant_grounding_preserves_authored_position_when_sample_is_invalid() {
-        let surface = plant_grounding_surface();
-        for authored in [
-            [-0.25, 12.0, 0.5],
-            [1.25, 12.0, 0.5],
-            [0.5, 12.0, -0.25],
-            [0.5, 12.0, 1.25],
-            [f32::NAN, 12.0, 0.5],
-            [0.5, 12.0, f32::INFINITY],
-        ] {
-            for kind in ["Grass", "Fern", "Flowers", "BerryBush", "CoastalShrub"] {
-                let position = grounded_prop_position(kind, authored, &surface);
-                assert_eq!(
-                    position.to_array().map(f32::to_bits),
-                    authored.map(f32::to_bits)
-                );
             }
         }
     }

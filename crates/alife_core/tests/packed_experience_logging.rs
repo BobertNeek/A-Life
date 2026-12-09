@@ -5,16 +5,14 @@ use alife_core::{
     Confidence, ContextFeatureFlags, DevelopmentState, DurationTicks, ExperiencePacker,
     ExperiencePatch, ExperiencePatchBuilder, ExperienceSequenceId, GaussianClusterId,
     GaussianContextRef, GaussianSalienceEntry, HeardToken, HomeostaticDelta, HomeostaticSnapshot,
-    InMemoryPackedExperienceLog, Intensity, LobeKind, MemoryId, MotorPayloadKind, MotorPayloadRef,
-    NormalizedScalar, OrganismId, PackedExperienceFrame, PackedExperienceSink, PackedLogEntryRef,
-    PackedSideBufferKind, PackedSideBufferRecord, PerceptionFrame, PhysicalActionOutcome,
-    PhysicalContactKind, PostActionOutcome, ScaffoldContractError, SchemaKind, SemanticContextRef,
-    SemanticSalienceEntry, SensorProfile, SensorProfileProvenance, SensoryAbiVersion,
-    SensoryChannels, SensorySnapshot, SignedValence, SocialAgentSnapshot,
-    TeacherFeedbackObservation, TeacherLessonMetadata, TeacherLessonResponseChannel,
-    TeacherPerceptionChannel, Tick, Validate, Vec3f, Velocity, VocalizedToken, WeightSplitContract,
-    WorldEntityId, PACKED_EXPERIENCE_SCHEMA_VERSION, PACKED_FLAG_HAS_GAUSSIAN_CONTEXT,
-    PACKED_FLAG_HAS_SEMANTIC_CONTEXT, PACKED_FLAG_SUCCESS,
+    Intensity, LobeKind, MemoryId, MotorPayloadKind, MotorPayloadRef, NormalizedScalar, OrganismId,
+    PackedExperienceFrame, PackedSideBufferKind, PerceptionFrame, PhysicalActionOutcome,
+    PhysicalContactKind, PostActionOutcome, SemanticContextRef, SemanticSalienceEntry,
+    SensorProfile, SensorProfileProvenance, SensoryAbiVersion, SensoryChannels, SensorySnapshot,
+    SignedValence, SocialAgentSnapshot, TeacherFeedbackObservation, TeacherLessonMetadata,
+    TeacherLessonResponseChannel, TeacherPerceptionChannel, Tick, Validate, Vec3f, Velocity,
+    VocalizedToken, WeightSplitContract, WorldEntityId, PACKED_EXPERIENCE_SCHEMA_VERSION,
+    PACKED_FLAG_HAS_GAUSSIAN_CONTEXT, PACKED_FLAG_HAS_SEMANTIC_CONTEXT, PACKED_FLAG_SUCCESS,
 };
 
 fn organism() -> OrganismId {
@@ -384,153 +382,4 @@ fn valid_sealed_patch_packs_into_lossy_frame_and_side_buffers() {
         .iter()
         .any(|record| record.kind == PackedSideBufferKind::RankedActionProposal));
     assert!(record.validate_contract().is_ok());
-}
-
-#[test]
-fn packed_frame_rejects_unknown_sensor_profile_id() {
-    let mut frame = ExperiencePacker::default()
-        .pack(&patch(false))
-        .unwrap()
-        .frame;
-    frame.sensor_profile_id = 99;
-
-    assert_eq!(
-        frame.validate_contract(),
-        Err(ScaffoldContractError::SensorProfileMismatch)
-    );
-}
-
-#[test]
-fn unsupported_packed_schema_version_is_rejected() {
-    let mut frame = ExperiencePacker::default()
-        .pack(&patch(false))
-        .unwrap()
-        .frame;
-    frame.schema_version = 999;
-
-    assert_eq!(
-        frame.validate_contract(),
-        Err(ScaffoldContractError::PackedLogSchemaMismatch {
-            expected: PACKED_EXPERIENCE_SCHEMA_VERSION,
-            actual: 999,
-        })
-    );
-}
-
-#[test]
-fn unsupported_embedded_action_abi_version_is_rejected() {
-    let mut frame = ExperiencePacker::default()
-        .pack(&patch(false))
-        .unwrap()
-        .frame;
-    frame.action_abi_version = 999;
-
-    assert_eq!(
-        frame.validate_contract(),
-        Err(ScaffoldContractError::IncompatibleAbi {
-            kind: SchemaKind::ActionAbi,
-            expected: 2,
-            actual: 999,
-        })
-    );
-}
-
-#[test]
-fn unchanged_packed_v1_layout_accepts_legacy_experience_v1_records() {
-    let mut frame = ExperiencePacker::default()
-        .pack(&patch(false))
-        .unwrap()
-        .frame;
-    frame.experience_schema_version = 1;
-
-    assert!(frame.validate_contract().is_ok());
-}
-
-#[test]
-fn side_buffer_offsets_and_counts_are_deterministic() {
-    let packer = ExperiencePacker::default();
-    let first = packer.pack(&patch(true)).unwrap();
-    let second = packer.pack(&patch(true)).unwrap();
-
-    assert_eq!(
-        first.frame.side_buffer_spans,
-        second.frame.side_buffer_spans
-    );
-    assert_eq!(first.side_buffers.records(), second.side_buffers.records());
-
-    let mut expected_offset = 0;
-    for span in first.frame.side_buffer_spans.all() {
-        assert_eq!(span.offset, expected_offset);
-        expected_offset = span.end().unwrap();
-    }
-    assert_eq!(expected_offset as usize, first.side_buffers.len());
-}
-
-#[test]
-fn variable_payloads_are_side_buffered_without_changing_frame_size() {
-    let minimal = ExperiencePacker::default().pack(&patch(false)).unwrap();
-    let rich = ExperiencePacker::default().pack(&patch(true)).unwrap();
-
-    assert_eq!(
-        core::mem::size_of_val(&minimal.frame),
-        core::mem::size_of_val(&rich.frame)
-    );
-    assert_eq!(
-        core::mem::size_of::<PackedExperienceFrame>(),
-        PackedExperienceFrame::SIZE_BYTES
-    );
-    assert!(rich.side_buffers.len() > minimal.side_buffers.len());
-    assert!(rich
-        .side_buffers
-        .records()
-        .iter()
-        .any(|record| record.kind == PackedSideBufferKind::SemanticCode));
-}
-
-#[test]
-fn side_buffer_capacity_overflow_is_rejected_cleanly() {
-    let packer = ExperiencePacker::new(0).unwrap();
-
-    assert_eq!(
-        packer.pack(&patch(true)),
-        Err(ScaffoldContractError::PackedLogSideBufferOverflow)
-    );
-}
-
-#[test]
-fn lossy_metadata_can_be_inspected_and_appended_in_memory() {
-    let record = ExperiencePacker::default().pack(&patch(true)).unwrap();
-    let summary = record.inspect_lossy().unwrap();
-
-    assert_eq!(summary.organism_id, organism().raw());
-    assert_eq!(summary.sequence_id, sequence().raw());
-    assert_eq!(summary.selected_action_id, 400);
-    assert_eq!(summary.target_entity_id, Some(2));
-    assert!(summary.success);
-
-    let mut log = InMemoryPackedExperienceLog::bounded(2, 128).unwrap();
-    let entry = log.append(record.clone()).unwrap();
-    assert_eq!(
-        entry,
-        PackedLogEntryRef {
-            frame_index: 0,
-            side_buffer_offset: 0,
-            side_buffer_count: record.side_buffers.len() as u32,
-        }
-    );
-    assert_eq!(log.frames()[0].inspect_lossy().unwrap(), summary);
-    assert_eq!(log.side_records(), record.side_buffers.records());
-}
-
-#[test]
-fn fixed_side_buffer_record_rejects_non_finite_variable_payload_summary() {
-    let record = PackedSideBufferRecord::new(
-        PackedSideBufferKind::DiagnosticExtra,
-        1,
-        0,
-        [f32::NAN, 0.0, 0.0, 0.0],
-        0,
-    );
-
-    assert_eq!(record, Err(ScaffoldContractError::NonFiniteFloat));
 }

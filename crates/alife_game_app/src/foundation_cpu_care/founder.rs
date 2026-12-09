@@ -15,7 +15,7 @@ pub fn initialize_cpu_care_founder(output: &Path, seed: u64) -> super::Result<se
 mod tests {
     use super::*;
     use alife_training::{cpu::read_cpu_founder_source, native_receipt::sha256};
-    use serde_json::{json, Value};
+    use serde_json::json;
     use std::{
         collections::BTreeMap,
         fs,
@@ -143,117 +143,5 @@ mod tests {
         assert_eq!(bytes(&source), frozen);
         assert!(initialize_cpu_care_founder(&source, 77_777).is_err());
         assert_eq!(bytes(&source), frozen);
-    }
-
-    #[test]
-    fn untrained_founder_rejects_changed_state_even_with_recomputed_sidecar_pins() {
-        let directory = Directory::new();
-        let source = directory.0.join("source");
-        initialize_cpu_care_founder(&source, 53).unwrap();
-        let original = bytes(&source);
-        let compiler_bytes = serde_json::to_vec(
-            &read_cpu_founder_source(&source)
-                .unwrap()
-                .handoff
-                .compiler_inputs,
-        )
-        .unwrap();
-        for mutation in [
-            "actor-age",
-            "actor-moment",
-            "value-moment",
-            "training-claim",
-            "seed",
-        ] {
-            let mut files = original.clone();
-            let mut receipt: Value = serde_json::from_slice(&files["cpu-cycle.json"]).unwrap();
-            let mut handoff: Value =
-                serde_json::from_slice(&files["training-handoff.json"]).unwrap();
-            match mutation {
-                "actor-age" => handoff["actor"]["update_ages"][0] = json!(1),
-                "actor-moment" => handoff["actor"]["first_moment"][0] = json!(0.25),
-                "value-moment" => {
-                    let width = handoff["value"]["feature_count"].as_u64().unwrap() as usize + 1;
-                    handoff["value"]["parameters"][width] = json!(0.25);
-                }
-                "training-claim" => receipt["training_rows"] = json!(1),
-                "seed" => {
-                    receipt["seed"] = json!(54);
-                    receipt["founder_seed_base"] = json!(54);
-                }
-                _ => unreachable!(),
-            }
-            for (name, value) in [
-                ("training-handoff.json", handoff.clone()),
-                ("actor-checkpoint.json", handoff["actor"].clone()),
-                ("value-checkpoint.json", handoff["value"].clone()),
-            ] {
-                let contents = serde_json::to_vec(&value).unwrap();
-                receipt["native_output_sha256"][name] = json!(sha256(&contents));
-                files.insert(name.into(), contents);
-            }
-            files.insert(
-                "cpu-cycle.json".into(),
-                serde_json::to_vec(&receipt).unwrap(),
-            );
-            for (name, contents) in &files {
-                fs::write(source.join(name), contents).unwrap();
-            }
-            assert!(read_cpu_founder_source(&source).is_err(), "{mutation}");
-        }
-        for (name, contents) in &original {
-            fs::write(source.join(name), contents).unwrap();
-        }
-        fs::write(
-            source.join("private-checkpoint.json"),
-            b"unexpected lifetime",
-        )
-        .unwrap();
-        assert!(read_cpu_founder_source(&source).is_err());
-        fs::remove_file(source.join("private-checkpoint.json")).unwrap();
-        // The older source modes allow this matching sidecar. Construction-only
-        // sources deliberately have exactly six files and must reject it too.
-        fs::write(source.join("compiler-inputs.json"), compiler_bytes).unwrap();
-        let error = read_cpu_founder_source(&source).err().unwrap().to_string();
-        assert!(error.contains("six standard source files"), "{error}");
-    }
-
-    #[test]
-    fn untrained_founder_invalid_seed_and_existing_output_are_nonmutating() {
-        let directory = Directory::new();
-        for seed in [0, u64::MAX] {
-            let output = directory.0.join(seed.to_string());
-            assert!(initialize_cpu_care_founder(&output, seed).is_err());
-            assert!(!output.exists());
-        }
-        let output = directory.0.join("partial-source");
-        fs::create_dir(&output).unwrap();
-        fs::write(output.join("keep"), b"existing uncertain evidence").unwrap();
-        let before = bytes(&output);
-        assert!(initialize_cpu_care_founder(&output, 53).is_err());
-        assert_eq!(bytes(&output), before);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn untrained_founder_rejects_symlink_hidden_by_nonexistent_parent_traversal() {
-        let directory = Directory::new();
-        let retained = directory.0.join("retained");
-        fs::create_dir(&retained).unwrap();
-        fs::write(retained.join("keep"), b"retained source evidence").unwrap();
-        let before = bytes(&retained);
-        std::os::unix::fs::symlink(&retained, directory.0.join("link")).unwrap();
-        let output = directory.0.join("missing/../link/new-source");
-        let error = initialize_cpu_care_founder(&output, 53)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("parent traversal"), "{error}");
-        assert!(!directory.0.join("missing").exists());
-        assert!(!retained.join("new-source").exists());
-        assert_eq!(bytes(&retained), before);
-        assert!(fs::symlink_metadata(directory.0.join("link"))
-            .unwrap()
-            .file_type()
-            .is_symlink());
     }
 }

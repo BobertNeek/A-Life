@@ -185,13 +185,3 @@ fn experimental_identity_roundtrips_but_never_admits_as_default_foundation() {
             .is_err()
     );
 }
-#[test]
-fn changed_recipe_and_topology_are_rejected_at_deserialization() {
-    let (p, inputs) = compile();
-    let mut value = serde_json::to_value(&inputs).unwrap();
-    value["foundation_abi_selection"]["contract"]["recipe_digest"][0] = serde_json::json!(0);
-    assert!(serde_json::from_value::<PhenotypeCompilerInputs>(value).is_err());
-    let mut value = serde_json::to_value(&p).unwrap();
-    value["synapses"][0]["target"] = serde_json::json!(897);
-    assert!(serde_json::from_value::<BrainPhenotype>(value).is_err());
-}

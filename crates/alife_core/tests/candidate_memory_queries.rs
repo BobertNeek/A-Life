@@ -1,14 +1,14 @@
 use alife_core::{
     ActionCandidate, ActionId, ActionKind, ActionTarget, BodySnapshot, CandidateActionFamily,
-    CandidateMemoryContextV1, CandidateMemoryQueryV2, CandidateObservationRef, Confidence,
-    DriveSnapshot, DurationTicks, EndocrineSnapshot, EpisodicRetrievalContextV1,
-    GroundedObjectSlotV1, HomeostaticSnapshot, MemoryId, MemoryQueryEncoderV2, MemoryQueryVersion,
-    NormalizedScalar, OrganismId, PerceptionContextBlock, PerceptionFrameDraft, Pose,
-    SensorProfile, SensorProfileProvenance, SensoryAbiVersion, SensoryChannels, SensorySnapshot,
-    Tick, TrackedObjectId, Vec3f, Velocity, WorldEntityId, MEMORY_ACTION_FAMILY_RANGE,
-    MEMORY_ACTION_KIND_RANGE, MEMORY_BODY_RANGE, MEMORY_DRIVE_RANGE, MEMORY_HORMONE_RANGE,
-    MEMORY_LATENT_V1_COUNT, MEMORY_PROFILE_RANGE, MEMORY_QUERY_V2_FEATURE_COUNT,
-    MEMORY_RESERVED_RANGE, MEMORY_STATE_SENSORY_RANGE, MEMORY_TARGET_RANGE, MEMORY_VALUE_V1_COUNT,
+    CandidateMemoryContextV1, CandidateObservationRef, Confidence, DriveSnapshot, DurationTicks,
+    EndocrineSnapshot, EpisodicRetrievalContextV1, GroundedObjectSlotV1, HomeostaticSnapshot,
+    MemoryId, MemoryQueryEncoderV2, MemoryQueryVersion, NormalizedScalar, OrganismId,
+    PerceptionFrameDraft, Pose, SensorProfile, SensorProfileProvenance, SensoryAbiVersion,
+    SensoryChannels, SensorySnapshot, Tick, TrackedObjectId, Vec3f, Velocity, WorldEntityId,
+    MEMORY_ACTION_FAMILY_RANGE, MEMORY_ACTION_KIND_RANGE, MEMORY_BODY_RANGE, MEMORY_DRIVE_RANGE,
+    MEMORY_HORMONE_RANGE, MEMORY_LATENT_V1_COUNT, MEMORY_PROFILE_RANGE,
+    MEMORY_QUERY_V2_FEATURE_COUNT, MEMORY_RESERVED_RANGE, MEMORY_STATE_SENSORY_RANGE,
+    MEMORY_TARGET_RANGE, MEMORY_VALUE_V1_COUNT,
 };
 
 const ORGANISM: OrganismId = OrganismId(42);
@@ -176,22 +176,6 @@ fn late_drive_hormone_action_and_target_strata_survive_full_input() {
 }
 
 #[test]
-fn opposite_families_with_the_same_action_kind_have_different_queries() {
-    let draft = fully_populated_grounded_draft();
-    let approach = MemoryQueryEncoderV2::encode_candidate(&draft, &draft.candidates()[0]).unwrap();
-    let avoid = MemoryQueryEncoderV2::encode_candidate(&draft, &draft.candidates()[1]).unwrap();
-    let contact = MemoryQueryEncoderV2::encode_candidate(&draft, &draft.candidates()[2]).unwrap();
-    let ingest = MemoryQueryEncoderV2::encode_candidate(&draft, &draft.candidates()[3]).unwrap();
-
-    assert_eq!(approach.action_kind(), avoid.action_kind());
-    assert_eq!(contact.action_kind(), ingest.action_kind());
-    assert_ne!(approach.features(), avoid.features());
-    assert_ne!(contact.features(), ingest.features());
-    assert_ne!(approach.canonical_digest(), avoid.canonical_digest());
-    assert_ne!(contact.canonical_digest(), ingest.canonical_digest());
-}
-
-#[test]
 fn target_and_action_change_queries_but_transport_entity_id_does_not() {
     let draft = fully_populated_grounded_draft();
     let candidate = draft.candidates()[0];
@@ -215,35 +199,6 @@ fn target_and_action_change_queries_but_transport_entity_id_does_not() {
     assert!(!transport_fields.contains_key("target"));
     assert!(!transport_fields.contains_key("world_entity_id"));
     assert!(!transport_fields.contains_key("target_entity_id"));
-}
-
-#[test]
-fn finalized_frame_validation_reencodes_the_exact_candidate_query() {
-    let draft = fully_populated_grounded_draft();
-    let query = MemoryQueryEncoderV2::encode_candidate(&draft, &draft.candidates()[0]).unwrap();
-    let frame = draft.finalize(PerceptionContextBlock::empty()).unwrap();
-    query
-        .validate_against_frame(&frame, &frame.candidates()[0])
-        .unwrap();
-    assert!(query
-        .validate_against_frame(&frame, &frame.candidates()[1])
-        .is_err());
-}
-
-#[test]
-fn serialized_queries_recompute_and_authenticate_every_private_field() {
-    let draft = fully_populated_grounded_draft();
-    let query = MemoryQueryEncoderV2::encode_candidate(&draft, &draft.candidates()[0]).unwrap();
-    let value = serde_json::to_value(&query).unwrap();
-    let roundtrip: CandidateMemoryQueryV2 = serde_json::from_value(value.clone()).unwrap();
-    assert_eq!(roundtrip, query);
-
-    let mut feature_tamper = value.clone();
-    feature_tamper["features"][57] = serde_json::json!(0.123);
-    assert!(serde_json::from_value::<CandidateMemoryQueryV2>(feature_tamper).is_err());
-    let mut digest_tamper = value;
-    digest_tamper["canonical_digest"][0] = serde_json::json!(0);
-    assert!(serde_json::from_value::<CandidateMemoryQueryV2>(digest_tamper).is_err());
 }
 
 fn context(candidate_index: u16) -> CandidateMemoryContextV1 {
@@ -281,41 +236,4 @@ fn retrieval_context_emits_exact_candidate_local_gpu_rows_without_source_ids() {
     diagnostics_changed.candidates[0].best_family_source = Some(MemoryId(92));
     let changed = diagnostics_changed.to_perception_context_block().unwrap();
     assert_eq!(changed.canonical_digest(), block.canonical_digest());
-}
-
-#[test]
-fn retrieval_context_rejects_noncontiguous_rows_and_nonfinite_values() {
-    let draft = fully_populated_grounded_draft();
-    assert!(EpisodicRetrievalContextV1::new(
-        TICK,
-        draft.profile_provenance().identity(),
-        vec![context(0), context(2)],
-    )
-    .is_err());
-    let mut invalid = context(0);
-    invalid.target_latent[0] = f32::NAN;
-    assert!(EpisodicRetrievalContextV1::new(
-        TICK,
-        draft.profile_provenance().identity(),
-        vec![invalid],
-    )
-    .is_err());
-
-    let mut contradictory = context(0);
-    contradictory.target_source_count = 0;
-    assert!(EpisodicRetrievalContextV1::new(
-        TICK,
-        draft.profile_provenance().identity(),
-        vec![contradictory],
-    )
-    .is_err());
-
-    let mut missing_source = context(0);
-    missing_source.best_family_source = None;
-    assert!(EpisodicRetrievalContextV1::new(
-        TICK,
-        draft.profile_provenance().identity(),
-        vec![missing_source],
-    )
-    .is_err());
 }

@@ -367,7 +367,8 @@ impl Validate for CognitiveCandidateInput {
             if !self.forecast_available
                 || next.candidate_index == self.candidate_index
                 || next.prediction.source_state.values != self.prediction.predicted_successor
-                || next.prediction.source_digest != next.prediction.source_state.canonical_digest()?
+                || next.prediction.source_digest
+                    != next.prediction.source_state.canonical_digest()?
                 || next.prediction.predicted_successor.len() != next.prediction.source_state.len()
             {
                 return Err(ScaffoldContractError::InvalidDecisionEvidence);
@@ -406,7 +407,9 @@ impl Validate for CognitiveProjectionFrame {
                 return Err(ScaffoldContractError::InvalidDecisionEvidence);
             }
             if let Some(next) = &candidate.continuation {
-                let observed = self.candidates.get(usize::from(next.candidate_index))
+                let observed = self
+                    .candidates
+                    .get(usize::from(next.candidate_index))
                     .ok_or(ScaffoldContractError::InvalidDecisionEvidence)?;
                 if observed.candidate_feature_digest != next.candidate_feature_digest
                     || observed.prediction.motor_condition != next.prediction.motor_condition

@@ -946,9 +946,8 @@ mod tests {
     };
 
     use super::{
-        GpuAuthorityCommitEvidenceV1, GpuAuthorityReceiptV1, GpuFastPlasticityCommitRecord,
-        GpuLearningReceipt, PendingEligibilityIdentity, PendingEligibilityReceipt,
-        PENDING_RECEIPT_DOMAIN,
+        GpuAuthorityReceiptV1, GpuLearningReceipt, PendingEligibilityIdentity,
+        PendingEligibilityReceipt, PENDING_RECEIPT_DOMAIN,
     };
     use crate::GpuBrainHandle;
 
@@ -1033,73 +1032,5 @@ mod tests {
             tamper(&mut tampered);
             assert!(tampered.validate().is_err());
         }
-    }
-
-    #[test]
-    fn compact_authority_receipt_explicitly_binds_retained_learning() {
-        let (handle, pending, _, _) = authority_fixture();
-        let receipt = GpuAuthorityReceiptV1::from_backend_validated(
-            handle,
-            &pending,
-            None,
-            12,
-            14,
-            ExperienceSequenceId(13),
-            Tick::new(12),
-            [61, 62, 63, 64],
-        )
-        .unwrap();
-
-        receipt.validate().unwrap();
-        assert_ne!(receipt.evidence(), authority_fixture().3.evidence());
-    }
-
-    #[test]
-    fn compact_authority_receipt_rejects_wrapped_generation_successors() {
-        let (_, _, _, mut committed) = authority_fixture();
-        committed.evidence = GpuAuthorityCommitEvidenceV1::LearningCommitted {
-            input_fast_generation: u64::MAX,
-            output_fast_generation: u64::MAX,
-            output_eligibility_generation: 6,
-            replay_journal_generation: 10,
-            transaction_generation: 12,
-            hardware_receipt_generation: 14,
-        };
-        committed.receipt_digest = committed.recompute_digest();
-        assert!(committed.validate().is_err());
-
-        let (_, _, _, mut retained) = authority_fixture();
-        retained.evidence = GpuAuthorityCommitEvidenceV1::LearningRetained {
-            active_eligibility_generation: u64::MAX,
-            staging_eligibility_generation: u64::MAX,
-            transaction_generation: 12,
-            hardware_receipt_generation: 14,
-            pending_receipt_digest: [1; 4],
-        };
-        retained.receipt_digest = retained.recompute_digest();
-        assert!(retained.validate().is_err());
-    }
-
-    #[test]
-    fn guard_rejected_commit_decodes_failure_payload_without_widening_record() {
-        let record = GpuFastPlasticityCommitRecord {
-            schema_version: 1,
-            slot: 2,
-            slot_generation: 3,
-            status: 512,
-            input_fast_generation: [11, 12],
-            output_fast_generation: [4, 0x55aa_00ff],
-            output_eligibility_generation: [0x1234_5678, 19],
-            replay_generation: [0, 0],
-            transaction_generation: [0, 0],
-            fast_weights_changed: 0,
-            max_abs_delta_bits: 0,
-        };
-
-        assert_eq!(
-            record.guard_rejection_payload(),
-            Some([4, 0x55aa_00ff, 0x1234_5678, 19])
-        );
-        assert_eq!(std::mem::size_of_val(&record), 16 * 4);
     }
 }

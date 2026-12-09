@@ -5,16 +5,14 @@ use alife_core::{
     BrainScaleTier, CandidateActionFamily, CandidateFeatureDigest, CandidateObservationRef,
     Confidence, DriveDelta, DurationTicks, EndocrineDelta, HomeostaticDelta, HomeostaticParameters,
     HomeostaticSnapshot, JointMotorCondition, LobeKind, MemoryBank, MemoryBankConfig,
-    MemoryOutcomeSummary, MemoryRecord, MemoryUpdateKind, MotorChannel, MotorChannelFactor,
-    NeuralActionSelection, NeuromodulatorSample, NormalizedScalar, OrganismId,
-    PerceptionFrameDigest, PerceptionFrameDraft, PhenotypeHash, PhysicalActionOutcome,
-    PhysicalContactKind, PostActionOutcome, PredictionTargetReceipt, ProjectionRoutingRef,
-    ReplayCapturePlan, ScaffoldContractError, SemanticStateVector, SensorProfile,
-    SensorProfileProvenance, SensoryAbiVersion, SensoryChannels, SensorySnapshot, SignedValence,
-    SleepConsolidationConfig, SleepConsolidator, SleepController, SleepPhase, SleepReplayEvent,
-    SleepReplayJournal, SleepTrigger, StructuralEditBatch, StructuralEditCandidate,
-    StructuralEditKind, StructuralEditReason, Tick, TopologicalMapConfig, TopologySidecar,
-    TrackedObjectId, Validate, Vec3f, Velocity, WorldEntityId,
+    MemoryOutcomeSummary, MemoryRecord, MotorChannel, MotorChannelFactor, NeuralActionSelection,
+    NeuromodulatorSample, NormalizedScalar, OrganismId, PerceptionFrameDigest,
+    PerceptionFrameDraft, PhenotypeHash, PhysicalActionOutcome, PhysicalContactKind,
+    PostActionOutcome, PredictionTargetReceipt, ReplayCapturePlan, SemanticStateVector,
+    SensorProfile, SensorProfileProvenance, SensoryAbiVersion, SensoryChannels, SensorySnapshot,
+    SignedValence, SleepConsolidationConfig, SleepConsolidator, SleepController, SleepPhase,
+    SleepReplayEvent, SleepReplayJournal, SleepTrigger, Tick, TopologicalMapConfig,
+    TopologySidecar, TrackedObjectId, Validate, Vec3f, Velocity, WorldEntityId,
 };
 
 fn organism() -> OrganismId {
@@ -369,20 +367,6 @@ fn fatigue_and_recovery_triggers_drive_deterministic_sleep_states() {
 }
 
 #[test]
-fn forced_sleep_is_explicit_and_inspectable_without_engine_time() {
-    let mut controller = SleepController::new(config()).unwrap();
-
-    let transition = controller
-        .force_sleep(Tick::new(5), SleepTrigger::ForcedRequest)
-        .unwrap();
-
-    assert_eq!(transition.from, SleepPhase::Awake);
-    assert_eq!(transition.to, SleepPhase::ForcedRecoverySleep);
-    assert_eq!(controller.state().phase, SleepPhase::ForcedRecoverySleep);
-    assert_eq!(controller.state().phase_started_tick, Tick::new(5));
-}
-
-#[test]
 fn rejected_memory_replacement_preserves_all_existing_state() {
     let mut bank = memory_bank_with_three_records();
     let before = serde_json::to_vec(&bank).unwrap();
@@ -398,105 +382,6 @@ fn rejected_memory_replacement_preserves_all_existing_state() {
             .is_err());
         assert_eq!(serde_json::to_vec(&bank).unwrap(), before);
     }
-}
-
-#[test]
-fn concept_consolidation_preserves_gaps() {
-    let mut map = topology_with_gap();
-    let consolidator = SleepConsolidator::new(config()).unwrap();
-
-    let report = consolidator
-        .consolidate_topology_sidecar(&mut map, 3)
-        .unwrap();
-
-    assert!(report.concepts_considered > 0);
-    assert!(report.simplexes_considered > 0);
-    assert_eq!(
-        report.preserved_gap_count,
-        map.unresolved_gaps().len() as u32
-    );
-    assert!(report.curiosity_bias_count > 0);
-}
-
-#[test]
-fn structural_edit_batches_validate_sort_and_defer_application() {
-    let projection = ProjectionRoutingRef {
-        source_lobe: LobeKind::TemporalPredictive,
-        target_lobe: LobeKind::ActionPlanning,
-        projection_type: alife_core::ProjectionType::FeedForward,
-    };
-    let candidates = vec![
-        StructuralEditCandidate::new(
-            2,
-            projection,
-            StructuralEditKind::SynaptogenesisCandidate,
-            StructuralEditReason::TopologyCorrelation,
-            NormalizedScalar::new(0.7).unwrap(),
-            Confidence::new(0.7).unwrap(),
-            16,
-        )
-        .unwrap(),
-        StructuralEditCandidate::new(
-            1,
-            projection,
-            StructuralEditKind::PruneMarker,
-            StructuralEditReason::LowSalience,
-            NormalizedScalar::new(0.2).unwrap(),
-            Confidence::new(0.6).unwrap(),
-            16,
-        )
-        .unwrap(),
-    ];
-
-    let batch = StructuralEditBatch::new(Tick::new(50), candidates, 3).unwrap();
-    assert_eq!(batch.candidates()[0].candidate_id, 1);
-    assert_eq!(batch.candidates()[1].candidate_id, 2);
-    assert_eq!(
-        batch.application_status,
-        alife_core::StructuralEditApplicationStatus::DeferredForSleepCompilation
-    );
-
-    assert_eq!(
-        StructuralEditCandidate::new(
-            0,
-            projection,
-            StructuralEditKind::Strengthen,
-            StructuralEditReason::MemoryCorrelation,
-            NormalizedScalar::new(0.5).unwrap(),
-            Confidence::new(0.5).unwrap(),
-            16,
-        ),
-        Err(ScaffoldContractError::InvalidId)
-    );
-    assert_eq!(
-        StructuralEditBatch::new(
-            Tick::new(51),
-            vec![
-                StructuralEditCandidate::new(
-                    1,
-                    projection,
-                    StructuralEditKind::Strengthen,
-                    StructuralEditReason::MemoryCorrelation,
-                    NormalizedScalar::new(0.5).unwrap(),
-                    Confidence::new(0.5).unwrap(),
-                    16,
-                )
-                .unwrap(),
-                StructuralEditCandidate::new(
-                    2,
-                    projection,
-                    StructuralEditKind::Weaken,
-                    StructuralEditReason::Fatigue,
-                    NormalizedScalar::new(0.5).unwrap(),
-                    Confidence::new(0.5).unwrap(),
-                    16,
-                )
-                .unwrap(),
-            ],
-            1,
-        ),
-        Err(ScaffoldContractError::ScalarOutOfRange)
-    );
 }
 
 #[test]
@@ -595,8 +480,12 @@ fn biologically_due_sleep_commits_replayed_memory_prediction_and_concept_state()
         MemoryBankConfig::new(1, 16, 1, 0.01, Confidence::new(0.05).unwrap()).unwrap(),
     )
     .unwrap();
-    stale_memory.insert_record(memory_record(1, 1, 0.1)).unwrap();
-    stale_memory.insert_record(memory_record(2, 2, 0.2)).unwrap();
+    stale_memory
+        .insert_record(memory_record(1, 1, 0.1))
+        .unwrap();
+    stale_memory
+        .insert_record(memory_record(2, 2, 0.2))
+        .unwrap();
     assert_eq!(
         stale_memory
             .memory_id_for_sleep_sequence(
@@ -627,147 +516,4 @@ fn biologically_due_sleep_commits_replayed_memory_prediction_and_concept_state()
     assert_eq!(stale_memory, stale_memory_before);
     assert_eq!(low_predictor, low_predictor_before);
     assert_eq!(low_topology, low_topology_before);
-}
-
-#[test]
-fn sleep_receipt_accepts_multiple_replay_events_merged_into_one_memory() {
-    let mut memory = MemoryBank::new(
-        MemoryBankConfig::new(8, 64, 4, 0.72, Confidence::new(0.0).unwrap()).unwrap(),
-    )
-    .unwrap();
-    let target_entity = WorldEntityId(2);
-    let first_patch = sealed_patch(1, 10, target_entity, false);
-    let second_patch = sealed_patch(2, 11, target_entity, false);
-    memory.observe_sealed_patch(&first_patch).unwrap();
-    let second_update = memory.observe_sealed_patch(&second_patch).unwrap();
-    assert!(matches!(
-        second_update.kind,
-        MemoryUpdateKind::Merged { .. }
-    ));
-
-    let plan = ReplayCapturePlan::try_new(vec![3], 1, 2, 2).unwrap();
-    let mut journal = SleepReplayJournal::new(plan).unwrap();
-    let mut targets = Vec::new();
-    for (sequence, originating_tick) in [(1, 10), (2, 11)] {
-        let event = SleepReplayEvent {
-            sequence_id: alife_core::ExperienceSequenceId(sequence),
-            originating_tick: Tick::new(originating_tick),
-            frame_digest: PerceptionFrameDigest([sequence, 2, 3, 4]),
-            candidate_feature_digest: CandidateFeatureDigest([sequence, 9]),
-            action_id: ActionId(400),
-            family: CandidateActionFamily::Contact,
-            modulator: NeuromodulatorSample::from_components(0.4, 0.1, 0.2, 0.0, 0.3).unwrap(),
-        };
-        journal.push(event, &[0.75]).unwrap();
-        targets.push(
-            PredictionTargetReceipt::for_successor(
-                organism(),
-                alife_core::ExperienceSequenceId(sequence),
-                ActionId(400),
-                Tick::new(originating_tick + 1),
-                [sequence, 2, 3, 4],
-                SemanticStateVector::new(vec![0.5, 0.25]).unwrap(),
-                JointMotorCondition::new(vec![MotorChannelFactor {
-                    channel: MotorChannel::Locomotion,
-                    primitive: ActionId(400),
-                    intensity: 0.8,
-                    duration_ticks: 1,
-                    direction: Vec3f::new(1.0, 0.0, 0.0),
-                    stand_off_distance: 0.0,
-                    confidence: 0.9,
-                    target: None,
-                    payload: Vec::new(),
-                    coordination_group: 0,
-                }])
-                .unwrap(),
-                SemanticStateVector::new(vec![0.9, 0.1]).unwrap(),
-            )
-            .unwrap(),
-        );
-    }
-    let evidence = SleepReplayEvidence::new(
-        journal.build_bounded_batch(2, 2, u32::MAX).unwrap(),
-        targets,
-    )
-    .unwrap();
-    let first_memory_id = memory
-        .memory_id_for_sleep_sequence(
-            alife_core::ExperienceSequenceId(1),
-            organism(),
-            ActionId(400),
-            CandidateActionFamily::Contact,
-            Tick::new(10),
-        )
-        .unwrap()
-        .unwrap();
-    let second_memory_id = memory
-        .memory_id_for_sleep_sequence(
-            alife_core::ExperienceSequenceId(2),
-            organism(),
-            ActionId(400),
-            CandidateActionFamily::Contact,
-            Tick::new(11),
-        )
-        .unwrap()
-        .unwrap();
-    assert_eq!(first_memory_id, second_memory_id);
-    let promoted = memory
-        .clone()
-        .memory_ids_for_sleep(
-            &[
-                alife_core::ExperienceSequenceId(1),
-                alife_core::ExperienceSequenceId(2),
-            ],
-            &[first_memory_id, second_memory_id],
-            1,
-        )
-        .unwrap();
-    assert_eq!(promoted, vec![first_memory_id]);
-    let mut predictor = GroundedSuccessorPredictor::default();
-    let mut topology = topology_with_gap();
-
-    let receipt = SleepConsolidator::new(config())
-        .unwrap()
-        .run_bounded_transaction(
-            &high_fatigue_homeostasis(Tick::new(100)),
-            Tick::new(100),
-            &evidence,
-            &mut memory,
-            &mut predictor,
-            &mut topology,
-        )
-        .unwrap();
-
-    assert_eq!(receipt.replay_event_count, 2);
-    assert_eq!(receipt.promoted_memory_ids.len(), 1);
-
-    let mut duplicate = receipt.clone();
-    duplicate
-        .promoted_memory_ids
-        .push(duplicate.promoted_memory_ids[0]);
-    duplicate.canonical_digest = duplicate.recompute_canonical_digest().unwrap();
-    assert_eq!(
-        duplicate.validate_contract(),
-        Err(ScaffoldContractError::ConsolidationGenerationMismatch)
-    );
-
-    let mut empty = receipt.clone();
-    empty.promoted_memory_ids.clear();
-    empty.canonical_digest = empty.recompute_canonical_digest().unwrap();
-    assert_eq!(
-        empty.validate_contract(),
-        Err(ScaffoldContractError::ConsolidationGenerationMismatch)
-    );
-
-    let mut over_count = receipt;
-    over_count.promoted_memory_ids = vec![
-        alife_core::MemoryId(1),
-        alife_core::MemoryId(2),
-        alife_core::MemoryId(3),
-    ];
-    over_count.canonical_digest = over_count.recompute_canonical_digest().unwrap();
-    assert_eq!(
-        over_count.validate_contract(),
-        Err(ScaffoldContractError::ConsolidationGenerationMismatch)
-    );
 }

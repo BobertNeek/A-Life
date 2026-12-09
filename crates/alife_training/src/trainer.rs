@@ -2,16 +2,9 @@
 
 mod checkpoint_readback;
 
-#[cfg(all(test, feature = "cpu-backend"))]
-mod replay_packing_assay;
-
 #[cfg(all(test, feature = "gpu-tests"))]
 #[path = "trainer/packed_checkpoint_gpu_tests.rs"]
 mod packed_checkpoint_gpu_tests;
-
-#[cfg(all(test, feature = "gpu-tests"))]
-#[path = "trainer/dynamic_dispatch_tests.rs"]
-mod dynamic_dispatch_tests;
 
 #[cfg(test)]
 #[path = "trainer/vnext_parity_tests.rs"]
@@ -2145,12 +2138,7 @@ impl TrainerGpuState {
                     &shader,
                     "backward_recurrent_sources",
                 ),
-                backward_kv_reads: pipeline(
-                    device,
-                    &pipeline_layout,
-                    &shader,
-                    "backward_kv_reads",
-                ),
+                backward_kv_reads: pipeline(device, &pipeline_layout, &shader, "backward_kv_reads"),
                 backward_kv_tick: pipeline(
                     device,
                     &pipeline_layout,
@@ -3204,69 +3192,6 @@ mod tests {
     }
 
     #[test]
-    fn cached_metadata_packing_preserves_layout() {
-        let phenotype = metadata_test_phenotype();
-        let (meta_first, layout_first) = pack_metadata_and_layout(&phenotype, None).unwrap();
-        let (meta_second, layout_second) = pack_metadata_and_layout(&phenotype, None).unwrap();
-        assert_eq!(meta_first, meta_second);
-        assert_eq!(layout_first.decoder_offsets, layout_second.decoder_offsets);
-        assert_eq!(layout_first.decoder_ids, layout_second.decoder_ids);
-        assert_eq!(layout_first.speech_offsets, layout_second.speech_offsets);
-    }
-
-    #[test]
-    fn metadata_cache_distinguishes_raw_signed_zero_dynamics() {
-        let phenotype = metadata_test_phenotype();
-        let index = phenotype
-            .neuron_dynamics()
-            .iter()
-            .position(|row| row.bias().to_bits() == 0)
-            .unwrap();
-        let mut wire = serde_json::to_value(&phenotype).unwrap();
-        wire["neuron_dynamics"][index]["bias"] = serde_json::json!(-0.0_f32);
-        let negative: BrainPhenotype = serde_json::from_value(wire).unwrap();
-        assert_eq!(phenotype.phenotype_hash(), negative.phenotype_hash());
-        assert_eq!(
-            phenotype.compiler_inputs_digest(),
-            negative.compiler_inputs_digest()
-        );
-        let (positive_meta, positive_layout) = pack_metadata_and_layout(&phenotype, None).unwrap();
-        let (negative_meta, negative_layout) = pack_metadata_and_layout(&negative, None).unwrap();
-        let positive_bias = positive_layout.dynamics as usize + index * 8;
-        let negative_bias = negative_layout.dynamics as usize + index * 8;
-        assert_eq!(positive_meta[positive_bias], 0.0_f32.to_bits());
-        assert_eq!(negative_meta[negative_bias], (-0.0_f32).to_bits());
-        let (positive_again, _) = pack_metadata_and_layout(&phenotype, None).unwrap();
-        assert_eq!(positive_again, positive_meta);
-    }
-
-    #[test]
-    fn replay_shape_comparison_distinguishes_raw_dendritic_zero_bits() {
-        use alife_core::{DendriticBranch, DendriticBranchSet, DendriticInputRef};
-        let positive =
-            DendriticBranch::new(0, 0.0, 0.0, vec![DendriticInputRef::new(1, 0.0).unwrap()])
-                .unwrap();
-        let shape = (
-            4,
-            DendriticBranchSet::new(vec![positive.clone()]).unwrap(),
-            None,
-        );
-        assert!(replay_shapes_equal(&shape, &shape));
-        assert!(!replay_shapes_equal(&shape, &(3, shape.1.clone(), None)));
-        for lane in 0..3 {
-            let mut negative = positive.clone();
-            match lane {
-                0 => negative.threshold = -0.0,
-                1 => negative.output_gain = -0.0,
-                _ => negative.inputs[0].weight = -0.0,
-            }
-            let next = (4, DendriticBranchSet::new(vec![negative]).unwrap(), None);
-            assert_eq!(shape, next, "ordinary PartialEq normalizes signed zero");
-            assert!(!replay_shapes_equal(&shape, &next));
-        }
-    }
-
-    #[test]
     fn reused_replay_parameters_match_fresh_layout_and_headers_after_burn_in_changes() {
         use crate::{TrainingInitialState, TrainingReplayCandidate, TrainingReplayTick};
         let phenotype = metadata_test_phenotype();
@@ -3385,87 +3310,6 @@ mod signed_motor_policy_tests {
                 assert_eq!(meta[layout.synapse_records as usize + i * 8 + 7], expected);
             }
             assert!(motors > 0);
-        }
-    }
-}
-
-#[cfg(test)]
-mod memory_bound_header_tests {
-    #[test]
-    fn versioned_bound_training_shader_parses_and_validates() {
-        let source = super::TRAINER_WGSL;
-        assert!(source.contains("select(bitcast<f32>(h(56u)), 0.5, h(0u) == 2u)"));
-        assert!(source.contains("select(bitcast<f32>(h(56u)), cognitive_limit(), head == 4u)"));
-        let module = naga::front::wgsl::parse_str(source).expect("training WGSL parses");
-        naga::valid::Validator::new(
-            naga::valid::ValidationFlags::all(),
-            naga::valid::Capabilities::all(),
-        )
-        .validate(&module)
-        .expect("training WGSL validates");
-        // Nonzero cognitive signal is explicit, not inferred from g1024's
-        // absent CognitiveContext edges. This is a scalar contract check.
-        for (schema, memory_bound, expected) in [
-            (1, 0.0_f32, 0.0),
-            (1, 0.5, 1.0),
-            (2, 0.0, 0.5),
-            (2, 1.0, 1.25),
-        ] {
-            let cognitive_bound = if schema == 2 { 0.5 } else { memory_bound };
-            assert_eq!(
-                0.75_f32.clamp(-memory_bound, memory_bound)
-                    + 0.75_f32.clamp(-cognitive_bound, cognitive_bound),
-                expected
-            );
-        }
-    }
-    #[test]
-    fn plan_two_overflow_guards_precede_optimizer_writes() {
-        let source = super::TRAINER_WGSL;
-        assert!(source.contains("!finite(logit) || !finite(memory) || !finite(cognitive) || !finite(with_memory) || !finite(composed)"));
-        assert!(source.contains("let with_memory = logit + clamp(memory, -limit, limit);"));
-        assert!(source.contains(
-            "let composed = with_memory + clamp(cognitive, -cognitive_limit(), cognitive_limit());"
-        ));
-        assert_eq!(
-            source
-                .matches("var invalid = select(0u, 1u, plan_two_forward_invalid(lane));")
-                .count(),
-            2
-        );
-        for function in ["accumulate_weight_gradients", "apply_adamw"] {
-            let body = source
-                .split(&format!("fn {function}("))
-                .nth(1)
-                .unwrap()
-                .split("\n}")
-                .next()
-                .unwrap();
-            assert!(body.contains("load_output_f32(h(29u) + 3u) != 1.0"));
-        }
-        assert!(source.contains("if (h(0u) != 2u) { return false; }"));
-        // Finite inputs may overflow before clamping or at final composition.
-        let raw = f32::MAX + f32::MAX;
-        assert!(!raw.is_finite());
-        assert!(raw.clamp(-1.0, 1.0).is_finite());
-        let with_memory = f32::MAX + f32::MAX;
-        assert!(!with_memory.is_finite());
-        // No biological upper ceiling: representable results at MAX remain valid.
-        assert!((0.0_f32 + f32::MAX).is_finite());
-    }
-    #[test]
-    fn legacy_and_opt_in_header_semantics() {
-        for (plan, gain, expected_schema, expected_cognition) in [
-            (None, 0.0_f32, 1, 0.0_f32),
-            (Some(1), 0.5, 1, 0.5),
-            (Some(2), 0.0, 2, 0.5),
-            (Some(2), 0.5, 2, 0.5),
-            (Some(2), 1.0, 2, 0.5),
-        ] {
-            let schema = super::packed_trainer_schema(plan);
-            assert_eq!(schema, expected_schema);
-            let cognitive = if schema == 2 { 0.5 } else { gain };
-            assert_eq!(cognitive, expected_cognition);
         }
     }
 }

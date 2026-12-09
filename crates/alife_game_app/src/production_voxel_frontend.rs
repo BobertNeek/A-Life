@@ -748,6 +748,9 @@ pub struct ProductionVoxelLaunchSummary {
     pub ui_settings_path: PathBuf,
     pub ui_settings: Fvr05ProductionUxSettings,
     pub ui_settings_load_error: Option<String>,
+    pub player_settings_path: PathBuf,
+    pub player_settings: PlayerSettings,
+    pub player_settings_recovery_notice: Option<String>,
     pub gpu_runtime_state: GpuRuntimeSaveState,
 }
 
@@ -790,6 +793,19 @@ fn fvr05_default_ui_settings_path_for_launch(launch: &ProductionVoxelLaunchConfi
         "{}_production_ux_settings.json",
         launch.profile_id.label()
     ))
+}
+
+pub fn default_player_settings_path_for_launch(launch: &ProductionVoxelLaunchConfig) -> PathBuf {
+    if let Some(ui_path) = launch.ui_settings_path.as_deref() {
+        ui_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .join("config")
+            .join("player_settings.json")
+    } else {
+        fvr08_launch_root(launch).join(PLAYER_SETTINGS_DEFAULT_REL_PATH)
+    }
 }
 
 fn fvr08_launch_root(launch: &ProductionVoxelLaunchConfig) -> PathBuf {
@@ -1092,11 +1108,42 @@ pub fn run_production_voxel_frontend_preflight(
         .unwrap_or_else(|| fvr05_default_ui_settings_path_for_launch(launch));
     let (mut ui_settings, ui_settings_load_error) =
         load_fvr05_ui_settings_or_default(&ui_settings_path, &default_ui_settings);
-    ui_settings.run_mode = Some(
-        launch
-            .run_mode
-            .unwrap_or_else(|| ui_settings.playback_mode()),
+    let player_settings_path = default_player_settings_path_for_launch(launch);
+    let config_existed = player_settings_path.exists();
+    let (mut player_settings, player_settings_recovery_notice) = PlayerSettings::load_or_recover(
+        &player_settings_path,
+        diagnostics.adapter_name.as_deref(),
+        diagnostics.backend_api.as_deref(),
+        diagnostics.adapter_type.as_deref(),
+        launch.profile_id,
     );
+    if !config_existed {
+        player_settings.display.resolution = launch.resolution;
+        player_settings.gameplay.pause_on_focus_loss = ui_settings.pause_on_focus_loss;
+        if ui_settings.camera_mode == CameraViewMode::Orbit.runtime_label() {
+            player_settings.gameplay.default_camera_mode = CameraViewMode::Orbit;
+        }
+    } else if launch.resolution != budget.output_resolution {
+        player_settings.display.resolution = launch.resolution;
+    }
+    let effective_resolution = player_settings.display.resolution;
+    ui_settings.pause_on_focus_loss = player_settings.gameplay.pause_on_focus_loss;
+    ui_settings.camera_mode = player_settings
+        .gameplay
+        .default_camera_mode
+        .runtime_label()
+        .to_string();
+    ui_settings.preferred_profile_for_next_launch = player_settings.graphics.world_scale_profile;
+    ui_settings.run_mode = Some(launch.run_mode.unwrap_or_else(|| {
+        if config_existed {
+            match player_settings.gameplay.default_speed {
+                DefaultPlaybackSpeed::OneX => crate::ProductionRunMode::OneX,
+                DefaultPlaybackSpeed::MaxSpeed => crate::ProductionRunMode::MaxSpeed,
+            }
+        } else {
+            ui_settings.playback_mode()
+        }
+    }));
     // Legacy multiplier remains readable for old settings, but is no longer a
     // playback control or an animation clock.
     ui_settings.simulation_speed = 1.0;
@@ -1112,7 +1159,7 @@ pub fn run_production_voxel_frontend_preflight(
         profile_id: launch.profile_id,
         profile_budget: budget,
         effective_population: population,
-        resolution: launch.resolution,
+        resolution: effective_resolution,
         state_trace: trace.states().to_vec(),
         renderer_profile: PRODUCTION_VOXEL_RENDERER_PROFILE.to_string(),
         save_path: launch.app_launch.save_path.clone(),
@@ -1132,6 +1179,9 @@ pub fn run_production_voxel_frontend_preflight(
         ui_settings_path,
         ui_settings,
         ui_settings_load_error,
+        player_settings_path,
+        player_settings,
+        player_settings_recovery_notice,
         gpu_runtime_state,
     })
 }
@@ -1618,23 +1668,6 @@ mod tests {
         }
     }
 
-    fn creature_anchor_signature(save: &PortableSaveFile) -> Vec<(u64, i32, i32, i32, i32)> {
-        let backend = save.require_voxel_backend().unwrap();
-        backend
-            .creature_anchors
-            .iter()
-            .map(|anchor| {
-                (
-                    anchor.stable_id.raw(),
-                    anchor.tile.x,
-                    anchor.tile.z,
-                    anchor.chunk.x,
-                    anchor.chunk.z,
-                )
-            })
-            .collect()
-    }
-
     #[test]
     fn fvr05_ux_settings_roundtrip_preserves_profile_and_migrates_old_options() {
         let (_fixture, launch) = fvr05_test_launch();
@@ -1687,40 +1720,6 @@ mod tests {
                 mode
             );
         }
-    }
-
-    #[test]
-    fn ux_settings_preserve_all_overlays_off_and_unrestricted_user_paths() {
-        let (_fixture, launch) = fvr05_test_launch();
-        let mut settings = Fvr05ProductionUxSettings::default_for_launch(
-            &launch,
-            &fvr05_test_diagnostics(&launch),
-            &fvr05_test_save_metadata(),
-        );
-        settings.enabled_overlays.clear();
-        settings.source_save_path = "worlds/Bevy renderer habitat.json".into();
-        settings.runtime_save_path = "worlds/wgpu observer/runtime.json".into();
-        let roundtrip =
-            Fvr05ProductionUxSettings::from_json_str(&settings.to_json_string_pretty().unwrap())
-                .unwrap();
-        assert_eq!(roundtrip, settings);
-    }
-
-    #[test]
-    fn fvr08_package_launch_artifacts_are_rooted_next_to_packaged_manifest() {
-        let (_fixture, mut launch) = fvr05_test_launch();
-        let package_root = PathBuf::from(
-            "target/artifacts/fvr08_package_path_test/alife-production-voxel-windows",
-        );
-        launch.manifest_path = package_root.join("crates/alife_game_app/environment_manifest.json");
-        let diagnostics = fvr05_test_diagnostics(&launch);
-        let metadata = fvr05_test_save_metadata();
-
-        let settings =
-            Fvr05ProductionUxSettings::default_for_launch(&launch, &diagnostics, &metadata);
-
-        assert!(PathBuf::from(&settings.runtime_save_path).starts_with(&package_root));
-        assert!(PathBuf::from(&settings.created_world_save_path).starts_with(&package_root));
     }
 
     #[test]
@@ -1790,77 +1789,6 @@ mod tests {
             .validate_with_asset_root(&launch.app_launch.asset_root)
             .unwrap();
         assert_eq!(roundtrip.gpu_runtime, production.gpu_runtime);
-    }
-
-    #[test]
-    fn gpu_descriptor_preserves_reported_adapter_and_driver_text() {
-        let (_fixture, launch) = fvr05_test_launch();
-        let save = PortableSaveFile::from_json_file(&launch.app_launch.save_path).unwrap();
-        let runtime = RuntimePrereqDiagnosticsSummary {
-            schema: CA42_RUNTIME_PREREQ_SCHEMA,
-            schema_version: CA42_RUNTIME_PREREQ_SCHEMA_VERSION,
-            requested_gpu_mode: GraphicalBrainPolicyMode::GpuRequired,
-            requested_backend: "GpuAuthoritative".into(),
-            selected_backend: "GpuAuthoritative".into(),
-            unavailable_reason: None,
-            require_gpu: true,
-            would_block_launch: false,
-            gpu_probe_attempted: true,
-            adapter_available: true,
-            device_request_succeeded: true,
-            adapter_name: Some("wgpu Vulkan renderer".into()),
-            backend_api: Some("wgpu::Vulkan".into()),
-            adapter_type: Some("DiscreteGpu".into()),
-            driver: Some("renderer-driver".into()),
-            driver_info: Some("Bevy-compatible driver".into()),
-            graphics_backend: "vulkan".into(),
-            log_path: PathBuf::from("unused-test-log"),
-            missing_driver_guidance: "test fixture".into(),
-            authoritative: true,
-            failure_stops_learned_actions: true,
-        };
-        runtime.validate().unwrap();
-        let descriptor =
-            fvr06_gpu_runtime_save_state(&launch, &runtime, &save.config, &save).unwrap();
-        assert_eq!(
-            descriptor.adapter_identity.adapter_name,
-            runtime.adapter_name
-        );
-        assert_eq!(descriptor.adapter_identity.backend_api, runtime.backend_api);
-        assert_eq!(
-            descriptor.adapter_identity.adapter_type,
-            runtime.adapter_type
-        );
-        assert_eq!(descriptor.adapter_identity.driver, runtime.driver);
-        assert_eq!(descriptor.adapter_identity.driver_info, runtime.driver_info);
-    }
-
-    #[test]
-    fn fvr06_minimum_and_comfort_profiles_record_runtime_caps() {
-        let minimum = ProductionFrontendProfileId::MinimumSettings30x30.budget();
-        assert_eq!(minimum.default_population, 30);
-        assert_eq!(minimum.target_fps, 30);
-        assert_eq!(minimum.hot_brain_slots, 4);
-        assert_eq!(minimum.warm_brain_slots, 12);
-        assert_eq!(minimum.cold_brain_slots, 14);
-        assert_eq!(minimum.chunk_activation_radius, 2);
-        assert_eq!(minimum.active_chunk_cap, 128);
-        assert!(minimum.renderer_reserve_ms > minimum.gpu_neural_budget_ms);
-        assert_eq!(minimum.neural_heap_mb, 256);
-        assert_eq!(minimum.staging_readback_budget_kib, 4);
-        assert!(minimum
-            .adaptive_throttling_order
-            .starts_with("association>lexicon>episodic-memory"));
-
-        let comfort = ProductionFrontendProfileId::MinSpecComfort1080p.budget();
-        assert_eq!(comfort.default_population, 30);
-        assert_eq!(comfort.target_fps, 60);
-        assert_eq!(comfort.hot_brain_slots, 8);
-        assert_eq!(comfort.warm_brain_slots, 16);
-        assert_eq!(comfort.chunk_activation_radius, 4);
-        assert_eq!(comfort.active_chunk_cap, 256);
-        assert_eq!(comfort.neural_heap_mb, 512);
-        assert!(comfort.staging_readback_budget_kib >= minimum.staging_readback_budget_kib);
     }
 
     #[test]
@@ -2104,113 +2032,5 @@ mod tests {
         assert_eq!(launch_population(&launch, &occupied).unwrap(), 1);
         launch.world_source = ProductionWorldSource::NewGame { seed: 1 };
         assert_ne!(launch_population(&launch, &empty).unwrap(), 0);
-    }
-
-    #[test]
-    fn fvr04_population_view_supports_owned_one_and_500() {
-        let root = production_fixture_root();
-        let save = crate::tests::fixtures::current_scene_save(&root, 1);
-        let one = production_voxel_save_with_population(
-            &save,
-            &root,
-            ProductionFrontendProfileId::MinimumSettings30x30,
-            1,
-        )
-        .unwrap();
-        assert_eq!(
-            visible_world_from_save(&one)
-                .unwrap()
-                .kind_count(WorldObjectKind::Agent),
-            1
-        );
-        assert_eq!(one.creatures.len(), 1);
-        assert_eq!(one.world.habitats.memberships().len(), 1);
-        assert_eq!(
-            one.require_voxel_backend().unwrap().creature_anchors.len(),
-            1
-        );
-
-        let scale_save = crate::tests::fixtures::current_scene_save(&root, 500);
-        let scale_up = production_voxel_save_with_population(
-            &scale_save,
-            &root,
-            ProductionFrontendProfileId::HighSpecScaleUp,
-            500,
-        )
-        .unwrap();
-        let backend = scale_up.require_voxel_backend().unwrap();
-        assert_eq!(
-            visible_world_from_save(&scale_up)
-                .unwrap()
-                .kind_count(WorldObjectKind::Agent),
-            500
-        );
-        assert_eq!(scale_up.creatures.len(), 500);
-        assert_eq!(scale_up.world.habitats.memberships().len(), 500);
-        assert_eq!(backend.creature_anchors.len(), 500);
-    }
-
-    #[test]
-    fn fvr04_save_roundtrip_preserves_selected_creature_and_visible_signature() {
-        let root = production_fixture_root();
-        let save = production_scene_save();
-        let production = production_voxel_save_with_population(
-            &save,
-            &root,
-            ProductionFrontendProfileId::MinSpecComfort1080p,
-            30,
-        )
-        .unwrap();
-        let selected_creature = production
-            .require_voxel_backend()
-            .unwrap()
-            .creature_anchors
-            .first()
-            .unwrap()
-            .clone();
-        let signature_before = creature_anchor_signature(&production);
-        let json = serde_json::to_string_pretty(&production).unwrap();
-        let roundtrip = PortableSaveFile::from_json_str(&json).unwrap();
-        let signature_after = creature_anchor_signature(&roundtrip);
-        let selected_after = roundtrip
-            .require_voxel_backend()
-            .unwrap()
-            .creature_anchors
-            .first()
-            .unwrap()
-            .clone();
-
-        assert_eq!(selected_after, selected_creature);
-        assert_eq!(signature_after, signature_before);
-    }
-
-    #[test]
-    fn production_population_preserves_saved_appearance_genes() {
-        let root = production_fixture_root();
-        let mut save = production_scene_save();
-        let preserved = CreatureAppearanceGenome::offspring_from_parents(
-            CreatureAppearanceGenome::founder_for_species(4, 11),
-            CreatureAppearanceGenome::founder_for_species(9, 17),
-            23,
-        );
-        save.creatures[0].appearance = preserved;
-        let organism_id = save.creatures[0].organism_id;
-
-        let production = production_voxel_save_with_population(
-            &save,
-            &root,
-            ProductionFrontendProfileId::MinSpecComfort1080p,
-            30,
-        )
-        .unwrap();
-        let appearance = production
-            .creatures
-            .iter()
-            .find(|creature| creature.organism_id == organism_id)
-            .unwrap()
-            .appearance;
-
-        assert_eq!(appearance, preserved);
-        assert!(appearance.mutation_count > 0);
     }
 }

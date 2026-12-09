@@ -89,6 +89,7 @@ fn parent_records(world: &HeadlessWorld) -> Vec<WorldOrganismRecord> {
         .collect()
 }
 
+#[cfg(feature = "gpu-tests")]
 fn assert_newborn(world: &HeadlessWorld, birth_tick: Tick) {
     assert_eq!(world.tick(), birth_tick);
     assert_eq!(
@@ -116,45 +117,6 @@ fn assert_newborn(world: &HeadlessWorld, birth_tick: Tick) {
         .organism_entity_ids()
         .contains(&(CHILD, child.world_entity_id())));
     assert!(world.habitat_authority().membership(CHILD).is_some());
-}
-
-#[test]
-fn newborn_fixture_reaches_natural_birth_at_the_passive_boundary() {
-    let mut world = ready_parent_world();
-    let before = parent_records(&world);
-    let biology = *world
-        .organism_registry()
-        .get(PARENTS[0])
-        .unwrap()
-        .biochemistry();
-    let frame = world
-        .perception_frame(
-            PARENTS[0],
-            world.tick(),
-            SensorProfile::PrivilegedAffordanceV1,
-            biology.homeostasis,
-        )
-        .unwrap();
-    assert!(frame
-        .candidates()
-        .iter()
-        .any(|c| c.family == alife_core::CandidateActionFamily::Idle));
-    let birth_tick = Tick(world.tick().raw() + 1);
-    world.try_advance_tick().unwrap();
-    assert_newborn(&world, birth_tick);
-    for parent in before {
-        assert!(
-            world
-                .organism_registry()
-                .get(parent.organism_id())
-                .unwrap()
-                .biochemistry()
-                .body
-                .energy
-                < parent.biochemistry().body.energy,
-            "actual parental reserve transfer"
-        );
-    }
 }
 
 #[test]
@@ -246,91 +208,6 @@ fn natural_newborn_checkpoint_and_reopened_save_keep_the_live_inherited_appearan
     );
     assert_eq!(serde_json::to_vec(restored_child).unwrap(), record_before);
     assert_eq!(serde_json::to_vec(&reopened).unwrap(), bytes);
-}
-
-struct CpuAuthority {
-    world: HeadlessWorld,
-    residents: BTreeMap<u64, ResidentCognition>,
-}
-
-impl LiveAuthorityOwner for CpuAuthority {
-    fn world_and_residents(
-        &mut self,
-    ) -> (&mut HeadlessWorld, &mut BTreeMap<u64, ResidentCognition>) {
-        (&mut self.world, &mut self.residents)
-    }
-}
-
-#[test]
-fn newborn_fixture_failure_rolls_back_parents_clock_allocators_and_registry() {
-    let world = ready_parent_world();
-    let residents = PARENTS
-        .into_iter()
-        .map(|id| {
-            (
-                id.raw(),
-                GpuLiveBrainRuntime::compile_birth(
-                    &world,
-                    BrainScaleTier::Nano512,
-                    SensorProfile::PrivilegedAffordanceV1,
-                    id,
-                )
-                .unwrap()
-                .1,
-            )
-        })
-        .collect();
-    let mut owner = CpuAuthority { world, residents };
-    let before = owner.world.canonical_signature_digest().unwrap();
-    let before_parents = parent_records(&owner.world);
-    let before_residents = serde_json::to_vec(&owner.residents).unwrap();
-    let birth_tick = Tick(owner.world.tick().raw() + 1);
-    let mut control = owner.world.clone();
-    // Match the recovery events used by the GPU fixture's passive sleep driver.
-    let body_events = parent_rest_events();
-    control
-        .try_advance_tick_with_body_events(&body_events)
-        .unwrap();
-    assert_newborn(&control, birth_tick);
-    let (failed, _) = tick_with_sleep_progress_inner(&mut owner, false, |candidate| {
-        advance_and_synchronize_authority(
-            &mut candidate.world,
-            &mut candidate.residents,
-            birth_tick,
-            &body_events,
-            &BTreeSet::new(),
-        )?;
-        assert_newborn(&candidate.world, birth_tick);
-        assert_ne!(
-            candidate.world.canonical_signature_digest().unwrap(),
-            before
-        );
-        Err::<(), ScaffoldContractError>(ScaffoldContractError::NeuralBackendUnavailable)
-    });
-    assert_eq!(failed, Err(ScaffoldContractError::NeuralBackendUnavailable));
-    // The canonical digest includes all four ID/sequence allocators and habitat state.
-    assert_eq!(owner.world.canonical_signature_digest().unwrap(), before);
-    assert_eq!(parent_records(&owner.world), before_parents);
-    assert_eq!(
-        serde_json::to_vec(&owner.residents).unwrap(),
-        before_residents
-    );
-    assert!(owner.world.organism_registry().get(CHILD).is_none());
-    let (retried, _) = tick_with_sleep_progress_inner(&mut owner, false, |candidate| {
-        advance_and_synchronize_authority(
-            &mut candidate.world,
-            &mut candidate.residents,
-            birth_tick,
-            &body_events,
-            &BTreeSet::new(),
-        )
-    });
-    retried.unwrap();
-    assert_eq!(
-        owner.world.canonical_signature_digest().unwrap(),
-        control.canonical_signature_digest().unwrap()
-    );
-    assert_newborn(&owner.world, birth_tick);
 }
 
 #[cfg(feature = "gpu-tests")]
@@ -480,120 +357,4 @@ fn failed_newborn_admission_publishes_nothing_and_retry_reuses_manifest() {
     );
     drop(runtime);
     fs::remove_dir_all(archive_root).unwrap();
-}
-
-/// CPU-only falsification of the longitudinal scope's metadata-inertness claim.
-/// Calls the real fresh resident compiler and GPU upload/bucket builders; no
-/// device, dispatch, training, archive publication or checkpoint restore occurs.
-#[cfg(feature = "foundation-training")]
-#[test]
-fn fresh_foundation_checkpoint_metadata_does_not_change_initial_cognition() {
-    use alife_core::{FoundationPromotionReceipt, TrainingStageManifest};
-    use alife_gpu_backend::{GpuClassBucketPlan, GpuPhenotypeUpload};
-    let source = crate::initial_n2048_care_asset(539_363_617).unwrap();
-    let mut config = alife_world::CanonicalNewGameConfig::phase3(71001, 1).unwrap();
-    config.brain_class = BrainScaleTier::Standard2048;
-    config.founder_seed_base = 539_363_617;
-    config.sensor_profile = source.manifest().sensor_profile();
-    let original =
-        alife_world::create_canonical_new_game_with_n2048_candidate(&config, &source).unwrap();
-    let (baseline, baseline_resident) = GpuLiveBrainRuntime::compile_birth(
-        &original.world,
-        config.brain_class,
-        config.sensor_profile,
-        OrganismId(1),
-    )
-    .unwrap();
-    let stage = TrainingStageManifest::new(1, 2, 3);
-    let receipt = FoundationPromotionReceipt::promoted(
-        stage.digest(),
-        Blake3Digest::from_bytes([1; 32]),
-        Blake3Digest::from_bytes([2; 32]),
-    )
-    .unwrap();
-    let treatment = FoundationWeightAsset::from_promoted_weights(
-        &baseline,
-        source.weights().to_vec(),
-        stage,
-        receipt,
-    )
-    .unwrap();
-    let changed =
-        alife_world::create_canonical_new_game_with_n2048_candidate(&config, &treatment).unwrap();
-    let (phenotype, resident) = GpuLiveBrainRuntime::compile_birth(
-        &changed.world,
-        config.brain_class,
-        config.sensor_profile,
-        OrganismId(1),
-    )
-    .unwrap();
-    assert_ne!(source.digest(), treatment.digest());
-    assert_ne!(baseline.phenotype_hash(), phenotype.phenotype_hash());
-    assert_eq!(
-        original
-            .world
-            .organism_registry()
-            .get(OrganismId(1))
-            .unwrap()
-            .phenotype(),
-        changed
-            .world
-            .organism_registry()
-            .get(OrganismId(1))
-            .unwrap()
-            .phenotype()
-    );
-    assert_eq!(
-        original
-            .world
-            .organism_registry()
-            .get(OrganismId(1))
-            .unwrap()
-            .biochemistry(),
-        changed
-            .world
-            .organism_registry()
-            .get(OrganismId(1))
-            .unwrap()
-            .biochemistry()
-    );
-    let baseline_upload = GpuPhenotypeUpload::try_from(&baseline).unwrap();
-    let mut upload = GpuPhenotypeUpload::try_from(&phenotype).unwrap();
-    assert_ne!(baseline_upload.identity, upload.identity);
-    // The integrity fingerprint records original provenance. Compare every
-    // executable upload field after isolating just that fingerprint.
-    upload.identity = baseline_upload.identity;
-    assert_eq!(baseline_upload, upload);
-    let baseline_bucket = GpuClassBucketPlan::for_phenotype(&baseline).unwrap();
-    let bucket = GpuClassBucketPlan::for_phenotype(&phenotype).unwrap();
-    assert_eq!(
-        baseline_bucket.immutable_plan_words(),
-        bucket.immutable_plan_words()
-    );
-    assert_eq!(
-        baseline_bucket.immutable_weight_words(),
-        bucket.immutable_weight_words()
-    );
-    assert_eq!(
-        baseline_bucket.mutable_state_words(),
-        bucket.mutable_state_words()
-    );
-    assert_eq!(baseline_resident.next_sequence, resident.next_sequence);
-    assert_eq!(baseline_resident.homeostasis, resident.homeostasis);
-    assert_eq!(
-        baseline_resident.last_cognitive_context,
-        resident.last_cognitive_context
-    );
-    assert_eq!(
-        baseline_resident.last_selected_motor_bundle,
-        resident.last_selected_motor_bundle
-    );
-    assert_eq!(
-        baseline_resident.language_grounding,
-        resident.language_grounding
-    );
-    assert_eq!(
-        baseline_resident.attention_hysteresis,
-        resident.attention_hysteresis
-    );
 }

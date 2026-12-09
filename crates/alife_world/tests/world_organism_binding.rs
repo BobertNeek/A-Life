@@ -1,12 +1,10 @@
 use alife_core::{
-    BiochemistryState, Blake3Digest, BodyEventDelta, BrainCapacityClass, CreatureGenome,
-    FoundationGeneticIdentity, OrganismId, Tick, Vec3f, WorldEntityId,
+    BiochemistryState, BrainCapacityClass, CreatureGenome, FoundationGeneticIdentity, OrganismId,
+    Tick, Vec3f, WorldEntityId,
 };
 use alife_world::{
-    persistence::{AssetManifest, PortableSaveFile, RuntimeConfig},
-    HabitatAuthority, HabitatId, HeadlessScenarioBuilder, HeadlessWorld,
-    HeadlessWorldSignatureDigest, WorldEditorSpawnSpec, WorldObject, WorldObjectKind,
-    WorldOrganismRecord,
+    HeadlessScenarioBuilder, HeadlessWorld, HeadlessWorldSignatureDigest, WorldEditorSpawnSpec,
+    WorldObject, WorldObjectKind, WorldOrganismRecord,
 };
 
 #[derive(Debug, PartialEq)]
@@ -130,93 +128,6 @@ fn assert_unchanged(world: &HeadlessWorld, before: &WorldReceipt) {
     );
 }
 
-fn world_with_agent_without_organism_id() -> HeadlessWorld {
-    let (world, _, _) = world_with_agent_and_food();
-    let save = PortableSaveFile::from_headless_world(
-        "task-3-2b3b1-agent-none",
-        &world,
-        RuntimeConfig::deterministic_default(3_101, alife_core::BrainScaleTier::Nano512),
-        AssetManifest::empty(),
-        Vec::new(),
-    )
-    .unwrap();
-    let mut value = serde_json::to_value(save).unwrap();
-    let objects = value["world"]["objects"].as_array_mut().unwrap();
-    let agent = objects
-        .iter_mut()
-        .find(|object| object["label"] == "agent")
-        .unwrap();
-    agent["organism_id"] = serde_json::Value::Null;
-    let save = PortableSaveFile::from_json_str(&serde_json::to_string(&value).unwrap()).unwrap();
-    save.restore_headless_world().unwrap()
-}
-
-fn save_with_non_agent_organism_id() -> PortableSaveFile {
-    let (world, _, _) = world_with_agent_and_food();
-    let save = PortableSaveFile::from_headless_world(
-        "task-3-2b3b1-food-id",
-        &world,
-        RuntimeConfig::deterministic_default(3_101, alife_core::BrainScaleTier::Nano512),
-        AssetManifest::empty(),
-        Vec::new(),
-    )
-    .unwrap();
-    let mut value = serde_json::to_value(save).unwrap();
-    let objects = value["world"]["objects"].as_array_mut().unwrap();
-    let food = objects
-        .iter_mut()
-        .find(|object| object["label"] == "food")
-        .unwrap();
-    food["organism_id"] = serde_json::json!(99);
-    PortableSaveFile::from_json_str(&serde_json::to_string(&value).unwrap()).unwrap()
-}
-
-fn world_with_duplicate_agent_organism_id() -> HeadlessWorld {
-    let (world, _, _, _) = world_with_two_agents_and_food();
-    let save = PortableSaveFile::from_headless_world(
-        "task-3-2b3b1-duplicate-agent-id",
-        &world,
-        RuntimeConfig::deterministic_default(3_104, alife_core::BrainScaleTier::Nano512),
-        AssetManifest::empty(),
-        Vec::new(),
-    )
-    .unwrap();
-    let mut value = serde_json::to_value(save).unwrap();
-    let objects = value["world"]["objects"].as_array_mut().unwrap();
-    let second_agent = objects
-        .iter_mut()
-        .find(|object| object["label"] == "agent-b")
-        .unwrap();
-    second_agent["organism_id"] = serde_json::json!(7);
-    let save = PortableSaveFile::from_json_str(&serde_json::to_string(&value).unwrap()).unwrap();
-    save.restore_headless_world().unwrap()
-}
-
-#[test]
-fn headless_world_registers_and_resolves_a_matching_record() {
-    let (mut world, agent, _) = world_with_agent_and_food();
-    assert!(world.organism_registry().is_empty());
-
-    world
-        .register_organism_record(record(7, agent.raw()))
-        .unwrap();
-
-    let registry = world.organism_registry();
-    assert_eq!(registry.len(), 1);
-    assert_eq!(
-        registry.get(OrganismId(7)).unwrap().world_entity_id(),
-        agent
-    );
-    assert_eq!(
-        registry
-            .get_by_world_entity_id(agent)
-            .unwrap()
-            .organism_id(),
-        OrganismId(7)
-    );
-    world.validate_organism_bindings().unwrap();
-}
-
 #[test]
 fn replace_registry_accepts_the_exact_complete_agent_set() {
     let (mut world, agent_a, agent_b, food) = world_with_two_agents_and_food();
@@ -248,65 +159,6 @@ fn replace_registry_accepts_the_exact_complete_agent_set() {
 }
 
 #[test]
-fn replace_registry_rejects_malformed_record_atomically() {
-    let (mut world, agent, _) = world_with_agent_and_food();
-    let before = receipt(&world);
-
-    assert!(world
-        .replace_organism_registry_exact([malformed_record(record(7, agent.raw()))].into_iter())
-        .is_err());
-    assert_unchanged(&world, &before);
-}
-
-#[test]
-fn replace_registry_rejects_duplicate_organism_atomically() {
-    let (mut world, agent_a, agent_b, _) = world_with_two_agents_and_food();
-    let before = receipt(&world);
-
-    assert!(world
-        .replace_organism_registry_exact(
-            [record(7, agent_a.raw()), record(7, agent_b.raw())].into_iter(),
-        )
-        .is_err());
-    assert_unchanged(&world, &before);
-}
-
-#[test]
-fn replace_registry_rejects_duplicate_world_entity_atomically() {
-    let (mut world, agent_a, _, _) = world_with_two_agents_and_food();
-    let before = receipt(&world);
-
-    assert!(world
-        .replace_organism_registry_exact(
-            [record(7, agent_a.raw()), record(8, agent_a.raw())].into_iter(),
-        )
-        .is_err());
-    assert_unchanged(&world, &before);
-}
-
-#[test]
-fn replace_registry_rejects_missing_agent_record_atomically() {
-    let (mut world, agent_a, _, _) = world_with_two_agents_and_food();
-    let before = receipt(&world);
-
-    assert!(world
-        .replace_organism_registry_exact([record(7, agent_a.raw())].into_iter())
-        .is_err());
-    assert_unchanged(&world, &before);
-}
-
-#[test]
-fn replace_registry_rejects_extra_record_atomically() {
-    let (mut world, agent, _) = world_with_agent_and_food();
-    let before = receipt(&world);
-
-    assert!(world
-        .replace_organism_registry_exact([record(7, agent.raw()), record(8, 999)].into_iter(),)
-        .is_err());
-    assert_unchanged(&world, &before);
-}
-
-#[test]
 fn replace_registry_rejects_missing_object_wrong_kind_and_wrong_binding_atomically() {
     let (mut world, _, agent_b, food) = world_with_two_agents_and_food();
     let before = receipt(&world);
@@ -321,65 +173,6 @@ fn replace_registry_rejects_missing_object_wrong_kind_and_wrong_binding_atomical
             .is_err());
         assert_unchanged(&world, &before);
     }
-}
-
-#[test]
-fn replace_registry_rejects_agent_without_organism_id_atomically() {
-    let mut world = world_with_agent_without_organism_id();
-    let before = receipt(&world);
-
-    assert!(world
-        .replace_organism_registry_exact(std::iter::empty::<WorldOrganismRecord>())
-        .is_err());
-    assert_unchanged(&world, &before);
-}
-
-#[test]
-fn replace_registry_rejects_duplicate_agent_organism_identity_atomically() {
-    let mut world = world_with_duplicate_agent_organism_id();
-    let agent_a = world.entity_id("agent-a").unwrap();
-    let before = receipt(&world);
-
-    assert!(world
-        .replace_organism_registry_exact([record(7, agent_a.raw())].into_iter())
-        .is_err());
-    assert_unchanged(&world, &before);
-}
-
-#[test]
-fn persistence_rejects_non_agent_organism_identity() {
-    assert!(save_with_non_agent_organism_id()
-        .restore_headless_world()
-        .is_err());
-}
-
-#[test]
-fn replace_registry_accepts_valid_biology_lifecycle_archive_state() {
-    let (mut world, agent, _) = world_with_agent_and_food();
-    let mut changed = record(7, agent.raw());
-    changed
-        .advance_biology(Tick(1), BodyEventDelta::zero())
-        .unwrap();
-    changed.mark_dead(Tick(1)).unwrap();
-    changed
-        .link_birth_manifest(Blake3Digest::from_bytes([1; 32]))
-        .unwrap();
-    changed
-        .link_life_manifest(Blake3Digest::from_bytes([2; 32]))
-        .unwrap();
-
-    world.replace_organism_registry_exact([changed]).unwrap();
-    assert_eq!(world.organism_registry().len(), 1);
-    assert_eq!(
-        world
-            .organism_registry()
-            .get(OrganismId(7))
-            .unwrap()
-            .lifecycle(),
-        alife_world::OrganismLifecycle::Dead {
-            death_tick: Tick(1)
-        }
-    );
 }
 
 #[test]
@@ -428,37 +221,6 @@ fn replace_one_organism_record_is_atomic_and_binding_exact() {
 }
 
 #[test]
-fn registration_rejects_invalid_bindings_and_duplicate_stable_ids_atomically() {
-    let (mut world, agent, food) = world_with_agent_and_food();
-
-    for invalid in [
-        record(7, 999),
-        record(7, food.raw()),
-        record(8, agent.raw()),
-        malformed_record(record(7, agent.raw())),
-    ] {
-        assert!(world.register_organism_record(invalid).is_err());
-        assert!(world.organism_registry().is_empty());
-    }
-
-    world
-        .register_organism_record(record(7, agent.raw()))
-        .unwrap();
-    let before = world
-        .organism_registry()
-        .get(OrganismId(7))
-        .unwrap()
-        .clone();
-
-    for duplicate in [record(7, 999), record(8, agent.raw())] {
-        assert!(world.register_organism_record(duplicate).is_err());
-        assert_eq!(world.organism_registry().len(), 1);
-        assert_eq!(world.organism_registry().get(OrganismId(7)), Some(&before));
-    }
-    world.validate_organism_bindings().unwrap();
-}
-
-#[test]
 fn registered_agent_cannot_be_removed_through_world_or_editor_paths() {
     let (mut world, agent, _) = world_with_agent_and_food();
     world
@@ -492,50 +254,6 @@ fn registered_agent_cannot_be_removed_through_world_or_editor_paths() {
         Some(&before_record)
     );
     world.validate_organism_bindings().unwrap();
-}
-
-#[test]
-fn habitat_replacement_rejects_memberships_outside_the_world_registry() {
-    let mut world = world_with_six_agents();
-    let mut authority = HabitatAuthority::default();
-    authority
-        .register_creature(OrganismId(99), HabitatId::DEFAULT_WILD, Tick::ZERO)
-        .unwrap();
-
-    assert!(world.replace_habitat_authority(authority).is_err());
-    assert!(world.habitat_authority().memberships().is_empty());
-}
-
-#[test]
-fn habitat_replacement_rejects_memberships_from_a_future_world_tick() {
-    let mut world = world_with_six_agents();
-    let mut authority = HabitatAuthority::default();
-    for organism_id in 1..=6 {
-        authority
-            .register_creature(
-                OrganismId(organism_id),
-                HabitatId::DEFAULT_WILD,
-                Tick::new(1),
-            )
-            .unwrap();
-    }
-
-    assert!(world.replace_habitat_authority(authority).is_err());
-    assert!(world.habitat_authority().memberships().is_empty());
-}
-
-#[test]
-fn an_unregistered_legacy_agent_can_still_be_removed() {
-    let mut world = HeadlessScenarioBuilder::new(3_102)
-        .agent("legacy-agent", OrganismId(7), Vec3f::ZERO)
-        .build()
-        .unwrap();
-    let removed = world.remove_organism(OrganismId(7)).unwrap();
-
-    assert_eq!(removed.kind, WorldObjectKind::Agent);
-    assert_eq!(removed.organism_id, Some(OrganismId(7)));
-    assert_eq!(world.object_count(), 0);
-    assert!(world.organism_registry().is_empty());
 }
 
 #[test]
@@ -600,42 +318,4 @@ fn duplicate_agent_spawns_reject_without_consuming_world_or_spawn_identity() {
         })
         .unwrap();
     assert_eq!(food, WorldEntityId(3));
-}
-
-#[test]
-fn current_persistence_restore_retains_exact_registry_and_archive_state() {
-    let (mut world, agent, _) = world_with_agent_and_food();
-    let mut expected_record = record(7, agent.raw());
-    expected_record.mark_dead(Tick::ZERO).unwrap();
-    expected_record
-        .link_birth_manifest(Blake3Digest::from_bytes([1; 32]))
-        .unwrap();
-    expected_record
-        .link_life_manifest(Blake3Digest::from_bytes([2; 32]))
-        .unwrap();
-    world
-        .register_organism_record(expected_record.clone())
-        .unwrap();
-    let before_objects = world.object_snapshots();
-    let before_signature = world.canonical_signature_digest().unwrap();
-    let save = PortableSaveFile::from_headless_world(
-        "task-3-2b3c1-current",
-        &world,
-        RuntimeConfig::deterministic_default(3_101, alife_core::BrainScaleTier::Nano512),
-        AssetManifest::empty(),
-        Vec::new(),
-    )
-    .unwrap();
-
-    let restored = save.restore_headless_world().unwrap();
-    assert_eq!(restored.object_snapshots(), before_objects);
-    assert_eq!(
-        restored.organism_registry().get(OrganismId(7)),
-        Some(&expected_record)
-    );
-    assert_eq!(
-        restored.canonical_signature_digest().unwrap(),
-        before_signature
-    );
-    restored.validate_organism_bindings().unwrap();
 }

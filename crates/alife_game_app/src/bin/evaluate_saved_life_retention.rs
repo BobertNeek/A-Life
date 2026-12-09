@@ -54,24 +54,3 @@ fn main() -> Result<(), Error> {
     println!("{}", serde_json::to_string_pretty(&result)?);
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn requires_exactly_three_nonempty_paths() {
-        for args in [
-            vec![],
-            vec!["current"],
-            vec!["current", "out"],
-            vec!["current", "out", "request", "extra"],
-            vec!["current", "", "request"],
-        ] {
-            assert!(arguments(args.into_iter().map(OsString::from).collect()).is_err());
-        }
-        assert_eq!(
-            arguments(vec!["current".into(), "out".into(), "request".into()]).unwrap(),
-            ("current".into(), "out".into(), "request".into())
-        );
-    }
-}

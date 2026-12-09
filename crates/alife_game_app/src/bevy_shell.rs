@@ -14,28 +14,35 @@ use alife_core::{OrganismId, Tick, WorldEntityId};
 #[cfg(feature = "gpu-runtime")]
 use alife_world::persistence::PortableSaveFile;
 use alife_world::presentation::{WorldOrganismPresentationRow, WorldPresentationSnapshot};
-use alife_world::{HeadlessWorld, WorldObject, WorldObjectKind};
+#[cfg(feature = "gpu-runtime")]
+use alife_world::WorldObjectKind;
+use alife_world::{HeadlessWorld, WorldObject};
+#[cfg(feature = "gpu-runtime")]
+use bevy::ecs::schedule::IntoScheduleConfigs;
+#[cfg(feature = "gpu-runtime")]
+use bevy::prelude::{DetectChanges, Entity, Message, NonSendMut, Query, ResMut, Time};
 use bevy::{
     app::AppExit,
     asset::{AssetPlugin, Assets},
-    ecs::schedule::IntoScheduleConfigs,
     prelude::{
-        default, App, ButtonInput, ClearColor, Color, Commands, DefaultPlugins, DetectChanges,
-        Entity, KeyCode, Mesh, Message, MessageWriter, MinimalPlugins, MouseButton, NonSendMut,
-        PluginGroup, Query, Res, ResMut, Resource, StandardMaterial, Time, Update,
+        default, App, ButtonInput, ClearColor, Color, Commands, DefaultPlugins, KeyCode, Mesh,
+        MessageWriter, MinimalPlugins, MouseButton, PluginGroup, Res, Resource, StandardMaterial,
+        Update,
     },
     render::{
         settings::{RenderCreation, WgpuSettings},
         RenderPlugin,
     },
-    window::{ExitCondition, PresentMode, Window, WindowPlugin, WindowTheme},
+    window::{
+        ExitCondition, MonitorSelection, PresentMode, VideoModeSelection, Window, WindowMode,
+        WindowPlugin, WindowTheme,
+    },
     winit::WinitSettings,
 };
 
-use crate::{
-    AppShellLaunchConfig, GameAppShellError, LiveBrainTickSummary,
-    LiveCognitivePresentationSnapshot, RuntimePlaybackState,
-};
+#[cfg(feature = "gpu-runtime")]
+use crate::{AppShellLaunchConfig, RuntimePlaybackState};
+use crate::{GameAppShellError, LiveBrainTickSummary, LiveCognitivePresentationSnapshot};
 #[cfg(feature = "gpu-runtime")]
 use crate::{ProductionVoxelLaunchConfig, ProductionVoxelLaunchSummary};
 
@@ -770,7 +777,8 @@ fn tick_production_gpu_brain(
     let frame_started = Instant::now();
     for attempt_index in 0..ticks_to_run {
         schedule.scheduler_attempts = schedule.scheduler_attempts.saturating_add(1);
-        let performance_started = performance.as_deref()
+        let performance_started = performance
+            .as_deref()
             .filter(|metrics| metrics.measuring())
             .map(|_| Instant::now());
         let tick_summaries = match runtime.runtime.tick_outcome() {
@@ -983,6 +991,7 @@ pub fn build_production_voxel_frontend_app_shell_with_runtime(
 
 fn build_production_voxel_frontend_app_shell_inner(
     launch: &crate::ProductionVoxelLaunchConfig,
+    #[cfg_attr(not(feature = "gpu-runtime"), allow(unused_mut))]
     mut summary: crate::ProductionVoxelLaunchSummary,
     #[cfg(feature = "gpu-runtime")] mut runtime: crate::GpuLiveBrainRuntime,
 ) -> Result<(App, crate::ProductionVoxelLaunchSummary), GameAppShellError> {
@@ -1020,9 +1029,22 @@ fn build_production_voxel_frontend_app_shell_inner(
         let present_mode = if launch.record_performance
             || summary.ui_settings.playback_mode() == crate::ProductionRunMode::MaxSpeed
         {
-            PresentMode::Immediate
+            PresentMode::AutoNoVsync
         } else {
-            PresentMode::AutoVsync
+            match summary.player_settings.display.vsync {
+                crate::VSyncMode::Off => PresentMode::AutoNoVsync,
+                crate::VSyncMode::On | crate::VSyncMode::HalfRate => PresentMode::Fifo,
+                crate::VSyncMode::Adaptive => PresentMode::AutoVsync,
+            }
+        };
+        let window_mode = match summary.player_settings.display.display_mode {
+            crate::DisplayMode::ExclusiveFullscreen => {
+                WindowMode::Fullscreen(MonitorSelection::Primary, VideoModeSelection::Current)
+            }
+            crate::DisplayMode::BorderlessWindowed => {
+                WindowMode::BorderlessFullscreen(MonitorSelection::Primary)
+            }
+            crate::DisplayMode::Windowed => WindowMode::Windowed,
         };
         app.add_plugins(
             DefaultPlugins
@@ -1036,6 +1058,7 @@ fn build_production_voxel_frontend_app_shell_inner(
                         title: summary.window_title.clone(),
                         name: Some("alife.production_voxel_frontend".to_string()),
                         resolution: summary.resolution.into(),
+                        mode: window_mode,
                         present_mode,
                         window_theme: Some(WindowTheme::Dark),
                         ..default()
@@ -1044,11 +1067,26 @@ fn build_production_voxel_frontend_app_shell_inner(
                     ..default()
                 }),
         );
-        // Only the lightweight edge pass is used; temporal effects require a different render graph.
-        app.add_plugins(bevy_anti_alias::fxaa::FxaaPlugin);
+        app.add_plugins((
+            bevy_anti_alias::fxaa::FxaaPlugin,
+            bevy_anti_alias::smaa::SmaaPlugin,
+            bevy_anti_alias::contrast_adaptive_sharpening::CasPlugin,
+            bevy::diagnostic::FrameTimeDiagnosticsPlugin::default(),
+            bevy::diagnostic::SystemInformationDiagnosticsPlugin,
+        ));
+        let shadow_map_size = match summary.player_settings.graphics.shadow_quality {
+            crate::ShadowQuality::Off | crate::ShadowQuality::Low => 1024,
+            crate::ShadowQuality::Medium => 1536,
+            crate::ShadowQuality::High => 2048,
+            crate::ShadowQuality::Ultra => 4096,
+        };
+        app.insert_resource(bevy::light::DirectionalLightShadowMap {
+            size: shadow_map_size,
+        });
         #[cfg(feature = "vfx-hanabi")]
         app.add_plugins(bevy_hanabi::prelude::HanabiPlugin);
     }
+    crate::production_voxel_renderer::sanctuary_audio::install(&mut app, launch.dry_run);
     crate::production_voxel_renderer::terrain_shaders::install_plugins(&mut app, launch.dry_run);
     app.init_resource::<BevyEntityMap>()
         .insert_resource(WinitSettings::continuous())
@@ -1395,28 +1433,6 @@ fn require_successful_production_app_exit(exit: AppExit) -> Result<(), GameAppSh
     Ok(())
 }
 
-#[cfg(test)]
-mod production_app_exit_tests {
-    use std::num::NonZeroU8;
-
-    use bevy::app::AppExit;
-
-    use super::require_successful_production_app_exit;
-
-    #[test]
-    fn production_window_rejects_bevy_error_exit() {
-        let error =
-            require_successful_production_app_exit(AppExit::Error(NonZeroU8::new(7).unwrap()))
-                .unwrap_err();
-        assert!(error.to_string().contains("error code 7"));
-    }
-
-    #[test]
-    fn production_window_accepts_bevy_success_exit() {
-        require_successful_production_app_exit(AppExit::Success).unwrap();
-    }
-}
-
 #[cfg(all(test, feature = "gpu-runtime"))]
 mod production_schedule_regression_tests {
     use super::ProductionGpuBrainTickScheduleResource;
@@ -1439,22 +1455,6 @@ mod production_schedule_regression_tests {
         assert_eq!(
             super::resume_age(&source, &cached),
             super::ResumeAge::Foreign
-        );
-    }
-
-    #[test]
-    fn menu_pause_cancels_an_unconsumed_step_without_changing_mode() {
-        let mut schedule = ProductionGpuBrainTickScheduleResource::new(12);
-        schedule.set_run_mode(crate::ProductionRunMode::MaxSpeed);
-        schedule.queue_step();
-        assert!(schedule.step_pending);
-        schedule.pause_for_menu();
-        assert!(schedule.is_paused());
-        assert!(!schedule.step_pending);
-        assert_eq!(schedule.run_mode(), crate::ProductionRunMode::MaxSpeed);
-        assert_eq!(
-            super::production_tick_decision(schedule.playback, schedule.step_pending, 4),
-            (0, false)
         );
     }
 

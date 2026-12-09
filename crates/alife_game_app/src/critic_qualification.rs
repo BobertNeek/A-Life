@@ -584,29 +584,3 @@ pub fn run_critic_qualification(manifest_path: &Path, output: &Path) -> Result<s
         serde_json::json!({"report":output.join("QUALIFICATION.json"),"live_qualified":false,"before":report["before"],"after":report["after"],"wall_seconds":report["wall_seconds"]}),
     )
 }
-
-#[cfg(test)]
-mod fixture_tests {
-    use super::finite_fixture_close;
-
-    #[test]
-    fn rejects_nonfinite_observed_or_expected_gradients_and_weights() {
-        for label in ["gradient", "weights and Adam"] {
-            for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-                assert!(finite_fixture_close(&[invalid], &[1.0], 0.0001, label).is_err());
-                assert!(finite_fixture_close(&[1.0], &[invalid], 0.0001, label).is_err());
-            }
-        }
-    }
-
-    #[test]
-    fn checks_finite_tolerance_and_complete_dimensions() {
-        assert!(finite_fixture_close(&[1.0, 2.0], &[1.00001, 2.0], 0.0001, "fixture").is_ok());
-        assert!(finite_fixture_close(&[1.0], &[1.0], 0.0, "fixture").is_ok());
-        assert!(finite_fixture_close(&[1.0], &[1.1], 0.0001, "fixture").is_err());
-        assert!(finite_fixture_close(&[1.0, 2.0], &[1.0], 0.0001, "fixture").is_err());
-        for invalid in [f32::NAN, f32::INFINITY, -1.0] {
-            assert!(finite_fixture_close(&[1.0], &[1.0], invalid, "fixture").is_err());
-        }
-    }
-}

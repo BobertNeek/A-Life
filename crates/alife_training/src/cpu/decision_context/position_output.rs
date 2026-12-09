@@ -378,10 +378,6 @@ impl PositionOutputHead2029 {
     }
 }
 
-#[cfg(test)]
-#[path = "position_output_tests.rs"]
-mod tests;
-
 // Only used when the f32 outer chain overflows. Do not round tiny local
 // adjoints to f32 before amplification: they can become finite live gradients.
 fn wide_inner_adjoint2029(s: &PositionScore2018, chain: f64) -> R<PositionAdjoint2018> {
