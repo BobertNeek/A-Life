@@ -199,6 +199,10 @@ fn chromosome_traits_change_live_chemistry_without_replacing_the_graph() {
             assert!(
                 after.chemistry.reproductive_threshold > before.chemistry.reproductive_threshold
             );
+            assert_ne!(
+                &after.chemistry.biochemical, graph,
+                "reproductive_threshold must modulate biochemical phenotype expression"
+            );
         } else if index == 9 {
             let advance = |p: &alife_core::CreaturePhenotype| {
                 BiochemistryState::new_with_age(p, Tick(1800), Tick(1800))
@@ -353,5 +357,188 @@ fn homologous_chemistry_and_brain_settings_recombine_and_survive_extreme_mutatio
         let restored: CreatureGenome =
             serde_json::from_slice(&serde_json::to_vec(&child).unwrap()).unwrap();
         assert_eq!(restored.express().unwrap(), child.express().unwrap());
+    }
+}
+
+#[test]
+fn reproductive_threshold_and_temperature_tolerance_modulate_chemistry_symmetrically_and_roundtrip()
+{
+    use alife_core::{
+        BiochemistryState, BodyEventDelta, HydrationStressSync, N2048ExperimentalGraphV1,
+        NeuralReceptorClass, SensorChannelKind, SensorProfile,
+    };
+
+    let baseline_genome = early_mammal(0xE10_7001);
+    let baseline = baseline_genome.express().unwrap();
+
+    // Baseline founder keeps N2048 Interoception receptor_count == 16 and anchored digest intact.
+    let n2048_founder = CreatureGenome::early_mammal_founder(
+        0xE10_7002,
+        foundation(20, 7, BrainCapacityClass::N2048_ID),
+    )
+    .unwrap()
+    .express()
+    .unwrap();
+    let intero_gene = n2048_founder
+        .brain_genome
+        .sensor_layout
+        .channels
+        .iter()
+        .find(|gene| gene.kind == SensorChannelKind::Interoception)
+        .unwrap();
+    assert_eq!(intero_gene.receptor_count, 16);
+    assert_eq!(
+        N2048ExperimentalGraphV1::fresh_anchored_v2(SensorProfile::GroundedObjectSlotsV1)
+            .unwrap()
+            .selected_recipe_digest(),
+        N2048ExperimentalGraphV1::anchored_recipe_digest()
+    );
+
+    // 1. Symmetric genetic modulation of reproductive_threshold (low < baseline < high).
+    let mut low_repro_genome = baseline_genome.clone();
+    low_repro_genome.chemistry.reproductive_threshold = ContinuousLocus::mean(0.30, 0.30).unwrap();
+    let mut high_repro_genome = baseline_genome.clone();
+    high_repro_genome.chemistry.reproductive_threshold = ContinuousLocus::mean(0.90, 0.90).unwrap();
+    let low_repro = low_repro_genome.express().unwrap();
+    let high_repro = high_repro_genome.express().unwrap();
+
+    assert_ne!(
+        low_repro.chemistry.biochemical,
+        baseline.chemistry.biochemical
+    );
+    assert_ne!(
+        high_repro.chemistry.biochemical,
+        baseline.chemistry.biochemical
+    );
+
+    let adult_tick = Tick(4_080);
+    let mild_mating = BodyEventDelta {
+        mating_opportunity: 0.45,
+        ..BodyEventDelta::zero()
+    };
+    let drive_for = |p: &alife_core::CreaturePhenotype| {
+        BiochemistryState::new(p, Tick(4_079))
+            .unwrap()
+            .advance(adult_tick, mild_mating, p)
+            .unwrap()
+            .homeostasis
+            .drives
+            .reproductive_drive
+    };
+    let low_drive = drive_for(&low_repro);
+    let base_drive = drive_for(&baseline);
+    let high_drive = drive_for(&high_repro);
+    assert!(
+        low_drive > base_drive && base_drive > high_drive,
+        "reproductive_threshold must modulate reproductive_drive symmetrically: low={low_drive}, base={base_drive}, high={high_drive}"
+    );
+
+    // High-threshold lineages still reach hormone_ready under sustained strong courtship (never sterile).
+    let mut high_state = BiochemistryState::new(&high_repro, Tick(4_076)).unwrap();
+    for tick in 4_077..=4_080 {
+        high_state = high_state
+            .advance(
+                Tick(tick),
+                BodyEventDelta {
+                    mating_opportunity: 1.0,
+                    ..BodyEventDelta::zero()
+                },
+                &high_repro,
+            )
+            .unwrap();
+    }
+    assert!(
+        high_state.reproduction.hormone_ready && high_state.reproduction.ready,
+        "high reproductive_threshold must remain reachable under sustained courtship: {:?}",
+        high_state.reproduction
+    );
+
+    // 2. Symmetric genetic modulation of temperature_tolerance (low < baseline < high).
+    let mut sensitive_genome = baseline_genome.clone();
+    sensitive_genome.body.temperature_tolerance = ContinuousLocus::mean(0.15, 0.15).unwrap();
+    let mut hardy_genome = baseline_genome.clone();
+    hardy_genome.body.temperature_tolerance = ContinuousLocus::mean(0.85, 0.85).unwrap();
+    let sensitive = sensitive_genome.express().unwrap();
+    let hardy = hardy_genome.express().unwrap();
+
+    assert_ne!(
+        sensitive.chemistry.biochemical,
+        baseline.chemistry.biochemical
+    );
+    assert_ne!(hardy.chemistry.biochemical, baseline.chemistry.biochemical);
+
+    let thermal_step = |p: &alife_core::CreaturePhenotype| {
+        let mut state = BiochemistryState::new(p, Tick(4_070)).unwrap();
+        for tick in 4_071..=4_080 {
+            state = state
+                .advance(
+                    Tick(tick),
+                    BodyEventDelta {
+                        temperature_stress: 0.04,
+                        ..BodyEventDelta::zero()
+                    },
+                    p,
+                )
+                .unwrap();
+        }
+        (
+            state.homeostasis.drives.temperature_stress,
+            state.homeostasis.hormones.cortisol,
+        )
+    };
+    let (sens_temp, sens_cort) = thermal_step(&sensitive);
+    let (base_temp, base_cort) = thermal_step(&baseline);
+    let (hardy_temp, hardy_cort) = thermal_step(&hardy);
+    assert!(
+        sens_temp > base_temp && base_temp > hardy_temp,
+        "temperature_tolerance must modulate temperature_stress symmetrically: sens={sens_temp}, base={base_temp}, hardy={hardy_temp}"
+    );
+    assert!(
+        sens_cort > base_cort && base_cort > hardy_cort,
+        "temperature_tolerance must modulate thermal cortisol symmetrically: sens={sens_cort}, base={base_cort}, hardy={hardy_cort}"
+    );
+
+    // 3. HydrationStressSync sets Extension1 (thirst) and pulses Cortisol + PlasticityAversive cleanly.
+    let mut bio = BiochemistryState::new(&hardy, Tick(4_080)).unwrap();
+    let base_cortisol = bio.homeostasis.hormones.cortisol;
+    let base_aversive = bio
+        .neural_receptor_frame(&hardy)
+        .unwrap()
+        .activation_for(NeuralReceptorClass::PlasticityAversive);
+    bio.apply_hydration_stress_sync(
+        &hardy,
+        HydrationStressSync {
+            dehydration: Some(0.72),
+            cortisol_pulse: 0.25,
+        },
+    )
+    .unwrap();
+    assert!((bio.homeostasis.drives.extension[1] - 0.72).abs() < 1e-6);
+    assert!((bio.homeostasis.hormones.cortisol - (base_cortisol + 0.25)).abs() < 1e-5);
+    let pulsed_aversive = bio
+        .neural_receptor_frame(&hardy)
+        .unwrap()
+        .activation_for(NeuralReceptorClass::PlasticityAversive);
+    assert!(pulsed_aversive > base_aversive + 0.20);
+    let after_decay = bio
+        .advance(Tick(4_081), BodyEventDelta::zero(), &hardy)
+        .unwrap();
+    assert!(after_decay.homeostasis.hormones.cortisol < bio.homeostasis.hormones.cortisol);
+
+    // 4. Mutated genomes and synced biochemistry round-trip through JSON identically.
+    for (genome, state) in [
+        (&low_repro_genome, high_state),
+        (&hardy_genome, bio),
+        (&sensitive_genome, after_decay),
+    ] {
+        let restored_genome: CreatureGenome =
+            serde_json::from_slice(&serde_json::to_vec(genome).unwrap()).unwrap();
+        assert_eq!(
+            restored_genome.express().unwrap(),
+            genome.express().unwrap()
+        );
+        let restored_bio: BiochemistryState =
+            serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        assert_eq!(restored_bio, state);
     }
 }

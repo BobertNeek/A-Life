@@ -800,9 +800,11 @@ impl WorldOrganismRecord {
             thermal_balance,
             alife_core::AwakeRestEventV1::NONE,
             true,
+            alife_core::HydrationStressSync::default(),
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn advance_biology_body_research_v1(
         &mut self,
         next_tick: Tick,
@@ -811,6 +813,7 @@ impl WorldOrganismRecord {
         thermal_balance: alife_core::ThermalBalanceCandidate,
         awake_rest: alife_core::AwakeRestEventV1,
         age_organs: bool,
+        hydration_stress_sync: alife_core::HydrationStressSync,
     ) -> Result<(), OrganismRegistryError> {
         if !self.lifecycle.is_alive() {
             return Err(OrganismRegistryError::DeadOrganism(self.organism_id));
@@ -820,7 +823,7 @@ impl WorldOrganismRecord {
         let original_state_graph = self.state_graph.clone();
         let next_age = self.age_at(next_tick)?;
         let result = (|| -> Result<(), ScaffoldContractError> {
-            self.biochemistry = self.biochemistry.advance_with_organ_aging(
+            let mut next = self.biochemistry.advance_with_organ_aging(
                 next_tick,
                 next_age,
                 event,
@@ -830,6 +833,8 @@ impl WorldOrganismRecord {
                 awake_rest,
                 age_organs,
             )?;
+            next.apply_hydration_stress_sync(&self.phenotype, hydration_stress_sync)?;
+            self.biochemistry = next;
             self.advance_body_state_ref()?;
             self.validate_contract()
         })();
@@ -1449,6 +1454,7 @@ impl WorldOrganismRegistry {
         thermal_balance: alife_core::ThermalBalanceCandidate,
         awake_rest: alife_core::AwakeRestEventV1,
         age_organs: bool,
+        hydration_stress_sync: alife_core::HydrationStressSync,
     ) -> Result<(), OrganismRegistryError> {
         self.records_by_organism
             .get_mut(&organism_id.raw())
@@ -1460,6 +1466,7 @@ impl WorldOrganismRegistry {
                 thermal_balance,
                 awake_rest,
                 age_organs,
+                hydration_stress_sync,
             )
     }
 

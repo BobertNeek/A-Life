@@ -120,9 +120,9 @@ pub use biochemical_graph::{
 };
 pub use biochemistry::{
     AwakeRestEventV1, BiochemistryCadence, BiochemistryState, BodyEventDelta, BodyState,
-    ChemicalOverrides, DevelopmentReadiness, OrganKind, OrganPhysiology, PassiveBodyUpkeepPolicy,
-    ReproductionReadiness, ThermalBalanceCandidate, MAX_BIOCHEMISTRY_CATCH_UP_STEPS,
-    ORGAN_KIND_COUNT,
+    ChemicalOverrides, DevelopmentReadiness, HydrationStressSync, OrganKind, OrganPhysiology,
+    PassiveBodyUpkeepPolicy, ReproductionReadiness, ThermalBalanceCandidate,
+    MAX_BIOCHEMISTRY_CATCH_UP_STEPS, ORGAN_KIND_COUNT,
 };
 pub use blake3_digest::Blake3Digest;
 pub use brain_class::{BrainClassSpec, BrainComputeBudget, BrainScaleTier};

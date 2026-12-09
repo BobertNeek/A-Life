@@ -350,6 +350,8 @@ pub struct ScenarioSpawnPropSpec {
     pub surface_material: Option<[f32; 3]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub surface_color: Option<[f32; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface_chemical: Option<[f32; 3]>,
 }
 
 impl ScenarioSpawnPropSpec {
@@ -361,6 +363,7 @@ impl ScenarioSpawnPropSpec {
         if self.surface_temperature.is_none()
             && self.surface_material.is_none()
             && self.surface_color.is_none()
+            && self.surface_chemical.is_none()
         {
             return Ok(());
         }
@@ -379,6 +382,15 @@ impl ScenarioSpawnPropSpec {
         }
         if let Some(color) = self.surface_color {
             physical.color = color;
+        }
+        if let Some(chemical) = self.surface_chemical {
+            if !chemical
+                .into_iter()
+                .all(|value| value.is_finite() && (-1.0..=1.0).contains(&value))
+            {
+                return Err("surface chemical outside [-1.0, 1.0] bounds".into());
+            }
+            physical.chemical = chemical;
         }
         world
             .set_grounded_physical_properties(id, physical)
@@ -1958,5 +1970,70 @@ impl ScenarioAssertion {
             margin,
             detail: if passed { "met" } else { "unmet" },
         })
+    }
+}
+
+#[cfg(test)]
+mod surface_chemical_tests {
+    use super::*;
+
+    #[test]
+    fn spawn_prop_surface_chemical_is_backward_compatible_and_validated() {
+        let legacy: ScenarioSpawnPropSpec = serde_json::from_value(serde_json::json!({
+            "label": "legacy_bowl",
+            "kind": "token",
+            "position": { "x": 1.0, "y": 0.0, "z": 0.0 },
+            "nutrition": 0.0,
+            "hazard_pain": 0.0,
+            "radius": 0.5,
+            "token_id": 1
+        }))
+        .unwrap();
+        assert_eq!(legacy.surface_chemical, None);
+
+        let dew_bowl: ScenarioSpawnPropSpec = serde_json::from_value(serde_json::json!({
+            "label": "crucible_dew_bowl",
+            "kind": "token",
+            "position": { "x": 2.0, "y": 0.0, "z": 0.0 },
+            "nutrition": 0.0,
+            "hazard_pain": 0.0,
+            "radius": 0.6,
+            "token_id": 1,
+            "surface_temperature": -0.15,
+            "surface_color": [0.22, 0.62, 0.88],
+            "surface_material": [0.20, 0.35, 0.85],
+            "surface_chemical": [0.0, -0.85, 0.0]
+        }))
+        .unwrap();
+        assert_eq!(dew_bowl.surface_chemical, Some([0.0, -0.85, 0.0]));
+
+        let mut world = alife_world::HeadlessWorld::new(77);
+        let id = world
+            .editor_spawn_object(WorldEditorSpawnSpec {
+                label: dew_bowl.label.clone(),
+                kind: WorldObjectKind::from(dew_bowl.kind),
+                organism_id: None,
+                position: dew_bowl.position,
+                nutrition: dew_bowl.nutrition,
+                hazard_pain: dew_bowl.hazard_pain,
+                radius: dew_bowl.radius,
+                token_id: dew_bowl.token_id,
+            })
+            .unwrap();
+        dew_bowl.apply_surface_properties(&mut world, id).unwrap();
+        assert_eq!(
+            world.entity(id).unwrap().grounded_physical.chemical,
+            [0.0, -0.85, 0.0]
+        );
+
+        let mut out_of_range = dew_bowl.clone();
+        out_of_range.surface_chemical = Some([0.0, -1.5, 0.0]);
+        assert!(out_of_range
+            .apply_surface_properties(&mut world, id)
+            .is_err());
+
+        let mut non_finite = dew_bowl;
+        non_finite.surface_chemical = Some([f32::NAN, 0.0, 0.0]);
+        assert!(non_finite.apply_surface_properties(&mut world, id).is_err());
     }
 }

@@ -199,6 +199,728 @@ mod tests {
             Some(IslandWater::Fresh)
         );
     }
+
+    fn terrain_pos(world: &HeadlessWorld, x: f32, z: f32) -> Vec3f {
+        let y = world
+            .terrain
+            .as_ref()
+            .unwrap()
+            .surface()
+            .height(x, z)
+            .unwrap();
+        Vec3f::new(x, y, z)
+    }
+
+    fn perceive_island_pair(world: &HeadlessWorld, organism: OrganismId) -> PerceptionFrameDraft {
+        let bio = *world
+            .organism_registry()
+            .get(organism)
+            .unwrap()
+            .biochemistry();
+        let index = world.build_perception_batch_index().unwrap();
+        let mut canonical_world = world.clone();
+        let canonical = canonical_world
+            .perception_frame_draft(
+                organism,
+                bio.tick,
+                SensorProfile::GroundedTerrainVisionV1,
+                bio.homeostasis,
+            )
+            .unwrap();
+        let mut indexed_world = world.clone();
+        let indexed = indexed_world
+            .perception_frame_draft_indexed(
+                organism,
+                bio.tick,
+                SensorProfile::GroundedTerrainVisionV1,
+                bio.homeostasis,
+                &index,
+            )
+            .unwrap();
+        assert_eq!(
+            canonical
+                .sensory()
+                .channels
+                .as_flat_array()
+                .map(f32::to_bits),
+            indexed.sensory().channels.as_flat_array().map(f32::to_bits),
+            "canonical and indexed Island perception channels must match bit-for-bit"
+        );
+        indexed
+    }
+
+    #[test]
+    fn dehydration_emits_thirst_on_extension1_and_freshwater_dew_bowl_and_melon_relieve_it() {
+        let mut world = nursery();
+        let founder = OrganismId(1);
+        let entity = world
+            .organism_registry()
+            .get(founder)
+            .unwrap()
+            .world_entity_id();
+
+        // Initial nursery hydration (0.86) maps into Calm band (0.14 < 0.25).
+        let initial_thirst = world
+            .organism_registry()
+            .get(founder)
+            .unwrap()
+            .biochemistry()
+            .homeostasis
+            .drives
+            .extension[1];
+        assert!(
+            (initial_thirst - 0.14).abs() < 1e-4,
+            "expected calm initial thirst ~0.14, got {initial_thirst}"
+        );
+
+        // Drive hydration across Mild, Active, and Emergency bands and verify Extension1 tracks 1 - hydration.
+        for (hydration, lo, hi) in [
+            (0.60_f32, 0.25_f32, 0.55_f32),
+            (0.30, 0.55, 0.80),
+            (0.12, 0.80, 1.00),
+        ] {
+            world
+                .island_life
+                .as_mut()
+                .unwrap()
+                .bodies
+                .get_mut(&founder.raw())
+                .unwrap()
+                .hydration = hydration;
+            world.try_advance_tick().unwrap();
+            let vitals = world.island_vitals(founder).unwrap();
+            let thirst = world
+                .organism_registry()
+                .get(founder)
+                .unwrap()
+                .biochemistry()
+                .homeostasis
+                .drives
+                .extension[1];
+            assert!(
+                (thirst - (1.0 - vitals.hydration)).abs() < 1e-5,
+                "thirst {thirst} must track 1 - hydration {}",
+                1.0 - vitals.hydration
+            );
+            assert!(
+                (lo..=hi).contains(&thirst),
+                "hydration {hydration} produced thirst {thirst} outside [{lo}, {hi}]"
+            );
+        }
+
+        // 1. Drinking at a freshwater shoreline relieves thirst on Extension1.
+        let mut shore_world = world.clone();
+        let lake = terrain_pos(&shore_world, 0.0, -40.0);
+        shore_world.editor_move_object(entity, lake).unwrap();
+        shore_world.try_advance_tick().unwrap(); // settle speed after teleport
+        let thirst_before_shore = shore_world
+            .organism_registry()
+            .get(founder)
+            .unwrap()
+            .biochemistry()
+            .homeostasis
+            .drives
+            .extension[1];
+        for _ in 0..10 {
+            shore_world.try_advance_tick().unwrap();
+        }
+        let thirst_after_shore = shore_world
+            .organism_registry()
+            .get(founder)
+            .unwrap()
+            .biochemistry()
+            .homeostasis
+            .drives
+            .extension[1];
+        assert_eq!(
+            shore_world.island_vitals(founder).unwrap().drinking,
+            Some(IslandWater::Fresh)
+        );
+        assert!(
+            thirst_after_shore < thirst_before_shore - 0.05,
+            "freshwater shoreline drinking must relieve thirst: before={thirst_before_shore}, after={thirst_after_shore}"
+        );
+        let restored = via_json(&shore_world);
+        assert_eq!(
+            restored
+                .organism_registry()
+                .get(founder)
+                .unwrap()
+                .biochemistry()
+                .homeostasis
+                .drives
+                .extension[1],
+            thirst_after_shore
+        );
+
+        // 2. Drinking at a filled DewBowl relieves thirst and drains bowl water.
+        let mut bowl_world = world.clone();
+        let bowl_id = WorldEntityId(
+            *bowl_world
+                .island_dressing_state()
+                .unwrap()
+                .care
+                .iter()
+                .find(|(_, care)| care.kind == crate::island_dressing::IslandCareKind::DewBowl)
+                .unwrap()
+                .0,
+        );
+        let bowl_pos = bowl_world.entity(bowl_id).unwrap().position;
+        bowl_world.editor_move_object(entity, bowl_pos).unwrap();
+        bowl_world.try_advance_tick().unwrap(); // settle speed
+        let water_before = bowl_world.island_care(bowl_id).unwrap().water;
+        let thirst_before_bowl = bowl_world
+            .organism_registry()
+            .get(founder)
+            .unwrap()
+            .biochemistry()
+            .homeostasis
+            .drives
+            .extension[1];
+        for _ in 0..8 {
+            bowl_world.try_advance_tick().unwrap();
+        }
+        let thirst_after_bowl = bowl_world
+            .organism_registry()
+            .get(founder)
+            .unwrap()
+            .biochemistry()
+            .homeostasis
+            .drives
+            .extension[1];
+        assert!(bowl_world.island_care(bowl_id).unwrap().water < water_before);
+        assert!(
+            thirst_after_bowl < thirst_before_bowl - 0.04,
+            "DewBowl drinking must relieve thirst: before={thirst_before_bowl}, after={thirst_after_bowl}"
+        );
+
+        // 3. Eating juicy HoneyMelon relieves thirst immediately on registered eat.
+        let mut melon_world = world;
+        let pos = melon_world.entity(entity).unwrap().position;
+        let melon = melon_world
+            .spawn_player_food(pos, FoodVariety::HoneyMelon)
+            .unwrap();
+        let eat = HeadlessWorldCommand::eat(founder, melon).unwrap();
+        // First eat picks up the melon; second eat takes a hydrating bite.
+        let next_tick = Tick::new(melon_world.tick().raw() + 1);
+        melon_world
+            .apply_registered_command(&eat, entity, next_tick)
+            .unwrap();
+        melon_world.try_advance_tick().unwrap();
+        let thirst_before_bite = melon_world
+            .organism_registry()
+            .get(founder)
+            .unwrap()
+            .biochemistry()
+            .homeostasis
+            .drives
+            .extension[1];
+        let bite_tick = Tick::new(melon_world.tick().raw() + 1);
+        let receipt = melon_world
+            .apply_registered_command(&eat, entity, bite_tick)
+            .unwrap();
+        let thirst_after_bite = receipt.biology_after.homeostasis.drives.extension[1];
+        assert!(
+            thirst_after_bite < thirst_before_bite - 0.15,
+            "HoneyMelon bite must relieve thirst immediately: before={thirst_before_bite}, after={thirst_after_bite}"
+        );
+    }
+
+    #[test]
+    fn salt_recoil_emits_brief_cortisol_pulse_and_bitter_taste_without_polluting_ingestion() {
+        let mut world = nursery();
+        let founder = OrganismId(1);
+        let entity = world
+            .organism_registry()
+            .get(founder)
+            .unwrap()
+            .world_entity_id();
+
+        let terrain = world.terrain.as_ref().unwrap();
+        let ocean = [-180.0_f32, 0.0, 90.0]
+            .into_iter()
+            .find_map(|x| {
+                (500..=900).find_map(|z_half| {
+                    let z = z_half as f32 * 0.5;
+                    let candidate = Vec3f::new(x, terrain.surface().height(x, z)?, z);
+                    (terrain.walkable(x, z)
+                        && world.island_water_at(x, z) == Some(IslandWater::Salt)
+                        && world.nearest_island_freshwater(candidate, 8.5).is_none())
+                    .then_some(candidate)
+                })
+            })
+            .expect("walkable saltwater wading spot away from freshwater");
+        world.editor_move_object(entity, ocean).unwrap();
+        // First tick moves last_position onto the ocean (high speed -> not drinking yet).
+        world.try_advance_tick().unwrap();
+        assert!(!world.island_vitals(founder).unwrap().salt_recoil);
+        let before_bio = *world
+            .organism_registry()
+            .get(founder)
+            .unwrap()
+            .biochemistry();
+        let before_phenotype = world
+            .organism_registry()
+            .get(founder)
+            .unwrap()
+            .phenotype()
+            .clone();
+        let before_aversive = before_bio
+            .neural_receptor_frame(&before_phenotype)
+            .unwrap()
+            .activation_for(alife_core::NeuralReceptorClass::PlasticityAversive);
+        let before_frame = perceive_island_pair(&world, founder);
+        assert_eq!(before_frame.sensory().channels.tactile_contact[6], 0.0);
+
+        // Second tick stationary in saltwater triggers salt_recoil: cortisol pulse + bitter tactile[6].
+        world.try_advance_tick().unwrap();
+        let vitals = world.island_vitals(founder).unwrap();
+        assert_eq!(vitals.drinking, Some(IslandWater::Salt));
+        assert!(vitals.salt_recoil);
+        let after_bio = *world
+            .organism_registry()
+            .get(founder)
+            .unwrap()
+            .biochemistry();
+        let after_aversive = after_bio
+            .neural_receptor_frame(&before_phenotype)
+            .unwrap()
+            .activation_for(alife_core::NeuralReceptorClass::PlasticityAversive);
+        assert!(
+            after_bio.homeostasis.hormones.cortisol
+                > before_bio.homeostasis.hormones.cortisol + 0.15,
+            "salt_recoil must spike cortisol: before={}, after={}",
+            before_bio.homeostasis.hormones.cortisol,
+            after_bio.homeostasis.hormones.cortisol
+        );
+        assert!(
+            after_aversive > before_aversive + 0.15,
+            "salt_recoil cortisol pulse must reach PlasticityAversive receptor"
+        );
+        let recoil_frame = perceive_island_pair(&world, founder);
+        assert!(
+            recoil_frame.sensory().channels.tactile_contact[6] > 0.5,
+            "salt_recoil must emit bitter tactile_contact[6]: {}",
+            recoil_frame.sensory().channels.tactile_contact[6]
+        );
+        // Saltwater must never emit freshwater Band 3 scent or pollute ingestion_observations.
+        assert_eq!(recoil_frame.sensory().channels.smell_chemistry[6], 0.0);
+        assert_eq!(recoil_frame.sensory().channels.smell_chemistry[7], 0.0);
+        assert!(world.save_state().ingestion_observations.is_empty());
+
+        // Save/load preserves recoil state and bitter cue cleanly.
+        let mut restored = via_json(&world);
+        let restored_frame = perceive_island_pair(&restored, founder);
+        assert_eq!(
+            restored_frame.sensory().channels.tactile_contact[6],
+            recoil_frame.sensory().channels.tactile_contact[6]
+        );
+
+        // Next tick does NOT re-pulse cortisol (90-tick cooldown); cortisol decays naturally,
+        // and after the 12-tick recoil window bitter taste returns to 0.
+        restored.try_advance_tick().unwrap();
+        let decayed_cortisol = restored
+            .organism_registry()
+            .get(founder)
+            .unwrap()
+            .biochemistry()
+            .homeostasis
+            .hormones
+            .cortisol;
+        assert!(
+            decayed_cortisol < after_bio.homeostasis.hormones.cortisol,
+            "cortisol must decay after brief salt pulse instead of spamming: peak={}, next={}",
+            after_bio.homeostasis.hormones.cortisol,
+            decayed_cortisol
+        );
+        for _ in 0..12 {
+            restored.try_advance_tick().unwrap();
+        }
+        assert!(!restored.island_vitals(founder).unwrap().salt_recoil);
+        let cleared_frame = perceive_island_pair(&restored, founder);
+        assert_eq!(cleared_frame.sensory().channels.tactile_contact[6], 0.0);
+    }
+
+    #[test]
+    fn grounded_island_cues_expose_freshwater_hearths_emberstones_without_food_collision() {
+        // 1. Verify ZERO collision with all 18 FoodVariety recipes in care_objects.rs:
+        //    every food uses chemical[1] > 0 (Band 2), while freshwater uses chemical[1] = -0.85 (Band 3).
+        let base = GroundedPhysicalProperties::deterministic_default(1);
+        for variety in [
+            FoodVariety::Root,
+            FoodVariety::Fruit,
+            FoodVariety::Seed,
+            FoodVariety::LanternPear,
+            FoodVariety::Sunberry,
+            FoodVariety::SunFig,
+            FoodVariety::GoldenPeach,
+            FoodVariety::HoneyMelon,
+            FoodVariety::SweetRoot,
+            FoodVariety::LotusBulb,
+            FoodVariety::MeadowSeed,
+            FoodVariety::HearthAcorn,
+            FoodVariety::PineNut,
+            FoodVariety::GoldenChantrelle,
+            FoodVariety::SalveMoss,
+            FoodVariety::AlpineStarBerry,
+            FoodVariety::VenomPuffShroom,
+            FoodVariety::SpoiledFood,
+        ] {
+            let phys = variety.physical(base);
+            assert!(
+                phys.chemical[1] > 0.0,
+                "food {variety:?} must remain strictly positive on chemical[1] (got {})",
+                phys.chemical[1]
+            );
+        }
+
+        let mut world = nursery();
+        let founder = OrganismId(1);
+        let entity = world
+            .organism_registry()
+            .get(founder)
+            .unwrap()
+            .world_entity_id();
+
+        // Verify no Island landmark or non-DewBowl care prop collides on Band 3 (chemical[1] < 0).
+        let dew_bowl_id = WorldEntityId(
+            *world
+                .island_dressing_state()
+                .unwrap()
+                .care
+                .iter()
+                .find(|(_, care)| care.kind == crate::island_dressing::IslandCareKind::DewBowl)
+                .unwrap()
+                .0,
+        );
+        for object in world.objects.values() {
+            if object.id == dew_bowl_id {
+                assert_eq!(
+                    object.grounded_physical.chemical,
+                    ISLAND_DEW_BOWL_CHEMICAL_WET
+                );
+                assert_eq!(object.grounded_physical.color, ISLAND_DEW_BOWL_COLOR);
+                assert_eq!(
+                    object.grounded_physical.surface_temperature,
+                    ISLAND_DEW_BOWL_TEMPERATURE
+                );
+            } else if object.label.starts_with("island-landmark-")
+                || world.island_care(object.id).is_some()
+            {
+                assert!(
+                    object.grounded_physical.chemical[1] >= 0.0,
+                    "non-DewBowl island object {} leaked negative chemical[1]: {}",
+                    object.label,
+                    object.grounded_physical.chemical[1]
+                );
+            }
+        }
+
+        // 2. DewBowl emits bilateral Band 3 freshwater scent + visible object slot.
+        let bowl_pos = world.entity(dew_bowl_id).unwrap().position;
+        let beside_bowl = terrain_pos(&world, bowl_pos.x, bowl_pos.z - 2.5);
+        world.editor_move_object(entity, beside_bowl).unwrap();
+        // Face +X so bowl at +Z is strictly to the observer's LEFT (smell_chemistry[6] > [7]).
+        world.objects.get_mut(&entity.raw()).unwrap().body_yaw = 0.0;
+        world.objects.get_mut(&entity.raw()).unwrap().head_yaw = 0.0;
+        let bowl_frame = perceive_island_pair(&world, founder);
+        assert!(
+            bowl_frame.sensory().channels.smell_chemistry[6]
+                > bowl_frame.sensory().channels.smell_chemistry[7]
+                && bowl_frame.sensory().channels.smell_chemistry[7] > 0.0,
+            "DewBowl to the left must create L > R Band 3 scent: L={}, R={}",
+            bowl_frame.sensory().channels.smell_chemistry[6],
+            bowl_frame.sensory().channels.smell_chemistry[7]
+        );
+        // Face directly toward the DewBowl (+Z -> yaw = PI/2) so it appears in visible object slots.
+        world.objects.get_mut(&entity.raw()).unwrap().body_yaw = std::f32::consts::FRAC_PI_2;
+        let bowl_seen = perceive_island_pair(&world, founder);
+        assert!(
+            bowl_seen
+                .grounded_object_slots()
+                .iter()
+                .any(|slot| slot.color == ISLAND_DEW_BOWL_COLOR),
+            "DewBowl must appear in grounded object slots with its water-basin color"
+        );
+
+        // 3. Freshwater shoreline (Emerald Lake bank) emits yaw-stable bilateral Band 3 scent.
+        //    Find a dry land point 3m away from Emerald Lake water on the east shore.
+        let shore_x = (45..=70)
+            .map(|x| x as f32)
+            .find(|&x| {
+                world.island_water_at(x, -40.0).is_none()
+                    && world.island_water_at(x - 3.0, -40.0) == Some(IslandWater::Fresh)
+            })
+            .expect("Emerald Lake east shoreline");
+        let bank = terrain_pos(&world, shore_x, -40.0);
+        world.editor_move_object(entity, bank).unwrap();
+        // Face -Z (yaw = -PI/2): lateral left = (-sin(-pi/2)*0.25, 0, cos(-pi/2)*0.25) = (+0.25, 0, 0)
+        // so lake at -X is on the RIGHT (smell[7] > smell[6]); facing +Z puts lake on the LEFT (smell[6] > smell[7]).
+        world.objects.get_mut(&entity.raw()).unwrap().body_yaw = -std::f32::consts::FRAC_PI_2;
+        let lake_right = perceive_island_pair(&world, founder);
+        assert!(
+            lake_right.sensory().channels.smell_chemistry[7]
+                > lake_right.sensory().channels.smell_chemistry[6]
+                && lake_right.sensory().channels.smell_chemistry[6] > 0.0,
+            "freshwater lake on the right must yield R > L Band 3 scent: L={}, R={}",
+            lake_right.sensory().channels.smell_chemistry[6],
+            lake_right.sensory().channels.smell_chemistry[7]
+        );
+        world.objects.get_mut(&entity.raw()).unwrap().body_yaw = std::f32::consts::FRAC_PI_2;
+        let lake_left = perceive_island_pair(&world, founder);
+        assert!(
+            lake_left.sensory().channels.smell_chemistry[6]
+                > lake_left.sensory().channels.smell_chemistry[7],
+            "turning around must mirror the freshwater shoreline bilateral gradient"
+        );
+
+        // 4. Radiant Pavilion Hearth: visible slot + smooth non-contact warmth on tactile_contact[3].
+        let hearth_id = world
+            .entity_id("island-landmark-pavilion_hearth")
+            .expect("pavilion hearth landmark");
+        let hearth_pos = world.entity(hearth_id).unwrap().position;
+        let hearth_near = terrain_pos(&world, hearth_pos.x, hearth_pos.z + 2.0);
+        let hearth_mid = terrain_pos(&world, hearth_pos.x, hearth_pos.z + 4.2);
+        world.editor_move_object(entity, hearth_near).unwrap();
+        world.objects.get_mut(&entity.raw()).unwrap().body_yaw = -std::f32::consts::FRAC_PI_2;
+        let near_hearth_frame = perceive_island_pair(&world, founder);
+        assert!(
+            near_hearth_frame
+                .grounded_object_slots()
+                .iter()
+                .any(|slot| slot.color == ISLAND_HEARTH_COLOR),
+            "Pavilion hearth must be visible in grounded slots"
+        );
+        world.editor_move_object(entity, hearth_mid).unwrap();
+        let mid_hearth_frame = perceive_island_pair(&world, founder);
+        assert!(
+            near_hearth_frame.sensory().channels.tactile_contact[3]
+                > mid_hearth_frame.sensory().channels.tactile_contact[3]
+                && mid_hearth_frame.sensory().channels.tactile_contact[3] > 0.05,
+            "Pavilion hearth must radiate monotonic warmth gradient on tactile_contact[3]: near={}, mid={}",
+            near_hearth_frame.sensory().channels.tactile_contact[3],
+            mid_hearth_frame.sensory().channels.tactile_contact[3]
+        );
+
+        // 5. Volcanic emberstone radiates strong heat on tactile_contact[3] with mineral Band 1 scent
+        //    and zero chemical[1] collision with food or freshwater.
+        let ember_id = world
+            .entity_id("island-landmark-volcanic_emberstone-spring")
+            .expect("spring emberstone");
+        let ember_obj = world.entity(ember_id).unwrap();
+        assert_eq!(
+            ember_obj.grounded_physical.chemical,
+            ISLAND_EMBERSTONE_CHEMICAL
+        );
+        assert_eq!(ember_obj.grounded_physical.chemical[1], 0.0);
+        assert_eq!(ember_obj.grounded_physical.color, ISLAND_EMBERSTONE_COLOR);
+        let ember_pos = ember_obj.position;
+        let near_ember = terrain_pos(&world, ember_pos.x + 2.0, ember_pos.z);
+        world.editor_move_object(entity, near_ember).unwrap();
+        let ember_frame = perceive_island_pair(&world, founder);
+        assert!(
+            ember_frame.sensory().channels.tactile_contact[3] > 0.35,
+            "Volcanic emberstone must radiate heat on tactile_contact[3]: {}",
+            ember_frame.sensory().channels.tactile_contact[3]
+        );
+        assert!(
+            ember_frame.sensory().channels.smell_chemistry[2] > 0.0
+                && ember_frame.sensory().channels.smell_chemistry[3] > 0.0,
+            "Volcanic emberstone must emit mineral Band 1 scent on smell_chemistry[2..4]"
+        );
+        assert_eq!(ember_frame.sensory().channels.smell_chemistry[6], 0.0);
+        assert_eq!(ember_frame.sensory().channels.smell_chemistry[7], 0.0);
+    }
+
+    #[test]
+    fn island_thermal_discomfort_feeds_temperature_stress_respects_tolerance_and_recovers_by_hearth(
+    ) {
+        let foundation = alife_core::FoundationWeightAsset::builtin_nano512_v1(
+            alife_core::SensorProfile::GroundedObjectSlotsV1,
+        )
+        .unwrap();
+        let seed = 2026120804;
+        let config = crate::CanonicalNewGameConfig::phase3(seed, 2).unwrap();
+        let mut base_world = crate::create_canonical_new_game(&config, &foundation)
+            .unwrap()
+            .world;
+        base_world.enable_island_v2_for_new_game().unwrap();
+
+        // Stage two mature adults differing only in genetic `temperature_tolerance` at Night.
+        let mut snapshot = base_world.save_state();
+        let adult_tick = Tick::new(
+            u64::from(
+                snapshot.organism_records.as_ref().unwrap()[0]
+                    .phenotype()
+                    .development
+                    .maturation_duration_ticks,
+            ) + 1,
+        );
+        for (record, tolerance) in snapshot
+            .organism_records
+            .as_mut()
+            .unwrap()
+            .iter_mut()
+            .zip([0.15_f32, 0.85_f32])
+        {
+            let mut genome = record.genome().clone();
+            genome.body.temperature_tolerance =
+                alife_core::ContinuousLocus::mean(tolerance, tolerance).unwrap();
+            let phenotype = genome.express().unwrap();
+            let biology =
+                alife_core::BiochemistryState::new_with_age(&phenotype, adult_tick, adult_tick)
+                    .unwrap();
+            *record = WorldOrganismRecord::new(
+                record.organism_id(),
+                record.world_entity_id(),
+                genome,
+                phenotype,
+                biology,
+                Tick::ZERO,
+            )
+            .unwrap();
+        }
+        snapshot.tick = adult_tick;
+        let night_offset = ((ISLAND_DAY_TICKS - (adult_tick.raw() % ISLAND_DAY_TICKS)
+            + ISLAND_DAY_TICKS / 2)
+            % ISLAND_DAY_TICKS) as u32;
+        snapshot.island_climate = Some(crate::IslandClimate::at(seed, adult_tick, night_offset));
+        let mut world = HeadlessWorld::from_save_state(&snapshot).unwrap();
+        assert_eq!(world.island_climate().unwrap().phase(), DayPhase::Night);
+
+        let sensitive = OrganismId(1);
+        let hardy = OrganismId(2);
+        let sensitive_entity = world
+            .organism_registry()
+            .get(sensitive)
+            .unwrap()
+            .world_entity_id();
+        let hardy_entity = world
+            .organism_registry()
+            .get(hardy)
+            .unwrap()
+            .world_entity_id();
+
+        // 1. Cold exposure at Night on Eagle Crest Summit drives ambient cold tactile[4] and
+        //    temperature_stress, modulated strongly by genetic temperature_tolerance.
+        let summit_a = terrain_pos(&world, 20.0, -290.0);
+        let summit_b = terrain_pos(&world, 22.0, -290.0);
+        world
+            .editor_move_object(sensitive_entity, summit_a)
+            .unwrap();
+        world.editor_move_object(hardy_entity, summit_b).unwrap();
+        let cold_frame = perceive_island_pair(&world, sensitive);
+        assert!(
+            cold_frame.sensory().channels.tactile_contact[4] > 0.35,
+            "Eagle Crest Summit at Night must register strong ambient cold on tactile_contact[4]: {}",
+            cold_frame.sensory().channels.tactile_contact[4]
+        );
+        for _ in 0..80 {
+            world.try_advance_tick().unwrap();
+        }
+        let sensitive_cold = world
+            .organism_registry()
+            .get(sensitive)
+            .unwrap()
+            .biochemistry()
+            .homeostasis
+            .drives
+            .temperature_stress;
+        let hardy_cold = world
+            .organism_registry()
+            .get(hardy)
+            .unwrap()
+            .biochemistry()
+            .homeostasis
+            .drives
+            .temperature_stress;
+        assert!(
+            sensitive_cold > 0.55,
+            "cold exposure on Eagle Crest Summit at Night must drive active/emergency temperature_stress: {sensitive_cold}"
+        );
+        assert!(
+            sensitive_cold > hardy_cold + 0.15,
+            "genetic temperature_tolerance must dampen Island cold stress: sensitive={sensitive_cold}, hardy={hardy_cold}"
+        );
+
+        // 2. Returning to the Pavilion Hearth at Night registers radiant warmth tactile[3],
+        //    clears ambient cold tactile[4], and passively relieves awake temperature_stress to calm.
+        let pavilion = [
+            [PAVILION_HEARTH_XZ[0], PAVILION_HEARTH_XZ[1] + 1.3],
+            [PAVILION_HEARTH_XZ[0] - 1.5, PAVILION_HEARTH_XZ[1] + 1.3],
+            [PAVILION_HEARTH_XZ[0] + 1.5, PAVILION_HEARTH_XZ[1] + 1.3],
+            sanctuary::PAVILION_XZ,
+        ]
+        .into_iter()
+        .map(|[x, z]| terrain_pos(&world, x, z))
+        .find(|&pos| {
+            world.terrain.as_ref().unwrap().walkable(pos.x, pos.z)
+                && world.objects.values().all(|o| {
+                    o.id == sensitive_entity
+                        || o.consumed
+                        || distance(pos, o.position) > o.radius.max(HEADLESS_CONTACT_RADIUS) + 0.1
+                })
+        })
+        .unwrap_or_else(|| {
+            terrain_pos(&world, sanctuary::PAVILION_XZ[0], sanctuary::PAVILION_XZ[1])
+        });
+        world
+            .editor_move_object(sensitive_entity, pavilion)
+            .unwrap();
+        let hearth_frame = perceive_island_pair(&world, sensitive);
+        assert!(
+            hearth_frame.sensory().channels.tactile_contact[3] > 0.25,
+            "Pavilion hearth at Night must register radiant warmth on tactile_contact[3]: {}",
+            hearth_frame.sensory().channels.tactile_contact[3]
+        );
+        assert_eq!(hearth_frame.sensory().channels.tactile_contact[4], 0.0);
+        for _ in 0..120 {
+            world.try_advance_tick().unwrap();
+        }
+        let recovered_stress = world
+            .organism_registry()
+            .get(sensitive)
+            .unwrap()
+            .biochemistry()
+            .homeostasis
+            .drives
+            .temperature_stress;
+        assert!(
+            recovered_stress < 0.25,
+            "Pavilion hearth comfort at Night must relieve awake temperature_stress to calm: {recovered_stress}"
+        );
+
+        // 3. Staying right beside the Pavilion Hearth at hot Midday (air ~1.15 > 1.03) causes
+        //    overheating stress on `temperature_stress` (showing both cold and heat discomfort work).
+        let day_offset = ((ISLAND_DAY_TICKS - (world.tick().raw() % ISLAND_DAY_TICKS))
+            % ISLAND_DAY_TICKS) as u32;
+        world.island_climate = Some(crate::IslandClimate::at(seed, world.tick(), day_offset));
+        assert_eq!(world.island_climate().unwrap().phase(), DayPhase::Day);
+        let stress_before_heat = world
+            .organism_registry()
+            .get(sensitive)
+            .unwrap()
+            .biochemistry()
+            .homeostasis
+            .drives
+            .temperature_stress;
+        for _ in 0..80 {
+            world.try_advance_tick().unwrap();
+        }
+        let heat_stress = world
+            .organism_registry()
+            .get(sensitive)
+            .unwrap()
+            .biochemistry()
+            .homeostasis
+            .drives
+            .temperature_stress;
+        assert!(
+            heat_stress > stress_before_heat + 0.15,
+            "midday overheating beside Pavilion hearth must elevate temperature_stress: before={stress_before_heat}, after={heat_stress}"
+        );
+        via_json(&world);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -241,7 +963,7 @@ pub struct IslandVitals {
     pub salt_tasted_at: Option<Tick>,
     bramble_touch: bool,
     last_position: Vec3f,
-    warmth_bonus: f32,
+    pub(super) warmth_bonus: f32,
     recovery_until: Tick,
     play: f32,
 }
@@ -270,6 +992,65 @@ const SOURCES: [[f32; 2]; 14] = [
     [24., -266.],
     [-137., 92.],
 ];
+
+pub(super) const ISLAND_COMFORT_AIR_MIN: f32 = 0.62;
+pub(super) const ISLAND_COMFORT_AIR_MAX: f32 = 1.03;
+pub(super) const SALT_RECOIL_CORTISOL_PULSE: f32 = 0.25;
+pub(super) const SALT_RECOIL_BITTER_TASTE: f32 = 0.85;
+pub(super) const SALT_RECOIL_WINDOW_TICKS: u64 = 12;
+pub(super) const PAVILION_HEARTH_XZ: [f32; 2] =
+    [sanctuary::PAVILION_XZ[0], sanctuary::PAVILION_XZ[1] - 2.01];
+pub(super) const PAVILION_HEARTH_WARMTH_RADIUS: f32 = 5.5;
+pub(super) const EMBERSTONE_WARMTH_RADIUS: f32 = 4.0;
+pub(super) const LANTERN_WARMTH_RADIUS: f32 = 6.0;
+pub(super) const FRESH_WATER_SCENT_STRENGTH: f32 = 0.85;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct IslandIntervalOutcome {
+    pub body_event: BodyEventDelta,
+    pub thermal_passive_relief: f32,
+    pub hydration_stress_sync: alife_core::HydrationStressSync,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct IslandThermalSite {
+    pub shelter: Option<IslandShelter>,
+    pub outside: bool,
+    pub rainy: bool,
+    pub grounded: bool,
+    pub water: Option<IslandWater>,
+    pub hot_spring: bool,
+    pub near_hearth: bool,
+    pub near_ember: bool,
+    pub cozy_nest: bool,
+    pub lantern: bool,
+    pub shade: bool,
+    pub phase_warmth: f32,
+    pub zone_warmth: f32,
+    pub wind: f32,
+}
+
+impl IslandThermalSite {
+    pub(super) fn ambient_air(self, elevation_y: f32, wetness: f32, warmth_bonus: f32) -> f32 {
+        0.78 + self.phase_warmth + self.zone_warmth
+            - elevation_y.max(0.) * 0.00135
+            - self.wind
+            - wetness * 0.14
+            - if self.shade { 0.045 } else { 0. }
+            + if self.near_hearth { 0.22 } else { 0. }
+            + if self.hot_spring {
+                0.28
+            } else if self.water.is_some() {
+                -0.08
+            } else {
+                0.
+            }
+            + if self.near_ember { 0.23 } else { 0. }
+            + if self.cozy_nest { 0.09 } else { 0. }
+            + if self.lantern { 0.13 } else { 0. }
+            + warmth_bonus
+    }
+}
 
 fn within_rectangle(position: Vec3f, [x, z]: [f32; 2], half: [f32; 2]) -> bool {
     (position.x - x).abs() < half[0] && (position.z - z).abs() < half[1]
@@ -378,7 +1159,7 @@ impl HeadlessWorld {
             .enumerate()
         {
             let [x, z] = [x + dx, z + dz];
-            self.editor_spawn_object(WorldEditorSpawnSpec {
+            let id = self.editor_spawn_object(WorldEditorSpawnSpec {
                 label: format!("island-landmark-den-{index}"),
                 kind: WorldObjectKind::Obstacle,
                 organism_id: None,
@@ -388,6 +1169,7 @@ impl HeadlessWorld {
                 radius: 1.0,
                 token_id: None,
             })?;
+            self.neutralize_island_landmark_sensory(id)?;
         }
         for (index, _) in SOURCES.iter().enumerate() {
             self.grow_food_at_source(index as u8)?;
@@ -398,16 +1180,45 @@ impl HeadlessWorld {
             .filter(|record| record.lifecycle().is_alive())
             .filter_map(|record| {
                 Some((
-                    record.organism_id().raw(),
+                    record.organism_id(),
                     self.entity(record.world_entity_id())?.position,
                 ))
             })
             .collect::<Vec<_>>();
-        for (id, position) in bodies {
-            let vitals = self.initial_island_vitals(position);
-            self.island_life.as_mut().unwrap().bodies.insert(id, vitals);
+        for (organism_id, position) in bodies {
+            self.init_island_organism_vitals(organism_id, position)?;
         }
         Ok(())
+    }
+
+    pub(super) fn init_island_organism_vitals(
+        &mut self,
+        organism_id: OrganismId,
+        position: Vec3f,
+    ) -> Result<(), ScaffoldContractError> {
+        let vitals = self.initial_island_vitals(position);
+        let dehydration = (1.0 - vitals.hydration).clamp(0.0, 1.0);
+        if let Some(life) = &mut self.island_life {
+            life.bodies.insert(organism_id.raw(), vitals);
+        }
+        let phenotype = self
+            .organism_registry
+            .get(organism_id)
+            .ok_or(ScaffoldContractError::InvalidId)?
+            .phenotype()
+            .clone();
+        self.organism_registry
+            .with_biology_mut(organism_id, |bio| {
+                bio.apply_hydration_stress_sync(
+                    &phenotype,
+                    alife_core::HydrationStressSync {
+                        dehydration: Some(dehydration),
+                        cortisol_pulse: 0.0,
+                    },
+                )
+                .map_err(OrganismRegistryError::InvalidRecord)
+            })
+            .map_err(map_organism_registry_error)
     }
 
     pub(crate) fn record_island_food(&mut self, id: WorldEntityId, variety: FoodVariety) {
@@ -626,7 +1437,7 @@ impl HeadlessWorld {
         Some((fraction, food.bites_left == 0))
     }
 
-    fn initial_island_vitals(&self, position: Vec3f) -> IslandVitals {
+    pub(super) fn initial_island_vitals(&self, position: Vec3f) -> IslandVitals {
         IslandVitals {
             hydration: 0.86,
             warmth: 0.88,
@@ -644,50 +1455,24 @@ impl HeadlessWorld {
         }
     }
 
-    pub(super) fn island_body_interval(
-        &mut self,
-        organism: OrganismId,
-        position: Vec3f,
-        mut event: BodyEventDelta,
-    ) -> BodyEventDelta {
-        let (Some(climate), Some(life), Some(terrain)) = (
-            self.island_climate,
-            self.island_life.as_ref(),
-            &self.terrain,
-        ) else {
-            return event;
+    pub(super) fn island_thermal_site(&self, position: Vec3f) -> Option<IslandThermalSite> {
+        let (Some(climate), Some(terrain)) = (self.island_climate, &self.terrain) else {
+            return None;
         };
-        let mut body = life
-            .bodies
-            .get(&organism.raw())
-            .copied()
-            .unwrap_or_else(|| self.initial_island_vitals(position));
-        let speed = (body.last_position.x - position.x).hypot(body.last_position.z - position.z);
-        body.last_position = position;
         use crate::island_dressing::IslandCareKind;
-        event.damage = (event.damage + self.wildlife_contact(organism)).min(1.);
-        let cozy_nest = self
-            .island_care_at(position, IslandCareKind::Nest, 0.95)
-            .is_some();
-        let lantern = self
-            .island_care_at(position, IslandCareKind::Lantern, 6.)
-            .is_some()
-            && matches!(climate.phase(), DayPhase::Dusk | DayPhase::Night);
-        let bowl = (body.hydration < 0.98 && speed < 0.075)
-            .then(|| self.island_care_at(position, IslandCareKind::DewBowl, 1.1))
-            .flatten();
         let x = position.x;
         let z = position.z;
-        body.shelter = island_shelter_at(position);
-        let outside = body.shelter.is_none();
+        let shelter = island_shelter_at(position);
+        let outside = shelter.is_none();
         let rainy = climate.weather == IslandWeather::Rain;
         let zone = self.island_microclimate_at(x, z);
-        let phase = match climate.phase() {
+        let phase_warmth = match climate.phase() {
             DayPhase::Dawn => -0.04,
             DayPhase::Day => 0.1,
             DayPhase::Dusk => -0.015,
             DayPhase::Night => -0.145,
         };
+        let zone_warmth = zone.map_or(0., |zone| zone.warmth_offset_c * 0.025);
         let wind =
             if outside && matches!(climate.weather, IslandWeather::Breeze | IslandWeather::Rain) {
                 zone.map_or(0.42, |zone| zone.wind_exposure) * 0.12
@@ -704,24 +1489,87 @@ impl HeadlessWorld {
         let hot_spring = water == Some(IslandWater::Fresh)
             && (96. ..=193.).contains(&x)
             && (-249. ..=-163.).contains(&z);
-        let near_hearth = sanctuary::within(
-            position,
-            [sanctuary::PAVILION_XZ[0], sanctuary::PAVILION_XZ[1] - 2.01],
-            5.5,
-        );
-        let near_ember = self.objects.values().any(|object| {
-            object
-                .label
-                .starts_with("island-landmark-volcanic_emberstone-")
-                && distance(position, object.position) < 4.
-        }) || sanctuary::within(position, sanctuary::EMBERSTONE_XZ, 4.0);
+        let near_hearth =
+            sanctuary::within(position, PAVILION_HEARTH_XZ, PAVILION_HEARTH_WARMTH_RADIUS);
+        let near_ember =
+            self.objects.values().any(|object| {
+                object
+                    .label
+                    .starts_with("island-landmark-volcanic_emberstone-")
+                    && distance(position, object.position) < EMBERSTONE_WARMTH_RADIUS
+            }) || sanctuary::within(position, sanctuary::EMBERSTONE_XZ, EMBERSTONE_WARMTH_RADIUS);
+        let cozy_nest = self
+            .island_care_at(position, IslandCareKind::Nest, 0.95)
+            .is_some();
+        let lantern = self
+            .island_care_at(position, IslandCareKind::Lantern, LANTERN_WARMTH_RADIUS)
+            .is_some()
+            && matches!(climate.phase(), DayPhase::Dusk | DayPhase::Night);
         let shade = outside
             && self.objects.values().any(|object| {
                 object.kind == WorldObjectKind::Obstacle
                     && object.radius <= 0.44
                     && sanctuary::within(position, [object.position.x, object.position.z], 3.1)
             });
-        let brambles = grounded
+        Some(IslandThermalSite {
+            shelter,
+            outside,
+            rainy,
+            grounded,
+            water,
+            hot_spring,
+            near_hearth,
+            near_ember,
+            cozy_nest,
+            lantern,
+            shade,
+            phase_warmth,
+            zone_warmth,
+            wind,
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn island_body_interval(
+        &mut self,
+        organism: OrganismId,
+        position: Vec3f,
+        event: BodyEventDelta,
+    ) -> BodyEventDelta {
+        self.island_body_interval_with_sync(organism, position, event)
+            .body_event
+    }
+
+    pub(super) fn island_body_interval_with_sync(
+        &mut self,
+        organism: OrganismId,
+        position: Vec3f,
+        mut event: BodyEventDelta,
+    ) -> IslandIntervalOutcome {
+        let (Some(life), Some(site)) = (
+            self.island_life.as_ref(),
+            self.island_thermal_site(position),
+        ) else {
+            return IslandIntervalOutcome {
+                body_event: event,
+                thermal_passive_relief: 0.0,
+                hydration_stress_sync: alife_core::HydrationStressSync::default(),
+            };
+        };
+        let mut body = life
+            .bodies
+            .get(&organism.raw())
+            .copied()
+            .unwrap_or_else(|| self.initial_island_vitals(position));
+        let speed = (body.last_position.x - position.x).hypot(body.last_position.z - position.z);
+        body.last_position = position;
+        use crate::island_dressing::IslandCareKind;
+        event.damage = (event.damage + self.wildlife_contact(organism)).min(1.);
+        let bowl = (body.hydration < 0.98 && speed < 0.075)
+            .then(|| self.island_care_at(position, IslandCareKind::DewBowl, 1.1))
+            .flatten();
+        body.shelter = site.shelter;
+        let brambles = site.grounded
             && self.objects.values().any(|object| {
                 object.label.starts_with("island-landmark-bramble_thicket-")
                     && sanctuary::within(
@@ -735,51 +1583,35 @@ impl HeadlessWorld {
         }
         body.bramble_touch = brambles;
         body.wetness = (body.wetness
-            + if water.is_some() || (rainy && outside) {
+            + if site.water.is_some() || (site.rainy && site.outside) {
                 0.003
-            } else if near_hearth {
+            } else if site.near_hearth {
                 -0.005
             } else {
                 -0.0012
             })
         .clamp(0., 1.);
-        let air = 0.78 + phase + zone.map_or(0., |zone| zone.warmth_offset_c * 0.025)
-            - position.y.max(0.) * 0.00135
-            - wind
-            - body.wetness * 0.14
-            - if shade { 0.045 } else { 0. }
-            + if near_hearth { 0.22 } else { 0. }
-            + if hot_spring {
-                0.28
-            } else if water.is_some() {
-                -0.08
-            } else {
-                0.
-            }
-            + if near_ember { 0.23 } else { 0. }
-            + if cozy_nest { 0.09 } else { 0. }
-            + if lantern { 0.13 } else { 0. }
-            + body.warmth_bonus;
+        let air = site.ambient_air(position.y, body.wetness, body.warmth_bonus);
         body.warmth +=
             ((air.clamp(0., 1.18) - 0.98).max(0.) * -1.35 + air.min(0.98) - body.warmth) * 0.018;
         body.warmth = body.warmth.clamp(0., 1.);
         body.warmth_bonus *= 0.996;
         body.drinking = (body.hydration < 0.98 && speed < 0.075)
-            .then_some(water)
+            .then_some(site.water)
             .flatten();
         if body.drinking.is_none() && bowl.is_some_and(|id| self.take_bowl_water(id)) {
             body.drinking = Some(IslandWater::Fresh);
         }
-        if body.drinking == Some(IslandWater::Salt)
+        let salt_recoil_triggered = body.drinking == Some(IslandWater::Salt)
             && body
                 .salt_tasted_at
-                .is_none_or(|last| self.tick.raw().saturating_sub(last.raw()) >= 90)
-        {
+                .is_none_or(|last| self.tick.raw().saturating_sub(last.raw()) >= 90);
+        if salt_recoil_triggered {
             body.salt_tasted_at = Some(self.tick);
         }
-        body.salt_recoil = body
-            .salt_tasted_at
-            .is_some_and(|last| self.tick.raw().saturating_sub(last.raw()) < 12);
+        body.salt_recoil = body.salt_tasted_at.is_some_and(|last| {
+            self.tick.raw().saturating_sub(last.raw()) < SALT_RECOIL_WINDOW_TICKS
+        });
         body.hydration =
             (body.hydration - 0.00011 - speed.min(0.4) * 0.0006 - (air - 0.80).max(0.) * 0.00016
                 + if body.drinking == Some(IslandWater::Fresh) {
@@ -798,20 +1630,47 @@ impl HeadlessWorld {
             - 0.28 * event.damage
             - 0.24 * event.social_disapproval_v1;
         body.mood = (body.mood + (mood.clamp(0., 1.) - body.mood) * 0.035).clamp(0., 1.);
-        let cold = (0.62 - air).max(0.);
-        let heat = (air - 1.03).max(0.);
+        let cold = (ISLAND_COMFORT_AIR_MIN - air).max(0.);
+        let heat = (air - ISLAND_COMFORT_AIR_MAX).max(0.);
         if body.hydration < 0.18 {
             event.energy = (event.energy - 0.001).max(-1.);
         }
         event.temperature_stress = (event.temperature_stress + 0.017 * (cold + heat)).min(1.);
-        if hot_spring || cozy_nest && speed < 0.03 || self.tick.raw() < body.recovery_until.raw() {
+        // Comfortable Island microclimates and radiant warmth sources relieve prior
+        // awake temperature stress so seeking shelter/hearths restores calm cleanly.
+        let thermal_passive_relief = if cold == 0.0 && heat == 0.0 {
+            if site.near_hearth || site.hot_spring || site.near_ember || site.cozy_nest {
+                0.008
+            } else {
+                0.003
+            }
+        } else {
+            0.0
+        };
+        if site.hot_spring
+            || site.cozy_nest && speed < 0.03
+            || self.tick.raw() < body.recovery_until.raw()
+        {
             event.sleep_recovery = (event.sleep_recovery + 0.025).min(1.);
         }
+        let dehydration = (1.0 - body.hydration).clamp(0.0, 1.0);
+        let hydration_stress_sync = alife_core::HydrationStressSync {
+            dehydration: Some(dehydration),
+            cortisol_pulse: if salt_recoil_triggered {
+                SALT_RECOIL_CORTISOL_PULSE
+            } else {
+                0.0
+            },
+        };
         self.island_life
             .as_mut()
             .unwrap()
             .bodies
             .insert(organism.raw(), body);
-        event
+        IslandIntervalOutcome {
+            body_event: event,
+            thermal_passive_relief,
+            hydration_stress_sync,
+        }
     }
 }

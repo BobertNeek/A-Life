@@ -1463,9 +1463,10 @@ impl CreatureGenome {
             predisposition.food_attraction =
                 (predisposition.food_attraction + prior.foraging_gain()).min(1.0);
         }
-        chemistry.biochemical = chemistry
-            .biochemical
-            .with_chromosome_traits(&chemistry, &predisposition)?;
+        chemistry.biochemical =
+            chemistry
+                .biochemical
+                .with_chromosome_traits(&body, &chemistry, &predisposition)?;
         let brain_genome =
             express_brain_genome(self, &body, &chemistry, &development, &reproduction)?;
         Ok(CreaturePhenotype {

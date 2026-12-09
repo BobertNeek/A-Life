@@ -4,6 +4,39 @@ use crate::island_dressing::{island_dressing, IslandCareKind};
 use crate::VoxelTileCoord;
 use serde::{Deserialize, Serialize};
 
+/// Grounded physical cue profiles for Island water and radiant warmth landmarks.
+/// Freshwater uses negative `chemical[1]` (Band 3: `smell_chemistry[6..8]`),
+/// completely disjoint from every food recipe in `care_objects.rs` (`chemical[1] > 0`).
+pub const ISLAND_DEW_BOWL_COLOR: [f32; 3] = [0.22, 0.62, 0.88];
+pub const ISLAND_DEW_BOWL_MATERIAL: [f32; 3] = [0.20, 0.35, 0.85];
+pub const ISLAND_DEW_BOWL_SHAPE: [f32; 3] = [0.75, 0.30, 0.75];
+pub const ISLAND_DEW_BOWL_CHEMICAL_WET: [f32; 3] = [0.0, -0.85, 0.0];
+pub const ISLAND_DEW_BOWL_TEMPERATURE: f32 = -0.15;
+
+pub const ISLAND_HEARTH_COLOR: [f32; 3] = [0.98, 0.56, 0.16];
+pub const ISLAND_HEARTH_MATERIAL: [f32; 3] = [0.75, 0.35, 0.18];
+pub const ISLAND_HEARTH_SHAPE: [f32; 3] = [0.80, 0.45, 0.80];
+pub const ISLAND_HEARTH_CHEMICAL: [f32; 3] = [0.0, 0.0, 0.0];
+pub const ISLAND_HEARTH_TEMPERATURE: f32 = 0.72;
+
+pub const ISLAND_EMBERSTONE_COLOR: [f32; 3] = [0.96, 0.36, 0.08];
+pub const ISLAND_EMBERSTONE_MATERIAL: [f32; 3] = [0.85, 0.25, 0.15];
+pub const ISLAND_EMBERSTONE_SHAPE: [f32; 3] = [0.78, 0.62, 0.78];
+pub const ISLAND_EMBERSTONE_CHEMICAL: [f32; 3] = [-0.75, 0.0, 0.0];
+pub const ISLAND_EMBERSTONE_TEMPERATURE: f32 = 0.88;
+
+pub const ISLAND_LANTERN_COLOR: [f32; 3] = [0.98, 0.72, 0.24];
+pub const ISLAND_LANTERN_MATERIAL: [f32; 3] = [0.65, 0.45, 0.20];
+pub const ISLAND_LANTERN_SHAPE: [f32; 3] = [0.35, 0.55, 0.35];
+pub const ISLAND_LANTERN_TEMPERATURE: f32 = 0.65;
+
+pub const ISLAND_NEST_COLOR: [f32; 3] = [0.76, 0.62, 0.36];
+pub const ISLAND_NEST_MATERIAL: [f32; 3] = [0.45, 0.70, 0.25];
+pub const ISLAND_NEST_SHAPE: [f32; 3] = [0.85, 0.25, 0.85];
+pub const ISLAND_NEST_TEMPERATURE: f32 = 0.25;
+
+pub(super) const ISLAND_DEW_BOWL_MIN_DRINK_WATER: f32 = 0.005;
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct IslandCare {
     pub kind: IslandCareKind,
@@ -191,19 +224,130 @@ impl HeadlessWorld {
         if kind == LeafBoat {
             self.objects.get_mut(&id.raw()).unwrap().position = position;
         }
+        let initial_water = if kind == DewBowl { 0.8 } else { 0. };
+        self.apply_island_care_physical_properties(id, kind, initial_water)?;
         self.dressing_mut().care.insert(
             id.raw(),
             IslandCare {
                 kind,
                 yaw,
                 scale,
-                water: 0.,
+                water: initial_water,
                 pressed: false,
                 note,
                 struck_at: None,
             },
         );
         Ok(id)
+    }
+
+    fn apply_island_care_physical_properties(
+        &mut self,
+        id: WorldEntityId,
+        kind: IslandCareKind,
+        water: f32,
+    ) -> Result<(), ScaffoldContractError> {
+        let mut physical = self
+            .entity(id)
+            .ok_or(ScaffoldContractError::InvalidId)?
+            .grounded_physical;
+        match kind {
+            IslandCareKind::DewBowl => {
+                physical.color = ISLAND_DEW_BOWL_COLOR;
+                physical.material = ISLAND_DEW_BOWL_MATERIAL;
+                physical.shape = ISLAND_DEW_BOWL_SHAPE;
+                physical.chemical = if water >= ISLAND_DEW_BOWL_MIN_DRINK_WATER {
+                    ISLAND_DEW_BOWL_CHEMICAL_WET
+                } else {
+                    [0.0; 3]
+                };
+                physical.surface_temperature = ISLAND_DEW_BOWL_TEMPERATURE;
+            }
+            IslandCareKind::Lantern => {
+                physical.color = ISLAND_LANTERN_COLOR;
+                physical.material = ISLAND_LANTERN_MATERIAL;
+                physical.shape = ISLAND_LANTERN_SHAPE;
+                physical.chemical = [0.0; 3];
+                physical.surface_temperature = ISLAND_LANTERN_TEMPERATURE;
+            }
+            IslandCareKind::Nest => {
+                physical.color = ISLAND_NEST_COLOR;
+                physical.material = ISLAND_NEST_MATERIAL;
+                physical.shape = ISLAND_NEST_SHAPE;
+                physical.chemical = [0.0; 3];
+                physical.surface_temperature = ISLAND_NEST_TEMPERATURE;
+            }
+            IslandCareKind::Incubator => {
+                physical.chemical = [0.0; 3];
+                physical.surface_temperature = 0.45;
+            }
+            _ => {
+                // Keep non-water care props free of Band 2/3 scent collisions and spurious heat/cold.
+                physical.chemical[1] = 0.0;
+                physical.chemical[2] = 0.0;
+                physical.surface_temperature = 0.0;
+            }
+        }
+        self.set_grounded_physical_properties(id, physical)
+    }
+
+    pub(super) fn neutralize_island_landmark_sensory(
+        &mut self,
+        id: WorldEntityId,
+    ) -> Result<(), ScaffoldContractError> {
+        let mut physical = self
+            .entity(id)
+            .ok_or(ScaffoldContractError::InvalidId)?
+            .grounded_physical;
+        physical.chemical[1] = 0.0;
+        physical.chemical[2] = 0.0;
+        physical.surface_temperature = 0.0;
+        self.set_grounded_physical_properties(id, physical)
+    }
+
+    fn apply_emberstone_physical_properties(
+        &mut self,
+        id: WorldEntityId,
+    ) -> Result<(), ScaffoldContractError> {
+        let mut physical = self
+            .entity(id)
+            .ok_or(ScaffoldContractError::InvalidId)?
+            .grounded_physical;
+        physical.color = ISLAND_EMBERSTONE_COLOR;
+        physical.material = ISLAND_EMBERSTONE_MATERIAL;
+        physical.shape = ISLAND_EMBERSTONE_SHAPE;
+        physical.chemical = ISLAND_EMBERSTONE_CHEMICAL;
+        physical.surface_temperature = ISLAND_EMBERSTONE_TEMPERATURE;
+        self.set_grounded_physical_properties(id, physical)
+    }
+
+    fn apply_hearth_physical_properties(
+        &mut self,
+        id: WorldEntityId,
+    ) -> Result<(), ScaffoldContractError> {
+        let mut physical = self
+            .entity(id)
+            .ok_or(ScaffoldContractError::InvalidId)?
+            .grounded_physical;
+        physical.color = ISLAND_HEARTH_COLOR;
+        physical.material = ISLAND_HEARTH_MATERIAL;
+        physical.shape = ISLAND_HEARTH_SHAPE;
+        physical.chemical = ISLAND_HEARTH_CHEMICAL;
+        physical.surface_temperature = ISLAND_HEARTH_TEMPERATURE;
+        self.set_grounded_physical_properties(id, physical)
+    }
+
+    fn sync_dew_bowl_water_scent(&mut self, id: WorldEntityId, water: f32) {
+        let desired = if water >= ISLAND_DEW_BOWL_MIN_DRINK_WATER {
+            ISLAND_DEW_BOWL_CHEMICAL_WET[1]
+        } else {
+            0.0
+        };
+        if let Some(object) = self.objects.get_mut(&id.raw()) {
+            if object.grounded_physical.chemical[1] != desired {
+                object.grounded_physical.chemical[1] = desired;
+            }
+        }
     }
 
     pub(super) fn start_island_dressing(&mut self) -> Result<(), ScaffoldContractError> {
@@ -250,7 +394,7 @@ impl HeadlessWorld {
                 | "coastal_cypress" => Some((WorldObjectKind::Obstacle, 0.32, 0.)),
                 _ => None,
             } {
-                self.editor_spawn_object(WorldEditorSpawnSpec {
+                let id = self.editor_spawn_object(WorldEditorSpawnSpec {
                     label: format!("island-landmark-{}-{}", row.kind, row.id),
                     kind,
                     organism_id: None,
@@ -260,14 +404,39 @@ impl HeadlessWorld {
                     hazard_pain,
                     token_id: None,
                 })?;
+                if row.kind == "volcanic_emberstone" {
+                    self.apply_emberstone_physical_properties(id)?;
+                } else {
+                    self.neutralize_island_landmark_sensory(id)?;
+                }
             }
         }
         // One plot is within reach of the nursery as players learn the Hand.
         self.tend_orchard(VoxelTileCoord::new(101, 187))?;
+        // Grounded Sanctuary Pavilion Hearth landmark so creatures can see and
+        // feel radiant warmth at the shelter firepit without duplicate rendering.
+        let [hx, hz] = super::island_life::PAVILION_HEARTH_XZ;
+        let hy = self
+            .terrain()
+            .unwrap()
+            .surface()
+            .height(hx, hz)
+            .unwrap_or(0.);
+        let hearth = self.editor_spawn_object(WorldEditorSpawnSpec {
+            label: "island-landmark-pavilion_hearth".into(),
+            kind: WorldObjectKind::Obstacle,
+            organism_id: None,
+            position: Vec3f::new(hx, hy, hz),
+            radius: 0.65,
+            nutrition: 0.,
+            hazard_pain: 0.,
+            token_id: None,
+        })?;
+        self.apply_hearth_physical_properties(hearth)?;
         // Keep the basalt at the Feature #3 thermal bench as well as the natural scatter.
         let [x, z] = crate::sanctuary::EMBERSTONE_XZ;
         let y = self.terrain().unwrap().surface().height(x, z).unwrap_or(0.);
-        self.editor_spawn_object(WorldEditorSpawnSpec {
+        let spring_ember = self.editor_spawn_object(WorldEditorSpawnSpec {
             label: "island-landmark-volcanic_emberstone-spring".into(),
             kind: WorldObjectKind::Hazard,
             organism_id: None,
@@ -277,6 +446,7 @@ impl HeadlessWorld {
             hazard_pain: 0.01,
             token_id: None,
         })?;
+        self.apply_emberstone_physical_properties(spring_ember)?;
         self.seed_island_wildlife()
     }
 
@@ -448,6 +618,7 @@ impl HeadlessWorld {
                         -0.00004
                     };
                     care.water = (care.water + supply).clamp(0., 1.);
+                    self.sync_dew_bowl_water_scent(id, care.water);
                 }
                 IslandCareKind::SingingStone
                 | IslandCareKind::Drum
@@ -869,6 +1040,7 @@ impl HeadlessWorld {
                 .set_birth_energy(egg.provision)
                 .map_err(map_organism_registry_error)?;
             self.register_organism_record(record)?;
+            self.init_island_organism_vitals(child, position)?;
             let mut habitats = self.habitats.clone();
             habitats
                 .register_creature(child, egg.habitat, self.tick)
@@ -911,10 +1083,12 @@ impl HeadlessWorld {
         let Some(care) = self.dressing_mut().care.get_mut(&id.raw()) else {
             return false;
         };
-        if care.water < 0.005 {
+        if care.water < ISLAND_DEW_BOWL_MIN_DRINK_WATER {
             return false;
         }
-        care.water -= 0.005;
+        care.water -= ISLAND_DEW_BOWL_MIN_DRINK_WATER;
+        let remaining = care.water;
+        self.sync_dew_bowl_water_scent(id, remaining);
         true
     }
 
