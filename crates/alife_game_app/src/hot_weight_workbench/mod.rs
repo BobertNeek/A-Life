@@ -1188,6 +1188,7 @@ fn finish_wave(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn advance_wave(
     backend: &mut GpuClosedLoopBackend,
     wave: &mut [scenario::RoomRun],
