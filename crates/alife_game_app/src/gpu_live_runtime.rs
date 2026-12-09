@@ -16,6 +16,8 @@ mod durability_hold;
 mod exact_population_checkpoint;
 #[cfg(feature = "foundation-training")]
 mod foundation_worlds;
+#[cfg(feature = "foundation-training")]
+mod germline_v11;
 #[cfg(feature = "bevy-app")]
 pub(crate) mod headless_trace;
 #[cfg(all(test, feature = "gpu-tests"))]

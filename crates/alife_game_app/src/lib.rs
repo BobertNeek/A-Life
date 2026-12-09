@@ -228,6 +228,9 @@ pub mod bevy_shell;
 mod tests;
 
 #[cfg(feature = "foundation-training")]
+pub mod generational_survivor;
+
+#[cfg(feature = "foundation-training")]
 pub mod simulator_rehearsal;
 
 #[cfg(feature = "hot-weight-workbench")]
