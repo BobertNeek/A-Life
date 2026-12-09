@@ -3,12 +3,12 @@
   "source": "User-supplied Norn Panda character reference package",
   "files": {
     "norn_panda.glb": {
-      "sha256": "938be0218f3dc425653efd38be7a28a52dd6b507a6c85cd58f84c30b4f3ec8f1",
+      "sha256": "729ed26ad2123fa0f74bc30630ba98de900c4a3028d09fd94b1a15ae256f3090",
       "bytes": 21085396
     },
     "norn_panda.blend": {
-      "sha256": "73b0cfe86a13fc7c772c1168637903940d5347d4806578358b0c600b21f69776",
-      "bytes": 30141927
+      "sha256": "40e80c6916e8bbf77d84756005266f2f5cb593409e848152dafe1c95a10346af",
+      "bytes": 30139426
     }
   },
   "body_triangles_including_whiskers": 33364,
