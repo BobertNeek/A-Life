@@ -125,15 +125,109 @@ fn bind_locks(
     });
 }
 
-fn outside_capsule(point: Vec3, a: Vec3, b: Vec3, radius: f32, fallback: Vec3) -> Vec3 {
-    let axis = b - a;
-    let along = ((point - a).dot(axis) / axis.length_squared().max(1e-8)).clamp(0.0, 1.0);
-    let nearest = a + axis * along;
-    let offset = point - nearest;
-    if offset.length_squared() < radius * radius {
-        nearest + offset.try_normalize().unwrap_or(fallback) * radius
+const MAX_SWING: f32 = 0.60;
+
+#[derive(Clone, Copy)]
+struct Capsule {
+    start: Vec3,
+    end: Vec3,
+    radius: f32,
+}
+
+impl Capsule {
+    fn offset(self, point: Vec3) -> Vec3 {
+        let axis = self.end - self.start;
+        let along =
+            ((point - self.start).dot(axis) / axis.length_squared().max(1e-8)).clamp(0.0, 1.0);
+        point - (self.start + axis * along)
+    }
+
+    fn clearance(self, point: Vec3) -> f32 {
+        self.offset(point).length() - self.radius
+    }
+
+    fn deflect(self, origin: Vec3, length: f32, authored: Vec3, swing: Vec3) -> Vec3 {
+        let offset = self.offset(origin + swing * length);
+        let gap = offset.length() - self.radius;
+        if gap >= 0.0 {
+            return swing;
+        }
+        let normal = offset
+            .try_normalize()
+            .or_else(|| self.offset(origin).try_normalize())
+            .unwrap_or(authored);
+        // Intersect the fixed-length sphere with the capsule's supporting plane.
+        // The bias keeps rounding from putting an exact contact inside again.
+        let normal_part = swing.dot(normal);
+        let required = (normal_part + (self.radius * 1e-4 - gap) / length).clamp(-1.0, 1.0);
+        let tangent = normal
+            .cross(swing)
+            .cross(normal)
+            .try_normalize()
+            .unwrap_or_else(|| normal.any_orthonormal_vector());
+        let projected = normal * required + tangent * (1.0 - required * required).sqrt();
+        let limited = limit_swing(authored, projected);
+        if limited.dot(normal) >= required - 1e-6 {
+            limited
+        } else {
+            // The rim in the direction of the normal gives the most clearance
+            // from the supporting plane that the swing limit allows.
+            limit_swing(authored, normal)
+        }
+    }
+}
+
+fn limit_swing(authored: Vec3, desired: Vec3) -> Vec3 {
+    let arc = Quat::from_rotation_arc(authored, desired);
+    let angle = arc.angle_between(Quat::IDENTITY);
+    Quat::IDENTITY.slerp(arc, (MAX_SWING / angle.max(0.0001)).min(1.0)) * authored
+}
+
+fn constrain_tip(
+    tip: Vec3,
+    origin: Vec3,
+    length: f32,
+    authored: Vec3,
+    capsules: [Capsule; 2],
+) -> Vec3 {
+    if length <= 1e-8 {
+        return origin;
+    }
+    let position = |swing: Vec3| origin + swing * length;
+    let clearance = |point| {
+        capsules[0]
+            .clearance(point)
+            .min(capsules[1].clearance(point))
+    };
+    let desired = (tip - origin).try_normalize().unwrap_or(authored);
+    let mut swing = limit_swing(authored, desired);
+    let mut best = position(swing);
+    let mut best_gap = clearance(best);
+    if best_gap >= 0.0 {
+        return best;
+    }
+
+    // A correction for one capsule can steer into the other. Keep the best
+    // direction seen when the pose and swing cone leave no clear endpoint.
+    for _ in 0..4 {
+        for capsule in capsules {
+            swing = capsule.deflect(origin, length, authored, swing);
+            let point = position(swing);
+            let gap = clearance(point);
+            if gap >= 0.0 {
+                return point;
+            }
+            if gap > best_gap {
+                best = point;
+                best_gap = gap;
+            }
+        }
+    }
+    let target = position(authored);
+    if clearance(target) > best_gap {
+        target
     } else {
-        point
+        best
     }
 }
 
@@ -168,6 +262,18 @@ fn follow_locks(
             (head, jaw, chest, hips, attachments)
         };
         let scale = (chest.distance(hips) / 0.18).clamp(0.02, 100.0);
+        let capsules = [
+            Capsule {
+                start: head.lerp(jaw, 0.25) + Vec3::Y * 0.067 * scale,
+                end: head + Vec3::Y * 0.145 * scale,
+                radius: 0.108 * scale,
+            },
+            Capsule {
+                start: hips,
+                end: chest,
+                radius: 0.085 * scale,
+            },
+        ];
         let teleport = locks
             .last_origin
             .is_some_and(|p| p.distance(hips) > 0.5 * scale);
@@ -206,20 +312,7 @@ fn follow_locks(
                         j.velocity += ((target - tip) * 420.0 + Vec3::NEG_Y * 0.85 * scale) * dt;
                         j.velocity *= (-14.0 * dt).exp();
                         tip += j.velocity * dt;
-                        tip = outside_capsule(
-                            tip,
-                            head.lerp(jaw, 0.25) + Vec3::Y * 0.067 * scale,
-                            head + Vec3::Y * 0.145 * scale,
-                            0.108 * scale,
-                            direction,
-                        );
-                        tip = outside_capsule(tip, hips, chest, 0.085 * scale, direction);
-                        let desired = (tip - origin).try_normalize().unwrap_or(direction);
-                        let arc = Quat::from_rotation_arc(direction, desired);
-                        let angle = arc.angle_between(Quat::IDENTITY);
-                        let limited =
-                            Quat::IDENTITY.slerp(arc, (0.60 / angle.max(0.0001)).min(1.0));
-                        tip = origin + limited * direction * length;
+                        tip = constrain_tip(tip, origin, length, direction, capsules);
                         j.velocity = ((tip - previous) / dt).clamp_length_max(1.8 * scale);
                     }
                     let delta = Quat::from_rotation_arc(
@@ -246,8 +339,7 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    #[test]
-    fn attached_tip_lags_a_moving_parent_and_releases_back_to_the_clip() {
+    fn single_joint(attachment_transform: Transform) -> (App, Entity, Entity, Entity) {
         let mut app = App::new();
         app.insert_resource(Time::<()>::default())
             .add_systems(Update, follow_locks);
@@ -262,7 +354,7 @@ mod tests {
         let jaw = make(world, 0., 0.62, 0.08);
         let chest = make(world, 0., 0.38, 0.);
         let hips = make(world, 0., 0.20, 0.);
-        let attachment = make(world, 0.31, 0.48, 0.);
+        let attachment = world.spawn((ChildOf(body), attachment_transform)).id();
         let bone = world.spawn((ChildOf(attachment), Transform::IDENTITY)).id();
         world.entity_mut(body).insert((
             NornFur { simulate: true },
@@ -287,7 +379,13 @@ mod tests {
         ));
         app.world_mut()
             .resource_mut::<Time>()
-            .advance_by(Duration::from_secs_f32(1. / 60.));
+            .advance_by(Duration::from_millis(8));
+        (app, body, attachment, bone)
+    }
+
+    #[test]
+    fn attached_tip_lags_a_moving_parent_and_releases_back_to_the_clip() {
+        let (mut app, body, attachment, bone) = single_joint(Transform::from_xyz(0.31, 0.48, 0.));
         app.update();
         app.world_mut()
             .get_mut::<Transform>(attachment)
@@ -317,12 +415,43 @@ mod tests {
     }
 
     #[test]
-    fn head_capsule_projects_a_tip_outside_and_preserves_clear_tips() {
-        let head = Vec3::new(0., 0.7, 0.);
-        let crown = head + Vec3::Y * 0.1;
-        let inside = head.lerp(crown, 0.4) + Vec3::X * 0.03;
-        let projected = outside_capsule(inside, head, crown, 0.1, Vec3::X);
-        assert!((projected.x - 0.1).abs() < 1e-6 && (projected.y - inside.y).abs() < 1e-6);
-        assert_eq!(outside_capsule(Vec3::X, head, crown, 0.1, Vec3::X), Vec3::X);
+    fn oblique_contact_preserves_clearance_on_the_simulated_bone() {
+        for root_x in [0.09, 0.08] {
+            let origin = Vec3::new(root_x, 0.29, 0.);
+            let authored = Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
+            let (mut app, body, _, bone) =
+                single_joint(Transform::from_translation(origin).with_rotation(authored));
+            app.world_mut().get_mut::<Locks>(body).unwrap().chains[0].joints[0].tip =
+                Some(Vec3::new(0.08, 0.31, 0.));
+            app.update();
+
+            let world = app.world();
+            let joint = &world.get::<Locks>(body).unwrap().chains[0].joints[0];
+            let tip = joint.tip.unwrap();
+            let rotation = authored * world.get::<Transform>(bone).unwrap().rotation;
+            let bone_tip = origin + rotation * Vec3::NEG_Z * joint.length;
+            assert!(
+                tip.distance(bone_tip) < 1e-6,
+                "{tip:?} differs from {bone_tip:?}"
+            );
+            assert!((tip.distance(origin) - joint.length).abs() < 1e-6);
+            assert!(rotation.angle_between(authored) <= 0.60 + 1e-5);
+            assert!(
+                tip.x >= 0.085 - 1e-6,
+                "tip {tip:?} entered torso from {origin:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn head_capsule_preserves_clear_tips() {
+        let head = Capsule {
+            start: Vec3::new(0., 0.7, 0.),
+            end: Vec3::new(0., 0.8, 0.),
+            radius: 0.1,
+        };
+        let origin = Vec3::new(0.13, 0.75, 0.);
+        let tip = origin + Vec3::Z * 0.025;
+        assert_eq!(constrain_tip(tip, origin, 0.025, Vec3::Z, [head; 2]), tip);
     }
 }
