@@ -374,7 +374,9 @@ pub(crate) fn evaluate_with_observer_and_backend(
     let disabled = std::env::var("ALIFE_SLM_PRIOR").ok().as_deref() == Some("off");
     if let Some(backend) = prior_backend {
         if disabled || backend_mode.as_deref() != Some(backend) {
-            return Err(format!("semantic probe requires ALIFE_SLM_PRIOR_BACKEND={backend}").into());
+            return Err(
+                format!("semantic probe requires ALIFE_SLM_PRIOR_BACKEND={backend}").into(),
+            );
         }
     } else if !disabled || backend_mode.as_deref() != Some("off") {
         return Err(

@@ -273,7 +273,11 @@ impl GpuMemoryContextUpload {
                 return Err(GpuClosedLoopError::NonFinitePayload);
             }
         }
-        if self.blockage_support.iter().any(|p| !(0.0..=1.0).contains(p)) {
+        if self
+            .blockage_support
+            .iter()
+            .any(|p| !(0.0..=1.0).contains(p))
+        {
             return Err(GpuClosedLoopError::NonFinitePayload);
         }
         // Finish every record check before comparing context, preserving the
@@ -407,10 +411,14 @@ impl GpuMemoryContextUpload {
                         values[16] = if forecast_available { 1.0 } else { 0.0 };
                         if forecast_available {
                             if let Some(next) = candidate.continuation.as_ref() {
-                                let second_step_change = next.prediction.predicted_successor.iter()
+                                let second_step_change = next
+                                    .prediction
+                                    .predicted_successor
+                                    .iter()
                                     .zip(&next.prediction.source_state.values)
                                     .map(|(next, previous)| (next - previous).abs())
-                                    .sum::<f32>() / next.prediction.source_state.len() as f32;
+                                    .sum::<f32>()
+                                    / next.prediction.source_state.len() as f32;
                                 values[17] = second_step_change * (1.0 - next.uncertainty.raw());
                             }
                         }
@@ -466,10 +474,9 @@ impl GpuMemoryContextUpload {
             },
             records,
             cognitive_records,
-            blockage_support: recall.blockage_support().map_or_else(
-                || vec![0.0; usize::from(candidate_count)],
-                <[f32]>::to_vec,
-            ),
+            blockage_support: recall
+                .blockage_support()
+                .map_or_else(|| vec![0.0; usize::from(candidate_count)], <[f32]>::to_vec),
             base_frame_digest: frame.base_digest(),
             context_digest: frame.context().canonical_digest(),
             final_frame_digest: frame.frame_digest(),

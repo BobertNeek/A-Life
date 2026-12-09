@@ -455,7 +455,8 @@ mod tests {
         assert_eq!(image.height(), TERRAIN_AO_SIZE);
         assert_eq!(data.len(), (TERRAIN_AO_SIZE * TERRAIN_AO_SIZE * 4) as usize);
 
-        let sample_ao = |x: usize, y: usize| data[(y * TERRAIN_AO_SIZE as usize + x) * 4] as f32 / 255.0;
+        let sample_ao =
+            |x: usize, y: usize| data[(y * TERRAIN_AO_SIZE as usize + x) * 4] as f32 / 255.0;
         let center_ao = sample_ao(128, 128);
         let rim_ao = sample_ao(8, 8);
         assert!(
@@ -500,8 +501,14 @@ mod tests {
         let px = &data[(8 * 16 + 4) * 4..(8 * 16 + 4) * 4 + 4];
         let dir_x = (px[2] as f32 / 255.0) * 2.0 - 1.0;
         let dir_z = (px[3] as f32 / 255.0) * 2.0 - 1.0;
-        assert!(dir_x > 0.85, "expected +X inward shore vector, got ({dir_x}, {dir_z})");
-        assert!(dir_z.abs() < 0.15, "expected near-zero Z gradient, got {dir_z}");
+        assert!(
+            dir_x > 0.85,
+            "expected +X inward shore vector, got ({dir_x}, {dir_z})"
+        );
+        assert!(
+            dir_z.abs() < 0.15,
+            "expected near-zero Z gradient, got {dir_z}"
+        );
     }
 
     #[test]

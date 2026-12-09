@@ -115,7 +115,6 @@ fn validate_case(case: &FlatFixture) -> Result<()> {
 }
 
 /// Local allocator names are bookkeeping only, never catalog or behavior data.
-
 pub(super) fn neutral_label(
     ordinal: usize,
     mut occupied: impl FnMut(&str) -> bool,

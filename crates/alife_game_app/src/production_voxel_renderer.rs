@@ -874,9 +874,16 @@ fn phase31_measurement_duration() -> Duration {
 
 #[cfg(feature = "gpu-runtime")]
 fn phase31_lives(runtime: &crate::GpuLiveBrainRuntime) -> Vec<alife_core::PassiveLifeStatistics> {
-    runtime.world().organism_registry().iter()
+    runtime
+        .world()
+        .organism_registry()
+        .iter()
         .filter(|record| record.lifecycle().is_alive())
-        .filter_map(|record| runtime.passive_life_statistics(record.organism_id()).cloned())
+        .filter_map(|record| {
+            runtime
+                .passive_life_statistics(record.organism_id())
+                .cloned()
+        })
         .collect()
 }
 
@@ -1079,11 +1086,15 @@ impl Phase31PerformanceMetricsResource {
         elapsed: Duration,
         runtime: &crate::GpuLiveBrainRuntime,
     ) {
-        self.completed_tick_ns.push(u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX));
+        self.completed_tick_ns
+            .push(u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX));
         let end_tick = runtime.world().tick().raw();
         let work = runtime.last_activity_work_receipts();
         let paid = work.len() as u64;
-        let visits = work.iter().map(|receipt| receipt.counters.synapse_ops).sum::<u64>();
+        let visits = work
+            .iter()
+            .map(|receipt| receipt.counters.synapse_ops)
+            .sum::<u64>();
         self.active_synapse_visits = self.active_synapse_visits.saturating_add(visits);
         if self.paid_work_stages.last().is_none_or(|stage| {
             stage.paid_decisions + paid > QUALIA_RENDER_PAID_DECISIONS_PER_STAGE
@@ -1104,8 +1115,14 @@ impl Phase31PerformanceMetricsResource {
             if patch.outcome().outcome_tick != runtime.world().tick() {
                 continue;
             }
-            let exposed = patch.pre_action().perception().sensory()
-                .language_context.heard_tokens.iter().flatten()
+            let exposed = patch
+                .pre_action()
+                .perception()
+                .sensory()
+                .language_context
+                .heard_tokens
+                .iter()
+                .flatten()
                 .filter(|word| word.source_kind == alife_core::UtteranceSourceKind::Teacher)
                 .count();
             self.teacher_exposures = self.teacher_exposures.saturating_add(exposed as u64);

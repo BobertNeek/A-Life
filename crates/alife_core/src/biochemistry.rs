@@ -1246,13 +1246,28 @@ impl BiochemistryState {
         let mut next = *self;
         let graph = &phenotype.chemistry.biochemical;
         let drive_targets = [
-            (crate::biochemical_graph::DriveChannel::Hunger, overrides.hunger),
-            (crate::biochemical_graph::DriveChannel::Fatigue, overrides.fatigue),
+            (
+                crate::biochemical_graph::DriveChannel::Hunger,
+                overrides.hunger,
+            ),
+            (
+                crate::biochemical_graph::DriveChannel::Fatigue,
+                overrides.fatigue,
+            ),
             (crate::biochemical_graph::DriveChannel::Fear, overrides.fear),
             (crate::biochemical_graph::DriveChannel::Pain, overrides.pain),
-            (crate::biochemical_graph::DriveChannel::Loneliness, overrides.loneliness),
-            (crate::biochemical_graph::DriveChannel::Curiosity, overrides.curiosity),
-            (crate::biochemical_graph::DriveChannel::BrainAtp, overrides.brain_atp),
+            (
+                crate::biochemical_graph::DriveChannel::Loneliness,
+                overrides.loneliness,
+            ),
+            (
+                crate::biochemical_graph::DriveChannel::Curiosity,
+                overrides.curiosity,
+            ),
+            (
+                crate::biochemical_graph::DriveChannel::BrainAtp,
+                overrides.brain_atp,
+            ),
             (
                 crate::biochemical_graph::DriveChannel::TemperatureStress,
                 overrides.temperature_stress,
@@ -1261,8 +1276,14 @@ impl BiochemistryState {
                 crate::biochemical_graph::DriveChannel::Reproductive,
                 overrides.reproductive_drive,
             ),
-            (crate::biochemical_graph::DriveChannel::Extension0, overrides.boredom),
-            (crate::biochemical_graph::DriveChannel::Extension1, overrides.thirst),
+            (
+                crate::biochemical_graph::DriveChannel::Extension0,
+                overrides.boredom,
+            ),
+            (
+                crate::biochemical_graph::DriveChannel::Extension1,
+                overrides.thirst,
+            ),
         ];
         for (channel, value) in drive_targets {
             if let Some(level) = value {
@@ -1618,12 +1639,28 @@ mod tests {
         let phenotype = genome.express().unwrap();
         let wounded = BiochemistryState::new(&phenotype, Tick(600))
             .unwrap()
-            .advance(Tick(601), BodyEventDelta { damage: 0.32, ..BodyEventDelta::zero() }, &phenotype)
+            .advance(
+                Tick(601),
+                BodyEventDelta {
+                    damage: 0.32,
+                    ..BodyEventDelta::zero()
+                },
+                &phenotype,
+            )
             .unwrap();
-        let inert = wounded.advance(Tick(602), BodyEventDelta::zero(), &phenotype).unwrap();
-        let meal = wounded.advance(Tick(602), BodyEventDelta {
-            ingested_repair_v1: 0.19, ..BodyEventDelta::zero()
-        }, &phenotype).unwrap();
+        let inert = wounded
+            .advance(Tick(602), BodyEventDelta::zero(), &phenotype)
+            .unwrap();
+        let meal = wounded
+            .advance(
+                Tick(602),
+                BodyEventDelta {
+                    ingested_repair_v1: 0.19,
+                    ..BodyEventDelta::zero()
+                },
+                &phenotype,
+            )
+            .unwrap();
         assert!(meal.body.injury < inert.body.injury);
         assert!(meal.body.health > inert.body.health);
         assert!(meal.body.energy < inert.body.energy);
@@ -1898,7 +1935,9 @@ mod tests {
             energy: Some(0.45),
             ..ChemicalOverrides::default()
         };
-        state.apply_chemical_overrides(&phenotype, &overrides).unwrap();
+        state
+            .apply_chemical_overrides(&phenotype, &overrides)
+            .unwrap();
         state.validate_against(&phenotype).unwrap();
 
         assert!((state.homeostasis.drives.hunger - 0.85).abs() < 1e-6);

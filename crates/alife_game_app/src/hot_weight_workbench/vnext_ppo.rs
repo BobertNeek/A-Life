@@ -7,18 +7,18 @@
 //! and multi-tick KV scratchpad dynamics bit-identically.
 //!
 //! RPC lifecycle:
-//!   1. `ppo_init`     : Opens a matching `Training` GPU session, parses `qualia.framework_mask.v1`,
-//!                       initializes persistent `FoundationTrainer` + `PpoTrainingState`.
-//!   2. `ppo_collect`  : Runs a captured Crucible v2 cut with stochastic `temperature` + `seed`
-//!                       and zero-disk in-RAM replay capture (`encoded_inputs`, `GpuTrainingRolloutReceipt`,
-//!                       `VNextReplayContext`), caching the exact `TrainingSequence`s under `rollout_id`
-//!                       and returning the standard `EvaluateResult` rooms JSON for Crucible grading.
-//!   3. `ppo_update`   : Accepts per-room step rewards (`rewards_by_room`), computes GPU value
-//!                       predictions + GAE, runs `train_recurrent_ppo_cohort` with full WGSL `vNext`
-//!                       BPTT (including built-in `< 1e-3` forward log-prob parity check!), commits
-//!                       the updated weights into `Session.current`, and snapshots rollback state.
-//!   4. `ppo_rollback` : Restores pre-update `FoundationTrainer` + `PpoTrainingState` + `Session.current`
-//!                       if Tier-0a/0b Self-Antigen Gate rejects the update.
+//! 1. `ppo_init`: Opens a matching `Training` GPU session, parses `qualia.framework_mask.v1`,
+//!    and initializes persistent `FoundationTrainer` + `PpoTrainingState`.
+//! 2. `ppo_collect`: Runs a captured Crucible v2 cut with stochastic `temperature` + `seed`
+//!    and zero-disk in-RAM replay capture (`encoded_inputs`, `GpuTrainingRolloutReceipt`,
+//!    `VNextReplayContext`), caching the exact `TrainingSequence`s under `rollout_id`
+//!    and returning the standard `EvaluateResult` rooms JSON for Crucible grading.
+//! 3. `ppo_update`: Accepts per-room step rewards (`rewards_by_room`), computes GPU value
+//!    predictions + GAE, runs `train_recurrent_ppo_cohort` with full WGSL `vNext`
+//!    BPTT (including built-in `< 1e-3` forward log-prob parity check!), commits
+//!    the updated weights into `Session.current`, and snapshots rollback state.
+//! 4. `ppo_rollback`: Restores pre-update `FoundationTrainer` + `PpoTrainingState` + `Session.current`
+//!    if Tier-0a/0b Self-Antigen Gate rejects the update.
 
 use super::*;
 use crate::gpu_live_runtime::workbench::tick_rooms_with_replay;
@@ -215,7 +215,9 @@ pub struct PpoRollbackResult {
 fn build_joint_action(behavior: &GpuTrainingRolloutReceipt) -> Result<PpoJointAction> {
     let count = u16::try_from(behavior.forced_motor_slots.len())
         .map_err(|_| Error::request("PPO candidate count overflow"))?;
-    let old_logp = behavior.on_policy_log_probability().map_err(Error::request)?;
+    let old_logp = behavior
+        .on_policy_log_probability()
+        .map_err(Error::request)?;
     let action = PpoJointAction {
         candidate_count: count,
         representative_mask: behavior.representative_mask,
@@ -227,9 +229,7 @@ fn build_joint_action(behavior: &GpuTrainingRolloutReceipt) -> Result<PpoJointAc
             .copied()
             .map(Some)
             .collect(),
-        motor_candidates: behavior
-            .motor_indices
-            .map(|i| (i != u16::MAX).then_some(i)),
+        motor_candidates: behavior.motor_indices.map(|i| (i != u16::MAX).then_some(i)),
         old_joint_log_probability: old_logp,
         temperature: behavior.sampling.temperature,
     };
@@ -258,7 +258,9 @@ fn build_room_replay(
         &parts.activation_b_bits
     };
     if act_bits.len() != n || parts.neuron_homeostasis_bits.len() != n * 2 {
-        return Err(Error::request("cut snapshot activation/homeostasis width mismatch").room(&run.id));
+        return Err(
+            Error::request("cut snapshot activation/homeostasis width mismatch").room(&run.id),
+        );
     }
     let activations: Vec<f32> = act_bits.iter().copied().map(f32::from_bits).collect();
     let mut activity_ema = Vec::with_capacity(n);
@@ -432,7 +434,9 @@ fn build_room_replay(
     };
     sequence
         .validate_for_vnext(trainer_phenotype, Some(&vnext_context))
-        .map_err(|e| Error::request(format!("vNext sequence validation failed: {e}")).room(&run.id))?;
+        .map_err(|e| {
+            Error::request(format!("vNext sequence validation failed: {e}")).room(&run.id)
+        })?;
 
     Ok(CachedPpoRoom {
         room_id: run.id.clone(),
@@ -448,8 +452,7 @@ impl HotWeightWorkbench {
     pub fn ppo_init(&mut self, args: PpoInitArgs) -> Result<PpoInitResult> {
         let session = self.session_mut()?;
         session.expect_revision(args.expected_revision)?;
-        if session.ppo.is_some() && !args.reset_if_initialized {
-            let ppo = session.ppo.as_ref().expect("checked");
+        if let Some(ppo) = session.ppo.as_ref().filter(|_| !args.reset_if_initialized) {
             let total = session.current.phenotype.synapses().len();
             return Ok(PpoInitResult {
                 revision: DecimalU64(session.revision),
@@ -492,8 +495,9 @@ impl HotWeightWorkbench {
             .expect("marked asset")
             .manifest()
             .training_stage();
-        let asset = FoundationWeightAsset::from_trained_weights(&phenotype, current_weights.clone(), stage)
-            .map_err(Error::request)?;
+        let asset =
+            FoundationWeightAsset::from_trained_weights(&phenotype, current_weights.clone(), stage)
+                .map_err(Error::request)?;
 
         let mut adamw = AdamWConfig::default();
         if let Some(lr) = args.learning_rate {
@@ -667,7 +671,8 @@ impl HotWeightWorkbench {
         session.track_backend_failure(run_result)?;
 
         let trainer_phenotype = &session.base.phenotype;
-        let upload = GpuPhenotypeUpload::try_from(trainer_phenotype.as_ref()).map_err(Error::request)?;
+        let upload =
+            GpuPhenotypeUpload::try_from(trainer_phenotype.as_ref()).map_err(Error::request)?;
         let mut cached_rooms = Vec::with_capacity(runs.len());
         let mut total_steps = 0usize;
         for run in &runs {
@@ -742,22 +747,24 @@ impl HotWeightWorkbench {
         let rollout = if args.discard_rollout {
             ppo.rollouts.remove(&args.rollout_id)
         } else {
-            ppo.rollouts.get(&args.rollout_id).map(|r| CachedPpoRollout {
-                policy_version: r.policy_version,
-                temperature: r.temperature,
-                rooms: r
-                    .rooms
-                    .iter()
-                    .map(|cr| CachedPpoRoom {
-                        room_id: cr.room_id.clone(),
-                        sequence: cr.sequence.clone(),
-                        vnext_context: cr.vnext_context.clone(),
-                        actions: cr.actions.clone(),
-                        live_logits: cr.live_logits.clone(),
-                        alive_at_end: cr.alive_at_end,
-                    })
-                    .collect(),
-            })
+            ppo.rollouts
+                .get(&args.rollout_id)
+                .map(|r| CachedPpoRollout {
+                    policy_version: r.policy_version,
+                    temperature: r.temperature,
+                    rooms: r
+                        .rooms
+                        .iter()
+                        .map(|cr| CachedPpoRoom {
+                            room_id: cr.room_id.clone(),
+                            sequence: cr.sequence.clone(),
+                            vnext_context: cr.vnext_context.clone(),
+                            actions: cr.actions.clone(),
+                            live_logits: cr.live_logits.clone(),
+                            alive_at_end: cr.alive_at_end,
+                        })
+                        .collect(),
+                })
         }
         .ok_or_else(|| Error::request("unknown PPO rollout_id"))?;
 
@@ -774,7 +781,9 @@ impl HotWeightWorkbench {
             // Recreate checkpoint with updated LR via restore_checkpoint if needed
             let mut ckpt = ppo.trainer.checkpoint().map_err(Error::request)?;
             ckpt.config = cfg;
-            ppo.trainer.restore_checkpoint(&ckpt).map_err(Error::request)?;
+            ppo.trainer
+                .restore_checkpoint(&ckpt)
+                .map_err(Error::request)?;
         }
 
         let mut value_opt = AdamWConfig::default();
@@ -796,10 +805,7 @@ impl HotWeightWorkbench {
 
         // Snapshot exact pre-update actor + value + policy state for instant rollback!
         let pre_actor_ckpt = ppo.trainer.checkpoint().map_err(Error::request)?;
-        let pre_value_ckpt = ppo
-            .value_state
-            .checkpoint(ppo.trainer.session())
-            .ok();
+        let pre_value_ckpt = ppo.value_state.checkpoint(ppo.trainer.session()).ok();
 
         let dt_seconds = 1.0_f32 / (alife_world::WORLD_TICKS_PER_SECOND as f32).max(1.0);
         let mut windows = Vec::new();
@@ -833,12 +839,8 @@ impl HotWeightWorkbench {
             }
             let start = all_transitions.len();
             let last_i = room.actions.len() - 1;
-            for (step_idx, ((action, &reward), &val)) in room
-                .actions
-                .iter()
-                .zip(rewards)
-                .zip(&values)
-                .enumerate()
+            for (step_idx, ((action, &reward), &val)) in
+                room.actions.iter().zip(rewards).zip(&values).enumerate()
             {
                 let is_last = step_idx == last_i;
                 let (boundary, next_value) = if !is_last {
@@ -865,17 +867,18 @@ impl HotWeightWorkbench {
         }
 
         if all_transitions.is_empty() {
-            return Err(Error::request("rewards_by_room matched zero collected rooms"));
+            return Err(Error::request(
+                "rewards_by_room matched zero collected rooms",
+            ));
         }
 
-        let mut full_batch = PpoBatch::from_rollout(
-            rollout.policy_version,
-            all_transitions,
-            ppo_cfg,
-        )
-        .map_err(Error::request)?;
+        let mut full_batch =
+            PpoBatch::from_rollout(rollout.policy_version, all_transitions, ppo_cfg)
+                .map_err(Error::request)?;
         if args.center_advantages {
-            full_batch.center_actor_advantages().map_err(Error::request)?;
+            full_batch
+                .center_actor_advantages()
+                .map_err(Error::request)?;
         }
         let mean_return = full_batch.returns().iter().copied().sum::<f32>()
             / (full_batch.returns().len().max(1) as f32);
@@ -1042,8 +1045,7 @@ impl HotWeightWorkbench {
             .restore_checkpoint(&snap.actor)
             .map_err(Error::request)?;
         let value_step = snap.value.optimizer_step;
-        ppo.value_state =
-            PpoTrainingState::from_checkpoint(snap.value).map_err(Error::request)?;
+        ppo.value_state = PpoTrainingState::from_checkpoint(snap.value).map_err(Error::request)?;
         ppo.policy_version = snap.policy_version;
         let actor_step = ppo.trainer.optimizer_step();
         let restored_pv = snap.policy_version;

@@ -407,10 +407,7 @@ impl GpuV11CausalState {
         Ok(())
     }
 
-    pub fn set_vnext_kv_scratchpad(
-        &mut self,
-        kv: Vec<f32>,
-    ) -> Result<(), ScaffoldContractError> {
+    pub fn set_vnext_kv_scratchpad(&mut self, kv: Vec<f32>) -> Result<(), ScaffoldContractError> {
         if !(kv.is_empty() || kv.len() == VNEXT_KV_LEN) || kv.iter().any(|v| !v.is_finite()) {
             return Err(ScaffoldContractError::InvalidSparseProjectionSchema);
         }

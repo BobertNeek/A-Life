@@ -124,7 +124,10 @@ impl VNextNeuralConfig {
         flags
     }
 
-    pub fn validate_for_neuron_count(&self, neuron_count: u32) -> Result<(), ScaffoldContractError> {
+    pub fn validate_for_neuron_count(
+        &self,
+        neuron_count: u32,
+    ) -> Result<(), ScaffoldContractError> {
         if !(4..=VNEXT_MAX_MICROSTEPS).contains(&self.max_ponder_microsteps) {
             return Err(ScaffoldContractError::InvalidSparseProjectionSchema);
         }

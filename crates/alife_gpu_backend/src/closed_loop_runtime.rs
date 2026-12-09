@@ -3457,10 +3457,16 @@ impl GpuClosedLoopBackend {
             .clone();
         let replay = &evidence.batch;
         let reserve = if reserve_only {
-            Some(phenotype.lobe_layout().region(alife_core::LobeKind::FlexibleReserve)
-                .filter(|region| region.enabled && region.len >= 2)
-                .ok_or(ScaffoldContractError::PhenotypeCompile)?)
-        } else { None };
+            Some(
+                phenotype
+                    .lobe_layout()
+                    .region(alife_core::LobeKind::FlexibleReserve)
+                    .filter(|region| region.enabled && region.len >= 2)
+                    .ok_or(ScaffoldContractError::PhenotypeCompile)?,
+            )
+        } else {
+            None
+        };
         let live_topology = self.checkpoint_live_topology(handle)?;
         let live_synapses = bytemuck::try_cast_slice::<u32, crate::GpuSynapseLearningMetadata>(
             &live_topology.synapse_learning_metadata_words,
@@ -4527,12 +4533,25 @@ impl GpuClosedLoopBackend {
         trusted_validated: bool,
     ) -> Result<Vec<GpuLearningReceipt>, ScaffoldContractError> {
         let mut published = false;
-        let result = self.apply_sealed_outcome_batch_inner(batch, trusted_validated, &mut published);
+        let result =
+            self.apply_sealed_outcome_batch_inner(batch, trusted_validated, &mut published);
         if result.is_err() && published {
             self.mark_device_lost();
             return Err(ScaffoldContractError::NeuralBackendUnavailable);
         }
         result
+    }
+
+    /// Applies sealed outcomes whose `ExperiencePatch` values were freshly
+    /// constructed and validated in-memory by the live runtime, skipping
+    /// redundant recursive patch re-validation while preserving all handle,
+    /// replay-key, eligibility, and receipt checks.
+    pub fn apply_sealed_outcome_batch_runtime(
+        &mut self,
+        batch: &[(GpuBrainHandle, &ExperiencePatch, &NeuralReceptorFrame)],
+    ) -> Result<Vec<GpuLearningReceipt>, ScaffoldContractError> {
+        self.require_production()?;
+        self.apply_sealed_outcome_batch_internal_with_trust(batch, true)
     }
 
     fn apply_sealed_outcome_batch_inner(

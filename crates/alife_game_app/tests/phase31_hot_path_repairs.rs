@@ -1517,13 +1517,18 @@ fn phase31_one_sleep_cycle_has_one_exact_capture_and_journaled_promotion() {
         ConsolidationState::Completed { .. }
     )));
     for &organism_id in &durable_completed {
-        let ConsolidationState::Completed { request, .. } =
-            restored.sleep_state_for_test(organism_id).unwrap().consolidation
+        let ConsolidationState::Completed { request, .. } = restored
+            .sleep_state_for_test(organism_id)
+            .unwrap()
+            .consolidation
         else {
             unreachable!("restored Completed state was checked above");
         };
         assert_eq!(
-            restored.sleep_replay_for_test(organism_id).unwrap().canonical_digest,
+            restored
+                .sleep_replay_for_test(organism_id)
+                .unwrap()
+                .canonical_digest,
             request.replay_digest,
             "reopen must retain the input replay until the ordinary commit"
         );
@@ -1574,7 +1579,10 @@ fn phase31_one_sleep_cycle_has_one_exact_capture_and_journaled_promotion() {
     let deadline = Instant::now() + Duration::from_secs(30);
     while restored.exact_checkpoint_active_tick_for_test().is_some() {
         restored.poll_exact_checkpoint_for_test().unwrap();
-        assert!(Instant::now() < deadline, "restored recommit did not finish");
+        assert!(
+            Instant::now() < deadline,
+            "restored recommit did not finish"
+        );
         std::thread::yield_now();
     }
     let manual = root.join("after-recommit.json");
@@ -1582,7 +1590,10 @@ fn phase31_one_sleep_cycle_has_one_exact_capture_and_journaled_promotion() {
     let deadline = Instant::now() + Duration::from_secs(30);
     while !manual.exists() || restored.exact_checkpoint_active_tick_for_test().is_some() {
         restored.tick().unwrap();
-        assert!(Instant::now() < deadline, "follow-up capture did not finish");
+        assert!(
+            Instant::now() < deadline,
+            "follow-up capture did not finish"
+        );
         std::thread::yield_now();
     }
     let recovered = GpuDurableSaveManifest::open(&manual, &asset_root)

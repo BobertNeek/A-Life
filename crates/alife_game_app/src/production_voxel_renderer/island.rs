@@ -297,12 +297,20 @@ pub(super) fn start(world: &mut World) {
     let terrain_ao = world
         .resource_mut::<Assets<Image>>()
         .add(terrain_shaders::bake_terrain_ao_image(&surface));
-    let fallback_white = world
-        .resource_mut::<Assets<Image>>()
-        .add(terrain_shaders::fallback_pixel_image([255, 255, 255, 255], true));
-    let fallback_normal = world
-        .resource_mut::<Assets<Image>>()
-        .add(terrain_shaders::fallback_pixel_image([128, 128, 255, 255], false));
+    let fallback_white =
+        world
+            .resource_mut::<Assets<Image>>()
+            .add(terrain_shaders::fallback_pixel_image(
+                [255, 255, 255, 255],
+                true,
+            ));
+    let fallback_normal =
+        world
+            .resource_mut::<Assets<Image>>()
+            .add(terrain_shaders::fallback_pixel_image(
+                [128, 128, 255, 255],
+                false,
+            ));
     world.insert_resource(IslandTerrainShaderAssets {
         terrain_ao,
         fallback_white,
@@ -350,12 +358,7 @@ pub(super) fn start(world: &mut World) {
                             water_bundle.span.x,
                             water_bundle.span.y,
                         ),
-                        wave_params: Vec4::new(
-                            0.0,
-                            0.22,
-                            0.85,
-                            1.0 / water_bundle.ripple_metres,
-                        ),
+                        wave_params: Vec4::new(0.0, 0.22, 0.85, 1.0 / water_bundle.ripple_metres),
                         foam_color: Vec4::new(0.84, 0.90, 0.87, 0.72),
                         field_params: Vec4::new(
                             terrain_shaders::WATER_SDF_MAX_DEPTH_M,
@@ -667,9 +670,7 @@ pub(super) fn update(
                 .clone();
 
             if groundcover::is_groundcover_kind(&p.kind) {
-                groundcover_sources
-                    .entry(p.kind.clone())
-                    .or_insert(levels);
+                groundcover_sources.entry(p.kind.clone()).or_insert(levels);
                 groundcover_placements.push(groundcover::GroundcoverPlacement {
                     kind: p.kind.as_str(),
                     position,
@@ -715,28 +716,29 @@ pub(super) fn update(
         } else {
             Vec::new()
         };
-        let groundcover_wind_material = if let (Some(base_handle), Some(std_mats), Some(wind_mats)) = (
-            shared_prop_material.as_ref(),
-            spawn_resources.standard_materials.as_deref(),
-            spawn_resources.groundcover_materials.as_deref_mut(),
-        ) {
-            std_mats.get(base_handle).map(|src| {
-                let handle = wind_mats.add(ExtendedMaterial {
-                    base: src.clone(),
-                    extension: terrain_shaders::GroundcoverWindExtension {
-                        params: terrain_shaders::GroundcoverWindUniform {
-                            params: Vec4::new(0.0, 0.055, 0.14, 0.0),
+        let groundcover_wind_material =
+            if let (Some(base_handle), Some(std_mats), Some(wind_mats)) = (
+                shared_prop_material.as_ref(),
+                spawn_resources.standard_materials.as_deref(),
+                spawn_resources.groundcover_materials.as_deref_mut(),
+            ) {
+                std_mats.get(base_handle).map(|src| {
+                    let handle = wind_mats.add(ExtendedMaterial {
+                        base: src.clone(),
+                        extension: terrain_shaders::GroundcoverWindExtension {
+                            params: terrain_shaders::GroundcoverWindUniform {
+                                params: Vec4::new(0.0, 0.055, 0.14, 0.0),
+                            },
                         },
-                    },
-                });
-                if let Some(phases) = spawn_resources.phase_state.as_deref_mut() {
-                    phases.groundcover = Some(handle.clone());
-                }
-                handle
-            })
-        } else {
-            None
-        };
+                    });
+                    if let Some(phases) = spawn_resources.phase_state.as_deref_mut() {
+                        phases.groundcover = Some(handle.clone());
+                    }
+                    handle
+                })
+            } else {
+                None
+            };
 
         let batch_count = groundcover_batches.len();
         for batch in groundcover_batches {

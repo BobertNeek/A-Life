@@ -2369,7 +2369,10 @@ impl WorldObjectSaveState {
             });
         }
         self.id.validate()?;
-        crate::headless::food_consequences::validate_food_repair(self.kind, self.ingested_repair_v1)?;
+        crate::headless::food_consequences::validate_food_repair(
+            self.kind,
+            self.ingested_repair_v1,
+        )?;
         if self.label.is_empty() {
             return Err(PersistenceError::Contract(ScaffoldContractError::InvalidId));
         }

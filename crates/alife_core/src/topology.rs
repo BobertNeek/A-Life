@@ -1140,7 +1140,10 @@ impl TopologicalMap {
         Ok(contribution)
     }
 
-    fn decay_active_state_unchecked(&mut self, elapsed_ticks: u64) -> Result<(), ScaffoldContractError> {
+    fn decay_active_state_unchecked(
+        &mut self,
+        elapsed_ticks: u64,
+    ) -> Result<(), ScaffoldContractError> {
         let elapsed = elapsed_ticks.min(u64::from(u32::MAX)) as f32;
         let amount = validate_finite(
             self.config.edge_decay_per_tick.raw() * elapsed * ACTIVE_STATE_DECAY_SCALE,

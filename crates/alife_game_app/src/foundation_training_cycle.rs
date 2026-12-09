@@ -45,16 +45,16 @@ pub use retained_navigation_tasks::{
     TaskKind as RetainedNavigationTaskKind, TaskSpec as RetainedNavigationTaskSpec,
 };
 #[cfg(feature = "hot-weight-workbench")]
-mod qualia_stage;
+mod qualia_lifecycle;
 #[cfg(feature = "hot-weight-workbench")]
 mod qualia_population;
 #[cfg(feature = "hot-weight-workbench")]
-mod qualia_lifecycle;
+mod qualia_stage;
 mod saved_life_retention;
 #[cfg(feature = "hot-weight-workbench")]
-pub use qualia_stage::{run_qualia_stage, run_qualia_stage_with_backend};
-#[cfg(feature = "hot-weight-workbench")]
 pub use qualia_population::{run_qualia_population, run_qualia_population_with_backend};
+#[cfg(feature = "hot-weight-workbench")]
+pub use qualia_stage::{run_qualia_stage, run_qualia_stage_with_backend};
 pub use saved_life_retention::{evaluate_saved_life_retention, SavedLifeRetentionRequest};
 
 mod critic_residual;

@@ -311,7 +311,7 @@ pub struct TrainingGradientProbe {
 /// Opt-in vNext neural substrate replay context (KV scratchpad, silent inner speech,
 /// lexical mirror, vNext sparse routing edges, and adaptive ponder microsteps).
 /// Leaving this unset on `FoundationTrainer` preserves 100% bit-identical legacy replay semantics.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct VNextReplayContext {
     pub config: alife_core::VNextNeuralConfig,
     /// Fixed sparse cross-lobe routing edges `(source, target, weight)`.
@@ -320,16 +320,6 @@ pub struct VNextReplayContext {
     /// Initial 16x16 KV scratchpad (empty => all zeros; otherwise length `VNEXT_KV_LEN` = 256).
     #[serde(default)]
     pub initial_kv_scratchpad: Vec<f32>,
-}
-
-impl Default for VNextReplayContext {
-    fn default() -> Self {
-        Self {
-            config: alife_core::VNextNeuralConfig::default(),
-            sparse_edges: Vec::new(),
-            initial_kv_scratchpad: Vec::new(),
-        }
-    }
 }
 
 impl VNextReplayContext {
@@ -751,7 +741,9 @@ impl StageTrainableMask {
     /// - Every recurrent or decoder synapse targeting any protected neuron listed under
     ///   `protected_neurons.all_protected_ids` (or the union of named protected neuron banks),
     /// - Every synapse whose index appears in `protected_decoder_edits`.
+    ///
     /// Only synapses targeting unprotected plastic-reserve or free-motor neurons remain trainable.
+    #[cfg(any(feature = "receipt-lineage", test))]
     pub fn from_framework_mask_json(
         phenotype: &BrainPhenotype,
         mask_json: &str,
@@ -764,13 +756,14 @@ impl StageTrainableMask {
     /// which hold zero R62 language/memory/KV/pain branches and exclude `motor_protected` `1784/1791`),
     /// giving Phase 3 WGSL vNext PPO full L/R/uphill steering authority over `Approach` while
     /// preserving every protected R62 circuit bit-identically.
+    #[cfg(any(feature = "receipt-lineage", test))]
     pub fn from_framework_mask_json_with_options(
         phenotype: &BrainPhenotype,
         mask_json: &str,
         unlock_approach_steer: bool,
     ) -> Result<Self, ScaffoldContractError> {
-        let doc: serde_json::Value = serde_json::from_str(mask_json)
-            .map_err(|_| ScaffoldContractError::PhenotypeCompile)?;
+        let doc: serde_json::Value =
+            serde_json::from_str(mask_json).map_err(|_| ScaffoldContractError::PhenotypeCompile)?;
         if doc.get("schema").and_then(|v| v.as_str()) != Some("qualia.framework_mask.v1") {
             return Err(ScaffoldContractError::PhenotypeCompile);
         }
@@ -801,7 +794,10 @@ impl StageTrainableMask {
             }
         }
         let mut protected_synapse_indices = std::collections::BTreeSet::<usize>::new();
-        if let Some(edits) = doc.get("protected_decoder_edits").and_then(|v| v.as_array()) {
+        if let Some(edits) = doc
+            .get("protected_decoder_edits")
+            .and_then(|v| v.as_array())
+        {
             for item in edits {
                 if let Some(idx) = item.get("index").and_then(|v| v.as_u64()) {
                     protected_synapse_indices.insert(idx as usize);

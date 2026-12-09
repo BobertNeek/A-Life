@@ -770,7 +770,8 @@ fn tick_production_gpu_brain(
     let frame_started = Instant::now();
     for attempt_index in 0..ticks_to_run {
         schedule.scheduler_attempts = schedule.scheduler_attempts.saturating_add(1);
-        let performance_started = performance.as_deref()
+        let performance_started = performance
+            .as_deref()
             .filter(|metrics| metrics.measuring())
             .map(|_| Instant::now());
         let tick_summaries = match runtime.runtime.tick_outcome() {

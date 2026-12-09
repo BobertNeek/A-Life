@@ -6,10 +6,10 @@ mod perception;
 mod upload;
 
 pub use abi::*;
-pub use bucket::*;
-pub(crate) use bucket::{GpuFixedClassArenaBuffers, GpuFixedClassArenaPlan, GpuFixedSlotRanges};
 #[cfg(feature = "hot-weight-workbench")]
 pub(crate) use bucket::pack_dendritic_and_vnext_plan_words;
+pub use bucket::*;
+pub(crate) use bucket::{GpuFixedClassArenaBuffers, GpuFixedClassArenaPlan, GpuFixedSlotRanges};
 pub use perception::*;
 pub use upload::*;
 

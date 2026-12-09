@@ -305,38 +305,47 @@ fn latest<'a>(
             *work += 1;
             if key(&fact.query) != Some(lookup.clone())
                 || match context {
-                    Some(bins) => locomotion_context(&fact.query) != Some(bins)
-                        || candidate_recall::family_similarity(query.features(), fact.query.features())
-                            < MEMORY_MIN_SIMILARITY,
+                    Some(bins) => {
+                        locomotion_context(&fact.query) != Some(bins)
+                            || candidate_recall::family_similarity(
+                                query.features(),
+                                fact.query.features(),
+                            ) < MEMORY_MIN_SIMILARITY
+                    }
                     None => fact.event_tick.raw() > query.tick().raw(),
                 }
             {
                 continue;
             }
-            if best.as_ref().is_none_or(|b| {
-                fact.source_sequence_id.raw() > b.1.source_sequence_id.raw()
-            }) {
+            if best
+                .as_ref()
+                .is_none_or(|b| fact.source_sequence_id.raw() > b.1.source_sequence_id.raw())
+            {
                 best = Some((*id, fact));
                 ambiguous = false;
             } else if let Some(previous) = &best {
                 if fact.source_sequence_id == previous.1.source_sequence_id
                     && (fact.receipt.physical != previous.1.receipt.physical
-                        || fact.receipt.execution_evidence
-                            != previous.1.receipt.execution_evidence)
+                        || fact.receipt.execution_evidence != previous.1.receipt.execution_evidence)
                 {
                     ambiguous = true;
                 }
             }
         }
     }
-    if ambiguous { None } else { best }
+    if ambiguous {
+        None
+    } else {
+        best
+    }
 }
 
 fn blocked(fact: &ExecutedActionMemoryV1) -> bool {
     fact.receipt.channel == crate::MotorChannel::Locomotion
-        && fact.receipt.execution_evidence.is_some_and(|evidence| {
-            evidence.command_target.is_some() && !evidence.succeeded
-        })
+        && fact
+            .receipt
+            .execution_evidence
+            .is_some_and(|evidence| evidence.command_target.is_some() && !evidence.succeeded)
         && fact.receipt.physical.contact == PhysicalContactKind::Blocked
         && fact.receipt.physical.displacement == crate::Vec3f::new(0.0, 0.0, 0.0)
 }
@@ -378,8 +387,7 @@ pub(super) fn blockage_support(
             let similarity =
                 candidate_recall::family_similarity(query.features(), fact.query.features());
             let retention = candidate_recall::low_value_retention(fact.event_tick, query.tick());
-            (similarity * episode.confidence * retention * (count / (count + 1.0)))
-                .clamp(0.0, 1.0)
+            (similarity * episode.confidence * retention * (count / (count + 1.0))).clamp(0.0, 1.0)
         })
         .collect();
     (rows, work)
@@ -389,13 +397,16 @@ pub(super) fn reversed_block(
     store: &CandidateMemoryStoreV2,
     observation: &CandidateMemoryRecordV2,
 ) -> Option<MemoryId> {
-    let movement = cached(&observation.executed_actions_json).iter().find(|fact| {
-        fact.receipt.channel == crate::MotorChannel::Locomotion
-            && fact.receipt.execution_evidence.is_some_and(|evidence| {
-                evidence.command_target.is_some() && evidence.succeeded
-            })
-            && fact.receipt.physical.displacement != crate::Vec3f::new(0.0, 0.0, 0.0)
-    })?;
+    let movement = cached(&observation.executed_actions_json)
+        .iter()
+        .find(|fact| {
+            fact.receipt.channel == crate::MotorChannel::Locomotion
+                && fact
+                    .receipt
+                    .execution_evidence
+                    .is_some_and(|evidence| evidence.command_target.is_some() && evidence.succeeded)
+                && fact.receipt.physical.displacement != crate::Vec3f::new(0.0, 0.0, 0.0)
+        })?;
     let mut work = 0;
     let (id, blocked) = latest_block(store, &movement.query, &mut work)?;
     (blocked.source_sequence_id.raw() < movement.source_sequence_id.raw()).then_some(id)
@@ -405,9 +416,8 @@ pub(super) fn validate_blockage_support(
     rows: Option<&[f32]>,
     count: usize,
 ) -> Result<(), ScaffoldContractError> {
-    if rows.is_some_and(|rows| {
-        rows.len() != count || rows.iter().any(|p| !(0.0..=1.0).contains(p))
-    }) {
+    if rows.is_some_and(|rows| rows.len() != count || rows.iter().any(|p| !(0.0..=1.0).contains(p)))
+    {
         return Err(ScaffoldContractError::InvalidMemoryQuery);
     }
     Ok(())

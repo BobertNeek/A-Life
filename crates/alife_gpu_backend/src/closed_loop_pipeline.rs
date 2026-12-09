@@ -4558,9 +4558,10 @@ fn validate_dispatch(
         }
         let row_payload_end = batch.frame_payload_row_ends[row];
         if row_payload_end > batch.frame_payload_words.len()
-            || batch.headers.get(row + 1).is_some_and(|next| {
-                next.sensory_offset as usize != row_payload_end
-            })
+            || batch
+                .headers
+                .get(row + 1)
+                .is_some_and(|next| next.sensory_offset as usize != row_payload_end)
             || header.sensory_offset > learning.outcome_offset
         {
             return Err(GpuClosedLoopError::MalformedUpload);
@@ -4774,7 +4775,6 @@ fn validate_dispatch(
         {
             return Err(GpuClosedLoopError::MalformedUpload);
         }
-
     }
     Ok(())
 }

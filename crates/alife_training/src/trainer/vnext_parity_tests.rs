@@ -54,9 +54,7 @@ fn framework_mask_v1_locks_protected_core_and_speech_synapses() {
     let locked_idx = phenotype
         .synapses()
         .iter()
-        .position(|s| {
-            matches!(s.kind(), CompiledSynapseKind::Recurrent) && s.target() == 1985
-        })
+        .position(|s| matches!(s.kind(), CompiledSynapseKind::Recurrent) && s.target() == 1985)
         .unwrap_or(0);
     let mask_json = serde_json::json!({
         "schema": "qualia.framework_mask.v1",
@@ -121,7 +119,9 @@ fn framework_mask_v1_unlock_approach_steer_preserves_motor_protected() {
     .to_string();
 
     let strict = StageTrainableMask::from_framework_mask_json(&phenotype, &mask_json).unwrap();
-    let steer = StageTrainableMask::from_framework_mask_json_with_options(&phenotype, &mask_json, true).unwrap();
+    let steer =
+        StageTrainableMask::from_framework_mask_json_with_options(&phenotype, &mask_json, true)
+            .unwrap();
     assert!(
         steer.trainable_count() > strict.trainable_count(),
         "unlock_approach_steer should unlock generic approach steering synapses"
@@ -237,7 +237,11 @@ fn wgsl_vnext_forward_and_bptt_gradients_match_cpu_and_finite_differences() {
                         memory_readout: None,
                         family: CandidateActionFamily::Avoid,
                         decoder_inputs: std::array::from_fn(|lane| {
-                            if lane < 4 { 0.35 + 0.1 * lane as f32 } else { 0.05 }
+                            if lane < 4 {
+                                0.35 + 0.1 * lane as f32
+                            } else {
+                                0.05
+                            }
                         }),
                         innate_bias: 0.02,
                     },
@@ -245,7 +249,11 @@ fn wgsl_vnext_forward_and_bptt_gradients_match_cpu_and_finite_differences() {
                         memory_readout: None,
                         family: CandidateActionFamily::Approach,
                         decoder_inputs: std::array::from_fn(|lane| {
-                            if lane < 4 { 0.25 - 0.05 * lane as f32 } else { 0.03 }
+                            if lane < 4 {
+                                0.25 - 0.05 * lane as f32
+                            } else {
+                                0.03
+                            }
                         }),
                         innate_bias: -0.01,
                     },
@@ -288,7 +296,14 @@ fn wgsl_vnext_forward_and_bptt_gradients_match_cpu_and_finite_differences() {
     let weights = trainer.read_weights().unwrap();
     let mut cpu_kv = init_kv.clone();
     let cpu_tape = graph
-        .forward_with_vnext(&phenotype, &weights, &sequence, &vnext_cfg, &sparse_edges, &mut cpu_kv)
+        .forward_with_vnext(
+            &phenotype,
+            &weights,
+            &sequence,
+            &vnext_cfg,
+            &sparse_edges,
+            &mut cpu_kv,
+        )
         .unwrap();
 
     let mut max_logit_diff = 0.0_f32;
@@ -330,7 +345,9 @@ fn wgsl_vnext_forward_and_bptt_gradients_match_cpu_and_finite_differences() {
 
     // 2. Backward BPTT parity: analytical WGSL gradients vs central finite differences!
     let adjoints = vec![vec![0.0_f32, 0.0], vec![0.4, -0.2], vec![1.0, -0.5]];
-    let probe = trainer.probe_replay_gradients(&sequence, &adjoints).unwrap();
+    let probe = trainer
+        .probe_replay_gradients(&sequence, &adjoints)
+        .unwrap();
 
     // Pick 6 recurrent synapses with largest analytical gradient magnitude (these flow through KV/mirror/sparse/decoder!)
     let mut ranked: Vec<(usize, f32)> = phenotype
@@ -353,14 +370,28 @@ fn wgsl_vnext_forward_and_bptt_gradients_match_cpu_and_finite_differences() {
         w_plus[syn_idx] += eps;
         let mut kv_p = init_kv.clone();
         let tape_p = graph
-            .forward_with_vnext(&phenotype, &w_plus, &sequence, &vnext_cfg, &sparse_edges, &mut kv_p)
+            .forward_with_vnext(
+                &phenotype,
+                &w_plus,
+                &sequence,
+                &vnext_cfg,
+                &sparse_edges,
+                &mut kv_p,
+            )
             .unwrap();
 
         let mut w_minus = weights.clone();
         w_minus[syn_idx] -= eps;
         let mut kv_m = init_kv.clone();
         let tape_m = graph
-            .forward_with_vnext(&phenotype, &w_minus, &sequence, &vnext_cfg, &sparse_edges, &mut kv_m)
+            .forward_with_vnext(
+                &phenotype,
+                &w_minus,
+                &sequence,
+                &vnext_cfg,
+                &sparse_edges,
+                &mut kv_m,
+            )
             .unwrap();
 
         let obj = |logits: &[Vec<f32>]| -> f64 {

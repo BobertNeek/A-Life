@@ -576,7 +576,8 @@ impl GpuLiveBrainRuntime {
                 grounded_perception_wall_ns = grounded_perception_wall_ns
                     .saturating_add(grounded_perception_started.map_or(0, elapsed_ns));
                 let alias_evidence = alife_runtime::canonical_preparation::bound_alias_evidence(
-                    &draft, &resident.language_grounding,
+                    &draft,
+                    &resident.language_grounding,
                 );
                 Ok(CapturedLivePreparation {
                     handle,
@@ -982,8 +983,11 @@ impl GpuLiveBrainRuntime {
                     if gpu_tick.frame_digest != prepared.frame.frame_digest() {
                         return Err(ScaffoldContractError::InvalidDecisionEvidence.into());
                     }
-                    uploads.push((prepared.frame.organism_id(), gpu_tick.frame_digest,
-                        prepared.memory_upload.cognitive_records().to_vec()));
+                    uploads.push((
+                        prepared.frame.organism_id(),
+                        gpu_tick.frame_digest,
+                        prepared.memory_upload.cognitive_records().to_vec(),
+                    ));
                 }
             }
             // These inputs were accepted by the authoritative GPU dispatch.
@@ -1014,8 +1018,16 @@ impl GpuLiveBrainRuntime {
                     message: format!("selected action processing failed: {error}"),
                 })?;
             #[cfg(feature = "foundation-training")]
-            for (frame, memory_upload, memory_sources, before, after_inference, behavior, work, throttle) in
-                training_rows
+            for (
+                frame,
+                memory_upload,
+                memory_sources,
+                before,
+                after_inference,
+                behavior,
+                work,
+                throttle,
+            ) in training_rows
             {
                 let patch = self
                     .last_sealed_patches

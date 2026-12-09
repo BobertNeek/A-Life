@@ -1186,7 +1186,10 @@ fn legacy_serial_reference(job: &CpuPreparationJob<'_>) -> CpuPreparationOutcome
         let cognitive_context =
             cognitive_context_with_projection(cognitive_context, cognitive_projection)?;
         preparation_stage = "routed finalization";
-        let prepared_recall = routed_recall.with_cognitive_context(cognitive_context)?;
+        let mut prepared_recall = routed_recall.with_cognitive_context(cognitive_context)?;
+        memory
+            .bank()
+            .populate_blockage_support(&mut prepared_recall)?;
         let (frame, memory_recall) = prepared_recall.finalize(routed_draft)?;
         memory_recall.validate_for_frame(&frame)?;
         preparation_stage = "GPU memory upload";

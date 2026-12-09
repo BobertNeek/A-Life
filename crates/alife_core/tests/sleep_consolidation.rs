@@ -595,8 +595,12 @@ fn biologically_due_sleep_commits_replayed_memory_prediction_and_concept_state()
         MemoryBankConfig::new(1, 16, 1, 0.01, Confidence::new(0.05).unwrap()).unwrap(),
     )
     .unwrap();
-    stale_memory.insert_record(memory_record(1, 1, 0.1)).unwrap();
-    stale_memory.insert_record(memory_record(2, 2, 0.2)).unwrap();
+    stale_memory
+        .insert_record(memory_record(1, 1, 0.1))
+        .unwrap();
+    stale_memory
+        .insert_record(memory_record(2, 2, 0.2))
+        .unwrap();
     assert_eq!(
         stale_memory
             .memory_id_for_sleep_sequence(

@@ -2145,12 +2145,7 @@ impl TrainerGpuState {
                     &shader,
                     "backward_recurrent_sources",
                 ),
-                backward_kv_reads: pipeline(
-                    device,
-                    &pipeline_layout,
-                    &shader,
-                    "backward_kv_reads",
-                ),
+                backward_kv_reads: pipeline(device, &pipeline_layout, &shader, "backward_kv_reads"),
                 backward_kv_tick: pipeline(
                     device,
                     &pipeline_layout,

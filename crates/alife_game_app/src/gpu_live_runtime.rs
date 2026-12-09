@@ -40,6 +40,8 @@ mod newborn_admission_tests;
 mod nociception_food_tests;
 #[cfg(test)]
 mod persistence_response_comparison;
+#[cfg(feature = "hot-weight-workbench")]
+mod qualia_growth;
 #[cfg(all(test, feature = "gpu-tests"))]
 mod recovery_sleep_tests;
 #[cfg(test)]
@@ -50,8 +52,6 @@ pub(crate) mod semantic_prior;
 mod sleep_atomicity_tests;
 #[cfg(test)]
 mod sleeping_body_contact_tests;
-#[cfg(feature = "hot-weight-workbench")]
-mod qualia_growth;
 mod staged_tick;
 #[cfg(feature = "hot-weight-workbench")]
 pub(crate) mod workbench;
@@ -2578,9 +2578,12 @@ impl GpuSleepConsolidationDriver for AuthoritativeGpuSleepDriver<'_> {
             if let Some(armed) = self.fail_stop_armed.as_deref_mut() {
                 *armed = true;
             }
-            self.backend.apply_v11_sleep_structural_phase_with_reserve_scope(
-                self.handle, &evidence, context.reserve_structural_edits,
-            )?;
+            self.backend
+                .apply_v11_sleep_structural_phase_with_reserve_scope(
+                    self.handle,
+                    &evidence,
+                    context.reserve_structural_edits,
+                )?;
         }
         if let Some(last_sleep_work) = self.last_sleep_work.as_mut() {
             **last_sleep_work = Some(receipt.clone());
@@ -3002,6 +3005,7 @@ pub struct GpuLivePerformanceMetrics {
     pub checkpoint_snapshot_map_receive_wait_ns: u64,
 }
 
+#[cfg_attr(not(feature = "bevy-app"), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct ExactCheckpointPerformanceState {
     pub transaction_id: Option<u64>,
@@ -3806,7 +3810,13 @@ pub struct GpuLiveBrainRuntime {
     candidate_forecasts_enabled: bool,
     candidate_lookahead_enabled: bool,
     #[cfg(feature = "hot-weight-workbench")]
-    qualia_candidate_uploads: Option<Vec<(OrganismId, alife_core::PerceptionFrameDigest, Vec<alife_gpu_backend::GpuCognitiveProjectionRecord>)>>,
+    qualia_candidate_uploads: Option<
+        Vec<(
+            OrganismId,
+            alife_core::PerceptionFrameDigest,
+            Vec<alife_gpu_backend::GpuCognitiveProjectionRecord>,
+        )>,
+    >,
     #[cfg(feature = "foundation-training")]
     recent_foundation_activity: BTreeMap<u64, Vec<FoundationActivityEvidence>>,
     #[cfg(feature = "foundation-training")]
@@ -4709,11 +4719,18 @@ fn seal_prepared_selection_core(
         &prediction_update.error,
         prediction_update.prediction.category_coverage,
     )?;
-    let continuation_work = cognitive_context.cognitive_projection.as_ref()
-        .map_or(0, |projection| projection.candidates.iter()
-            .filter_map(|candidate| candidate.continuation.as_ref())
-            .map(|next| next.prediction.predicted_successor.len() as u64)
-            .sum::<u64>());
+    let continuation_work =
+        cognitive_context
+            .cognitive_projection
+            .as_ref()
+            .map_or(0, |projection| {
+                projection
+                    .candidates
+                    .iter()
+                    .filter_map(|candidate| candidate.continuation.as_ref())
+                    .map(|next| next.prediction.predicted_successor.len() as u64)
+                    .sum::<u64>()
+            });
     let cognitive_work = cognitive_work_receipt(
         &cognitive_context,
         &memory,
@@ -6301,7 +6318,12 @@ impl GpuLiveBrainRuntime {
         options.audited_cognition = true;
         options.preserve_disabled_prior_resume = true;
         Self::restore_loaded_save_with_options(
-            backend, manifest, loaded, seed, BrainScaleTier::Standard2048, options,
+            backend,
+            manifest,
+            loaded,
+            seed,
+            BrainScaleTier::Standard2048,
+            options,
         )
     }
 
@@ -7136,7 +7158,12 @@ impl GpuLiveBrainRuntime {
             self.brain_class,
             self.sensor_profile,
             child_organism_id,
-        ).map_err(|error| invalid_receipt(format!("managed newborn neural dependency cannot be admitted: {error}")))?;
+        )
+        .map_err(|error| {
+            invalid_receipt(format!(
+                "managed newborn neural dependency cannot be admitted: {error}"
+            ))
+        })?;
 
         self.world = candidate_world;
         self.reconcile_population()?;
@@ -8654,10 +8681,17 @@ impl GpuLiveBrainRuntime {
 
     #[cfg(feature = "hot-weight-workbench")]
     pub(crate) fn qualia_candidate_upload(
-        &self, organism: OrganismId, frame: alife_core::PerceptionFrameDigest,
+        &self,
+        organism: OrganismId,
+        frame: alife_core::PerceptionFrameDigest,
     ) -> &[alife_gpu_backend::GpuCognitiveProjectionRecord] {
-        self.qualia_candidate_uploads.as_ref()
-            .and_then(|uploads| uploads.iter().find(|(id, digest, _)| *id == organism && *digest == frame))
+        self.qualia_candidate_uploads
+            .as_ref()
+            .and_then(|uploads| {
+                uploads
+                    .iter()
+                    .find(|(id, digest, _)| *id == organism && *digest == frame)
+            })
             .map_or(&[], |(_, _, rows)| rows.as_slice())
     }
 
@@ -8676,26 +8710,44 @@ impl GpuLiveBrainRuntime {
     }
 
     #[cfg(feature = "hot-weight-workbench")]
-    pub(crate) fn observed_alias_similarity(&self, frame: &PerceptionFrame) -> Vec<(alife_core::TrackedObjectId, f32)> {
-        let Some(resident) = self.residents.get(&frame.organism_id().raw()) else { return Vec::new(); };
+    pub(crate) fn observed_alias_similarity(
+        &self,
+        frame: &PerceptionFrame,
+    ) -> Vec<(alife_core::TrackedObjectId, f32)> {
+        let Some(resident) = self.residents.get(&frame.organism_id().raw()) else {
+            return Vec::new();
+        };
         let words = &frame.sensory().language_context;
-        frame.grounded_object_slots().iter().filter_map(|slot| {
-            let confidence = resident.language_grounding.alias_material_match(words, slot, frame.tick());
-            (confidence > 0.0).then_some((slot.tracked_object_id, confidence))
-        }).collect()
+        frame
+            .grounded_object_slots()
+            .iter()
+            .filter_map(|slot| {
+                let confidence =
+                    resident
+                        .language_grounding
+                        .alias_material_match(words, slot, frame.tick());
+                (confidence > 0.0).then_some((slot.tracked_object_id, confidence))
+            })
+            .collect()
     }
 
     #[cfg(feature = "hot-weight-workbench")]
     pub(crate) fn qualia_compact_development_prior(
-        &self, organism: OrganismId,
+        &self,
+        organism: OrganismId,
     ) -> Result<Option<alife_core::CompactDevelopmentPriorV1>, ScaffoldContractError> {
-        alife_core::CompactDevelopmentPriorV1::derive(organism,
-            self.restored_replay_patches.iter().chain(self.last_sealed_patches.iter()))
+        alife_core::CompactDevelopmentPriorV1::derive(
+            organism,
+            self.restored_replay_patches
+                .iter()
+                .chain(self.last_sealed_patches.iter()),
+        )
     }
 
     #[cfg(feature = "hot-weight-workbench")]
     pub(crate) fn qualia_private_inventory(
-        &mut self, organism: OrganismId,
+        &mut self,
+        organism: OrganismId,
     ) -> Result<serde_json::Value, ScaffoldContractError> {
         let handle = self.evidence_handle(organism)?;
         let tick = self.world.tick();
@@ -8703,9 +8755,18 @@ impl GpuLiveBrainRuntime {
         let digest = snapshot.canonical_digest();
         let parts = snapshot.into_parts();
         let key = organism.raw();
-        let resident = self.residents.get(&key).ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
-        let memory = self.memories.get(&key).ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
-        let topology = self.topologies.get(&key).ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
+        let resident = self
+            .residents
+            .get(&key)
+            .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
+        let memory = self
+            .memories
+            .get(&key)
+            .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
+        let topology = self
+            .topologies
+            .get(&key)
+            .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
         Ok(serde_json::json!({
             "organism":organism,"tick":tick,"snapshot_digest":digest,"next_sequence":resident.next_sequence,
             "memory_entries":memory.bank().len(),"concepts":topology.map().concepts().len(),
@@ -8720,7 +8781,10 @@ impl GpuLiveBrainRuntime {
     }
 
     #[cfg(feature = "hot-weight-workbench")]
-    pub(crate) fn observe_sleep_structure(&self, organism: OrganismId) -> Option<serde_json::Value> {
+    pub(crate) fn observe_sleep_structure(
+        &self,
+        organism: OrganismId,
+    ) -> Option<serde_json::Value> {
         let resident = self.residents.get(&organism.raw())?;
         let handle = self.evidence_handle(organism).ok()?;
         let work = self.backend.v11_work(handle).ok()?;
@@ -8740,7 +8804,10 @@ impl GpuLiveBrainRuntime {
     ) -> Result<serde_json::Value, ScaffoldContractError> {
         let handle = self.evidence_handle(organism)?;
         let topology = self.backend.checkpoint_live_topology(handle)?;
-        let resident = self.residents.get(&organism.raw()).ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
+        let resident = self
+            .residents
+            .get(&organism.raw())
+            .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
         // Work counters legitimately change on an awake tick. Publish the
         // validated device digest and the connectivity they describe.
         Ok(serde_json::json!({
@@ -8870,6 +8937,7 @@ impl GpuLiveBrainRuntime {
         self.performance_metrics
     }
 
+    #[cfg_attr(not(feature = "bevy-app"), allow(dead_code))]
     pub(crate) fn exact_checkpoint_performance_state(&self) -> ExactCheckpointPerformanceState {
         let identity = self.exact_checkpoint_coordinator.active_identity();
         let stage = match self.exact_checkpoint_coordinator.stage() {
@@ -9584,7 +9652,10 @@ impl GpuLiveBrainRuntime {
                     selection.patch.outcome().outcome_tick,
                 )
             })
-            .and_then(|()| self.backend.apply_sealed_outcome_batch(&learning_batch));
+            .and_then(|()| {
+                self.backend
+                    .apply_sealed_outcome_batch_runtime(&learning_batch)
+            });
         self.performance_metrics.learning_batches =
             self.performance_metrics.learning_batches.saturating_add(1);
         self.performance_metrics.learning_rows = self

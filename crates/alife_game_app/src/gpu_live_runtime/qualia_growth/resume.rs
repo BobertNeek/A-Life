@@ -11,8 +11,8 @@ use alife_world::{
 
 use super::*;
 use crate::gpu_live_runtime::{
-    GpuSleepScheduler, gpu_sleep_state_label, replay_patches_for_checkpoint,
-    synchronize_resident_from_record,
+    gpu_sleep_state_label, replay_patches_for_checkpoint, synchronize_resident_from_record,
+    GpuSleepScheduler,
 };
 use alife_runtime::canonical_preparation::sleep_consolidation_config_for;
 

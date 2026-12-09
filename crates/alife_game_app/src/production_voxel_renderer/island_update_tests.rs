@@ -618,7 +618,8 @@ fn tight_shadow_bounds_shrink_flat_meadow_depth_and_cover_mountain_relief() {
         meadow_span < 120.0,
         "expected tightened meadow shadow depth span <120m (was ~240m), got {meadow_span}"
     );
-    let focus_depth = (nursery_focus - nursery_cam.translation).dot(nursery_cam.rotation * Vec3::NEG_Z);
+    let focus_depth =
+        (nursery_focus - nursery_cam.translation).dot(nursery_cam.rotation * Vec3::NEG_Z);
     assert!(near < focus_depth && far > focus_depth);
 
     // On a steep mountain peak, the relief box widens automatically so terrain is not clipped.

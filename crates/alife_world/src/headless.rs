@@ -3926,11 +3926,15 @@ impl HeadlessWorld {
         if candidate.source_tick() != self.tick {
             return Err(ScaffoldContractError::InvalidDecisionEvidence);
         }
-        let mut record = self.organism_registry.get(organism)
-            .filter(|resident| resident.lifecycle().is_alive()).cloned()
+        let mut record = self
+            .organism_registry
+            .get(organism)
+            .filter(|resident| resident.lifecycle().is_alive())
+            .cloned()
             .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
         record.replace_embodiment_state(candidate)?;
-        self.organism_registry.replace_existing_exact(record)
+        self.organism_registry
+            .replace_existing_exact(record)
             .map_err(|_| ScaffoldContractError::BrainOwnershipMismatch)
     }
 
@@ -3948,7 +3952,10 @@ impl HeadlessWorld {
             .filter(|record| record.birth_tick() == self.tick)
             .ok_or(ScaffoldContractError::InvalidId)?
             .world_entity_id();
-        let body = self.objects.get_mut(&id.raw()).ok_or(ScaffoldContractError::InvalidId)?;
+        let body = self
+            .objects
+            .get_mut(&id.raw())
+            .ok_or(ScaffoldContractError::InvalidId)?;
         let delta = subtract(toward, body.position);
         if delta.x == 0.0 && delta.z == 0.0 {
             return Err(ScaffoldContractError::ScalarOutOfRange);
@@ -4702,9 +4709,10 @@ impl HeadlessWorld {
             validate_persisted_object(&object)?;
             if let Some(panel) = object.inspection_panel {
                 panel.validate(object.kind, object.grounded_physical.material)?;
-                if panel.reveal.is_some_and(|r| {
-                    r.tick > state.tick || r.actor.raw() >= state.next_organism_id
-                }) {
+                if panel
+                    .reveal
+                    .is_some_and(|r| r.tick > state.tick || r.actor.raw() >= state.next_organism_id)
+                {
                     return Err(ScaffoldContractError::InvalidId);
                 }
             }
@@ -5289,15 +5297,17 @@ impl HeadlessWorld {
                 let hearing_gain =
                     embodiment.map_or(1.0, |body| body.sensor_gain(SensorCapability::Hearing));
                 let heard = if hearing_gain > 0.0 {
-                    self.speech.heard_tokens(organism_id, body.pose.translation, tick)?
+                    self.speech
+                        .heard_tokens(organism_id, body.pose.translation, tick)?
                 } else {
                     Vec::new()
                 };
                 let mut language_context = LanguageContextSnapshot::default();
                 for (index, mut token) in heard.into_iter().take(MAX_HEARD_TOKENS).enumerate() {
                     if terrain_vision {
-                        token.confidence =
-                            Confidence::new((token.confidence.raw() * hearing_gain).clamp(0.0, 1.0))?;
+                        token.confidence = Confidence::new(
+                            (token.confidence.raw() * hearing_gain).clamp(0.0, 1.0),
+                        )?;
                     }
                     token.confidence = Confidence::new(
                         (token.confidence.raw()
@@ -5314,7 +5324,10 @@ impl HeadlessWorld {
                 if language_context.heard_tokens.iter().any(Option::is_some) {
                     language_context.word_confidence = Confidence::new(0.8)?;
                 }
-                alife_core::ScopedDialogueAcousticV1::apply(&language_context, &mut sensory.channels);
+                alife_core::ScopedDialogueAcousticV1::apply(
+                    &language_context,
+                    &mut sensory.channels,
+                );
                 sensory.language_context = language_context;
                 sensory.validate_contract()?;
                 let draft = if maze_heading2346 {
@@ -6783,12 +6796,20 @@ impl HeadlessWorld {
             return Ok(result);
         }
         let utterance_id = UtteranceId::new(self.next_utterance_id)?;
-        let addressee = command.target_entity.and_then(|entity| {
-            self.organism_registry.get_by_world_entity_id(entity)
-                .filter(|resident| resident.lifecycle().is_alive() && resident.organism_id() != command.organism_id)
-                .map(WorldOrganismRecord::organism_id)
-        }).or_else(|| self.directed_speech_receiver(command.organism_id, payload.speech_act));
-        let utterance = self.emit_creature_utterance(utterance_id, command.organism_id, addressee, payload)?;
+        let addressee = command
+            .target_entity
+            .and_then(|entity| {
+                self.organism_registry
+                    .get_by_world_entity_id(entity)
+                    .filter(|resident| {
+                        resident.lifecycle().is_alive()
+                            && resident.organism_id() != command.organism_id
+                    })
+                    .map(WorldOrganismRecord::organism_id)
+            })
+            .or_else(|| self.directed_speech_receiver(command.organism_id, payload.speech_act));
+        let utterance =
+            self.emit_creature_utterance(utterance_id, command.organism_id, addressee, payload)?;
         self.last_creature_utterance_ticks
             .insert(command.organism_id.raw(), self.tick);
         let mut result = self.finish_action(
@@ -6805,8 +6826,18 @@ impl HeadlessWorld {
         Ok(result)
     }
 
-    fn directed_speech_receiver(&self, speaker: OrganismId, act: SpeechActKind) -> Option<OrganismId> {
-        if !matches!(act, SpeechActKind::Request | SpeechActKind::Respond | SpeechActKind::Acknowledge | SpeechActKind::Refuse) {
+    fn directed_speech_receiver(
+        &self,
+        speaker: OrganismId,
+        act: SpeechActKind,
+    ) -> Option<OrganismId> {
+        if !matches!(
+            act,
+            SpeechActKind::Request
+                | SpeechActKind::Respond
+                | SpeechActKind::Acknowledge
+                | SpeechActKind::Refuse
+        ) {
             return None;
         }
         let source = self.agent_for(speaker).ok()?;
@@ -6819,10 +6850,11 @@ impl HeadlessWorld {
             let delta = subtract(listener.position, source.position);
             let horizontal = delta.x.hypot(delta.z);
             let facing = delta.x * yaw.cos() + delta.z * yaw.sin();
-            (horizontal > 0.0 && facing >= 0.92 * horizontal
+            (horizontal > 0.0
+                && facing >= 0.92 * horizontal
                 && horizontal.hypot(delta.y) <= crate::DEFAULT_SPEECH_HEARING_RADIUS
                 && self.solid_segment_clear(source.position, listener.position))
-                .then(|| candidate.organism_id())
+            .then(|| candidate.organism_id())
         });
         let receiver = listeners.next()?;
         listeners.next().is_none().then_some(receiver)
@@ -8181,7 +8213,10 @@ impl HeadlessWorld {
             && end.validate().is_ok()
             && self.first_motion_blocker(start, end).is_none()
             && self.terrain.as_ref().is_none_or(|terrain| {
-                terrain.surface().resolve_move_with(start, end, terrain.limits()) == Some(end)
+                terrain
+                    .surface()
+                    .resolve_move_with(start, end, terrain.limits())
+                    == Some(end)
             })
     }
 
@@ -8589,7 +8624,11 @@ fn write_world_object_signature(
     if let Some(panel) = object.inspection_panel {
         panel.validate(object.kind, physical.material)?;
         digest.write_bytes(b"covered-inspection-panel-v1");
-        for value in panel.covered_material.into_iter().chain(panel.inner_material) {
+        for value in panel
+            .covered_material
+            .into_iter()
+            .chain(panel.inner_material)
+        {
             write_f32_bits(digest, value);
         }
         if let Some(reveal) = panel.reveal {

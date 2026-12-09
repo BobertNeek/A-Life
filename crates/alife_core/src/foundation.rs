@@ -923,7 +923,10 @@ impl FoundationWeightAsset {
             && b.address_map_digest == a.address_map_digest
             && b.training_stage == a.training_stage
             && self.weights.len() == other.weights.len()
-            && self.weights.iter().zip(&other.weights)
+            && self
+                .weights
+                .iter()
+                .zip(&other.weights)
                 .all(|(a, b)| a.to_bits() == b.to_bits())
     }
 

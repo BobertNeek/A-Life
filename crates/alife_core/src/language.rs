@@ -8,8 +8,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::blake3_digest::{domain_hasher, Blake3Write};
 use crate::{
     ActionId, ActionKind, Blake3Digest, CandidateObservationRef, Confidence, ExperiencePatch,
-    ExperienceSequenceId, GroundedObjectSlotV1, LanguageContextSnapshot, OrganismId, PerceptionFrameDigest, ScaffoldContractError,
-    TrackedObjectId, Validate, Vec3f, WorldEntityId,
+    ExperienceSequenceId, GroundedObjectSlotV1, LanguageContextSnapshot, OrganismId,
+    PerceptionFrameDigest, ScaffoldContractError, TrackedObjectId, Validate, Vec3f, WorldEntityId,
 };
 
 const CODEBOOK_DOMAIN: &[u8] = b"alife.language-codebook.v1";
@@ -361,7 +361,8 @@ pub struct UtteranceGroundingReceiptV2 {
 }
 
 fn material_signature(slot: &GroundedObjectSlotV1) -> [u8; 3] {
-    slot.material.map(|component| (component.clamp(0.0, 1.0) * 255.0).round() as u8)
+    slot.material
+        .map(|component| (component.clamp(0.0, 1.0) * 255.0).round() as u8)
 }
 
 impl UtteranceGroundingReceiptV2 {
@@ -437,7 +438,9 @@ impl UtteranceGroundingReceiptV2 {
             exposure_tick: patch.pre_action().tick,
             outcome_tick: patch.outcome().outcome_tick,
             frame_digest: neural.frame_digest,
-            alias_material: (129..=192).contains(&token.raw()).then(|| material_signature(slot)),
+            alias_material: (129..=192)
+                .contains(&token.raw())
+                .then(|| material_signature(slot)),
         };
         receipt.validate_contract()?;
         Ok(receipt)
@@ -511,16 +514,29 @@ impl LanguageGroundingLedger {
         tick: crate::Tick,
     ) -> f32 {
         let observed = material_signature(slot);
-        context.heard_tokens.iter().flatten().filter_map(|word| {
-            if !(129..=192).contains(&word.token_id) { return None; }
-            let known = self.utterance_receipts_v2.iter().rev().find(|receipt| {
-                u32::from(receipt.token.raw()) == word.token_id && receipt.utterance_id != word.utterance_id
-                    && receipt.outcome_tick < tick && receipt.alias_material.is_some()
-            })?;
-            let wanted = known.alias_material?;
-            let delta: u16 = wanted.iter().zip(observed).map(|(a, b)| u16::from(a.abs_diff(b))).sum();
-            Some((1.0 - f32::from(delta) / 96.0).max(0.0) * word.confidence.raw())
-        }).fold(0.0, f32::max)
+        context
+            .heard_tokens
+            .iter()
+            .flatten()
+            .filter_map(|word| {
+                if !(129..=192).contains(&word.token_id) {
+                    return None;
+                }
+                let known = self.utterance_receipts_v2.iter().rev().find(|receipt| {
+                    u32::from(receipt.token.raw()) == word.token_id
+                        && receipt.utterance_id != word.utterance_id
+                        && receipt.outcome_tick < tick
+                        && receipt.alias_material.is_some()
+                })?;
+                let wanted = known.alias_material?;
+                let delta: u16 = wanted
+                    .iter()
+                    .zip(observed)
+                    .map(|(a, b)| u16::from(a.abs_diff(b)))
+                    .sum();
+                Some((1.0 - f32::from(delta) / 96.0).max(0.0) * word.confidence.raw())
+            })
+            .fold(0.0, f32::max)
     }
 
     pub fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
@@ -625,7 +641,10 @@ impl LanguageGroundingLedger {
                 .filter(|heard| (129..=192).contains(&heard.token_id))
                 .find_map(|heard| {
                     UtteranceGroundingReceiptV2::try_from_sealed(
-                        patch, heard.utterance_id, heard.sequence_position, target,
+                        patch,
+                        heard.utterance_id,
+                        heard.sequence_position,
+                        target,
                     )
                     .ok()
                 });

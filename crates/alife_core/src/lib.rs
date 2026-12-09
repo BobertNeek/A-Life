@@ -145,6 +145,10 @@ pub use cognitive_work::{
     CognitiveWorkReceipt, COGNITIVE_WORK_POLICY_VERSION, COGNITIVE_WORK_SCHEMA_VERSION,
     MAX_COGNITIVE_WORK_COUNTER,
 };
+pub use creature_english_table::{
+    compute_semantic_role_summary_32, CREATURE_ENGLISH_ROLE_MASKS,
+    CREATURE_ENGLISH_SEMANTIC_FEATURES, CREATURE_ENGLISH_VOCABULARY_V2,
+};
 pub use dendritic::{
     apply_dendritic_conjunctions, apply_dendritic_conjunctions_with_policy, DendriticBranch,
     DendriticBranchSet, DendriticInputRef, DendriticWorkReceipt, VNextNeuralConfig,
@@ -217,10 +221,6 @@ pub use ids::{
     validate_optional_target, ActionId, BrainClassId, ConceptCellId, CreatureId,
     ExperienceSequenceId, GaussianClusterId, GenomeId, LineageId, LobeIndex, MemoryId, NeuronIndex,
     OrganismId, TrackedObjectId, WorldEntityId,
-};
-pub use creature_english_table::{
-    compute_semantic_role_summary_32, CREATURE_ENGLISH_ROLE_MASKS,
-    CREATURE_ENGLISH_SEMANTIC_FEATURES, CREATURE_ENGLISH_VOCABULARY_V2,
 };
 pub use language::{
     creature_english_vocabulary_bindings, LanguageCodebookId, LanguageCodebookV1,

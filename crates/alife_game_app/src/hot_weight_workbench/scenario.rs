@@ -17,6 +17,7 @@ pub struct RoomScenarioSpec {
     pub assertions: Vec<ScenarioAssertion>,
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ScenarioSetup {
@@ -1529,7 +1530,7 @@ impl RoomRun {
                     action_id: c.action_id.raw(),
                     entity: c.target.entity.map(|e| DecimalU64(e.raw())),
                     family: c.family.raw(),
-                    features: c.features.clone(),
+                    features: c.features,
                 })
                 .collect()
         });
@@ -1652,13 +1653,16 @@ impl RoomRun {
         });
         let alive = self.room.alive();
         let final_tick = self.room.world.tick().raw();
-        let final_homeostasis = self.record_homeostasis.then(|| {
-            self.room
-                .world
-                .organism_registry()
-                .get(self.room.actor)
-                .map(|record| record.biochemistry().homeostasis)
-        }).flatten();
+        let final_homeostasis = self
+            .record_homeostasis
+            .then(|| {
+                self.room
+                    .world
+                    .organism_registry()
+                    .get(self.room.actor)
+                    .map(|record| record.biochemistry().homeostasis)
+            })
+            .flatten();
         Ok(RoomEvaluationOutcome {
             interval_observations: self.interval_observations,
             room_id: self.id,

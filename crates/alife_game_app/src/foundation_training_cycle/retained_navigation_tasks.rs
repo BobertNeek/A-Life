@@ -593,10 +593,14 @@ pub(crate) fn configure(
             [4.24, -2.16],
             [5.76, -2.16],
             target_local,
-        ].into_iter().map(|[x, z]| position(origin, yaw, x, sign * z))
-            .collect::<Vec<_>>();
-        let verified_segments = route.windows(2)
-            .filter(|p| staged.route_segment_is_clear(p[0], p[1])).count();
+        ]
+        .into_iter()
+        .map(|[x, z]| position(origin, yaw, x, sign * z))
+        .collect::<Vec<_>>();
+        let verified_segments = route
+            .windows(2)
+            .filter(|p| staged.route_segment_is_clear(p[0], p[1]))
+            .count();
         Some(RouteWitness {
             length_m: route.windows(2).map(|p| distance(p[0], p[1])).sum(),
             lane_centres: route,

@@ -7,9 +7,9 @@ use std::{
 };
 
 use alife_core::{
-    BRAIN_ATP_Q16_MAX, BrainCapacityClass, BrainDispatchIdentity, BrainPhenotype, BrainWorkReceipt,
-    GpuPressureSample, GpuPressureSampleInput, NeuralThrottleDecision, OrganismId,
-    PhenotypeGrowthMigration, ScaffoldContractError,
+    BrainCapacityClass, BrainDispatchIdentity, BrainPhenotype, BrainWorkReceipt, GpuPressureSample,
+    GpuPressureSampleInput, NeuralThrottleDecision, OrganismId, PhenotypeGrowthMigration,
+    ScaffoldContractError, BRAIN_ATP_Q16_MAX,
 };
 use alife_gpu_backend::{
     GpuActivityRestoreInput, GpuActivityRuntimeSnapshot, GpuBrainCheckpointParts,
@@ -17,7 +17,7 @@ use alife_gpu_backend::{
     GpuPortableActivityRestoreRecord, GpuRuntimeProfile, GpuV11Checkpoint,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 use super::{GameAppShellError, GpuLiveBrainRuntime, ResidentNeuralReceptors};
 
