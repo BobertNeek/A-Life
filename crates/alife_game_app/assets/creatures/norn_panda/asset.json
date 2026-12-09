@@ -1,0 +1,118 @@
+{
+  "name": "Norn Panda",
+  "source": "User-supplied Norn Panda character reference package",
+  "files": {
+    "norn_panda.glb": {
+      "sha256": "938be0218f3dc425653efd38be7a28a52dd6b507a6c85cd58f84c30b4f3ec8f1",
+      "bytes": 21085396
+    },
+    "norn_panda.blend": {
+      "sha256": "73b0cfe86a13fc7c772c1168637903940d5347d4806578358b0c600b21f69776",
+      "bytes": 30141927
+    }
+  },
+  "body_triangles_including_whiskers": 33364,
+  "fur_card_triangles": 7500,
+  "skin_joints": 103,
+  "fur_chains": 10,
+  "joints_per_fur_chain": 4,
+  "maximum_influences": 4,
+  "mask_cutoff": 0.5,
+  "frames_per_second": 24,
+  "pose_assets": 42,
+  "performance_actions": 80,
+  "actions": {
+    "Idle": [
+      "Easy breathing",
+      "Look around",
+      "Listen",
+      "Stand alert",
+      "Sit idle",
+      "Sleep curled"
+    ],
+    "Travel": [
+      "Walk",
+      "Run",
+      "Walk forward",
+      "Run forward",
+      "Walk backwards",
+      "Sneak",
+      "Sidestep left",
+      "Sidestep right",
+      "Carry walk",
+      "Climb up",
+      "Climb down",
+      "Swim freestyle",
+      "Swim breaststroke",
+      "Tread water"
+    ],
+    "Movement": [
+      "Jump up",
+      "Jump forward",
+      "Hop",
+      "Land",
+      "Sit down",
+      "Stand up",
+      "Lie down",
+      "Wake up",
+      "Turn left",
+      "Turn right",
+      "Full-body stretch",
+      "Crouch",
+      "Rise from crouch"
+    ],
+    "Interaction": [
+      "Reach forward left",
+      "Reach forward right",
+      "Reach overhead",
+      "Reach low",
+      "Grab left",
+      "Grab right",
+      "Pick up with both paws",
+      "Lift overhead",
+      "Carry hold",
+      "Put down",
+      "Release left",
+      "Release right",
+      "Eat and chew",
+      "Drink",
+      "Push",
+      "Pull",
+      "Throw underhand",
+      "Dig",
+      "Sniff",
+      "Groom face"
+    ],
+    "Gesture": [
+      "Wave left",
+      "Wave right",
+      "Point",
+      "Beckon",
+      "Nod yes",
+      "Shake no",
+      "Bow",
+      "Celebrate",
+      "Listen closely",
+      "Shrug"
+    ],
+    "Emotion": [
+      "Joy",
+      "Contentment",
+      "Affection",
+      "Pride",
+      "Playfulness",
+      "Curiosity",
+      "Alertness",
+      "Surprise",
+      "Fear",
+      "Sadness",
+      "Anger",
+      "Disgust",
+      "Confusion",
+      "Shyness",
+      "Fatigue",
+      "Frustration",
+      "Excitement"
+    ]
+  }
+}

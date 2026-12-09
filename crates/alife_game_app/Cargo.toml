@@ -59,6 +59,10 @@ required-features = ["hot-weight-workbench"]
 name = "inspect_saved_policy"
 required-features = ["foundation-training"]
 
+[[example]]
+name = "norn_panda"
+required-features = ["bevy-app"]
+
 [dependencies]
 alife_storage.workspace = true
 accesskit = { version = "=0.21.1", optional = true }
@@ -74,6 +78,7 @@ blake3.workspace = true
 bincode.workspace = true
 bytemuck = { workspace = true, optional = true }
 bevy = { workspace = true, optional = true }
+norn_fur = { path = "../norn_fur", optional = true }
 bevy_anti_alias = { version = "=0.18.1", default-features = false, optional = true }
 bevy_hanabi = { version = "=0.18.0", default-features = false, optional = true }
 image = { version = "0.25.10", default-features = false, features = ["png"] }
@@ -98,6 +103,7 @@ default = []
 # Explicit engineering/review launch; not implied by production-voxel-frontend.
 qualia-village-review = ["alife_world/qualia-village-review"]
 bevy-app = [
+    "dep:norn_fur",
     "dep:accesskit",
     "dep:bevy",
     "bevy/default_app",
