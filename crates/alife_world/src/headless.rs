@@ -1473,6 +1473,13 @@ mod island_dressing;
 mod island_life;
 pub use island_dressing::{
     IslandCare, IslandDressingState, IslandEgg, Wildlife, WildlifeKind, WildlifeMode,
+    ISLAND_DEW_BOWL_CHEMICAL_WET, ISLAND_DEW_BOWL_COLOR, ISLAND_DEW_BOWL_MATERIAL,
+    ISLAND_DEW_BOWL_SHAPE, ISLAND_DEW_BOWL_TEMPERATURE, ISLAND_EMBERSTONE_CHEMICAL,
+    ISLAND_EMBERSTONE_COLOR, ISLAND_EMBERSTONE_MATERIAL, ISLAND_EMBERSTONE_SHAPE,
+    ISLAND_EMBERSTONE_TEMPERATURE, ISLAND_HEARTH_CHEMICAL, ISLAND_HEARTH_COLOR,
+    ISLAND_HEARTH_MATERIAL, ISLAND_HEARTH_SHAPE, ISLAND_HEARTH_TEMPERATURE, ISLAND_LANTERN_COLOR,
+    ISLAND_LANTERN_MATERIAL, ISLAND_LANTERN_SHAPE, ISLAND_LANTERN_TEMPERATURE, ISLAND_NEST_COLOR,
+    ISLAND_NEST_MATERIAL, ISLAND_NEST_SHAPE, ISLAND_NEST_TEMPERATURE,
 };
 pub use island_life::{
     island_shelter_at, FoodStage, IslandFood, IslandLife, IslandShelter, IslandVitals,
@@ -2471,13 +2478,21 @@ impl HeadlessWorld {
                     // Match voluntary intervals: sample both endpoints and dose
                     // at most once, without erasing a contact just left behind.
                     let final_position = candidate.objects[&entity.raw()].position;
-                    let body_event =
-                        candidate.island_body_interval(organism_id, final_position, body_event);
+                    let island = candidate.island_body_interval_with_sync(
+                        organism_id,
+                        final_position,
+                        body_event,
+                    );
                     let thermal = candidate
                         .thermal_contact_severity_at(entity, position)
                         .max(candidate.thermal_contact_severity_at(entity, final_position));
-                    let (body_event, relief) =
-                        candidate.thermal_interval_event(body_event, thermal);
+                    let (body_event, mut relief) =
+                        candidate.thermal_interval_event(island.body_event, thermal);
+                    if !relief.suppress_sleep_thermal_relief && island.thermal_passive_relief > 0.0
+                    {
+                        relief.passive_relief =
+                            (relief.passive_relief + island.thermal_passive_relief).min(1.0);
+                    }
                     if let (Some(responses), Some(mut response)) =
                         (contact_responses.as_deref_mut(), contact_response)
                     {
@@ -2497,6 +2512,7 @@ impl HeadlessWorld {
                         body_event,
                         None,
                         relief,
+                        island.hydration_stress_sync,
                     )?;
                     let care_biology_after = *candidate
                         .organism_registry
@@ -5255,15 +5271,19 @@ impl HeadlessWorld {
             // entity or terrain AABB. Height-field reach uses the same existing
             // contract as physical actions below.
             // The contacted object itself must not occlude its own surface.
-            if distance(observer.position, object.position)
-                <= object.radius.max(HEADLESS_CONTACT_RADIUS)
-                && self.tactile_segment_clear_from(
-                    observer.position,
-                    object.position,
-                    Some(object.id),
-                    obstacles.iter().copied(),
-                )
-            {
+            let object_distance = distance(observer.position, object.position);
+            let mut segment_clear = None;
+            let mut is_clear = || {
+                *segment_clear.get_or_insert_with(|| {
+                    self.tactile_segment_clear_from(
+                        observer.position,
+                        object.position,
+                        Some(object.id),
+                        obstacles.iter().copied(),
+                    )
+                })
+            };
+            if object_distance <= object.radius.max(HEADLESS_CONTACT_RADIUS) && is_clear() {
                 sensory.channels.tactile_contact[0] = 1.0;
                 let heat = object.grounded_physical.surface_temperature;
                 sensory.channels.tactile_contact[3] =
@@ -5271,8 +5291,134 @@ impl HeadlessWorld {
                 sensory.channels.tactile_contact[4] =
                     sensory.channels.tactile_contact[4].max((-heat).max(0.0));
             }
+            // Island radiant warmth from hearths, volcanic emberstones, and dusk/night lanterns.
+            if let Some(climate) = self.island_climate {
+                let radiant_source = if object.label == "island-landmark-pavilion_hearth" {
+                    Some((
+                        island_life::PAVILION_HEARTH_WARMTH_RADIUS,
+                        object.grounded_physical.surface_temperature.max(0.0),
+                    ))
+                } else if object
+                    .label
+                    .starts_with("island-landmark-volcanic_emberstone-")
+                {
+                    Some((
+                        island_life::EMBERSTONE_WARMTH_RADIUS,
+                        object.grounded_physical.surface_temperature.max(0.0),
+                    ))
+                } else if matches!(
+                    climate.phase(),
+                    crate::DayPhase::Dusk | crate::DayPhase::Night
+                ) && self.player_held_object() != Some(object.id)
+                    && self.island_care(object.id).is_some_and(|care| {
+                        care.kind == crate::island_dressing::IslandCareKind::Lantern
+                    })
+                {
+                    Some((island_life::LANTERN_WARMTH_RADIUS, 0.50))
+                } else {
+                    None
+                };
+                if let Some((radius, peak)) = radiant_source {
+                    if object_distance < radius && peak > 0.0 && is_clear() {
+                        let radiant = peak * (1.0 - object_distance / radius);
+                        sensory.channels.tactile_contact[3] =
+                            sensory.channels.tactile_contact[3].max(radiant);
+                    }
+                }
+            }
             if object.carried_by == observer.organism_id && observer.organism_id.is_some() {
                 sensory.channels.tactile_contact[2] = 1.0;
+            }
+        }
+        if self.island_climate.is_some() {
+            // Freshwater shorelines emit bilateral Band 3 (chemical[1] < 0 -> smell_chemistry[6, 7]),
+            // matching DewBowl water cues without colliding with food chemical[1] > 0.
+            if let Some(water_point) =
+                self.nearest_island_freshwater(observer.position, HEADLESS_VISION_RADIUS)
+            {
+                for (side, sample) in samples.iter().enumerate() {
+                    let attenuation =
+                        proximity_salience(distance(*sample, water_point), HEADLESS_VISION_RADIUS);
+                    sensory.channels.smell_chemistry[6 + side] +=
+                        island_life::FRESH_WATER_SCENT_STRENGTH * attenuation;
+                }
+            }
+            // Fallback radiant warmth for pre-hook Island saves lacking the hearth landmark.
+            if let Some(terrain) = &self.terrain {
+                if self.entity_id("island-landmark-pavilion_hearth").is_none() {
+                    let [hx, hz] = island_life::PAVILION_HEARTH_XZ;
+                    let hearth_pos = Vec3f::new(
+                        hx,
+                        terrain
+                            .surface()
+                            .height(hx, hz)
+                            .unwrap_or(observer.position.y),
+                        hz,
+                    );
+                    let dist = distance(observer.position, hearth_pos);
+                    if dist < island_life::PAVILION_HEARTH_WARMTH_RADIUS
+                        && self.tactile_segment_clear_from(
+                            observer.position,
+                            hearth_pos,
+                            None,
+                            obstacles.iter().copied(),
+                        )
+                    {
+                        let radiant = ISLAND_HEARTH_TEMPERATURE
+                            * (1.0 - dist / island_life::PAVILION_HEARTH_WARMTH_RADIUS);
+                        sensory.channels.tactile_contact[3] =
+                            sensory.channels.tactile_contact[3].max(radiant);
+                    }
+                }
+                if self
+                    .entity_id("island-landmark-volcanic_emberstone-spring")
+                    .is_none()
+                {
+                    let [ex, ez] = crate::sanctuary::EMBERSTONE_XZ;
+                    let ember_pos = Vec3f::new(
+                        ex,
+                        terrain
+                            .surface()
+                            .height(ex, ez)
+                            .unwrap_or(observer.position.y),
+                        ez,
+                    );
+                    let dist = distance(observer.position, ember_pos);
+                    if dist < island_life::EMBERSTONE_WARMTH_RADIUS
+                        && self.tactile_segment_clear_from(
+                            observer.position,
+                            ember_pos,
+                            None,
+                            obstacles.iter().copied(),
+                        )
+                    {
+                        let radiant = ISLAND_EMBERSTONE_TEMPERATURE
+                            * (1.0 - dist / island_life::EMBERSTONE_WARMTH_RADIUS);
+                        sensory.channels.tactile_contact[3] =
+                            sensory.channels.tactile_contact[3].max(radiant);
+                    }
+                }
+            }
+            if let Some(site) = self.island_thermal_site(observer.position) {
+                if site.hot_spring {
+                    sensory.channels.tactile_contact[3] =
+                        sensory.channels.tactile_contact[3].max(0.65);
+                }
+                let vitals = observer.organism_id.and_then(|id| self.island_vitals(id));
+                let wetness = vitals.map_or(0.0, |v| v.wetness);
+                let warmth_bonus = vitals.map_or(0.0, |v| v.warmth_bonus);
+                let air = site.ambient_air(observer.position.y, wetness, warmth_bonus);
+                if air < island_life::ISLAND_COMFORT_AIR_MIN {
+                    let ambient_cold =
+                        ((island_life::ISLAND_COMFORT_AIR_MIN - air) / 0.45).clamp(0.0, 1.0);
+                    sensory.channels.tactile_contact[4] =
+                        sensory.channels.tactile_contact[4].max(ambient_cold);
+                } else if air > island_life::ISLAND_COMFORT_AIR_MAX {
+                    let ambient_hot =
+                        ((air - island_life::ISLAND_COMFORT_AIR_MAX) / 0.30).clamp(0.0, 1.0);
+                    sensory.channels.tactile_contact[3] =
+                        sensory.channels.tactile_contact[3].max(ambient_hot);
+                }
             }
         }
         let ground = self.terrain.as_ref().map_or(Some(0.0), |terrain| {
@@ -5298,6 +5444,25 @@ impl HeadlessWorld {
             sensory.channels.tactile_contact[5] = taste.max(0.0);
             sensory.channels.tactile_contact[6] = (-taste).max(0.0);
         }
+        if observer
+            .organism_id
+            .and_then(|id| self.island_vitals(id))
+            .is_some_and(|vitals| {
+                vitals.salt_recoil
+                    && vitals.salt_tasted_at.is_some_and(|tasted| {
+                        sensory
+                            .tick
+                            .raw()
+                            .checked_sub(tasted.raw())
+                            .is_some_and(|age| age < island_life::SALT_RECOIL_WINDOW_TICKS)
+                    })
+            })
+            && record.is_none_or(|record| record.lifecycle().is_alive())
+        {
+            let bitter = (island_life::SALT_RECOIL_BITTER_TASTE * gain(SensorCapability::Chemical))
+                .clamp(0.0, 1.0);
+            sensory.channels.tactile_contact[6] = sensory.channels.tactile_contact[6].max(bitter);
+        }
         for value in &mut sensory.channels.smell_chemistry {
             *value = (*value * gain(SensorCapability::Chemical)).clamp(0.0, 1.0);
         }
@@ -5305,6 +5470,59 @@ impl HeadlessWorld {
             *value = (*value * gain(SensorCapability::Touch)).clamp(0.0, 1.0);
         }
         Ok(())
+    }
+
+    /// World-aligned deterministic search for the nearest freshwater terrain point
+    /// within `max_radius` meters, yielding a yaw-stable bilateral smell gradient.
+    fn nearest_island_freshwater(&self, center: Vec3f, max_radius: f32) -> Option<Vec3f> {
+        self.island_climate?;
+        let terrain = self.terrain.as_ref()?;
+        if self.island_water_at(center.x, center.z) == Some(crate::IslandWater::Fresh) {
+            let bed_y = terrain
+                .surface()
+                .bed_height(center.x, center.z)
+                .unwrap_or(center.y);
+            let point = Vec3f::new(center.x, bed_y, center.z);
+            if distance(center, point) <= max_radius {
+                return Some(point);
+            }
+        }
+        let radius_cells = max_radius.ceil() as i32;
+        let radius_sq = max_radius * max_radius;
+        let base_x = center.x.round() as i32;
+        let base_z = center.z.round() as i32;
+        let mut best: Option<(f32, i32, i32, Vec3f)> = None;
+        for dx in -radius_cells..=radius_cells {
+            for dz in -radius_cells..=radius_cells {
+                let ix = base_x + dx;
+                let iz = base_z + dz;
+                let wx = ix as f32;
+                let wz = iz as f32;
+                let planar_sq = (wx - center.x).powi(2) + (wz - center.z).powi(2);
+                if planar_sq > radius_sq {
+                    continue;
+                }
+                if self.island_water_at(wx, wz) != Some(crate::IslandWater::Fresh) {
+                    continue;
+                }
+                let wy = terrain.surface().bed_height(wx, wz).unwrap_or(center.y);
+                let point = Vec3f::new(wx, wy, wz);
+                let dist = distance(center, point);
+                if dist > max_radius {
+                    continue;
+                }
+                let better = match best {
+                    None => true,
+                    Some((best_dist, best_x, best_z, _)) => {
+                        dist < best_dist || (dist == best_dist && (ix, iz) < (best_x, best_z))
+                    }
+                };
+                if better {
+                    best = Some((dist, ix, iz, point));
+                }
+            }
+        }
+        best.map(|(_, _, _, point)| point)
     }
 
     fn object_in_sight(&self, observer: &WorldObject, target: &WorldObject) -> bool {
@@ -6123,9 +6341,14 @@ impl HeadlessWorld {
         let final_thermal = self
             .thermal_contact_severity_at(world_entity_id, final_position)
             .max(translation.as_ref().map_or(0.0, |state| state.thermal_peak));
-        let body_event = self.island_body_interval(bundle.organism_id, final_position, body_event);
-        let (body_event, relief) =
-            self.thermal_interval_event(body_event, initial_thermal.max(final_thermal));
+        let island =
+            self.island_body_interval_with_sync(bundle.organism_id, final_position, body_event);
+        let (body_event, mut relief) =
+            self.thermal_interval_event(island.body_event, initial_thermal.max(final_thermal));
+        if !relief.suppress_sleep_thermal_relief && island.thermal_passive_relief > 0.0 {
+            relief.passive_relief =
+                (relief.passive_relief + island.thermal_passive_relief).min(1.0);
+        }
         body_event.validate_contract()?;
         let care_biology_before = *self
             .organism_registry
@@ -6162,6 +6385,7 @@ impl HeadlessWorld {
                     relief,
                     *recovery,
                     !self.disable_age_death,
+                    island.hydration_stress_sync,
                 )
                 .map_err(map_organism_registry_error)?;
         } else {
@@ -6171,6 +6395,7 @@ impl HeadlessWorld {
                 body_event,
                 neural,
                 relief,
+                island.hydration_stress_sync,
             )?;
         }
         self.validate_organism_bindings()?;
@@ -6421,14 +6646,18 @@ impl HeadlessWorld {
             .remove(&command.organism_id.raw())
             .unwrap_or_else(BodyEventDelta::zero);
         action_result.body_event = combine_body_event(action_result.body_event, applied_care);
-        action_result.body_event = self.island_body_interval(
+        let island = self.island_body_interval_with_sync(
             command.organism_id,
             final_position,
             action_result.body_event,
         );
         let final_thermal = self.thermal_contact_severity_at(world_entity_id, final_position);
-        let (body_event, relief) = self
-            .thermal_interval_event(action_result.body_event, initial_thermal.max(final_thermal));
+        let (body_event, mut relief) =
+            self.thermal_interval_event(island.body_event, initial_thermal.max(final_thermal));
+        if !relief.suppress_sleep_thermal_relief && island.thermal_passive_relief > 0.0 {
+            relief.passive_relief =
+                (relief.passive_relief + island.thermal_passive_relief).min(1.0);
+        }
         action_result.body_event = body_event;
         self.last_action_result = Some(action_result.clone());
         let care_biology_before = *self
@@ -6442,6 +6671,7 @@ impl HeadlessWorld {
             body_event,
             None,
             relief,
+            island.hydration_stress_sync,
         )?;
         self.validate_organism_bindings()?;
         let biology_after = *self

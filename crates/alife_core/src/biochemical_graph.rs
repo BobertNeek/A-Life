@@ -635,6 +635,7 @@ impl BiochemicalPhenotype {
     /// that owns physiology. They do not create a second endocrine simulation.
     pub(crate) fn with_chromosome_traits(
         &self,
+        body: &crate::BodyPhenotype,
         chemistry: &crate::ChemistryPhenotype,
         temperament: &crate::PredispositionPhenotype,
     ) -> Result<Self, ScaffoldContractError> {
@@ -646,6 +647,13 @@ impl BiochemicalPhenotype {
         let bond = scale(chemistry.bonding_sensitivity, center(0.46, 0.54));
         let production = scale(chemistry.hormone_production, center(0.45, 0.52));
         let decay = scale(chemistry.hormone_decay, center(0.50, 0.57));
+        let reproductive_reference = center(0.62, 0.69);
+        let reproductive_delta = chemistry.reproductive_threshold - reproductive_reference;
+        let reproductive_sensitivity =
+            scale(reproductive_reference, chemistry.reproductive_threshold);
+        let temp_reference = center(0.47, 0.54);
+        let temp_delta = body.temperature_tolerance - temp_reference;
+        let temp_sensitivity = scale(temp_reference, body.temperature_tolerance);
         let is_hormone = |id| {
             matches!(
                 id,
@@ -668,6 +676,7 @@ impl BiochemicalPhenotype {
                     FEAR | ADRENALINE | CORTISOL => stress,
                     LONELINESS | OXYTOCIN | SEROTONIN => bond,
                     CURIOSITY => scale(temperament.novelty_bias, center(0.45, 0.53)),
+                    REPRODUCTIVE => reproductive_sensitivity,
                     _ => 1.0,
                 };
                 let gain = gain
@@ -696,6 +705,14 @@ impl BiochemicalPhenotype {
             if emitter.target == FEAR {
                 gain *= scale(temperament.hazard_aversion, center(0.58, 0.66));
             }
+            if emitter.target == REPRODUCTIVE {
+                emitter.threshold = (emitter.threshold + reproductive_delta * 0.5).clamp(0.0, 1.0);
+                gain *= reproductive_sensitivity;
+            }
+            if emitter.source == BiochemicalSourceLocus::TemperatureStress {
+                emitter.threshold = (emitter.threshold + temp_delta * 0.5).clamp(0.0, 1.0);
+                gain *= temp_sensitivity;
+            }
             emitter.gain = (emitter.gain * gain).clamp(-1.0, 1.0);
         }
         for emitter in &mut result.neuroemitters {
@@ -722,6 +739,22 @@ impl BiochemicalPhenotype {
                     receptor.gain = (receptor.gain
                         * scale(temperament.hazard_aversion, center(0.58, 0.66)))
                     .clamp(-2.0, 2.0);
+                }
+                BiochemicalTargetLocus::Drive(DriveChannel::TemperatureStress) => {
+                    receptor.threshold = (receptor.threshold + temp_delta * 0.5).clamp(0.0, 1.0);
+                    receptor.gain = (receptor.gain * temp_sensitivity).clamp(-2.0, 2.0);
+                }
+                BiochemicalTargetLocus::Drive(DriveChannel::Reproductive) => {
+                    receptor.threshold =
+                        (receptor.threshold + reproductive_delta * 0.5).clamp(0.0, 1.0);
+                    // Preserve full [0, 1] dynamic range at saturation so high-threshold
+                    // lineages have delayed onset without becoming permanently sterile.
+                    let gain_scale = if reproductive_delta > 0.0 {
+                        1.0 / (1.0 - (reproductive_delta * 0.5).min(0.45))
+                    } else {
+                        reproductive_sensitivity
+                    };
+                    receptor.gain = (receptor.gain * gain_scale).clamp(-2.0, 2.0);
                 }
                 BiochemicalTargetLocus::Neural(NeuralReceptorClass::PlasticityAppetitive) => {
                     receptor.gain = (receptor.gain * reward).clamp(-2.0, 2.0);
@@ -1788,6 +1821,44 @@ impl BiochemicalGraphState {
                 };
                 self.concentrations[species_index] =
                     target_concentration.clamp(species.minimum, species.maximum);
+                updated = true;
+            }
+        }
+        Ok(updated)
+    }
+
+    /// Adds a bounded concentration pulse to species driving `target` so the
+    /// resulting signal shifts by approximately `delta` and decays naturally
+    /// through the species' inherited `decay_retention`.
+    pub fn pulse_target_concentration(
+        &mut self,
+        phenotype: &BiochemicalPhenotype,
+        target: BiochemicalTargetLocus,
+        delta: f32,
+    ) -> Result<bool, ScaffoldContractError> {
+        self.validate_against(phenotype)?;
+        if !delta.is_finite() || !(-1.0..=1.0).contains(&delta) {
+            return Err(ScaffoldContractError::ScalarOutOfRange);
+        }
+        if delta == 0.0 {
+            return Ok(false);
+        }
+        let Some(group) = phenotype
+            .compiled
+            .receptor_groups
+            .iter()
+            .find(|group| group.target == target)
+        else {
+            return Ok(false);
+        };
+        let mut updated = false;
+        for &(receptor_index, species_index) in &group.inputs {
+            let receptor = phenotype.receptors[receptor_index];
+            let species = phenotype.species[species_index];
+            if receptor.gain > 0.0 && !receptor.digital {
+                self.concentrations[species_index] = (self.concentrations[species_index]
+                    + delta / receptor.gain)
+                    .clamp(species.minimum, species.maximum);
                 updated = true;
             }
         }
