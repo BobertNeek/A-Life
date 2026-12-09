@@ -9,6 +9,7 @@
 mod hot_weight_workbench;
 #[cfg(feature = "hot-weight-workbench")]
 pub use hot_weight_workbench::*;
+#[cfg(feature = "training-rollout")]
 mod live_policy;
 mod selector_exploration;
 #[cfg(feature = "gpu-tests")]

@@ -108,33 +108,35 @@ fn shipping_glb(relative_path: &str) -> serde_json::Value {
 fn shipping_hearthling() -> serde_json::Value {
     let doc = shipping_glb("creatures/hearthling/hearthling.glb");
     assert_eq!(doc["skins"].as_array().unwrap().len(), 1);
-    assert_eq!(doc["meshes"].as_array().unwrap().len(), 1);
-    assert_eq!(doc["materials"].as_array().unwrap().len(), 8);
+    assert_eq!(doc["meshes"].as_array().unwrap().len(), 2);
+    assert_eq!(doc["materials"].as_array().unwrap().len(), 6);
     let clips = doc["animations"]
         .as_array()
         .unwrap()
         .iter()
         .map(|a| a["name"].as_str().unwrap())
         .collect::<BTreeSet<_>>();
-    assert_eq!(
-        clips,
-        BTreeSet::from([
-            "Hearthling_CuriousIdle",
-            "Hearthling_Walk",
-            "Hearthling_Sleep"
-        ])
-    );
+    assert_eq!(clips.len(), 24);
+    for required in [
+        "Easy breathing",
+        "Walk",
+        "Sleep curled",
+        "Joy",
+        "Fear",
+        "Sadness",
+        "Fatigue",
+        "Eat and chew",
+        "Drink",
+        "Disgust",
+        "Wave right",
+        "Celebrate",
+        "Swim freestyle",
+        "Affection",
+    ] {
+        assert!(clips.contains(required), "missing authored clip {required}");
+    }
     let joints = doc["skins"][0]["joints"].as_array().unwrap();
-    assert_eq!(joints.len(), 34);
-    assert_eq!(
-        doc["animations"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|clip| clip["channels"].as_array().unwrap().len())
-            .sum::<usize>(),
-        306
-    );
+    assert_eq!(joints.len(), 103);
     let names = joints
         .iter()
         .map(|i| {
@@ -144,16 +146,16 @@ fn shipping_hearthling() -> serde_json::Value {
         })
         .collect::<BTreeSet<_>>();
     for name in [
-        "head",
-        "eye.L",
-        "eye.R",
-        "ear.L",
-        "ear.R",
-        "foot.L",
-        "foot.R",
-        "tail.00",
-        "lid_upper.L",
-        "lid_upper.R",
+        "Head",
+        "Eye.L",
+        "Eye.R",
+        "Ear.L",
+        "Ear.R",
+        "Foot.L",
+        "Foot.R",
+        "Tail.01",
+        "Jaw",
+        "Fur.Ruff.L.01",
     ] {
         assert!(names.contains(name), "missing authored joint {name}");
     }
@@ -163,68 +165,70 @@ fn shipping_hearthling() -> serde_json::Value {
         joints.len()
     );
     assert_eq!(doc["accessors"][bind]["type"], "MAT4");
-    let primitives = doc["meshes"][0]["primitives"].as_array().unwrap();
-    assert_eq!(primitives.len(), 8);
+    let mut primitive_count = 0usize;
     let mut triangles = 0;
-    for primitive in primitives {
-        let attributes = primitive["attributes"].as_object().unwrap();
-        let position = &doc["accessors"][attributes["POSITION"].as_u64().unwrap() as usize];
-        let count = position["count"].as_u64().unwrap();
-        assert!(count >= 24);
-        for attribute in ["NORMAL", "TEXCOORD_0", "JOINTS_0", "WEIGHTS_0"] {
-            let accessor = attributes[attribute].as_u64().unwrap() as usize;
-            assert_eq!(doc["accessors"][accessor]["count"].as_u64().unwrap(), count);
+    for mesh in doc["meshes"].as_array().unwrap() {
+        for primitive in mesh["primitives"].as_array().unwrap() {
+            primitive_count += 1;
+            let attributes = primitive["attributes"].as_object().unwrap();
+            let position = &doc["accessors"][attributes["POSITION"].as_u64().unwrap() as usize];
+            let count = position["count"].as_u64().unwrap();
+            assert!(count >= 24);
+            for attribute in ["NORMAL", "TEXCOORD_0", "JOINTS_0", "WEIGHTS_0"] {
+                let accessor = attributes[attribute].as_u64().unwrap() as usize;
+                assert_eq!(doc["accessors"][accessor]["count"].as_u64().unwrap(), count);
+            }
+            for axis in 0..3 {
+                let min = position["min"][axis].as_f64().unwrap();
+                let max = position["max"][axis].as_f64().unwrap();
+                assert!(min.is_finite() && max.is_finite() && max > min);
+            }
+            assert!(primitive["material"].as_u64().unwrap() < 6);
+            let indices = primitive["indices"].as_u64().unwrap() as usize;
+            triangles += doc["accessors"][indices]["count"].as_u64().unwrap() / 3;
         }
-        for axis in 0..3 {
-            let min = position["min"][axis].as_f64().unwrap();
-            let max = position["max"][axis].as_f64().unwrap();
-            assert!(min.is_finite() && max.is_finite() && max > min);
-        }
-        assert!(primitive["material"].as_u64().unwrap() < 8);
-        let indices = primitive["indices"].as_u64().unwrap() as usize;
-        triangles += doc["accessors"][indices]["count"].as_u64().unwrap() / 3;
     }
-    assert_eq!(triangles, 47_862);
+    assert_eq!(primitive_count, 7);
+    assert_eq!(triangles, 41_062);
     doc
 }
 
 #[test]
 fn hearthling_hero_and_distance_models_preserve_the_approved_skin() {
     shipping_hearthling();
-    for (file, expected) in [
-        ("hearthling_elder.glb", 47_862),
-        ("hearthling_lod1.glb", 2_658),
-        ("hearthling_lod2.glb", 782),
+    for (file, expected_tris, expected_joints) in [
+        ("hearthling_elder.glb", 41_062, 103),
+        ("hearthling_lod1.glb", 2_969, 23),
+        ("hearthling_lod2.glb", 1_057, 23),
     ] {
         let doc = shipping_glb(&format!("creatures/hearthling/{file}"));
-        assert_eq!(doc["skins"][0]["joints"].as_array().unwrap().len(), 34);
         assert_eq!(
-            doc["animations"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|clip| clip["channels"].as_array().unwrap().len())
-                .sum::<usize>(),
-            306
+            doc["skins"][0]["joints"].as_array().unwrap().len(),
+            expected_joints,
+            "{file}"
         );
-        let triangles = doc["meshes"][0]["primitives"]
+        assert_eq!(doc["animations"].as_array().unwrap().len(), 24, "{file}");
+        let triangles = doc["meshes"]
             .as_array()
             .unwrap()
             .iter()
+            .flat_map(|mesh| mesh["primitives"].as_array().unwrap().iter())
             .map(|primitive| {
                 let position_index = primitive["attributes"]["POSITION"].as_u64().unwrap() as usize;
                 let position = &doc["accessors"][position_index];
-                let radius_squared: f64 = (0..3).map(|axis| {
-                    let lo = position["min"][axis].as_f64().unwrap().abs();
-                    let hi = position["max"][axis].as_f64().unwrap().abs();
-                    lo.max(hi).powi(2)
-                }).sum();
+                let radius_squared: f64 = (0..3)
+                    .map(|axis| {
+                        let lo = position["min"][axis].as_f64().unwrap().abs();
+                        let hi = position["max"][axis].as_f64().unwrap().abs();
+                        lo.max(hi).powi(2)
+                    })
+                    .sum();
                 assert!(radius_squared <= 3.0_f64.powi(2), "{file}");
                 let index = primitive["indices"].as_u64().unwrap() as usize;
                 doc["accessors"][index]["count"].as_u64().unwrap() / 3
             })
             .sum::<u64>();
-        assert_eq!(triangles, expected, "{file}");
+        assert_eq!(triangles, expected_tris, "{file}");
     }
 }
 
@@ -1888,14 +1892,14 @@ fn hearthling_skin_primitives_preserve_authored_material_and_vertex_color_bindin
             .iter()
             .map(|p| p["material"].as_u64().unwrap())
             .collect::<BTreeSet<_>>(),
-        BTreeSet::from([0, 1, 2, 3, 4, 5, 6, 7])
+        BTreeSet::from([0, 1, 2, 3, 4, 5])
     );
     for material in doc["materials"].as_array().unwrap() {
         assert!(
             material["name"]
                 .as_str()
                 .unwrap()
-                .starts_with("Hearthling |")
+                .starts_with("Norn Panda |")
         );
         assert_eq!(
             material["pbrMetallicRoughness"]["metallicFactor"]
@@ -1915,21 +1919,22 @@ fn hearthling_skin_primitives_preserve_authored_material_and_vertex_color_bindin
             .find(|material| material["name"] == name)
             .unwrap()
     };
-    let coat = by_name("Hearthling | vertex-colored coat");
+    let coat = by_name("Norn Panda | Furred skin");
     assert!(coat["pbrMetallicRoughness"]["baseColorTexture"]["index"].is_number());
     assert!(coat["pbrMetallicRoughness"]["metallicRoughnessTexture"]["index"].is_number());
     assert!(coat["normalTexture"]["index"].is_number());
-    assert!(primitives[0]["attributes"]["COLOR_0"].is_number());
-    let hairs = by_name("Hearthling | warm ochre");
+    let hairs = by_name("Norn Panda | Masked fur");
     assert_eq!(hairs["alphaMode"], "MASK");
-    assert_eq!(hairs["alphaCutoff"], 0.2);
+    assert_eq!(hairs["alphaCutoff"], 0.5);
     assert_eq!(hairs["doubleSided"], true);
-    let cornea = by_name("Hearthling | cornea");
-    assert_eq!(cornea["alphaMode"], "BLEND");
+    assert!(primitives[4]["attributes"]["COLOR_0"].is_number());
+    let iris = by_name("Norn Panda | Iris and sclera");
     assert!(
-        cornea["pbrMetallicRoughness"]["roughnessFactor"]
+        iris["pbrMetallicRoughness"]["roughnessFactor"]
             .as_f64()
             .unwrap()
             < 0.12
     );
+    let eyelids = &doc["meshes"][1]["primitives"][0];
+    assert_eq!(eyelids["targets"].as_array().unwrap().len(), 2);
 }

@@ -143,6 +143,8 @@ fn hungry_ears_ecs_fresh_samples_leave_gaze_markers_and_feedback_intact() {
         hungry_ears: HungryEars { blend: 1.0 },
         hungry_ears_eligible: true,
         water_pose: Vec2::ZERO,
+        drinking_fresh: false,
+        salt_recoiling: false,
         stage: "Adult",
         clip_phase: None,
     };
@@ -230,9 +232,9 @@ fn hungry_ears_all_shipping_clips_resample_ear_rotations() {
     let glb = include_bytes!("../../assets/creatures/hearthling/hearthling.glb");
     let json_bytes = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
     let gltf: serde_json::Value = serde_json::from_slice(&glb[20..20 + json_bytes]).unwrap();
-    assert_eq!(gltf["animations"].as_array().unwrap().len(), 3);
+    assert_eq!(gltf["animations"].as_array().unwrap().len(), 24);
     for clip in gltf["animations"].as_array().unwrap() {
-        for name in ["ear.L", "ear.R"] {
+        for name in ["Ear.L", "Ear.R"] {
             assert!(
                 clip["channels"].as_array().unwrap().iter().any(|channel| {
                     let node = channel["target"]["node"].as_u64().unwrap() as usize;
@@ -341,6 +343,8 @@ fn hungry_ears_pause_retained_walk_clip_is_suppressed_until_idle_resumes() {
                 hungry_ears: HungryEars { blend: 1.0 },
                 hungry_ears_eligible: true,
                 water_pose: Vec2::ZERO,
+                drinking_fresh: false,
+                salt_recoiling: false,
                 stage: "Adult",
                 clip_phase: None,
             },
