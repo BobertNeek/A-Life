@@ -54,12 +54,16 @@ fn publish_position_fixture(
         .find(|object| object.id == stable_id)
         .expect("fixture creature exists in the saved world")
         .position = position;
-    let world = save.restore_headless_world().expect("fixture world is valid");
+    let world = save
+        .restore_headless_world()
+        .expect("fixture world is valid");
     // Selection reconciliation requires the actual organism rows as well as the object census.
     let mut frame = LiveBrainPresentationFrame::from_authoritative_world(Vec::new(), &world)
         .expect("fixture can publish a complete presentation roster");
     frame.authoritative_world_tick = tick;
-    app.insert_resource(LiveBrainPresentationFrameResource::from_current_frame(frame));
+    app.insert_resource(LiveBrainPresentationFrameResource::from_current_frame(
+        frame,
+    ));
 }
 
 fn production_launch(
@@ -214,11 +218,13 @@ fn hearthling_hero_and_distance_models_preserve_the_approved_skin() {
             .map(|primitive| {
                 let position_index = primitive["attributes"]["POSITION"].as_u64().unwrap() as usize;
                 let position = &doc["accessors"][position_index];
-                let radius_squared: f64 = (0..3).map(|axis| {
-                    let lo = position["min"][axis].as_f64().unwrap().abs();
-                    let hi = position["max"][axis].as_f64().unwrap().abs();
-                    lo.max(hi).powi(2)
-                }).sum();
+                let radius_squared: f64 = (0..3)
+                    .map(|axis| {
+                        let lo = position["min"][axis].as_f64().unwrap().abs();
+                        let hi = position["max"][axis].as_f64().unwrap().abs();
+                        lo.max(hi).powi(2)
+                    })
+                    .sum();
                 assert!(radius_squared <= 3.0_f64.powi(2), "{file}");
                 let index = primitive["indices"].as_u64().unwrap() as usize;
                 doc["accessors"][index]["count"].as_u64().unwrap() / 3
@@ -232,7 +238,9 @@ fn hearthling_hero_and_distance_models_preserve_the_approved_skin() {
 fn hearthling_shell_groom_has_independent_length_and_clump_channels() {
     let details = image::load_from_memory(include_bytes!(
         "../assets/creatures/hearthling/groom/ear-sss.png"
-    )).unwrap().into_rgb8();
+    ))
+    .unwrap()
+    .into_rgb8();
     assert_eq!(details.dimensions(), (2048, 2048));
     assert!(details.pixels().any(|p| p[1] > p[0]));
     assert!(details.pixels().any(|p| p[1] > 0 && p[2] != p[1]));
@@ -1088,8 +1096,11 @@ fn fvr04_camera_follow_preserves_framing_after_continuous_live_projection() {
         .resource_mut::<Fvr05ProductionUxStateResource>()
         .settings
         .paused = true;
-    app.world_mut().resource_mut::<Fvr05ProductionUxStateResource>()
-        .settings.preferences.reduced_motion = true;
+    app.world_mut()
+        .resource_mut::<Fvr05ProductionUxStateResource>()
+        .settings
+        .preferences
+        .reduced_motion = true;
     app.update();
     let stable_id = app
         .world()
@@ -1238,7 +1249,9 @@ fn fvr04_live_world_label_tracks_projected_root_by_stable_id() {
         .resource_mut::<Fvr05ProductionUxStateResource>()
         .settings
         .paused = true;
-    app.world_mut().resource_mut::<Fvr05ProductionUxStateResource>().debug_mode = true;
+    app.world_mut()
+        .resource_mut::<Fvr05ProductionUxStateResource>()
+        .debug_mode = true;
     app.update();
 
     let selected = app
@@ -1274,7 +1287,13 @@ fn fvr04_live_world_label_tracks_projected_root_by_stable_id() {
         moved_object.position.y,
         moved_object.position.z + 1.0,
     );
-    publish_position_fixture(&mut app, save, stable_id, Tick::new(8), moved_object.position);
+    publish_position_fixture(
+        &mut app,
+        save,
+        stable_id,
+        Tick::new(8),
+        moved_object.position,
+    );
     app.update();
 
     let root_translation = {
@@ -1489,7 +1508,13 @@ fn fvr04_live_creature_inspector_reads_only_after_repairing_stale_binding() {
         .cloned()
         .expect("selected creature must have a matching saved world object");
     moved_object.position = Vec3f::new(19.25, 5.5, -23.75);
-    publish_position_fixture(&mut app, save, stable_id, Tick::new(77), moved_object.position);
+    publish_position_fixture(
+        &mut app,
+        save,
+        stable_id,
+        Tick::new(77),
+        moved_object.position,
+    );
     app.update();
 
     let rebound = app
@@ -1497,9 +1522,15 @@ fn fvr04_live_creature_inspector_reads_only_after_repairing_stale_binding() {
         .resource::<alife_game_app::BevyEntityMap>()
         .bevy_entity(stable_id)
         .expect("live projection replaces the stale binding");
-    let root = app.world().get::<ProductionCreatureAssemblyRoot>(rebound).unwrap();
+    let root = app
+        .world()
+        .get::<ProductionCreatureAssemblyRoot>(rebound)
+        .unwrap();
     assert_eq!(root.stable_id, stable_id);
-    let visual = app.world().get::<Fvr04ProductionCreatureVisualMarker>(rebound).unwrap();
+    let visual = app
+        .world()
+        .get::<Fvr04ProductionCreatureVisualMarker>(rebound)
+        .unwrap();
     assert_eq!(visual.stable_id, stable_id);
     assert_eq!(visual.organism_id, root.organism_id);
 
@@ -1590,12 +1621,30 @@ fn sanctuary_hud_replaces_legacy_telemetry_and_labels_each_need() {
     let ux = app.world().resource::<Fvr05ProductionUxStateResource>();
     assert!(!ux.settings.show_overlays);
     assert!(!ux.debug_mode);
-    assert_eq!(app.world_mut().query::<&V0PlayerStatusChip>().iter(app.world()).count(), 0);
-    assert_eq!(app.world_mut().query::<&V0PlayerCreaturePanel>().iter(app.world()).count(), 0);
-    assert!(app.world_mut().query::<(&V0PlayerControlStrip, &Visibility)>()
-        .iter(app.world()).all(|(_, visibility)| *visibility == Visibility::Hidden));
+    assert_eq!(
+        app.world_mut()
+            .query::<&V0PlayerStatusChip>()
+            .iter(app.world())
+            .count(),
+        0
+    );
+    assert_eq!(
+        app.world_mut()
+            .query::<&V0PlayerCreaturePanel>()
+            .iter(app.world())
+            .count(),
+        0
+    );
+    assert!(app
+        .world_mut()
+        .query::<(&V0PlayerControlStrip, &Visibility)>()
+        .iter(app.world())
+        .all(|(_, visibility)| *visibility == Visibility::Hidden));
     let mut query = app.world_mut().query::<&Text>();
-    let labels = query.iter(app.world()).map(|text| text.0.as_str()).collect::<BTreeSet<_>>();
+    let labels = query
+        .iter(app.world())
+        .map(|text| text.0.as_str())
+        .collect::<BTreeSet<_>>();
     for need in ["Hunger", "Thirst", "Energy", "Warmth", "Health", "Mood"] {
         assert!(labels.contains(need), "missing sanctuary meter {need}");
     }
@@ -1647,10 +1696,9 @@ fn recovery_key_restores_the_clean_isometric_player_view() {
     assert!(camera_query
         .iter(app.world())
         .all(|camera| camera.mode == Fvr03ProductionVoxelCameraMode::OrthographicIsometric));
-    let mut projection_query = app.world_mut().query_filtered::<
-        &Projection,
-        bevy::prelude::With<Fvr03ProductionVoxelCamera>,
-    >();
+    let mut projection_query = app
+        .world_mut()
+        .query_filtered::<&Projection, bevy::prelude::With<Fvr03ProductionVoxelCamera>>();
     assert!(projection_query.iter(app.world()).all(|projection| {
         matches!(projection, Projection::Orthographic(orthographic)
             if orthographic.scale == 1.0
@@ -1665,14 +1713,24 @@ fn island_v2_bindings_and_player_lighting_keep_the_world_readable() {
     let island = shipping_glb("landscape/island-v2/terrain-chunks.glb");
     let materials = island["materials"].as_array().unwrap();
     for name in ["Contact geology", "Catchment geology"] {
-        let material = materials.iter().find(|material| material["name"] == name).unwrap();
+        let material = materials
+            .iter()
+            .find(|material| material["name"] == name)
+            .unwrap();
         assert!(material["pbrMetallicRoughness"]["baseColorTexture"]["index"].is_number());
         assert!(material["pbrMetallicRoughness"]["metallicRoughnessTexture"]["index"].is_number());
         assert!(material["normalTexture"]["index"].is_number());
     }
-    let near = island["meshes"].as_array().unwrap().iter().filter(|mesh| {
-        mesh["name"].as_str().is_some_and(|name| name.ends_with("_L0"))
-    }).collect::<Vec<_>>();
+    let near = island["meshes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|mesh| {
+            mesh["name"]
+                .as_str()
+                .is_some_and(|name| name.ends_with("_L0"))
+        })
+        .collect::<Vec<_>>();
     assert_eq!(near.len(), 100);
     for mesh in near {
         for primitive in mesh["primitives"].as_array().unwrap() {
@@ -1692,10 +1750,12 @@ fn island_v2_bindings_and_player_lighting_keep_the_world_readable() {
     assert!(ambient.brightness.is_finite() && ambient.brightness > 0.0);
     match projection {
         Projection::Perspective(field) => {
-            assert!((0.0..std::f32::consts::PI).contains(&field.fov)
-                && field.near > 0.0
-                && field.far.is_finite()
-                && field.far > field.near);
+            assert!(
+                (0.0..std::f32::consts::PI).contains(&field.fov)
+                    && field.near > 0.0
+                    && field.far.is_finite()
+                    && field.far > field.near
+            );
         }
         // The compatibility fixture may retain its orthographic camera without a native viewport.
         Projection::Orthographic(ortho) => {
@@ -1891,12 +1951,10 @@ fn hearthling_skin_primitives_preserve_authored_material_and_vertex_color_bindin
         BTreeSet::from([0, 1, 2, 3, 4, 5, 6, 7])
     );
     for material in doc["materials"].as_array().unwrap() {
-        assert!(
-            material["name"]
-                .as_str()
-                .unwrap()
-                .starts_with("Hearthling |")
-        );
+        assert!(material["name"]
+            .as_str()
+            .unwrap()
+            .starts_with("Hearthling |"));
         assert_eq!(
             material["pbrMetallicRoughness"]["metallicFactor"]
                 .as_f64()

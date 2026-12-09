@@ -1,8 +1,8 @@
 //! Brief, terrain-following feedback from physical placement and emitted speech.
-use super::*;
-use alife_world::{WildlifeMode, DEFAULT_SPEECH_HEARING_RADIUS};
-use alife_world::island_dressing::IslandCareKind;
 use super::spatial_audio::{Cue, Sound};
+use super::*;
+use alife_world::island_dressing::IslandCareKind;
+use alife_world::{WildlifeMode, DEFAULT_SPEECH_HEARING_RADIUS};
 use bevy::mesh::PrimitiveTopology;
 use bevy::{light::NotShadowCaster, prelude::*, time::Real};
 
@@ -154,7 +154,11 @@ pub(super) fn sync(
                 audio.write(Cue {
                     sound,
                     place: Some(Vec3::new(position.x, position.y, position.z)),
-                    pitch: if sound == Sound::Drum { 1.0 } else { note / 261.63 },
+                    pitch: if sound == Sound::Drum {
+                        1.0
+                    } else {
+                        note / 261.63
+                    },
                 });
             }
         }

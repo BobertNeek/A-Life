@@ -414,7 +414,11 @@ pub(super) struct HearthlingModel {
 
 impl HearthlingModel {
     pub(super) fn lod(&self) -> usize {
-        if self.model == 3 { 0 } else { self.model }
+        if self.model == 3 {
+            0
+        } else {
+            self.model
+        }
     }
 }
 

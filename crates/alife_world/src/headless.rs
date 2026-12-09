@@ -2134,7 +2134,8 @@ pub struct HeadlessPerceptionTiming {
 
 impl HeadlessPerceptionTiming {
     fn add(total: &mut u64, started: std::time::Instant) {
-        *total = total.saturating_add(u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        *total =
+            total.saturating_add(u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX));
     }
 }
 
@@ -2176,7 +2177,12 @@ impl HeadlessMotorBatch<'_> {
         object_novelty: &[(WorldEntityId, f32)],
     ) -> Result<HeadlessMotorTransactionReceipt, HeadlessMotorTransactionError> {
         self.0.apply_motor_with_perceived_novelty(
-            bundle, entity, neural, novelty, object_novelty, true,
+            bundle,
+            entity,
+            neural,
+            novelty,
+            object_novelty,
+            true,
         )
     }
 
@@ -4982,9 +4988,18 @@ impl HeadlessWorld {
         homeostasis: HomeostaticSnapshot,
         index: &HeadlessPerceptionBatchIndex,
         timing: &mut HeadlessPerceptionTiming,
-    ) -> Result<(PerceptionFrameDraft, Option<GroundedCandidateBinding>), ScaffoldContractError> {
+    ) -> Result<(PerceptionFrameDraft, Option<GroundedCandidateBinding>), ScaffoldContractError>
+    {
         self.perception_frame_draft_with_availability_and_coverage(
-            organism_id, tick, profile, homeostasis, Some(index), None, None, false, Some(timing),
+            organism_id,
+            tick,
+            profile,
+            homeostasis,
+            Some(index),
+            None,
+            None,
+            false,
+            Some(timing),
         )
     }
 
@@ -6169,12 +6184,19 @@ impl HeadlessWorld {
         object_novelty: &[(WorldEntityId, f32)],
     ) -> Result<HeadlessMotorTransactionReceipt, HeadlessMotorTransactionError> {
         self.apply_motor_with_perceived_novelty(
-            bundle, world_entity_id, neural, novelty, object_novelty, false,
+            bundle,
+            world_entity_id,
+            neural,
+            novelty,
+            object_novelty,
+            false,
         )
     }
 
     #[doc(hidden)]
-    pub fn begin_registered_motor_batch(&mut self) -> Result<HeadlessMotorBatch<'_>, ScaffoldContractError> {
+    pub fn begin_registered_motor_batch(
+        &mut self,
+    ) -> Result<HeadlessMotorBatch<'_>, ScaffoldContractError> {
         self.validate_organism_bindings()?;
         Ok(HeadlessMotorBatch(self))
     }
@@ -6218,11 +6240,20 @@ impl HeadlessWorld {
         awake_rest: Option<&mut alife_core::AwakeRestEventV1>,
     ) -> Result<HeadlessMotorTransactionReceipt, HeadlessMotorTransactionError> {
         self.execute_registered_motor_bundle(
-            bundle, world_entity_id, neural, novelty, translation, awake_rest, false,
+            bundle,
+            world_entity_id,
+            neural,
+            novelty,
+            translation,
+            awake_rest,
+            false,
         )
     }
 
-    #[allow(clippy::too_many_arguments, reason = "The checked cohort and evidence are independent.")]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The checked cohort and evidence are independent."
+    )]
     fn execute_registered_motor_bundle(
         &mut self,
         bundle: &MotorCommandBundle,
@@ -6237,7 +6268,8 @@ impl HeadlessWorld {
         if awake_rest.is_some() && translation.is_some() {
             return Err(ScaffoldContractError::InvalidDecisionEvidence.into());
         }
-        let outcome_tick = self.validate_motor_subject(bundle, world_entity_id, cohort_validated)?;
+        let outcome_tick =
+            self.validate_motor_subject(bundle, world_entity_id, cohort_validated)?;
         let embodiment = self
             .organism_registry
             .get(bundle.organism_id)

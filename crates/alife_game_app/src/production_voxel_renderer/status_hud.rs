@@ -818,11 +818,20 @@ pub(super) fn sync(world: &mut World) {
     let high_contrast = world
         .get_resource::<Fvr05ProductionUxStateResource>()
         .is_some_and(|ux| ux.settings.preferences.high_contrast);
-    let border = BorderColor::all(if high_contrast { paper::INK } else { paper::WALNUT });
-    let background = if high_contrast { paper::PAPER.with_alpha(1.) } else { paper::PAPER };
-    for (mut frame, mut fill) in world.query_filtered::<
-        (&mut BorderColor, &mut BackgroundColor), Or<(With<Card>, With<Strip>)>,
-    >().iter_mut(world) {
+    let border = BorderColor::all(if high_contrast {
+        paper::INK
+    } else {
+        paper::WALNUT
+    });
+    let background = if high_contrast {
+        paper::PAPER.with_alpha(1.)
+    } else {
+        paper::PAPER
+    };
+    for (mut frame, mut fill) in world
+        .query_filtered::<(&mut BorderColor, &mut BackgroundColor), Or<(With<Card>, With<Strip>)>>()
+        .iter_mut(world)
+    {
         frame.set_if_neq(border);
         fill.set_if_neq(BackgroundColor(background));
     }

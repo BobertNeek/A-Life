@@ -1795,16 +1795,22 @@ fn apply_production_runtime_load(world: &mut World) {
                 message: "FVR05 UX resource missing during runtime load".to_string(),
             })?
             .clone();
-        let slot_path = world.get_resource::<menu::MenuState>().and_then(|menu| menu.slot_to_load.clone());
-        let save_path = slot_path.clone().unwrap_or_else(|| PathBuf::from(&current_ux.settings.runtime_save_path));
+        let slot_path = world
+            .get_resource::<menu::MenuState>()
+            .and_then(|menu| menu.slot_to_load.clone());
+        let save_path = slot_path
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(&current_ux.settings.runtime_save_path));
         let worker_path = save_path.clone();
         let asset_root = current_ux.asset_root.clone();
         let (durable, loaded) = crate::bevy_shell::run_authoritative_command(world, move |_| {
             crate::GpuDurableSaveManifest::open_loaded(worker_path, asset_root).map_err(Into::into)
         })?;
         let population = if slot_path.is_some() {
-            loaded.save.creatures.len().try_into().map_err(|_| GameAppShellError::InvalidProductionFrontend {
-                message: "World slot has an unsupported population".into(),
+            loaded.save.creatures.len().try_into().map_err(|_| {
+                GameAppShellError::InvalidProductionFrontend {
+                    message: "World slot has an unsupported population".into(),
+                }
             })?
         } else {
             current_ux.population
@@ -1871,7 +1877,8 @@ fn apply_production_runtime_load(world: &mut World) {
             RuntimePlaybackState::Running
         };
         let mode = candidate_settings.playback_mode();
-        let cross_world = slot_path.is_some() && save_path != Path::new(&current_ux.settings.runtime_save_path);
+        let cross_world =
+            slot_path.is_some() && save_path != Path::new(&current_ux.settings.runtime_save_path);
         let cross_world_launch = cross_world.then(|| {
             let launch = crate::AppShellLaunchConfig {
                 fixture_root: current_ux.asset_root.clone(),
@@ -1889,7 +1896,9 @@ fn apply_production_runtime_load(world: &mut World) {
             let staging_backend = runtime.new_staging_like_live()?;
             if let Some((launch, archive, config)) = cross_world_launch {
                 let mut candidate = crate::GpuLiveBrainRuntime::from_validated_launch_config(
-                    staging_backend, &launch, &config,
+                    staging_backend,
+                    &launch,
+                    &config,
                 )?;
                 candidate.attach_lineage_archive(
                     alife_archive::LineageLibraryConfig::profile_default(&archive),
@@ -6052,7 +6061,10 @@ fn sync_fvr04_camera_follow(
         }
         let (_, origin, elapsed) = glide.get_or_insert((id, *transform, 0.));
         const GLIDE_SECONDS: f32 = 0.4;
-        *elapsed = if ux.as_ref().is_some_and(|ux| ux.settings.preferences.reduced_motion) {
+        *elapsed = if ux
+            .as_ref()
+            .is_some_and(|ux| ux.settings.preferences.reduced_motion)
+        {
             GLIDE_SECONDS
         } else {
             (*elapsed + time.delta_secs()).min(GLIDE_SECONDS)
