@@ -105,6 +105,17 @@ fn r12_pending_fixture() -> (
     ExperiencePatch,
     alife_core::NeuralReceptorFrame,
 ) {
+    r12_pending_fixture_for_block(false)
+}
+
+fn r12_pending_fixture_for_block(
+    blocked: bool,
+) -> (
+    GpuClosedLoopBackend,
+    alife_gpu_backend::GpuBrainHandle,
+    ExperiencePatch,
+    alife_core::NeuralReceptorFrame,
+) {
     let phenotype = support::controlled_learning_n512_phenotype(1.0);
     let organism = alife_core::OrganismId(12_004);
     let mut backend =
@@ -119,6 +130,36 @@ fn r12_pending_fixture() -> (
         true,
         2,
     );
+    let source = if blocked {
+        let mut candidates = source.candidates().to_vec();
+        for (index, candidate) in candidates.iter_mut().enumerate() {
+            candidate.kind = alife_core::ActionKind::Move;
+            candidate.family = if index == 0 {
+                alife_core::CandidateActionFamily::Approach
+            } else {
+                alife_core::CandidateActionFamily::Avoid
+            };
+            candidate.action_id = alife_core::ActionId(101 + index as u32);
+            candidate.target = alife_core::ActionTarget::new(
+                Some(alife_core::WorldEntityId(17 + index as u64)),
+                Some(Vec3f::new(1.0 + index as f32, 0.0, 0.0)),
+            );
+        }
+        alife_core::PerceptionFrame::new(
+            source.organism_id(),
+            source.tick(),
+            source.sensor_profile(),
+            source.sensory().clone(),
+            source.body(),
+            *source.homeostasis(),
+            candidates,
+            source.profile_provenance(),
+            Vec::new(),
+        )
+        .unwrap()
+    } else {
+        source
+    };
     let physiology = CreatureGenome::early_mammal_founder(
         42,
         FoundationGeneticIdentity::new(42, 1, 1, handle.class_id()).unwrap(),
@@ -171,14 +212,60 @@ fn r12_pending_fixture() -> (
     // Declared physical/prediction fixtures exercise transaction mechanics only.
     // Chemistry and the selected joint command come from their real owners.
     let work = alife_core::CognitiveWorkReceipt::zero();
-    let outcome = measured
-        .outcome()
-        .clone()
-        .with_v11_joint(
-            alife_core::JointPhysicalOutcome::new(measured.outcome().physical, Vec::new()).unwrap(),
-            work,
-        )
-        .unwrap();
+    let outcome = if blocked {
+        let locomotion = &bundle.channels[0];
+        assert_eq!(bundle.channels.len(), 1);
+        assert_eq!(locomotion.channel, alife_core::MotorChannel::Locomotion);
+        let physical = PhysicalActionOutcome {
+            contact: PhysicalContactKind::Blocked,
+            target_entity: Some(alife_core::WorldEntityId(42)),
+            displacement: Vec3f::ZERO,
+            collision_normal: None,
+            energy_cost: NormalizedScalar::new(0.05).unwrap(),
+        };
+        let effort = BodyEventDelta {
+            energy: -0.05,
+            ..BodyEventDelta::zero()
+        };
+        let fact =
+            alife_core::experience::ChannelPhysicalOutcome::new(locomotion.channel, physical)
+                .unwrap()
+                .with_execution_evidence(
+                    alife_core::ExecutedChannelEvidenceV1::new(
+                        locomotion.primitive,
+                        locomotion.target.and_then(|t| t.entity),
+                        false,
+                        effort,
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+        let joint = JointPhysicalOutcome::new(physical, Vec::new())
+            .unwrap()
+            .with_channel_outcomes(vec![fact])
+            .unwrap();
+        let after = chemistry
+            .advance(Tick(frame.tick().raw() + 1), effort, &physiology)
+            .unwrap();
+        let mut outcome = measured.outcome().clone();
+        outcome.success = false;
+        outcome.frustration_delta = NormalizedScalar::new(0.15).unwrap();
+        outcome
+            .with_measured_physiology(MeasuredPhysiologyTransition::new(chemistry, after).unwrap())
+            .unwrap()
+            .with_v12_joint(joint, work)
+            .unwrap()
+    } else {
+        measured
+            .outcome()
+            .clone()
+            .with_v11_joint(
+                alife_core::JointPhysicalOutcome::new(measured.outcome().physical, Vec::new())
+                    .unwrap(),
+                work,
+            )
+            .unwrap()
+    };
     let target = alife_core::PredictionTargetReceipt::for_successor(
         organism,
         ExperienceSequenceId(1),
@@ -190,7 +277,12 @@ fn r12_pending_fixture() -> (
         SemanticStateVector::new(vec![0.4, 0.3]).unwrap(),
     )
     .unwrap();
-    let patch = ExperiencePatch::new_v11_with_decision(
+    let seal = if blocked {
+        ExperiencePatch::new_v12_with_decision
+    } else {
+        ExperiencePatch::new_v11_with_decision
+    };
+    let patch = seal(
         measured.pre_action().clone(),
         measured.decision().clone(),
         bundle,
@@ -208,6 +300,52 @@ fn r12_pending_fixture() -> (
         None
     );
     (backend, handle, patch, receptors)
+}
+
+#[test]
+fn blocked_locomotion_credit_keeps_the_unchosen_route_unchanged() {
+    let (mut backend, handle, patch, receptors) = r12_pending_fixture_for_block(true);
+    let before = backend.plasticity_probe_for_test(handle).unwrap();
+    let credit = OutcomeCreditPacket::from_sealed_patch(&patch)
+        .unwrap()
+        .with_biochemical_receptors(&receptors)
+        .unwrap();
+    assert!(credit.modulator().frustration() > 0.0);
+    let learning = backend
+        .apply_sealed_outcome(handle, &patch, &receptors)
+        .unwrap();
+    let after = backend.plasticity_probe_for_test(handle).unwrap();
+    let selected = patch.decision().selected_action.action_id;
+    let unchosen = if selected == alife_core::ActionId(101) {
+        alife_core::CandidateActionFamily::Avoid
+    } else {
+        alife_core::CandidateActionFamily::Approach
+    };
+    let phenotype = support::controlled_learning_n512_phenotype(1.0);
+    let upload = alife_gpu_backend::GpuPhenotypeUpload::try_from(&phenotype).unwrap();
+    let unchosen_rows = upload
+        .decoder_eligibility_metadata
+        .iter()
+        .filter(|row| {
+            row.decoder_head == alife_core::DecoderHeadKind::ActionCandidate.raw()
+                && row.family == u32::from(unchosen.raw())
+        })
+        .collect::<Vec<_>>();
+    assert!(!unchosen_rows.is_empty());
+    for row in unchosen_rows {
+        let offset = row.global_synapse_id as usize;
+        assert_eq!(after.active_fast[offset], before.active_fast[offset]);
+    }
+    assert_eq!(after.active_lifetime, before.active_lifetime);
+    assert!(backend.pending_eligibility(handle).unwrap().is_none());
+    assert!(backend
+        .apply_sealed_outcome(handle, &patch, &receptors)
+        .is_err());
+    eprintln!(
+        "blocked locomotion frustration={} fast_updates={}",
+        credit.modulator().frustration(),
+        learning.fast_weights_changed
+    );
 }
 
 fn r12_assert_no_promotion(

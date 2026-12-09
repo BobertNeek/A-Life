@@ -131,6 +131,28 @@ struct GpuDendriticBranchRecord {
 struct GpuDendriticInputRecord {
   source:u32, weight_bits:u32, reserved0:u32, reserved1:u32,
 }
+const GPU_VNEXT_MAGIC_V1:u32 = 0x564e0001u;
+const GPU_VNEXT_CONFIG_WORDS:u32 = 16u;
+const GPU_VNEXT_SPARSE_EDGE_WORDS:u32 = 4u;
+const GPU_VNEXT_MAX_SPARSE_EDGES:u32 = 1024u;
+const GPU_VNEXT_KV_WORDS:u32 = 256u;
+const GPU_VNEXT_STATE_WORDS:u32 = 272u;
+const VNEXT_FLAG_GATED_ONLY_ATP:u32 = 1u;
+const VNEXT_FLAG_SILENT_INNER_SPEECH:u32 = 2u;
+const VNEXT_FLAG_KV_SCRATCHPAD:u32 = 4u;
+const VNEXT_FLAG_CONSEQUENCE_ROLLOUT:u32 = 8u;
+const VNEXT_FLAG_SPARSE_EDGES:u32 = 16u;
+const VNEXT_FLAG_SEMANTIC_ROLE_SUMMARY:u32 = 32u;
+const VNEXT_FLAG_LEXICAL_MIRROR:u32 = 64u;
+struct GpuVNextConfigRecord {
+  magic_version:u32, flags:u32, max_ponder_microsteps:u32, ponder_conflict_margin_bits:u32,
+  inner_speech_gain_bits:u32, kv_decay_bits:u32, kv_write_gain_bits:u32, kv_read_gain_bits:u32,
+  kv_write_gate_neuron:u32, kv_reset_gate_neuron:u32, consequence_rollout_gain_bits:u32, sparse_edge_count:u32,
+  semantic_role_gain_bits:u32, lexical_mirror_gain_bits:u32,
+}
+struct GpuVNextSparseEdgeRecord {
+  source:u32, target_neuron:u32, weight_bits:u32, route:u32,
+}
 struct GpuSlotLearningStateRecord {
   schema_version:u32, active_weight_bank:u32, active_eligibility_bank:u32, pending_valid:u32,
   active_weight_generation_lo:u32, active_weight_generation_hi:u32, active_eligibility_generation_lo:u32, active_eligibility_generation_hi:u32,
@@ -553,9 +575,50 @@ fn sparse_selector_request_spans_valid(header:GpuPerceptionHeader) -> bool {
   return true;
 }
 
+fn load_vnext_config(offset:u32) -> GpuVNextConfigRecord {
+  if (offset == 0u || !plan_span_within(offset, GPU_VNEXT_CONFIG_WORDS)) {
+    return GpuVNextConfigRecord(0u, 0u, 4u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
+  }
+  let magic = immutable_plan_words[offset];
+  if (magic != GPU_VNEXT_MAGIC_V1) {
+    return GpuVNextConfigRecord(0u, 0u, 4u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
+  }
+  return GpuVNextConfigRecord(
+    magic,
+    immutable_plan_words[offset + 1u],
+    immutable_plan_words[offset + 2u],
+    immutable_plan_words[offset + 3u],
+    immutable_plan_words[offset + 4u],
+    immutable_plan_words[offset + 5u],
+    immutable_plan_words[offset + 6u],
+    immutable_plan_words[offset + 7u],
+    immutable_plan_words[offset + 8u],
+    immutable_plan_words[offset + 9u],
+    immutable_plan_words[offset + 10u],
+    immutable_plan_words[offset + 11u],
+    immutable_plan_words[offset + 12u],
+    immutable_plan_words[offset + 13u]
+  );
+}
+
+fn load_vnext_sparse_edge(offset:u32) -> GpuVNextSparseEdgeRecord {
+  return GpuVNextSparseEdgeRecord(
+    immutable_plan_words[offset],
+    immutable_plan_words[offset + 1u],
+    immutable_plan_words[offset + 2u],
+    immutable_plan_words[offset + 3u]
+  );
+}
+
 fn validate_slice_a_slot(slot_index:u32, header:GpuPerceptionHeader) -> bool {
   let slot = brain_slots[slot_index];
   let selector_span_valid = sparse_selector_request_spans_valid(header);
+  let vnext_plan_ok = slot.reserved[1] == 0u
+    || plan_span_within(slot.reserved[1], GPU_VNEXT_CONFIG_WORDS);
+  let vnext_state_ok = slot.reserved[2] == 0u
+    || state_span_within(slot.reserved[2], GPU_VNEXT_STATE_WORDS);
+  let vnext_cfg = load_vnext_config(slot.reserved[1]);
+  let max_allowed_steps = max(slot.microstep_count, vnext_cfg.max_ponder_microsteps);
   var valid = header.brain_slot_index == slot_index
     && slot.schema_version == GPU_CLOSED_LOOP_LAYOUT_VERSION
     && header.schema_version == GPU_CLOSED_LOOP_LAYOUT_VERSION
@@ -564,11 +627,11 @@ fn validate_slice_a_slot(slot_index:u32, header:GpuPerceptionHeader) -> bool {
     && slot.slot_generation == header.slot_generation
     && slot.neuron_count == header.neuron_count
     && header.microstep_count >= 1u
-    && header.microstep_count <= slot.microstep_count
+    && header.microstep_count <= max_allowed_steps
     && header.active_activation_side <= 1u
     && slot.extension_record_offset != 0xffffffffu
     && state_span_within(slot.extension_record_offset, 20u)
-    && valid_joint_motor_mode(slot.reserved[0]) && slot.reserved[1] == 0u && slot.reserved[2] == 0u
+    && valid_joint_motor_mode(slot.reserved[0]) && vnext_plan_ok && vnext_state_ok
     && (header.dispatch_generation_lo != 0u || header.dispatch_generation_hi != 0u)
     && selector_span_valid;
   if (!valid) { return false; }

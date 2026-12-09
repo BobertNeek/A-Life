@@ -164,6 +164,47 @@ impl<'de> Deserialize<'de> for StructuralPlasticityState {
 }
 
 impl StructuralPlasticityState {
+    /// Move a retained graph into a larger topology without changing earned
+    /// scores, ages, or the local search budget.
+    pub fn remap_growth_anchors(
+        &self,
+        anchors: &[u32],
+        target_count: u32,
+    ) -> Result<Self, StructuralPlasticityError> {
+        self.validate_contract()?;
+        if anchors.len() != self.neuron_count as usize
+            || target_count < self.neuron_count
+            || anchors.iter().any(|&index| index >= target_count)
+            || anchors.windows(2).any(|pair| pair[0] >= pair[1])
+        {
+            return Err(StructuralPlasticityError::NodeOutOfRange);
+        }
+        let mut mapped = self.clone();
+        mapped.neuron_count = target_count;
+        for candidate in mapped.candidates.values_mut().flatten() {
+            candidate.source = anchors[candidate.source as usize];
+            candidate.target = anchors[candidate.target as usize];
+        }
+        mapped.connections = self
+            .connections
+            .iter()
+            .map(|(&target, connections)| {
+                let mapped_target = anchors[target as usize];
+                let edges = connections
+                    .iter()
+                    .map(|edge| SparseConnection {
+                        source: anchors[edge.source as usize],
+                        target: mapped_target,
+                        ..*edge
+                    })
+                    .collect();
+                (mapped_target, edges)
+            })
+            .collect();
+        mapped.validate_contract()?;
+        Ok(mapped)
+    }
+
     pub fn new(
         neuron_count: u32,
         config: StructuralPlasticityConfig,

@@ -1410,6 +1410,9 @@ fn world_from_layout(
             WorldObjectKind::Obstacle => {
                 builder.obstacle(object.label, object.position, object.radius)
             }
+            WorldObjectKind::PressurePlate => {
+                builder.pressure_plate(object.label, object.position, object.radius)
+            }
             WorldObjectKind::Token => {
                 let token_id = object.token_id.ok_or(ScaffoldContractError::InvalidId)?;
                 if object.teacher_channel.is_some() {

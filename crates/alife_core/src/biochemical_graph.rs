@@ -733,6 +733,69 @@ impl BiochemicalPhenotype {
         Ok(result)
     }
 
+    /// Cross-platform equivalence against freshly expressed chemistry.
+    /// Allows at most 4 ULPs on fields scaled by platform `libm` (`exp2`/`powf`)
+    /// while requiring exact equality on all structural and linear fields.
+    pub fn matches_expressed(&self, other: &Self) -> bool {
+        fn f32_within_ulps(a: f32, b: f32, max_ulps: u32) -> bool {
+            if a == b {
+                return true;
+            }
+            if !a.is_finite() || !b.is_finite() || a.is_sign_negative() != b.is_sign_negative() {
+                return false;
+            }
+            a.to_bits().abs_diff(b.to_bits()) <= max_ulps
+        }
+        const MAX_LIBM_ULPS: u32 = 4;
+        self.value_profile == other.value_profile
+            && self.schema_version == other.schema_version
+            && self.species_budget == other.species_budget
+            && self.reaction_budget == other.reaction_budget
+            && self.reactions == other.reactions
+            && self.compiled == other.compiled
+            && self.species.len() == other.species.len()
+            && self.species.iter().zip(&other.species).all(|(a, b)| {
+                a.id == b.id
+                    && a.kind == b.kind
+                    && a.compartment == b.compartment
+                    && a.minimum == b.minimum
+                    && a.maximum == b.maximum
+                    && f32_within_ulps(a.baseline, b.baseline, MAX_LIBM_ULPS)
+                    && f32_within_ulps(a.decay_retention, b.decay_retention, MAX_LIBM_ULPS)
+            })
+            && self.emitters.len() == other.emitters.len()
+            && self.emitters.iter().zip(&other.emitters).all(|(a, b)| {
+                a.source == b.source
+                    && a.target == b.target
+                    && a.cadence_ticks == b.cadence_ticks
+                    && a.threshold == b.threshold
+                    && a.response == b.response
+                    && a.inverted == b.inverted
+                    && a.developmental_expression_floor == b.developmental_expression_floor
+                    && f32_within_ulps(a.gain, b.gain, MAX_LIBM_ULPS)
+            })
+            && self.receptors.len() == other.receptors.len()
+            && self.receptors.iter().zip(&other.receptors).all(|(a, b)| {
+                a.source == b.source
+                    && a.target == b.target
+                    && a.threshold == b.threshold
+                    && a.nominal == b.nominal
+                    && a.digital == b.digital
+                    && f32_within_ulps(a.gain, b.gain, MAX_LIBM_ULPS)
+            })
+            && self.neuroemitters.len() == other.neuroemitters.len()
+            && self
+                .neuroemitters
+                .iter()
+                .zip(&other.neuroemitters)
+                .all(|(a, b)| {
+                    a.source == b.source
+                        && a.target == b.target
+                        && a.threshold == b.threshold
+                        && f32_within_ulps(a.gain, b.gain, MAX_LIBM_ULPS)
+                })
+    }
+
     pub const fn value_profile(&self) -> crate::chemistry::BiologicalValueProfile {
         self.value_profile
     }
@@ -1692,6 +1755,45 @@ impl BiochemicalGraphState {
         Ok(frame)
     }
 
+    /// Sets the concentration of species driving `target` to produce `desired_signal`
+    /// in `[0.0, 1.0]` through the phenotype's compiled receptors (harness/training only).
+    /// Returns `Ok(true)` if at least one receptor matched `target`.
+    pub fn set_target_concentration(
+        &mut self,
+        phenotype: &BiochemicalPhenotype,
+        target: BiochemicalTargetLocus,
+        desired_signal: f32,
+    ) -> Result<bool, ScaffoldContractError> {
+        self.validate_against(phenotype)?;
+        if !desired_signal.is_finite() || !(0.0..=1.0).contains(&desired_signal) {
+            return Err(ScaffoldContractError::ScalarOutOfRange);
+        }
+        let Some(group) = phenotype
+            .compiled
+            .receptor_groups
+            .iter()
+            .find(|group| group.target == target)
+        else {
+            return Ok(false);
+        };
+        let mut updated = false;
+        for &(receptor_index, species_index) in &group.inputs {
+            let receptor = phenotype.receptors[receptor_index];
+            let species = phenotype.species[species_index];
+            if receptor.gain > 0.0 && !receptor.digital {
+                let target_concentration = if desired_signal <= receptor.nominal {
+                    receptor.threshold.min(species.minimum)
+                } else {
+                    receptor.threshold + (desired_signal - receptor.nominal) / receptor.gain
+                };
+                self.concentrations[species_index] =
+                    target_concentration.clamp(species.minimum, species.maximum);
+                updated = true;
+            }
+        }
+        Ok(updated)
+    }
+
     pub fn validate_against(
         &self,
         phenotype: &BiochemicalPhenotype,
@@ -2291,6 +2393,7 @@ mod awake_rest_v1_tests {
             damage: 0.2,
             temperature_stress: 0.3,
             nutrition: 0.4,
+            ingested_repair_v1: 0.0,
             social_contact: 0.5,
             player_reward: 0.6,
             social_disapproval_v1: 0.0,

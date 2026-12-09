@@ -270,6 +270,8 @@ impl GpuLiveBrainRuntime {
                         handle,
                         sleep_config: Some(sleep_config),
                         context: Some(AuthoritativeSleepContext {
+                            structural_edits_enabled: self.sleep_structural_edits_enabled,
+                            reserve_structural_edits: self.reserve_structural_edits,
                             memory: self
                                 .memories
                                 .get_mut(&raw)
@@ -573,12 +575,18 @@ impl GpuLiveBrainRuntime {
                 };
                 grounded_perception_wall_ns = grounded_perception_wall_ns
                     .saturating_add(grounded_perception_started.map_or(0, elapsed_ns));
+                let alias_evidence = alife_runtime::canonical_preparation::bound_alias_evidence(
+                    &draft, &resident.language_grounding,
+                );
                 Ok(CapturedLivePreparation {
                     handle,
                     world_entity_id,
                     input: CapturedCpuPreparation {
-                        approximate_cache: (!audited_cognition)
+                        forecast_enabled: self.candidate_forecasts_enabled,
+                        lookahead_enabled: self.candidate_lookahead_enabled,
+                        approximate_cache: (!audited_cognition && alias_evidence.is_empty())
                             .then(|| resident.approximate_cache.clone()),
+                        alias_evidence,
                         draft,
                         candidate_binding,
                         sequence_id: ExperienceSequenceId(resident.next_sequence),
@@ -940,6 +948,11 @@ impl GpuLiveBrainRuntime {
                 training_rows.push((
                     prepared.frame.clone(),
                     prepared.memory_upload.clone(),
+                    if self.capture_foundation_recall_sources {
+                        prepared.memory_recall.context().candidates.clone()
+                    } else {
+                        Vec::new()
+                    },
                     before,
                     after,
                     behavior,
@@ -963,6 +976,16 @@ impl GpuLiveBrainRuntime {
                 return Err(ScaffoldContractError::InvalidDecisionEvidence.into());
             }
             self.record_gpu_tick_metrics(&gpu_ticks)?;
+            #[cfg(feature = "hot-weight-workbench")]
+            if let Some(uploads) = &mut self.qualia_candidate_uploads {
+                for (prepared, gpu_tick) in batch.iter().zip(&gpu_ticks) {
+                    if gpu_tick.frame_digest != prepared.frame.frame_digest() {
+                        return Err(ScaffoldContractError::InvalidDecisionEvidence.into());
+                    }
+                    uploads.push((prepared.frame.organism_id(), gpu_tick.frame_digest,
+                        prepared.memory_upload.cognitive_records().to_vec()));
+                }
+            }
             // These inputs were accepted by the authoritative GPU dispatch.
             // A prepared packet or a setup-only prime is not a delivery receipt.
             if let Some(prior) = self.semantic_prior.as_mut() {
@@ -991,7 +1014,7 @@ impl GpuLiveBrainRuntime {
                     message: format!("selected action processing failed: {error}"),
                 })?;
             #[cfg(feature = "foundation-training")]
-            for (frame, memory_upload, before, after_inference, behavior, work, throttle) in
+            for (frame, memory_upload, memory_sources, before, after_inference, behavior, work, throttle) in
                 training_rows
             {
                 let patch = self
@@ -1032,6 +1055,7 @@ impl GpuLiveBrainRuntime {
                         activity_evidence,
                         frame,
                         memory_upload,
+                        memory_sources,
                         before,
                         after_inference,
                         behavior,

@@ -308,8 +308,82 @@ pub struct TrainingGradientProbe {
     pub gradients: Vec<f32>,
 }
 
+/// Opt-in vNext neural substrate replay context (KV scratchpad, silent inner speech,
+/// lexical mirror, vNext sparse routing edges, and adaptive ponder microsteps).
+/// Leaving this unset on `FoundationTrainer` preserves 100% bit-identical legacy replay semantics.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct VNextReplayContext {
+    pub config: alife_core::VNextNeuralConfig,
+    /// Fixed sparse cross-lobe routing edges `(source, target, weight)`.
+    #[serde(default)]
+    pub sparse_edges: Vec<(u32, u32, f32)>,
+    /// Initial 16x16 KV scratchpad (empty => all zeros; otherwise length `VNEXT_KV_LEN` = 256).
+    #[serde(default)]
+    pub initial_kv_scratchpad: Vec<f32>,
+}
+
+impl Default for VNextReplayContext {
+    fn default() -> Self {
+        Self {
+            config: alife_core::VNextNeuralConfig::default(),
+            sparse_edges: Vec::new(),
+            initial_kv_scratchpad: Vec::new(),
+        }
+    }
+}
+
+impl VNextReplayContext {
+    pub fn has_active_features(&self) -> bool {
+        self.config.is_enabled() || !self.sparse_edges.is_empty()
+    }
+
+    pub fn flags_u32(&self) -> u32 {
+        self.config.flags_u32(!self.sparse_edges.is_empty())
+    }
+
+    pub fn effective_microsteps(&self, phenotype: &BrainPhenotype) -> u8 {
+        phenotype
+            .microstep_count()
+            .max(self.config.max_ponder_microsteps)
+    }
+
+    pub fn validate_for(&self, phenotype: &BrainPhenotype) -> Result<(), ScaffoldContractError> {
+        let n = phenotype.neuron_count();
+        self.config.validate_for_neuron_count(n)?;
+        if self.sparse_edges.len() > alife_core::MAX_VNEXT_SPARSE_EDGES {
+            return Err(ScaffoldContractError::InvalidSparseProjectionSchema);
+        }
+        for &(src, tgt, w) in &self.sparse_edges {
+            if src >= n || tgt >= n || !w.is_finite() {
+                return Err(ScaffoldContractError::InvalidSparseProjectionSchema);
+            }
+        }
+        if !self.initial_kv_scratchpad.is_empty()
+            && (self.initial_kv_scratchpad.len() != alife_core::VNEXT_KV_LEN
+                || self.initial_kv_scratchpad.iter().any(|v| !v.is_finite()))
+        {
+            return Err(ScaffoldContractError::InvalidSparseProjectionSchema);
+        }
+        Ok(())
+    }
+}
+
 impl TrainingSequence {
     pub fn validate_for(&self, phenotype: &BrainPhenotype) -> Result<(), ScaffoldContractError> {
+        self.validate_for_vnext(phenotype, None)
+    }
+
+    pub fn validate_for_vnext(
+        &self,
+        phenotype: &BrainPhenotype,
+        vnext: Option<&VNextReplayContext>,
+    ) -> Result<(), ScaffoldContractError> {
+        if let Some(ctx) = vnext {
+            ctx.validate_for(phenotype)?;
+        }
+        let max_microsteps = vnext.map_or(u32::from(phenotype.microstep_count()), |ctx| {
+            u32::from(ctx.effective_microsteps(phenotype))
+        });
         let n = phenotype.neuron_count() as usize;
         let finite = |xs: &[f32]| xs.iter().all(|x| x.is_finite());
         if self.ticks.is_empty()
@@ -353,7 +427,7 @@ impl TrainingSequence {
                 || !finite(&tick.encoded_inputs)
                 || !tick.projection_gain.is_finite()
                 || !tick.local_threshold_shift.is_finite()
-                || tick.microstep_count > u32::from(phenotype.microstep_count())
+                || tick.microstep_count > max_microsteps
                 || tick.enabled_routes.len() != phenotype.projections().len()
                 || tick.effective_weight_offsets.len() != phenotype.synapses().len()
                 || !finite(&tick.effective_weight_offsets)
@@ -663,6 +737,99 @@ impl StageTrainableMask {
             .iter()
             .enumerate()
             .filter(|(_, synapse)| matches!(synapse.kind(), CompiledSynapseKind::Recurrent))
+            .map(|(index, _)| index as u32)
+            .collect::<Vec<_>>();
+        Self::from_synapse_indices(phenotype, &selected)
+    }
+
+    /// Build a strictly framework-preserving trainable mask from a `qualia.framework_mask.v1` JSON
+    /// document (e.g., `r62_framework_mask.json`).
+    ///
+    /// Hard-freezes:
+    /// - Every `SpeechPayload` decoder synapse and every `idle` (`1728..1744`) / `other` (`1840..1856`)
+    ///   action-candidate decoder synapse,
+    /// - Every recurrent or decoder synapse targeting any protected neuron listed under
+    ///   `protected_neurons.all_protected_ids` (or the union of named protected neuron banks),
+    /// - Every synapse whose index appears in `protected_decoder_edits`.
+    /// Only synapses targeting unprotected plastic-reserve or free-motor neurons remain trainable.
+    pub fn from_framework_mask_json(
+        phenotype: &BrainPhenotype,
+        mask_json: &str,
+    ) -> Result<Self, ScaffoldContractError> {
+        Self::from_framework_mask_json_with_options(phenotype, mask_json, false)
+    }
+
+    /// Variant of `from_framework_mask_json` that can optionally unlock ONLY the 8 pure
+    /// generic-latch approach steering neurons (`[1776, 1777, 1778, 1779, 1782, 1783, 1788, 1789]`,
+    /// which hold zero R62 language/memory/KV/pain branches and exclude `motor_protected` `1784/1791`),
+    /// giving Phase 3 WGSL vNext PPO full L/R/uphill steering authority over `Approach` while
+    /// preserving every protected R62 circuit bit-identically.
+    pub fn from_framework_mask_json_with_options(
+        phenotype: &BrainPhenotype,
+        mask_json: &str,
+        unlock_approach_steer: bool,
+    ) -> Result<Self, ScaffoldContractError> {
+        let doc: serde_json::Value = serde_json::from_str(mask_json)
+            .map_err(|_| ScaffoldContractError::PhenotypeCompile)?;
+        if doc.get("schema").and_then(|v| v.as_str()) != Some("qualia.framework_mask.v1") {
+            return Err(ScaffoldContractError::PhenotypeCompile);
+        }
+        let mut protected_neurons = std::collections::BTreeSet::<u32>::new();
+        // Always protect idle (1728..1744), other/vocalize (1840..1856), and speech bank (1856..1888)
+        for n in (1728..1744).chain(1840..1888) {
+            protected_neurons.insert(n);
+        }
+        let mut hard_motor_protected = std::collections::BTreeSet::<u32>::new();
+        if let Some(prot) = doc.get("protected_neurons").and_then(|v| v.as_object()) {
+            if let Some(mp) = prot.get("motor_protected").and_then(|v| v.as_array()) {
+                for id in mp.iter().filter_map(|v| v.as_u64()) {
+                    hard_motor_protected.insert(id as u32);
+                }
+            }
+            for arr in prot.values().filter_map(|v| v.as_array()) {
+                for id in arr.iter().filter_map(|v| v.as_u64()) {
+                    protected_neurons.insert(id as u32);
+                }
+            }
+        }
+        if unlock_approach_steer {
+            // Pure generic-latch approach steering pool (zero R62 language/KV/pain branches!)
+            for n in [1776_u32, 1777, 1778, 1779, 1782, 1783, 1788, 1789] {
+                if !hard_motor_protected.contains(&n) {
+                    protected_neurons.remove(&n);
+                }
+            }
+        }
+        let mut protected_synapse_indices = std::collections::BTreeSet::<usize>::new();
+        if let Some(edits) = doc.get("protected_decoder_edits").and_then(|v| v.as_array()) {
+            for item in edits {
+                if let Some(idx) = item.get("index").and_then(|v| v.as_u64()) {
+                    protected_synapse_indices.insert(idx as usize);
+                }
+            }
+        }
+        let selected = phenotype
+            .synapses()
+            .iter()
+            .enumerate()
+            .filter(|(index, synapse)| {
+                if protected_synapse_indices.contains(index) {
+                    return false;
+                }
+                match synapse.kind() {
+                    CompiledSynapseKind::Recurrent => {
+                        !protected_neurons.contains(&synapse.target())
+                    }
+                    CompiledSynapseKind::Decoder(coord) => {
+                        if coord.head() == alife_core::DecoderHeadKind::SpeechPayload {
+                            return false;
+                        }
+                        // For ActionCandidate, source is the motor neuron (`1728..1855`).
+                        !protected_neurons.contains(&synapse.source())
+                            && !protected_neurons.contains(&synapse.target())
+                    }
+                }
+            })
             .map(|(index, _)| index as u32)
             .collect::<Vec<_>>();
         Self::from_synapse_indices(phenotype, &selected)

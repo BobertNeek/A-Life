@@ -76,6 +76,8 @@ fn native_selection_can_reach_an_observed_far_focus_without_rewriting_the_brain(
     )
     .unwrap();
     let mut input = CanonicalPreparationInput {
+        lookahead_enabled: false,
+        alias_evidence: Default::default(),
         draft,
         candidate_binding: None,
         sequence_id: ExperienceSequenceId(1),

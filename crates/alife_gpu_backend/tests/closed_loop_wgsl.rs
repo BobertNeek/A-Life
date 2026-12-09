@@ -208,7 +208,14 @@ fn closed_loop_wgsl_parses_validates_and_exposes_only_the_required_entries() {
                 .expect("recurrent shader must clear v1.1 work counters before microsteps");
             assert_eq!(clear.stage, ShaderStage::Compute);
             assert_eq!(clear.workgroup_size, [1, 1, 1]);
-            2
+            let kv = module
+                .entry_points
+                .iter()
+                .find(|point| point.name == "update_kv_scratchpad")
+                .expect("recurrent shader must expose update_kv_scratchpad");
+            assert_eq!(kv.stage, ShaderStage::Compute);
+            assert_eq!(kv.workgroup_size, [64, 1, 1]);
+            3
         } else {
             1
         };
@@ -236,11 +243,22 @@ fn recurrent_shader_has_four_host_specialized_microstep_variants() {
         .filter_map(|(_, value)| value.name.as_deref())
         .collect::<Vec<_>>();
     assert!(overrides.contains(&"microstep_index"));
-    for count in 2..=4 {
+    for count in 2..=8 {
         assert!(GpuClosedLoopPipelines::validate_microstep_count(count).is_ok());
     }
     assert!(GpuClosedLoopPipelines::validate_microstep_count(1).is_err());
-    assert!(GpuClosedLoopPipelines::validate_microstep_count(5).is_err());
+    assert!(GpuClosedLoopPipelines::validate_microstep_count(9).is_err());
+    let entry_names: Vec<_> = module
+        .entry_points
+        .iter()
+        .map(|ep| ep.name.as_str())
+        .collect();
+    assert!(entry_names.contains(&"update_kv_scratchpad"));
+    let decode_mod = validated_module(CLOSED_LOOP_DECODE_WGSL);
+    assert!(decode_mod
+        .entry_points
+        .iter()
+        .any(|ep| ep.name == "consequence_rollout_top2"));
 }
 
 #[test]
@@ -420,10 +438,18 @@ fn ping_pong_side_is_exact_for_two_three_and_four_microsteps() {
             GpuClosedLoopPipelines::final_activation_side(initial, 4).unwrap(),
             initial
         );
+        assert_eq!(
+            GpuClosedLoopPipelines::final_activation_side(initial, 5).unwrap(),
+            initial ^ 1
+        );
+        assert_eq!(
+            GpuClosedLoopPipelines::final_activation_side(initial, 8).unwrap(),
+            initial
+        );
     }
     assert!(GpuClosedLoopPipelines::final_activation_side(2, 3).is_err());
     assert!(GpuClosedLoopPipelines::final_activation_side(0, 1).is_err());
-    assert!(GpuClosedLoopPipelines::final_activation_side(0, 5).is_err());
+    assert!(GpuClosedLoopPipelines::final_activation_side(0, 9).is_err());
 }
 
 #[test]

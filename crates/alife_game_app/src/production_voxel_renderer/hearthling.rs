@@ -1332,6 +1332,7 @@ mod tests {
             addressee: None,
             source_position: alife_core::Vec3f::ZERO,
             tokens: vec![alife_core::LanguageTokenId::new(7).unwrap()],
+            speech_act: None,
             confidence: alife_core::Confidence::new(1.0).unwrap(),
             teacher_channel: None,
             emitted_tick: Tick::new(10),

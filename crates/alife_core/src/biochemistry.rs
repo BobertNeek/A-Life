@@ -272,6 +272,11 @@ impl BodyState {
                 let repair = repair_signal.map_or(recovery * organ.repair_capacity, |signal| {
                     signal * organ.repair_capacity * cadence_steps as f32 * turnover
                 });
+                let repair = if event.ingested_repair_v1 > 0.0 {
+                    repair + event.ingested_repair_v1 * organ.repair_capacity
+                } else {
+                    repair
+                };
                 let repair = repair
                     .min(organ.damage.max(1.0 - organ.integrity))
                     .min(organ.energy);
@@ -490,6 +495,10 @@ pub struct BodyEventDelta {
     pub damage: f32,
     pub temperature_stress: f32,
     pub nutrition: f32,
+    /// Repair substrate from a consumed material. Organs still pay the repair
+    /// cost from their own reserve and terminal bodies cannot use it.
+    #[serde(default, skip_serializing_if = "is_zero_player_reward")]
+    pub ingested_repair_v1: f32,
     pub social_contact: f32,
     #[serde(default, skip_serializing_if = "is_zero_player_reward")]
     pub player_reward: f32,
@@ -513,6 +522,7 @@ impl BodyEventDelta {
             damage: 0.0,
             temperature_stress: 0.0,
             nutrition: 0.0,
+            ingested_repair_v1: 0.0,
             social_contact: 0.0,
             player_reward: 0.0,
             social_disapproval_v1: 0.0,
@@ -532,6 +542,7 @@ impl Validate for BodyEventDelta {
             self.damage,
             self.temperature_stress,
             self.nutrition,
+            self.ingested_repair_v1,
             self.social_contact,
             self.player_reward,
             self.social_disapproval_v1,
@@ -1219,6 +1230,288 @@ impl BiochemistryState {
         self.graph_state
             .neural_receptor_frame(&phenotype.chemistry.biochemical)
     }
+
+    /// Applies explicit harness/training chemical overrides while keeping the
+    /// underlying biochemical graph, derived homeostasis, and body state valid.
+    pub fn apply_chemical_overrides(
+        &mut self,
+        phenotype: &CreaturePhenotype,
+        overrides: &ChemicalOverrides,
+    ) -> Result<(), ScaffoldContractError> {
+        overrides.validate_contract()?;
+        self.validate_against(phenotype)?;
+        if overrides.is_empty() {
+            return Ok(());
+        }
+        let mut next = *self;
+        let graph = &phenotype.chemistry.biochemical;
+        let drive_targets = [
+            (crate::biochemical_graph::DriveChannel::Hunger, overrides.hunger),
+            (crate::biochemical_graph::DriveChannel::Fatigue, overrides.fatigue),
+            (crate::biochemical_graph::DriveChannel::Fear, overrides.fear),
+            (crate::biochemical_graph::DriveChannel::Pain, overrides.pain),
+            (crate::biochemical_graph::DriveChannel::Loneliness, overrides.loneliness),
+            (crate::biochemical_graph::DriveChannel::Curiosity, overrides.curiosity),
+            (crate::biochemical_graph::DriveChannel::BrainAtp, overrides.brain_atp),
+            (
+                crate::biochemical_graph::DriveChannel::TemperatureStress,
+                overrides.temperature_stress,
+            ),
+            (
+                crate::biochemical_graph::DriveChannel::Reproductive,
+                overrides.reproductive_drive,
+            ),
+            (crate::biochemical_graph::DriveChannel::Extension0, overrides.boredom),
+            (crate::biochemical_graph::DriveChannel::Extension1, overrides.thirst),
+        ];
+        for (channel, value) in drive_targets {
+            if let Some(level) = value {
+                next.graph_state.set_target_concentration(
+                    graph,
+                    crate::BiochemicalTargetLocus::Drive(channel),
+                    level,
+                )?;
+            }
+        }
+        let endocrine_targets = [
+            (crate::EndocrineChannel::Adrenaline, overrides.adrenaline),
+            (crate::EndocrineChannel::Cortisol, overrides.cortisol),
+            (crate::EndocrineChannel::Dopamine, overrides.dopamine),
+            (crate::EndocrineChannel::Oxytocin, overrides.oxytocin),
+            (crate::EndocrineChannel::Serotonin, overrides.serotonin),
+            (
+                crate::EndocrineChannel::Acetylcholine,
+                overrides.acetylcholine,
+            ),
+            (
+                crate::EndocrineChannel::LearningModulator,
+                overrides.learning_modulator,
+            ),
+            (
+                crate::EndocrineChannel::DevelopmentalHormone,
+                overrides.developmental_hormone,
+            ),
+            (
+                crate::EndocrineChannel::SleepPressure,
+                overrides.sleep_pressure,
+            ),
+            (crate::EndocrineChannel::Extension0, overrides.praise),
+            (crate::EndocrineChannel::Extension1, overrides.endo_ext1),
+        ];
+        for (channel, value) in endocrine_targets {
+            if let Some(level) = value {
+                next.graph_state.set_target_concentration(
+                    graph,
+                    crate::BiochemicalTargetLocus::Endocrine(channel),
+                    level,
+                )?;
+            }
+        }
+        next.homeostasis = next.graph_state.derive_homeostasis(graph)?;
+        if let Some(v) = overrides.hunger {
+            next.homeostasis.drives.hunger = v;
+        }
+        if let Some(v) = overrides.fatigue {
+            next.homeostasis.drives.fatigue = v;
+        }
+        if let Some(v) = overrides.fear {
+            next.homeostasis.drives.fear = v;
+        }
+        if let Some(v) = overrides.pain {
+            next.homeostasis.drives.pain = v;
+        }
+        if let Some(v) = overrides.loneliness {
+            next.homeostasis.drives.loneliness = v;
+        }
+        if let Some(v) = overrides.curiosity {
+            next.homeostasis.drives.curiosity = v;
+        }
+        if let Some(v) = overrides.brain_atp {
+            next.homeostasis.drives.brain_atp = v;
+        }
+        if let Some(v) = overrides.temperature_stress {
+            next.homeostasis.drives.temperature_stress = v;
+        }
+        if let Some(v) = overrides.reproductive_drive {
+            next.homeostasis.drives.reproductive_drive = v;
+        }
+        if let Some(v) = overrides.boredom {
+            next.homeostasis.drives.extension[0] = v;
+        }
+        if let Some(v) = overrides.thirst {
+            next.homeostasis.drives.extension[1] = v;
+        }
+        if let Some(v) = overrides.adrenaline {
+            next.homeostasis.hormones.adrenaline = v;
+        }
+        if let Some(v) = overrides.cortisol {
+            next.homeostasis.hormones.cortisol = v;
+        }
+        if let Some(v) = overrides.dopamine {
+            next.homeostasis.hormones.dopamine = v;
+        }
+        if let Some(v) = overrides.oxytocin {
+            next.homeostasis.hormones.oxytocin = v;
+        }
+        if let Some(v) = overrides.serotonin {
+            next.homeostasis.hormones.serotonin = v;
+        }
+        if let Some(v) = overrides.acetylcholine {
+            next.homeostasis.hormones.acetylcholine = v;
+        }
+        if let Some(v) = overrides.learning_modulator {
+            next.homeostasis.hormones.learning_modulator = v;
+        }
+        if let Some(v) = overrides.developmental_hormone {
+            next.homeostasis.hormones.developmental_hormone = v;
+        }
+        if let Some(v) = overrides.sleep_pressure {
+            next.homeostasis.hormones.sleep_pressure = v;
+        }
+        if let Some(v) = overrides.praise {
+            next.homeostasis.hormones.extension[0] = v;
+        }
+        if let Some(v) = overrides.endo_ext1 {
+            next.homeostasis.hormones.extension[1] = v;
+        }
+        if let Some(energy) = overrides.energy {
+            next.body.set_energy(energy)?;
+        }
+        next.validate_against(phenotype)?;
+        *self = next;
+        Ok(())
+    }
+}
+
+/// Optional per-channel `[0.0, 1.0]` chemical overrides for harness dose-response
+/// training and Bio-Steering benchmarks (never used in live gameplay).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChemicalOverrides {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hunger: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fatigue: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fear: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pain: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loneliness: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub curiosity: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brain_atp: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature_stress: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reproductive_drive: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boredom: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thirst: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adrenaline: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cortisol: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dopamine: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oxytocin: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serotonin: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acetylcholine: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub learning_modulator: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub developmental_hormone: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sleep_pressure: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub praise: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endo_ext1: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub energy: Option<f32>,
+}
+
+impl ChemicalOverrides {
+    pub fn all_values(&self) -> [Option<f32>; 23] {
+        [
+            self.hunger,
+            self.fatigue,
+            self.fear,
+            self.pain,
+            self.loneliness,
+            self.curiosity,
+            self.brain_atp,
+            self.temperature_stress,
+            self.reproductive_drive,
+            self.boredom,
+            self.thirst,
+            self.adrenaline,
+            self.cortisol,
+            self.dopamine,
+            self.oxytocin,
+            self.serotonin,
+            self.acetylcholine,
+            self.learning_modulator,
+            self.developmental_hormone,
+            self.sleep_pressure,
+            self.praise,
+            self.endo_ext1,
+            self.energy,
+        ]
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.all_values().iter().all(Option::is_none)
+    }
+
+    pub fn merge_from(&mut self, other: &Self) {
+        macro_rules! merge {
+            ($($field:ident),* $(,)?) => {
+                $(if let Some(v) = other.$field { self.$field = Some(v); })*
+            };
+        }
+        merge!(
+            hunger,
+            fatigue,
+            fear,
+            pain,
+            loneliness,
+            curiosity,
+            brain_atp,
+            temperature_stress,
+            reproductive_drive,
+            boredom,
+            thirst,
+            adrenaline,
+            cortisol,
+            dopamine,
+            oxytocin,
+            serotonin,
+            acetylcholine,
+            learning_modulator,
+            developmental_hormone,
+            sleep_pressure,
+            praise,
+            endo_ext1,
+            energy,
+        );
+    }
+}
+
+impl Validate for ChemicalOverrides {
+    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+        for value in self.all_values().into_iter().flatten() {
+            if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+                return Err(ScaffoldContractError::ScalarOutOfRange);
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Validate for BiochemistryState {
@@ -1314,6 +1607,28 @@ mod tests {
     use crate::{
         BrainCapacityClass, CreatureGenome, FoundationGeneticIdentity, MeasuredPhysiologyTransition,
     };
+
+    #[test]
+    fn ingested_repair_uses_reserve_to_restore_injured_organs() {
+        let genome = CreatureGenome::early_mammal_founder(
+            0xE10_3201,
+            FoundationGeneticIdentity::new(10, 1, 7, BrainCapacityClass::N2048_ID).unwrap(),
+        )
+        .unwrap();
+        let phenotype = genome.express().unwrap();
+        let wounded = BiochemistryState::new(&phenotype, Tick(600))
+            .unwrap()
+            .advance(Tick(601), BodyEventDelta { damage: 0.32, ..BodyEventDelta::zero() }, &phenotype)
+            .unwrap();
+        let inert = wounded.advance(Tick(602), BodyEventDelta::zero(), &phenotype).unwrap();
+        let meal = wounded.advance(Tick(602), BodyEventDelta {
+            ingested_repair_v1: 0.19, ..BodyEventDelta::zero()
+        }, &phenotype).unwrap();
+        assert!(meal.body.injury < inert.body.injury);
+        assert!(meal.body.health > inert.body.health);
+        assert!(meal.body.energy < inert.body.energy);
+        assert!(!meal.body.sleeping);
+    }
 
     #[test]
     fn food_relief_is_greater_when_biology_is_hungry_than_when_sated() {
@@ -1561,5 +1876,49 @@ mod tests {
 
         assert_eq!(state.development.age_ticks, Tick(0));
         assert!(!state.development.puberty_reached);
+    }
+
+    #[test]
+    fn chemical_overrides_update_graph_homeostasis_receptors_and_reject_out_of_range() {
+        let genome = CreatureGenome::early_mammal_founder(
+            0xE10_3200,
+            FoundationGeneticIdentity::new(10, 1, 7, BrainCapacityClass::N2048_ID).unwrap(),
+        )
+        .unwrap();
+        let phenotype = genome.express().unwrap();
+        let mut state = BiochemistryState::new(&phenotype, Tick(10)).unwrap();
+
+        let overrides = ChemicalOverrides {
+            hunger: Some(0.85),
+            pain: Some(0.10),
+            temperature_stress: Some(0.75),
+            thirst: Some(0.80),
+            adrenaline: Some(0.90),
+            cortisol: Some(0.60),
+            energy: Some(0.45),
+            ..ChemicalOverrides::default()
+        };
+        state.apply_chemical_overrides(&phenotype, &overrides).unwrap();
+        state.validate_against(&phenotype).unwrap();
+
+        assert!((state.homeostasis.drives.hunger - 0.85).abs() < 1e-6);
+        assert!((state.homeostasis.drives.pain - 0.10).abs() < 1e-6);
+        assert!((state.homeostasis.drives.temperature_stress - 0.75).abs() < 1e-6);
+        assert!((state.homeostasis.drives.extension[1] - 0.80).abs() < 1e-6);
+        assert!((state.homeostasis.hormones.adrenaline - 0.90).abs() < 1e-6);
+        assert!((state.homeostasis.hormones.cortisol - 0.60).abs() < 1e-6);
+        assert!((state.body.energy - 0.45).abs() < 1e-6);
+
+        let receptors = state.neural_receptor_frame(&phenotype).unwrap();
+        assert!(
+            receptors.activation_for(crate::NeuralReceptorClass::RegionalExcitability) >= 0.85,
+            "adrenaline override should update underlying species concentration and neural receptors"
+        );
+
+        let bad = ChemicalOverrides {
+            hunger: Some(1.2),
+            ..ChemicalOverrides::default()
+        };
+        assert!(state.apply_chemical_overrides(&phenotype, &bad).is_err());
     }
 }

@@ -1013,6 +1013,8 @@ pub struct WorldObjectSaveState {
     pub radius: f32,
     pub nutrition: f32,
     pub hazard_pain: f32,
+    #[serde(default, skip_serializing_if = "food_repair_is_zero")]
+    pub ingested_repair_v1: f32,
     pub token_id: Option<u32>,
     pub social_affinity: f32,
     pub teacher_channel: Option<TeacherPerceptionChannel>,
@@ -1023,6 +1025,8 @@ pub struct WorldObjectSaveState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_steering: Option<crate::LocalSteeringState>,
     pub grounded_physical: GroundedPhysicalProperties,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inspection_panel: Option<crate::InspectionPanel>,
     pub tracking_provenance: PhysicalTrackingProvenance,
     pub tracking_key: PhysicalTrackingKey,
 }
@@ -1065,6 +1069,8 @@ pub struct WorldSaveState {
     pub player_hold: Option<crate::headless::player_hand::PlayerHold>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub toy_rolls: BTreeMap<u64, [f32; 2]>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pressure_gates: BTreeMap<u64, crate::PressureGate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub organism_records: Option<Vec<WorldOrganismRecord>>,
     /// Exact saves distinguish external actors from lives whose biology must
@@ -1098,6 +1104,8 @@ struct WorldObjectSaveWire {
     radius: f32,
     nutrition: f32,
     hazard_pain: f32,
+    #[serde(default)]
+    ingested_repair_v1: f32,
     token_id: Option<u32>,
     social_affinity: f32,
     teacher_channel: Option<TeacherPerceptionChannel>,
@@ -1109,6 +1117,8 @@ struct WorldObjectSaveWire {
     local_steering: Option<crate::LocalSteeringState>,
     #[serde(default)]
     grounded_physical: Option<GroundedPhysicalProperties>,
+    #[serde(default)]
+    inspection_panel: Option<crate::InspectionPanel>,
     #[serde(default)]
     tracking_provenance: Option<PhysicalTrackingProvenance>,
     #[serde(default)]
@@ -1190,6 +1200,7 @@ impl WorldObjectSaveWire {
             radius: self.radius,
             nutrition: self.nutrition,
             hazard_pain: self.hazard_pain,
+            ingested_repair_v1: self.ingested_repair_v1,
             token_id: self.token_id,
             social_affinity: self.social_affinity,
             teacher_channel: self.teacher_channel,
@@ -1198,6 +1209,7 @@ impl WorldObjectSaveWire {
             activity_hold: self.activity_hold,
             local_steering: self.local_steering,
             grounded_physical,
+            inspection_panel: self.inspection_panel,
             tracking_provenance,
             tracking_key,
         })
@@ -1272,6 +1284,8 @@ impl<'de> Deserialize<'de> for WorldSaveState {
             player_hold: Option<crate::headless::player_hand::PlayerHold>,
             #[serde(default)]
             toy_rolls: BTreeMap<u64, [f32; 2]>,
+            #[serde(default)]
+            pressure_gates: BTreeMap<u64, crate::PressureGate>,
             #[serde(default, deserialize_with = "deserialize_present_organism_records")]
             organism_records: Option<Vec<WorldOrganismRecord>>,
             #[serde(default)]
@@ -1366,6 +1380,7 @@ impl<'de> Deserialize<'de> for WorldSaveState {
             ingestion_observations: wire.ingestion_observations,
             player_hold: wire.player_hold,
             toy_rolls: wire.toy_rolls,
+            pressure_gates: wire.pressure_gates,
             organism_records: wire.organism_records,
             external_actor_ids: wire.external_actor_ids,
             ecology: wire.ecology,
@@ -2207,8 +2222,9 @@ impl WorldSaveState {
                 message: "world seed must be nonzero",
             });
         }
-        crate::WorldTerrain::restore(self.terrain, self.terrain_state.as_ref())?;
+        let terrain = crate::WorldTerrain::restore(self.terrain, self.terrain_state.as_ref())?;
         self.validate_toy_rolls()?;
+        self.validate_pressure_gates(terrain.as_ref())?;
         let mut ids = BTreeSet::new();
         let mut labels = BTreeSet::new();
         let mut max_id = 0_u64;
@@ -2316,6 +2332,7 @@ impl WorldSaveState {
                 || (event.damage != 0.0 && event.damage != 0.02)
                 || event.temperature_stress != 0.0
                 || event.nutrition != 0.0
+                || event.ingested_repair_v1 != 0.0
                 || event.play_stimulation != 0.0
                 || event.perceived_novelty != 0.0
                 || event.investigation != 0.0
@@ -2352,6 +2369,7 @@ impl WorldObjectSaveState {
             });
         }
         self.id.validate()?;
+        crate::headless::food_consequences::validate_food_repair(self.kind, self.ingested_repair_v1)?;
         if self.label.is_empty() {
             return Err(PersistenceError::Contract(ScaffoldContractError::InvalidId));
         }
@@ -2382,6 +2400,9 @@ impl WorldObjectSaveState {
             ));
         }
         self.grounded_physical.validate_contract()?;
+        if let Some(panel) = self.inspection_panel {
+            panel.validate(self.kind, self.grounded_physical.material)?;
+        }
         self.tracking_provenance.validate_contract()?;
         if self.tracking_key != self.tracking_provenance.canonical_key() {
             return Err(PersistenceError::Contract(ScaffoldContractError::InvalidId));
@@ -2426,6 +2447,7 @@ impl From<WorldObject> for WorldObjectSaveState {
             radius: value.radius,
             nutrition: value.nutrition,
             hazard_pain: value.hazard_pain,
+            ingested_repair_v1: value.ingested_repair_v1,
             token_id: value.token_id,
             social_affinity: value.social_affinity,
             teacher_channel: value.teacher_channel,
@@ -2434,6 +2456,7 @@ impl From<WorldObject> for WorldObjectSaveState {
             activity_hold: value.activity_hold,
             local_steering: value.local_steering,
             grounded_physical: value.grounded_physical,
+            inspection_panel: value.inspection_panel,
             tracking_provenance: value.tracking_provenance,
             tracking_key: value.tracking_key,
         }
@@ -2454,6 +2477,7 @@ impl From<WorldObjectSaveState> for WorldObject {
             radius: value.radius,
             nutrition: value.nutrition,
             hazard_pain: value.hazard_pain,
+            ingested_repair_v1: value.ingested_repair_v1,
             token_id: value.token_id,
             social_affinity: value.social_affinity,
             teacher_channel: value.teacher_channel,
@@ -2462,10 +2486,15 @@ impl From<WorldObjectSaveState> for WorldObject {
             activity_hold: value.activity_hold,
             local_steering: value.local_steering,
             grounded_physical: value.grounded_physical,
+            inspection_panel: value.inspection_panel,
             tracking_provenance: value.tracking_provenance,
             tracking_key: value.tracking_key,
         }
     }
+}
+
+fn food_repair_is_zero(value: &f32) -> bool {
+    *value == 0.0
 }
 
 fn require_asset_reference(assets: &AssetManifest, asset_id: &str) -> Result<(), PersistenceError> {

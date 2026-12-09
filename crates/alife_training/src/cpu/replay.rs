@@ -51,12 +51,12 @@ fn derivative(x: f32, kind: ActivationFunction) -> f32 {
 }
 
 /// Canonical edge order within each target/family, matching the WGSL summation.
-pub(super) struct SparseGraph {
+pub(crate) struct SparseGraph {
     incoming: Vec<Vec<usize>>,
     decoders: [Vec<usize>; 8],
     cadence_rows: Option<CadenceRows>,
 }
-pub(super) struct Tape {
+pub(crate) struct Tape {
     pub evaluation: TrainingReplayEvaluation,
     pub a: Vec<Vec<f32>>,
     pub m: Vec<Vec<f32>>,
@@ -106,13 +106,29 @@ impl SparseGraph {
         weights: &[f32],
         q: &TrainingSequence,
     ) -> Result<Tape, TrainingError> {
+        self.forward_with_vnext(p, weights, q, &alife_core::VNextNeuralConfig::default(), &[], &mut Vec::new())
+    }
+
+    pub fn forward_with_vnext(
+        &self,
+        p: &BrainPhenotype,
+        weights: &[f32],
+        q: &TrainingSequence,
+        vnext_cfg: &alife_core::VNextNeuralConfig,
+        vnext_sparse_edges: &[(u32, u32, f32)],
+        kv_scratchpad: &mut Vec<f32>,
+    ) -> Result<Tape, TrainingError> {
+        vnext_cfg.validate_for_neuron_count(p.neuron_count()).map_err(|_| invalid())?;
+        if vnext_cfg.kv_scratchpad_enabled && kv_scratchpad.is_empty() {
+            *kv_scratchpad = vec![0.0; alife_core::VNEXT_KV_LEN];
+        }
         let split_bounds = p
             .candidate_decoder()
             .memory_channel()
             .is_some_and(|plan| plan.schema_version() == 2);
         let cognitive_limit = cognitive_bound(p, q.memory_candidate_gain);
         let n = p.neuron_count() as usize;
-        let steps = p.microstep_count() as usize;
+        let max_steps = (p.microstep_count() as usize).max(vnext_cfg.max_ponder_microsteps as usize);
         let mut a = vec![q.initial.activations.clone()];
         let mut m = vec![q.initial.metabolic_load.clone()];
         let mut ema = q.initial.activity_ema.clone();
@@ -126,10 +142,11 @@ impl SparseGraph {
         let mut memory = Vec::new();
         let mut cognitive = Vec::new();
         for tick in &q.ticks {
-            for step in 0..steps {
+            let tick_steps = (tick.microstep_count as usize).min(max_steps);
+            for step in 0..max_steps {
                 let previous = a.last().unwrap();
                 let previous_m = m.last().unwrap();
-                if step >= tick.microstep_count as usize {
+                if step >= tick_steps {
                     a.push(previous.clone());
                     m.push(previous_m.clone());
                     activated.push(vec![0.; n]);
@@ -165,6 +182,55 @@ impl SparseGraph {
                         {
                             sum += previous[s.source as usize] * s.effective_weight;
                         }
+                    }
+                    for &(src, tgt, w) in vnext_sparse_edges {
+                        if tgt as usize == target && (src as usize) < n {
+                            sum += previous[src as usize] * w;
+                        }
+                    }
+                    if vnext_cfg.silent_inner_speech
+                        && step >= 1
+                        && step + 1 < tick_steps
+                        && (1632..1648).contains(&target)
+                        && n >= 1648
+                    {
+                        let lane = target - 1632;
+                        let social_sum: f32 = (0..16).map(|k| previous[384 + lane * 16 + k]).sum();
+                        sum += vnext_cfg.inner_speech_gain * (social_sum * 0.0625);
+                    }
+                    if vnext_cfg.lexical_mirror_enabled
+                        && step >= 1
+                        && step + 1 < tick_steps
+                        && n >= 1872
+                    {
+                        let mirror_gain = vnext_cfg.lexical_mirror_gain;
+                        if (1632..1648).contains(&target) {
+                            let lane = target - 1632;
+                            let vocal_excess = (previous[1856 + lane] - 0.55).max(0.0);
+                            sum -= mirror_gain * vocal_excess;
+                        } else if (1864..1872).contains(&target) {
+                            let mut vocal_gate = 0.0_f32;
+                            for k in 0..8 {
+                                vocal_gate = vocal_gate.max((previous[1856 + k] - 0.55).max(0.0));
+                            }
+                            if vocal_gate > 0.0 {
+                                let lane = target - 1864;
+                                let readout = 0.5
+                                    * (previous[1664 + lane * 2] + previous[1664 + lane * 2 + 1]);
+                                sum += mirror_gain * vocal_gate * readout;
+                            }
+                        }
+                    }
+                    if vnext_cfg.kv_scratchpad_enabled
+                        && kv_scratchpad.len() == alife_core::VNEXT_KV_LEN
+                        && (1664..1680).contains(&target)
+                        && n >= 1680
+                    {
+                        let row_i = target - 1664;
+                        let kv_dot: f32 = (0..16)
+                            .map(|col_j| kv_scratchpad[row_i * 16 + col_j] * previous[1632 + col_j])
+                            .sum();
+                        sum += vnext_cfg.kv_read_gain * kv_dot;
                     }
                     let mut dendritic = 0.;
                     for b in &q.initial.dendrites.branches()
@@ -202,6 +268,28 @@ impl SparseGraph {
                 activated.push(act);
             }
             let last = a.last().unwrap();
+            if vnext_cfg.kv_scratchpad_enabled
+                && kv_scratchpad.len() == alife_core::VNEXT_KV_LEN
+                && n >= 1680
+            {
+                let reset = last[vnext_cfg.kv_reset_gate_neuron as usize] > 0.5;
+                if reset {
+                    kv_scratchpad.fill(0.0);
+                } else {
+                    let write_g = (last[vnext_cfg.kv_write_gate_neuron as usize] - 0.25).max(0.0)
+                        * vnext_cfg.kv_write_gain;
+                    for row_i in 0..16 {
+                        let v_i = last[1616 + row_i];
+                        for col_j in 0..16 {
+                            let idx = row_i * 16 + col_j;
+                            let k_j = last[1600 + col_j];
+                            kv_scratchpad[idx] =
+                                (kv_scratchpad[idx] * vnext_cfg.kv_decay + write_g * v_i * k_j)
+                                    .clamp(-2.0, 2.0);
+                        }
+                    }
+                }
+            }
             let mut logits = Vec::new();
             let mut mem = Vec::new();
             let mut cog = Vec::new();
@@ -254,6 +342,36 @@ impl SparseGraph {
                 cog.push(cognitive);
             }
             finite(&logits)?;
+            if vnext_cfg.consequence_rollout_enabled && vnext_cfg.consequence_rollout_gain != 0.0 && n >= 968 {
+                let mut top0: Option<(usize, f32)> = None;
+                let mut top1: Option<(usize, f32)> = None;
+                for (ci, &l) in logits.iter().enumerate() {
+                    if top0.is_none_or(|(_, b0)| l > b0) {
+                        top1 = top0;
+                        top0 = Some((ci, l));
+                    } else if top1.is_none_or(|(_, b1)| l > b1) {
+                        top1 = Some((ci, l));
+                    }
+                }
+                for cand in [top0.map(|x| x.0), top1.map(|x| x.0)].into_iter().flatten() {
+                    let feats = &tick.candidates[cand].decoder_inputs;
+                    let mut dot_blocked = 0.0_f32;
+                    let mut dot_pain = 0.0_f32;
+                    let mut dot_valence = 0.0_f32;
+                    for lane in 0..24.min(feats.len()) {
+                        let f = feats[lane];
+                        dot_blocked += last[896 + lane] * f;
+                        dot_pain += last[920 + lane] * f;
+                        dot_valence += last[944 + lane] * f;
+                    }
+                    let res = vnext_cfg.consequence_rollout_gain
+                        * ((dot_valence * 0.25).tanh()
+                            - (dot_pain * 0.25).tanh()
+                            - (dot_blocked * 0.25).tanh());
+                    logits[cand] += res;
+                }
+                finite(&logits)?;
+            }
             evaluation.candidate_logits.push(logits);
             evaluation.final_activations.push(last.clone());
             evaluation.final_activity_ema.push(ema.clone());

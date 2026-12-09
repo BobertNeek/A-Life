@@ -326,6 +326,70 @@ fn game_candidate_arbitration_score(state:GpuGameExplorationState, stride:u32, i
   return logit + scale * game_exploration_noise(state, identity);
 }
 
+const INVALID_BLOCKAGE_TAIL:u32 = 0xffffffffu;
+
+fn preflight_blockage_tail(header:GpuPerceptionHeader, row_base:u32, identity_base:u32) -> u32 {
+  let memory = load_memory_context_header(row_base + 292u);
+  if (memory.schema_version == 0u) { return 0u; }
+
+  // The host also checks the exact end of the packed row before queueing.
+  let count = header.candidate_count;
+  let limit = arrayLength(&frame_payload_words);
+  if (memory.candidate_count != count || header.sensory_offset > identity_base
+      || !span_within(identity_base, count * 4u, limit)) {
+    return INVALID_BLOCKAGE_TAIL;
+  }
+  let memory_start = identity_base + count * 4u;
+  // 16 candidate memory words, 24 cognitive words, then one 16-word receptor record.
+  if (memory.memory_context_offset != memory_start
+      || !span_within(memory_start, count * 40u + 16u + count, limit)
+      || memory.neural_receptor_effects_offset != memory_start + count * 40u) {
+    return INVALID_BLOCKAGE_TAIL;
+  }
+  let tail = memory.neural_receptor_effects_offset + 16u;
+  var positive = false;
+  for (var index = 0u; index < count; index++) {
+    let p = bitcast<f32>(frame_payload_words[tail + index]);
+    if (!finite_decode(p) || p < 0.0 || p > 1.0) { return INVALID_BLOCKAGE_TAIL; }
+    positive = positive || p > 0.0;
+  }
+  return select(0u, tail, positive);
+}
+
+fn blockage_support(tail:u32, candidate:u32) -> f32 {
+  if (tail == 0u) { return 0.0; }
+  return bitcast<f32>(frame_payload_words[tail + candidate]);
+}
+
+struct ChoiceMargin {
+  best:f32,
+  second:f32,
+  count:u32,
+  has_blockage:bool,
+}
+
+fn extend_choice_margin(previous:ChoiceMargin, score:f32, p:f32) -> ChoiceMargin {
+  var margin = previous;
+  if (margin.count == 0u || score > margin.best) {
+    margin.second = margin.best;
+    margin.best = score;
+  } else if (margin.count == 1u || score > margin.second) {
+    margin.second = score;
+  }
+  margin.count += 1u;
+  margin.has_blockage = margin.has_blockage || p > 0.0;
+  return margin;
+}
+
+fn adjusted_choice_score(score:f32, p:f32, gap:f32) -> f32 {
+  return score - (2.0 * p) * gap;
+}
+
+fn tied_choice_precedes(candidate:u32, p:f32, winner:u32, winner_p:f32, gap:f32) -> bool {
+  if (gap == 0.0 && p != winner_p) { return p < winner_p; }
+  return candidate < winner;
+}
+
 @compute @workgroup_size(1)
 fn select_candidate(@builtin(global_invocation_id) gid:vec3<u32>) {
   let header = load_perception_header(gid.y * ACTIVE_DISPATCH_ROW_WORDS);
@@ -341,13 +405,17 @@ fn select_candidate(@builtin(global_invocation_id) gid:vec3<u32>) {
   let stride = load_decoder_plan(brain.decoder_plan_offset).flattened_input_lane_count;
   let identity_base = load_learning_header(gid.y * ACTIVE_DISPATCH_ROW_WORDS
     + GAME_EXPLORATION_LEARNING_HEADER_OFFSET).outcome_offset + 36u;
+  var blockage_tail = 0u;
   if (exploratory) {
-    if (!game_exploration_state_valid(header, gid.y * ACTIVE_DISPATCH_ROW_WORDS)) {
+    blockage_tail = preflight_blockage_tail(header, gid.y * ACTIVE_DISPATCH_ROW_WORDS, identity_base);
+    if (blockage_tail == INVALID_BLOCKAGE_TAIL
+        || !game_exploration_state_valid(header, gid.y * ACTIVE_DISPATCH_ROW_WORDS)) {
       atomicOr(&mutable_state_words[brain.diagnostic_offset + 2u], CONTRACT_INVALID_DIAGNOSTIC_BIT);
       return;
     }
     exploration = game_exploration_state(header, gid.y * ACTIVE_DISPATCH_ROW_WORDS);
   }
+  var margin:ChoiceMargin;
   for (var candidate=0u; candidate<header.candidate_count; candidate++) {
     let bits = load_state_u32(brain.candidate_logit_offset + candidate);
     if (bits == INVALID_LOGIT_BITS) { continue; }
@@ -360,12 +428,42 @@ fn select_candidate(@builtin(global_invocation_id) gid:vec3<u32>) {
       atomicOr(&mutable_state_words[brain.diagnostic_offset + 2u], CONTRACT_INVALID_DIAGNOSTIC_BIT);
       return;
     }
+    if (blockage_tail != 0u) {
+      margin = extend_choice_margin(margin, score, blockage_support(blockage_tail, candidate));
+    }
     if (!found || score > selected_score || (score == selected_score && candidate < selected_candidate)) {
       found = true;
       selected_candidate = candidate;
       selected_logit = logit;
       selected_score = score;
       selected_confidence = candidate_record.confidence_q16;
+    }
+  }
+  if (margin.count > 1u && margin.has_blockage) {
+    let gap = margin.best - margin.second;
+    found = false;
+    var selected_p = 0.0;
+    for (var candidate = 0u; candidate < header.candidate_count; candidate++) {
+      let bits = load_state_u32(brain.candidate_logit_offset + candidate);
+      let logit = bitcast<f32>(bits);
+      if (bits == INVALID_LOGIT_BITS || !finite_decode(logit)) { continue; }
+      let record = load_candidate(header.candidate_offset + candidate * 8u);
+      let raw_score = game_candidate_arbitration_score(exploration, stride, identity_base, record, logit);
+      let p = blockage_support(blockage_tail, candidate);
+      let score = adjusted_choice_score(raw_score, p, gap);
+      if (!finite_decode(score)) {
+        atomicOr(&mutable_state_words[brain.diagnostic_offset + 2u], CONTRACT_INVALID_DIAGNOSTIC_BIT);
+        return;
+      }
+      if (!found || score > selected_score
+          || (score == selected_score && tied_choice_precedes(candidate, p, selected_candidate, selected_p, gap))) {
+        found = true;
+        selected_candidate = candidate;
+        selected_logit = logit;
+        selected_score = score;
+        selected_confidence = record.confidence_q16;
+        selected_p = p;
+      }
     }
   }
   let base = brain.selection_offset;
@@ -430,7 +528,8 @@ fn decode_speech_payload(@builtin(global_invocation_id) gid:vec3<u32>) {
   var motor_words:array<u32,2>;
   var motor_found:array<bool,6>;
   var motor_candidates:array<u32,6>;
-  var motor_logits:array<f32,6>;
+  var motor_scores:array<f32,6>;
+  var margins:array<ChoiceMargin,6>;
   motor_words[0] = 0u;
   motor_words[1] = 0u;
   let joint_mode = brain.reserved[0] != 0u;
@@ -440,8 +539,11 @@ fn decode_speech_payload(@builtin(global_invocation_id) gid:vec3<u32>) {
   let stride = load_decoder_plan(brain.decoder_plan_offset).flattened_input_lane_count;
   let identity_base = load_learning_header(gid.y * ACTIVE_DISPATCH_ROW_WORDS
     + GAME_EXPLORATION_LEARNING_HEADER_OFFSET).outcome_offset + 36u;
+  var blockage_tail = 0u;
   if (exploratory) {
-    if (!game_exploration_state_valid(header, gid.y * ACTIVE_DISPATCH_ROW_WORDS)) {
+    blockage_tail = preflight_blockage_tail(header, gid.y * ACTIVE_DISPATCH_ROW_WORDS, identity_base);
+    if (blockage_tail == INVALID_BLOCKAGE_TAIL
+        || !game_exploration_state_valid(header, gid.y * ACTIVE_DISPATCH_ROW_WORDS)) {
       atomicOr(&mutable_state_words[brain.diagnostic_offset + 2u], CONTRACT_INVALID_DIAGNOSTIC_BIT);
       return;
     }
@@ -464,12 +566,47 @@ fn decode_speech_payload(@builtin(global_invocation_id) gid:vec3<u32>) {
       atomicOr(&mutable_state_words[brain.diagnostic_offset + 2u], CONTRACT_INVALID_DIAGNOSTIC_BIT);
       return;
     }
+    if (blockage_tail != 0u) {
+      margins[slot] = extend_choice_margin(margins[slot], score, blockage_support(blockage_tail, candidate));
+    }
     if (!motor_found[slot]
-        || score > motor_logits[slot]
-        || (score == motor_logits[slot] && candidate < motor_candidates[slot])) {
+        || score > motor_scores[slot]
+        || (score == motor_scores[slot] && candidate < motor_candidates[slot])) {
       motor_found[slot] = true;
       motor_candidates[slot] = candidate;
-      motor_logits[slot] = score;
+      motor_scores[slot] = score;
+    }
+  }
+  if (blockage_tail != 0u) {
+    var rescore:array<bool,6>;
+    var winning_support:array<f32,6>;
+    for (var slot = 0u; slot < FACTORIZED_MOTOR_CHANNEL_SLOT_COUNT; slot++) {
+      rescore[slot] = margins[slot].count > 1u && margins[slot].has_blockage;
+      if (rescore[slot]) { motor_found[slot] = false; }
+    }
+    for (var candidate = 0u; candidate < header.candidate_count; candidate++) {
+      let record = load_candidate(header.candidate_offset + candidate * 8u);
+      let slot = factorized_motor_slot(record.kind);
+      if (slot >= FACTORIZED_MOTOR_CHANNEL_SLOT_COUNT || !rescore[slot]) { continue; }
+      let bits = load_state_u32(brain.candidate_logit_offset + candidate);
+      let logit = bitcast<f32>(bits);
+      if (bits == INVALID_LOGIT_BITS || !finite_decode(logit)) { continue; }
+      let raw_score = game_candidate_arbitration_score(exploration, stride, identity_base, record, logit);
+      let p = blockage_support(blockage_tail, candidate);
+      let gap = margins[slot].best - margins[slot].second;
+      let score = adjusted_choice_score(raw_score, p, gap);
+      if (!finite_decode(score)) {
+        atomicOr(&mutable_state_words[brain.diagnostic_offset + 2u], CONTRACT_INVALID_DIAGNOSTIC_BIT);
+        return;
+      }
+      if (!motor_found[slot] || score > motor_scores[slot]
+          || (score == motor_scores[slot]
+              && tied_choice_precedes(candidate, p, motor_candidates[slot], winning_support[slot], gap))) {
+        motor_found[slot] = true;
+        motor_candidates[slot] = candidate;
+        motor_scores[slot] = score;
+        winning_support[slot] = p;
+      }
     }
   }
   let selection = load_speech_selection(brain.selection_offset);
@@ -603,4 +740,81 @@ fn decode_speech_payload(@builtin(global_invocation_id) gid:vec3<u32>) {
     | (confidence_byte << 24u);
   store_state_u32(output_base, word0);
   store_state_u32(output_base + 1u, word1);
+}
+
+@compute @workgroup_size(1)
+fn consequence_rollout_top2(@builtin(global_invocation_id) gid:vec3<u32>) {
+  let header = load_perception_header(gid.y * ACTIVE_DISPATCH_ROW_WORDS);
+  if (!activity_contract_prevalidated(header)) { return; }
+  let brain = brain_slots[header.brain_slot_index];
+  if (brain.reserved[1] == 0u || brain.reserved[2] == 0u) { return; }
+  let vnext_cfg = load_vnext_config(brain.reserved[1]);
+  let scratch_base = brain.reserved[2] + GPU_VNEXT_KV_WORDS;
+  if (!state_span_within(scratch_base, 16u)) { return; }
+
+  var top0 = 0xffffffffu;
+  var top1 = 0xffffffffu;
+  var best0 = -3.402823466e+38;
+  var best1 = -3.402823466e+38;
+  for (var cand = 0u; cand < header.candidate_count; cand++) {
+    let bits = load_state_u32(brain.candidate_logit_offset + cand);
+    if (bits == INVALID_LOGIT_BITS) { continue; }
+    let l = bitcast<f32>(bits);
+    if (!finite_decode(l)) { continue; }
+    if (top0 == 0xffffffffu || l > best0) {
+      top1 = top0;
+      best1 = best0;
+      top0 = cand;
+      best0 = l;
+    } else if (top1 == 0xffffffffu || l > best1) {
+      top1 = cand;
+      best1 = l;
+    }
+  }
+  let margin = select(999.0, best0 - best1, top1 != 0xffffffffu);
+  store_state_f32(scratch_base, margin);
+  store_state_u32(scratch_base + 1u, top0);
+  store_state_u32(scratch_base + 2u, top1);
+  store_state_f32(scratch_base + 3u, 0.0);
+  store_state_f32(scratch_base + 4u, 0.0);
+
+  if ((vnext_cfg.flags & VNEXT_FLAG_CONSEQUENCE_ROLLOUT) == 0u || brain.neuron_count < 968u) {
+    return;
+  }
+  let gain = bitcast<f32>(vnext_cfg.consequence_rollout_gain_bits);
+  if (gain == 0.0 || !finite_decode(gain)) { return; }
+  let final_side = atomicLoad(&mutable_state_words[brain.diagnostic_offset + 3u]);
+  if (final_side > 1u) { return; }
+  let act_base = select(brain.activation_a_offset, brain.activation_b_offset, final_side == 1u);
+  let frame_words = arrayLength(&frame_payload_words);
+
+  var probe_indices = array<u32, 2>(top0, top1);
+  for (var k = 0u; k < 2u; k++) {
+    let cand = probe_indices[k];
+    if (cand == 0xffffffffu) { continue; }
+    let rec = load_candidate(header.candidate_offset + cand * 8u);
+    if (!span_within(rec.feature_offset, 24u, frame_words)) { continue; }
+    var dot_blocked = 0.0;
+    var dot_pain = 0.0;
+    var dot_valence = 0.0;
+    for (var lane = 0u; lane < 24u; lane++) {
+      let f = bitcast<f32>(frame_payload_words[rec.feature_offset + lane]);
+      if (!finite_decode(f)) { continue; }
+      dot_blocked += load_state_f32(act_base + 896u + lane) * f;
+      dot_pain    += load_state_f32(act_base + 920u + lane) * f;
+      dot_valence += load_state_f32(act_base + 944u + lane) * f;
+    }
+    let pred_blocked = tanh(dot_blocked * 0.25);
+    let pred_pain = tanh(dot_pain * 0.25);
+    let pred_valence = tanh(dot_valence * 0.25);
+    let residual = gain * (pred_valence - pred_pain - pred_blocked);
+    if (finite_decode(residual)) {
+      let cur_logit = load_state_f32(brain.candidate_logit_offset + cand);
+      let next_logit = cur_logit + residual;
+      if (finite_decode(next_logit)) {
+        store_state_f32(brain.candidate_logit_offset + cand, next_logit);
+        store_state_f32(scratch_base + 3u + k, residual);
+      }
+    }
+  }
 }

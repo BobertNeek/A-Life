@@ -1274,6 +1274,10 @@ impl ExecutedChannelEvidenceV1 {
         ] {
             builder.write_f32(value)?;
         }
+        if b.ingested_repair_v1 != 0.0 {
+            builder.write_bytes(b"ingested-repair-v1");
+            builder.write_f32(b.ingested_repair_v1)?;
+        }
         Ok(())
     }
 }
@@ -2130,7 +2134,7 @@ impl ExperiencePatch {
             prediction_target: Some(prediction_target),
             cognitive_work: Some(work),
         };
-        patch.validate_contract()?;
+        patch.validate_cross_part_contract()?;
         Ok(patch)
     }
 
@@ -2168,6 +2172,12 @@ impl ExperiencePatch {
 
     pub fn causal_digest(&self) -> Result<[u64; 4], ScaffoldContractError> {
         self.validate_contract()?;
+        self.causal_digest_runtime()
+    }
+
+    /// Computes the exact causal digest of an already-validated sealed patch
+    /// without re-running full recursive contract validation.
+    pub fn causal_digest_runtime(&self) -> Result<[u64; 4], ScaffoldContractError> {
         let digest_domain = if is_v12_abi(self.header.abi_version) {
             V12_EXPERIENCE_PATCH_DIGEST_DOMAIN
         } else {
@@ -2207,6 +2217,77 @@ impl ExperiencePatch {
             None => builder.write_none(),
         }
         Ok(builder.finish256())
+    }
+
+    fn validate_cross_part_contract(&self) -> Result<(), ScaffoldContractError> {
+        self.header.validate_contract()?;
+        if self.header.phase != ExperiencePatchPhase::Sealed {
+            return Err(ScaffoldContractError::UnorderedExperiencePhase);
+        }
+        if self.pre_action.abi_version != self.header.abi_version
+            || self.decision.abi_version != self.header.abi_version
+            || self.outcome.abi_version != self.header.abi_version
+        {
+            return Err(ScaffoldContractError::InvalidDecisionEvidence);
+        }
+        validate_same_sequence(self.header.sequence_id, self.pre_action.sequence_id)?;
+        validate_same_sequence(self.header.sequence_id, self.decision.sequence_id)?;
+        validate_same_sequence(self.header.sequence_id, self.outcome.sequence_id)?;
+        validate_same_creature(self.header.organism_id, self.pre_action.organism_id)?;
+        validate_same_creature(self.header.organism_id, self.decision.organism_id)?;
+        validate_same_creature(self.header.organism_id, self.outcome.organism_id)?;
+        if self.header.world_tick != self.pre_action.tick {
+            return Err(ScaffoldContractError::InvalidPerceptionFrame);
+        }
+        if self.header.sensor_profile != self.pre_action.perception().profile_provenance() {
+            return Err(ScaffoldContractError::SensorProfileMismatch);
+        }
+        Tick::validate_monotonic(self.pre_action.tick, self.decision.decision_tick)?;
+        Tick::validate_monotonic(self.decision.decision_tick, self.outcome.outcome_tick)?;
+        validate_decision_binding(&self.pre_action, &self.decision)?;
+        if is_v11_or_v12_abi(self.header.abi_version) {
+            let prediction = self
+                .prediction_target
+                .as_ref()
+                .ok_or(ScaffoldContractError::MissingPhaseData)?;
+            let work = self
+                .cognitive_work
+                .as_ref()
+                .ok_or(ScaffoldContractError::MissingPhaseData)?;
+            if self.decision.prediction_target.as_ref() != Some(prediction)
+                || self.decision.cognitive_work.as_ref() != Some(work)
+                || self.pre_action.prediction_target.as_ref() != Some(prediction)
+                || self.outcome.cognitive_work.as_ref() != Some(work)
+                || self.decision.selected_bundle.is_none()
+                || prediction.organism_id != self.header.organism_id
+                || prediction.experience_sequence != self.header.sequence_id
+                || prediction.world_tick != self.header.world_tick
+                || self.outcome.joint.is_none()
+            {
+                return Err(ScaffoldContractError::InvalidDecisionEvidence);
+            }
+            let bundle = self
+                .decision
+                .selected_bundle
+                .as_ref()
+                .ok_or(ScaffoldContractError::MissingPhaseData)?;
+            if bundle.organism_id != self.header.organism_id
+                || bundle.sequence_id != self.header.sequence_id
+                || bundle.tick != self.header.world_tick
+            {
+                return Err(ScaffoldContractError::InvalidDecisionEvidence);
+            }
+            validate_joint_channel_outcomes_against_bundle(
+                self.outcome
+                    .joint
+                    .as_ref()
+                    .ok_or(ScaffoldContractError::MissingPhaseData)?,
+                bundle,
+            )?;
+        } else if self.prediction_target.is_some() || self.cognitive_work.is_some() {
+            return Err(ScaffoldContractError::InvalidDecisionEvidence);
+        }
+        Ok(())
     }
 
     pub const fn phase_sequence(&self) -> [ExperiencePatchPhase; 4] {

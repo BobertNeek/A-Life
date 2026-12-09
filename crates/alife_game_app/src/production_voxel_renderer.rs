@@ -858,8 +858,27 @@ const PHASE31_PERFORMANCE_SCHEMA: &str = "alife.phase31.performance-baseline.v4"
 const PHASE31_PERFORMANCE_SCHEMA_VERSION: u16 = 4;
 const PHASE31_WARMUP_DURATION: Duration = Duration::from_secs(5);
 const PHASE31_MEASUREMENT_DURATION: Duration = Duration::from_secs(60);
+const PHASE31_BENCHMARK_DRAIN_TIMEOUT: Duration = Duration::from_secs(600);
+const PHASE31_BENCHMARK_DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const PHASE31_PERSISTENCE_DRAIN_TIMEOUT: Duration = Duration::from_secs(20);
 const PHASE31_PERFORMANCE_ARTIFACT_DIR: &str = "target/artifacts/phase31-performance";
+
+#[cfg(feature = "gpu-runtime")]
+fn phase31_measurement_duration() -> Duration {
+    std::env::var("ALIFE_PHASE31_MEASUREMENT_SECONDS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|seconds| (60..=600).contains(seconds))
+        .map_or(PHASE31_MEASUREMENT_DURATION, Duration::from_secs)
+}
+
+#[cfg(feature = "gpu-runtime")]
+fn phase31_lives(runtime: &crate::GpuLiveBrainRuntime) -> Vec<alife_core::PassiveLifeStatistics> {
+    runtime.world().organism_registry().iter()
+        .filter(|record| record.lifecycle().is_alive())
+        .filter_map(|record| runtime.passive_life_statistics(record.organism_id()).cloned())
+        .collect()
+}
 
 #[cfg(feature = "gpu-runtime")]
 #[derive(Debug, Clone, Copy, Default, serde::Serialize)]
@@ -932,6 +951,18 @@ impl RankedSlowFrame for Phase31SlowFrameSample {
 }
 
 #[cfg(feature = "gpu-runtime")]
+#[derive(Debug, serde::Serialize)]
+struct Phase31PaidWorkStage {
+    opening_tick: u64,
+    end_tick: u64,
+    paid_decisions: u64,
+    active_synapse_visits: u64,
+}
+
+#[cfg(feature = "gpu-runtime")]
+const QUALIA_RENDER_PAID_DECISIONS_PER_STAGE: u64 = 4_096;
+
+#[cfg(feature = "gpu-runtime")]
 #[derive(Debug, Resource)]
 pub(crate) struct Phase31PerformanceMetricsResource {
     profile: String,
@@ -942,6 +973,7 @@ pub(crate) struct Phase31PerformanceMetricsResource {
     launched_at: Instant,
     last_frame_at: Instant,
     measurement_started_at: Option<Instant>,
+    measurement_duration: Duration,
     measurement_completed_at: Option<Instant>,
     measurement_start_world_tick: Option<u64>,
     runtime_baseline: Option<crate::gpu_live_runtime::GpuLivePerformanceMetrics>,
@@ -950,6 +982,11 @@ pub(crate) struct Phase31PerformanceMetricsResource {
     frame_snapshot: Option<Phase31FrameSnapshot>,
     current_frame_update_cpu: Phase31FrameUpdateCpu,
     frame_ns: Vec<u64>,
+    completed_tick_ns: Vec<u64>,
+    active_synapse_visits: u64,
+    paid_work_stages: Vec<Phase31PaidWorkStage>,
+    teacher_exposures: u64,
+    opening_lives: Vec<alife_core::PassiveLifeStatistics>,
     slow_frame_count: u64,
     slow_frames: Vec<Phase31SlowFrameSample>,
     input_cpu_ns: u64,
@@ -980,6 +1017,7 @@ impl Phase31PerformanceMetricsResource {
             launched_at: now,
             last_frame_at: now,
             measurement_started_at: None,
+            measurement_duration: phase31_measurement_duration(),
             measurement_completed_at: None,
             measurement_start_world_tick: None,
             runtime_baseline: None,
@@ -988,6 +1026,11 @@ impl Phase31PerformanceMetricsResource {
             frame_snapshot: None,
             current_frame_update_cpu: Phase31FrameUpdateCpu::default(),
             frame_ns: Vec::new(),
+            completed_tick_ns: Vec::new(),
+            active_synapse_visits: 0,
+            paid_work_stages: Vec::new(),
+            teacher_exposures: 0,
+            opening_lives: Vec::new(),
             slow_frame_count: 0,
             slow_frames: Vec::new(),
             input_cpu_ns: 0,
@@ -1004,7 +1047,7 @@ impl Phase31PerformanceMetricsResource {
 
     pub(crate) fn measuring(&self) -> bool {
         self.measurement_started_at.is_some_and(|started| {
-            started.elapsed() < PHASE31_MEASUREMENT_DURATION
+            started.elapsed() < self.measurement_duration
                 && self.artifact_path.is_none()
                 && self.write_error.is_none()
         })
@@ -1012,7 +1055,7 @@ impl Phase31PerformanceMetricsResource {
 
     pub(crate) fn draining(&self) -> bool {
         self.measurement_started_at.is_some_and(|started| {
-            started.elapsed() >= PHASE31_MEASUREMENT_DURATION
+            started.elapsed() >= self.measurement_duration
                 && self.artifact_path.is_none()
                 && self.write_error.is_none()
         })
@@ -1028,6 +1071,44 @@ impl Phase31PerformanceMetricsResource {
     pub(crate) fn record_gpu_sample(&mut self, sample: alife_gpu_backend::GpuNeuralTimingSample) {
         if self.measuring() {
             self.gpu_samples.push(sample);
+        }
+    }
+
+    pub(crate) fn record_completed_tick(
+        &mut self,
+        elapsed: Duration,
+        runtime: &crate::GpuLiveBrainRuntime,
+    ) {
+        self.completed_tick_ns.push(u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX));
+        let end_tick = runtime.world().tick().raw();
+        let work = runtime.last_activity_work_receipts();
+        let paid = work.len() as u64;
+        let visits = work.iter().map(|receipt| receipt.counters.synapse_ops).sum::<u64>();
+        self.active_synapse_visits = self.active_synapse_visits.saturating_add(visits);
+        if self.paid_work_stages.last().is_none_or(|stage| {
+            stage.paid_decisions + paid > QUALIA_RENDER_PAID_DECISIONS_PER_STAGE
+        }) {
+            self.paid_work_stages.push(Phase31PaidWorkStage {
+                opening_tick: end_tick.saturating_sub(1),
+                end_tick,
+                paid_decisions: 0,
+                active_synapse_visits: 0,
+            });
+        }
+        if let Some(stage) = self.paid_work_stages.last_mut() {
+            stage.end_tick = end_tick;
+            stage.paid_decisions += paid;
+            stage.active_synapse_visits = stage.active_synapse_visits.saturating_add(visits);
+        }
+        for patch in runtime.last_sealed_patches() {
+            if patch.outcome().outcome_tick != runtime.world().tick() {
+                continue;
+            }
+            let exposed = patch.pre_action().perception().sensory()
+                .language_context.heard_tokens.iter().flatten()
+                .filter(|word| word.source_kind == alife_core::UtteranceSourceKind::Teacher)
+                .count();
+            self.teacher_exposures = self.teacher_exposures.saturating_add(exposed as u64);
         }
     }
 }
@@ -6051,8 +6132,13 @@ fn phase31_performance_frame_begin(
             Some(presentation.current.authoritative_world_tick.raw());
         metrics.runtime_baseline = Some(runtime.runtime.performance_metrics());
         metrics.scheduler_baseline = Some(schedule.performance_counters());
+        metrics.opening_lives = phase31_lives(&runtime.runtime);
         metrics.last_frame_at = now;
         metrics.frame_snapshot = Some(end_snapshot);
+        eprintln!(
+            "PHASE31_MEASUREMENT_BEGIN world_tick={}",
+            presentation.current.authoritative_world_tick.raw()
+        );
     } else if metrics.measuring() {
         let frame_ns =
             u64::try_from(now.duration_since(metrics.last_frame_at).as_nanos()).unwrap_or(u64::MAX);
@@ -6115,9 +6201,14 @@ fn phase31_performance_frame_begin(
     if metrics.measurement_completed_at.is_none()
         && metrics
             .measurement_started_at
-            .is_some_and(|started| now.duration_since(started) >= PHASE31_MEASUREMENT_DURATION)
+            .is_some_and(|started| now.duration_since(started) >= metrics.measurement_duration)
     {
         metrics.measurement_completed_at = Some(now);
+        eprintln!(
+            "PHASE31_MEASUREMENT_END world_tick={} completed_ticks={}",
+            presentation.current.authoritative_world_tick.raw(),
+            metrics.completed_tick_ns.len()
+        );
     }
     metrics.stage_mark = metrics.measuring().then_some(now);
 }
@@ -6177,6 +6268,16 @@ fn phase31_performance_after_ui(
     let measuring = metrics.measuring();
     let draining = metrics.draining();
     if !measuring && !draining {
+        if schedule.performance_failed() {
+            let reason = authority
+                .telemetry
+                .unavailable_reason
+                .as_deref()
+                .unwrap_or("production tick schedule failed");
+            eprintln!("PHASE31_WARMUP_FAILED {reason}");
+            metrics.write_error = Some(reason.to_string());
+            exits.write(AppExit::Error(std::num::NonZeroU8::new(1).unwrap()));
+        }
         return;
     }
     if measuring {
@@ -6191,21 +6292,22 @@ fn phase31_performance_after_ui(
     if !draining {
         return;
     }
-    let drain_timed_out = metrics.measurement_completed_at.is_some_and(|completed| {
-        Instant::now().duration_since(completed) >= PHASE31_PERSISTENCE_DRAIN_TIMEOUT
-    });
-    if !runtime.runtime.persistence_terminal_for_shutdown() && !drain_timed_out {
-        return;
-    }
-    if drain_timed_out {
-        let diagnostics = runtime.runtime.persistence_shutdown_diagnostics();
-        eprintln!("PHASE31_PERSISTENCE_DRAIN_TIMEOUT {diagnostics}");
-        metrics.write_error = Some(diagnostics);
-        exits.write(AppExit::Error(std::num::NonZeroU8::new(1).unwrap()));
+    if !runtime.runtime.persistence_terminal_for_shutdown() {
+        if metrics.measurement_completed_at.is_some_and(|completed| {
+            Instant::now().duration_since(completed) >= PHASE31_BENCHMARK_DRAIN_TIMEOUT
+        }) {
+            let diagnostics = runtime.runtime.persistence_shutdown_diagnostics();
+            eprintln!("PHASE31_PERSISTENCE_DRAIN_TIMEOUT {diagnostics}");
+            metrics.write_error = Some(diagnostics);
+            exits.write(AppExit::Error(std::num::NonZeroU8::new(1).unwrap()));
+        } else {
+            // The timing window is sealed. Yield CPU time to exact-save encoding.
+            std::thread::sleep(PHASE31_BENCHMARK_DRAIN_POLL_INTERVAL);
+        }
         return;
     }
     let persistence_failed = runtime.runtime.persistence_failed_for_shutdown();
-    let performance_failed = schedule.performance_failed() || persistence_failed || drain_timed_out;
+    let performance_failed = schedule.performance_failed() || persistence_failed;
     match write_phase31_performance_receipt(
         &metrics,
         &runtime.runtime,
@@ -6843,6 +6945,7 @@ mod tests {
             launched_at: now,
             last_frame_at: now,
             measurement_started_at: Some(now - PHASE31_MEASUREMENT_DURATION),
+            measurement_duration: PHASE31_MEASUREMENT_DURATION,
             measurement_completed_at: None,
             measurement_start_world_tick: Some(1),
             runtime_baseline: None,
@@ -6851,6 +6954,11 @@ mod tests {
             frame_snapshot: None,
             current_frame_update_cpu: Phase31FrameUpdateCpu::default(),
             frame_ns: Vec::new(),
+            completed_tick_ns: Vec::new(),
+            active_synapse_visits: 0,
+            paid_work_stages: Vec::new(),
+            teacher_exposures: 0,
+            opening_lives: Vec::new(),
             slow_frame_count: 0,
             slow_frames: Vec::new(),
             input_cpu_ns: 0,

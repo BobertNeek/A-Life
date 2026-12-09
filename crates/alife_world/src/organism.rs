@@ -632,7 +632,7 @@ impl WorldOrganismRecord {
         }
         if self.genetic_validation.genetics.get().is_none() {
             self.genome.validate_contract()?;
-            if *self.phenotype != self.genome.express()? {
+            if !self.phenotype.matches_expressed(&self.genome.express()?) {
                 return Err(ScaffoldContractError::InvalidId);
             }
             // Concurrent readers may race to install the same immutable proof.

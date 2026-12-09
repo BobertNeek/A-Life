@@ -8,7 +8,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::blake3_digest::{domain_hasher, Blake3Write};
 use crate::{
     ActionId, ActionKind, Blake3Digest, CandidateObservationRef, Confidence, ExperiencePatch,
-    ExperienceSequenceId, OrganismId, PerceptionFrameDigest, ScaffoldContractError,
+    ExperienceSequenceId, GroundedObjectSlotV1, LanguageContextSnapshot, OrganismId, PerceptionFrameDigest, ScaffoldContractError,
     TrackedObjectId, Validate, Vec3f, WorldEntityId,
 };
 
@@ -50,6 +50,22 @@ pub fn basic_vocabulary_bindings() -> Vec<SurfaceTokenBinding> {
                 LanguageTokenId::new(*id).expect("bounded vocabulary code"),
             )
             .expect("bounded vocabulary word")
+        })
+        .collect()
+}
+
+/// Full 191-word canonical Creature English vocabulary bindings (`1..=18` locked V1
+/// plus Semantic Gray-Code lemmas across `LanguageCodebookV1` bands; `129..=192`
+/// left open for `LearnedAliasDialect` dynamic novel words).
+pub fn creature_english_vocabulary_bindings() -> Vec<SurfaceTokenBinding> {
+    crate::CREATURE_ENGLISH_VOCABULARY_V2
+        .iter()
+        .map(|(word, id)| {
+            SurfaceTokenBinding::try_new(
+                *word,
+                LanguageTokenId::new(*id).expect("bounded creature english code"),
+            )
+            .expect("bounded creature english word")
         })
         .collect()
 }
@@ -150,7 +166,7 @@ impl Validate for PlayerUtterance {
 }
 
 pub const SPEECH_TRANSLATION_MAX_SURFACE_CHARS: usize = 512;
-pub const SPEECH_TRANSLATION_MAX_BINDINGS: usize = 64;
+pub const SPEECH_TRANSLATION_MAX_BINDINGS: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SurfaceTokenBinding {
@@ -338,6 +354,14 @@ pub struct UtteranceGroundingReceiptV2 {
     pub exposure_tick: crate::Tick,
     pub outcome_tick: crate::Tick,
     pub frame_digest: PerceptionFrameDigest,
+    /// Physical appearance measured at grounding. This optional field keeps
+    /// older receipts readable and permits analogy without a world-object ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias_material: Option<[u8; 3]>,
+}
+
+fn material_signature(slot: &GroundedObjectSlotV1) -> [u8; 3] {
+    slot.material.map(|component| (component.clamp(0.0, 1.0) * 255.0).round() as u8)
 }
 
 impl UtteranceGroundingReceiptV2 {
@@ -413,6 +437,7 @@ impl UtteranceGroundingReceiptV2 {
             exposure_tick: patch.pre_action().tick,
             outcome_tick: patch.outcome().outcome_tick,
             frame_digest: neural.frame_digest,
+            alias_material: (129..=192).contains(&token.raw()).then(|| material_signature(slot)),
         };
         receipt.validate_contract()?;
         Ok(receipt)
@@ -434,6 +459,7 @@ impl UtteranceGroundingReceiptV2 {
             || self.source_kind == UtteranceSourceKind::Player
             || (self.source_kind == UtteranceSourceKind::Creature && self.speaker_id.is_none())
             || self.token.raw() == 0
+            || (self.alias_material.is_some() && !(129..=192).contains(&self.token.raw()))
             || self.frame_digest.0 == [0; 4]
             || self.outcome_tick < self.exposure_tick
         {
@@ -452,7 +478,7 @@ pub struct LanguageGroundingEntry {
 }
 
 /// Bounded, non-authoritative associations observed only from sealed life
-/// experience. The ledger never supplies action scores or neural activations.
+/// experience. Its recalled associations are sensory evidence, not actions.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LanguageGroundingLedger {
     last_sequence_id: u64,
@@ -474,6 +500,27 @@ impl LanguageGroundingLedger {
 
     pub fn utterance_receipts_v2(&self) -> &[UtteranceGroundingReceiptV2] {
         &self.utterance_receipts_v2
+    }
+
+    /// Recalled material similarity for a newly heard alias. An association is
+    /// scoped to its observing life and cannot be activated by its own lesson.
+    pub fn alias_material_match(
+        &self,
+        context: &LanguageContextSnapshot,
+        slot: &GroundedObjectSlotV1,
+        tick: crate::Tick,
+    ) -> f32 {
+        let observed = material_signature(slot);
+        context.heard_tokens.iter().flatten().filter_map(|word| {
+            if !(129..=192).contains(&word.token_id) { return None; }
+            let known = self.utterance_receipts_v2.iter().rev().find(|receipt| {
+                u32::from(receipt.token.raw()) == word.token_id && receipt.utterance_id != word.utterance_id
+                    && receipt.outcome_tick < tick && receipt.alias_material.is_some()
+            })?;
+            let wanted = known.alias_material?;
+            let delta: u16 = wanted.iter().zip(observed).map(|(a, b)| u16::from(a.abs_diff(b))).sum();
+            Some((1.0 - f32::from(delta) / 96.0).max(0.0) * word.confidence.raw())
+        }).fold(0.0, f32::max)
     }
 
     pub fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
@@ -551,11 +598,44 @@ impl LanguageGroundingLedger {
 
     pub fn observe_sealed(&mut self, patch: &ExperiencePatch) -> Result<(), ScaffoldContractError> {
         patch.validate_contract()?;
+        self.observe_sealed_runtime(patch)
+    }
+
+    pub fn observe_sealed_runtime(
+        &mut self,
+        patch: &ExperiencePatch,
+    ) -> Result<(), ScaffoldContractError> {
         let sequence = patch.header().sequence_id.raw();
         if sequence <= self.last_sequence_id {
             return Err(ScaffoldContractError::LearningReplayRejected);
         }
         self.last_sequence_id = sequence;
+        // Only an addressed alias coupled to a paid, successful
+        // grounded choice enters the acquired ledger. The same receipt
+        // validation is shared with independently audited exposures.
+        if let Some(target) = patch.decision().selected_action.target_entity {
+            let receipt = patch
+                .pre_action()
+                .perception()
+                .sensory()
+                .language_context
+                .heard_tokens
+                .iter()
+                .flatten()
+                .filter(|heard| (129..=192).contains(&heard.token_id))
+                .find_map(|heard| {
+                    UtteranceGroundingReceiptV2::try_from_sealed(
+                        patch, heard.utterance_id, heard.sequence_position, target,
+                    )
+                    .ok()
+                });
+            if let Some(receipt) = receipt {
+                if self.utterance_receipts_v2.len() == LANGUAGE_GROUNDING_LEDGER_CAPACITY {
+                    self.utterance_receipts_v2.remove(0);
+                }
+                self.observe_grounding_v2(receipt)?;
+            }
+        }
         self.validate_contract()?;
         Ok(())
     }

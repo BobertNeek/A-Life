@@ -843,6 +843,8 @@ pub struct CreatureGenome {
     pub nano512_action_credit_candidate_v2: Option<crate::Nano512ActionCreditCandidateV2>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub n2048_foundation_candidate: Option<crate::FoundationWeightAsset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact_development_prior: Option<crate::CompactDevelopmentPriorV1>,
     pub provenance: GeneticLineageProvenance,
     pub body: BodyChromosome,
     pub brain: BrainChromosome,
@@ -961,6 +963,18 @@ pub struct CreaturePhenotype {
 }
 
 impl CreatureGenome {
+    pub fn with_compact_development_prior(mut self, prior: crate::CompactDevelopmentPriorV1)
+        -> Result<Self, ScaffoldContractError> {
+        if !self.parent_genome_ids.is_empty() || self.compact_development_prior.is_some() {
+            return Err(ScaffoldContractError::InvalidGeneticBounds);
+        }
+        prior.validate_contract()?;
+        let content = u64::from(u16::from_le_bytes(prior.canonical_bytes()));
+        self.id = GenomeId(nonzero_mix(self.id.0 ^ content.rotate_left(19)));
+        self.compact_development_prior = Some(prior);
+        self.validate_contract()?;
+        Ok(self)
+    }
     /// Persist the exact inherited N2048 asset, never acquired life state.
     pub fn with_n2048_foundation_candidate(
         mut self,
@@ -1025,6 +1039,7 @@ impl CreatureGenome {
             nano512_readout_candidate: None,
             nano512_action_credit_candidate_v2: None,
             n2048_foundation_candidate: None,
+            compact_development_prior: None,
             provenance: GeneticLineageProvenance::founder(species_seed),
             body: BodyChromosome {
                 size: ContinuousLocus::mean(0.42, 0.48)?,
@@ -1123,7 +1138,8 @@ impl CreatureGenome {
 
     /// Anchored V2 or signed-motor V3 founders may carry different inherited
     /// weights within the same immutable policy/family and structural identity.
-    /// V1 and ordinary candidate assets retain the existing exact-match rule.
+    /// A V1 dependency may be rebound only within its exact learned coordinates
+    /// and hereditary weight payload.
     pub fn compatible_n2048_foundation_assets(&self, other: &Self) -> bool {
         match (
             &self.n2048_foundation_candidate,
@@ -1145,6 +1161,7 @@ impl CreatureGenome {
                     && x.training_stage() == y.training_stage()
                     && a.weights().len() == b.weights().len()
             }
+            (Some(a), Some(b)) if a.same_n2048_founder_coordinates(b) => true,
             (a, b) => a == b,
         }
     }
@@ -1225,6 +1242,8 @@ impl CreatureGenome {
             nano512_readout_candidate: maternal.nano512_readout_candidate.clone(),
             nano512_action_credit_candidate_v2: maternal.nano512_action_credit_candidate_v2.clone(),
             n2048_foundation_candidate: maternal.n2048_foundation_candidate.clone(),
+            compact_development_prior: crate::CompactDevelopmentPriorV1::blend(
+                maternal.compact_development_prior, paternal.compact_development_prior),
             provenance: GeneticLineageProvenance {
                 conception_seed,
                 ordinary_birth: true,
@@ -1386,6 +1405,28 @@ impl CreatureGenome {
                 )?);
             genome.validate_contract()?;
         }
+        if let Some(asset) = genome.n2048_foundation_candidate.as_ref()
+            .filter(|asset| asset.manifest().foundation_id() == crate::FoundationId::N2048_V1)
+        {
+            let newborn = genome.express()?;
+            let development = crate::DevelopmentState::new(genome.id, Tick::ZERO, NormalizedScalar::new(1.0)?);
+            let capacity = BrainCapacityClass::n2048();
+            let profile = asset.manifest().sensor_profile();
+            if crate::PhenotypeCompiler::compile_n2048_foundation_candidate(
+                newborn.brain_genome.clone(), development.clone(), asset.clone(),
+            ).is_err() {
+                let baseline = crate::PhenotypeCompiler::compile(&newborn.brain_genome, &capacity, &development, profile)?;
+                let rebound = crate::FoundationWeightAsset::from_trained_weights(
+                    &baseline, asset.weights().to_vec(), asset.manifest().training_stage(),
+                )?;
+                if !asset.same_n2048_founder_coordinates(&rebound) {
+                    return Err(ScaffoldContractError::IncompatibleGeneticClass);
+                }
+                crate::PhenotypeCompiler::compile_n2048_foundation_candidate(newborn.brain_genome, development, rebound.clone())?;
+                genome.n2048_foundation_candidate = Some(rebound);
+                genome.validate_contract()?;
+            }
+        }
         Ok(genome)
     }
 
@@ -1395,7 +1436,10 @@ impl CreatureGenome {
         let mut chemistry = express_chemistry(&self.chemistry)?;
         let development = express_development(&self.development)?;
         let reproduction = express_reproduction(&self.reproduction)?;
-        let predisposition = express_predisposition(&self.predisposition)?;
+        let mut predisposition = express_predisposition(&self.predisposition)?;
+        if let Some(prior) = self.compact_development_prior {
+            predisposition.food_attraction = (predisposition.food_attraction + prior.foraging_gain()).min(1.0);
+        }
         chemistry.biochemical = chemistry
             .biochemical
             .with_chromosome_traits(&chemistry, &predisposition)?;
@@ -1421,6 +1465,58 @@ impl CreatureGenome {
 }
 
 impl CreaturePhenotype {
+    /// Cross-platform check that a persisted phenotype matches `genome.express()`.
+    /// Allows <= 4 ULPs only on fields derived via OS `libm` (`exp2f`/`powf`)
+    /// so checkpoints saved on Windows MSVC load cleanly on Linux glibc and vice versa.
+    pub fn matches_expressed(&self, other: &Self) -> bool {
+        fn f32_within_ulps(a: f32, b: f32, max_ulps: u32) -> bool {
+            if a == b {
+                return true;
+            }
+            if !a.is_finite() || !b.is_finite() || a.is_sign_negative() != b.is_sign_negative() {
+                return false;
+            }
+            a.to_bits().abs_diff(b.to_bits()) <= max_ulps
+        }
+        const MAX_LIBM_ULPS: u32 = 4;
+        let body_matches = self.body.frame == other.body.frame
+            && self.body.size_scale == other.body.size_scale
+            && self.body.metabolic_efficiency == other.body.metabolic_efficiency
+            && f32_within_ulps(
+                self.body.metabolic_turnover,
+                other.body.metabolic_turnover,
+                MAX_LIBM_ULPS,
+            )
+            && self.body.sensory_acuity == other.body.sensory_acuity
+            && self.body.movement_efficiency == other.body.movement_efficiency
+            && self.body.lifespan_scale == other.body.lifespan_scale
+            && self.body.injury_resistance == other.body.injury_resistance
+            && self.body.temperature_tolerance == other.body.temperature_tolerance
+            && self.body.appearance_hue == other.body.appearance_hue;
+        let chemistry_matches = self.chemistry.biochemical.matches_expressed(&other.chemistry.biochemical)
+            && self.chemistry.endocrine == other.chemistry.endocrine
+            && self.chemistry.stress_baseline == other.chemistry.stress_baseline
+            && self.chemistry.reward_sensitivity == other.chemistry.reward_sensitivity
+            && self.chemistry.bonding_sensitivity == other.chemistry.bonding_sensitivity
+            && self.chemistry.hormone_production == other.chemistry.hormone_production
+            && self.chemistry.hormone_decay == other.chemistry.hormone_decay
+            && self.chemistry.hunger_threshold == other.chemistry.hunger_threshold
+            && self.chemistry.fatigue_threshold == other.chemistry.fatigue_threshold
+            && self.chemistry.sleep_threshold == other.chemistry.sleep_threshold
+            && self.chemistry.reproductive_threshold == other.chemistry.reproductive_threshold
+            && self.chemistry.brain_atp_efficiency == other.chemistry.brain_atp_efficiency;
+        self.source_genome_id == other.source_genome_id
+            && self.lineage_id == other.lineage_id
+            && self.foundation == other.foundation
+            && self.genetic_provenance == other.genetic_provenance
+            && self.brain_genome == other.brain_genome
+            && body_matches
+            && chemistry_matches
+            && self.development == other.development
+            && self.reproduction == other.reproduction
+            && self.predisposition == other.predisposition
+    }
+
     pub fn development_state_at(
         &self,
         age: Tick,
@@ -1697,7 +1793,14 @@ fn express_brain_genome(
     genome.id = source.id;
     genome.innate_priority = InnatePriorityGenes {
         reflex_strength: source.predisposition.reflex_strength.expressed()?,
-        food_attraction: source.predisposition.food_attraction.expressed()?,
+        // Explicit N2048 founders bind their inherited action-decoder ABI.
+        // Their compact prior is expressed by the ordinary hunger receptors.
+        food_attraction: (source.predisposition.food_attraction.expressed()?
+            + if source.n2048_foundation_candidate.is_some() {
+                0.0
+            } else {
+                source.compact_development_prior.map_or(0.0, crate::CompactDevelopmentPriorV1::foraging_gain)
+            }).min(1.0),
         hazard_aversion: source.predisposition.hazard_aversion.expressed()?,
     };
     genome.parent_genome_ids = source.parent_genome_ids.clone();
@@ -2983,6 +3086,9 @@ fn recombine_predisposition(
 
 impl Validate for CreatureGenome {
     fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+        if let Some(prior) = self.compact_development_prior {
+            prior.validate_contract()?;
+        }
         crate::require_version(
             SchemaKind::Genome,
             CREATURE_GENOME_SCHEMA_VERSION,

@@ -590,6 +590,43 @@ fn biologically_due_sleep_commits_replayed_memory_prediction_and_concept_state()
     assert_eq!(low_memory, low_memory_before);
     assert_eq!(low_predictor, low_predictor_before);
     assert_eq!(low_topology, low_topology_before);
+
+    let mut stale_memory = MemoryBank::new(
+        MemoryBankConfig::new(1, 16, 1, 0.01, Confidence::new(0.05).unwrap()).unwrap(),
+    )
+    .unwrap();
+    stale_memory.insert_record(memory_record(1, 1, 0.1)).unwrap();
+    stale_memory.insert_record(memory_record(2, 2, 0.2)).unwrap();
+    assert_eq!(
+        stale_memory
+            .memory_id_for_sleep_sequence(
+                alife_core::ExperienceSequenceId(1),
+                organism(),
+                ActionId(400),
+                CandidateActionFamily::Contact,
+                Tick::new(1),
+            )
+            .unwrap(),
+        None
+    );
+    let stale_memory_before = stale_memory.clone();
+    let stale_receipt = consolidator
+        .run_bounded_transaction(
+            &high_fatigue_homeostasis(Tick::new(100)),
+            Tick::new(100),
+            &evidence,
+            &mut stale_memory,
+            &mut low_predictor,
+            &mut low_topology,
+        )
+        .unwrap();
+    assert_eq!(stale_receipt.status, SleepWorkStatus::NoRetainedMemories);
+    assert_eq!(stale_receipt.replay_digest, evidence.canonical_digest);
+    assert_eq!(stale_receipt.work_units, 0);
+    stale_receipt.validate_contract().unwrap();
+    assert_eq!(stale_memory, stale_memory_before);
+    assert_eq!(low_predictor, low_predictor_before);
+    assert_eq!(low_topology, low_topology_before);
 }
 
 #[test]

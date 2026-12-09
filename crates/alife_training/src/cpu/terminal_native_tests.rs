@@ -792,6 +792,8 @@ fn grounded_orientation_v3_is_sampled_and_executed_without_forced_choices() {
     let resident = &host.residents[&owner.raw()];
     let prepared = prepare_canonical_frame(
         &CanonicalPreparationInput {
+            lookahead_enabled: false,
+            alias_evidence: Default::default(),
             draft,
             candidate_binding,
             sequence_id: ExperienceSequenceId(resident.next_sequence),

@@ -770,6 +770,9 @@ fn tick_production_gpu_brain(
     let frame_started = Instant::now();
     for attempt_index in 0..ticks_to_run {
         schedule.scheduler_attempts = schedule.scheduler_attempts.saturating_add(1);
+        let performance_started = performance.as_deref()
+            .filter(|metrics| metrics.measuring())
+            .map(|_| Instant::now());
         let tick_summaries = match runtime.runtime.tick_outcome() {
             Ok(crate::GpuLiveTickOutcome::Progressed(tick_summaries)) => tick_summaries,
             Ok(crate::GpuLiveTickOutcome::NoProgress(
@@ -813,10 +816,10 @@ fn tick_production_gpu_brain(
                 return;
             }
         };
-        if performance
-            .as_deref()
-            .is_some_and(|metrics| metrics.measuring())
-        {
+        if let Some(started) = performance_started {
+            if let Some(metrics) = performance.as_deref_mut() {
+                metrics.record_completed_tick(started.elapsed(), &runtime.runtime);
+            }
             if let Some(sample) = runtime.runtime.take_completed_neural_timing_sample() {
                 if let Some(metrics) = performance.as_deref_mut() {
                     metrics.record_gpu_sample(sample);
@@ -892,6 +895,11 @@ fn prepare_production_runtime(
     GameAppShellError,
 > {
     if let crate::ProductionWorldSource::NewGame { seed } = launch.world_source {
+        let population = launch.effective_population();
+        crate::production_voxel_frontend::validate_production_population_budget(
+            launch.profile_id,
+            population,
+        )?;
         let save_path = launch.canonical_new_game_save_path()?;
         let save_directory =
             save_path
@@ -908,10 +916,18 @@ fn prepare_production_runtime(
             alife_core::BrainScaleTier::Nano512,
         );
         config.features.gpu_backend_enabled = true;
-        let created = crate::create_canonical_new_game_runtime_with_founder(
+        let create = if launch.record_performance
+            && launch.run_mode != Some(crate::ProductionRunMode::HeadlessMaxSpeed)
+            && population > alife_world::PHASE3_MAX_POPULATION
+        {
+            crate::new_game_lifecycle::create_rendered_performance_cohort_runtime
+        } else {
+            crate::create_canonical_new_game_runtime_with_founder
+        };
+        let created = create(
             crate::CanonicalNewGameLaunchRequest {
                 world_seed: seed,
-                population: launch.effective_population(),
+                population,
                 disable_age_death: launch.organ_aging_disabled_for_new_game(),
                 save_path,
                 asset_root: launch.app_launch.asset_root.clone(),

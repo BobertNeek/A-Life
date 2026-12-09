@@ -18,6 +18,15 @@ pub(crate) struct WorkbenchRoom {
     memory: MemorySidecarState,
     topology: TopologySidecar,
     pub private_prior_resume: Option<Vec<u8>>,
+    pub biochemical_atp: bool,
+}
+
+pub(crate) struct WorkbenchReplayTickCapture {
+    pub encoded_inputs: Vec<f32>,
+    pub projection_gain: f32,
+    pub local_threshold_shift: f32,
+    pub enabled_route_ids: Vec<u16>,
+    pub innate_biases: Vec<f32>,
 }
 
 pub(crate) struct DecisionEvidenceRow {
@@ -26,6 +35,9 @@ pub(crate) struct DecisionEvidenceRow {
     pub candidates: Vec<alife_core::ActionCandidate>,
     pub patch: ExperiencePatch,
     pub activation: Option<alife_gpu_backend::WorkbenchActivation>,
+    pub replay_capture: Option<WorkbenchReplayTickCapture>,
+    pub brain_atp_q16: u32,
+    pub microsteps: u8,
 }
 
 impl GpuLiveBrainRuntime {
@@ -86,6 +98,7 @@ impl GpuLiveBrainRuntime {
             .flatten();
         let room = WorkbenchRoom {
             private_prior_resume,
+            biochemical_atp: false,
             world: self.world.clone(),
             actor,
             sampling: self.training_sampling.ok_or("training sampler missing")?,
@@ -97,6 +110,7 @@ impl GpuLiveBrainRuntime {
         Ok((room, gpu))
     }
 
+    #[allow(dead_code)]
     pub(crate) fn verify_workbench_export_topology(
         &self,
         actor: OrganismId,
@@ -104,25 +118,57 @@ impl GpuLiveBrainRuntime {
         source: &GpuTypedCutSnapshot,
         branches: &alife_core::DendriticBranchSet,
     ) -> Result<()> {
+        self.verify_workbench_export_topology_vnext(
+            actor,
+            phenotype,
+            source,
+            branches,
+            &source.topology.v11_checkpoint.vnext_config,
+            &source.topology.v11_checkpoint.vnext_sparse_edges,
+        )
+    }
+
+    pub(crate) fn verify_workbench_export_topology_vnext(
+        &self,
+        actor: OrganismId,
+        phenotype: &alife_core::BrainPhenotype,
+        source: &GpuTypedCutSnapshot,
+        branches: &alife_core::DendriticBranchSet,
+        vnext_config: &alife_core::VNextNeuralConfig,
+        vnext_sparse_edges: &[alife_gpu_backend::GpuV11SparseEdge],
+    ) -> Result<()> {
         let handle = *self.handles.get(&actor.raw()).ok_or("GPU handle missing")?;
         self.backend
-            .verify_resident_live_topology_against_expected(
+            .verify_resident_live_topology_against_expected_vnext(
                 handle,
                 phenotype,
                 &source.topology.v11_checkpoint,
                 branches,
+                vnext_config,
+                vnext_sparse_edges,
             )?;
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub(crate) fn set_workbench_export_branches(
         &mut self,
         actor: OrganismId,
         branches: &alife_core::DendriticBranchSet,
     ) -> Result<()> {
+        self.set_workbench_export_vnext(actor, branches, None, None)
+    }
+
+    pub(crate) fn set_workbench_export_vnext(
+        &mut self,
+        actor: OrganismId,
+        branches: &alife_core::DendriticBranchSet,
+        vnext_config: Option<&alife_core::VNextNeuralConfig>,
+        vnext_sparse_edges: Option<&[alife_gpu_backend::GpuV11SparseEdge]>,
+    ) -> Result<()> {
         let handle = *self.handles.get(&actor.raw()).ok_or("GPU handle missing")?;
         self.backend
-            .set_v11_dendritic_branches_for_workbench_export(handle, branches)?;
+            .set_v11_vnext_for_workbench_export(handle, branches, vnext_config, vnext_sparse_edges)?;
         Ok(())
     }
 
@@ -138,12 +184,21 @@ impl GpuLiveBrainRuntime {
             return Err("cold verification did not execute exactly one decision".into());
         }
         let step = steps.pop().expect("one decision checked");
+        let [work] = self.last_activity_work_receipts() else {
+            return Err("cold verification requires a single native work receipt".into());
+        };
+        if work.tick != step.frame.tick().raw() {
+            return Err("cold verification work tick differs from the decision".into());
+        }
         Ok(DecisionEvidenceRow {
             tick: step.frame.tick().raw(),
+            brain_atp_q16: work.atp_before_q16,
+            microsteps: u8::try_from(work.counters.microsteps)?,
             candidates: step.frame.candidates().to_vec(),
             behavior: step.behavior,
             patch: step.patch,
             activation: None,
+            replay_capture: None,
         })
     }
 }
@@ -217,10 +272,79 @@ impl WorkbenchRoom {
         Ok(())
     }
 
-    fn prepare(
+    pub fn install_policy_arc(
+        &mut self,
+        inputs: &std::sync::Arc<PhenotypeCompilerInputs>,
+        phenotype: &std::sync::Arc<alife_core::BrainPhenotype>,
+    ) -> Result<()> {
+        let resident = self
+            .residents
+            .get_mut(&self.actor.raw())
+            .ok_or("resident missing")?;
+        if std::sync::Arc::ptr_eq(&resident.compiler_inputs, inputs) {
+            return Ok(());
+        }
+        if resident.compiler_inputs.as_ref() == inputs.as_ref() {
+            resident.compiler_inputs = std::sync::Arc::clone(inputs);
+            resident.phenotype = std::sync::Arc::clone(phenotype);
+            return Ok(());
+        }
+        resident.compiler_inputs = std::sync::Arc::clone(inputs);
+        resident.phenotype = std::sync::Arc::clone(phenotype);
+        resident.neural_receptors = ResidentNeuralReceptors::compile(phenotype)?;
+        resident.approximate_cache = Default::default();
+        Ok(())
+    }
+
+    fn prepare_backend_step(
         &mut self,
         backend: &mut GpuClosedLoopBackend,
         handle: GpuBrainHandle,
+    ) -> Result<alife_gpu_backend::GpuBrainSlot> {
+        let tick = self.world.tick();
+        let record = self
+            .world
+            .organism_registry()
+            .get(self.actor)
+            .ok_or("actor missing")?;
+        let resident = self
+            .residents
+            .get_mut(&self.actor.raw())
+            .ok_or("resident missing")?;
+        let prof = workbench_profile_enabled();
+        let tp0 = prof.then(std::time::Instant::now);
+        synchronize_resident_from_record(resident, record, tick)?;
+        let tp1 = prof.then(std::time::Instant::now);
+        let parameters = resident.compiler_inputs.genome().plasticity_parameters();
+        if self.biochemical_atp {
+            backend.prepare_workbench_biochemical_tick(
+                handle,
+                tick,
+                &resident.development,
+                parameters,
+                record.biochemistry().homeostasis.drives.brain_atp,
+            )?;
+        } else {
+            backend.prepare_workbench_world_tick(
+                handle,
+                tick,
+                &resident.development,
+                parameters,
+            )?;
+        }
+        let slot = backend.memory_context_slot(handle, self.actor, self.sensor_profile)?;
+        if let (Some(tp0), Some(tp1)) = (tp0, tp1) {
+            let p = &WORKBENCH_PROFILE;
+            p.prep_sync_ns.fetch_add(tp1.duration_since(tp0).as_nanos() as u64, AtomicOrdering::Relaxed);
+            p.prep_bio_ns.fetch_add(tp1.elapsed().as_nanos() as u64, AtomicOrdering::Relaxed);
+        }
+        Ok(slot)
+    }
+
+    fn prepare_cpu_step(
+        &mut self,
+        handle: GpuBrainHandle,
+        slot: alife_gpu_backend::GpuBrainSlot,
     ) -> Result<PreparedGpuBrainFrame> {
         let tick = self.world.tick();
         let record = self
@@ -233,13 +357,8 @@ impl WorkbenchRoom {
             .residents
             .get_mut(&self.actor.raw())
             .ok_or("resident missing")?;
-        synchronize_resident_from_record(resident, record, tick)?;
-        backend.prepare_workbench_world_tick(
-            handle,
-            tick,
-            &resident.development,
-            resident.compiler_inputs.genome().plasticity_parameters(),
-        )?;
+        let prof = workbench_profile_enabled();
+        let tp2 = prof.then(std::time::Instant::now);
         let neural_receptors = record
             .biochemistry()
             .neural_receptor_frame(record.phenotype())?;
@@ -254,7 +373,11 @@ impl WorkbenchRoom {
             resident.homeostasis,
             &index,
         )?;
+        let tp3 = prof.then(std::time::Instant::now);
         let captured = cpu_preparation::CapturedCpuPreparation {
+            forecast_enabled: true,
+            lookahead_enabled: false,
+            alias_evidence: alife_runtime::canonical_preparation::bound_alias_evidence(&draft, &resident.language_grounding),
             approximate_cache: None,
             draft,
             candidate_binding,
@@ -265,7 +388,6 @@ impl WorkbenchRoom {
             neural_receptors,
             receptor_effects,
         };
-        let slot = backend.memory_context_slot(handle, self.actor, self.sensor_profile)?;
         let mut prepared = prepare_cpu_rows(
             &[CpuPreparationJob {
                 input: &captured,
@@ -277,6 +399,11 @@ impl WorkbenchRoom {
             1,
             false,
         )?;
+        if let (Some(tp2), Some(tp3)) = (tp2, tp3) {
+            let p = &WORKBENCH_PROFILE;
+            p.prep_perc_ns.fetch_add(tp3.duration_since(tp2).as_nanos() as u64, AtomicOrdering::Relaxed);
+            p.prep_mem_ns.fetch_add(tp3.elapsed().as_nanos() as u64, AtomicOrdering::Relaxed);
+        }
         let outcome = prepared.pop().ok_or("CPU preparation returned no row")?;
         let row = outcome.result?;
         if let Some(hysteresis) = outcome.hysteresis {
@@ -293,21 +420,52 @@ impl WorkbenchRoom {
         })
     }
 
-    fn seal(
+    fn seal_with_generation(
         &mut self,
-        backend: &GpuClosedLoopBackend,
+        hw_generation: u64,
         prepared: PreparedGpuBrainFrame,
         tick: GpuClosedLoopTick,
         token: &alife_gpu_backend::WorkbenchRowToken,
+        capture_replay: bool,
     ) -> Result<DecisionEvidenceRow> {
         let behavior = tick
             .training_rollout
             .clone()
             .ok_or("GPU sampler evidence missing")?;
         let candidates = prepared.frame.candidates().to_vec();
+        let brain_atp_q16 = tick.pressure.brain_atp_fraction_q16;
+        let microsteps = tick.throttle.microsteps;
+        let replay_capture = if capture_replay {
+            let effects = prepared
+                .memory_upload
+                .neural_receptor_effects()
+                .ok_or("neural receptor effects missing for replay capture")?;
+            let phenotype = &self.residents[&self.actor.raw()].phenotype;
+            let drives = prepared.frame.homeostasis().drives;
+            let mut innate_biases = Vec::with_capacity(candidates.len());
+            for candidate in &candidates {
+                let bias = phenotype
+                    .candidate_decoder()
+                    .families()
+                    .iter()
+                    .find(|family| family.family() == candidate.family)
+                    .ok_or("candidate decoder family missing for replay capture")?
+                    .innate_contribution(drives, candidate.features);
+                innate_biases.push(bias);
+            }
+            Some(WorkbenchReplayTickCapture {
+                encoded_inputs: Vec::new(),
+                projection_gain: effects.projection_gain,
+                local_threshold_shift: effects.local_threshold_shift,
+                enabled_route_ids: tick.throttle.enabled_route_ids.clone(),
+                innate_biases,
+            })
+        } else {
+            None
+        };
         let row = GpuLiveBrainRuntime::prepare_selection_core(
             &self.residents,
-            backend.hardware_receipt().generation,
+            hw_generation,
             prepared,
             tick,
         )?;
@@ -346,6 +504,9 @@ impl WorkbenchRoom {
             candidates,
             patch: sealed.patch,
             activation: None,
+            replay_capture,
+            brain_atp_q16,
+            microsteps,
         })
     }
 
@@ -355,10 +516,14 @@ impl WorkbenchRoom {
         receipt: alife_gpu_backend::GpuAuthorityReceiptV1,
         throttled: bool,
     ) -> Result<()> {
+        let prof = workbench_profile_enabled();
+        let tf0 = prof.then(std::time::Instant::now);
         let tick = patch.outcome().outcome_tick;
-        self.memory.observe_sealed_patch(patch)?;
-        self.topology.observe_sealed_patch(patch);
-        self.topology.advance_lifecycle(tick)?;
+        self.memory.observe_sealed_patch_runtime(patch)?;
+        let tf1 = prof.then(std::time::Instant::now);
+        self.topology
+            .observe_sealed_patch_and_advance_lifecycle(patch, tick)?;
+        let tf2 = prof.then(std::time::Instant::now);
         let mut authority = CanonicalDigestBuilder::new(b"alife.live-brain-authority.v4");
         for word in receipt
             .receipt_digest()
@@ -379,6 +544,7 @@ impl WorkbenchRoom {
             self.memory.compaction_checkpoint().active_digest,
         )?;
         self.world.replace_organism_record_exact(record)?;
+        let tf3 = prof.then(std::time::Instant::now);
         advance_and_synchronize_authority(
             &mut self.world,
             &mut self.residents,
@@ -386,6 +552,13 @@ impl WorkbenchRoom {
             &BTreeMap::new(),
             &BTreeSet::new(),
         )?;
+        if let (Some(tf0), Some(tf1), Some(tf2), Some(tf3)) = (tf0, tf1, tf2, tf3) {
+            let p = &WORKBENCH_PROFILE;
+            p.fin_mem_ns.fetch_add(tf1.duration_since(tf0).as_nanos() as u64, AtomicOrdering::Relaxed);
+            p.fin_topo_ns.fetch_add(tf2.duration_since(tf1).as_nanos() as u64, AtomicOrdering::Relaxed);
+            p.fin_seal_ns.fetch_add(tf3.duration_since(tf2).as_nanos() as u64, AtomicOrdering::Relaxed);
+            p.fin_world_ns.fetch_add(tf3.elapsed().as_nanos() as u64, AtomicOrdering::Relaxed);
+        }
         let resident = self
             .residents
             .get_mut(&self.actor.raw())
@@ -396,7 +569,7 @@ impl WorkbenchRoom {
             + displacement.z * displacement.z)
             .sqrt()
             .clamp(0.0, 1.0);
-        resident.life_statistics.observe_sealed_patch(patch)?;
+        resident.life_statistics.observe_sealed_patch_runtime(patch)?;
         resident
             .life_statistics
             .observe(PassiveLifeEvent::SurvivalTick {
@@ -430,6 +603,124 @@ impl WorkbenchRoom {
     }
 }
 
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+pub(crate) struct WorkbenchProfileCounters {
+    pub calls: AtomicU64,
+    pub rooms_ticked: AtomicU64,
+    pub before_tick_ns: AtomicU64,
+    pub prepare_ns: AtomicU64,
+    pub prep_sync_ns: AtomicU64,
+    pub prep_bio_ns: AtomicU64,
+    pub prep_perc_ns: AtomicU64,
+    pub prep_mem_ns: AtomicU64,
+    pub gpu_tick_ns: AtomicU64,
+    pub gpu_inner_wall_ns: AtomicU64,
+    pub seal_ns: AtomicU64,
+    pub bind_ns: AtomicU64,
+    pub gpu_apply_ns: AtomicU64,
+    pub finish_ns: AtomicU64,
+    pub fin_mem_ns: AtomicU64,
+    pub fin_topo_ns: AtomicU64,
+    pub fin_seal_ns: AtomicU64,
+    pub fin_world_ns: AtomicU64,
+    pub after_tick_ns: AtomicU64,
+    pub json_write_ns: AtomicU64,
+}
+
+pub(crate) static WORKBENCH_PROFILE: WorkbenchProfileCounters = WorkbenchProfileCounters {
+    calls: AtomicU64::new(0),
+    rooms_ticked: AtomicU64::new(0),
+    before_tick_ns: AtomicU64::new(0),
+    prepare_ns: AtomicU64::new(0),
+    prep_sync_ns: AtomicU64::new(0),
+    prep_bio_ns: AtomicU64::new(0),
+    prep_perc_ns: AtomicU64::new(0),
+    prep_mem_ns: AtomicU64::new(0),
+    gpu_tick_ns: AtomicU64::new(0),
+    gpu_inner_wall_ns: AtomicU64::new(0),
+    seal_ns: AtomicU64::new(0),
+    bind_ns: AtomicU64::new(0),
+    gpu_apply_ns: AtomicU64::new(0),
+    finish_ns: AtomicU64::new(0),
+    fin_mem_ns: AtomicU64::new(0),
+    fin_topo_ns: AtomicU64::new(0),
+    fin_seal_ns: AtomicU64::new(0),
+    fin_world_ns: AtomicU64::new(0),
+    after_tick_ns: AtomicU64::new(0),
+    json_write_ns: AtomicU64::new(0),
+};
+
+pub(crate) fn workbench_profile_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("ALIFE_PROFILE").ok().as_deref() == Some("1"))
+}
+
+pub(crate) fn dump_workbench_profile() {
+    if !workbench_profile_enabled() {
+        return;
+    }
+    let p = &WORKBENCH_PROFILE;
+    let calls = p.calls.load(AtomicOrdering::Relaxed);
+    let rooms = p.rooms_ticked.load(AtomicOrdering::Relaxed);
+    let rows = [
+        ("before_tick", p.before_tick_ns.load(AtomicOrdering::Relaxed)),
+        ("room_prepare", p.prepare_ns.load(AtomicOrdering::Relaxed)),
+        ("gpu_tick_batch", p.gpu_tick_ns.load(AtomicOrdering::Relaxed)),
+        ("room_seal_cpu", p.seal_ns.load(AtomicOrdering::Relaxed)),
+        ("bind_outcome", p.bind_ns.load(AtomicOrdering::Relaxed)),
+        ("gpu_apply_batch", p.gpu_apply_ns.load(AtomicOrdering::Relaxed)),
+        ("room_finish", p.finish_ns.load(AtomicOrdering::Relaxed)),
+        ("after_tick_json", p.after_tick_ns.load(AtomicOrdering::Relaxed)),
+        ("rpc_json_write", p.json_write_ns.load(AtomicOrdering::Relaxed)),
+    ];
+    let tot: u64 = rows.iter().map(|(_, v)| *v).sum();
+    eprintln!("=== ALIFE_PROFILE (waves={calls}, room_ticks={rooms}, total={:.2} ms) ===", tot as f64 / 1e6);
+    for (name, ns) in rows {
+        let pct = if tot > 0 { 100.0 * (ns as f64) / (tot as f64) } else { 0.0 };
+        let us_per_rt = if rooms > 0 { (ns as f64) / 1e3 / (rooms as f64) } else { 0.0 };
+        eprintln!("  {name:18}: {:9.2} ms ({:5.1}%)  [{:6.1} us/room-tick]", ns as f64 / 1e6, pct, us_per_rt);
+    }
+    eprintln!(
+        "  -- prepare split  : sync={:.1}ms bio={:.1}ms perc={:.1}ms mem={:.1}ms",
+        p.prep_sync_ns.load(AtomicOrdering::Relaxed) as f64 / 1e6,
+        p.prep_bio_ns.load(AtomicOrdering::Relaxed) as f64 / 1e6,
+        p.prep_perc_ns.load(AtomicOrdering::Relaxed) as f64 / 1e6,
+        p.prep_mem_ns.load(AtomicOrdering::Relaxed) as f64 / 1e6,
+    );
+    eprintln!(
+        "  -- gpu_inner_wall : {:.1}ms (actual tick_inputs_with_selector_diagnostic_capture)",
+        p.gpu_inner_wall_ns.load(AtomicOrdering::Relaxed) as f64 / 1e6,
+    );
+    eprintln!(
+        "  -- finish  split  : mem={:.1}ms topo={:.1}ms seal={:.1}ms world={:.1}ms",
+        p.fin_mem_ns.load(AtomicOrdering::Relaxed) as f64 / 1e6,
+        p.fin_topo_ns.load(AtomicOrdering::Relaxed) as f64 / 1e6,
+        p.fin_seal_ns.load(AtomicOrdering::Relaxed) as f64 / 1e6,
+        p.fin_world_ns.load(AtomicOrdering::Relaxed) as f64 / 1e6,
+    );
+}
+
+fn workbench_cpu_threads(n_rooms: usize) -> usize {
+    if n_rooms <= 1 {
+        return 1;
+    }
+    static MAX_THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let cap = *MAX_THREADS.get_or_init(|| {
+        std::env::var("ALIFE_WORKBENCH_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(1)
+                    .min(8)
+            })
+            .max(1)
+    });
+    cap.min(n_rooms)
+}
+
 pub(crate) fn tick_rooms(
     backend: &mut GpuClosedLoopBackend,
     rooms: &mut [&mut WorkbenchRoom],
@@ -439,21 +730,84 @@ pub(crate) fn tick_rooms(
     plasticity: WorkbenchPlasticity,
     capture_activations: bool,
 ) -> Result<Vec<DecisionEvidenceRow>> {
+    tick_rooms_with_replay(
+        backend,
+        rooms,
+        handles,
+        revision,
+        pressure,
+        plasticity,
+        capture_activations,
+        false,
+    )
+}
+
+pub(crate) fn tick_rooms_with_replay(
+    backend: &mut GpuClosedLoopBackend,
+    rooms: &mut [&mut WorkbenchRoom],
+    handles: &[GpuBrainHandle],
+    revision: u64,
+    pressure: WorkbenchPressureControl,
+    plasticity: WorkbenchPlasticity,
+    capture_activations: bool,
+    capture_replay: bool,
+) -> Result<Vec<DecisionEvidenceRow>> {
     if rooms.is_empty() || rooms.len() != handles.len() {
         return Err("invalid workbench wave".into());
     }
-    let prepared = rooms
+    let prof = workbench_profile_enabled();
+    let n_threads = workbench_cpu_threads(rooms.len());
+    let t0 = prof.then(std::time::Instant::now);
+    let slots = rooms
         .iter_mut()
         .zip(handles)
-        .map(|(room, &handle)| room.prepare(backend, handle))
+        .map(|(room, &handle)| room.prepare_backend_step(backend, handle))
         .collect::<Result<Vec<_>>>()?;
+    let prepared = if n_threads <= 1 {
+        rooms
+            .iter_mut()
+            .zip(handles)
+            .zip(slots)
+            .map(|((room, &handle), slot)| room.prepare_cpu_step(handle, slot))
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        let n_rooms = rooms.len();
+        let chunk_sz = n_rooms.div_ceil(n_threads);
+        let mut slot_opts: Vec<Option<alife_gpu_backend::GpuBrainSlot>> =
+            slots.into_iter().map(Some).collect();
+        std::thread::scope(|scope| {
+            let mut futs = Vec::with_capacity(n_threads);
+            let mut room_chunks = rooms.chunks_mut(chunk_sz);
+            let mut handle_chunks = handles.chunks(chunk_sz);
+            let mut slot_chunks = slot_opts.chunks_mut(chunk_sz);
+            while let (Some(rc), Some(hc), Some(sc)) =
+                (room_chunks.next(), handle_chunks.next(), slot_chunks.next())
+            {
+                futs.push(scope.spawn(move || {
+                    rc.iter_mut()
+                        .zip(hc)
+                        .zip(sc.iter_mut())
+                        .map(|((room, &handle), slot_opt)| {
+                            room.prepare_cpu_step(handle, slot_opt.take().expect("slot"))
+                                .map_err(|e| e.to_string())
+                        })
+                        .collect::<std::result::Result<Vec<_>, String>>()
+                }));
+            }
+            let mut all = Vec::with_capacity(n_rooms);
+            for f in futs {
+                all.extend(f.join().map_err(|_| "prepare worker panicked")??);
+            }
+            Ok::<_, Box<dyn std::error::Error>>(all)
+        })?
+    };
     let inputs = rooms
         .iter()
         .zip(&prepared)
         .enumerate()
         .map(|(index, (room, frame))| {
             Ok(WorkbenchTickInput {
-                tick_input: GpuClosedLoopMemoryTickInput::try_new(
+                tick_input: GpuClosedLoopMemoryTickInput::try_new_runtime(
                     frame.handle,
                     &frame.frame,
                     &frame.memory_upload,
@@ -476,7 +830,13 @@ pub(crate) fn tick_rooms(
             })
         })
         .collect::<std::result::Result<Vec<_>, ScaffoldContractError>>()?;
+    let t1 = prof.then(std::time::Instant::now);
+    let gpu_ns_before = backend.workbench_submission_telemetry().gpu_wall_ns;
     let ticks = backend.tick_workbench_batch(&inputs, pressure)?;
+    let gpu_ns_delta = backend
+        .workbench_submission_telemetry()
+        .gpu_wall_ns
+        .saturating_sub(gpu_ns_before);
     let activations = if capture_activations {
         backend.capture_slot_activations_batch(
             &ticks.iter().map(|(_, token)| token).collect::<Vec<_>>(),
@@ -484,12 +844,20 @@ pub(crate) fn tick_rooms(
     } else {
         Vec::new()
     };
-    let mut bound: Vec<WorkbenchOutcomeBinding> = Vec::with_capacity(rooms.len());
-    let mut evidence = Vec::with_capacity(rooms.len());
+    let encoded_inputs_batch = if capture_replay {
+        backend.capture_slot_encoded_inputs_batch(
+            &ticks.iter().map(|(_, token)| token).collect::<Vec<_>>(),
+        )?
+    } else {
+        Vec::new()
+    };
+    let t2 = prof.then(std::time::Instant::now);
+    let hw_generation = backend.hardware_receipt().generation;
     let mut throttled = Vec::with_capacity(rooms.len());
-    for (index, (((room, frame), &handle), (tick, token))) in rooms
+    let mut tokens = Vec::with_capacity(rooms.len());
+    let mut raw_ticks = Vec::with_capacity(rooms.len());
+    for (index, ((room, &handle), (tick, token))) in rooms
         .iter_mut()
-        .zip(prepared)
         .zip(handles)
         .zip(ticks)
         .enumerate()
@@ -513,7 +881,70 @@ pub(crate) fn tick_rooms(
                         .microstep_count(),
                 ),
         );
-        let row = room.seal(backend, frame, tick, &token)?;
+        raw_ticks.push(tick);
+        tokens.push(token);
+    }
+    let ts_all = prof.then(std::time::Instant::now);
+    let mut evidence = if n_threads <= 1 {
+        rooms
+            .iter_mut()
+            .zip(prepared)
+            .zip(raw_ticks)
+            .zip(&tokens)
+            .map(|(((room, frame), tick), token)| {
+                room.seal_with_generation(hw_generation, frame, tick, token, capture_replay)
+            })
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        let n_rooms = rooms.len();
+        let chunk_sz = n_rooms.div_ceil(n_threads);
+        let mut frame_opts: Vec<Option<PreparedGpuBrainFrame>> =
+            prepared.into_iter().map(Some).collect();
+        let mut tick_opts: Vec<Option<GpuClosedLoopTick>> =
+            raw_ticks.into_iter().map(Some).collect();
+        std::thread::scope(|scope| {
+            let mut futs = Vec::with_capacity(n_threads);
+            let mut rc_it = rooms.chunks_mut(chunk_sz);
+            let mut fc_it = frame_opts.chunks_mut(chunk_sz);
+            let mut tc_it = tick_opts.chunks_mut(chunk_sz);
+            let mut tok_it = tokens.chunks(chunk_sz);
+            while let (Some(rc), Some(fc), Some(tc), Some(tokc)) =
+                (rc_it.next(), fc_it.next(), tc_it.next(), tok_it.next())
+            {
+                futs.push(scope.spawn(move || {
+                    rc.iter_mut()
+                        .zip(fc.iter_mut())
+                        .zip(tc.iter_mut())
+                        .zip(tokc)
+                        .map(|(((room, f_opt), t_opt), token)| {
+                            room.seal_with_generation(
+                                hw_generation,
+                                f_opt.take().expect("frame"),
+                                t_opt.take().expect("tick"),
+                                token,
+                                capture_replay,
+                            )
+                            .map_err(|e| e.to_string())
+                        })
+                        .collect::<std::result::Result<Vec<_>, String>>()
+                }));
+            }
+            let mut all = Vec::with_capacity(n_rooms);
+            for f in futs {
+                all.extend(f.join().map_err(|_| "seal worker panicked")??);
+            }
+            Ok::<_, Box<dyn std::error::Error>>(all)
+        })?
+    };
+    let tb_all = prof.then(std::time::Instant::now);
+    let mut bound: Vec<WorkbenchOutcomeBinding> = Vec::with_capacity(rooms.len());
+    for (index, (((room, &handle), row), token)) in rooms
+        .iter()
+        .zip(handles)
+        .zip(&evidence)
+        .zip(tokens)
+        .enumerate()
+    {
         if matches!(plasticity, WorkbenchPlasticity::Active) {
             let record = room
                 .world
@@ -534,16 +965,69 @@ pub(crate) fn tick_rooms(
             handle,
             row.patch.clone(),
         )?);
-        evidence.push(row);
     }
     for (row, activation) in evidence.iter_mut().zip(activations) {
         row.activation = Some(activation);
     }
+    for (row, encoded_inputs) in evidence.iter_mut().zip(encoded_inputs_batch) {
+        if let Some(capture) = row.replay_capture.as_mut() {
+            capture.encoded_inputs = encoded_inputs;
+        }
+    }
+    let t3 = prof.then(std::time::Instant::now);
     let receipts = backend.apply_workbench_outcome_batch(bound, plasticity)?;
-    for (((room, row), receipt), throttled) in
-        rooms.iter_mut().zip(&evidence).zip(receipts).zip(throttled)
+    let t4 = prof.then(std::time::Instant::now);
+    if n_threads <= 1 {
+        for (((room, row), receipt), throttled) in
+            rooms.iter_mut().zip(&evidence).zip(receipts).zip(throttled)
+        {
+            room.finish(&row.patch, receipt, throttled)?;
+        }
+    } else {
+        let chunk_sz = rooms.len().div_ceil(n_threads);
+        let mut rec_opts: Vec<Option<alife_gpu_backend::GpuAuthorityReceiptV1>> =
+            receipts.into_iter().map(Some).collect();
+        std::thread::scope(|scope| {
+            let mut futs = Vec::with_capacity(n_threads);
+            let mut rc_it = rooms.chunks_mut(chunk_sz);
+            let mut ev_it = evidence.chunks(chunk_sz);
+            let mut rec_it = rec_opts.chunks_mut(chunk_sz);
+            let mut th_it = throttled.chunks(chunk_sz);
+            while let (Some(rc), Some(evc), Some(recc), Some(thc)) =
+                (rc_it.next(), ev_it.next(), rec_it.next(), th_it.next())
+            {
+                futs.push(scope.spawn(move || {
+                    for (((room, row), rec_opt), &thr) in rc
+                        .iter_mut()
+                        .zip(evc)
+                        .zip(recc.iter_mut())
+                        .zip(thc)
+                    {
+                        room.finish(&row.patch, rec_opt.take().expect("receipt"), thr)
+                            .map_err(|e| e.to_string())?;
+                    }
+                    Ok::<_, String>(())
+                }));
+            }
+            for f in futs {
+                f.join().map_err(|_| "finish worker panicked")??;
+            }
+            Ok::<_, Box<dyn std::error::Error>>(())
+        })?;
+    }
+    if let (Some(t0), Some(t1), Some(t2), Some(ts_all), Some(tb_all), Some(t3), Some(t4)) =
+        (t0, t1, t2, ts_all, tb_all, t3, t4)
     {
-        room.finish(&row.patch, receipt, throttled)?;
+        let p = &WORKBENCH_PROFILE;
+        p.calls.fetch_add(1, AtomicOrdering::Relaxed);
+        p.rooms_ticked.fetch_add(rooms.len() as u64, AtomicOrdering::Relaxed);
+        p.prepare_ns.fetch_add(t1.duration_since(t0).as_nanos() as u64, AtomicOrdering::Relaxed);
+        p.gpu_tick_ns.fetch_add(t2.duration_since(t1).as_nanos() as u64, AtomicOrdering::Relaxed);
+        p.gpu_inner_wall_ns.fetch_add(gpu_ns_delta, AtomicOrdering::Relaxed);
+        p.seal_ns.fetch_add(tb_all.duration_since(ts_all).as_nanos() as u64, AtomicOrdering::Relaxed);
+        p.bind_ns.fetch_add(t3.duration_since(tb_all).as_nanos() as u64, AtomicOrdering::Relaxed);
+        p.gpu_apply_ns.fetch_add(t4.duration_since(t3).as_nanos() as u64, AtomicOrdering::Relaxed);
+        p.finish_ns.fetch_add(t4.elapsed().as_nanos() as u64, AtomicOrdering::Relaxed);
     }
     Ok(evidence)
 }
@@ -632,6 +1116,12 @@ impl GpuLiveBrainRuntime {
                 .runtime_budget()
                 .logical_neural_heap_budget_bytes,
         }
+    }
+
+    pub(crate) fn set_stage_gpu_time(&mut self, time_ns: u64) {
+        let pressure = self.workbench_pressure(time_ns);
+        self.backend
+            .set_controlled_pressure_for_workbench_parity(Some(pressure));
     }
 }
 

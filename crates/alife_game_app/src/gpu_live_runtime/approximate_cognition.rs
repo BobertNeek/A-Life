@@ -243,7 +243,9 @@ pub(super) fn prepare_row(job: &CpuPreparationJob<'_>, measure: bool) -> CpuPrep
         context = cognitive_context_with_projection(context, projection)?;
         timing.cognitive_projection_wall_ns = leaf_started.map_or(0, elapsed_ns);
         let leaf_started = measure.then(Instant::now);
-        let (frame, memory_recall) = recall.with_cognitive_context(context)?.finalize(routed)?;
+        let mut recall = recall.with_cognitive_context(context)?;
+        memory.bank().populate_blockage_support(&mut recall)?;
+        let (frame, memory_recall) = recall.finalize(routed)?;
         timing.routed_finalize_wall_ns = leaf_started.map_or(0, elapsed_ns);
         timing.topology_concept_wall_ns = started.map_or(0, elapsed_ns);
         stage = "GPU memory upload";

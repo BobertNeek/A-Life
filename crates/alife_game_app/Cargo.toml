@@ -51,6 +51,11 @@ path = "src/bin/evaluate_saved_life_retention.rs"
 required-features = ["foundation-training"]
 
 [[bin]]
+name = "qualia_v3_stage"
+path = "src/bin/qualia_v3_stage.rs"
+required-features = ["hot-weight-workbench"]
+
+[[bin]]
 name = "hot_weight_workbench"
 path = "src/bin/hot_weight_workbench.rs"
 required-features = ["hot-weight-workbench"]

@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 
 use alife_core::{
     Confidence, HeardToken, LanguageCodebookV1, LanguageTokenId, OrganismId, PlayerUtterance,
-    ScaffoldContractError, SpeechMotorPayload, TeacherPerceptionChannel, Tick, UtteranceId,
-    UtteranceSourceKind, Validate, Vec3f,
+    ScaffoldContractError, SpeechActKind, SpeechMotorPayload, TeacherPerceptionChannel, Tick,
+    UtteranceId, UtteranceSourceKind, Validate, Vec3f,
 };
 
 pub const DEFAULT_SPEECH_HEARING_RADIUS: f32 = 6.0;
@@ -19,6 +19,8 @@ pub struct AudibleUtterance {
     pub addressee: Option<OrganismId>,
     pub source_position: Vec3f,
     pub tokens: Vec<LanguageTokenId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speech_act: Option<SpeechActKind>,
     pub confidence: Confidence,
     pub teacher_channel: Option<TeacherPerceptionChannel>,
     pub emitted_tick: Tick,
@@ -39,6 +41,7 @@ impl AudibleUtterance {
             value.source_position,
             value.tokens,
             Confidence::new(1.0)?,
+            None,
             None,
             emitted_tick,
         )
@@ -62,6 +65,7 @@ impl AudibleUtterance {
             payload.tokens,
             payload.confidence,
             None,
+            Some(payload.speech_act),
             emitted_tick,
         )
     }
@@ -83,6 +87,7 @@ impl AudibleUtterance {
             tokens,
             Confidence::new(1.0)?,
             Some(teacher_channel),
+            None,
             emitted_tick,
         )
     }
@@ -97,6 +102,7 @@ impl AudibleUtterance {
         tokens: Vec<LanguageTokenId>,
         confidence: Confidence,
         teacher_channel: Option<TeacherPerceptionChannel>,
+        speech_act: Option<SpeechActKind>,
         emitted_tick: Tick,
     ) -> Result<Self, ScaffoldContractError> {
         let value = Self {
@@ -106,6 +112,7 @@ impl AudibleUtterance {
             addressee,
             source_position,
             tokens,
+            speech_act,
             confidence,
             teacher_channel,
             emitted_tick,
@@ -126,6 +133,7 @@ impl Validate for AudibleUtterance {
             || self.tokens.len() > usize::from(LanguageCodebookV1::MAX_HEARD_TOKENS)
             || self.tokens.iter().any(|token| token.raw() == 0)
             || self.expires_after_tick.raw() < self.emitted_tick.raw()
+            || (self.speech_act.is_some() && self.source_kind != UtteranceSourceKind::Creature)
         {
             return Err(ScaffoldContractError::InvalidPerceptionFrame);
         }

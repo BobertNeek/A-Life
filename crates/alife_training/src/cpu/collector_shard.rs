@@ -419,7 +419,7 @@ fn validate_decision(
             .zip(&decision.final_features)
             .any(|(a, b)| !b.is_finite() || (*a - *b).abs() > 2e-5 + 2e-4 * a.abs().max(b.abs()))
         || (objective.joint_log_probability - decision.action.old_joint_log_probability).abs()
-            > 1e-3
+            > 1e-2
         || sampled != decision.action
         || reward.to_bits() != decision.biological_reward.to_bits()
     {

@@ -18,6 +18,33 @@ pub struct GpuSameSlotHotSnapshot {
     storage: SnapshotStorage,
 }
 
+impl GpuSameSlotHotSnapshot {
+    /// Updates immutable dendritic/vNext policy metadata cached in the host
+    /// rewind state without re-copying unchanged mutable VRAM state.
+    pub fn update_v11_policy_in_place(
+        &mut self,
+        branches: Option<&DendriticBranchSet>,
+        vnext_config: Option<&alife_core::VNextNeuralConfig>,
+        vnext_sparse_edges: Option<&[GpuV11SparseEdge]>,
+    ) -> Result<(), WorkbenchGpuError> {
+        if let Some(cfg) = vnext_config {
+            if cfg.kv_scratchpad_enabled != self.state.v11.vnext_config().kv_scratchpad_enabled {
+                return Err(ScaffoldContractError::BrainOwnershipMismatch.into());
+            }
+        }
+        if let Some(branches) = branches {
+            self.state.v11.set_dendritic_branches(branches.clone())?;
+        }
+        if let Some(cfg) = vnext_config {
+            self.state.v11.set_vnext_config(*cfg)?;
+        }
+        if let Some(edges) = vnext_sparse_edges {
+            self.state.v11.set_vnext_sparse_edges(edges.to_vec())?;
+        }
+        Ok(())
+    }
+}
+
 pub struct WorkbenchActivation {
     pub active_side: u8,
     pub weight_bank: u8,
@@ -411,6 +438,77 @@ impl GpuClosedLoopBackend {
                     .map(f32::from_bits)
                     .collect();
                 row
+            })
+            .collect())
+    }
+
+    pub fn capture_slot_encoded_inputs_batch(
+        &mut self,
+        tokens: &[&WorkbenchRowToken],
+    ) -> Result<Vec<Vec<f32>>, WorkbenchGpuError> {
+        let handles: Vec<_> = tokens.iter().map(|token| token.handle).collect();
+        self.checked_workbench_slots(&handles, false)?;
+        let mut ranges = Vec::with_capacity(tokens.len());
+        let mut size = 0_u64;
+        for token in tokens {
+            let slot = self.clone_resident(token.handle)?;
+            if slot.pending_eligibility != Some(token.pending) {
+                return Err(ScaffoldContractError::LearningEvidenceMismatch.into());
+            }
+            let start = slot.ranges.layout.encoded_input_words.start;
+            let end = start
+                .checked_add(slot.phenotype.neuron_count())
+                .ok_or(ScaffoldContractError::GpuLayoutMismatch)?;
+            size += u64::from(end - start) * 4;
+            ranges.push(start..end);
+        }
+        self.ensure_workbench_staging_headroom(size)?;
+        if size == 0 {
+            return Ok(Vec::new());
+        }
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("workbench-encoded-inputs-readback"),
+            size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("workbench-encoded-inputs-capture"),
+            });
+        let mut offset = 0;
+        for (&handle, range) in handles.iter().zip(&ranges) {
+            let bucket = self.class_buckets[&handle.class_id.raw()].bucket_for_handle(handle)?;
+            let bytes = range.len() as u64 * 4;
+            encoder.copy_buffer_to_buffer(
+                bucket.buffers.neural_buffers()[6],
+                u64::from(range.start) * 4,
+                &buffer,
+                offset,
+                bytes,
+            );
+            offset += bytes;
+        }
+        let start = std::time::Instant::now();
+        self.submit_workbench_and_wait(encoder)?;
+        let words = self.map_snapshot_words(&buffer)?;
+        let telemetry = &mut self
+            .workbench
+            .as_mut()
+            .expect("validated workbench")
+            .telemetry;
+        telemetry.activation_readback_queue_submits += 1;
+        record_elapsed(telemetry, start);
+        let mut words = words.into_iter();
+        Ok(ranges
+            .into_iter()
+            .map(|range| {
+                words
+                    .by_ref()
+                    .take(range.len())
+                    .map(f32::from_bits)
+                    .collect()
             })
             .collect())
     }

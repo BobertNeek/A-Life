@@ -323,9 +323,23 @@ pub struct CognitiveCandidateInput {
     pub tracked_object_id: Option<TrackedObjectId>,
     pub prediction: SuccessorPrediction,
     pub forecast_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuation: Option<CognitiveContinuationV1>,
     pub concept_match: NormalizedScalar,
     pub gap_match: NormalizedScalar,
     pub prior_residual: NormalizedScalar,
+}
+
+/// A distinct second motor proposal using the first action's predicted
+/// successor as input. The second candidate came from the same grounded
+/// frame. This is a hypothesis, not a promise of future action legality.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CognitiveContinuationV1 {
+    pub candidate_index: u16,
+    pub candidate_feature_digest: CandidateFeatureDigest,
+    pub prediction: SuccessorPrediction,
+    pub uncertainty: NormalizedScalar,
 }
 
 impl Validate for CognitiveCandidateInput {
@@ -344,6 +358,23 @@ impl Validate for CognitiveCandidateInput {
             || self.prediction.source_state.abi_version != self.prediction.semantic_state_abi
         {
             return Err(ScaffoldContractError::InvalidDecisionEvidence);
+        }
+        if let Some(next) = &self.continuation {
+            next.prediction.source_state.validate_contract()?;
+            next.prediction.motor_condition.validate_contract()?;
+            next.prediction.category_coverage.validate_contract()?;
+            NormalizedScalar::new(next.uncertainty.raw())?;
+            if !self.forecast_available
+                || next.candidate_index == self.candidate_index
+                || next.prediction.source_state.values != self.prediction.predicted_successor
+                || next.prediction.source_digest != next.prediction.source_state.canonical_digest()?
+                || next.prediction.predicted_successor.len() != next.prediction.source_state.len()
+            {
+                return Err(ScaffoldContractError::InvalidDecisionEvidence);
+            }
+            for value in &next.prediction.predicted_successor {
+                NormalizedScalar::new(*value)?;
+            }
         }
         Ok(())
     }
@@ -373,6 +404,15 @@ impl Validate for CognitiveProjectionFrame {
             candidate.validate_contract()?;
             if usize::from(candidate.candidate_index) != index {
                 return Err(ScaffoldContractError::InvalidDecisionEvidence);
+            }
+            if let Some(next) = &candidate.continuation {
+                let observed = self.candidates.get(usize::from(next.candidate_index))
+                    .ok_or(ScaffoldContractError::InvalidDecisionEvidence)?;
+                if observed.candidate_feature_digest != next.candidate_feature_digest
+                    || observed.prediction.motor_condition != next.prediction.motor_condition
+                {
+                    return Err(ScaffoldContractError::InvalidDecisionEvidence);
+                }
             }
         }
         if self.objects.len() > MAX_PERIPHERAL_SUMMARIES
@@ -578,6 +618,17 @@ impl CognitiveContextFrame {
                 }
                 for value in &candidate.prediction.predicted_successor {
                     builder.write_f32(*value)?;
+                }
+                if let Some(next) = &candidate.continuation {
+                    builder.write_bytes(b"grounded-continuation-v1");
+                    builder.write_u16(next.candidate_index);
+                    for word in next.candidate_feature_digest.0 {
+                        builder.write_u64(word);
+                    }
+                    for value in &next.prediction.predicted_successor {
+                        builder.write_f32(*value)?;
+                    }
+                    builder.write_f32(next.uncertainty.raw())?;
                 }
             }
             builder.write_sequence_len(projection.objects.len());

@@ -58,11 +58,13 @@ pub struct GpuMemoryContextUpload {
     pub(crate) header: GpuMemoryContextHeader,
     pub(crate) records: Vec<GpuCandidateMemoryRecord>,
     pub(crate) cognitive_records: Vec<GpuCognitiveProjectionRecord>,
+    pub(crate) blockage_support: Vec<f32>,
     pub(crate) base_frame_digest: PerceptionBaseDigest,
     pub(crate) context_digest: PerceptionContextDigest,
     pub(crate) final_frame_digest: PerceptionFrameDigest,
     pub(crate) perception_binding: GpuPerceptionFrameBinding,
     pub(crate) neural_receptor_effects: Option<NeuralReceptorEffects>,
+    forecast_enabled: bool,
     offset_domain: GpuMemoryOffsetDomain,
 }
 
@@ -160,10 +162,22 @@ impl GpuMemoryContextUpload {
         perception_binding: GpuPerceptionFrameBinding,
         slot: &GpuBrainSlot,
     ) -> Result<Self, GpuClosedLoopError> {
+        Self::try_from_finalized_with_forecasts(frame, recall, perception_binding, slot, true)
+    }
+
+    /// Suppress the forecast lanes alone for a matched native comparison.
+    /// Recall, candidate bindings, gaps, concepts and predictor learning remain intact.
+    pub fn try_from_finalized_with_forecasts(
+        frame: &PerceptionFrame,
+        recall: &FinalizedMemoryRecall,
+        perception_binding: GpuPerceptionFrameBinding,
+        slot: &GpuBrainSlot,
+        forecast_enabled: bool,
+    ) -> Result<Self, GpuClosedLoopError> {
         recall
             .validate_for_frame(frame)
             .map_err(|_| GpuClosedLoopError::MalformedUpload)?;
-        Self::build_local(frame, recall, perception_binding, slot)
+        Self::build_local(frame, recall, perception_binding, slot, forecast_enabled)
     }
 
     pub fn validate_against(
@@ -175,7 +189,13 @@ impl GpuMemoryContextUpload {
         recall
             .validate_for_frame(frame)
             .map_err(|_| GpuClosedLoopError::MalformedUpload)?;
-        let mut expected = Self::build_local(frame, recall, self.perception_binding, slot)?;
+        let mut expected = Self::build_local(
+            frame,
+            recall,
+            self.perception_binding,
+            slot,
+            self.forecast_enabled,
+        )?;
         expected.neural_receptor_effects = self.neural_receptor_effects;
         if self == &expected {
             Ok(())
@@ -224,6 +244,7 @@ impl GpuMemoryContextUpload {
             || self.perception_binding.final_frame_digest != self.final_frame_digest
             || self.records.len() != frame.candidates().len()
             || self.cognitive_records.len() != frame.candidates().len()
+            || self.blockage_support.len() != frame.candidates().len()
             || self.neural_receptor_effects.is_none()
             || self.neural_receptor_effects.is_some_and(|effects| {
                 effects.source_tick != frame.tick() || effects.validate_contract().is_err()
@@ -251,6 +272,9 @@ impl GpuMemoryContextUpload {
             {
                 return Err(GpuClosedLoopError::NonFinitePayload);
             }
+        }
+        if self.blockage_support.iter().any(|p| !(0.0..=1.0).contains(p)) {
+            return Err(GpuClosedLoopError::NonFinitePayload);
         }
         // Finish every record check before comparing context, preserving the
         // error priority for malformed caller-owned uploads.
@@ -307,6 +331,7 @@ impl GpuMemoryContextUpload {
         recall: &FinalizedMemoryRecall,
         perception_binding: GpuPerceptionFrameBinding,
         slot: &GpuBrainSlot,
+        forecast_enabled: bool,
     ) -> Result<Self, GpuClosedLoopError> {
         let record = slot.record();
         let profile = frame.profile_provenance().identity();
@@ -366,28 +391,36 @@ impl GpuMemoryContextUpload {
                             return Err(GpuClosedLoopError::MalformedUpload);
                         }
                         let mut values = [0.0_f32; 18];
-                        for (dst, value) in values
-                            .iter_mut()
-                            .take(13)
-                            .zip(candidate.prediction.predicted_successor.iter().copied())
-                        {
-                            *dst = value;
+                        if forecast_enabled {
+                            for (dst, value) in values
+                                .iter_mut()
+                                .take(13)
+                                .zip(candidate.prediction.predicted_successor.iter().copied())
+                            {
+                                *dst = value;
+                            }
                         }
                         values[13] = candidate.concept_match.raw();
                         values[14] = candidate.gap_match.raw();
                         values[15] = candidate.prior_residual.raw();
-                        values[16] = if candidate.forecast_available {
-                            1.0
-                        } else {
-                            0.0
-                        };
+                        let forecast_available = forecast_enabled && candidate.forecast_available;
+                        values[16] = if forecast_available { 1.0 } else { 0.0 };
+                        if forecast_available {
+                            if let Some(next) = candidate.continuation.as_ref() {
+                                let second_step_change = next.prediction.predicted_successor.iter()
+                                    .zip(&next.prediction.source_state.values)
+                                    .map(|(next, previous)| (next - previous).abs())
+                                    .sum::<f32>() / next.prediction.source_state.len() as f32;
+                                values[17] = second_step_change * (1.0 - next.uncertainty.raw());
+                            }
+                        }
                         if values.iter().any(|value| !value.is_finite()) {
                             return Err(GpuClosedLoopError::NonFinitePayload);
                         }
                         Ok(GpuCognitiveProjectionRecord {
                             schema_version: 1,
                             candidate_index: expected_index,
-                            forecast_available: candidate.forecast_available as u32,
+                            forecast_available: forecast_available as u32,
                             reserved: 0,
                             values,
                             reserved_tail: [0; 2],
@@ -433,11 +466,16 @@ impl GpuMemoryContextUpload {
             },
             records,
             cognitive_records,
+            blockage_support: recall.blockage_support().map_or_else(
+                || vec![0.0; usize::from(candidate_count)],
+                <[f32]>::to_vec,
+            ),
             base_frame_digest: frame.base_digest(),
             context_digest: frame.context().canonical_digest(),
             final_frame_digest: frame.frame_digest(),
             perception_binding,
             neural_receptor_effects: None,
+            forecast_enabled,
             offset_domain: GpuMemoryOffsetDomain::Local,
         })
     }

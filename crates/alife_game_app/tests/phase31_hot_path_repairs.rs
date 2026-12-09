@@ -1373,6 +1373,15 @@ fn phase31_pending_compact_transition_is_reachable_and_drift_fails_closed() {
 
 #[test]
 fn phase31_one_sleep_cycle_has_one_exact_capture_and_journaled_promotion() {
+    let enter_recovery_sleep = |runtime: &mut GpuLiveBrainRuntime, organisms: &[OrganismId]| {
+        // Accumulate real replay before requesting the ordinary recovery path.
+        for _ in 0..8 {
+            runtime.tick().unwrap();
+        }
+        for &organism_id in organisms {
+            runtime.request_recovery_sleep(organism_id).unwrap();
+        }
+    };
     let CanonicalRuntimeFixture {
         root,
         asset_root,
@@ -1381,6 +1390,7 @@ fn phase31_one_sleep_cycle_has_one_exact_capture_and_journaled_promotion() {
         organisms,
         ..
     } = canonical_runtime(31_104, 4);
+    enter_recovery_sleep(&mut runtime, &organisms);
     let metrics_before = runtime.performance_metrics();
     let durable_completed = drive_to_durable_completed(&mut runtime, &organisms);
     let completed_metrics = runtime.performance_metrics();
@@ -1506,6 +1516,18 @@ fn phase31_one_sleep_cycle_has_one_exact_capture_and_journaled_promotion() {
             .consolidation,
         ConsolidationState::Completed { .. }
     )));
+    for &organism_id in &durable_completed {
+        let ConsolidationState::Completed { request, .. } =
+            restored.sleep_state_for_test(organism_id).unwrap().consolidation
+        else {
+            unreachable!("restored Completed state was checked above");
+        };
+        assert_eq!(
+            restored.sleep_replay_for_test(organism_id).unwrap().canonical_digest,
+            request.replay_digest,
+            "reopen must retain the input replay until the ordinary commit"
+        );
+    }
     restored.tick().unwrap();
     let recommit_metrics_after = restored.performance_metrics();
     let batch_capture_after = restored.exact_population_capture_metrics_for_test();
@@ -1548,6 +1570,26 @@ fn phase31_one_sleep_cycle_has_one_exact_capture_and_journaled_promotion() {
         committed_states,
         "restore must deterministically recommit from the exact Completed checkpoint"
     );
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while restored.exact_checkpoint_active_tick_for_test().is_some() {
+        restored.poll_exact_checkpoint_for_test().unwrap();
+        assert!(Instant::now() < deadline, "restored recommit did not finish");
+        std::thread::yield_now();
+    }
+    let manual = root.join("after-recommit.json");
+    restored.request_manual_checkpoint(manual.clone()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !manual.exists() || restored.exact_checkpoint_active_tick_for_test().is_some() {
+        restored.tick().unwrap();
+        assert!(Instant::now() < deadline, "follow-up capture did not finish");
+        std::thread::yield_now();
+    }
+    let recovered = GpuDurableSaveManifest::open(&manual, &asset_root)
+        .unwrap()
+        .load()
+        .unwrap();
+    assert!(recovered.save.world.tick > exact_base.save.world.tick);
     drop(restored);
 
     drop(runtime);
@@ -1560,6 +1602,7 @@ fn phase31_one_sleep_cycle_has_one_exact_capture_and_journaled_promotion() {
         mut runtime,
         organisms,
     } = canonical_runtime(31_105, 4);
+    enter_recovery_sleep(&mut runtime, &organisms);
     let durable_completed = drive_to_durable_completed(&mut runtime, &organisms);
     let exact_completed = GpuDurableSaveManifest::open(&save_path, &asset_root)
         .unwrap()
