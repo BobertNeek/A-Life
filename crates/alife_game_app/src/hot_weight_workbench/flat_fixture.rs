@@ -308,6 +308,10 @@ pub(crate) fn observe(
         "health":bio.map(|b|b.body.health),"injury":bio.map(|b|b.body.injury),"pain":bio.map(|b|b.homeostasis.drives.pain),
             "energy":bio.map(|b|b.body.energy),"hunger":bio.map(|b|b.homeostasis.drives.hunger),
             "fatigue":bio.map(|b|b.homeostasis.drives.fatigue),"sleeping":bio.map(|b|b.body.sleeping),
+            "temperature_stress":bio.map(|b|b.homeostasis.drives.temperature_stress),
+            "curiosity":bio.map(|b|b.homeostasis.drives.curiosity),
+            "loneliness":bio.map(|b|b.homeostasis.drives.loneliness),
+            "boredom":bio.map(|b|b.homeostasis.drives.extension[0]),
         "actual_contacts":contacts,"decision_paid_or_observed_in_rows":decision,"objects":obs}),
     )
 }
