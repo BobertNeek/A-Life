@@ -1727,6 +1727,23 @@ impl FoundationTrainer {
         state
     }
 
+    /// Change the next AdamW step without rewriting weights or optimizer state.
+    pub fn set_step_hyperparameters(
+        &mut self,
+        learning_rate: Option<f32>,
+        weight_decay: Option<f32>,
+    ) -> Result<(), TrainingError> {
+        if self.accumulation.is_some() {
+            return Err(ScaffoldContractError::PhenotypeCompile.into());
+        }
+        let mut config = self.config;
+        config.learning_rate = learning_rate.unwrap_or(config.learning_rate);
+        config.weight_decay = weight_decay.unwrap_or(config.weight_decay);
+        config.validate()?;
+        self.config = config;
+        Ok(())
+    }
+
     pub fn restore_checkpoint(
         &mut self,
         checkpoint: &crate::FoundationTrainerCheckpoint,

@@ -27,11 +27,11 @@ use alife_gpu_backend::{
     closed_loop_buffers::GpuPhenotypeUpload, GpuTrainingRolloutReceipt, GpuTrainingSamplingConfig,
 };
 use alife_training::{
-    train_recurrent_ppo_cohort, AdamWConfig, FoundationTrainer, FoundationTrainerCheckpoint,
-    PpoBatch, PpoBoundary, PpoConfig, PpoJointAction, PpoTrainingState, PpoTrainingWindow,
-    PpoTransition, PpoValueHeadCheckpoint, StageTrainableMask, TrainingFrozenSynapse,
-    TrainingInitialState, TrainingReplayCandidate, TrainingReplayTick, TrainingSequence,
-    VNextReplayContext,
+    train_recurrent_ppo_cohort_with_windows, AdamWConfig, FoundationTrainer,
+    FoundationTrainerCheckpoint, PpoBatch, PpoBoundary, PpoConfig, PpoJointAction,
+    PpoTrainingState, PpoTrainingWindow, PpoTransition, PpoValueHeadCheckpoint, StageTrainableMask,
+    TrainingFrozenSynapse, TrainingInitialState, TrainingReplayCandidate, TrainingReplayTick,
+    TrainingSequence, VNextReplayContext,
 };
 
 const MAX_CACHED_PPO_ROLLOUTS: usize = 8;
@@ -153,6 +153,8 @@ pub struct PpoUpdateArgs {
     pub effective_batch_size: usize,
     #[serde(default)]
     pub learning_rate: Option<f32>,
+    #[serde(default)]
+    pub weight_decay: Option<f32>,
     #[serde(default)]
     pub value_learning_rate: Option<f32>,
     #[serde(default = "default_true")]
@@ -774,17 +776,9 @@ impl HotWeightWorkbench {
             ));
         }
 
-        if let Some(lr) = args.learning_rate {
-            let mut cfg = ppo.trainer.checkpoint().map_err(Error::request)?.config;
-            cfg.learning_rate = lr;
-            cfg.validate().map_err(Error::request)?;
-            // Recreate checkpoint with updated LR via restore_checkpoint if needed
-            let mut ckpt = ppo.trainer.checkpoint().map_err(Error::request)?;
-            ckpt.config = cfg;
-            ppo.trainer
-                .restore_checkpoint(&ckpt)
-                .map_err(Error::request)?;
-        }
+        ppo.trainer
+            .set_step_hyperparameters(args.learning_rate, args.weight_decay)
+            .map_err(Error::request)?;
 
         let mut value_opt = AdamWConfig::default();
         if let Some(vlr) = args.value_learning_rate {
@@ -913,12 +907,12 @@ impl HotWeightWorkbench {
                 .map_err(Error::request)?;
         }
         let eff_batch = args.effective_batch_size.max(1).min(windows.len());
-        let receipt = match train_recurrent_ppo_cohort(
+        let receipt = match train_recurrent_ppo_cohort_with_windows(
             &mut ppo.trainer,
             &mut ppo.value_state,
             windows.len(),
             eff_batch,
-            |idx| Ok(windows[idx].1.clone()),
+            |idx| Ok(&windows[idx].1),
             ppo_cfg,
             rollout.policy_version,
         ) {
