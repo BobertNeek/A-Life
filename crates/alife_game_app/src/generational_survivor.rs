@@ -348,6 +348,12 @@ fn is_edible_food(world: &HeadlessWorld, object: &WorldObject) -> bool {
     true
 }
 
+fn reached_maturity(record: &alife_world::WorldOrganismRecord, observed: alife_core::Tick) -> bool {
+    let last_alive = record.lifecycle().death_tick().unwrap_or(observed);
+    let age = last_alive.raw().saturating_sub(record.birth_tick().raw());
+    age >= u64::from(record.phenotype().development.maturation_duration_ticks)
+}
+
 fn count_edible_foods(world: &HeadlessWorld) -> usize {
     world
         .object_snapshots()
@@ -595,15 +601,13 @@ impl CohortTracker {
             let hydration = world
                 .island_vitals(record.organism_id())
                 .map(|v| v.hydration);
-            let age = record
-                .age_at(world.tick())
-                .map(|t| t.raw())
-                .unwrap_or(bio.development.age_ticks.raw());
-            let matured =
-                age >= u64::from(record.phenotype().development.maturation_duration_ticks);
+            let matured = reached_maturity(record, world.tick());
             let puberty = bio.development.puberty_reached;
 
             if let Some(entry) = self.organisms.get_mut(&raw) {
+                if entry.death_tick.is_some() {
+                    continue;
+                }
                 entry.reached_puberty |= puberty;
                 entry.matured_adult |= matured;
                 if record.lifecycle().is_alive() {
@@ -1229,12 +1233,16 @@ fn run_gpu_cohort(
 ) -> Result<GenerationalSurvivorReport, Box<dyn std::error::Error>> {
     let started = Instant::now();
     let backend = GpuClosedLoopBackend::new_required(GpuRuntimeProfile::production_v1())?;
-    let mut runtime = GpuLiveBrainRuntime::new_profiled(
+    let archive_dir = tempfile::Builder::new().prefix("alife-cohort-").tempdir()?;
+    let mut runtime = GpuLiveBrainRuntime::new_profiled_archived(
         backend,
         game.world,
         config.seed,
         BrainScaleTier::Standard2048,
         loaded.sensor_profile,
+        alife_archive::LineageLibraryConfig::profile_default(archive_dir.path()),
+        format!("generational-cohort-{}", config.seed),
+        alife_core::ArchiveLearnedCapturePolicy::GeneticOnly,
     )?;
     if std::env::var_os("ALIFE_SLM_PRIOR_BACKEND").is_none() {
         runtime.disable_semantic_prior();
@@ -1359,7 +1367,7 @@ fn run_cpu_cohort(
         cpu::{
             apply_vnext_semantic_role_summary_cpu, decode_cpu_speech, encode_cpu_frame,
             sample_cpu_joint_action, CpuDecisionBinding, CpuFoundationTrainer, CpuHardwareReceipt,
-            CpuOrganismState,
+            CpuOrganismState, CpuReplayEvent, CpuSleepCycle,
         },
         StageTrainableMask, TrainingFrozenSynapse, TrainingInitialState,
     };
@@ -1374,6 +1382,8 @@ fn run_cpu_cohort(
         memory: MemorySidecarState,
         topology: TopologySidecar,
         sleep: SleepController,
+        replay: Vec<CpuReplayEvent>,
+        structural: alife_gpu_backend::GpuV11CausalState,
         hysteresis: HysteresisState,
         next_sequence: u64,
         predictor: GroundedSuccessorPredictor,
@@ -1470,7 +1480,9 @@ fn run_cpu_cohort(
         let sleep = SleepController::new(sleep_consolidation_config_for(&phenotype)?)?;
         let predictor = predictor_for_phenotype(&phenotype)?;
         let policy = attention_selection_policy_for(&phenotype);
+        let structural = alife_gpu_backend::GpuV11CausalState::for_phenotype(&phenotype)?;
         Ok(CpuResident {
+            structural,
             phenotype,
             receptors_phenotype,
             trainer,
@@ -1480,6 +1492,7 @@ fn run_cpu_cohort(
             memory,
             topology,
             sleep,
+            replay: Vec::new(),
             hysteresis: HysteresisState {
                 previous_identity: None,
                 retained_ticks: 0,
@@ -1516,7 +1529,6 @@ fn run_cpu_cohort(
     let mut ticks_executed = 0u64;
     let sampling_seed = (config.seed as u32) | 1;
     let mut sampling_counter = 0u32;
-    let homeo_params = alife_core::HomeostaticParameters::reference();
 
     for _ in 0..config.ticks {
         tracker.provision_island(&mut game.world)?;
@@ -1544,9 +1556,10 @@ fn run_cpu_cohort(
         let tick_before = game.world.tick();
         let tick_after = Tick::new(tick_before.raw() + 1);
         let mut summaries = Vec::with_capacity(alive_ids.len());
+        let mut body_events = BTreeMap::new();
 
         for &organism_id in &alive_ids {
-            let record = game
+            let mut record = game
                 .world
                 .organism_registry()
                 .get(organism_id)
@@ -1557,11 +1570,29 @@ fn run_cpu_cohort(
                 .get_mut(&organism_id.raw())
                 .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
             let bio = *record.biochemistry();
-            resident
-                .sleep
-                .evaluate_homeostasis(&bio.homeostasis, homeo_params, tick_before)?;
-
-            if resident.sleep.state().phase != SleepPhase::Awake {
+            let previous_phase = resident.sleep.state().phase;
+            CpuSleepCycle {
+                controller: &mut resident.sleep,
+                neural: &mut resident.neural,
+                memory: &mut resident.memory,
+                predictor: &mut resident.predictor,
+                topology: &mut resident.topology,
+                replay: &mut resident.replay,
+                v11: &mut resident.structural,
+            }
+            .advance(&resident.trainer, &mut record, tick_before, previous_phase)?;
+            let current_phase = resident.sleep.state().phase;
+            if previous_phase != SleepPhase::Awake {
+                body_events.insert(
+                    organism_id.raw(),
+                    alife_core::BodyEventDelta {
+                        sleep_recovery: 1.0,
+                        ..alife_core::BodyEventDelta::zero()
+                    },
+                );
+            }
+            if previous_phase != SleepPhase::Awake || current_phase != SleepPhase::Awake {
+                game.world.replace_organism_record_exact(record)?;
                 summaries.push(LiveBrainTickSummary {
                     schema: crate::G03_LIVE_BRAIN_LOOP_SCHEMA,
                     schema_version: crate::G03_LIVE_BRAIN_LOOP_SCHEMA_VERSION,
@@ -1636,7 +1667,15 @@ fn run_cpu_cohort(
                 &finalized_recall,
                 &effects,
                 enabled_routes,
-                resident.extra_synapses.clone(),
+                resident
+                    .extra_synapses
+                    .iter()
+                    .cloned()
+                    .chain(alife_training::cpu::cpu_structural_synapses(
+                        &resident.phenotype,
+                        &resident.structural,
+                    ))
+                    .collect(),
             )?;
             apply_vnext_semantic_role_summary_cpu(
                 &mut replay_tick.encoded_inputs,
@@ -1817,13 +1856,22 @@ fn run_cpu_cohort(
                 work,
                 pre_context,
             )?;
-            let _ = resident.neural.apply_credit(
+            resident.neural.apply_credit(
                 &resident.trainer,
                 &patch,
                 &receptor_frame,
                 &dev_before,
                 record.phenotype().brain_genome.plasticity_parameters(),
-            );
+            )?;
+            let credit = alife_core::OutcomeCreditPacket::from_sealed_patch(&patch)?
+                .with_biochemical_receptors(&receptor_frame)?;
+            CpuReplayEvent::record(
+                &mut resident.replay,
+                &resident.phenotype,
+                &resident.neural.checkpoint()?,
+                &patch,
+                &credit,
+            )?;
             let _ = resident.language_grounding.observe_sealed(&patch);
             let _ = resident.memory.observe_sealed_patch(&patch);
             let _ = resident.topology.observe_sealed_patch(&patch);
@@ -1860,7 +1908,7 @@ fn run_cpu_cohort(
             });
         }
 
-        if let Err(error) = game.world.try_advance_tick() {
+        if let Err(error) = game.world.try_advance_tick_with_body_events(&body_events) {
             tracker.runtime_errors.push(format!(
                 "CPU world advance failed at tick {ticks_executed}: {error}"
             ));
@@ -1959,6 +2007,29 @@ mod tests {
                 (2, 2, 0)
             );
         }
+    }
+
+    #[test]
+    fn juvenile_death_cannot_turn_into_adult_survival() {
+        let config = CanonicalNewGameConfig::phase3(2026120901, 2).unwrap();
+        let foundation = FoundationWeightAsset::builtin_nano512_v1(config.sensor_profile).unwrap();
+        let game = alife_world::create_canonical_new_game(&config, &foundation).unwrap();
+        let mut record = game
+            .world
+            .organism_registry()
+            .iter()
+            .next()
+            .unwrap()
+            .clone();
+        let adult_tick = alife_core::Tick(
+            record.birth_tick().raw()
+                + u64::from(record.phenotype().development.maturation_duration_ticks),
+        );
+        assert!(reached_maturity(&record, adult_tick));
+        record
+            .mark_dead(alife_core::Tick(record.birth_tick().raw() + 1))
+            .unwrap();
+        assert!(!reached_maturity(&record, adult_tick));
     }
 
     #[test]
