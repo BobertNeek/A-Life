@@ -13,10 +13,9 @@ use crate::{
     VNextReplayContext,
 };
 #[cfg(feature = "gpu-tests")]
-use alife_core::{
-    CandidateActionFamily, DendriticBranch, DendriticBranchSet, DendriticInputRef,
-    VNextNeuralConfig, VNEXT_KV_LEN,
-};
+use alife_core::{CandidateActionFamily, DendriticBranchSet, VNextNeuralConfig, VNEXT_KV_LEN};
+#[cfg(all(feature = "gpu-tests", feature = "cpu-backend"))]
+use alife_core::{DendriticBranch, DendriticInputRef};
 
 fn build_test_n2048_phenotype() -> (BrainPhenotype, FoundationWeightAsset) {
     let capacity = BrainCapacityClass::n2048();
@@ -411,10 +410,10 @@ fn wgsl_vnext_forward_and_bptt_gradients_match_cpu_and_finite_differences() {
 
 #[cfg(feature = "gpu-tests")]
 #[test]
-fn wgsl_vnext_ppo_cohort_respects_r62_framework_mask_and_updates_plastic_reserve() {
+fn wgsl_batched_vnext_ppo_matches_serial_and_keeps_framework_mask() {
     use crate::{
-        train_recurrent_ppo, PpoBatch, PpoBoundary, PpoConfig, PpoJointAction, PpoTrainingState,
-        PpoTransition,
+        train_recurrent_ppo_batched, PpoBatch, PpoBoundary, PpoConfig, PpoJointAction,
+        PpoTrainingState, PpoTrainingWindow, PpoTransition,
     };
 
     let (phenotype, source) = build_test_n2048_phenotype();
@@ -516,67 +515,139 @@ fn wgsl_vnext_ppo_cohort_respects_r62_framework_mask_and_updates_plastic_reserve
         },
     )
     .unwrap();
-    trainer.set_vnext_context(Some(vnext_ctx)).unwrap();
-    let weights_before = trainer.read_weights().unwrap();
-
-    // Compute exact old joint log-probabilities from the GPU forward pass on vNext!
-    let eval = trainer.evaluate_replay(&sequence).unwrap();
-    let mut ppo_state = PpoTrainingState::default();
-    let old_values = ppo_state.predict_values(&mut trainer, &sequence).unwrap();
-    let ppo_cfg = PpoConfig {
+    let mut shorter = sequence.clone();
+    shorter.ticks.truncate(2);
+    shorter.ticks[0].encoded_inputs[384] = 0.35;
+    let kvs = [
+        vnext_ctx.initial_kv_scratchpad.as_slice(),
+        &[0.15; VNEXT_KV_LEN],
+    ];
+    let config = PpoConfig {
         epochs: 1,
         temperature: 1.0,
         ..PpoConfig::default()
     };
+    let windows = [sequence, shorter]
+        .into_iter()
+        .zip(kvs)
+        .enumerate()
+        .map(|(room, (sequence, kv))| {
+            let mut context = vnext_ctx.clone();
+            context.initial_kv_scratchpad = kv.to_vec();
+            trainer.set_vnext_context(Some(context)).unwrap();
+            let logits = trainer.evaluate_replay(&sequence).unwrap().candidate_logits;
+            let transitions = logits
+                .iter()
+                .enumerate()
+                .map(|(tick, logits)| {
+                    let max_logit = logits[0].max(logits[1]);
+                    let log_z = max_logit
+                        + ((logits[0] - max_logit).exp() + (logits[1] - max_logit).exp()).ln();
+                    let chosen = (tick % 2) as u16;
+                    let mut motor_candidates = [None; 6];
+                    motor_candidates[if chosen == 0 { 0 } else { 2 }] = Some(chosen);
+                    PpoTransition {
+                        policy_version: 1,
+                        trajectory_id: room as u64,
+                        step: tick as u64,
+                        action: PpoJointAction {
+                            candidate_count: 2,
+                            representative_mask: 0b11,
+                            motor_masks: [0; 6],
+                            representative: chosen,
+                            forced_slots: vec![Some(0), Some(2)],
+                            motor_candidates,
+                            old_joint_log_probability: logits[usize::from(chosen)] - log_z,
+                            temperature: config.temperature,
+                        },
+                        reward: if chosen == 0 { 1.0 } else { -0.5 },
+                        old_value: 0.0,
+                        next_value: 0.0,
+                        elapsed_seconds: 0.25,
+                        boundary: if tick + 1 == sequence.ticks.len() {
+                            PpoBoundary::Terminated
+                        } else {
+                            PpoBoundary::Continuing
+                        },
+                    }
+                })
+                .collect();
+            PpoTrainingWindow {
+                speech_targets: vec![None; sequence.ticks.len()],
+                sequence,
+                batch: PpoBatch::from_rollout(1, transitions, config).unwrap(),
+                auxiliary: None,
+            }
+        })
+        .collect::<Vec<_>>();
 
-    let mut transitions = Vec::new();
-    for t in 0..3 {
-        let l0 = eval.candidate_logits[t][0];
-        let l1 = eval.candidate_logits[t][1];
-        let max_l = l0.max(l1);
-        let log_z = max_l + ((l0 - max_l).exp() + (l1 - max_l).exp()).ln();
-        let chosen = (t % 2) as u16;
-        let old_lp = eval.candidate_logits[t][usize::from(chosen)] - log_z;
-        let mut motor_candidates = [None; 6];
-        motor_candidates[if chosen == 0 { 0 } else { 2 }] = Some(chosen);
-        let action = PpoJointAction {
-            candidate_count: 2,
-            representative_mask: 0b11,
-            motor_masks: [0; 6],
-            representative: chosen,
-            forced_slots: vec![Some(0), Some(2)],
-            motor_candidates,
-            old_joint_log_probability: old_lp,
-            temperature: ppo_cfg.temperature,
-        };
-        transitions.push(PpoTransition {
-            policy_version: 1,
-            trajectory_id: 1,
-            step: t as u64,
-            action,
-            reward: if chosen == 0 { 1.0 } else { -0.5 },
-            old_value: old_values[t],
-            next_value: if t < 2 { old_values[t + 1] } else { 0.0 },
-            elapsed_seconds: 0.25,
-            boundary: if t < 2 {
-                PpoBoundary::Continuing
-            } else {
-                PpoBoundary::Terminated
-            },
-        });
-    }
+    trainer.set_vnext_context(Some(vnext_ctx.clone())).unwrap();
+    let before = trainer.checkpoint().unwrap();
+    let mut serial = PpoTrainingState::default();
+    train_recurrent_ppo_batched(&mut trainer, &mut serial, &windows, 2, &kvs, 1, config, 1)
+        .unwrap();
+    let serial_actor = trainer.checkpoint().unwrap();
+    let serial_value = serial.checkpoint(trainer.session()).unwrap();
 
-    let batch = PpoBatch::from_rollout(1, transitions, ppo_cfg).unwrap();
+    trainer.restore_checkpoint(&before).unwrap();
+    let mut batched = PpoTrainingState::default();
+    let seqs = windows
+        .iter()
+        .map(|window| &window.sequence)
+        .collect::<Vec<_>>();
+    assert_eq!(trainer.replay_batch_size(&seqs, 2).unwrap(), 2);
     let receipt =
-        train_recurrent_ppo(&mut trainer, &mut ppo_state, &sequence, &batch, ppo_cfg, 1).unwrap();
+        train_recurrent_ppo_batched(&mut trainer, &mut batched, &windows, 2, &kvs, 2, config, 1)
+            .unwrap();
     assert_eq!(receipt.completed_epochs, 1);
     assert_eq!(receipt.actor_optimizer_step, 1);
     assert_eq!(receipt.value_optimizer_step, 1);
     assert!(!receipt.stopped_for_kl);
 
     let ckpt_after = trainer.checkpoint().unwrap();
+    let batched_value = batched.checkpoint(trainer.session()).unwrap();
+    let assert_close = |label: &str, actual: &[f32], expected: &[f32]| {
+        assert_eq!(actual.len(), expected.len());
+        for (i, (&a, &b)) in actual.iter().zip(expected).enumerate() {
+            assert!((a - b).abs() <= 2e-6, "{label}[{i}]: batch={a}, serial={b}");
+        }
+    };
+    assert_close("actor weights", &ckpt_after.weights, &serial_actor.weights);
+    assert_close(
+        "actor first moment",
+        &ckpt_after.first_moment,
+        &serial_actor.first_moment,
+    );
+    assert_close(
+        "actor second moment",
+        &ckpt_after.second_moment,
+        &serial_actor.second_moment,
+    );
+    assert_eq!(ckpt_after.update_ages, serial_actor.update_ages);
+    assert_close(
+        "value head and moments",
+        &batched_value.parameters,
+        &serial_value.parameters,
+    );
+
+    let batched_predictions = batched
+        .predict_values_batch(&mut trainer, &seqs, &kvs)
+        .unwrap();
+    let mut serial_predictions = Vec::new();
+    for (sequence, kv) in seqs.iter().zip(kvs) {
+        let mut context = vnext_ctx.clone();
+        context.initial_kv_scratchpad = kv.to_vec();
+        trainer.set_vnext_context(Some(context)).unwrap();
+        serial_predictions.extend(batched.predict_values(&mut trainer, sequence).unwrap());
+    }
+    assert_close(
+        "value predictions",
+        &batched_predictions,
+        &serial_predictions,
+    );
+
     let mut changed_trainable = 0_usize;
-    for (idx, &before) in weights_before.iter().enumerate() {
+    for (idx, &before) in before.weights.iter().enumerate() {
         if !stage_mask.is_trainable(idx) {
             assert_eq!(
                 ckpt_after.weights[idx].to_bits(),

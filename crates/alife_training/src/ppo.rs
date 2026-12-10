@@ -460,6 +460,8 @@ pub struct PpoGpuObjective {
     feature_words: u64,
 }
 
+const PPO_MAX_SAMPLE_CAPACITY: u32 = (64 * crate::MAX_TRAINING_SEQUENCE_TICKS) as u32;
+
 impl PpoGpuObjective {
     pub fn new(
         session: &GpuAuthoritativeSession,
@@ -471,14 +473,21 @@ impl PpoGpuObjective {
         if session.authority().consumer() != GpuSessionConsumerKind::Training
             || feature_count == 0
             || sample_capacity == 0
-            || sample_capacity > 4096
+            || sample_capacity > PPO_MAX_SAMPLE_CAPACITY
             || !logits.usage().contains(wgpu::BufferUsages::STORAGE)
             || !features.usage().contains(wgpu::BufferUsages::STORAGE)
         {
             return Err(invalid());
         }
         let (device, _) = session.backend().offline_training_device_queue()?;
-        if (u64::from(feature_count) + 1) * 20 > device.limits().max_storage_buffer_binding_size {
+        let limits = device.limits();
+        let rows_bytes = u64::from(sample_capacity) * PPO_ROW_WORDS as u64 * 4;
+        let output_bytes = (u64::from(sample_capacity) * 45 + 1) * 4;
+        let head_bytes = (u64::from(feature_count) + 1) * 20;
+        let max_binding = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size);
+        if head_bytes > max_binding || rows_bytes > max_binding || output_bytes > max_binding {
             return Err(invalid());
         }
         let make = |label, size, usage| {
@@ -496,18 +505,18 @@ impl PpoGpuObjective {
         );
         let rows = make(
             "ppo-rollout-rows",
-            u64::from(sample_capacity) * PPO_ROW_WORDS as u64 * 4,
+            rows_bytes,
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         );
         let output = make(
             "ppo-adjoints-metrics-values",
-            (u64::from(sample_capacity) * 45 + 1) * 4,
+            output_bytes,
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
         );
         // Zero-initialized linear head: [weights+bias, Adam m, Adam v, gradients, batch accumulation].
         let value_head = make(
             "ppo-detached-value-head",
-            (u64::from(feature_count) + 1) * 20,
+            head_bytes,
             wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::COPY_SRC
                 | wgpu::BufferUsages::COPY_DST,
@@ -602,34 +611,80 @@ impl PpoGpuObjective {
         logits: &wgpu::Buffer,
         features: &wgpu::Buffer,
     ) -> Result<(), TrainingError> {
+        self.ensure_capacity_and_rebind(session, logits, features, self.capacity, true)
+    }
+
+    pub(crate) fn ensure_capacity_and_rebind(
+        &mut self,
+        session: &GpuAuthoritativeSession,
+        logits: &wgpu::Buffer,
+        features: &wgpu::Buffer,
+        required_capacity: u32,
+        force_rebind: bool,
+    ) -> Result<(), TrainingError> {
         if session.authority().consumer() != GpuSessionConsumerKind::Training
+            || required_capacity == 0
+            || required_capacity > PPO_MAX_SAMPLE_CAPACITY
             || !logits.usage().contains(wgpu::BufferUsages::STORAGE)
             || !features.usage().contains(wgpu::BufferUsages::STORAGE)
         {
             return Err(invalid());
         }
-        let (device, _) = session.backend().offline_training_device_queue()?;
-        let buffers = [
-            &self.header,
-            &self.rows,
-            logits,
-            features,
-            &self.output,
-            &self.value_head,
-        ];
-        let entries = buffers
-            .iter()
-            .enumerate()
-            .map(|(binding, buffer)| wgpu::BindGroupEntry {
-                binding: binding as u32,
-                resource: buffer.as_entire_binding(),
-            })
-            .collect::<Vec<_>>();
-        self.bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("ppo-objective-bind-group"),
-            layout: &self.bind_group_layout,
-            entries: &entries,
-        });
+        let mut need_bind = force_rebind;
+        if required_capacity > self.capacity {
+            let (device, _) = session.backend().offline_training_device_queue()?;
+            let new_capacity = required_capacity
+                .checked_next_power_of_two()
+                .unwrap_or(required_capacity)
+                .clamp(required_capacity, PPO_MAX_SAMPLE_CAPACITY);
+            let rows_bytes = u64::from(new_capacity) * PPO_ROW_WORDS as u64 * 4;
+            let output_bytes = (u64::from(new_capacity) * 45 + 1) * 4;
+            let limits = device.limits();
+            let max_binding = limits
+                .max_storage_buffer_binding_size
+                .min(limits.max_buffer_size);
+            if rows_bytes > max_binding || output_bytes > max_binding {
+                return Err(invalid());
+            }
+            self.rows = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ppo-rollout-rows"),
+                size: rows_bytes,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.output = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ppo-adjoints-metrics-values"),
+                size: output_bytes,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            self.capacity = new_capacity;
+            need_bind = true;
+        }
+        if need_bind {
+            let (device, _) = session.backend().offline_training_device_queue()?;
+            let buffers = [
+                &self.header,
+                &self.rows,
+                logits,
+                features,
+                &self.output,
+                &self.value_head,
+            ];
+            let entries = buffers
+                .iter()
+                .enumerate()
+                .map(|(binding, buffer)| wgpu::BindGroupEntry {
+                    binding: binding as u32,
+                    resource: buffer.as_entire_binding(),
+                })
+                .collect::<Vec<_>>();
+            self.bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ppo-objective-bind-group"),
+                layout: &self.bind_group_layout,
+                entries: &entries,
+            });
+        }
         self.logits_words = logits.size() / 4;
         self.feature_words = features.size() / 4;
         self.sample_count = 0;
@@ -647,48 +702,79 @@ impl PpoGpuObjective {
         value_optimizer_step: u32,
         collection_policy_version: u64,
     ) -> Result<(), TrainingError> {
+        self.upload_batches(
+            session,
+            &[batch],
+            replay,
+            config,
+            value_optimizer_step,
+            collection_policy_version,
+        )
+    }
+
+    /// Pack the loss rows in the same room order as the replay.
+    fn upload_batches(
+        &mut self,
+        session: &GpuAuthoritativeSession,
+        batches: &[&PpoBatch],
+        replay: &[PpoReplayRow],
+        config: PpoConfig,
+        value_optimizer_step: u32,
+        collection_policy_version: u64,
+    ) -> Result<(), TrainingError> {
         config.validate()?;
-        batch.validate_policy_version(collection_policy_version)?;
         if session.authority().consumer() != GpuSessionConsumerKind::Training
-            || batch.len() > self.capacity as usize
-            || replay.len() != batch.len()
+            || batches.is_empty()
             || value_optimizer_step == 0
         {
             return Err(invalid());
         }
-        let mut rows = vec![0_u32; batch.len() * PPO_ROW_WORDS];
-        for (index, (transition, replay)) in batch.transitions.iter().zip(replay).enumerate() {
-            let action = &transition.action;
-            action.validate(config.temperature)?;
-            if u64::from(replay.logits_word_offset) + u64::from(action.candidate_count)
-                > self.logits_words
-                || u64::from(replay.features_word_offset) + u64::from(self.feature_count)
-                    > self.feature_words
-            {
-                return Err(invalid());
+        let mut total_rows = 0_usize;
+        for batch in batches {
+            batch.validate_policy_version(collection_policy_version)?;
+            total_rows = total_rows.checked_add(batch.len()).ok_or_else(invalid)?;
+        }
+        if total_rows == 0 || total_rows > self.capacity as usize || replay.len() != total_rows {
+            return Err(invalid());
+        }
+        let mut rows = vec![0_u32; total_rows * PPO_ROW_WORDS];
+        let mut flat_index = 0_usize;
+        for batch in batches {
+            for (index, transition) in batch.transitions.iter().enumerate() {
+                let replay_row = replay[flat_index];
+                let action = &transition.action;
+                action.validate(config.temperature)?;
+                if u64::from(replay_row.logits_word_offset) + u64::from(action.candidate_count)
+                    > self.logits_words
+                    || u64::from(replay_row.features_word_offset) + u64::from(self.feature_count)
+                        > self.feature_words
+                {
+                    return Err(invalid());
+                }
+                let row = &mut rows[flat_index * PPO_ROW_WORDS..(flat_index + 1) * PPO_ROW_WORDS];
+                row[0] = u32::from(action.candidate_count);
+                row[1] = u32::from(action.representative);
+                row[2] = action.old_joint_log_probability.to_bits();
+                row[3] = batch.actor_advantage(index).ok_or_else(invalid)?.to_bits();
+                row[4] = batch.returns[index].to_bits();
+                row[5] = transition.old_value.to_bits();
+                row[6] = action.representative_mask;
+                row[7..13].copy_from_slice(&action.motor_masks);
+                for slot in 0..PPO_MOTOR_SLOTS {
+                    row[13 + slot] = action.motor_candidates[slot].map_or(u32::MAX, u32::from);
+                }
+                row[19..51].fill(u32::MAX);
+                for (candidate, slot) in action.forced_slots.iter().enumerate() {
+                    row[19 + candidate] = slot.map_or(u32::MAX, u32::from);
+                }
+                row[51] = replay_row.logits_word_offset;
+                row[52] = replay_row.features_word_offset;
+                flat_index += 1;
             }
-            let row = &mut rows[index * PPO_ROW_WORDS..(index + 1) * PPO_ROW_WORDS];
-            row[0] = u32::from(action.candidate_count);
-            row[1] = u32::from(action.representative);
-            row[2] = action.old_joint_log_probability.to_bits();
-            row[3] = batch.actor_advantage(index).ok_or_else(invalid)?.to_bits();
-            row[4] = batch.returns[index].to_bits();
-            row[5] = transition.old_value.to_bits();
-            row[6] = action.representative_mask;
-            row[7..13].copy_from_slice(&action.motor_masks);
-            for slot in 0..PPO_MOTOR_SLOTS {
-                row[13 + slot] = action.motor_candidates[slot].map_or(u32::MAX, u32::from);
-            }
-            row[19..51].fill(u32::MAX);
-            for (candidate, slot) in action.forced_slots.iter().enumerate() {
-                row[19 + candidate] = slot.map_or(u32::MAX, u32::from);
-            }
-            row[51] = replay.logits_word_offset;
-            row[52] = replay.features_word_offset;
         }
         let adam = config.value_optimizer;
         let header_prefix = [
-            batch.len() as u32,
+            total_rows as u32,
             self.feature_count,
             self.capacity,
             value_optimizer_step,
@@ -703,15 +789,14 @@ impl PpoGpuObjective {
             adam.weight_decay.to_bits(),
             adam.gradient_clip.to_bits(),
             config.target_kl.to_bits(),
-            0,
         ];
         let mut header = [0_u32; 32];
-        header[..16].copy_from_slice(&header_prefix);
+        header[..header_prefix.len()].copy_from_slice(&header_prefix);
         let (_, queue) = session.backend().offline_training_device_queue()?;
         queue.write_buffer(&self.header, 0, bytemuck::cast_slice(&header));
         queue.write_buffer(&self.rows, 0, bytemuck::cast_slice(&rows));
         self.imitation_ready = false;
-        self.sample_count = batch.len() as u32;
+        self.sample_count = total_rows as u32;
         self.objective_ready = true;
         Ok(())
     }
@@ -758,7 +843,7 @@ impl PpoGpuObjective {
         if self.sample_count == 0 {
             return Err(invalid());
         }
-        self.dispatch(encoder, &self.value_forward, self.sample_count);
+        self.dispatch(encoder, &self.value_forward, self.sample_count.div_ceil(64));
         Ok(())
     }
 
@@ -768,8 +853,9 @@ impl PpoGpuObjective {
         if !self.objective_ready {
             return Err(invalid());
         }
-        self.dispatch(encoder, &self.value_forward, self.sample_count);
-        self.dispatch(encoder, &self.objective, self.sample_count);
+        let row_groups = self.sample_count.div_ceil(64);
+        self.dispatch(encoder, &self.value_forward, row_groups);
+        self.dispatch(encoder, &self.objective, row_groups);
         self.dispatch(
             encoder,
             &self.value_gradients,
@@ -924,7 +1010,7 @@ impl PpoGpuObjective {
             } else {
                 &self.imitation_replace
             },
-            self.sample_count,
+            self.sample_count.div_ceil(64),
         );
         Ok(())
     }
@@ -949,7 +1035,7 @@ impl PpoGpuObjective {
             return Err(invalid());
         }
         let (_, queue) = session.backend().offline_training_device_queue()?;
-        queue.write_buffer(&self.header, 16 * 4, bytemuck::bytes_of(&scale));
+        queue.write_buffer(&self.header, 19 * 4, bytemuck::bytes_of(&scale));
         self.dispatch(
             encoder,
             &self.value_accum_add,
@@ -1104,7 +1190,8 @@ impl PpoTrainingState {
         trainer: &crate::FoundationTrainer,
     ) -> Result<(), TrainingError> {
         // Reject stale replay buffers invalidated by a cohort identity change.
-        trainer.replay_all_rows()?;
+        let capacity = (trainer.replay_all_rows()?.len() as u32)
+            .max(crate::MAX_TRAINING_SEQUENCE_TICKS as u32);
         let feature_count = trainer.phenotype().neuron_count();
         if let Some(checkpoint) = &self.pending_restore {
             checkpoint.validate()?;
@@ -1116,10 +1203,12 @@ impl PpoTrainingState {
             if objective.feature_count != feature_count {
                 return Err(invalid());
             }
-            objective.rebind_buffers(
+            objective.ensure_capacity_and_rebind(
                 trainer.session(),
                 trainer.replay_output_buffer(),
                 trainer.replay_state_buffer(),
+                capacity,
+                true,
             )?;
         } else {
             self.objective = Some(PpoGpuObjective::new(
@@ -1127,7 +1216,7 @@ impl PpoTrainingState {
                 trainer.replay_output_buffer(),
                 trainer.replay_state_buffer(),
                 feature_count,
-                crate::MAX_TRAINING_SEQUENCE_TICKS as u32,
+                capacity,
             )?);
         }
         if let Some(checkpoint) = self.pending_restore.take() {
@@ -1153,6 +1242,24 @@ impl PpoTrainingState {
         sequence: &crate::TrainingSequence,
     ) -> Result<Vec<f32>, TrainingError> {
         trainer.prepare_replay(sequence)?;
+        self.predict_prepared_values(trainer)
+    }
+
+    /// Frozen value predictions in room order, including each room's burn-in.
+    pub fn predict_values_batch(
+        &mut self,
+        trainer: &mut crate::FoundationTrainer,
+        sequences: &[&crate::TrainingSequence],
+        initial_kvs: &[&[f32]],
+    ) -> Result<Vec<f32>, TrainingError> {
+        trainer.prepare_replay_batch_with_vnext_kvs(sequences, Some(initial_kvs))?;
+        self.predict_prepared_values(trainer)
+    }
+
+    fn predict_prepared_values(
+        &mut self,
+        trainer: &crate::FoundationTrainer,
+    ) -> Result<Vec<f32>, TrainingError> {
         self.prepare_for_replay(trainer)?;
         let offsets = trainer
             .replay_all_rows()?
@@ -1318,9 +1425,70 @@ pub fn train_recurrent_ppo_cohort_with_windows<F, W>(
     state: &mut PpoTrainingState,
     window_count: usize,
     effective_batch_size: usize,
+    load_window: F,
+    config: PpoConfig,
+    collection_policy_version: u64,
+) -> Result<PpoUpdateReceipt, TrainingError>
+where
+    F: FnMut(usize) -> Result<W, TrainingError>,
+    W: Borrow<PpoTrainingWindow>,
+{
+    train_ppo_cohort(
+        trainer,
+        state,
+        window_count,
+        effective_batch_size,
+        load_window,
+        config,
+        collection_policy_version,
+        None,
+    )
+}
+
+/// Train workbench rollouts with a shared topology and independent room KV state.
+/// One GPU replay chunk can contain several rooms. AdamW still steps once per
+/// effective batch and uses the same sample weighting and KL gate as serial PPO.
+#[allow(clippy::too_many_arguments)]
+pub fn train_recurrent_ppo_batched(
+    trainer: &mut crate::FoundationTrainer,
+    state: &mut PpoTrainingState,
+    windows: &[PpoTrainingWindow],
+    effective_batch_size: usize,
+    initial_kvs: &[&[f32]],
+    replay_width: usize,
+    config: PpoConfig,
+    collection_policy_version: u64,
+) -> Result<PpoUpdateReceipt, TrainingError> {
+    if initial_kvs.len() != windows.len()
+        || !(1..=64).contains(&replay_width)
+        || windows.iter().any(|window| {
+            window.auxiliary.is_some() || window.speech_targets.iter().any(Option::is_some)
+        })
+    {
+        return Err(invalid());
+    }
+    train_ppo_cohort(
+        trainer,
+        state,
+        windows.len(),
+        effective_batch_size,
+        |index| Ok(&windows[index]),
+        config,
+        collection_policy_version,
+        Some((replay_width, initial_kvs)),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn train_ppo_cohort<F, W>(
+    trainer: &mut crate::FoundationTrainer,
+    state: &mut PpoTrainingState,
+    window_count: usize,
+    effective_batch_size: usize,
     mut load_window: F,
     config: PpoConfig,
     collection_policy_version: u64,
+    batched_replay: Option<(usize, &[&[f32]])>,
 ) -> Result<PpoUpdateReceipt, TrainingError>
 where
     F: FnMut(usize) -> Result<W, TrainingError>,
@@ -1338,15 +1506,20 @@ where
     }
     let mut counts = Vec::with_capacity(window_count);
     let mut label_counts = Vec::with_capacity(window_count);
+    let replay_width = batched_replay.map_or(1, |(width, _)| width);
     // This separate frozen pass is necessary: checking ratio==1 after the first
     // minibatch would reject valid later windows from this same on-policy cohort.
-    for index in 0..window_count {
-        let loaded_window = load_window(index)?;
-        let window = loaded_window.borrow();
-        let metrics = evaluate_ppo_window(
+    for start in (0..window_count).step_by(replay_width) {
+        let end = (start + replay_width).min(window_count);
+        let loaded = (start..end)
+            .map(&mut load_window)
+            .collect::<Result<Vec<_>, _>>()?;
+        let windows = loaded.iter().map(Borrow::borrow).collect::<Vec<_>>();
+        let metrics = evaluate_ppo_group(
             trainer,
             state,
-            window,
+            &windows,
+            batched_replay.map(|(_, kvs)| &kvs[start..end]),
             config,
             collection_policy_version,
             1.0,
@@ -1359,13 +1532,13 @@ where
             .as_chunks::<PPO_METRIC_WORDS>()
             .0
             .iter()
-            .zip(window.batch.transitions())
+            .zip(windows.iter().flat_map(|window| window.batch.transitions()))
             .any(|(row, old)| (row[0] - old.action.old_joint_log_probability).abs() > 1.0e-2)
         {
             return Err(invalid());
         }
-        counts.push(window.batch.len());
-        label_counts.push(auxiliary_label_count(window));
+        counts.extend(windows.iter().map(|window| window.batch.len()));
+        label_counts.extend(windows.iter().map(|window| auxiliary_label_count(window)));
     }
     let mut receipt = PpoUpdateReceipt {
         collection_policy_version,
@@ -1380,21 +1553,28 @@ where
             let end = (start + effective_batch_size).min(window_count);
             let samples = counts[start..end].iter().sum::<usize>();
             let labels = label_counts[start..end].iter().sum::<usize>();
-            trainer.begin_gradient_accumulation((end - start) as u32)?;
+            trainer.begin_gradient_accumulation((end - start).div_ceil(replay_width) as u32)?;
             let result = (|| -> Result<bool, TrainingError> {
                 let mut mean_kl = 0.0f64;
-                for (index, &sample_count) in counts.iter().enumerate().take(end).skip(start) {
-                    let loaded_window = load_window(index)?;
-                    let window = loaded_window.borrow();
-                    if window.batch.len() != sample_count
-                        || auxiliary_label_count(window) != label_counts[index]
-                    {
-                        return Err(invalid());
+                for index in (start..end).step_by(replay_width) {
+                    let group_end = (index + replay_width).min(end);
+                    let loaded = (index..group_end)
+                        .map(&mut load_window)
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let windows = loaded.iter().map(Borrow::borrow).collect::<Vec<_>>();
+                    for (i, window) in (index..group_end).zip(&windows) {
+                        if window.batch.len() != counts[i]
+                            || auxiliary_label_count(window) != label_counts[i]
+                        {
+                            return Err(invalid());
+                        }
                     }
-                    let metrics = evaluate_ppo_window(
+                    let sample_count = counts[index..group_end].iter().sum::<usize>();
+                    let metrics = evaluate_ppo_group(
                         trainer,
                         state,
-                        window,
+                        &windows,
+                        batched_replay.map(|(_, kvs)| &kvs[index..group_end]),
                         config,
                         collection_policy_version,
                         auxiliary_batch_scale(sample_count, samples, label_counts[index], labels),
@@ -1559,16 +1739,26 @@ fn value_update_dispatch_enabled(ready: bool, enabled: bool) -> Result<bool, Tra
     Ok(enabled)
 }
 
-fn evaluate_ppo_window(
+fn evaluate_ppo_group(
     trainer: &mut crate::FoundationTrainer,
     state: &mut PpoTrainingState,
-    window: &PpoTrainingWindow,
+    windows: &[&PpoTrainingWindow],
+    initial_kvs: Option<&[&[f32]]>,
     config: PpoConfig,
     version: u64,
     auxiliary_scale: f32,
 ) -> Result<Vec<f32>, TrainingError> {
-    trainer.prepare_replay(&window.sequence)?;
-    trainer.upload_replay_speech_targets(&window.speech_targets)?;
+    let window = windows[0];
+    if let Some(kvs) = initial_kvs {
+        let sequences = windows
+            .iter()
+            .map(|window| &window.sequence)
+            .collect::<Vec<_>>();
+        trainer.prepare_replay_batch_with_vnext_kvs(&sequences, Some(kvs))?;
+    } else {
+        trainer.prepare_replay(&window.sequence)?;
+        trainer.upload_replay_speech_targets(&window.speech_targets)?;
+    }
     state.prepare_for_replay(trainer)?;
     let replay = trainer.replay_rows()?;
     let next_step = state
@@ -1576,9 +1766,13 @@ fn evaluate_ppo_window(
         .checked_add(1)
         .ok_or_else(invalid)?;
     let objective = state.objective.as_mut().ok_or_else(invalid)?;
-    objective.upload(
+    let batches = windows
+        .iter()
+        .map(|window| &window.batch)
+        .collect::<Vec<_>>();
+    objective.upload_batches(
         trainer.session(),
-        &window.batch,
+        &batches,
         &replay,
         config,
         next_step,
@@ -1607,7 +1801,7 @@ fn evaluate_ppo_window(
         objective.metric_bytes().end
     };
     let data = read_gpu_f32(trainer.session(), &objective.output, range)?;
-    let metrics = data[..window.batch.len() * PPO_METRIC_WORDS].to_vec();
+    let metrics = data[..replay.len() * PPO_METRIC_WORDS].to_vec();
     ppo_mean_kl(&metrics)?;
     if window.auxiliary.is_some() {
         let offset = ((objective.imitation_metric_bytes().start - objective.metric_bytes().start)

@@ -27,11 +27,11 @@ use alife_gpu_backend::{
     closed_loop_buffers::GpuPhenotypeUpload, GpuTrainingRolloutReceipt, GpuTrainingSamplingConfig,
 };
 use alife_training::{
-    train_recurrent_ppo_cohort_with_windows, AdamWConfig, FoundationTrainer,
-    FoundationTrainerCheckpoint, PpoBatch, PpoBoundary, PpoConfig, PpoJointAction,
-    PpoTrainingState, PpoTrainingWindow, PpoTransition, PpoValueHeadCheckpoint, StageTrainableMask,
-    TrainingFrozenSynapse, TrainingInitialState, TrainingReplayCandidate, TrainingReplayTick,
-    TrainingSequence, VNextReplayContext,
+    train_recurrent_ppo_batched, AdamWConfig, FoundationTrainer, FoundationTrainerCheckpoint,
+    PpoBatch, PpoBoundary, PpoConfig, PpoJointAction, PpoTrainingState, PpoTrainingWindow,
+    PpoTransition, PpoValueHeadCheckpoint, StageTrainableMask, TrainingFrozenSynapse,
+    TrainingInitialState, TrainingReplayCandidate, TrainingReplayTick, TrainingSequence,
+    VNextReplayContext,
 };
 
 const MAX_CACHED_PPO_ROLLOUTS: usize = 8;
@@ -194,6 +194,7 @@ fn default_true() -> bool {
 
 #[derive(Debug, Serialize)]
 pub struct PpoUpdateResult {
+    pub batch_b: usize,
     revision: DecimalU64,
     policy_version: DecimalU64,
     completed_epochs: u32,
@@ -806,10 +807,22 @@ impl HotWeightWorkbench {
         let mut all_transitions = Vec::new();
         let mut room_spans = Vec::new();
 
-        for (traj_idx, room) in rollout.rooms.iter().enumerate() {
-            let Some(rewards) = args.rewards_by_room.get(&room.room_id) else {
-                continue;
-            };
+        let selected = rollout
+            .rooms
+            .iter()
+            .enumerate()
+            .filter_map(|(index, room)| {
+                args.rewards_by_room
+                    .get(&room.room_id)
+                    .map(|rewards| (index, room, rewards))
+            })
+            .collect::<Vec<_>>();
+        let Some((_, first, _)) = selected.first() else {
+            return Err(Error::request(
+                "rewards_by_room matched zero collected rooms",
+            ));
+        };
+        for (_, room, rewards) in &selected {
             if rewards.len() != room.actions.len() || rewards.is_empty() {
                 return Err(Error::request(format!(
                     "reward length {} != captured steps {} for room {}",
@@ -821,20 +834,49 @@ impl HotWeightWorkbench {
             if rewards.iter().any(|r| !r.is_finite()) {
                 return Err(Error::request("non-finite PPO reward").room(&room.room_id));
             }
-            ppo.trainer
-                .set_vnext_context(Some(room.vnext_context.clone()))
-                .map_err(Error::request)?;
+        }
+
+        // The rollout shares the policy's vNext topology. Each room supplies
+        // its own opening KV state to both value prediction and PPO.
+        let mut context = first.vnext_context.clone();
+        context.initial_kv_scratchpad.clear();
+        ppo.trainer
+            .set_vnext_context(Some(context))
+            .map_err(Error::request)?;
+        let sequences = selected
+            .iter()
+            .map(|(_, room, _)| &room.sequence)
+            .collect::<Vec<_>>();
+        let initial_kvs = selected
+            .iter()
+            .map(|(_, room, _)| room.vnext_context.initial_kv_scratchpad.as_slice())
+            .collect::<Vec<_>>();
+        let eff_batch = args.effective_batch_size.max(1).min(selected.len());
+        let replay_width = ppo
+            .trainer
+            .replay_batch_size(&sequences, eff_batch)
+            .map_err(Error::request)?;
+        let mut frozen_values = Vec::new();
+        for (sequences, kvs) in sequences
+            .chunks(replay_width)
+            .zip(initial_kvs.chunks(replay_width))
+        {
             let values = ppo
                 .value_state
-                .predict_values(&mut ppo.trainer, &room.sequence)
+                .predict_values_batch(&mut ppo.trainer, sequences, kvs)
                 .map_err(|e| Error::request(format!("GPU value prediction failed: {e}")))?;
-            if values.len() != room.actions.len() {
-                return Err(Error::request("value prediction length mismatch"));
-            }
+            frozen_values.extend(values);
+        }
+        let mut remaining_values = frozen_values.as_slice();
+        for (traj_idx, room, rewards) in selected {
+            let (values, remaining) = remaining_values
+                .split_at_checked(room.actions.len())
+                .ok_or_else(|| Error::request("value prediction length mismatch"))?;
+            remaining_values = remaining;
             let start = all_transitions.len();
             let last_i = room.actions.len() - 1;
             for (step_idx, ((action, &reward), &val)) in
-                room.actions.iter().zip(rewards).zip(&values).enumerate()
+                room.actions.iter().zip(rewards).zip(values).enumerate()
             {
                 let is_last = step_idx == last_i;
                 let (boundary, next_value) = if !is_last {
@@ -860,10 +902,8 @@ impl HotWeightWorkbench {
             room_spans.push((traj_idx, start..end));
         }
 
-        if all_transitions.is_empty() {
-            return Err(Error::request(
-                "rewards_by_room matched zero collected rooms",
-            ));
+        if !remaining_values.is_empty() {
+            return Err(Error::request("value prediction length mismatch"));
         }
 
         let mut full_batch =
@@ -879,15 +919,12 @@ impl HotWeightWorkbench {
 
         for (traj_idx, span) in room_spans {
             let room = &rollout.rooms[traj_idx];
-            windows.push((
-                room.vnext_context.clone(),
-                PpoTrainingWindow {
-                    sequence: room.sequence.clone(),
-                    batch: full_batch.window(span).map_err(Error::request)?,
-                    auxiliary: None,
-                    speech_targets: vec![None; room.sequence.ticks.len()],
-                },
-            ));
+            windows.push(PpoTrainingWindow {
+                sequence: room.sequence.clone(),
+                batch: full_batch.window(span).map_err(Error::request)?,
+                auxiliary: None,
+                speech_targets: vec![None; room.sequence.ticks.len()],
+            });
         }
 
         // Capture value checkpoint AFTER value_state is prepared if it wasn't initialized yet
@@ -899,20 +936,13 @@ impl HotWeightWorkbench {
                 .map_err(Error::request)?,
         };
 
-        // Ensure vNext context is active for the cohort (all rooms share policy's vnext_config/edges;
-        // initial KV scratchpad matches each room via base_cut!).
-        if let Some((vctx, _)) = windows.first() {
-            ppo.trainer
-                .set_vnext_context(Some(vctx.clone()))
-                .map_err(Error::request)?;
-        }
-        let eff_batch = args.effective_batch_size.max(1).min(windows.len());
-        let receipt = match train_recurrent_ppo_cohort_with_windows(
+        let receipt = match train_recurrent_ppo_batched(
             &mut ppo.trainer,
             &mut ppo.value_state,
-            windows.len(),
+            &windows,
             eff_batch,
-            |idx| Ok(&windows[idx].1),
+            &initial_kvs,
+            replay_width,
             ppo_cfg,
             rollout.policy_version,
         ) {
@@ -1012,6 +1042,7 @@ impl HotWeightWorkbench {
         let patch_res = session.commit_policy(next_policy)?;
 
         Ok(PpoUpdateResult {
+            batch_b: replay_width,
             revision: patch_res.revision,
             policy_version: DecimalU64(new_policy_version),
             completed_epochs: receipt.completed_epochs,

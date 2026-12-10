@@ -92,6 +92,16 @@ struct PackedLayout {
     kv_state: u32,
     kv_initial: u32,
     kv_gradients: u32,
+    batch_size: u32,
+    shared_weight_deltas: bool,
+    shared_weight_deltas_base: u32,
+    room_meta_base: u32,
+    state_room_stride: u32,
+    grad_room_stride: u32,
+    output_room_stride: u32,
+    training_room_stride: u32,
+    speech_deltas: u32,
+    total_active_rows: u32,
     state_words: u64,
     gradient_words: u64,
     output_words: u64,
@@ -99,10 +109,12 @@ struct PackedLayout {
 }
 
 impl PackedLayout {
+    #[cfg(test)]
     fn refresh_replay_parameters(&mut self, sequence: &TrainingSequence, microsteps: u8) {
         self.microsteps = u32::from(microsteps);
         self.burn_in_steps = sequence.burn_in_ticks as u32 * u32::from(microsteps);
         self.memory_gain = sequence.memory_candidate_gain;
+        self.total_active_rows = (sequence.ticks.len() - sequence.burn_in_ticks) as u32;
     }
 
     fn kv_enabled(self) -> bool {
@@ -115,6 +127,24 @@ type ReplayShape = (
     alife_core::DendriticBranchSet,
     Option<crate::VNextReplayContext>,
 );
+
+fn dendrites_equal(
+    previous: &alife_core::DendriticBranchSet,
+    next: &alife_core::DendriticBranchSet,
+) -> bool {
+    let (previous_branches, next_branches) = (previous.branches(), next.branches());
+    previous_branches.len() == next_branches.len()
+        && previous_branches.iter().zip(next_branches).all(|(a, b)| {
+            a.target == b.target
+                && a.threshold.to_bits() == b.threshold.to_bits()
+                && a.output_gain.to_bits() == b.output_gain.to_bits()
+                && a.inputs.len() == b.inputs.len()
+                && a.inputs
+                    .iter()
+                    .zip(&b.inputs)
+                    .all(|(a, b)| a.source == b.source && a.weight.to_bits() == b.weight.to_bits())
+        })
+}
 
 fn vnext_contexts_shape_equal(
     previous: &Option<crate::VNextReplayContext>,
@@ -134,21 +164,26 @@ fn vnext_contexts_shape_equal(
     }
 }
 
+#[cfg(test)]
 fn replay_shapes_equal(previous: &ReplayShape, next: &ReplayShape) -> bool {
-    let (previous_branches, next_branches) = (previous.1.branches(), next.1.branches());
     previous.0 == next.0
-        && previous_branches.len() == next_branches.len()
-        && previous_branches.iter().zip(next_branches).all(|(a, b)| {
-            a.target == b.target
-                && a.threshold.to_bits() == b.threshold.to_bits()
-                && a.output_gain.to_bits() == b.output_gain.to_bits()
-                && a.inputs.len() == b.inputs.len()
-                && a.inputs
-                    .iter()
-                    .zip(&b.inputs)
-                    .all(|(a, b)| a.source == b.source && a.weight.to_bits() == b.weight.to_bits())
-        })
+        && dendrites_equal(&previous.1, &next.1)
         && vnext_contexts_shape_equal(&previous.2, &next.2)
+}
+
+fn sequence_has_constant_weight_deltas(sequence: &TrainingSequence) -> bool {
+    let Some(first) = sequence.ticks.first() else {
+        return true;
+    };
+    let expected = &first.effective_weight_offsets;
+    sequence.ticks[1..].iter().all(|tick| {
+        tick.effective_weight_offsets.len() == expected.len()
+            && tick
+                .effective_weight_offsets
+                .iter()
+                .zip(expected)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+    })
 }
 
 #[derive(Clone)]
@@ -202,6 +237,8 @@ pub struct FoundationTrainer {
     optimizer_step: u32,
     gpu: TrainerGpuState,
     replay_shape: Option<ReplayShape>,
+    replay_room_ticks: Vec<u32>,
+    replay_room_burn_in_ticks: Vec<u32>,
     vnext_context: Option<crate::VNextReplayContext>,
     accumulated_gradients: wgpu::Buffer,
     accumulation: Option<(u32, u32)>,
@@ -266,6 +303,8 @@ impl FoundationTrainer {
             optimizer_step: 0,
             gpu,
             replay_shape: None,
+            replay_room_ticks: Vec::new(),
+            replay_room_burn_in_ticks: Vec::new(),
             vnext_context: None,
             accumulated_gradients,
             accumulation: None,
@@ -275,6 +314,45 @@ impl FoundationTrainer {
 
     pub const fn phenotype(&self) -> &BrainPhenotype {
         &self.phenotype
+    }
+
+    /// Pick a replay width that fits the device's storage bindings.
+    pub fn replay_batch_size(
+        &self,
+        sequences: &[&TrainingSequence],
+        limit: usize,
+    ) -> Result<usize, TrainingError> {
+        let max_ticks = sequences
+            .iter()
+            .map(|sequence| sequence.ticks.len())
+            .max()
+            .ok_or(ScaffoldContractError::InvalidDecisionEvidence)?;
+        let shared_offsets = sequences
+            .iter()
+            .all(|seq| sequence_has_constant_weight_deltas(seq));
+        let (device, _) = self.session.backend().offline_training_device_queue()?;
+        let limits = device.limits();
+        let max_binding = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size);
+        let context = self
+            .vnext_context
+            .as_ref()
+            .filter(|ctx| ctx.has_active_features());
+        let limit = limit.min(sequences.len()).clamp(1, 8);
+        Ok((1..=limit)
+            .rev()
+            .find(|&width| {
+                estimate_replay_batch_bytes(
+                    &self.phenotype,
+                    width,
+                    max_ticks,
+                    shared_offsets,
+                    context,
+                )
+                .is_ok_and(|(binding, total)| binding <= max_binding && total <= 512 * 1024 * 1024)
+            })
+            .unwrap_or(1))
     }
 
     pub fn set_vnext_context(
@@ -302,14 +380,6 @@ impl FoundationTrainer {
         let offset = u64::from(self.gpu.layout.kv_state)
             + u64::from(self.gpu.layout.ticks) * alife_core::VNEXT_KV_LEN as u64;
         self.read_float_buffer(&self.gpu.state, offset * 4, alife_core::VNEXT_KV_LEN)
-    }
-
-    fn effective_microsteps(&self) -> u8 {
-        self.vnext_context
-            .as_ref()
-            .map_or(self.phenotype.microstep_count(), |ctx| {
-                ctx.effective_microsteps(&self.phenotype)
-            })
     }
 
     pub const fn source_foundation(&self) -> &FoundationWeightAsset {
@@ -456,85 +526,147 @@ impl FoundationTrainer {
         self.phenotype = next_phenotype;
         self.source_foundation = next_asset;
         self.replay_shape = None;
+        self.replay_room_ticks.clear();
+        self.replay_room_burn_in_ticks.clear();
         Ok(())
     }
 
     /// Replaces only replay scratch storage; genetic weights and both AdamW
     /// moments remain on GPU. Existing objective bindings must be recreated.
     pub fn prepare_replay(&mut self, sequence: &TrainingSequence) -> Result<(), TrainingError> {
-        if sequence
-            .ticks
-            .iter()
-            .flat_map(|t| &t.candidates)
-            .any(|c| c.memory_readout.is_some())
-        {
+        self.prepare_replay_batch_with_vnext_kvs(&[sequence], None)
+    }
+
+    /// Prepares a Batched-B replay with optional per-room initial KV scratchpads.
+    pub(crate) fn prepare_replay_batch_with_vnext_kvs(
+        &mut self,
+        sequences: &[&TrainingSequence],
+        initial_kvs: Option<&[&[f32]]>,
+    ) -> Result<(), TrainingError> {
+        if sequences.is_empty() || sequences.len() > 64 {
             return Err(ScaffoldContractError::InvalidDecisionEvidence.into());
         }
-        sequence.validate_for_vnext(&self.phenotype, self.vnext_context.as_ref())?;
+        if let Some(kvs) = initial_kvs {
+            if kvs.len() != sequences.len() {
+                return Err(ScaffoldContractError::InvalidDecisionEvidence.into());
+            }
+            for kv in kvs {
+                if !kv.is_empty()
+                    && (kv.len() != alife_core::VNEXT_KV_LEN || kv.iter().any(|v| !v.is_finite()))
+                {
+                    return Err(ScaffoldContractError::InvalidSparseProjectionSchema.into());
+                }
+            }
+        }
+        let first = sequences[0];
+        for seq in sequences {
+            if seq
+                .ticks
+                .iter()
+                .flat_map(|t| &t.candidates)
+                .any(|c| c.memory_readout.is_some())
+            {
+                return Err(ScaffoldContractError::InvalidDecisionEvidence.into());
+            }
+            seq.validate_for_vnext(&self.phenotype, self.vnext_context.as_ref())?;
+            if !dendrites_equal(&first.initial.dendrites, &seq.initial.dendrites)
+                || first.memory_candidate_gain.to_bits() != seq.memory_candidate_gain.to_bits()
+            {
+                return Err(ScaffoldContractError::PhenotypeCompile.into());
+            }
+        }
         self.replay_speech_active = false;
         let active_vnext = self
             .vnext_context
             .as_ref()
             .filter(|ctx| ctx.has_active_features())
             .cloned();
+        let max_ticks = sequences.iter().map(|s| s.ticks.len()).max().unwrap_or(0);
+        let shared_weight_deltas = sequences
+            .iter()
+            .all(|s| sequence_has_constant_weight_deltas(s));
         let shape = (
-            sequence.ticks.len(),
-            sequence.initial.dendrites.clone(),
+            max_ticks,
+            first.initial.dendrites.clone(),
             active_vnext.clone(),
         );
-        let eff_microsteps = self.effective_microsteps();
-        if self
-            .replay_shape
-            .as_ref()
-            .is_some_and(|previous| replay_shapes_equal(previous, &shape))
-        {
-            self.gpu
-                .layout
-                .refresh_replay_parameters(sequence, eff_microsteps);
-            let words = pack_replay_sequence_with_vnext(
-                sequence,
-                self.gpu.layout,
-                self.phenotype.neuron_count(),
-                active_vnext.as_ref(),
-            );
-            let headers = build_step_headers_with_vnext(
+        let room_ticks: Vec<u32> = sequences.iter().map(|s| s.ticks.len() as u32).collect();
+        let room_burn_in_ticks: Vec<u32> =
+            sequences.iter().map(|s| s.burn_in_ticks as u32).collect();
+
+        let next_step = self
+            .optimizer_step
+            .checked_add(1)
+            .ok_or(ScaffoldContractError::PhenotypeCompile)?;
+        let can_reuse_meta = self.gpu.layout.replay
+            && self.replay_shape.as_ref().is_some_and(|previous| {
+                dendrites_equal(&previous.1, &shape.1)
+                    && vnext_contexts_shape_equal(&previous.2, &shape.2)
+            });
+
+        if can_reuse_meta {
+            let (_, next_layout) = pack_metadata_and_layout_batch_with_vnext(
                 &self.phenotype,
-                self.gpu.layout,
-                self.config,
-                self.optimizer_step
-                    .checked_add(1)
-                    .ok_or(ScaffoldContractError::PhenotypeCompile)?,
+                Some(sequences),
                 active_vnext.as_ref(),
+                shared_weight_deltas,
             )?;
-            let (_, queue) = self.session.backend().offline_training_device_queue()?;
-            queue.write_buffer(&self.gpu.training, 0, bytemuck::cast_slice(&words));
-            queue.write_buffer(&self.gpu.step_headers, 0, bytemuck::cast_slice(&headers));
-            return Ok(());
+            let total_steps = u64::from(next_layout.ticks) * u64::from(next_layout.microsteps);
+            let fits_existing = self.gpu.state.size() >= next_layout.state_words * 4
+                && self.gpu.gradients.size() >= next_layout.gradient_words * 4
+                && self.gpu.outputs.size() >= next_layout.output_words * 4
+                && self.gpu.training.size() >= next_layout.training_words * 4
+                && self.gpu.step_headers.size() >= total_steps * HEADER_BYTES;
+            if fits_existing {
+                self.gpu.layout = next_layout;
+                let words = pack_replay_batch_with_vnext(
+                    sequences,
+                    self.gpu.layout,
+                    self.phenotype.neuron_count(),
+                    active_vnext.as_ref(),
+                    initial_kvs,
+                );
+                let headers = build_step_headers_with_vnext(
+                    &self.phenotype,
+                    self.gpu.layout,
+                    self.config,
+                    next_step,
+                    active_vnext.as_ref(),
+                )?;
+                let (_, queue) = self.session.backend().offline_training_device_queue()?;
+                queue.write_buffer(&self.gpu.training, 0, bytemuck::cast_slice(&words));
+                queue.write_buffer(&self.gpu.step_headers, 0, bytemuck::cast_slice(&headers));
+                self.replay_shape = Some(shape);
+                self.replay_room_ticks = room_ticks;
+                self.replay_room_burn_in_ticks = room_burn_in_ticks;
+                return Ok(());
+            }
         }
+
         let (device, queue) = self.session.backend().offline_training_device_queue()?;
         let zeros = vec![0.0; self.phenotype.synapses().len()];
-        let next = TrainerGpuState::new_for_replay_with_vnext(
+        let next = TrainerGpuState::new_for_replay_batch_with_vnext(
             device,
             &self.phenotype,
             &zeros,
             &self.stage_mask,
-            Some(sequence),
+            Some(sequences),
             Some(&self.gpu.pipelines),
             active_vnext.as_ref(),
+            shared_weight_deltas,
         )?;
-        let words = pack_replay_sequence_with_vnext(
-            sequence,
+        let words = pack_replay_batch_with_vnext(
+            sequences,
             next.layout,
             self.phenotype.neuron_count(),
             active_vnext.as_ref(),
+            initial_kvs,
         );
         let headers = build_step_headers_with_vnext(
             &self.phenotype,
             next.layout,
             self.config,
-            self.optimizer_step
-                .checked_add(1)
-                .ok_or(ScaffoldContractError::PhenotypeCompile)?,
+            next_step,
             active_vnext.as_ref(),
         )?;
         queue.write_buffer(&next.training, 0, bytemuck::cast_slice(&words));
@@ -559,6 +691,8 @@ impl FoundationTrainer {
         queue.submit(Some(encoder.finish()));
         self.gpu = next;
         self.replay_shape = Some(shape);
+        self.replay_room_ticks = room_ticks;
+        self.replay_room_burn_in_ticks = room_burn_in_ticks;
         Ok(())
     }
 
@@ -570,7 +704,10 @@ impl FoundationTrainer {
         &mut self,
         targets: &[Option<crate::ReplaySpeechTarget>],
     ) -> Result<(), TrainingError> {
-        if !self.gpu.layout.replay || targets.len() != self.gpu.layout.ticks as usize {
+        if !self.gpu.layout.replay
+            || self.gpu.layout.batch_size != 1
+            || targets.len() != self.gpu.layout.ticks as usize
+        {
             return Err(ScaffoldContractError::InvalidDecisionEvidence.into());
         }
         let mut words = vec![0_u32; targets.len() * 384];
@@ -725,8 +862,32 @@ impl FoundationTrainer {
     /// Offsets for the objective exclude burn-in samples; features are detached
     /// final activations, while candidate adjoints enter the recurrent backbone.
     pub fn replay_rows(&self) -> Result<Vec<crate::PpoReplayRow>, TrainingError> {
-        let mut rows = self.replay_all_rows()?;
-        rows.drain(..(self.gpu.layout.burn_in_steps / self.gpu.layout.microsteps) as usize);
+        if !self.gpu.layout.replay || self.replay_shape.is_none() {
+            return Err(ScaffoldContractError::PhenotypeCompile.into());
+        }
+        let steps = self.gpu.layout.microsteps;
+        let neurons = self.phenotype.neuron_count();
+        let mut rows = Vec::with_capacity(self.gpu.layout.total_active_rows as usize);
+        for (b, (&ticks_b, &burn_in_b)) in self
+            .replay_room_ticks
+            .iter()
+            .zip(&self.replay_room_burn_in_ticks)
+            .enumerate()
+        {
+            let b = b as u32;
+            let o_off = b * self.gpu.layout.output_room_stride;
+            let s_off = b * self.gpu.layout.state_room_stride;
+            for tick in burn_in_b..ticks_b {
+                rows.push(crate::PpoReplayRow {
+                    logits_word_offset: o_off
+                        + self.gpu.layout.candidate_logits
+                        + tick * self.gpu.layout.candidate_capacity,
+                    features_word_offset: s_off
+                        + self.gpu.layout.activations
+                        + (tick + 1) * steps * neurons,
+                });
+            }
+        }
         Ok(rows)
     }
 
@@ -737,14 +898,25 @@ impl FoundationTrainer {
             return Err(ScaffoldContractError::PhenotypeCompile.into());
         }
         let steps = self.gpu.layout.microsteps;
-        Ok((0..self.gpu.layout.ticks)
-            .map(|tick| crate::PpoReplayRow {
-                logits_word_offset: self.gpu.layout.candidate_logits
-                    + tick * self.gpu.layout.candidate_capacity,
-                features_word_offset: self.gpu.layout.activations
-                    + (tick + 1) * steps * self.phenotype.neuron_count(),
-            })
-            .collect())
+        let neurons = self.phenotype.neuron_count();
+        let total_ticks: usize = self.replay_room_ticks.iter().map(|&t| t as usize).sum();
+        let mut rows = Vec::with_capacity(total_ticks);
+        for (b, &ticks_b) in self.replay_room_ticks.iter().enumerate() {
+            let b = b as u32;
+            let o_off = b * self.gpu.layout.output_room_stride;
+            let s_off = b * self.gpu.layout.state_room_stride;
+            for tick in 0..ticks_b {
+                rows.push(crate::PpoReplayRow {
+                    logits_word_offset: o_off
+                        + self.gpu.layout.candidate_logits
+                        + tick * self.gpu.layout.candidate_capacity,
+                    features_word_offset: s_off
+                        + self.gpu.layout.activations
+                        + (tick + 1) * steps * neurons,
+                });
+            }
+        }
+        Ok(rows)
     }
 
     pub fn encode_replay_forward(
@@ -754,14 +926,16 @@ impl FoundationTrainer {
         if !self.gpu.layout.replay || self.replay_shape.is_none() {
             return Err(ScaffoldContractError::PhenotypeCompile.into());
         }
-        encoder.clear_buffer(&self.gpu.state, 0, None);
-        encoder.clear_buffer(&self.gpu.outputs, 0, None);
+        let batch_size = self.gpu.layout.batch_size.max(1);
+        encoder.clear_buffer(&self.gpu.state, 0, Some(self.gpu.layout.state_words * 4));
+        encoder.clear_buffer(&self.gpu.outputs, 0, Some(self.gpu.layout.output_words * 4));
         let groups = self.phenotype.neuron_count().div_ceil(WORKGROUP_SIZE);
-        dispatch(
+        dispatch_3d(
             encoder,
             &self.gpu.pipelines.initialize,
             &self.gpu.bind_group,
             groups,
+            batch_size,
             1,
             "replay-initial-state",
         );
@@ -770,12 +944,13 @@ impl FoundationTrainer {
             self.gpu.layout.ticks * self.gpu.layout.microsteps,
             groups,
         );
-        dispatch(
+        dispatch_3d(
             encoder,
             &self.gpu.pipelines.candidate_forward,
             &self.gpu.bind_group,
             1,
             self.gpu.layout.ticks,
+            batch_size,
             "replay-all-candidate-logits",
         );
         Ok(())
@@ -788,8 +963,8 @@ impl FoundationTrainer {
         adjoint_offset: u64,
     ) -> Result<(), TrainingError> {
         let steps = self.gpu.layout.microsteps;
-        let burn_in = self.gpu.layout.burn_in_steps / steps;
-        let count = (self.gpu.layout.ticks - burn_in) * self.gpu.layout.candidate_capacity;
+        let batch_size = self.gpu.layout.batch_size.max(1);
+        let count = self.gpu.layout.total_active_rows * self.gpu.layout.candidate_capacity;
         if !adjoint_offset.is_multiple_of(4)
             || adjoint_offset
                 .checked_add(u64::from(count) * 4)
@@ -797,39 +972,46 @@ impl FoundationTrainer {
         {
             return Err(ScaffoldContractError::PhenotypeCompile.into());
         }
-        encoder.clear_buffer(&self.gpu.gradients, 0, None);
+        encoder.clear_buffer(
+            &self.gpu.gradients,
+            0,
+            Some(self.gpu.layout.gradient_words * 4),
+        );
         encoder.copy_buffer_to_buffer(
             adjoints,
             adjoint_offset,
             &self.gpu.gradients,
-            u64::from(self.gpu.layout.adjoints + burn_in * self.gpu.layout.candidate_capacity) * 4,
+            u64::from(self.gpu.layout.adjoints) * 4,
             u64::from(count) * 4,
         );
         let groups = self.phenotype.neuron_count().div_ceil(WORKGROUP_SIZE);
         let weight_groups = (self.phenotype.synapses().len() as u32).div_ceil(WORKGROUP_SIZE);
-        dispatch(
+        dispatch_3d(
             encoder,
             &self.gpu.pipelines.seed_candidate,
             &self.gpu.bind_group,
             groups,
             self.gpu.layout.ticks,
+            batch_size,
             "replay-seed-policy-adjoints",
         );
         if self.replay_speech_active {
-            dispatch(
+            dispatch_3d(
                 encoder,
                 &self.gpu.pipelines.speech_forward,
                 &self.gpu.bind_group,
                 self.gpu.layout.ticks,
                 1,
+                batch_size,
                 "replay-speech-forward",
             );
-            dispatch(
+            dispatch_3d(
                 encoder,
                 &self.gpu.pipelines.seed_speech,
                 &self.gpu.bind_group,
-                groups,
+                1,
                 self.gpu.layout.ticks,
+                batch_size,
                 "replay-speech-adjoints",
             );
         }
@@ -869,6 +1051,73 @@ impl FoundationTrainer {
             "replay-gradient-norm",
         );
         Ok(())
+    }
+
+    fn write_header0(
+        &self,
+        layout: PackedLayout,
+        optimizer_step: u32,
+    ) -> Result<(), TrainingError> {
+        let active_vnext = self
+            .vnext_context
+            .as_ref()
+            .filter(|ctx| ctx.has_active_features());
+        let header0 = build_single_step_header_with_vnext(
+            &self.phenotype,
+            layout,
+            self.config,
+            optimizer_step,
+            active_vnext,
+            0,
+        )?;
+        let (_, queue) = self.session.backend().offline_training_device_queue()?;
+        queue.write_buffer(&self.gpu.step_headers, 0, bytemuck::cast_slice(&header0));
+        Ok(())
+    }
+
+    fn submit_and_read_2_f32(
+        &self,
+        mut encoder: wgpu::CommandEncoder,
+        source_offset_bytes: u64,
+    ) -> Result<[f32; 2], TrainingError> {
+        encoder.copy_buffer_to_buffer(
+            &self.gpu.outputs,
+            source_offset_bytes,
+            &self.gpu.readback,
+            0,
+            8,
+        );
+        let command_buffer = encoder.finish();
+        let (device, queue) = self.session.backend().offline_training_device_queue()?;
+        let (sender, receiver) = mpsc::channel();
+        command_buffer.map_buffer_on_submit(
+            &self.gpu.readback,
+            wgpu::MapMode::Read,
+            0..8,
+            move |result| {
+                let _ = sender.send(result);
+            },
+        );
+        let submission = queue.submit(Some(command_buffer));
+        if device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: None,
+            })
+            .is_err()
+            || receiver.recv().ok().and_then(Result::ok).is_none()
+        {
+            return Err(TrainingError::GpuSubmission);
+        }
+        let mapped = self.gpu.readback.slice(..8).get_mapped_range();
+        let slice = bytemuck::cast_slice::<u8, f32>(&mapped);
+        let pair = [slice[0], slice[1]];
+        drop(mapped);
+        self.gpu.readback.unmap();
+        if !pair[0].is_finite() || !pair[1].is_finite() {
+            return Err(TrainingError::MalformedReadback);
+        }
+        Ok(pair)
     }
 
     /// GPU-only forward/backward probe for sampled finite differences. The
@@ -986,19 +1235,7 @@ impl FoundationTrainer {
             .optimizer_step
             .checked_add(1)
             .ok_or(ScaffoldContractError::PhenotypeCompile)?;
-        let active_vnext = self
-            .vnext_context
-            .as_ref()
-            .filter(|ctx| ctx.has_active_features());
-        let headers = build_step_headers_with_vnext(
-            &self.phenotype,
-            self.gpu.layout,
-            self.config,
-            next_step,
-            active_vnext,
-        )?;
-        let (device, queue) = self.session.backend().offline_training_device_queue()?;
-        queue.write_buffer(&self.gpu.step_headers, 0, bytemuck::cast_slice(&headers));
+        self.write_header0(self.gpu.layout, next_step)?;
         self.encode_replay_gradients(&mut encoder, adjoints, adjoint_offset)?;
         let weight_groups = (self.phenotype.synapses().len() as u32).div_ceil(WORKGROUP_SIZE);
         dispatch(
@@ -1017,18 +1254,8 @@ impl FoundationTrainer {
             1,
             "replay-adamw",
         );
-        let submission = queue.submit(Some(encoder.finish()));
-        device
-            .poll(wgpu::PollType::Wait {
-                submission_index: Some(submission),
-                timeout: None,
-            })
-            .map_err(|_| TrainingError::GpuSubmission)?;
-        let update = self.read_float_buffer(
-            &self.gpu.outputs,
-            u64::from(self.gpu.layout.metrics + 2) * 4,
-            2,
-        )?;
+        let update =
+            self.submit_and_read_2_f32(encoder, u64::from(self.gpu.layout.metrics + 2) * 4)?;
         if update[0] < 0.0 || update[1] != 1.0 {
             return Err(TrainingError::MalformedReadback);
         }
@@ -1075,6 +1302,76 @@ impl FoundationTrainer {
         self.accumulation = None;
     }
 
+    /// Encodes accumulation of already-computed `weight_gradients` into
+    /// `self.accumulated_gradients` inside a caller-owned command encoder.
+    fn encode_accumulate_computed_gradients(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        scale: f32,
+    ) -> Result<(), TrainingError> {
+        let (expected, count) = self
+            .accumulation
+            .ok_or(ScaffoldContractError::PhenotypeCompile)?;
+        if !self.gpu.layout.replay
+            || self.replay_shape.is_none()
+            || count >= expected
+            || !scale.is_finite()
+            || scale <= 0.0
+        {
+            return Err(ScaffoldContractError::PhenotypeCompile.into());
+        }
+        let mut layout = self.gpu.layout;
+        layout.gradient_scale = scale;
+        let next_step = self
+            .optimizer_step
+            .checked_add(1)
+            .ok_or(ScaffoldContractError::PhenotypeCompile)?;
+        self.write_header0(layout, next_step)?;
+        let bytes = self.phenotype.synapses().len() as u64 * 4;
+        encoder.copy_buffer_to_buffer(
+            &self.accumulated_gradients,
+            0,
+            &self.gpu.gradients,
+            u64::from(layout.accumulated_weights) * 4,
+            bytes,
+        );
+        dispatch(
+            encoder,
+            &self.gpu.pipelines.validate_accumulation,
+            &self.gpu.bind_group,
+            1,
+            1,
+            "validate-gradient-accumulation",
+        );
+        dispatch(
+            encoder,
+            &self.gpu.pipelines.accumulate,
+            &self.gpu.bind_group,
+            (self.phenotype.synapses().len() as u32).div_ceil(WORKGROUP_SIZE),
+            1,
+            "accumulate-sequence-gradient",
+        );
+        encoder.copy_buffer_to_buffer(
+            &self.gpu.gradients,
+            u64::from(layout.accumulated_weights) * 4,
+            &self.accumulated_gradients,
+            0,
+            bytes,
+        );
+        Ok(())
+    }
+
+    fn finish_accumulated_microbatch(&mut self, receipt: [f32; 2]) -> Result<u32, TrainingError> {
+        let (expected, count) = self
+            .accumulation
+            .ok_or(ScaffoldContractError::PhenotypeCompile)?;
+        if count >= expected || !receipt[0].is_finite() || receipt[0] < 0.0 || receipt[1] != 1.0 {
+            return Err(TrainingError::MalformedReadback);
+        }
+        self.accumulation = Some((expected, count + 1));
+        Ok(count + 1)
+    }
+
     /// Adds a GPU-computed sequence gradient with the caller's explicit batch
     /// normalization. Scratch reallocations preserve this persistent buffer.
     pub fn accumulate_replay_gradients(
@@ -1095,63 +1392,11 @@ impl FoundationTrainer {
         {
             return Err(ScaffoldContractError::PhenotypeCompile.into());
         }
-        let mut layout = self.gpu.layout;
-        layout.gradient_scale = scale;
-        let active_vnext = self
-            .vnext_context
-            .as_ref()
-            .filter(|ctx| ctx.has_active_features());
-        let headers = build_step_headers_with_vnext(
-            &self.phenotype,
-            layout,
-            self.config,
-            self.optimizer_step
-                .checked_add(1)
-                .ok_or(ScaffoldContractError::PhenotypeCompile)?,
-            active_vnext,
-        )?;
-        let (_, queue) = self.session.backend().offline_training_device_queue()?;
-        queue.write_buffer(&self.gpu.step_headers, 0, bytemuck::cast_slice(&headers));
         self.encode_replay_gradients(&mut encoder, adjoints, adjoint_offset)?;
-        let bytes = self.phenotype.synapses().len() as u64 * 4;
-        encoder.copy_buffer_to_buffer(
-            &self.accumulated_gradients,
-            0,
-            &self.gpu.gradients,
-            u64::from(layout.accumulated_weights) * 4,
-            bytes,
-        );
-        dispatch(
-            &mut encoder,
-            &self.gpu.pipelines.validate_accumulation,
-            &self.gpu.bind_group,
-            1,
-            1,
-            "validate-gradient-accumulation",
-        );
-        dispatch(
-            &mut encoder,
-            &self.gpu.pipelines.accumulate,
-            &self.gpu.bind_group,
-            (self.phenotype.synapses().len() as u32).div_ceil(WORKGROUP_SIZE),
-            1,
-            "accumulate-sequence-gradient",
-        );
-        encoder.copy_buffer_to_buffer(
-            &self.gpu.gradients,
-            u64::from(layout.accumulated_weights) * 4,
-            &self.accumulated_gradients,
-            0,
-            bytes,
-        );
-        queue.submit(Some(encoder.finish()));
+        self.encode_accumulate_computed_gradients(&mut encoder, scale)?;
         let receipt =
-            self.read_float_buffer(&self.gpu.outputs, u64::from(layout.metrics + 2) * 4, 2)?;
-        if receipt[0] < 0.0 || receipt[1] != 1.0 {
-            return Err(TrainingError::MalformedReadback);
-        }
-        self.accumulation = Some((expected, count + 1));
-        Ok(count + 1)
+            self.submit_and_read_2_f32(encoder, u64::from(self.gpu.layout.metrics + 2) * 4)?;
+        self.finish_accumulated_microbatch(receipt)
     }
 
     /// Applies the whole effective batch once. The optional caller work in the
@@ -1170,19 +1415,7 @@ impl FoundationTrainer {
             .optimizer_step
             .checked_add(1)
             .ok_or(ScaffoldContractError::PhenotypeCompile)?;
-        let active_vnext = self
-            .vnext_context
-            .as_ref()
-            .filter(|ctx| ctx.has_active_features());
-        let headers = build_step_headers_with_vnext(
-            &self.phenotype,
-            self.gpu.layout,
-            self.config,
-            next,
-            active_vnext,
-        )?;
-        let (_, queue) = self.session.backend().offline_training_device_queue()?;
-        queue.write_buffer(&self.gpu.step_headers, 0, bytemuck::cast_slice(&headers));
+        self.write_header0(self.gpu.layout, next)?;
         encoder.copy_buffer_to_buffer(
             &self.accumulated_gradients,
             0,
@@ -1214,12 +1447,8 @@ impl FoundationTrainer {
             1,
             "batch-adamw",
         );
-        queue.submit(Some(encoder.finish()));
-        let receipt = self.read_float_buffer(
-            &self.gpu.outputs,
-            u64::from(self.gpu.layout.metrics + 2) * 4,
-            2,
-        )?;
+        let receipt =
+            self.submit_and_read_2_f32(encoder, u64::from(self.gpu.layout.metrics + 2) * 4)?;
         if receipt[0] < 0.0 || receipt[1] != 1.0 {
             return Err(TrainingError::MalformedReadback);
         }
@@ -1884,16 +2113,17 @@ impl TrainerGpuState {
         });
         let kv_enabled = self.layout.kv_enabled();
         let steps_per_tick = self.layout.microsteps.max(1);
+        let batch_size = self.layout.batch_size.max(1);
         for step in 0..total_steps {
             pass.set_pipeline(&self.pipelines.forward);
             pass.set_bind_group(0, &self.bind_group, &[step * HEADER_BYTES as u32]);
-            pass.dispatch_workgroups(neuron_groups.max(1), 1, 1);
+            pass.dispatch_workgroups(neuron_groups.max(1), batch_size, 1);
             if kv_enabled && (step % steps_per_tick) + 1 == steps_per_tick {
                 pass.set_pipeline(&self.pipelines.forward_kv);
                 pass.set_bind_group(0, &self.bind_group, &[step * HEADER_BYTES as u32]);
                 pass.dispatch_workgroups(
                     (alife_core::VNEXT_KV_LEN as u32).div_ceil(WORKGROUP_SIZE),
-                    1,
+                    batch_size,
                     1,
                 );
             }
@@ -1915,23 +2145,24 @@ impl TrainerGpuState {
         });
         let kv_enabled = self.layout.kv_enabled();
         let steps_per_tick = self.layout.microsteps.max(1);
+        let batch_size = self.layout.batch_size.max(1);
         for step in (self.layout.burn_in_steps..total_steps).rev() {
             let local_step = step % steps_per_tick;
             let tick = step / steps_per_tick;
             pass.set_bind_group(0, &self.bind_group, &[step * HEADER_BYTES as u32]);
             if kv_enabled && local_step + 1 == steps_per_tick && tick + 1 < self.layout.ticks {
                 pass.set_pipeline(&self.pipelines.backward_kv_tick);
-                pass.dispatch_workgroups(1, 1, 1);
+                pass.dispatch_workgroups(1, batch_size, 1);
             }
             pass.set_pipeline(&self.pipelines.backward_local);
-            pass.dispatch_workgroups(neuron_groups.max(1), 1, 1);
+            pass.dispatch_workgroups(neuron_groups.max(1), batch_size, 1);
             pass.set_pipeline(&self.pipelines.backward_sources);
-            pass.dispatch_workgroups(neuron_groups.max(1), 1, 1);
+            pass.dispatch_workgroups(neuron_groups.max(1), batch_size, 1);
             if kv_enabled {
                 pass.set_pipeline(&self.pipelines.backward_kv_reads);
                 pass.dispatch_workgroups(
                     (alife_core::VNEXT_KV_LEN as u32).div_ceil(WORKGROUP_SIZE),
-                    1,
+                    batch_size,
                     1,
                 );
             }
@@ -1946,7 +2177,16 @@ impl TrainerGpuState {
         initial_weights: &[f32],
         mask: &StageTrainableMask,
     ) -> Result<Self, TrainingError> {
-        Self::new_for_replay_with_vnext(device, phenotype, initial_weights, mask, None, None, None)
+        Self::new_for_replay_batch_with_vnext(
+            device,
+            phenotype,
+            initial_weights,
+            mask,
+            None,
+            None,
+            None,
+            false,
+        )
     }
 
     #[allow(dead_code)]
@@ -1958,27 +2198,37 @@ impl TrainerGpuState {
         replay: Option<&TrainingSequence>,
         cached_pipelines: Option<&TrainerPipelines>,
     ) -> Result<Self, TrainingError> {
-        Self::new_for_replay_with_vnext(
+        let shared = replay.is_some_and(sequence_has_constant_weight_deltas);
+        let seqs = replay.map(|s| [s]);
+        Self::new_for_replay_batch_with_vnext(
             device,
             phenotype,
             initial_weights,
             mask,
-            replay,
+            seqs.as_ref().map(|a| a.as_slice()),
             cached_pipelines,
             None,
+            shared,
         )
     }
 
-    fn new_for_replay_with_vnext(
+    #[allow(clippy::too_many_arguments)]
+    fn new_for_replay_batch_with_vnext(
         device: &wgpu::Device,
         phenotype: &BrainPhenotype,
         initial_weights: &[f32],
         mask: &StageTrainableMask,
-        replay: Option<&TrainingSequence>,
+        replay_batch: Option<&[&TrainingSequence]>,
         cached_pipelines: Option<&TrainerPipelines>,
         vnext: Option<&crate::VNextReplayContext>,
+        shared_weight_deltas: bool,
     ) -> Result<Self, TrainingError> {
-        let (meta, layout) = pack_metadata_and_layout_with_vnext(phenotype, replay, vnext)?;
+        let (meta, layout) = pack_metadata_and_layout_batch_with_vnext(
+            phenotype,
+            replay_batch,
+            vnext,
+            shared_weight_deltas,
+        )?;
         let limits = device.limits();
         for words in [
             layout.state_words,
@@ -2455,10 +2705,132 @@ fn pack_vnext_sparse_edges(
     Ok((target_offsets, incoming_base, source_offsets, outgoing_base))
 }
 
+fn estimate_replay_batch_bytes(
+    phenotype: &BrainPhenotype,
+    batch_size: usize,
+    max_ticks: usize,
+    shared_weight_deltas: bool,
+    vnext: Option<&crate::VNextReplayContext>,
+) -> Result<(u64, u64), TrainingError> {
+    let b = u64::try_from(batch_size).map_err(|_| ScaffoldContractError::PhenotypeCompile)?;
+    let ticks = u64::try_from(max_ticks).map_err(|_| ScaffoldContractError::PhenotypeCompile)?;
+    let neurons = u64::from(phenotype.neuron_count());
+    let synapses = phenotype.synapses().len() as u64;
+    let route_count = phenotype.projections().len() as u64;
+    let microsteps = vnext.map_or(u64::from(phenotype.microstep_count()), |ctx| {
+        u64::from(ctx.effective_microsteps(phenotype))
+    });
+    let kv_enabled = vnext.is_some_and(|ctx| {
+        (ctx.flags_u32() & alife_core::VNextNeuralConfig::FLAG_KV_SCRATCHPAD) != 0
+    });
+    let kv_len = alife_core::VNEXT_KV_LEN as u64;
+    let kv_words = if kv_enabled { (ticks + 1) * kv_len } else { 0 };
+    let candidate_capacity = alife_core::MAX_ACTION_CANDIDATES as u64;
+
+    let total_steps = ticks
+        .checked_mul(microsteps)
+        .ok_or(ScaffoldContractError::PhenotypeCompile)?;
+    let state_count = (total_steps + 1)
+        .checked_mul(neurons)
+        .ok_or(ScaffoldContractError::PhenotypeCompile)?;
+    let state_room_stride = as_u32(
+        state_count
+            .checked_mul(3)
+            .and_then(|v| v.checked_add(kv_words))
+            .ok_or(ScaffoldContractError::PhenotypeCompile)?,
+    )?;
+    let state_words = b
+        .checked_mul(u64::from(state_room_stride))
+        .ok_or(ScaffoldContractError::PhenotypeCompile)?;
+    as_u32(state_words)?;
+
+    let grad_room_stride = as_u32(
+        state_count
+            .checked_mul(2)
+            .and_then(|v| v.checked_add(total_steps * neurons))
+            .and_then(|v| v.checked_add(ticks * 192))
+            .and_then(|v| v.checked_add(kv_words))
+            .ok_or(ScaffoldContractError::PhenotypeCompile)?,
+    )?;
+    let grad_shared_base = b
+        .checked_mul(u64::from(grad_room_stride))
+        .ok_or(ScaffoldContractError::PhenotypeCompile)?;
+    let adjoints_words = b
+        .checked_mul(ticks)
+        .and_then(|v| v.checked_mul(candidate_capacity))
+        .ok_or(ScaffoldContractError::PhenotypeCompile)?;
+    let gradient_words = grad_shared_base
+        .checked_add(synapses * 2)
+        .and_then(|v| v.checked_add(adjoints_words))
+        .ok_or(ScaffoldContractError::PhenotypeCompile)?;
+    as_u32(gradient_words)?;
+
+    let output_room_stride = as_u32(
+        ticks
+            .checked_mul(candidate_capacity * 3 + 192)
+            .ok_or(ScaffoldContractError::PhenotypeCompile)?,
+    )?;
+    let output_words = b
+        .checked_mul(u64::from(output_room_stride))
+        .and_then(|v| v.checked_add(4))
+        .ok_or(ScaffoldContractError::PhenotypeCompile)?;
+    as_u32(output_words)?;
+
+    let context_tick_stride = 4
+        + route_count
+        + if shared_weight_deltas { 0 } else { synapses }
+        + (alife_core::MAX_STRUCTURAL_EDGES as u64) * 5;
+    let training_room_stride = as_u32(
+        ticks
+            .checked_mul(
+                neurons
+                    + candidate_capacity * CANDIDATE_RECORD_WORDS as u64
+                    + context_tick_stride
+                    + 384,
+            )
+            .and_then(|v| v.checked_add(neurons * 3))
+            .and_then(|v| v.checked_add(if kv_enabled { kv_len } else { 0 }))
+            .and_then(|v| v.checked_add(if shared_weight_deltas { synapses } else { 0 }))
+            .ok_or(ScaffoldContractError::PhenotypeCompile)?,
+    )?;
+    let training_words = b
+        .checked_mul(u64::from(training_room_stride))
+        .and_then(|v| v.checked_add(b * 3))
+        .ok_or(ScaffoldContractError::PhenotypeCompile)?;
+    as_u32(training_words)?;
+
+    let max_single_bytes = [state_words, gradient_words, output_words, training_words]
+        .into_iter()
+        .max()
+        .unwrap_or(0)
+        .checked_mul(4)
+        .ok_or(ScaffoldContractError::PhenotypeCompile)?;
+    let total_scratch_bytes = (state_words + gradient_words + output_words + training_words)
+        .checked_mul(4)
+        .ok_or(ScaffoldContractError::PhenotypeCompile)?;
+    Ok((max_single_bytes, total_scratch_bytes))
+}
+
 fn pack_metadata_and_layout_with_vnext(
     phenotype: &BrainPhenotype,
     replay: Option<&TrainingSequence>,
     vnext: Option<&crate::VNextReplayContext>,
+) -> Result<(Vec<u32>, PackedLayout), TrainingError> {
+    let shared = replay.is_some_and(sequence_has_constant_weight_deltas);
+    let seqs = replay.map(|s| [s]);
+    pack_metadata_and_layout_batch_with_vnext(
+        phenotype,
+        seqs.as_ref().map(|a| a.as_slice()),
+        vnext,
+        shared,
+    )
+}
+
+fn pack_metadata_and_layout_batch_with_vnext(
+    phenotype: &BrainPhenotype,
+    replay_batch: Option<&[&TrainingSequence]>,
+    vnext: Option<&crate::VNextReplayContext>,
+    shared_weight_deltas: bool,
 ) -> Result<(Vec<u32>, PackedLayout), TrainingError> {
     let neuron_count = phenotype.neuron_count() as usize;
     let synapse_count = phenotype.synapses().len();
@@ -2473,80 +2845,307 @@ fn pack_metadata_and_layout_with_vnext(
     let family_biases = cached.family_biases;
     let speech_offsets = cached.speech_offsets;
 
-    let ticks = replay.map_or(TRAINING_SEQUENCE_TICKS, |r| r.ticks.len()) as u64;
+    let is_replay = replay_batch.is_some();
+    let first_replay = replay_batch.and_then(|batch| batch.first().copied());
+    let batch_size = replay_batch.map_or(1_u64, |batch| batch.len() as u64);
+    let ticks = replay_batch.map_or(TRAINING_SEQUENCE_TICKS as u64, |batch| {
+        batch
+            .iter()
+            .map(|r| r.ticks.len() as u64)
+            .max()
+            .unwrap_or(0)
+    });
     let microsteps = vnext
-        .filter(|_| replay.is_some())
+        .filter(|_| is_replay)
         .map_or(u64::from(phenotype.microstep_count()), |ctx| {
             u64::from(ctx.effective_microsteps(phenotype))
         });
     let vnext_flags = vnext
-        .filter(|_| replay.is_some())
+        .filter(|_| is_replay)
         .map_or(0_u32, |ctx| ctx.flags_u32());
     let kv_enabled = (vnext_flags & alife_core::VNextNeuralConfig::FLAG_KV_SCRATCHPAD) != 0;
     let kv_len = alife_core::VNEXT_KV_LEN as u64;
+    let kv_words = if kv_enabled { (ticks + 1) * kv_len } else { 0 };
 
-    let candidate_capacity = if replay.is_some() {
+    let candidate_capacity = if is_replay {
         alife_core::MAX_ACTION_CANDIDATES as u64
     } else {
         1
     };
     let neurons = neuron_count as u64;
-    let total_steps = ticks * microsteps;
+    let total_steps = ticks
+        .checked_mul(microsteps)
+        .ok_or(ScaffoldContractError::PhenotypeCompile)?;
     let state_count = (total_steps + 1)
         .checked_mul(neurons)
         .ok_or(ScaffoldContractError::PhenotypeCompile)?;
-    let inputs = 0;
-    let targets = as_u32(ticks * neurons)?;
-    let target_weights = as_u32(ticks * neurons * 2)?;
-    let candidate_records = as_u32(ticks * neurons * 3)?;
-    let base_training_words = ticks
-        .checked_mul(neurons * 3 + CANDIDATE_RECORD_WORDS as u64 * candidate_capacity)
-        .ok_or(ScaffoldContractError::PhenotypeCompile)?;
+    let route_count = as_u32(phenotype.projections().len())?;
+
     let activations = 0;
     let metabolic = as_u32(state_count)?;
     let activity_ema = as_u32(state_count * 2)?;
     let kv_state = as_u32(state_count * 3)?;
-    let state_words = state_count * 3 + if kv_enabled { (ticks + 1) * kv_len } else { 0 };
-    let activation_gradients = 0;
-    let metabolic_gradients = as_u32(state_count)?;
-    let deltas = as_u32(state_count * 2)?;
-    let weight_gradients = as_u32(state_count * 2 + total_steps * neurons)?;
-    let base_gradient_words = state_count
-        .checked_mul(2)
-        .and_then(|value| value.checked_add(total_steps * neurons))
-        .and_then(|value| value.checked_add(synapse_count as u64))
-        .ok_or(ScaffoldContractError::PhenotypeCompile)?;
-    let adjoints = as_u32(base_gradient_words)?;
-    let accumulated_weights = as_u32(base_gradient_words + ticks * candidate_capacity)?;
-    let base_grad_tail = u64::from(accumulated_weights) + synapse_count as u64 + ticks * 192;
-    let kv_gradients = as_u32(base_grad_tail)?;
-    let gradient_words = base_grad_tail + if kv_enabled { (ticks + 1) * kv_len } else { 0 };
-    let candidate_logits = 0;
-    let speech_logits = as_u32(ticks * candidate_capacity)?;
-    let metrics =
-        as_u32(ticks * candidate_capacity + ticks * if replay.is_some() { 192 } else { 1 })?;
-    let memory_raw = metrics + 4;
-    let cognitive_raw = memory_raw + as_u32(ticks * candidate_capacity)?;
-    let output_words = u64::from(cognitive_raw) + ticks * candidate_capacity;
-    let context = as_u32(base_training_words)?;
-    let route_count = as_u32(phenotype.projections().len())?;
-    let initial = as_u32(
-        base_training_words
-            + ticks
-                * (4 + u64::from(route_count)
-                    + synapse_count as u64
-                    + (alife_core::MAX_STRUCTURAL_EDGES as u64) * 5),
-    )?;
-    let replay_speech_targets = as_u32(u64::from(initial) + neurons * 3)?;
-    let kv_initial = as_u32(u64::from(replay_speech_targets) + ticks * 384)?;
-    let training_words = u64::from(kv_initial) + if kv_enabled { kv_len } else { 0 };
+
+    let (
+        inputs,
+        targets,
+        target_weights,
+        candidate_records,
+        context,
+        initial,
+        replay_speech_targets,
+        kv_initial,
+        shared_weight_deltas_base,
+        room_meta_base,
+        training_room_stride,
+        training_words,
+        state_room_stride,
+        state_words,
+        activation_gradients,
+        metabolic_gradients,
+        deltas,
+        speech_deltas,
+        kv_gradients,
+        grad_room_stride,
+        weight_gradients,
+        adjoints,
+        accumulated_weights,
+        gradient_words,
+        candidate_logits,
+        speech_logits,
+        metrics,
+        memory_raw,
+        cognitive_raw,
+        output_room_stride,
+        output_words,
+        total_active_rows,
+        burn_in_steps,
+    ) = if let Some(sequences) = replay_batch {
+        let state_room_stride = as_u32(
+            state_count
+                .checked_mul(3)
+                .and_then(|v| v.checked_add(kv_words))
+                .ok_or(ScaffoldContractError::PhenotypeCompile)?,
+        )?;
+        let state_words = batch_size
+            .checked_mul(u64::from(state_room_stride))
+            .ok_or(ScaffoldContractError::PhenotypeCompile)?;
+        as_u32(state_words)?;
+
+        let activation_gradients = 0_u32;
+        let metabolic_gradients = as_u32(state_count)?;
+        let deltas = as_u32(state_count * 2)?;
+        let speech_deltas = as_u32(
+            state_count
+                .checked_mul(2)
+                .and_then(|v| v.checked_add(total_steps * neurons))
+                .ok_or(ScaffoldContractError::PhenotypeCompile)?,
+        )?;
+        let kv_gradients = as_u32(u64::from(speech_deltas) + ticks * 192)?;
+        let grad_room_stride = as_u32(u64::from(kv_gradients) + kv_words)?;
+        let grad_shared_base = batch_size
+            .checked_mul(u64::from(grad_room_stride))
+            .ok_or(ScaffoldContractError::PhenotypeCompile)?;
+        let weight_gradients = as_u32(grad_shared_base)?;
+        let adjoints = as_u32(grad_shared_base + synapse_count as u64)?;
+        let adjoints_words = batch_size
+            .checked_mul(ticks)
+            .and_then(|v| v.checked_mul(candidate_capacity))
+            .ok_or(ScaffoldContractError::PhenotypeCompile)?;
+        let accumulated_weights = as_u32(u64::from(adjoints) + adjoints_words)?;
+        let gradient_words = u64::from(accumulated_weights) + synapse_count as u64;
+        as_u32(gradient_words)?;
+
+        let candidate_logits = 0_u32;
+        let speech_logits = as_u32(ticks * candidate_capacity)?;
+        let memory_raw = as_u32(u64::from(speech_logits) + ticks * 192)?;
+        let cognitive_raw = as_u32(u64::from(memory_raw) + ticks * candidate_capacity)?;
+        let output_room_stride = as_u32(u64::from(cognitive_raw) + ticks * candidate_capacity)?;
+        let metrics = as_u32(
+            batch_size
+                .checked_mul(u64::from(output_room_stride))
+                .ok_or(ScaffoldContractError::PhenotypeCompile)?,
+        )?;
+        let output_words = u64::from(metrics) + 4;
+
+        let inputs = 0_u32;
+        let targets = 0_u32;
+        let target_weights = 0_u32;
+        let candidate_records = as_u32(ticks * neurons)?;
+        let context = as_u32(
+            u64::from(candidate_records)
+                + ticks * CANDIDATE_RECORD_WORDS as u64 * candidate_capacity,
+        )?;
+        let context_tick_stride = 4
+            + u64::from(route_count)
+            + if shared_weight_deltas {
+                0
+            } else {
+                synapse_count as u64
+            }
+            + (alife_core::MAX_STRUCTURAL_EDGES as u64) * 5;
+        let initial = as_u32(
+            u64::from(context)
+                .checked_add(
+                    ticks
+                        .checked_mul(context_tick_stride)
+                        .ok_or(ScaffoldContractError::PhenotypeCompile)?,
+                )
+                .ok_or(ScaffoldContractError::PhenotypeCompile)?,
+        )?;
+        let replay_speech_targets = as_u32(u64::from(initial) + neurons * 3)?;
+        let kv_initial = as_u32(u64::from(replay_speech_targets) + ticks * 384)?;
+        let shared_weight_deltas_base =
+            as_u32(u64::from(kv_initial) + if kv_enabled { kv_len } else { 0 })?;
+        let training_room_stride = as_u32(
+            u64::from(shared_weight_deltas_base)
+                + if shared_weight_deltas {
+                    synapse_count as u64
+                } else {
+                    0
+                },
+        )?;
+        let room_meta_base = as_u32(
+            batch_size
+                .checked_mul(u64::from(training_room_stride))
+                .ok_or(ScaffoldContractError::PhenotypeCompile)?,
+        )?;
+        let training_words = u64::from(room_meta_base) + batch_size * 3;
+        as_u32(training_words)?;
+
+        let total_active_rows = as_u32(
+            sequences
+                .iter()
+                .map(|s| s.ticks.len().saturating_sub(s.burn_in_ticks))
+                .sum::<usize>(),
+        )?;
+        let burn_in_steps = sequences
+            .iter()
+            .map(|s| s.burn_in_ticks as u32 * microsteps as u32)
+            .min()
+            .unwrap_or(0);
+
+        (
+            inputs,
+            targets,
+            target_weights,
+            candidate_records,
+            context,
+            initial,
+            replay_speech_targets,
+            kv_initial,
+            shared_weight_deltas_base,
+            room_meta_base,
+            training_room_stride,
+            training_words,
+            state_room_stride,
+            state_words,
+            activation_gradients,
+            metabolic_gradients,
+            deltas,
+            speech_deltas,
+            kv_gradients,
+            grad_room_stride,
+            weight_gradients,
+            adjoints,
+            accumulated_weights,
+            gradient_words,
+            candidate_logits,
+            speech_logits,
+            metrics,
+            memory_raw,
+            cognitive_raw,
+            output_room_stride,
+            output_words,
+            total_active_rows,
+            burn_in_steps,
+        )
+    } else {
+        // Legacy non-replay (TrainingSequence32) layout preserved verbatim.
+        let inputs = 0_u32;
+        let targets = as_u32(ticks * neurons)?;
+        let target_weights = as_u32(ticks * neurons * 2)?;
+        let candidate_records = as_u32(ticks * neurons * 3)?;
+        let base_training_words = ticks
+            .checked_mul(neurons * 3 + CANDIDATE_RECORD_WORDS as u64 * candidate_capacity)
+            .ok_or(ScaffoldContractError::PhenotypeCompile)?;
+        let state_words = state_count * 3;
+        let activation_gradients = 0_u32;
+        let metabolic_gradients = as_u32(state_count)?;
+        let deltas = as_u32(state_count * 2)?;
+        let weight_gradients = as_u32(state_count * 2 + total_steps * neurons)?;
+        let base_gradient_words = state_count
+            .checked_mul(2)
+            .and_then(|value| value.checked_add(total_steps * neurons))
+            .and_then(|value| value.checked_add(synapse_count as u64))
+            .ok_or(ScaffoldContractError::PhenotypeCompile)?;
+        let adjoints = as_u32(base_gradient_words)?;
+        let accumulated_weights = as_u32(base_gradient_words + ticks * candidate_capacity)?;
+        let speech_deltas = as_u32(u64::from(accumulated_weights) + synapse_count as u64)?;
+        let base_grad_tail = u64::from(speech_deltas) + ticks * 192;
+        let kv_gradients = as_u32(base_grad_tail)?;
+        let gradient_words = base_grad_tail;
+        let candidate_logits = 0_u32;
+        let speech_logits = as_u32(ticks * candidate_capacity)?;
+        let metrics = as_u32(ticks * candidate_capacity + ticks)?;
+        let memory_raw = metrics + 4;
+        let cognitive_raw = memory_raw + as_u32(ticks * candidate_capacity)?;
+        let output_words = u64::from(cognitive_raw) + ticks * candidate_capacity;
+        let context = as_u32(base_training_words)?;
+        let initial = as_u32(
+            base_training_words
+                + ticks
+                    * (4 + u64::from(route_count)
+                        + synapse_count as u64
+                        + (alife_core::MAX_STRUCTURAL_EDGES as u64) * 5),
+        )?;
+        let replay_speech_targets = as_u32(u64::from(initial) + neurons * 3)?;
+        let kv_initial = as_u32(u64::from(replay_speech_targets) + ticks * 384)?;
+        let training_words = u64::from(kv_initial);
+        (
+            inputs,
+            targets,
+            target_weights,
+            candidate_records,
+            context,
+            initial,
+            replay_speech_targets,
+            kv_initial,
+            0_u32,
+            0_u32,
+            0_u32,
+            training_words,
+            0_u32,
+            state_words,
+            activation_gradients,
+            metabolic_gradients,
+            deltas,
+            speech_deltas,
+            kv_gradients,
+            0_u32,
+            weight_gradients,
+            adjoints,
+            accumulated_weights,
+            gradient_words,
+            candidate_logits,
+            speech_logits,
+            metrics,
+            memory_raw,
+            cognitive_raw,
+            0_u32,
+            output_words,
+            0_u32,
+            0_u32,
+        )
+    };
+
     let (
         dendritic_offsets,
         dendritic_branches,
         dendritic_inputs,
         dendritic_source_offsets,
         dendritic_source_branches,
-    ) = pack_dendrites(&mut meta, phenotype, replay)?;
+    ) = pack_dendrites(&mut meta, phenotype, first_replay)?;
     let decoder_offsets = as_u32(meta.len())?;
     meta.extend_from_slice(&cached.decoder_offset_counts);
     let decoder_ids = as_u32(meta.len())?;
@@ -2556,7 +3155,7 @@ fn pack_metadata_and_layout_with_vnext(
         vnext_sparse_incoming,
         vnext_sparse_source_offsets,
         vnext_sparse_outgoing,
-    ) = pack_vnext_sparse_edges(&mut meta, neuron_count, vnext.filter(|_| replay.is_some()))?;
+    ) = pack_vnext_sparse_edges(&mut meta, neuron_count, vnext.filter(|_| is_replay))?;
     let speech_target_start =
         phenotype.candidate_decoder().motor_start() + SpeechDecoderLayoutV1::MOTOR_TARGET_OFFSET;
     Ok((
@@ -2564,7 +3163,7 @@ fn pack_metadata_and_layout_with_vnext(
         PackedLayout {
             ticks: ticks as u32,
             microsteps: microsteps as u32,
-            replay: replay.is_some(),
+            replay: is_replay,
             candidate_capacity: candidate_capacity as u32,
             context,
             route_count,
@@ -2578,8 +3177,8 @@ fn pack_metadata_and_layout_with_vnext(
             adjoints,
             decoder_offsets,
             decoder_ids,
-            memory_gain: replay.map_or(0.0, |r| r.memory_candidate_gain),
-            burn_in_steps: replay.map_or(0, |r| r.burn_in_ticks as u32 * microsteps as u32),
+            memory_gain: first_replay.map_or(0.0, |r| r.memory_candidate_gain),
+            burn_in_steps,
             memory_raw,
             cognitive_raw,
             accumulated_weights,
@@ -2621,6 +3220,16 @@ fn pack_metadata_and_layout_with_vnext(
             kv_state,
             kv_initial,
             kv_gradients,
+            batch_size: batch_size as u32,
+            shared_weight_deltas: is_replay && shared_weight_deltas,
+            shared_weight_deltas_base,
+            room_meta_base,
+            state_room_stride,
+            grad_room_stride,
+            output_room_stride,
+            training_room_stride,
+            speech_deltas,
+            total_active_rows,
             state_words,
             gradient_words,
             output_words,
@@ -2700,78 +3309,115 @@ fn pack_replay_sequence(
     layout: PackedLayout,
     neurons: u32,
 ) -> Vec<u32> {
-    pack_replay_sequence_with_vnext(sequence, layout, neurons, None)
+    pack_replay_batch_with_vnext(&[sequence], layout, neurons, None, None)
 }
 
+#[allow(dead_code)]
 fn pack_replay_sequence_with_vnext(
     sequence: &TrainingSequence,
     layout: PackedLayout,
     neurons: u32,
     vnext: Option<&crate::VNextReplayContext>,
 ) -> Vec<u32> {
-    let mut words = vec![0; layout.training_words as usize];
-    for (tick_index, tick) in sequence.ticks.iter().enumerate() {
-        let input = layout.inputs as usize + tick_index * neurons as usize;
-        for (slot, value) in words[input..input + neurons as usize]
-            .iter_mut()
-            .zip(&tick.encoded_inputs)
-        {
-            *slot = value.to_bits();
-        }
-        for (candidate_index, candidate) in tick.candidates.iter().enumerate() {
-            let base = layout.candidate_records as usize
-                + (tick_index * layout.candidate_capacity as usize + candidate_index)
-                    * CANDIDATE_RECORD_WORDS;
-            words[base] = 1;
-            words[base + 1] = u32::from(candidate.family.raw());
-            words[base + 2] = candidate.innate_bias.to_bits();
-            for (lane, value) in candidate.decoder_inputs.iter().enumerate() {
-                let field = if lane < 24 { 4 + lane } else { 32 + lane - 24 };
-                words[base + field] = value.to_bits();
+    pack_replay_batch_with_vnext(&[sequence], layout, neurons, vnext, None)
+}
+
+fn pack_replay_batch_with_vnext(
+    sequences: &[&TrainingSequence],
+    layout: PackedLayout,
+    neurons: u32,
+    vnext: Option<&crate::VNextReplayContext>,
+    initial_kvs: Option<&[&[f32]]>,
+) -> Vec<u32> {
+    let mut words = vec![0_u32; layout.training_words as usize];
+    let mut running_row_offset = 0_u32;
+    for (b, sequence) in sequences.iter().enumerate() {
+        let t_off = b * layout.training_room_stride as usize;
+        if layout.shared_weight_deltas {
+            if let Some(first_tick) = sequence.ticks.first() {
+                let dst = t_off + layout.shared_weight_deltas_base as usize;
+                let n = first_tick.effective_weight_offsets.len();
+                words[dst..dst + n]
+                    .copy_from_slice(bytemuck::cast_slice(&first_tick.effective_weight_offsets));
             }
         }
-        let base = layout.context as usize
-            + tick_index
-                * (4 + tick.enabled_routes.len()
-                    + tick.effective_weight_offsets.len()
-                    + alife_core::MAX_STRUCTURAL_EDGES * 5);
-        words[base] = tick.projection_gain.to_bits();
-        words[base + 1] = tick.local_threshold_shift.to_bits();
-        words[base + 2] = tick.microstep_count;
-        words[base + 3] = tick.structural_synapses.len() as u32;
-        for (index, enabled) in tick.enabled_routes.iter().enumerate() {
-            words[base + 4 + index] = u32::from(*enabled);
-        }
-        let weight_start = base + 4 + tick.enabled_routes.len();
-        let edge_base = weight_start + tick.effective_weight_offsets.len();
-        words[weight_start..edge_base]
-            .copy_from_slice(bytemuck::cast_slice(&tick.effective_weight_offsets));
-        for (index, edge) in tick.structural_synapses.iter().enumerate() {
-            let at = edge_base + index * 5;
-            words[at..at + 5].copy_from_slice(&[
-                edge.source,
-                edge.target,
-                edge.route,
-                edge.cadence,
-                edge.effective_weight.to_bits(),
-            ]);
-        }
-    }
-    for (index, value) in sequence
-        .initial
-        .activations
-        .iter()
-        .chain(&sequence.initial.metabolic_load)
-        .chain(&sequence.initial.activity_ema)
-        .enumerate()
-    {
-        words[layout.initial as usize + index] = value.to_bits();
-    }
-    if layout.kv_enabled() {
-        if let Some(ctx) = vnext {
-            for (index, value) in ctx.initial_kv_scratchpad.iter().enumerate() {
-                words[layout.kv_initial as usize + index] = value.to_bits();
+        for (tick_index, tick) in sequence.ticks.iter().enumerate() {
+            let input = t_off + layout.inputs as usize + tick_index * neurons as usize;
+            words[input..input + neurons as usize]
+                .copy_from_slice(bytemuck::cast_slice(&tick.encoded_inputs));
+            for (candidate_index, candidate) in tick.candidates.iter().enumerate() {
+                let base = t_off
+                    + layout.candidate_records as usize
+                    + (tick_index * layout.candidate_capacity as usize + candidate_index)
+                        * CANDIDATE_RECORD_WORDS;
+                words[base] = 1;
+                words[base + 1] = u32::from(candidate.family.raw());
+                words[base + 2] = candidate.innate_bias.to_bits();
+                for (lane, value) in candidate.decoder_inputs.iter().enumerate() {
+                    let field = if lane < 24 { 4 + lane } else { 32 + lane - 24 };
+                    words[base + field] = value.to_bits();
+                }
             }
+            let context_tick_stride = 4
+                + tick.enabled_routes.len()
+                + if layout.shared_weight_deltas {
+                    0
+                } else {
+                    tick.effective_weight_offsets.len()
+                }
+                + alife_core::MAX_STRUCTURAL_EDGES * 5;
+            let base = t_off + layout.context as usize + tick_index * context_tick_stride;
+            words[base] = tick.projection_gain.to_bits();
+            words[base + 1] = tick.local_threshold_shift.to_bits();
+            words[base + 2] = tick.microstep_count;
+            words[base + 3] = tick.structural_synapses.len() as u32;
+            for (index, enabled) in tick.enabled_routes.iter().enumerate() {
+                words[base + 4 + index] = u32::from(*enabled);
+            }
+            let after_routes = base + 4 + tick.enabled_routes.len();
+            let edge_base = if layout.shared_weight_deltas {
+                after_routes
+            } else {
+                let end = after_routes + tick.effective_weight_offsets.len();
+                words[after_routes..end]
+                    .copy_from_slice(bytemuck::cast_slice(&tick.effective_weight_offsets));
+                end
+            };
+            for (index, edge) in tick.structural_synapses.iter().enumerate() {
+                let at = edge_base + index * 5;
+                words[at..at + 5].copy_from_slice(&[
+                    edge.source,
+                    edge.target,
+                    edge.route,
+                    edge.cadence,
+                    edge.effective_weight.to_bits(),
+                ]);
+            }
+        }
+        let init_base = t_off + layout.initial as usize;
+        let n_us = neurons as usize;
+        words[init_base..init_base + n_us]
+            .copy_from_slice(bytemuck::cast_slice(&sequence.initial.activations));
+        words[init_base + n_us..init_base + 2 * n_us]
+            .copy_from_slice(bytemuck::cast_slice(&sequence.initial.metabolic_load));
+        words[init_base + 2 * n_us..init_base + 3 * n_us]
+            .copy_from_slice(bytemuck::cast_slice(&sequence.initial.activity_ema));
+        if layout.kv_enabled() {
+            let kv_slice = match initial_kvs {
+                Some(kvs) => Some(kvs[b]),
+                None => vnext.map(|ctx| ctx.initial_kv_scratchpad.as_slice()),
+            };
+            if let Some(kv) = kv_slice {
+                let dst = t_off + layout.kv_initial as usize;
+                words[dst..dst + kv.len()].copy_from_slice(bytemuck::cast_slice(kv));
+            }
+        }
+        if layout.room_meta_base != 0 {
+            let meta_at = layout.room_meta_base as usize + b * 3;
+            words[meta_at] = sequence.ticks.len() as u32;
+            words[meta_at + 1] = sequence.burn_in_ticks as u32 * layout.microsteps;
+            words[meta_at + 2] = running_row_offset;
+            running_row_offset += (sequence.ticks.len() - sequence.burn_in_ticks) as u32;
         }
     }
     words
@@ -2855,6 +3501,125 @@ fn build_step_headers(
     build_step_headers_with_vnext(phenotype, layout, config, optimizer_step, None)
 }
 
+fn build_single_step_header_with_vnext(
+    phenotype: &BrainPhenotype,
+    layout: PackedLayout,
+    config: AdamWConfig,
+    optimizer_step: u32,
+    vnext: Option<&crate::VNextReplayContext>,
+    step: u32,
+) -> Result<[u32; HEADER_WORDS], TrainingError> {
+    let microsteps = layout.microsteps;
+    let total_steps = microsteps
+        .checked_mul(layout.ticks)
+        .ok_or(ScaffoldContractError::PhenotypeCompile)?;
+    let recurrent_count = phenotype
+        .synapses()
+        .iter()
+        .filter(|synapse| matches!(synapse.kind(), CompiledSynapseKind::Recurrent))
+        .count() as u32;
+    let vcfg = vnext.map(|ctx| ctx.config).unwrap_or_default();
+    let mut header = [0_u32; HEADER_WORDS];
+    // Version two separates cognition from the genetic memory-only bound.
+    // Legacy/no-channel headers retain their original bytes and semantics.
+    header[0] = packed_trainer_schema(
+        phenotype
+            .candidate_decoder()
+            .memory_channel()
+            .map(|p| p.schema_version()),
+    );
+    header[1] = phenotype.neuron_count();
+    header[2] = phenotype.synapses().len() as u32;
+    header[3] = recurrent_count;
+    header[4] = microsteps;
+    header[5] = layout.ticks;
+    header[6] = total_steps;
+    header[7] = step;
+    header[8] = step % microsteps;
+    header[9] = step / microsteps;
+    header[10] = optimizer_step;
+    header[11] = layout.speech_offsets;
+    header[12] = layout.target_offsets;
+    header[13] = layout.incoming_ids;
+    header[14] = layout.source_offsets;
+    header[15] = layout.outgoing_ids;
+    header[16] = layout.synapse_records;
+    header[17] = layout.dynamics;
+    header[18] = layout.inputs;
+    header[19] = layout.targets;
+    header[20] = layout.target_weights;
+    header[21] = layout.candidate_records;
+    header[22] = layout.activations;
+    header[23] = layout.metabolic;
+    header[24] = layout.activation_gradients;
+    header[25] = layout.metabolic_gradients;
+    header[26] = layout.deltas;
+    header[27] = layout.weight_gradients;
+    header[28] = layout.candidate_logits;
+    header[29] = layout.metrics;
+    header[30] = layout.optimizer_v;
+    header[31] = config.learning_rate.to_bits();
+    header[32] = config.beta1.to_bits();
+    header[33] = config.beta2.to_bits();
+    header[34] = config.epsilon.to_bits();
+    header[35] = config.weight_decay.to_bits();
+    header[36] = config.gradient_clip.to_bits();
+    header[37] = layout.speech_target_start;
+    header[38] = layout.family_biases;
+    header[39] = CANDIDATE_FEATURE_COUNT as u32;
+    header[40] = layout.speech_logits;
+    header[41] = u32::from(layout.replay);
+    header[42] = layout.context;
+    header[43] = layout.route_count;
+    header[44] = layout.dendritic_offsets;
+    header[45] = layout.dendritic_branches;
+    header[46] = layout.dendritic_inputs;
+    header[47] = layout.dendritic_source_offsets;
+    header[48] = layout.dendritic_source_branches;
+    header[49] = layout.initial;
+    header[50] = layout.activity_ema;
+    header[51] = layout.candidate_capacity;
+    header[52] = u32::from(layout.replay);
+    header[53] = layout.adjoints;
+    header[54] = layout.decoder_offsets;
+    header[55] = layout.decoder_ids;
+    header[56] = layout.memory_gain.to_bits();
+    header[57] = layout.burn_in_steps;
+    header[58] = layout.memory_raw;
+    header[59] = layout.cognitive_raw;
+    header[60] = layout.accumulated_weights;
+    header[61] = layout.gradient_scale.to_bits();
+    header[62] = layout.optimizer_age;
+    header[63] = layout.replay_speech_targets;
+    // Extended vNext words (64..78): zero when vNext is inactive -> exact legacy identity!
+    header[64] = layout.vnext_flags;
+    header[65] = vcfg.inner_speech_gain.to_bits();
+    header[66] = vcfg.lexical_mirror_gain.to_bits();
+    header[67] = vcfg.kv_decay.to_bits();
+    header[68] = vcfg.kv_write_gain.to_bits();
+    header[69] = vcfg.kv_read_gain.to_bits();
+    header[70] = vcfg.kv_write_gate_neuron;
+    header[71] = vcfg.kv_reset_gate_neuron;
+    header[72] = layout.vnext_sparse_target_offsets;
+    header[73] = layout.vnext_sparse_incoming;
+    header[74] = layout.vnext_sparse_source_offsets;
+    header[75] = layout.vnext_sparse_outgoing;
+    header[76] = layout.kv_state;
+    header[77] = layout.kv_initial;
+    header[78] = layout.kv_gradients;
+    // Batched-B & compact shared weight-delta words (79..87)
+    header[79] = layout.batch_size;
+    header[80] = u32::from(layout.shared_weight_deltas);
+    header[81] = layout.shared_weight_deltas_base;
+    header[82] = layout.room_meta_base;
+    header[83] = layout.state_room_stride;
+    header[84] = layout.grad_room_stride;
+    header[85] = layout.output_room_stride;
+    header[86] = layout.training_room_stride;
+    header[87] = layout.speech_deltas;
+    Ok(header)
+}
+
 fn build_step_headers_with_vnext(
     phenotype: &BrainPhenotype,
     layout: PackedLayout,
@@ -2866,102 +3631,14 @@ fn build_step_headers_with_vnext(
     let total_steps = microsteps
         .checked_mul(layout.ticks)
         .ok_or(ScaffoldContractError::PhenotypeCompile)?;
-    let recurrent_count = phenotype
-        .synapses()
-        .iter()
-        .filter(|synapse| matches!(synapse.kind(), CompiledSynapseKind::Recurrent))
-        .count() as u32;
-    let vcfg = vnext.map(|ctx| ctx.config).unwrap_or_default();
+    let base =
+        build_single_step_header_with_vnext(phenotype, layout, config, optimizer_step, vnext, 0)?;
     let mut headers = Vec::with_capacity(total_steps as usize * HEADER_WORDS);
     for step in 0..total_steps {
-        let mut header = [0_u32; HEADER_WORDS];
-        // Version two separates cognition from the genetic memory-only bound.
-        // Legacy/no-channel headers retain their original bytes and semantics.
-        header[0] = packed_trainer_schema(
-            phenotype
-                .candidate_decoder()
-                .memory_channel()
-                .map(|p| p.schema_version()),
-        );
-        header[1] = phenotype.neuron_count();
-        header[2] = phenotype.synapses().len() as u32;
-        header[3] = recurrent_count;
-        header[4] = microsteps;
-        header[5] = layout.ticks;
-        header[6] = total_steps;
+        let mut header = base;
         header[7] = step;
         header[8] = step % microsteps;
         header[9] = step / microsteps;
-        header[10] = optimizer_step;
-        header[11] = layout.speech_offsets;
-        header[12] = layout.target_offsets;
-        header[13] = layout.incoming_ids;
-        header[14] = layout.source_offsets;
-        header[15] = layout.outgoing_ids;
-        header[16] = layout.synapse_records;
-        header[17] = layout.dynamics;
-        header[18] = layout.inputs;
-        header[19] = layout.targets;
-        header[20] = layout.target_weights;
-        header[21] = layout.candidate_records;
-        header[22] = layout.activations;
-        header[23] = layout.metabolic;
-        header[24] = layout.activation_gradients;
-        header[25] = layout.metabolic_gradients;
-        header[26] = layout.deltas;
-        header[27] = layout.weight_gradients;
-        header[28] = layout.candidate_logits;
-        header[29] = layout.metrics;
-        header[30] = layout.optimizer_v;
-        header[31] = config.learning_rate.to_bits();
-        header[32] = config.beta1.to_bits();
-        header[33] = config.beta2.to_bits();
-        header[34] = config.epsilon.to_bits();
-        header[35] = config.weight_decay.to_bits();
-        header[36] = config.gradient_clip.to_bits();
-        header[37] = layout.speech_target_start;
-        header[38] = layout.family_biases;
-        header[39] = CANDIDATE_FEATURE_COUNT as u32;
-        header[40] = layout.speech_logits;
-        header[41] = u32::from(layout.replay);
-        header[42] = layout.context;
-        header[43] = layout.route_count;
-        header[44] = layout.dendritic_offsets;
-        header[45] = layout.dendritic_branches;
-        header[46] = layout.dendritic_inputs;
-        header[47] = layout.dendritic_source_offsets;
-        header[48] = layout.dendritic_source_branches;
-        header[49] = layout.initial;
-        header[50] = layout.activity_ema;
-        header[51] = layout.candidate_capacity;
-        header[52] = u32::from(layout.replay);
-        header[53] = layout.adjoints;
-        header[54] = layout.decoder_offsets;
-        header[55] = layout.decoder_ids;
-        header[56] = layout.memory_gain.to_bits();
-        header[57] = layout.burn_in_steps;
-        header[58] = layout.memory_raw;
-        header[59] = layout.cognitive_raw;
-        header[60] = layout.accumulated_weights;
-        header[61] = layout.gradient_scale.to_bits();
-        header[62] = layout.optimizer_age;
-        header[63] = layout.replay_speech_targets;
-        // Extended vNext words (64..78): zero when vNext is inactive -> exact legacy identity!
-        header[64] = layout.vnext_flags;
-        header[65] = vcfg.inner_speech_gain.to_bits();
-        header[66] = vcfg.lexical_mirror_gain.to_bits();
-        header[67] = vcfg.kv_decay.to_bits();
-        header[68] = vcfg.kv_write_gain.to_bits();
-        header[69] = vcfg.kv_read_gain.to_bits();
-        header[70] = vcfg.kv_write_gate_neuron;
-        header[71] = vcfg.kv_reset_gate_neuron;
-        header[72] = layout.vnext_sparse_target_offsets;
-        header[73] = layout.vnext_sparse_incoming;
-        header[74] = layout.vnext_sparse_source_offsets;
-        header[75] = layout.vnext_sparse_outgoing;
-        header[76] = layout.kv_state;
-        header[77] = layout.kv_initial;
-        header[78] = layout.kv_gradients;
         headers.extend_from_slice(&header);
     }
     Ok(headers)
@@ -3023,13 +3700,25 @@ fn dispatch(
     y: u32,
     label: &'static str,
 ) {
+    dispatch_3d(encoder, pipeline, bind_group, x, y, 1, label);
+}
+
+fn dispatch_3d(
+    encoder: &mut wgpu::CommandEncoder,
+    pipeline: &wgpu::ComputePipeline,
+    bind_group: &wgpu::BindGroup,
+    x: u32,
+    y: u32,
+    z: u32,
+    label: &'static str,
+) {
     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
         label: Some(label),
         timestamp_writes: None,
     });
     pass.set_pipeline(pipeline);
     pass.set_bind_group(0, bind_group, &[0]);
-    pass.dispatch_workgroups(x.max(1), y.max(1), 1);
+    pass.dispatch_workgroups(x.max(1), y.max(1), z.max(1));
 }
 
 fn entry(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {

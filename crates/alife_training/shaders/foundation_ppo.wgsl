@@ -66,7 +66,7 @@ fn masked_categorical(row:u32, mask:u32) -> MaskedCategorical {
   return distribution;
 }
 
-@compute @workgroup_size(1)
+@compute @workgroup_size(64)
 fn ppo_value_forward(@builtin(global_invocation_id) gid:vec3<u32>) {
   let row = gid.x;
   if (row >= h(0u)) { return; }
@@ -77,7 +77,7 @@ fn ppo_value_forward(@builtin(global_invocation_id) gid:vec3<u32>) {
   put(value_base() + row, value);
 }
 
-@compute @workgroup_size(1)
+@compute @workgroup_size(64)
 fn ppo_objective(@builtin(global_invocation_id) gid:vec3<u32>) {
   let row = gid.x;
   if (row >= h(0u)) { return; }
@@ -348,11 +348,11 @@ fn imitation_objective(row:u32, add:bool) {
   put(metrics+3u,1.0);
 }
 
-@compute @workgroup_size(1)
+@compute @workgroup_size(64)
 fn imitation_replace(@builtin(global_invocation_id) gid:vec3<u32>) {
   if (gid.x<h(0u)) { imitation_objective(gid.x,false); }
 }
-@compute @workgroup_size(1)
+@compute @workgroup_size(64)
 fn imitation_add(@builtin(global_invocation_id) gid:vec3<u32>) {
   if (gid.x<h(0u)) { imitation_objective(gid.x,true); }
 }
@@ -365,7 +365,7 @@ fn value_accum_clear(@builtin(global_invocation_id) gid:vec3<u32>) {
 @compute @workgroup_size(64)
 fn value_accum_add(@builtin(global_invocation_id) gid:vec3<u32>) {
   let width=h(1u)+1u;
-  if (gid.x<width) { head_put(width*4u+gid.x,head_get(width*4u+gid.x)+hf(16u)*head_get(width*3u+gid.x)); }
+  if (gid.x<width) { head_put(width*4u+gid.x,head_get(width*4u+gid.x)+hf(19u)*head_get(width*3u+gid.x)); }
 }
 @compute @workgroup_size(64)
 fn value_accum_finish(@builtin(global_invocation_id) gid:vec3<u32>) {
