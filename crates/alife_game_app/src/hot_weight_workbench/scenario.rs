@@ -1,12 +1,16 @@
 use super::*;
+mod teaching_feedback;
+mod thermal_shelter;
 use crate::foundation_training::food_outcome::{
-    ownership, FoodOutcomeObservation, FoodOwnershipSnapshot, FoundationFoodOutcome,
+    FoodOutcomeObservation, FoodOwnershipSnapshot, FoundationFoodOutcome, ownership,
 };
 use crate::foundation_training_cycle::{continuous_world, retained_navigation_tasks as navigation};
 use crate::gpu_live_runtime::workbench::DecisionEvidenceRow;
 use alife_core::{LanguageTokenId, Tick, UtteranceSourceKind, Vec3f, WorldEntityId};
 use alife_world::{WorldEditorSpawnSpec, WorldObjectKind};
 pub use navigation::TaskSpec as NavigationTaskSpec;
+use teaching_feedback::{FeedbackRule, TeachingFeedback};
+use thermal_shelter::{ThermalShelter, ThermalShelterSpec};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -27,10 +31,14 @@ pub enum ScenarioSetup {
     },
     PublishedOpening {
         case: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        initial_chemicals: Option<alife_core::ChemicalOverrides>,
     },
     CueFreeFood,
     NavigationTask {
         task: NavigationTaskSpec,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        initial_chemicals: Option<alife_core::ChemicalOverrides>,
     },
     CustomWorld {
         #[serde(default)]
@@ -63,6 +71,10 @@ pub enum ScenarioSetup {
         chemical_clamp: Option<alife_core::ChemicalOverrides>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         chemical_events: Vec<ScheduledChemicalEvent>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        teaching_feedback: Option<FeedbackRule>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thermal_shelter: Option<ThermalShelterSpec>,
     },
 }
 
@@ -522,6 +534,8 @@ struct Utterance {
 }
 
 pub(super) struct RoomCut {
+    teaching_feedback: Option<TeachingFeedback>,
+    thermal_shelter: Option<ThermalShelter>,
     pub spec: RoomScenarioSpec,
     pub opening: Option<serde_json::Value>,
     flat: Option<super::flat_fixture::Opened>,
@@ -577,7 +591,7 @@ impl RoomCut {
             } else {
                 None
             };
-            let mut opening = if let ScenarioSetup::PublishedOpening { case } = &spec.setup {
+            let mut opening = if let ScenarioSetup::PublishedOpening { case, .. } = &spec.setup {
                 Some(
                     super::published_rooms::configure(&mut room.world, room.actor, case)
                         .map_err(Error::request)?,
@@ -601,6 +615,8 @@ impl RoomCut {
             let mut room_chemical_clamp: Option<alife_core::ChemicalOverrides> = None;
             let mut room_chemical_events: Vec<ScheduledChemicalEvent> = Vec::new();
             let mut record_homeostasis = false;
+            let mut feedback = None;
+            let mut shelter = None;
             let (mut teacher_free, mut silence) = (false, false);
             match &spec.setup {
                 ScenarioSetup::SavedLifeBaseline => {}
@@ -608,8 +624,21 @@ impl RoomCut {
                     teacher_free = true;
                     silence = true;
                 }
-                ScenarioSetup::PublishedOpening { .. } => {
+                ScenarioSetup::PublishedOpening {
+                    initial_chemicals, ..
+                } => {
                     teacher_free = true;
+                    if let (Some(initial), Some(scene)) = (initial_chemicals, &opening) {
+                        room.world
+                            .apply_organism_chemical_overrides(room.actor, initial)
+                            .map_err(Error::request)?;
+                        record_homeostasis = true;
+                        for role in ["food", "toy", "obstacle", "hazard"] {
+                            if let Some(id) = scene[role]["id"].as_u64() {
+                                observed_props.push((role.to_owned(), WorldEntityId(id)));
+                            }
+                        }
+                    }
                 }
                 ScenarioSetup::CueFreeFood => {
                     let food =
@@ -617,9 +646,27 @@ impl RoomCut {
                             .map_err(Error::request)?;
                     resolver.insert("cue_free_food".into(), food);
                 }
-                ScenarioSetup::NavigationTask { task } => {
+                ScenarioSetup::NavigationTask {
+                    task,
+                    initial_chemicals,
+                } => {
                     let state = navigation::configure(&mut room.world, room.actor, *task)
                         .map_err(Error::request)?;
+                    if let Some(initial) = initial_chemicals {
+                        room.world
+                            .apply_organism_chemical_overrides(room.actor, initial)
+                            .map_err(Error::request)?;
+                        record_homeostasis = true;
+                        observed_props.push(("navigation_target".to_owned(), state.target));
+                        let obstacles: Vec<_> = state.walls.iter()
+                            .filter_map(|id| {
+                                let wall = room.world.entity(*id)?;
+                                let (p, r) = (wall.position, wall.radius);
+                                Some([p.x - r, p.z - r, p.x + r, p.z + r])
+                            })
+                            .collect();
+                        opening = Some(serde_json::json!({ "navigation_obstacles": obstacles }));
+                    }
                     resolver.insert("navigation_target".into(), state.target);
                     navigation = Some(state);
                 }
@@ -639,6 +686,8 @@ impl RoomCut {
                     initial_chemicals,
                     chemical_clamp,
                     chemical_events,
+                    teaching_feedback,
+                    thermal_shelter,
                 } => {
                     if let Some(terrain) = terrain {
                         terrain.attach(&mut room.world)?;
@@ -744,6 +793,7 @@ impl RoomCut {
                             .world
                             .spawn_social_agent("qualia-social-peer", id, *position, 0.0)
                             .map_err(Error::request)?;
+                        observed_props.push(("social_peer".to_owned(), entity));
                         opening = Some(
                             serde_json::json!({"social_peer":id,"social_entity":entity,"position":position}),
                         );
@@ -797,6 +847,22 @@ impl RoomCut {
                         room_chemical_clamp = Some(*clamp);
                         record_homeostasis = true;
                     }
+                    if let Some(rule) = teaching_feedback {
+                        if chemical_clamp.as_ref().and_then(|c| c.pain).is_some()
+                            || chemical_events
+                                .iter()
+                                .any(|e| e.update_clamp && e.set_chemicals.pain.is_some())
+                        {
+                            return Err(Error::request(
+                                "teaching feedback requires unconstrained pain",
+                            ));
+                        }
+                        feedback = Some(TeachingFeedback::new(rule, &resolver, &scheduled)?);
+                    }
+                    if let Some(spec) = thermal_shelter {
+                        shelter = Some(ThermalShelter::resolve(spec, &resolver)?);
+                        record_homeostasis = true;
+                    }
                     if !chemical_events.is_empty() {
                         if chemical_events.len() > 16 {
                             return Err(Error::request(
@@ -829,6 +895,8 @@ impl RoomCut {
                 assertion.validate(&resolver, &lexicon, navigation.is_some())?;
             }
             let cut = Self {
+                teaching_feedback: feedback,
+                thermal_shelter: shelter,
                 spec: spec.clone(),
                 opening,
                 flat,
@@ -885,6 +953,8 @@ impl RoomCut {
             events: self.events.clone(),
             chemical_clamp: self.chemical_clamp,
             chemical_events: self.chemical_events.clone(),
+            teaching_feedback: self.teaching_feedback.clone(),
+            thermal_shelter: self.thermal_shelter,
             record_homeostasis: self.record_homeostasis,
             teacher_free: self.teacher_free,
             silence: self.silence,
@@ -1119,7 +1189,9 @@ pub(super) struct RoomReplayStep {
 }
 
 pub(super) struct RoomRun {
+    teaching_feedback: Option<TeachingFeedback>,
     observed_pre: Option<serde_json::Value>,
+    thermal_shelter: Option<ThermalShelter>,
     record_visibility: bool,
     record_pressure_gates: bool,
     flat: Option<super::flat_fixture::Opened>,
@@ -1257,7 +1329,7 @@ impl RoomRun {
                 .apply_organism_chemical_overrides(self.room.actor, &clamp)
                 .map_err(|e| Error::request(e).room(&self.id))?;
         }
-        if !self.observed_props.is_empty() {
+        if self.record_homeostasis || self.record_visibility || !self.observed_props.is_empty() {
             let world = &self.room.world;
             let mut observation =
                 super::flat_fixture::observe(world, self.room.actor, false, &self.observed_props)
@@ -1304,6 +1376,11 @@ impl RoomRun {
     }
 
     pub fn after_tick(&mut self, evidence: DecisionEvidenceRow) -> Result<()> {
+        let teaching_pain = self.apply_teaching_feedback(&evidence)?;
+        let shelter_relief = match self.thermal_shelter {
+            Some(shelter) => shelter.apply(&mut self.room)?,
+            None => 0.0,
+        };
         if let Some(flat) = &self.flat {
             let mut row = flat
                 .observe(&self.room.world, self.room.actor, true)
@@ -1350,11 +1427,13 @@ impl RoomRun {
                 .language_context
                 .heard_tokens;
             self.interval_observations.push(serde_json::json!({
-                "before":before, "after":after, "heard":heard, "candidates":selection,
+                "before":before, "after":after, "heard":heard, "candidates":selection, "teaching_pain":teaching_pain,
+                "shelter_relief":shelter_relief,
                 "channels":channels.iter().filter_map(|c| c.execution_evidence.map(|e| serde_json::json!({
                     "channel":c.channel, "action":e.primitive, "target":e.command_target, "succeeded":e.succeeded,
                     "energy":c.physical.energy_cost, "contact":c.physical.contact,
-                    "contact_entity":c.physical.target_entity, "nutrition":e.body_inputs.nutrition
+                    "contact_entity":c.physical.target_entity, "nutrition":e.body_inputs.nutrition,
+                    "play_stimulation":e.body_inputs.play_stimulation
                 }))).collect::<Vec<_>>()
             }));
         }
@@ -1782,7 +1861,7 @@ impl ScenarioAssertion {
             RequireNavigationCaptured | RequireNavigationTraversed if !navigation => {
                 return Err(Error::request(
                     "navigation assertion needs a navigation task",
-                ))
+                ));
             }
             _ => (None, None, None),
         };

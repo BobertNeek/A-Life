@@ -194,8 +194,24 @@ pub struct SurvivalPhysiologyMetrics {
     pub action_counts: BTreeMap<String, u64>,
 }
 
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct FounderAccess {
+    pub hungry_ticks: u64,
+    pub hungry_ticks_with_food: u64,
+    pub ticks_without_toy: u64,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct IslandSupplies {
+    pub food_replenishments: u64,
+    pub toy_replenishments: u64,
+    pub founder_access: BTreeMap<u64, FounderAccess>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EcologySummary {
+    #[serde(default)]
+    pub island_supplies: Option<IslandSupplies>,
     pub initial_edible_foods: usize,
     pub final_edible_foods: usize,
     pub resources_regrown: u64,
@@ -293,6 +309,8 @@ struct OrganismTelemetry {
 }
 
 struct CohortTracker {
+    supplies: Option<IslandSupplies>,
+    placed_supplies: BTreeMap<(u64, bool), alife_core::WorldEntityId>,
     initial_edible_foods: usize,
     organisms: BTreeMap<u64, OrganismTelemetry>,
     genome_generations: BTreeMap<u64, u32>,
@@ -397,6 +415,10 @@ fn median_sorted(values: &mut [f64]) -> f64 {
 impl CohortTracker {
     fn new(world: &HeadlessWorld) -> Self {
         let mut tracker = Self {
+            supplies: world
+                .island_dressing_state()
+                .map(|_| IslandSupplies::default()),
+            placed_supplies: BTreeMap::new(),
             initial_edible_foods: count_edible_foods(world),
             organisms: BTreeMap::new(),
             genome_generations: BTreeMap::new(),
@@ -437,6 +459,129 @@ impl CohortTracker {
         };
         self.genome_generations.insert(genome_id.0, gen);
         gen
+    }
+
+    /// Give each living founder its own reachable opportunity before the next decision.
+    fn provision_island(
+        &mut self,
+        world: &mut HeadlessWorld,
+    ) -> Result<(), alife_core::ScaffoldContractError> {
+        let Some(supplies) = self.supplies.as_mut() else {
+            return Ok(());
+        };
+        let objects = world.object_snapshots();
+        let mut reserved = BTreeSet::new();
+        for actor in objects.iter().filter(|o| o.kind == WorldObjectKind::Agent) {
+            let Some(id) = actor.organism_id else {
+                continue;
+            };
+            let Some(record) = world.organism_registry().get(id) else {
+                continue;
+            };
+            if !record.lifecycle().is_alive()
+                || !self
+                    .organisms
+                    .get(&id.raw())
+                    .is_some_and(|o| o.generation == 1)
+            {
+                continue;
+            }
+            let hungry = record.biochemistry().homeostasis.drives.hunger > 0.15;
+            let access = supplies.founder_access.entry(id.raw()).or_default();
+            access.hungry_ticks += u64::from(hungry);
+            for food in [true, false] {
+                let available = objects.iter().find(|o| {
+                    if o.consumed || reserved.contains(&o.id.raw()) {
+                        return false;
+                    }
+                    let useful = if food {
+                        is_edible_food(world, o)
+                    } else {
+                        matches!(o.kind, WorldObjectKind::Ball | WorldObjectKind::ActivityToy)
+                    };
+                    useful
+                        && (o.carried_by == Some(id)
+                            || (o.carried_by.is_none()
+                                && ((o.position.x - actor.position.x)
+                                    .hypot(o.position.z - actor.position.z)
+                                    <= 5.0)
+                                && world.route_segment_is_clear(actor.position, o.position)))
+                });
+                let supplied = if let Some(item) = available {
+                    reserved.insert(item.id.raw());
+                    true
+                } else {
+                    // Pick a reachable spot outside immediate pickup range. The animal still has to act.
+                    let spot = (0..8).find_map(|i| {
+                        let angle = i as f32 * std::f32::consts::FRAC_PI_4
+                            + if food { 0.0 } else { std::f32::consts::PI };
+                        let x = actor.position.x + 1.5 * angle.cos();
+                        let z = actor.position.z + 1.5 * angle.sin();
+                        let y = world
+                            .terrain()
+                            .map_or(Some(actor.position.y), |t| t.surface().height(x, z))?;
+                        let pos = alife_core::Vec3f::new(x, y, z);
+                        world
+                            .route_segment_is_clear(actor.position, pos)
+                            .then_some(pos)
+                    });
+                    if let Some(position) = spot {
+                        let key = (id.raw(), food);
+                        let previous = self.placed_supplies.get(&key).and_then(|old| {
+                            objects.iter().find(|o| {
+                                o.id == *old
+                                    && !o.consumed
+                                    && o.carried_by.is_none()
+                                    && !reserved.contains(&old.raw())
+                                    && (!food || is_edible_food(world, o))
+                            })
+                        });
+                        let item = if let Some(item) = previous {
+                            world.editor_move_object(item.id, position)?;
+                            item.id
+                        } else {
+                            let kind = if food {
+                                WorldObjectKind::Food
+                            } else {
+                                WorldObjectKind::Ball
+                            };
+                            world.editor_spawn_object(alife_world::WorldEditorSpawnSpec {
+                                label: format!(
+                                    "island supply {:?} {} {}",
+                                    kind,
+                                    id.raw(),
+                                    world.tick().raw()
+                                ),
+                                kind,
+                                organism_id: None,
+                                position,
+                                radius: 0.24,
+                                nutrition: if food { 0.65 } else { 0.0 },
+                                hazard_pain: 0.0,
+                                token_id: None,
+                            })?
+                        };
+                        reserved.insert(item.raw());
+                        self.placed_supplies.insert(key, item);
+                        if food {
+                            supplies.food_replenishments += 1;
+                        } else {
+                            supplies.toy_replenishments += 1;
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if food && supplied && hungry {
+                    access.hungry_ticks_with_food += 1;
+                }
+                if !food && !supplied {
+                    access.ticks_without_toy += 1;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn sync_world_organisms(&mut self, world: &HeadlessWorld, initial: bool) {
@@ -545,6 +690,7 @@ impl CohortTracker {
                 for receipt in &motor.channel_receipts {
                     if receipt.command.primitive == HeadlessActionIds::EAT
                         && receipt.phase == ActionPhase::Completed
+                        && receipt.physical.contact == alife_core::PhysicalContactKind::Consumed
                     {
                         self.meals_eaten = self.meals_eaten.saturating_add(1);
                         ate_in_motor = true;
@@ -554,6 +700,7 @@ impl CohortTracker {
             if !ate_in_motor
                 && summary.selected_action_id == Some(HeadlessActionIds::EAT)
                 && summary.patch_success == Some(true)
+                && summary.physical_contact == Some(alife_core::PhysicalContactKind::Consumed)
             {
                 self.meals_eaten = self.meals_eaten.saturating_add(1);
             }
@@ -835,6 +982,7 @@ impl CohortTracker {
         };
 
         let ecology = EcologySummary {
+            island_supplies: self.supplies.clone(),
             initial_edible_foods: self.initial_edible_foods,
             final_edible_foods,
             resources_regrown: u64::from(world.ecology_metrics().resources_regrown),
@@ -1110,6 +1258,7 @@ fn run_gpu_cohort(
     let mut ticks_executed = 0u64;
 
     for _ in 0..config.ticks {
+        tracker.provision_island(runtime.world_mut())?;
         match runtime.tick_outcome() {
             Ok(GpuLiveTickOutcome::Progressed(summaries)) => {
                 ticks_executed += 1;
@@ -1370,6 +1519,7 @@ fn run_cpu_cohort(
     let homeo_params = alife_core::HomeostaticParameters::reference();
 
     for _ in 0..config.ticks {
+        tracker.provision_island(&mut game.world)?;
         let alive_ids: Vec<OrganismId> = game
             .world
             .organism_registry()
@@ -1771,6 +1921,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn island_replaces_lost_food_and_toys_for_hungry_founders() {
+        let config = CanonicalNewGameConfig::phase3(2026120901, 4).unwrap();
+        let foundation = FoundationWeightAsset::builtin_nano512_v1(config.sensor_profile).unwrap();
+        let mut game = alife_world::create_canonical_new_game(&config, &foundation).unwrap();
+        game.world.enable_island_v2_for_new_game().unwrap();
+        for founder in game.receipt.founders {
+            game.world
+                .apply_organism_chemical_overrides(
+                    founder.organism_id,
+                    &alife_core::ChemicalOverrides {
+                        hunger: Some(0.85),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        }
+        let mut tracker = CohortTracker::new(&game.world);
+        tracker.provision_island(&mut game.world).unwrap();
+        let initial = tracker.supplies.clone().unwrap();
+        assert!(initial.food_replenishments > 0 && initial.toy_replenishments > 0);
+        for item in tracker.placed_supplies.values() {
+            game.world.editor_remove_object(*item).unwrap();
+        }
+        tracker.provision_island(&mut game.world).unwrap();
+        let after = tracker.supplies.unwrap();
+        assert!(after.food_replenishments > initial.food_replenishments);
+        assert!(after.toy_replenishments > initial.toy_replenishments);
+        assert_eq!(after.founder_access.len(), 4);
+        for a in after.founder_access.values() {
+            assert_eq!(
+                (
+                    a.hungry_ticks,
+                    a.hungry_ticks_with_food,
+                    a.ticks_without_toy
+                ),
+                (2, 2, 0)
+            );
+        }
+    }
+
+    #[test]
     fn death_cause_classification_distinguishes_physiology() {
         assert_eq!(
             classify_death_cause(0.0, 0.5, 0.0, Some(0.10), 500, 30_000),
@@ -1813,6 +2004,7 @@ mod tests {
             by_generation: Vec::new(),
         };
         let eco = EcologySummary {
+            island_supplies: None,
             initial_edible_foods: 14,
             final_edible_foods: 14,
             resources_regrown: 2,
