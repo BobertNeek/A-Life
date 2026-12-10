@@ -85,7 +85,7 @@ impl ResidentAuthority {
     }
 }
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-struct CpuReplayEvent {
+pub struct CpuReplayEvent {
     event: SleepReplayEvent,
     eligibility: Vec<i16>,
     target: PredictionTargetReceipt,
@@ -2645,98 +2645,18 @@ impl CpuCanonicalHost {
                     .force_sleep(tick, alife_core::SleepTrigger::RecoveryProtocol)?;
             }
 
-            let config = sleep_consolidation_config_for(p)?;
-            if phase_before == SleepPhase::Awake {
-                r.sleep.evaluate_homeostasis(
-                    &record.biochemistry().homeostasis,
-                    HomeostaticParameters::reference(),
-                    tick,
-                )?;
-            } else if phase_before != SleepPhase::Waking
-                || (record.biochemistry().homeostasis.drives.fatigue
-                    < config.fatigue_threshold.raw()
-                    && record.biochemistry().homeostasis.hormones.sleep_pressure
-                        < config.sleep_pressure_threshold.raw())
-            {
-                r.sleep.advance(tick)?;
+            let consolidated = CpuSleepCycle {
+                controller: &mut r.sleep,
+                neural: &mut r.neural,
+                memory: &mut r.memory,
+                predictor: &mut r.predictor,
+                topology: &mut r.topology,
+                replay: &mut r.replay,
+                v11: &mut r.v11,
             }
-            let mut sleep_work_units = 0;
-            if r.sleep.state().phase == SleepPhase::Consolidating
-                && matches!(r.sleep.state().consolidation, ConsolidationState::None)
-            {
-                let evidence = replay_evidence(p, &r.replay)?;
-                if !evidence.batch.events.is_empty() {
-                    // Same scheduled-work pressure projection used by the native
-                    // scheduler; this is work admission, never reward/chemistry.
-                    let mut due_homeostasis = record.biochemistry().homeostasis;
-                    due_homeostasis.drives.fatigue = due_homeostasis
-                        .drives
-                        .fatigue
-                        .max(config.fatigue_threshold.raw());
-                    due_homeostasis.hormones.sleep_pressure = due_homeostasis
-                        .hormones
-                        .sleep_pressure
-                        .max(config.sleep_pressure_threshold.raw());
-                    let work = r.memory.run_bounded_sleep_transaction(
-                        &SleepConsolidator::new(config)?,
-                        &due_homeostasis,
-                        tick,
-                        &evidence,
-                        &mut r.predictor,
-                        &mut r.topology,
-                    )?;
-                    let structural = structural_sleep_evidence(p, &evidence.batch);
-                    r.v11.apply_structural_phase(&structural)?;
-                    let mut topology = r.v11.checkpoint();
-                    topology.pending_lifetime_synapse = None;
-                    r.v11 = GpuV11CausalState::restore(topology)?;
-                    sleep_work_units = work.work_units;
-                    let receipt = CognitiveWorkCounters::new(
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        u64::from(work.predictor_update_count),
-                        u64::from(work.replay_event_count)
-                            + u64::from(work.replay_eligibility_sample_count),
-                        0,
-                        0,
-                        work.work_units,
-                    )?
-                    .into_receipt()?;
-                    record.account_cognitive_work(
-                        receipt,
-                        CognitiveWorkCostPolicy::enabled(1.0e-6)?,
-                    )?;
-                }
-                r.neural.consolidate_sleep(
-                    founder,
-                    &evidence,
-                    &record.phenotype().development_state_at(tick)?,
-                    record.phenotype().brain_genome.plasticity_parameters(),
-                )?;
-                r.replay.clear();
-                let checkpoint = r.neural.checkpoint()?;
-                let digest = json_digest(b"ALIFE-CPU-SLEEP-OUTPUT-V1", &checkpoint)?;
-                let mut state = r.sleep.state();
-                state.consolidation = ConsolidationState::Committed {
-                    cycle_id: state.active_cycle_id,
-                    output_generation: checkpoint.weight_generation,
-                    output_digest: digest,
-                };
-                r.sleep = SleepController::restore(config, state)?;
-                consolidations += 1;
-            }
+            .advance(founder, &mut record, tick, phase_before)?;
+            consolidations += usize::from(consolidated);
             let state = r.sleep.state();
-            record.seal_sleep_phase(
-                state.phase,
-                state.active_cycle_id.max(state.last_consolidated_cycle_id),
-                tick,
-                sleep_work_units,
-            )?;
             self.world.replace_organism_record_exact(record.clone())?;
             if phase_before != SleepPhase::Awake {
                 body_events.insert(
@@ -2979,21 +2899,7 @@ impl CpuCanonicalHost {
                 &recall,
                 &effects,
                 activity.enabled_routes.clone(),
-                r.v11
-                    .sparse_spans()
-                    .iter()
-                    .flat_map(|s| {
-                        s.edges.iter().map(|e| crate::TrainingFrozenSynapse {
-                            source: e.source,
-                            target: e.target,
-                            route: e.route,
-                            cadence: u32::from(
-                                p.projections()[e.route as usize].update_cadence().raw(),
-                            ),
-                            effective_weight: e.weight,
-                        })
-                    })
-                    .collect(),
+                cpu_structural_synapses(p, &r.v11).collect(),
             )?;
             super::input::apply_vnext_semantic_role_summary_cpu(
                 &mut context.encoded_inputs,
@@ -3491,38 +3397,7 @@ impl CpuCanonicalHost {
             let checkpoint = r.neural.checkpoint()?;
             let credit = OutcomeCreditPacket::from_sealed_patch(&patch)?
                 .with_biochemical_receptors(&credit_receptors)?;
-            let selected = patch.decision().neural_evidence()?;
-            r.replay.push(CpuReplayEvent {
-                event: SleepReplayEvent {
-                    sequence_id: sequence,
-                    originating_tick: tick,
-                    frame_digest: frame.frame_digest(),
-                    candidate_feature_digest: candidate.feature_digest()?,
-                    action_id: candidate.action_id,
-                    family: selected.action_family,
-                    modulator: credit.modulator(),
-                },
-                eligibility: p
-                    .replay_capture_plan()
-                    .global_synapse_ids()
-                    .iter()
-                    .map(|&id| {
-                        let synapse = &p.synapses()[id as usize];
-                        let decay = p.plasticity_receptors()[synapse.receptor_index() as usize]
-                            .eligibility_decay();
-                        let elapsed = (receipt.outcome_tick.raw() - tick.raw())
-                            .min(u64::from(u32::MAX)) as f32;
-                        (checkpoint.eligibility[id as usize] * decay.powf(elapsed))
-                            .clamp(-1., 1.)
-                            .mul_add(32767., 0.)
-                            .round() as i16
-                    })
-                    .collect(),
-                target,
-            });
-            if r.replay.len() > p.replay_capture_plan().event_capacity() as usize {
-                r.replay.remove(0);
-            }
+            CpuReplayEvent::record(&mut r.replay, p, &checkpoint, &patch, &credit)?;
             after.seal_cognitive_subsystems(
                 receipt.outcome_tick,
                 json_digest(b"ALIFE-CPU-NEURAL-STATE-V1", &checkpoint)?,
@@ -3609,6 +3484,189 @@ impl CpuCanonicalHost {
             sleeping_organisms: sleeping,
             sleep_consolidations: consolidations,
         })
+    }
+}
+
+/// Extra synapses expressed by the CPU organism's structural plasticity state.
+pub fn cpu_structural_synapses<'a>(
+    p: &'a BrainPhenotype,
+    state: &'a GpuV11CausalState,
+) -> impl Iterator<Item = crate::TrainingFrozenSynapse> + 'a {
+    state.sparse_spans().iter().flat_map(move |s| {
+        s.edges.iter().map(move |e| crate::TrainingFrozenSynapse {
+            source: e.source,
+            target: e.target,
+            route: e.route,
+            cadence: u32::from(p.projections()[e.route as usize].update_cadence().raw()),
+            effective_weight: e.weight,
+        })
+    })
+}
+
+/// Private CPU state involved in one organism's sleep transaction.
+pub struct CpuSleepCycle<'a> {
+    pub controller: &'a mut SleepController,
+    pub neural: &'a mut CpuOrganismState,
+    pub memory: &'a mut MemorySidecarState,
+    pub predictor: &'a mut GroundedSuccessorPredictor,
+    pub topology: &'a mut TopologySidecar,
+    pub replay: &'a mut Vec<CpuReplayEvent>,
+    pub v11: &'a mut GpuV11CausalState,
+}
+
+impl CpuSleepCycle<'_> {
+    pub fn advance(
+        self,
+        founder: &CpuFoundationTrainer,
+        record: &mut alife_world::WorldOrganismRecord,
+        tick: Tick,
+        phase_before: SleepPhase,
+    ) -> Result<bool, CpuHostError> {
+        let p = founder.phenotype();
+        let config = sleep_consolidation_config_for(p)?;
+        if phase_before == SleepPhase::Awake {
+            self.controller.evaluate_homeostasis(
+                &record.biochemistry().homeostasis,
+                HomeostaticParameters::reference(),
+                tick,
+            )?;
+        } else if phase_before != SleepPhase::Waking
+            || (record.biochemistry().homeostasis.drives.fatigue < config.fatigue_threshold.raw()
+                && record.biochemistry().homeostasis.hormones.sleep_pressure
+                    < config.sleep_pressure_threshold.raw())
+        {
+            self.controller.advance(tick)?;
+        }
+        let mut sleep_work_units = 0;
+        let mut consolidated = false;
+        if self.controller.state().phase == SleepPhase::Consolidating
+            && matches!(
+                self.controller.state().consolidation,
+                ConsolidationState::None
+            )
+        {
+            let evidence = replay_evidence(p, self.replay)?;
+            if !evidence.batch.events.is_empty() {
+                // Same scheduled-work pressure projection used by the native
+                // scheduler; this is work admission, never reward/chemistry.
+                let mut due_homeostasis = record.biochemistry().homeostasis;
+                due_homeostasis.drives.fatigue = due_homeostasis
+                    .drives
+                    .fatigue
+                    .max(config.fatigue_threshold.raw());
+                due_homeostasis.hormones.sleep_pressure = due_homeostasis
+                    .hormones
+                    .sleep_pressure
+                    .max(config.sleep_pressure_threshold.raw());
+                let work = self.memory.run_bounded_sleep_transaction(
+                    &SleepConsolidator::new(config)?,
+                    &due_homeostasis,
+                    tick,
+                    &evidence,
+                    self.predictor,
+                    self.topology,
+                )?;
+                let structural = structural_sleep_evidence(p, &evidence.batch);
+                self.v11.apply_structural_phase(&structural)?;
+                let mut topology = self.v11.checkpoint();
+                topology.pending_lifetime_synapse = None;
+                *self.v11 = GpuV11CausalState::restore(topology)?;
+                sleep_work_units = work.work_units;
+                let receipt = CognitiveWorkCounters::new(
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    u64::from(work.predictor_update_count),
+                    u64::from(work.replay_event_count)
+                        + u64::from(work.replay_eligibility_sample_count),
+                    0,
+                    0,
+                    work.work_units,
+                )?
+                .into_receipt()?;
+                record
+                    .account_cognitive_work(receipt, CognitiveWorkCostPolicy::enabled(1.0e-6)?)?;
+            }
+            self.neural.consolidate_sleep(
+                founder,
+                &evidence,
+                &record
+                    .phenotype()
+                    .development_state_at(record.age_at(tick)?)?,
+                record.phenotype().brain_genome.plasticity_parameters(),
+            )?;
+            self.replay.clear();
+            let checkpoint = self.neural.checkpoint()?;
+            let digest = json_digest(b"ALIFE-CPU-SLEEP-OUTPUT-V1", &checkpoint)?;
+            let mut state = self.controller.state();
+            state.consolidation = ConsolidationState::Committed {
+                cycle_id: state.active_cycle_id,
+                output_generation: checkpoint.weight_generation,
+                output_digest: digest,
+            };
+            *self.controller = SleepController::restore(config, state)?;
+            consolidated = true;
+        }
+        let state = self.controller.state();
+        record.seal_sleep_phase(
+            state.phase,
+            state.active_cycle_id.max(state.last_consolidated_cycle_id),
+            tick,
+            sleep_work_units,
+        )?;
+        Ok(consolidated)
+    }
+}
+
+impl CpuReplayEvent {
+    pub fn record(
+        replay: &mut Vec<Self>,
+        p: &BrainPhenotype,
+        checkpoint: &CpuOrganismCheckpoint,
+        patch: &ExperiencePatch,
+        credit: &OutcomeCreditPacket,
+    ) -> Result<(), ScaffoldContractError> {
+        let tick = patch.header().world_tick;
+        let selected = patch.decision().neural_evidence()?;
+        replay.push(CpuReplayEvent {
+            event: SleepReplayEvent {
+                sequence_id: patch.header().sequence_id,
+                originating_tick: tick,
+                frame_digest: patch.pre_action().frame_digest()?,
+                candidate_feature_digest: selected.candidate_feature_digest,
+                action_id: selected.action_id,
+                family: selected.action_family,
+                modulator: credit.modulator(),
+            },
+            eligibility: p
+                .replay_capture_plan()
+                .global_synapse_ids()
+                .iter()
+                .map(|&id| {
+                    let synapse = &p.synapses()[id as usize];
+                    let decay = p.plasticity_receptors()[synapse.receptor_index() as usize]
+                        .eligibility_decay();
+                    let elapsed = (patch.outcome().outcome_tick.raw() - tick.raw())
+                        .min(u64::from(u32::MAX)) as f32;
+                    (checkpoint.eligibility[id as usize] * decay.powf(elapsed))
+                        .clamp(-1., 1.)
+                        .mul_add(32767., 0.)
+                        .round() as i16
+                })
+                .collect(),
+            target: patch
+                .prediction_target()
+                .ok_or(ScaffoldContractError::MissingPhaseData)?
+                .clone(),
+        });
+        if replay.len() > p.replay_capture_plan().event_capacity() as usize {
+            replay.remove(0);
+        }
+        Ok(())
     }
 }
 
