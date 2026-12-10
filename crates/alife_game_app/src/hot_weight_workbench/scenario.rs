@@ -362,6 +362,8 @@ pub struct ScenarioSpawnPropSpec {
     pub surface_material: Option<[f32; 3]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub surface_color: Option<[f32; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface_chemical: Option<[f32; 3]>,
 }
 
 impl ScenarioSpawnPropSpec {
@@ -373,6 +375,7 @@ impl ScenarioSpawnPropSpec {
         if self.surface_temperature.is_none()
             && self.surface_material.is_none()
             && self.surface_color.is_none()
+            && self.surface_chemical.is_none()
         {
             return Ok(());
         }
@@ -391,6 +394,15 @@ impl ScenarioSpawnPropSpec {
         }
         if let Some(color) = self.surface_color {
             physical.color = color;
+        }
+        if let Some(chemical) = self.surface_chemical {
+            if !chemical
+                .into_iter()
+                .all(|value| value.is_finite() && (-1.0..=1.0).contains(&value))
+            {
+                return Err("surface chemical outside [-1.0, 1.0] bounds".into());
+            }
+            physical.chemical = chemical;
         }
         world
             .set_grounded_physical_properties(id, physical)
