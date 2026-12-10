@@ -1369,7 +1369,7 @@ fn run_cpu_cohort(
             sample_cpu_joint_action, CpuDecisionBinding, CpuFoundationTrainer, CpuHardwareReceipt,
             CpuOrganismState, CpuReplayEvent, CpuSleepCycle,
         },
-        StageTrainableMask, TrainingFrozenSynapse, TrainingInitialState,
+        StageTrainableMask, TrainingInitialState, VNextReplayContext,
     };
 
     struct CpuResident {
@@ -1377,8 +1377,7 @@ fn run_cpu_cohort(
         receptors_phenotype: NeuralReceptorPhenotype,
         trainer: CpuFoundationTrainer,
         neural: CpuOrganismState,
-        extra_synapses: Vec<TrainingFrozenSynapse>,
-        vnext_config: VNextNeuralConfig,
+        vnext: VNextReplayContext,
         memory: MemorySidecarState,
         topology: TopologySidecar,
         sleep: SleepController,
@@ -1425,32 +1424,23 @@ fn run_cpu_cohort(
         let receptors_phenotype = NeuralReceptorPhenotype::compile(&phenotype)?;
         let mask = StageTrainableMask::recurrent_only(&phenotype)?;
         let trainer =
-            CpuFoundationTrainer::new(phenotype.clone(), asset, mask, loaded.actor_config)?;
+            CpuFoundationTrainer::new(phenotype.clone(), asset, mask, loaded.actor_config)
+                .map_err(|error| format!("CPU founder weights for {organism_id:?}: {error}"))?;
         let n = phenotype.neuron_count() as usize;
-        let (dendrites, vnext_config, extra_synapses) = match &loaded.germline_v11 {
-            Some(v11) => {
-                let extra = v11
-                    .vnext_sparse_edges
-                    .iter()
-                    .map(|e| TrainingFrozenSynapse {
-                        source: e.source,
-                        target: e.target,
-                        route: e.route,
-                        cadence: u32::from(
-                            phenotype.projections()[e.route as usize]
-                                .update_cadence()
-                                .raw(),
-                        ),
-                        effective_weight: e.weight,
-                    })
-                    .collect();
-                (v11.dendritic_branches.clone(), v11.vnext_config, extra)
-            }
-            None => (
-                DendriticBranchSet::default(),
-                VNextNeuralConfig::default(),
-                Vec::new(),
+        let (dendrites, vnext) = match &loaded.germline_v11 {
+            Some(v11) => (
+                v11.dendritic_branches.clone(),
+                VNextReplayContext {
+                    config: v11.vnext_config,
+                    sparse_edges: v11
+                        .vnext_sparse_edges
+                        .iter()
+                        .map(|e| (e.source, e.target, e.weight))
+                        .collect(),
+                    initial_kv_scratchpad: Vec::new(),
+                },
             ),
+            None => (DendriticBranchSet::default(), VNextReplayContext::default()),
         };
         let neural = CpuOrganismState::new(
             &phenotype,
@@ -1487,8 +1477,7 @@ fn run_cpu_cohort(
             receptors_phenotype,
             trainer,
             neural,
-            extra_synapses,
-            vnext_config,
+            vnext,
             memory,
             topology,
             sleep,
@@ -1521,7 +1510,8 @@ fn run_cpu_cohort(
     {
         residents.insert(
             record.organism_id().raw(),
-            admit_cpu_resident(record, initial_tick)?,
+            admit_cpu_resident(record, initial_tick)
+                .map_err(|error| format!("CPU founder admission: {error}"))?,
         );
     }
 
@@ -1549,7 +1539,10 @@ fn run_cpu_cohort(
                     .organism_registry()
                     .get(id)
                     .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
-                slot.insert(admit_cpu_resident(record, admit_tick)?);
+                slot.insert(
+                    admit_cpu_resident(record, admit_tick)
+                        .map_err(|error| format!("CPU offspring admission: {error}"))?,
+                );
             }
         }
 
@@ -1667,25 +1660,24 @@ fn run_cpu_cohort(
                 &finalized_recall,
                 &effects,
                 enabled_routes,
-                resident
-                    .extra_synapses
-                    .iter()
-                    .cloned()
-                    .chain(alife_training::cpu::cpu_structural_synapses(
-                        &resident.phenotype,
-                        &resident.structural,
-                    ))
-                    .collect(),
+                alife_training::cpu::cpu_structural_synapses(
+                    &resident.phenotype,
+                    &resident.structural,
+                )
+                .collect(),
             )?;
             apply_vnext_semantic_role_summary_cpu(
                 &mut replay_tick.encoded_inputs,
                 &frame,
                 &effects,
-                &resident.vnext_config,
+                &resident.vnext.config,
             );
-            let output = resident
-                .neural
-                .advance(&resident.trainer, replay_tick, &effects)?;
+            let output = resident.neural.advance_with_vnext(
+                &resident.trainer,
+                replay_tick,
+                &effects,
+                Some(&mut resident.vnext),
+            )?;
             sampling_counter = sampling_counter.wrapping_add(1);
             let action = sample_cpu_joint_action(
                 &resident.phenotype,
@@ -1856,13 +1848,16 @@ fn run_cpu_cohort(
                 work,
                 pre_context,
             )?;
-            resident.neural.apply_credit(
-                &resident.trainer,
-                &patch,
-                &receptor_frame,
-                &dev_before,
-                record.phenotype().brain_genome.plasticity_parameters(),
-            )?;
+            resident
+                .neural
+                .apply_credit(
+                    &resident.trainer,
+                    &patch,
+                    &receptor_frame,
+                    &dev_before,
+                    record.phenotype().brain_genome.plasticity_parameters(),
+                )
+                .map_err(|error| format!("CPU outcome at tick {tick_before:?}: {error}"))?;
             let credit = alife_core::OutcomeCreditPacket::from_sealed_patch(&patch)?
                 .with_biochemical_receptors(&receptor_frame)?;
             CpuReplayEvent::record(

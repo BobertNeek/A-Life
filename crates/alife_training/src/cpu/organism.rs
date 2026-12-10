@@ -172,8 +172,19 @@ impl CpuOrganismState {
     pub fn advance(
         &mut self,
         founder: &CpuFoundationTrainer,
+        context: TrainingReplayTick,
+        effects: &NeuralReceptorEffects,
+    ) -> Result<CpuDecisionOutput, TrainingError> {
+        self.advance_with_vnext(founder, context, effects, None)
+    }
+
+    /// Each live organism owns its inherited routing and current KV scratchpad.
+    pub fn advance_with_vnext(
+        &mut self,
+        founder: &CpuFoundationTrainer,
         mut context: TrainingReplayTick,
         effects: &NeuralReceptorEffects,
+        vnext: Option<&mut crate::VNextReplayContext>,
     ) -> Result<CpuDecisionOutput, TrainingError> {
         effects.validate_contract()?;
         let tick = effects.source_tick.raw();
@@ -202,19 +213,21 @@ impl CpuOrganismState {
                 .memory_channel()
                 .map_or(0., |m| m.max_candidate_gain()),
         };
-        q.validate_for(p)?;
-        let tape = founder.forward(&q)?;
+        let generation = self
+            .checkpoint
+            .dispatch_generation
+            .checked_add(1)
+            .ok_or_else(invalid)?;
+        let tape = match vnext {
+            Some(vnext) => founder.forward_with_vnext(&q, vnext)?,
+            None => founder.forward(&q)?,
+        };
         let pre = if context.microstep_count == 0 {
             self.checkpoint.inactive_activations.clone()
         } else {
             tape.a[context.microstep_count as usize - 1].clone()
         };
         let logits = tape.evaluation.candidate_logits[0].clone();
-        let generation = self
-            .checkpoint
-            .dispatch_generation
-            .checked_add(1)
-            .ok_or_else(invalid)?;
         self.checkpoint.inactive_activations = pre.clone();
         self.checkpoint.neural = TrainingInitialState {
             activations: tape.evaluation.final_activations[0].clone(),
@@ -571,6 +584,40 @@ mod tests {
             consolidation_gate: 0.,
         }
     }
+    #[test]
+    fn inherited_vnext_edges_and_private_scratch_are_used_on_a_live_decision() {
+        let (founder, _, _) = fixture();
+        let staged = staged_fixture(&founder, false, false, 1);
+        let p = founder.phenotype();
+        let state =
+            CpuOrganismState::new(p, OrganismId(1), staged.checkpoint.neural.clone()).unwrap();
+        let tick = staged.pending.unwrap().context;
+        let mut ordinary = state.clone();
+        let mut routed = state;
+        let initial_kv = vec![0.25; alife_core::VNEXT_KV_LEN];
+        let mut vnext = crate::VNextReplayContext {
+            config: VNextNeuralConfig {
+                kv_scratchpad_enabled: true,
+                kv_write_gain: 0.,
+                kv_decay: 0.5,
+                ..Default::default()
+            },
+            sparse_edges: (0..104).map(|src| (src, 1024, 0.2)).collect(),
+            initial_kv_scratchpad: initial_kv.clone(),
+        };
+        ordinary
+            .advance(&founder, tick.clone(), &effects())
+            .unwrap();
+        routed
+            .advance_with_vnext(&founder, tick, &effects(), Some(&mut vnext))
+            .unwrap();
+        assert_ne!(
+            ordinary.neural_state().activations[1024],
+            routed.neural_state().activations[1024]
+        );
+        assert_ne!(vnext.initial_kv_scratchpad, initial_kv);
+    }
+
     fn staged_fixture(
         founder: &CpuFoundationTrainer,
         vocal: bool,
