@@ -2,7 +2,7 @@ use super::*;
 mod teaching_feedback;
 mod thermal_shelter;
 use crate::foundation_training::food_outcome::{
-    FoodOutcomeObservation, FoodOwnershipSnapshot, FoundationFoodOutcome, ownership,
+    ownership, FoodOutcomeObservation, FoodOwnershipSnapshot, FoundationFoodOutcome,
 };
 use crate::foundation_training_cycle::{continuous_world, retained_navigation_tasks as navigation};
 use crate::gpu_live_runtime::workbench::DecisionEvidenceRow;
@@ -670,7 +670,9 @@ impl RoomCut {
                             .map_err(Error::request)?;
                         record_homeostasis = true;
                         observed_props.push(("navigation_target".to_owned(), state.target));
-                        let obstacles: Vec<_> = state.walls.iter()
+                        let obstacles: Vec<_> = state
+                            .walls
+                            .iter()
                             .filter_map(|id| {
                                 let wall = room.world.entity(*id)?;
                                 let (p, r) = (wall.position, wall.radius);
