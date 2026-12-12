@@ -32,6 +32,8 @@ pub(in crate::production_voxel_renderer) fn install(app: &mut App) {
     rain::install(app);
     foliage::install(app);
     terrain_layers::install(app);
+    illumination::install(app);
+    shoreline::install(app);
     hearthling::install_fur(app);
     app.add_systems(
         bevy::prelude::PostUpdate,
@@ -516,6 +518,7 @@ fn color_vec(color: Color) -> Vec4 {
 }
 
 pub(super) fn enable_hdr(entity: &mut EntityWorldMut) {
+    illumination::enable(entity);
     use bevy::post_process::bloom::{Bloom, BloomPrefilter};
     entity.insert((
         Hdr,
@@ -532,6 +535,7 @@ pub(super) fn enable_hdr(entity: &mut EntityWorldMut) {
 }
 
 pub(super) fn disable_hdr(entity: &mut EntityWorldMut) {
+    illumination::disable(entity);
     entity.remove::<(Hdr, bevy::post_process::bloom::Bloom)>();
 }
 

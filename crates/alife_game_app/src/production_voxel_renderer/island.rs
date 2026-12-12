@@ -2,6 +2,7 @@
 pub(super) mod atmosphere;
 mod foliage;
 mod garden_ground;
+mod illumination;
 pub(super) use garden_ground::RaisedBed;
 pub(super) mod materials;
 mod nursery;

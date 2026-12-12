@@ -252,6 +252,19 @@ pub(in crate::production_voxel_renderer) fn sync(world: &mut World) {
         entity.insert(baseline);
         materials::enable_hdr(&mut entity);
     }
+    let graphics = world.get_resource::<super::super::settings_runtime::GraphicsQualityRuntime>();
+    let optics = illumination::IslandLight::new(
+        graphics.map_or(0.65, |g| g.ao_strength),
+        graphics.is_none_or(|g| g.contact_shadows_enabled),
+        lighting.lux,
+        raining,
+    );
+    for mut setting in world
+        .query::<&mut illumination::IslandLight>()
+        .iter_mut(world)
+    {
+        setting.set_if_neq(optics);
+    }
     let gfx_settings = world
         .get_resource::<super::super::settings_runtime::GraphicsQualityRuntime>()
         .map(|g| (g.atmospheric_fog, g.effects_quality));

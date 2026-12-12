@@ -5,7 +5,28 @@ use bevy::{
     asset::RenderAssetUsages,
     camera::visibility::VisibilityRange,
     mesh::{Indices, PrimitiveTopology},
+    pbr::{ExtendedMaterial, MaterialExtension, MaterialPlugin},
+    render::render_resource::AsBindGroup,
+    shader::ShaderRef,
 };
+
+type BankMaterial = ExtendedMaterial<StandardMaterial, ShingleDetail>;
+
+#[derive(Asset, AsBindGroup, TypePath, Clone)]
+struct ShingleDetail {
+    #[uniform(100)]
+    quartz: Vec4,
+}
+
+impl MaterialExtension for ShingleDetail {
+    fn fragment_shader() -> ShaderRef {
+        "shaders/island_shingle.wgsl".into()
+    }
+}
+
+pub(super) fn install(app: &mut App) {
+    app.add_plugins(MaterialPlugin::<BankMaterial>::default());
+}
 
 #[derive(Default)]
 struct Shingle {
@@ -43,27 +64,42 @@ impl Shingle {
         let color = Vec3::new(0.095, 0.10, 0.11)
             .lerp(Vec3::new(0.39, 0.30, 0.185), scatter(seed + 3))
             * (1.0 - 0.44 * wet);
-        for (j, (height, width)) in [(-0.48, 0.85), (0.11, 1.), (0.43, 0.60), (0.49, 0.)]
-            .into_iter()
-            .enumerate()
+        let lean = (scatter(seed + 4) - 0.5) * 0.51;
+        let thickness = 0.68 + 0.56 * scatter(seed + 14);
+        for (j, (height, width)) in [
+            (-0.48, 0.81),
+            (0.08, 1.),
+            (0.32, 0.83),
+            (0.44, 0.52),
+            (0.48, 0.),
+        ]
+        .into_iter()
+        .enumerate()
         {
             let offset = self.vertices.len() as u32;
-            for i in 0..7 {
-                let theta = i as f32 * std::f32::consts::TAU / 7.;
+            const SIDES: u32 = 9;
+            for i in 0..SIDES {
+                let theta = i as f32 * std::f32::consts::TAU / SIDES as f32;
                 let side = major * theta.cos() + minor * (ratio * theta.sin());
-                let r = width * (0.81 + scatter(seed + 5 + i) * 0.24);
-                let v = base + radius * (side * r + up * height * ratio);
-                let normal = (side * width + up * (height + 0.44)).normalize();
+                let r = width * (0.79 + scatter(seed + 5 + i) * 0.29);
+                let top = height * thickness + r * (0.12 * scatter(seed + 25 + i) - 0.06);
+                let v = base + radius * (side * r + major * lean * height + up * top * ratio);
+                let normal = (side * width * width + up * (height + 0.26)).normalize();
                 self.vertices.push(v.to_array());
                 self.normals.push(normal.to_array());
                 self.colors
-                    .push((color * (0.50 + height * 1.06)).extend(1.).to_array());
+                    // Alpha encodes stone wetness. Blades use 1.0.
+                    .push(
+                        (color * (0.33 + height.max(0.0) * 1.38))
+                            .extend(wet * 0.75)
+                            .to_array(),
+                    );
                 if j > 0 {
                     let a = offset + i;
-                    let b = offset + (i + 1) % 7;
-                    self.triangles.extend([a - 7, a, b - 7]);
-                    if j < 3 {
-                        self.triangles.extend([b - 7, a, b]);
+                    let b = offset + (i + 1) % SIDES;
+                    self.triangles.extend([a - SIDES, a, b - SIDES]);
+                    if width > 0.0 {
+                        self.triangles.extend([b - SIDES, a, b]);
                     }
                 }
             }
@@ -190,10 +226,15 @@ pub(super) fn spawn(world: &mut World) {
     };
     let clusters = shore_bars(&island.surface, water);
     let material = world
-        .resource_mut::<Assets<StandardMaterial>>()
-        .add(StandardMaterial {
-            perceptual_roughness: 0.52,
-            ..default()
+        .resource_mut::<Assets<BankMaterial>>()
+        .add(BankMaterial {
+            base: StandardMaterial {
+                perceptual_roughness: 0.72,
+                ..default()
+            },
+            extension: ShingleDetail {
+                quartz: Vec4::new(0.48, 0.43, 0.31, 0.45),
+            },
         });
     for mut batch in clusters.into_values() {
         let center = batch.recenter();
@@ -216,7 +257,6 @@ pub(super) fn spawn(world: &mut World) {
                 end_margin: 57.0..75.0,
                 use_aabb: false,
             },
-            NotShadowCaster,
             bevy::picking::Pickable::IGNORE,
             Fvr04ProductionRuntimeSceneRoot,
         ));
