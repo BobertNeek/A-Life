@@ -33,6 +33,7 @@ pub(in crate::production_voxel_renderer) fn install(app: &mut App) {
     foliage::install(app);
     terrain_layers::install(app);
     illumination::install(app);
+    sanctuary_render::install(app);
     shoreline::install(app);
     hearthling::install_fur(app);
     app.add_systems(
@@ -137,18 +138,11 @@ struct Emission {
 const GLOW_ART: &[(&str, &[Emission])] = &[
     (
         "sanctuary/hearth_pavilion",
-        &[
-            Emission {
-                material: "HearthFlame",
-                daylight: 0.60,
-                evening: 1.12,
-            },
-            Emission {
-                material: "Cinder",
-                daylight: 0.40,
-                evening: 1.,
-            },
-        ],
+        &[Emission {
+            material: "Cinder",
+            daylight: 0.40,
+            evening: 1.,
+        }],
     ),
     (
         "sanctuary/volcanic_emberstone",

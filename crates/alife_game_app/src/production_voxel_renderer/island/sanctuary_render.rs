@@ -5,6 +5,53 @@ use alife_world::sanctuary::{sanctuary_placements, SanctuaryModel};
 use bevy::camera::primitives::Aabb;
 use bevy::gltf::GltfAssetLabel;
 use bevy::math::bounding::{Aabb3d, RayCast3d};
+use bevy::{
+    pbr::{ExtendedMaterial, MaterialExtension, MaterialPlugin},
+    render::render_resource::AsBindGroup,
+    shader::ShaderRef,
+};
+
+#[derive(Asset, TypePath, AsBindGroup, Clone)]
+struct Flame {
+    #[uniform(100)]
+    radiance: Vec4,
+}
+
+impl MaterialExtension for Flame {
+    fn fragment_shader() -> ShaderRef {
+        "shaders/island_flame.wgsl".into()
+    }
+    fn enable_prepass() -> bool {
+        false
+    }
+    fn enable_shadows() -> bool {
+        false
+    }
+}
+
+type Fire = ExtendedMaterial<StandardMaterial, Flame>;
+
+#[derive(Resource)]
+struct HearthMaterial(Handle<Fire>);
+
+pub(super) fn install(app: &mut App) {
+    app.add_plugins(MaterialPlugin::<Fire>::default());
+    let fire = app.world_mut().resource_mut::<Assets<Fire>>().add(Fire {
+        base: StandardMaterial {
+            alpha_mode: bevy::render::alpha::AlphaMode::Blend,
+            cull_mode: None,
+            double_sided: true,
+            ..default()
+        },
+        extension: Flame {
+            radiance: Vec4::new(5.2, 1.34, 0.11, 1.),
+        },
+    });
+    app.insert_resource(HearthMaterial(fire));
+}
+
+// Local origin of the two intersecting fire planes in the pavilion GLB.
+const COALS: Vec3 = Vec3::new(0., 0.21, -2.13);
 
 #[derive(Component)]
 struct SanctuaryLod {
@@ -107,7 +154,7 @@ pub(super) fn start(world: &mut World, terrain: &alife_world::WorldTerrain) {
             let offset = if emberstone {
                 Vec3::new(0., 0.83, 0.)
             } else {
-                Vec3::new(0., 1.04, -1.48)
+                COALS + Vec3::new(0., 0.49, 0.32)
             };
             let source = pose.transform_point(offset);
             world.spawn((
@@ -119,10 +166,10 @@ pub(super) fn start(world: &mut World, terrain: &alife_world::WorldTerrain) {
                 Transform::from_translation(source),
                 HearthLight { emberstone },
                 PointLight {
-                    intensity: 1400.,
-                    color: Color::srgb(1., 0.56, 0.20),
-                    range: if emberstone { 5.8 } else { 14.5 },
-                    radius: if emberstone { 0.24 } else { 0.36 },
+                    intensity: if emberstone { 2800. } else { 19_000. },
+                    color: Color::srgb(1., 0.54, 0.18),
+                    range: if emberstone { 5.8 } else { 6.0 },
+                    radius: if emberstone { 0.24 } else { 0.20 },
                     shadows_enabled: !emberstone,
                     ..default()
                 },
@@ -131,7 +178,7 @@ pub(super) fn start(world: &mut World, terrain: &alife_world::WorldTerrain) {
             let mote_source = pose.transform_point(if emberstone {
                 Vec3::new(0., 0.83, 0.)
             } else {
-                Vec3::new(0., 0.86, -2.01)
+                COALS + Vec3::new(0., 0.18, 0.11)
             });
             for index in 0..10 {
                 world.spawn((
@@ -226,11 +273,33 @@ fn configure_scene(
     parents: Query<&ChildOf>,
     meshes: Query<(), With<Mesh3d>>,
     small: Query<(), With<SmallDressing>>,
+    fire: Res<HearthMaterial>,
     mut commands: Commands,
 ) {
     for child in children.iter_descendants(ready.entity) {
         let mut entity = commands.entity(child);
         entity.insert(bevy::picking::Pickable::IGNORE);
+        if names
+            .get(child)
+            .is_ok_and(|name| name.as_str() == "Hearth_firelight_L0")
+        {
+            // The animated light replaces the embedded glTF preview light.
+            entity.remove::<PointLight>();
+        }
+        if meshes.contains(child)
+            && std::iter::once(child)
+                .chain(parents.get(child).ok().map(ChildOf::parent))
+                .any(|id| {
+                    names
+                        .get(id)
+                        .is_ok_and(|name| name.as_str().starts_with("Hearth_HearthFlame_"))
+                })
+        {
+            entity
+                .remove::<MeshMaterial3d<StandardMaterial>>()
+                .insert((MeshMaterial3d(fire.0.clone()), NotShadowCaster));
+            continue;
+        }
         if small.contains(ready.entity) {
             entity.insert(NotShadowCaster);
         } else if meshes.contains(child) {
@@ -370,9 +439,11 @@ pub(in crate::production_voxel_renderer) fn update(world: &mut World) {
         let base = if hearth.emberstone {
             2800.
         } else if evening {
-            34_000.
+            9200.
+        } else if climate.weather == alife_world::IslandWeather::Rain {
+            14_000.
         } else {
-            1400.
+            19_000.
         };
         light.intensity =
             base * (1. + (elapsed * 11.3).sin() * 0.085 + (elapsed * 20.7).sin() * 0.055);
@@ -390,16 +461,28 @@ pub(in crate::production_voxel_renderer) fn update(world: &mut World) {
         .iter_mut(world)
     {
         let active = mote.index < max_motes
-            && (mote.emberstone || evening)
+            && (mote.emberstone || evening || mote.index < 4)
             && focus.distance(mote.source) < 85.;
         if active {
             let index = f32::from(mote.index);
-            let t = (elapsed * (0.41 + index * 0.009) + index * 0.173).fract();
-            let angle = 2.399_96 * index + t * 2.;
-            let drift = 0.11 + 0.20 * t;
-            pose.translation =
-                mote.source + Vec3::new(angle.cos() * drift, t * 1.65, angle.sin() * drift);
-            pose.scale = Vec3::splat((1. - t).sqrt() * (0.49 + 0.065 * index));
+            let cycle = elapsed * (0.56 + index * 0.031) + index * 0.618;
+            let t = cycle.fract();
+            let angle = 2.399_96 * index + cycle.floor() * 1.73;
+            let sway = angle + 5. * t;
+            let height = if mote.emberstone {
+                1.65
+            } else {
+                0.74 + 0.17 * angle.sin()
+            };
+            pose.translation = mote.source
+                + Vec3::new(
+                    angle.cos() * 0.32 + 0.095 * t * sway.sin(),
+                    height * t * (1.4 - 0.4 * t),
+                    angle.sin() * 0.12 + 0.045 * t * sway.cos(),
+                );
+            let size = (t * (1. - t)).sqrt() * (0.50 + 0.14 * angle.cos());
+            pose.scale = Vec3::new(0.75, 1.75, 0.75) * size;
+            pose.rotation = Quat::from_rotation_z(-0.34 * sway.cos());
         }
         visibility.set_if_neq(if active {
             Visibility::Inherited
