@@ -280,7 +280,9 @@ impl CoatWetness {
         }
         self.last_authority = Some((tick, wetness));
         let exposed = rain_exposed || self.wading;
-        let target = if exposed { wetness.max(0.86) } else { 0. };
+        // Dry the extra surface sheen towards the body's recorded moisture.
+        // A newly loaded creature starts at that same level.
+        let target = if exposed { wetness.max(0.86) } else { wetness };
         let rate = if exposed { 1.8 } else { drying_rate };
         self.displayed += (target - self.displayed) * (1. - (-delta * rate).exp());
     }
@@ -400,6 +402,16 @@ mod tests {
             assert_eq!(coat.tag().0 >> 8, pigment);
             assert_ne!(coat.tag().0 & 255, 0);
         }
+    }
+
+    #[test]
+    fn drying_never_erases_retained_moisture_between_ticks() {
+        let mut coat = CoatWetness::default();
+        coat.sample(Tick::ZERO, 1., true, 0.25, 0.1);
+        for frame in 0..600 {
+            coat.sample(Tick::new(1 + frame / 4), 0.82, false, 0.25, 1. / 60.);
+        }
+        assert!((0.82..0.84).contains(&coat.displayed));
     }
 
     #[test]

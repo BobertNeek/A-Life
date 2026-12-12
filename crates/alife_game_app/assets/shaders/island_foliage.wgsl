@@ -30,12 +30,17 @@ fn vertex(in: Vertex) -> VertexOutput {
     let model = mesh_functions::get_world_from_local(in.instance_index);
     var position = mesh_functions::mesh_position_local_to_world(model, vec4(in.position, 1.0));
     let distant = wind.settings.x < -0.5;
-#ifdef VERTEX_UVS_A
-    // The far forest shares one mesh. Clip whole crowns at the same range
-    // used for streaming the individual trees, with no per-tree CPU work.
-    if distant && distance(in.uv, wind.focus.xz) < wind.settings.z {
-        out.position = vec4(0.0, 0.0, -1.0, 1.0);
-        return out;
+    var fill = 1.0;
+#ifdef VERTEX_UVS_B
+    // Root distance is constant across all branch and wood triangles.
+    // Feather the proxy in just before the streamed scene is retired.
+    if distant {
+        let range = distance(in.uv_b, wind.focus.xz);
+        fill = smoothstep(wind.settings.z - 6.0, wind.settings.z - 0.75, range);
+        if fill <= 0.0 {
+            out.position = vec4(0.0, 0.0, -1.0, 1.0);
+            return out;
+        }
     }
 #endif
     let instanced_grass = wind.settings.x > 1.5;
@@ -72,7 +77,10 @@ fn vertex(in: Vertex) -> VertexOutput {
         let bed_y = dot(bed.rg * 255.0, vec2(256.0, 1.0)) / 128.0 - 128.0;
         soil = textureSampleLevel(pigment, pigment_sampler, uv, 0.0).rgb;
         let growth = smoothstep(-0.009, 0.048, soil.g - soil.r * 0.86);
-        openness = bed.a;
+        // Hearth footprint at PAVILION_XZ plus the authored COALS offset.
+        // Suppress the entire tuft, including its petals, under the firepit.
+        let hearth = root - vec2(95.0,182.87);
+        openness = bed.a * smoothstep(1.32,2.15,dot(hearth,hearth));
         if wind.garden.z > 0.0 {
             let cover_uv = (root - wind.garden.xy) * wind.garden.z;
             let cover = textureSampleLevel(garden_cover, garden_sampler, cover_uv, 0.0).r;
@@ -100,8 +108,23 @@ fn vertex(in: Vertex) -> VertexOutput {
     let time = globals.time;
     let gust = sin(time * 1.17 - dot(root, vec2(0.105, 0.079)));
     let flutter = sin(time * 2.43 + dot(root, vec2(0.81, 0.42)));
-    let sway = (gust * 0.75 + flutter * 0.25) * anchor * select(wind.settings.y * 0.32, 0.0, distant);
-    position += vec4(sway, 0.0, sway * 0.54, 0.0);
+    if grass {
+        let sway = (gust * 0.75 + flutter * 0.25) * anchor * wind.settings.y * 0.32;
+        position += vec4(sway, 0.0, sway * 0.54, 0.0);
+    } else {
+#ifdef VERTEX_COLORS
+        if distant {
+            // Bark has zero weight. Keep the silhouette stable at subpixel sizes.
+            anchor = in.color.a * 0.42;
+        }
+#endif
+        // A slow travelling front, a delayed crosswind and a small vertical
+        // lift. Use spatial phases so neighbouring branches move together.
+        let curl = sin(time * 1.68 + dot(root, vec2(-0.29, 0.37)) - position.y * 0.58);
+        let front = gust * (0.77 + 0.18 * curl) + 0.17 * flutter;
+        let bend = vec3(front, 0.16 * flutter + 0.09 * curl, 0.49 * front + 0.21 * curl);
+        position += vec4(bend * (anchor * wind.settings.y * 0.32), 0.0);
+    }
     out.world_position = position;
     out.position = position_world_to_clip(position.xyz);
 #ifdef VERTEX_NORMALS
@@ -112,7 +135,7 @@ fn vertex(in: Vertex) -> VertexOutput {
     out.uv = vec2(in.uv.x - 4.0*tier, in.uv.y);
 #endif
 #ifdef VERTEX_UVS_B
-    out.uv_b = in.uv_b;
+    out.uv_b = select(in.uv_b, vec2(fill, 0.0), distant);
 #ifdef VERTEX_NORMALS
     if instanced_grass && organ < -5.5 {
         // The centre of the pollen dome has a vertical normal. Its ring
@@ -162,37 +185,39 @@ fn vertex(in: Vertex) -> VertexOutput {
 
 @fragment
 fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> FragmentOutput {
-    var surface = pbr_input_from_standard_material(in, is_front || wind.settings.x > 0.5);
-    surface.material.base_color = alpha_discard(surface.material, surface.material.base_color);
+    let distant = wind.settings.x < -0.5;
+    let leaves = !distant && wind.settings.x < 0.5;
+    var surface = pbr_input_from_standard_material(in, is_front || wind.settings.x > 0.5 || distant);
+    var transmission = wind.settings.z;
+#ifdef VERTEX_UVS_B
 #ifdef VERTEX_UVS_A
-    if wind.settings.x < -0.5 {
-        // Break up the broad facets at the scale of boughs, filtering out
-        // gaps before a cluster becomes smaller than a screen pixel.
-        let pos = in.world_position.xyz;
-        let bough = pos.xz * 0.89 + pos.y * vec2(0.71,-0.85);
-        let area = max(length(dpdx(bough)),length(dpdy(bough)));
-        let visibility = 1.0 - smoothstep(0.52,1.45,area);
-        let broad = sky_noise(bough * 0.78);
-        let small = sky_noise(bough * 2.54);
-        let cluster = mix(broad,small,0.41 * (1.0 - smoothstep(0.26,0.91,area)));
-        let leaf = smoothstep(0.30,0.72,cluster);
-        let edge = 1.0 - abs(dot(surface.N,surface.V));
-        // The shared ridge mesh tags bark explicitly, including pale birches.
 #ifdef VERTEX_COLORS
-        let crown = in.color.a;
-#else
-        let crown = 1.0;
-#endif
-        if cluster < (0.227 + edge * 0.29) * visibility * crown {
+    if distant {
+        // Trunk vertices have zero alpha. Their pigment comes straight from
+        // the mesh. Only sprays sample the alpha mask for silhouette coverage.
+        let footprint = max(length(dpdx(in.uv)), length(dpdy(in.uv)));
+        let crown = in.color.a > 0.5;
+        let fine = smoothstep(0.16, 0.62, footprint);
+        let cutoff = mix(0.40, 0.21, fine);
+        if crown && surface.material.base_color.a < cutoff {
             discard;
         }
-        let tint = mix(vec3(0.30,0.42,0.40),vec3(1.94,1.66,0.87),leaf);
-        let light = 0.34 * max(0.0,small - 0.54) * vec3(1.0,0.94,0.42);
-        surface.material.base_color = vec4(mix(surface.material.base_color.rgb,
-            surface.material.base_color.rgb*tint + light,visibility*crown),1.0);
+        if in.uv_b.x < 1.0 {
+            let dither = fract(52.982 * fract(dot(floor(in.position.xy), vec2(0.06711056,0.00583715))));
+            if dither > in.uv_b.x {
+                discard;
+            }
+        }
+        let dye = select(in.color.rgb, surface.material.base_color.rgb, crown);
+        surface.material.base_color = vec4(dye, 1.0);
+        transmission = select(0.0, 0.19, crown);
     }
 #endif
-    let leaves = wind.settings.x > -0.5 && wind.settings.x < 0.5;
+#endif
+#endif
+    // Bevy forces opaque materials to alpha one here. Resolve the distant
+    // branch mask first so that its transparent margins remain open.
+    surface.material.base_color = alpha_discard(surface.material, surface.material.base_color);
 #ifdef VERTEX_UVS_A
     if wind.settings.x > 1.5 {
         let width = fwidth(in.uv.x);
@@ -242,20 +267,30 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             mix(vec3(1.0),finish,visible),1.0);
     }
 #endif
-    if leaves {
-        let dye = surface.material.base_color.rgb;
-        let chroma = smoothstep(0.0, 0.07, dye.g - dye.r * 0.86);
-        let canopy = 0.5 + 0.5 * sin(dot(in.world_position.xyz, vec3(0.73, 1.17, 0.53)));
-        surface.material.base_color = vec4(dye * mix(vec3(1.0),
-            mix(vec3(0.67,0.86,0.72), vec3(1.12,1.14,0.82),canopy),chroma),surface.material.base_color.a);
-    }
     let light = wind.sunlight.xyz;
     let through = max(0.0, -dot(surface.N, light));
     let ray = normalize(view.world_position - in.world_position.xyz);
     let behind = pow(max(0.0, dot(-ray, light)), 3.0);
-    let scatter = (through * 0.54 + behind * 0.72) * max(0.0, select(wind.settings.z, 0.0, wind.settings.x < -0.5)) * wind.sunlight.w;
+    var scatter = (through * 0.54 + behind * 0.72) * transmission * wind.sunlight.w;
+    if leaves {
+        let dye = surface.material.base_color.rgb;
+        let green = smoothstep(0.0, 0.038, dye.g - dye.r * 0.78);
+        // Bent canopy normals supply skylight on the shaded side of cards.
+        // Keep the texture normal for sun glints and the backlight response.
+        let n = normalize(in.world_normal);
+        let exposed = smoothstep(-0.3, 0.94, dot(n, light));
+        let summer = mix(vec3(0.64,0.96,0.89), vec3(1.04,1.19,0.78), exposed);
+        let pigment_color = dye * mix(vec3(1.0), summer, green);
+        surface.material.base_color = vec4(pigment_color, surface.material.base_color.a);
+        let wax = smoothstep(0.010, 0.18, max(dye.r, dye.g));
+        surface.material.perceptual_roughness = mix(surface.material.perceptual_roughness, 0.57, 0.42*wax);
+        let grazing = 1.0 - abs(dot(surface.N, ray));
+        let veins = mix(0.57, 1.26, wax);
+        scatter += wind.sunlight.w * veins * (0.084 + 0.12 * exposed
+            + 0.31 * through + 0.39 * behind * grazing * grazing);
+    }
     var color = apply_pbr_lighting(surface);
-    color += vec4(surface.material.base_color.rgb * vec3(1.0, 0.79, 0.38) * scatter, 0.0);
+    color += vec4(surface.material.base_color.rgb * vec3(1.0, 0.88, 0.46) * scatter, 0.0);
     var out: FragmentOutput;
     out.color = main_pass_post_lighting_processing(surface, color);
     return out;

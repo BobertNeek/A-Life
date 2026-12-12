@@ -1,11 +1,10 @@
 //! Shared, textured PBR wind materials and instanced ground cover.
+mod canopy;
 mod meadow;
 use super::*;
 use bevy::{
-    asset::RenderAssetUsages,
     camera::primitives::Aabb,
     math::UVec4,
-    mesh::{Indices, PrimitiveTopology},
     pbr::{ExtendedMaterial, MaterialExtension, MaterialPlugin},
     render::render_resource::{AsBindGroup, ShaderType},
     shader::ShaderRef,
@@ -70,7 +69,8 @@ pub(super) struct WindMaterials {
     patches: [Handle<Mesh>; 3],
     pub(super) root_map: Handle<Image>,
     pub(super) cover: MeadowCover,
-    canopy: Option<Handle<FoliageMaterial>>,
+    canopy: Vec<Handle<FoliageMaterial>>,
+    branch_textures: Vec<Handle<Image>>,
     shared: Wind,
     next_cull: f32,
     last_foliage_ratio: f32,
@@ -101,199 +101,39 @@ impl MeadowCover {
 
 pub(super) const TREE_RANGE: f32 = 158.0;
 
-// Beyond the authored scenes, keep the wooded ridgelines in one opaque draw.
-// UV0 holds each tree's root in world space for the distance hand-off.
+// Batch all trees of a species together. The shader clips the entire tree
+// using the same root and focus as sanctuary_render::update_dressing.
 pub(super) fn distant_canopy(world: &mut World) {
-    let mut positions = Vec::new();
-    let mut normals = Vec::new();
-    let mut colors = Vec::new();
-    let mut roots = Vec::new();
-    let mut indices = Vec::new();
-    for (i, row) in alife_world::island_dressing::island_dressing()
-        .iter()
-        .enumerate()
-    {
-        let (height, width, dye) = match row.kind.as_str() {
-            "highland_pine" => (13.8, 3.6, [0.035, 0.11, 0.065]),
-            "coastal_cypress" => (9.9, 3.5, [0.055, 0.14, 0.06]),
-            "silver_birch" => (9.5, 3.2, [0.13, 0.25, 0.047]),
-            "hearth_oak" => (10.1, 5.6, [0.071, 0.17, 0.035]),
-            "autumn_maple" => (10.4, 4.0, [0.42, 0.12, 0.023]),
-            "river_willow" => (9.0, 5.8, [0.085, 0.21, 0.06]),
-            "golden_peach_tree" | "lantern_pear_tree" | "sun_fig_tree" => {
-                (5.0, 3.1, [0.09, 0.20, 0.04])
-            }
-            _ => continue,
-        };
-        let root = Vec3::from_array(row.position);
-        let pine = row.kind == "highland_pine";
-        let seed = i as u32 * 43;
-        let tint = Vec3::from_array(dye) * (0.72 + 0.5 * scatter(seed));
-        // A tapered trunk and overlapping, independently tilted boughs.
-        // Each closed lobe costs 12 vertices. UV0 is still the parent root,
-        // even on lobes which project past the trunk at the hand-off.
-        let mut lobe = |id: u32, center: Vec3, radii: Vec3, shade: Vec3, is_trunk: bool| {
-            const SIDES: u32 = 5;
-            let base = positions.len() as u32;
-            let key = seed + id * 83;
-            let mut push = |offset: Vec3, normal: Vec3, gain: f32| {
-                positions.push((root + (center + radii * offset) * row.scale).to_array());
-                normals.push(normal.to_array());
-                colors.push(
-                    (shade * gain)
-                        .extend(if is_trunk { 0. } else { 1. })
-                        .to_array(),
-                );
-                roots.push(root.xz().to_array());
-            };
-            let axis = Vec3::new(
-                0.22 * scatter(key + 2) - 0.11,
-                1.,
-                0.29 * scatter(key + 5) - 0.145,
-            );
-            push(-axis, Vec3::NEG_Y, 0.44);
-            for layer in 0..2 {
-                let upper = layer == 1;
-                let y = if is_trunk {
-                    if upper {
-                        0.89
-                    } else {
-                        -0.95
-                    }
-                } else if upper {
-                    0.43
-                } else {
-                    -0.44
-                };
-                for k in 0..SIDES {
-                    let angle = row.yaw
-                        + id as f32 * 2.4
-                        + (k as f32 + 0.34 * layer as f32) * std::f32::consts::TAU / SIDES as f32;
-                    let radial = Vec3::new(angle.cos(), 0., angle.sin());
-                    let r = scatter(key + 7 + layer * SIDES + k);
-                    let radius = if is_trunk {
-                        1. - 0.36 * y
-                    } else if pine && upper {
-                        0.47
-                    } else {
-                        0.78 + 0.31 * r
-                    };
-                    let at =
-                        radial * radius + axis * (y + if is_trunk { 0. } else { (r - 0.5) * 0.32 });
-                    let tilt = if is_trunk {
-                        0.
-                    } else if pine {
-                        0.45
-                    } else {
-                        y
-                    };
-                    push(
-                        at,
-                        (radial + Vec3::Y * tilt).normalize(),
-                        0.82 + 0.31 * y + 0.18 * r,
-                    );
-                }
-            }
-            push(axis, Vec3::Y, 1.34);
-            for k in 0..SIDES {
-                let a = base + 1 + k;
-                let b = base + 1 + (k + 1) % SIDES;
-                let c = a + SIDES;
-                let d = b + SIDES;
-                indices.extend([base, a, b, a, c, b, b, c, d, c, base + 1 + SIDES * 2, d]);
-            }
-        };
-        let birch = row.kind == "silver_birch";
-        let willow = row.kind == "river_willow";
-        let bark = if birch {
-            Vec3::new(0.32, 0.29, 0.22)
-        } else {
-            Vec3::new(0.064, 0.037, 0.017)
-        };
-        let trunk = width * if birch { 0.055 } else { 0.068 };
-        lobe(
-            0,
-            Vec3::Y * height * 0.28,
-            Vec3::new(trunk, height * 0.36, trunk),
-            bark,
-            true,
-        );
-        if pine {
-            for j in 0..5 {
-                let t = j as f32 * 0.25;
-                let radius = width * (1. - 0.63 * t);
-                let center = Vec3::Y * height * (0.37 + 0.48 * t);
-                lobe(
-                    j + 1,
-                    center,
-                    Vec3::new(radius, height * (0.21 - 0.05 * t), radius),
-                    tint * (0.67 + 0.52 * t),
-                    false,
-                );
-            }
-        } else {
-            let sway =
-                Vec3::new(scatter(seed + 2) - 0.5, 0., scatter(seed + 3) - 0.5) * width * 0.39;
-            let apex = height * (0.76 + 0.05 * scatter(seed + 7));
-            lobe(
-                1,
-                sway + Vec3::Y * apex,
-                Vec3::new(width * 0.57, height * 0.26, width * 0.61),
-                tint * 1.09,
-                false,
-            );
-            for j in 0..5 {
-                let angle = row.yaw + j as f32 * 2.4;
-                let r = scatter(seed + 12 + j);
-                let side = Vec3::new(angle.cos(), 0., angle.sin());
-                let center = side * width * (0.37 + r * 0.22)
-                    + Vec3::Y * height * (0.49 + 0.20 * scatter(seed + 22 + j))
-                    + sway * 0.44;
-                let reach = width * (0.51 + 0.11 * scatter(seed + 34 + j));
-                let depth = height * (if willow { 0.34 } else { 0.22 } + 0.05 * r);
-                lobe(
-                    j + 2,
-                    center,
-                    Vec3::new(reach, depth, reach * 0.92),
-                    tint * (0.74 + r * 0.27),
-                    false,
-                );
-            }
-        }
+    for (species, mesh) in canopy::batches() {
+        let mesh = world.resource_mut::<Assets<Mesh>>().add(mesh);
+        let texture = world
+            .resource::<AssetServer>()
+            .load(format!("landscape/island-v2/materials/{species}-paint.png"));
+        let mut extension = world.resource::<WindMaterials>().shared.clone();
+        extension.tuning.settings = Vec4::new(-1., 0., TREE_RANGE, 0.);
+        let material = world
+            .resource_mut::<Assets<FoliageMaterial>>()
+            .add(FoliageMaterial {
+                base: StandardMaterial {
+                    base_color_texture: Some(texture.clone()),
+                    cull_mode: None,
+                    perceptual_roughness: 0.9,
+                    ..default()
+                },
+                extension,
+            });
+        let mut cache = world.resource_mut::<WindMaterials>();
+        cache.canopy.push(material.clone());
+        cache.branch_textures.push(texture);
+        world.spawn((
+            Name::new(format!("Distant island forest {species}")),
+            Mesh3d(mesh),
+            MeshMaterial3d(material),
+            NotShadowCaster,
+            bevy::picking::Pickable::IGNORE,
+            Fvr04ProductionRuntimeSceneRoot,
+        ));
     }
-    if positions.is_empty() {
-        return;
-    }
-    let mesh = Mesh::new(
-        PrimitiveTopology::TriangleList,
-        RenderAssetUsages::RENDER_WORLD,
-    )
-    .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
-    .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
-    .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, colors)
-    .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, roots)
-    .with_inserted_indices(Indices::U32(indices));
-    let mesh = world.resource_mut::<Assets<Mesh>>().add(mesh);
-    let mut extension = world.resource::<WindMaterials>().shared.clone();
-    extension.tuning.settings = Vec4::new(-1., 0., TREE_RANGE, 0.);
-    let material = world
-        .resource_mut::<Assets<FoliageMaterial>>()
-        .add(FoliageMaterial {
-            base: StandardMaterial {
-                perceptual_roughness: 0.95,
-                ..default()
-            },
-            extension,
-        });
-    world.resource_mut::<WindMaterials>().canopy = Some(material.clone());
-    world.spawn((
-        Name::new("Distant island forest"),
-        Mesh3d(mesh),
-        MeshMaterial3d(material),
-        NotShadowCaster,
-        bevy::picking::Pickable::IGNORE,
-        Fvr04ProductionRuntimeSceneRoot,
-    ));
 }
 
 // Each slot wraps on a world-aligned lattice. Walking across a cell boundary
@@ -365,7 +205,8 @@ pub(super) fn start(world: &mut World, heights: Handle<Image>, bounds: Vec4) {
         patches,
         root_map,
         cover: MeadowCover::default(),
-        canopy: None,
+        canopy: Vec::new(),
+        branch_textures: Vec::new(),
         shared,
         next_cull: 0.,
         last_foliage_ratio: 0.75,
@@ -431,6 +272,20 @@ pub(super) fn sync(
         .get_resource::<super::super::settings_runtime::PlayerSettingsState>()
         .is_some_and(|s| s.live_preview().accessibility.reduced_motion);
     world.resource_scope(|world, mut cache: Mut<WindMaterials>| {
+        // Build the branch mip chains once, spread across load frames.
+        if !cache.branch_textures.is_empty() {
+            let mut images = world.resource_mut::<Assets<Image>>();
+            if let Some(index) = cache
+                .branch_textures
+                .iter()
+                .position(|h| images.contains(h))
+            {
+                let handle = cache.branch_textures.swap_remove(index);
+                if let Some(image) = images.get_mut(&handle) {
+                    materials::filter_terrain_texture_with_anisotropy(image, 2);
+                }
+            }
+        }
         let settings_changed = (foliage_ratio - cache.last_foliage_ratio).abs() > 0.01
             || reduced_motion != cache.last_reduced_motion;
         if !settings_changed && now < cache.next_cull {

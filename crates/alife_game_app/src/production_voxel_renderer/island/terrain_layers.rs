@@ -1,4 +1,5 @@
 //! Single-pass contact and geographic geology across all island mesh resolutions.
+mod escarpments;
 use super::*;
 use bevy::pbr::{ExtendedMaterial, MaterialExtension, MaterialPlugin};
 use bevy::render::render_resource::AsBindGroup;
@@ -63,6 +64,7 @@ fn bind_layers(
     gltfs: Res<Assets<Gltf>>,
     base_materials: Res<Assets<StandardMaterial>>,
     mut materials: ResMut<Assets<TerrainMaterial>>,
+    mut meshes: ResMut<Assets<Mesh>>,
     mut cached: Local<Option<(AssetId<Image>, Handle<TerrainMaterial>)>>,
     mut commands: Commands,
     chunks: Query<Entity, (With<TerrainLod>, With<MeshMaterial3d<StandardMaterial>>)>,
@@ -132,6 +134,7 @@ fn bind_layers(
                 tuning,
             },
         });
+        escarpments::spawn(&mut commands, &mut meshes, &material, &island.surface);
         *cached = Some((maps.heights.id(), material));
     }
     let Some((_, handle)) = cached.as_ref() else {

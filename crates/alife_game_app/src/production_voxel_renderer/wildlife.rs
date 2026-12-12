@@ -4,10 +4,14 @@ use alife_world::{WildlifeKind, WildlifeMode};
 use bevy::gltf::GltfAssetLabel;
 use bevy::prelude::*;
 
+mod motion;
+mod pelage;
+
 #[derive(Component)]
 pub(super) struct WildlifeActor {
     id: u16,
     model: &'static str,
+    joints: Vec<Entity>,
 }
 
 // The otter GLB has its feet on y=0 and muzzle along -X. The world's
@@ -50,6 +54,7 @@ pub(super) fn sync(
     >,
     terrain: Option<Res<creature_grounding::SelectedTerrain>>,
     water: Option<Res<island::water_surface::BakedWater>>,
+    mut motion: motion::Motion,
 ) {
     let (Some(server), Some(runtime)) = (server, runtime) else {
         return;
@@ -104,12 +109,17 @@ pub(super) fn sync(
                 _ => {}
             }
         }
-        let mut pose = Transform::from_translation(position).with_rotation(Quat::from_euler(
-            EulerRot::YXZ,
-            yaw,
-            pitch,
-            roll,
-        ));
+        // Authored noses point down -X. Crabs sidestep along +Z.
+        let heading = match animal.kind {
+            TideCrab | WildWaspHive => yaw,
+            _ => yaw + std::f32::consts::FRAC_PI_2,
+        };
+        let mut pose = Transform::from_translation(position).with_rotation(
+            Quat::from_rotation_y(heading)
+                * Quat::from_rotation_x(roll)
+                * Quat::from_rotation_z(pitch),
+        );
+        let mut swim = 0.;
         if animal.kind == RiverOtter && !carried {
             if let (Some(terrain), Some(water)) = (&terrain, &water) {
                 let ground = terrain.0.surface();
@@ -123,34 +133,39 @@ pub(super) fn sync(
                         sample(x, z - 0.29).unwrap_or(bed) - sample(x, z + 0.29).unwrap_or(bed),
                     )
                     .normalize();
+                    let level = water.height(position.xz()).max(0.);
                     pose = otter_pose(
                         position,
                         yaw,
                         bed,
                         normal,
-                        water.height(position.xz()).max(0.),
+                        level,
                         animal.mode == WildlifeMode::Startled,
                         tick,
                     );
+                    swim = ((level - bed - 0.08) / 0.31).clamp(0., 1.);
                 }
             }
         }
         let visible = camera
             .is_none_or(|camera| camera.distance_squared(pose.translation) < 135.0_f32.powi(2));
-        Some((animal.id, (model, pose, visible)))
+        Some((animal.id, (model, pose, visible, animal.kind, swim)))
     });
     let mut pending: BTreeMap<_, _> = visuals.collect();
     let scene = |model| {
         server.load(GltfAssetLabel::Scene(0).from_asset(format!("creatures/wildlife/{model}.glb")))
     };
     for (entity, mut actor, mut root, mut pose, mut visibility) in &mut actors {
-        let Some((model, target, visible)) = pending.remove(&actor.id) else {
+        let Some((model, target, visible, kind, swim)) = pending.remove(&actor.id) else {
             commands.entity(entity).despawn();
             continue;
         };
         if actor.model != model {
             actor.model = model;
+            actor.joints.clear();
             root.0 = scene(model);
+        } else if visible {
+            motion.animate(&mut commands, entity, &mut actor, kind, tick, swim);
         }
         pose.set_if_neq(target);
         visibility.set_if_neq(if visible {
@@ -159,11 +174,15 @@ pub(super) fn sync(
             Visibility::Hidden
         });
     }
-    for (id, (model, pose, visible)) in pending {
+    for (id, (model, pose, visible, ..)) in pending {
         if visible {
             commands.spawn((
                 Name::new(model),
-                WildlifeActor { id, model },
+                WildlifeActor {
+                    id,
+                    model,
+                    joints: Vec::new(),
+                },
                 SceneRoot(scene(model)),
                 pose,
                 Fvr04ProductionRuntimeSceneRoot,

@@ -1,10 +1,12 @@
 #import bevy_pbr::{
     forward_io::VertexOutput,
     mesh_view_bindings::{globals, view, lights, fog},
-    fog::exponential_fog,
     mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT,
     shadows::fetch_directional_shadow,
 }
+#ifdef DISTANCE_FOG
+#import bevy_pbr::pbr_functions::apply_fog
+#endif
 #import alife::island_sky_light::{SkyLight, sky_gradient, sky_noise, sky_stars}
 
 @group(#{MATERIAL_BIND_GROUP}) @binding(0) var<uniform> light: SkyLight;
@@ -120,7 +122,10 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
         let n = normalize(vec3(impacts.x*0.28,1.0,impacts.y*0.28));
         let mirror = sky_gradient(light, reflect(-eye,n));
         let shine = 0.17 + 0.71 * pow(1.0 - clamp(dot(eye,n),0.0,1.0),3.0);
-        let color = mix(vec3(0.031,0.044,0.039),mirror,shine)+0.054 * length(impacts);
+        var color = mix(vec3(0.031,0.044,0.039),mirror,shine)+0.054 * length(impacts);
+#ifdef DISTANCE_FOG
+        color = apply_fog(fog,vec4(color,1.0),at,view.world_position).rgb;
+#endif
         return vec4(color,mask * min(0.92,0.39+shine+0.3*length(impacts)));
     }
 #endif
@@ -215,12 +220,21 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
         let aeration = smoothstep(0.21,0.84,ribbons+0.37*broken_front+0.19*(cross_wave.a-0.5));
         // The three chutes in Mist_Falls widen into pools below the
         // vertical faces. Carry short-lived trails of froth into each pool.
-        let chute_end = select(vec2(-18.4,-110.7),
-            select(vec2(-9.3,-145.9),vec2(-7.7,-183.6),at.z < -166.0),at.z < -128.0);
-        let pool = (at.xz - chute_end) / vec2(6.9,5.4);
-        let spray = 1.0 - smoothstep(0.32,1.19,length(pool) + 0.49*broken_front);
-        let churn = spray * smoothstep(0.15,0.71,bubbles + aeration*0.21);
-        foam = max(max(foam,churn),cascade * (0.23 + 0.77*aeration));
+        let chute_end = select(vec2(-17.7,-107.8),
+            select(vec2(-9.2,-143.85),vec2(-7.1,-181.55),at.z < -166.0),at.z < -128.0);
+        let offset = at.xz - chute_end;
+        let pool = offset / vec2(7.6,6.8);
+        let turbulence = sky_noise((offset - vec2(0.0,1.62*t))*1.84 + ripple_range*slope);
+        let radial = length(vec2(max(abs(offset.x)-2.7,0.0),offset.y));
+        let plume = 1.0 - smoothstep(0.23,1.16,length(pool)+0.27*broken_front);
+        let crest = sin(radial*5.42 - t*5.04 + 4.0*broken_front + 1.73*turbulence);
+        let bubbles_at_base = smoothstep(0.16,0.75,bubbles+0.34*turbulence-0.12*radial);
+        let fringe = smoothstep(0.43,0.81,turbulence*0.56+0.49*bubbles+0.16*crest);
+        let churn = plume * max(bubbles_at_base,fringe);
+        // The old shell is the darker turbulent water behind free jets.
+        // Keep its white silhouette as the individual ribbons recede.
+        let veil = mix(0.29,1.0,smoothstep(48.0,146.0,distance));
+        foam = max(max(foam,churn),cascade * (0.12+0.88*aeration) * veil);
     }
     let whitewater = mix(vec3(0.12,0.19,0.31),vec3(1.06,1.31,1.26),day);
     let star_gain = select(0.0, select(0.38, 0.52, quality >= 3u), quality >= 2u);
@@ -258,13 +272,28 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let water = mix(deep,bottom * (0.88 + 0.17 * broken_front + caustic*shadow),transmission);
     var color = mix(water, mirror, fresnel)
         + light.key_color.rgb * glints * shadow * (1.0 - max(bank,timber)) * select(1.0, 0.5, quality == 0u);
+    // The ocean draws opaque to preserve its depth. Carry the beach colour
+    // into the shallows and let broken swash begin just offshore. Otherwise
+    // a solid white contour traces the coarse sand triangles at all times.
+    if ocean {
+        let swash = at.y - floor_y + 0.069*broken_front + 0.027*advance;
+        let lace = smoothstep(0.015,0.16,swash);
+        let grains = 0.91 + 0.18*sky_noise(at.xz*3.4);
+        color = mix(sand*grains, color, smoothstep(-0.02,0.29,swash));
+        foam *= lace * (0.52 + 0.46*smoothstep(0.27,0.66,bubbles));
+    }
     color = mix(color, whitewater, foam * foam_scale);
     color += whitewater * (0.068 * length(impacts));
     color *= mix(vec3(0.34,0.46,0.56), vec3(1.0), shadow);
     // Same camera density, altitude scaling and quality toggle as the banks.
-    color = exponential_fog(fog,vec4(color,1.0),distance,vec3(0.0)).rgb;
+#ifdef DISTANCE_FOG
+    color = apply_fog(fog,vec4(color,1.0),at,view.world_position).rgb;
+#endif
     let clarity = mix(0.31,0.97,1.0 - exp(-depth * 1.18));
-    let opacity = max(foam, mix(clarity, 0.97, fresnel));
+    // Adjacent inland sheets can overlap at a channel mouth. Seal the
+    // deeper bed, retaining translucency where a bank meets the water.
+    let seal = select(0.0, smoothstep(0.21,0.74,depth), !ocean && !waterfall);
+    let opacity = max(foam, mix(mix(clarity, 0.97, fresnel), 1.0, seal));
     let margin = select(smoothstep(-0.05, 0.21, at.y - floor_y), 1.0, waterfall);
     return vec4(color, select(max(opacity, cascade * 0.93) * coverage * margin, 1.0, ocean));
 }

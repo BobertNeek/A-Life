@@ -1,5 +1,6 @@
 //! Island chunk and prop rendering for the playable world.
 pub(super) mod atmosphere;
+mod falls;
 mod foliage;
 mod garden_ground;
 mod illumination;
@@ -358,7 +359,7 @@ fn register_water(
     parents: Query<&ChildOf>,
     names: Query<&Name>,
     transforms: bevy::transform::helper::TransformHelper,
-    meshes: Res<Assets<Mesh>>,
+    mut meshes: ResMut<Assets<Mesh>>,
     island: Res<IslandAssets>,
     materials: Res<materials::IslandMaterials>,
     art_materials: Res<Assets<StandardMaterial>>,
@@ -384,6 +385,11 @@ fn register_water(
                         .is_ok_and(|name| name.contains("Mist_Falls"))
                 });
             let material = materials.freshwater(waterfall);
+            if waterfall {
+                if let Some(mesh) = meshes.get_mut(&handle.0) {
+                    water_surface::smooth_chute_normals(mesh);
+                }
+            }
             commands
                 .entity(entity)
                 .remove::<MeshMaterial3d<StandardMaterial>>()
@@ -748,7 +754,9 @@ pub(super) fn update(
     let height = view_height(projection);
     for (mut light, mut cascades, sun) in &mut suns {
         let shadows_enabled = sun.enabled && height < 240.0;
-        if light.shadows_enabled != shadows_enabled {
+        // The island atmosphere applies the weather and zoom gates together
+        // every frame. Legacy maps have no atmosphere system.
+        if !assets.v2 && light.shadows_enabled != shadows_enabled {
             light.shadows_enabled = shadows_enabled;
         }
         if shadows_enabled {

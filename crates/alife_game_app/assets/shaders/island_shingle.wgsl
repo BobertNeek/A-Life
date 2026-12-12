@@ -1,5 +1,6 @@
 #import bevy_pbr::{
     forward_io::{VertexOutput, FragmentOutput},
+    mesh_view_bindings::globals,
     pbr_fragment::pbr_input_from_standard_material,
     pbr_functions::{apply_pbr_lighting, main_pass_post_lighting_processing},
 }
@@ -38,18 +39,30 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
     let v = cross(n,dx);
     let det = dot(dx,u);
     let grad = (dpdx(grit)*u + dpdy(grit)*v) * sign(det) / max(abs(det),0.00000001);
-    let seam = dot(pos,vec3(4.18,15.74,-5.22)) + sky_noise(pos.xz*4.39)*1.88 + grit*0.24;
+    let bedding = sky_noise(pos.xz*4.39);
+    let seam = dot(pos,vec3(4.18,15.74,-5.22)) + bedding*1.88 + grit*0.24;
     let blur = max(0.04,fwidth(seam));
+    let rise = (in.color.a - 0.4) * 2.0;
+    let edge = 0.016 + min(0.09, fwidth(rise));
     if in.color.a < 0.9 {
-        let wet = in.color.a / 0.75;
+        // Only sea-level bars catch the incoming wash. The slower drying
+        // band above it stays dark while the thin glossy film recedes.
+        let ocean = 1.0 - smoothstep(0.05,0.5,pos.y - rise);
+        let advance = sin(globals.time*1.96 + dot(pos.xz,vec2(0.57,-0.36)));
+        let line = 0.027 + ocean*(0.048 + 0.038*advance);
+        let height = rise + (bedding - 0.5)*0.042*visibility;
+        let film = 1.0 - smoothstep(line-edge,line+edge,height);
+        let damp = 1.0 - smoothstep(0.045,0.29 + 0.16*ocean,height);
         let vein = 1.0 - smoothstep(0.019,0.035+blur,abs(fract(seam)-0.5));
-        let stone = material.material.base_color.rgb * (1.0 + (grit-0.5)*1.91*visibility);
+        let stone = material.material.base_color.rgb * (1.0 + (grit-0.5)*1.52*visibility);
         let fleck = smoothstep(0.70,0.94,grit);
         let inclusion = (vein * (1.0-smoothstep(0.08,0.43,blur)) + fleck) * visibility;
-        let pigment = mix(stone,quartz.rgb,clamp(inclusion,0.0,1.0)*quartz.a*(1.0-0.45*wet));
-        material.material.base_color = vec4(pigment,1.0);
-        material.material.perceptual_roughness = mix(0.84,0.35,wet) + (grit-0.5)*0.14*visibility;
-        material.N = normalize(n - 0.009 * visibility * grad);
+        let pigment = mix(stone,quartz.rgb,clamp(inclusion,0.0,1.0)*quartz.a);
+        let wet = 0.31*damp + 0.17*film;
+        material.material.base_color = vec4(pigment * (1.0-wet),1.0);
+        let rough = 0.84 - 0.27*damp + (grit-0.5)*0.14*visibility;
+        material.material.perceptual_roughness = mix(rough,0.31,film);
+        material.N = normalize(n - mix(0.009,0.003,film) * visibility * grad);
     }
 #endif
     var out: FragmentOutput;

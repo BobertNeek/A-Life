@@ -380,8 +380,94 @@ pub(super) fn spawn(world: &mut World) {
             Visibility::Hidden,
             Fvr04ProductionRuntimeSceneRoot,
         ))
-        .observe(ready);
+        .observe(ready)
+        .observe(shade_hand);
 }
+
+// Bake into the instance's vertex colors once. The same PBR pass and skinning
+// then carry these details through every clip without screen-space shimmer.
+fn shade_hand(
+    event: On<SceneInstanceReady>,
+    mut commands: Commands,
+    children: Query<&Children>,
+    parts: Query<(&Mesh3d, &bevy::gltf::GltfMaterialName)>,
+    mut meshes: ResMut<Assets<Mesh>>,
+) {
+    for entity in children.iter_descendants(event.entity) {
+        let Ok((handle, material)) = parts.get(entity) else {
+            continue;
+        };
+        let Some(source) = meshes.get(&handle.0) else {
+            continue;
+        };
+        if let Some(colors) = hand_colors(source, material) {
+            let mut instance = source.clone();
+            instance.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
+            commands.entity(entity).insert(Mesh3d(meshes.add(instance)));
+        }
+    }
+}
+
+fn hand_colors(mesh: &Mesh, material: &str) -> Option<Vec<[f32; 4]>> {
+    use bevy::mesh::VertexAttributeValues::{Float32x3, Float32x4};
+    let Float32x3(positions) = mesh.attribute(Mesh::ATTRIBUTE_POSITION)? else {
+        return None;
+    };
+    if material == "Short rounded ivory nails" {
+        // Let the authored ivory show through at the free edge of each nail.
+        let min = positions.iter().map(|p| p[1]).reduce(f32::min)?;
+        let max = positions.iter().map(|p| p[1]).reduce(f32::max)?;
+        return Some(
+            positions
+                .iter()
+                .map(|p| {
+                    let t = (p[1] - min) / (max - min).max(0.001);
+                    let edge = ((t - 0.68) / 0.24).clamp(0., 1.);
+                    [0.88 + 0.12 * t, 0.65 + 0.35 * edge, 0.72 + 0.28 * edge, 1.]
+                })
+                .collect(),
+        );
+    }
+    if material != "Wizard warm skin" {
+        return None;
+    }
+    let Float32x4(colors) = mesh.attribute(Mesh::ATTRIBUTE_COLOR)? else {
+        return None;
+    };
+    let Float32x4(weights) = mesh.attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT)? else {
+        return None;
+    };
+    let Float32x3(normals) = mesh.attribute(Mesh::ATTRIBUTE_NORMAL)? else {
+        return None;
+    };
+    let mut result = colors.clone();
+    for (i, color) in result.iter_mut().enumerate() {
+        let [x, y, _] = positions[i];
+        let [nx, _, nz] = normals[i];
+        // Blended bone weights locate the flexion zones, including the thumb.
+        let joint = (2. * (1. - weights[i].iter().copied().fold(0., f32::max))).min(1.);
+        let dorsal = (-nz).max(0.);
+        let tip = ((y - 1.8) * 2.)
+            .clamp(0., 1.)
+            .max(((x - 0.8) * 4.).clamp(0., 1.));
+        let flush = (joint + 0.75 * tip).min(1.);
+        // A shallow ridge over each extensor, fanning from wrist to finger root.
+        let fan = (0.26 + 0.58 * y).min(1.);
+        let mut ridge = 0_f32;
+        for root in [0.345, 0.11, -0.135, -0.345] {
+            let d = (x - root * fan) / 0.07;
+            ridge = ridge.max((1. - d * d).max(0.).powi(2));
+        }
+        let palm = (1. - ((y - 0.84) / 0.55).powi(2)).max(0.);
+        let between_fingers = nx * nx * ((y - 1.1) * 4.).clamp(0., 1.) * (1. - tip);
+        let shade = 1. + dorsal * palm * (0.14 * ridge - 0.05) - 0.22 * between_fingers;
+        color[0] *= shade * (0.95 + 0.06 * flush);
+        color[1] *= shade * (0.96 - 0.19 * flush);
+        color[2] *= shade * (1.13 - 0.15 * flush);
+    }
+    Some(result)
+}
+
 fn ready(
     event: On<SceneInstanceReady>,
     mut commands: Commands,

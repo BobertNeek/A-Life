@@ -47,59 +47,45 @@ fn lighting(climate: IslandClimate) -> Lighting {
     let orbital = (time - 0.25) * std::f32::consts::TAU;
     let altitude = orbital.sin();
     let daylight = smooth(-0.14, 0.22, altitude);
-    let twilight = matches!(climate.phase(), DayPhase::Dawn | DayPhase::Dusk);
-    let gold = if twilight {
-        0.86
-    } else {
-        (1. - smooth(0., 0.52, altitude.abs())) * daylight * 0.60
-    };
+    // Follow the solar arc across the phase boundaries. A step in either
+    // the colour or the elevation is particularly conspicuous in shadows.
+    let gold = (1. - smooth(0.02, 0.52, altitude.abs())) * smooth(-0.25, 0.03, altitude) * 0.92;
     let night = Color::srgb(0.61, 0.70, 1.0);
     let daylight_ink = Color::srgb(1.0, 0.96, 0.89);
     let warm = Color::srgb(1.0, 0.61, 0.30);
     use bevy::color::Mix;
     let mut result = Lighting {
         sun: night.mix(&daylight_ink, daylight).mix(&warm, gold * 0.88),
-        lux: 3300.
-            + 9500.
-                * if twilight {
-                    daylight.max(0.62)
-                } else {
-                    daylight
-                },
-        position: Vec3::new(
-            -orbital.cos(),
-            if twilight {
-                0.21 + altitude.max(0.) * 0.28
-            } else {
-                0.19 + altitude.abs() * 0.72
-            },
-            -0.46,
-        ),
+        lux: 3300. + 9500. * daylight.max(gold * 0.72),
+        position: Vec3::new(-orbital.cos(), 0.19 + altitude.abs() * 0.72, -0.46),
         sky: Color::srgb(0.085, 0.105, 0.235)
-            .mix(&Color::srgb(0.58, 0.73, 0.82), daylight)
+            .mix(&Color::srgb(0.69, 0.84, 0.96), daylight)
             .mix(&Color::srgb(0.92, 0.65, 0.66), gold * 0.86),
         ambient: Color::srgb(0.31, 0.37, 1.0)
             .mix(&Color::srgb(0.83, 0.91, 1.0), daylight)
             .mix(&Color::srgb(0.88, 0.70, 0.86), gold),
-        fill: 285. + 475. * daylight.max(gold),
+        fill: 285. + 545. * daylight.max(gold),
         fog: Color::srgb(0.097, 0.136, 0.32)
-            .mix(&Color::srgb(0.54, 0.70, 0.86), daylight)
+            .mix(&Color::srgb(0.48, 0.68, 0.88), daylight)
             .mix(&Color::srgb(0.68, 0.52, 0.64), gold * 0.72),
-        haze: 0.69 + gold * 0.09,
+        haze: 0.59 + gold * 0.09,
     };
     match climate.weather {
         IslandWeather::Rain => {
-            result.lux *= 0.24;
-            result.sun = Color::srgb(0.66, 0.78, 0.97);
-            result.sky = Color::srgb(0.30, 0.37, 0.49);
-            result.ambient = Color::srgb(0.51, 0.62, 0.86);
-            result.fill = 510. + 115. * daylight;
-            result.fog = Color::srgb(0.39, 0.46, 0.57);
+            result.lux *= 0.27;
+            result.sun = night.mix(&Color::srgb(0.84, 0.89, 0.97), daylight);
+            result.sky = result.sky.mix(&Color::srgb(0.43, 0.51, 0.61), daylight);
+            result.ambient =
+                Color::srgb(0.44, 0.53, 0.82).mix(&Color::srgb(0.68, 0.75, 0.88), daylight);
+            result.fill = 510. + 210. * daylight;
+            result.fog = result.fog.mix(&Color::srgb(0.39, 0.46, 0.57), daylight);
             result.haze = 0.73;
         }
         IslandWeather::Mist => {
             result.lux *= 0.62;
-            result.fog = result.fog.mix(&Color::srgb(0.69, 0.74, 0.72), 0.52);
+            result.fog = result
+                .fog
+                .mix(&Color::srgb(0.69, 0.74, 0.72), 0.52 * daylight);
             result.haze = 0.91;
         }
         IslandWeather::Clear | IslandWeather::Breeze => {}
@@ -280,6 +266,7 @@ pub(in crate::production_voxel_renderer) fn sync(world: &mut World) {
     };
     let mut focus = Vec3::ZERO;
     let mut span = 38.;
+    let mut near_enough_for_shadows = false;
     let mut camera_rotation = Quat::IDENTITY;
     for (pose, projection, mut camera, mut ambient, mut fog) in world
         .query_filtered::<(
@@ -292,6 +279,7 @@ pub(in crate::production_voxel_renderer) fn sync(world: &mut World) {
         .iter_mut(world)
     {
         focus = focus_on_surface(pose, &surface);
+        near_enough_for_shadows = view_height(projection) < 240.;
         camera_rotation = pose.rotation;
         span = if matches!(projection, Projection::Perspective(_)) {
             18.
@@ -305,26 +293,30 @@ pub(in crate::production_voxel_renderer) fn sync(world: &mut World) {
         fog.color = lighting
             .fog
             .with_alpha((lighting.haze * fog_scale).clamp(0.0, 1.0));
-        let density = match climate.weather {
-            IslandWeather::Rain => 0.0080,
-            IslandWeather::Mist => 0.0140,
-            _ => 0.0049,
-        };
         let altitude = (-focus.y.max(0.) / 95.).exp();
         let overhead = 1. / (1. + (camera_distance - 75.).max(0.) / 165.);
-        fog.falloff = FogFalloff::Exponential {
-            density: density * altitude * overhead * fog_scale,
+        let air = altitude * overhead * fog_scale;
+        // Preserve local contrast in clear air while separating successive
+        // ridges. Suspended droplets also scatter light close to the lens.
+        fog.falloff = match climate.weather {
+            IslandWeather::Clear | IslandWeather::Breeze => FogFalloff::ExponentialSquared {
+                density: 0.0036 * air,
+            },
+            IslandWeather::Rain => FogFalloff::Exponential {
+                density: 0.0068 * air,
+            },
+            IslandWeather::Mist => FogFalloff::Exponential {
+                density: 0.0140 * air,
+            },
         };
     }
-    for (mut light, mut pose) in world
-        .query_filtered::<(&mut DirectionalLight, &mut Transform), With<TerrainSun>>()
+    for (mut light, mut pose, sun) in world
+        .query::<(&mut DirectionalLight, &mut Transform, &TerrainSun)>()
         .iter_mut(world)
     {
         light.color = lighting.sun;
         light.illuminance = lighting.lux;
-        if raining {
-            light.shadows_enabled = false;
-        }
+        light.shadows_enabled = sun.enabled && near_enough_for_shadows && !raining;
         pose.rotation = Transform::from_translation(lighting.position)
             .looking_at(Vec3::ZERO, Vec3::Y)
             .rotation;

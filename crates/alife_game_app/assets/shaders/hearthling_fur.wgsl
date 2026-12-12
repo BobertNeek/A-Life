@@ -108,8 +108,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
         // Light gathered below the pupil gives the gaze a warm crescent.
         // Leave the pupil and the narrow outer iris border dark.
         let lower = smoothstep(-0.34,0.56,-iris.y);
-        let honey = mix(vec3(0.21,0.068,0.019),vec3(0.64,0.255,0.054),lower);
-        let pigment = mix(surface.material.base_color.rgb,honey*(1.0+detail*striae),ring*0.74);
+        let honey = mix(vec3(0.24,0.073,0.017),vec3(0.86,0.348,0.063),lower);
+        let pigment = mix(surface.material.base_color.rgb,honey*(1.0+detail*striae),ring*0.86);
         let corner = smoothstep(0.83,1.07,radius);
         surface.material.base_color = vec4(pigment*lid*(1.0-0.68*corner),1.0);
         // A soft oval reflection with a small trailing glint. Limit its
@@ -123,7 +123,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
         window_light = (edge*0.76 + pin*0.095)*resolved*resolved + 0.22*window_light;
 #endif
         let fill = clamp(lights.ambient_color.rgb * view.exposure * 12.0, vec3(0.05), vec3(1.0));
-        let reflected = fill * (vec3(0.036,0.078,0.123)*sky + vec3(1.87,1.8,1.67)*window_light);
+        let reflected = fill * (vec3(0.014,0.036,0.064)*sky + vec3(1.87,1.8,1.67)*window_light);
         let eye = apply_pbr_lighting(surface);
         var result: FragmentOutput;
         result.color = main_pass_post_lighting_processing(surface, vec4(eye.rgb + reflected, eye.a));
@@ -254,7 +254,10 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
 // The same tag and rest-space coordinates travel with the skin and cards at
 // all distances. Keep the original albedo's fine fibres and ivory muzzle.
 fn coat_pigment(traits: u32, value: f32, zones: vec2<f32>) -> vec3<f32> {
-    let family = 2u * ((traits >> 8u) & 15u);
+    // The inherited hue is a weighted mean. Follow the spectrum from
+    // amber through red and violet to blue and green as it increases.
+    let spectrum = array<u32,16>(11u,10u,4u,12u,0u,8u,14u,3u,7u,2u,9u,13u,1u,6u,5u,15u);
+    let family = 2u * spectrum[(traits >> 8u) & 15u];
     let primary = families[family].rgb;
     let highlight = families[family + 1u].rgb;
     let shade = f32((traits >> 12u) & 15u) / 15.0;
@@ -291,13 +294,15 @@ fn coat_pigment(traits: u32, value: f32, zones: vec2<f32>) -> vec3<f32> {
 
     let bib = smoothstep(0.78-0.49*bib_size,0.96-0.38*bib_size,zones.y);
     dye = mix(dye,cream*(0.44+0.29*strand),bib*0.87);
-    let brow_ruff = smoothstep(0.12,0.68,-zones.x + 0.085*markings);
+    // Fade the ivory into the socket before it reaches the moving lid.
+    // The same rest-space mask follows the skin through a blink.
+    let socket = smoothstep(0.26,0.86,-zones.y);
+    let brow_ruff = smoothstep(0.12,0.68,-zones.x + 0.085*markings) * (1.0-0.64*socket);
     let cheek = mix(highlight,cream,0.36+0.64*brow_ruff);
     dye = mix(dye,cheek*(0.44+0.24*strand),brow_ruff*0.96);
-    // Keep the tapered tear stripe and let ivory tufts cross the socket.
-    let eye_mask = smoothstep(0.22,0.89,-zones.y) * (1.0 - 0.78*brow_ruff);
-    let ink = vec3(0.018,0.011,0.009) + primary*0.074;
-    return mix(dye,ink*strand,eye_mask*(0.53+markings*0.38));
+    let eye_mask = socket * (1.0 - 0.78*brow_ruff);
+    let ink = vec3(0.021,0.012,0.010) + primary*0.105;
+    return mix(dye,ink*strand,eye_mask*(0.60+markings*0.28));
 }
 
 fn detailed_scatter(

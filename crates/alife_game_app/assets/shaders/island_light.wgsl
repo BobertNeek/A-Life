@@ -22,19 +22,22 @@ struct Patch {
     metres: f32,
 }
 
-fn elevation(p: Patch, offset: vec2<i32>, radius: f32, reach: f32) -> f32 {
+fn elevation(p: Patch, offset: vec2<i32>, radius_sq: f32, reach_sq: f32) -> f32 {
     let z = textureLoad(surface,p.at + offset,0);
     let rise = eye_height(z) - p.height;
-    let angle = rise * inverseSqrt(radius*radius + rise*rise);
-    // Distant silhouettes cannot shade a foreground surface. A zero sample
-    // means sky or an out-of-bounds texel, both contribute no obstruction.
-    return angle * (1.0 - smoothstep(reach*0.35,reach,abs(rise))) * step(0.0000001,z);
+    // Include the lateral footprint. At survey distances even two pixels
+    // can span more than the entire contact radius.
+    let distance_sq = radius_sq + rise*rise;
+    let angle = rise * inverseSqrt(distance_sq);
+    let falloff = 1.0 - smoothstep(0.25*reach_sq,reach_sq,distance_sq);
+    return angle * falloff * step(0.0000001,z);
 }
 
 fn pair(p: Patch, offset: vec2<i32>, reach: f32) -> f32 {
-    let radius = length(vec2<f32>(offset))*p.metres;
-    let a = elevation(p,offset,radius,reach);
-    let b = elevation(p,-offset,radius,reach);
+    let delta = vec2<f32>(offset)*p.metres;
+    let radius_sq = dot(delta,delta);
+    let a = elevation(p,offset,radius_sq,reach*reach);
+    let b = elevation(p,-offset,radius_sq,reach*reach);
     // Opposing slopes cancel on a plane. Only a concave crease remains.
     return clamp(a+b-0.062,0.0,1.0);
 }
@@ -92,7 +95,15 @@ fn fragment(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let balance = mix(vec3(0.97,1.0,1.028),vec3(1.055,1.018,0.956),daylight);
     let saturation = 1.0 + (0.058*sun+0.043*rain)*shoulder;
     let graded = max(vec3(0.0),mix(vec3(y),color,saturation)) * mix(vec3(1.0),gain * balance,shoulder);
-    let response = 1.0 - occlusion * (0.67 + 0.33*smoothstep(0.018,0.12,y))
+    let shade = occlusion * (0.67 + 0.33*smoothstep(0.018,0.12,y))
         * (1.0-smoothstep(0.54,1.93,y));
-    return vec4(graded*response,scene.a);
+
+    // Cool skylight in open shade gives way to warm reflected light around
+    // the hearth and lanterns. Follow the existing light on the receiver.
+    // The shift has zero Rec.709 luminance and fades on saturated surfaces.
+    let amber = smoothstep(0.04,0.56,(color.r - max(color.g,color.b))/(y + 0.018));
+    let warmth = mix(-0.65 - 0.35*sun,1.0,amber);
+    let neutral = min(graded.r,min(graded.g,graded.b));
+    let tint = vec3(0.20,-0.0342142,-0.25) * neutral * warmth;
+    return vec4(graded*(1.0-shade) + tint*shade,scene.a);
 }

@@ -10,10 +10,18 @@ struct SkyLight {
 
 fn sky_gradient(light: SkyLight, dir: vec3<f32>) -> vec3<f32> {
     let sunward = max(dot(dir, light.key_direction.xyz), 0.0);
-    let height = pow(max(dir.y, 0.0), 0.55);
-    let turn = pow(sunward, 6.0) * light.weather.y * (1.0 - height);
-    let horizon = light.horizon.rgb + vec3(0.55, 0.19, 0.025) * turn;
-    return mix(horizon, light.zenith.rgb, height) * mix(1.0, 0.70, light.weather.w);
+    // A short, bright band of marine air grades into deeper overhead blue.
+    // Keep the same angular response in reflections and on the dome.
+    let h = max(dir.y, 0.0);
+    let height = 6.5 * h / (1.0 + 5.5 * h);
+    let forward = sunward * sunward * sunward;
+    let clear = (1.0 - light.weather.z) * (1.0 - 0.72 * light.weather.w);
+    let turn = forward * forward * light.weather.y * clear;
+    let horizon = light.horizon.rgb + vec3(0.81, 0.24, 0.035) * turn;
+    let zenith = light.zenith.rgb * mix(1.0, 0.14 + 0.86 * light.weather.x, light.weather.z);
+    let blue = mix(horizon, zenith, height);
+    let scatter = light.weather.x * clear * (0.14 + 0.24 * forward);
+    return blue + scatter * vec3(0.28, 0.50, 0.82);
 }
 
 fn sky_hash(p: vec2<f32>) -> f32 {

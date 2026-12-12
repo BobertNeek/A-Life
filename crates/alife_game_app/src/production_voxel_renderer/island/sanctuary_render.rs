@@ -1,5 +1,6 @@
 //! Render the world-owned sanctuary layout using its authored glTF scenes.
 use super::*;
+mod craft;
 use alife_world::island_dressing::island_dressing;
 use alife_world::sanctuary::{sanctuary_placements, SanctuaryModel};
 use bevy::camera::primitives::Aabb;
@@ -271,14 +272,32 @@ fn configure_scene(
     children: Query<&Children>,
     names: Query<&Name>,
     parents: Query<&ChildOf>,
-    meshes: Query<(), With<Mesh3d>>,
+    meshes: Query<(&Mesh3d, Option<&MeshMaterial3d<StandardMaterial>>)>,
+    mut shapes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
     small: Query<(), With<SmallDressing>>,
     fire: Res<HearthMaterial>,
     mut commands: Commands,
 ) {
+    let pavilion = names
+        .get(ready.entity)
+        .is_ok_and(|name| name.as_str() == SanctuaryModel::Pavilion.asset());
     for child in children.iter_descendants(ready.entity) {
         let mut entity = commands.entity(child);
         entity.insert(bevy::picking::Pickable::IGNORE);
+        if pavilion
+            && std::iter::once(child)
+                .chain(parents.get(child).ok().map(ChildOf::parent))
+                .any(|id| {
+                    names
+                        .get(id)
+                        .is_ok_and(|name| name.as_str().starts_with("Thatched_roof_Thatch_"))
+                })
+        {
+            if let Ok((mesh, Some(material))) = meshes.get(child) {
+                craft::dress(&mut entity, mesh, material, &mut shapes, &mut materials);
+            }
+        }
         if names
             .get(child)
             .is_ok_and(|name| name.as_str() == "Hearth_firelight_L0")

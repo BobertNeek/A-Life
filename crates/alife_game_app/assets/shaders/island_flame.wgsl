@@ -1,6 +1,6 @@
 #import bevy_pbr::{
     forward_io::{VertexOutput, FragmentOutput},
-    mesh_view_bindings::globals,
+    mesh_view_bindings::{globals, view},
     pbr_functions::main_pass_post_lighting_processing,
     pbr_types::{pbr_input_new, STANDARD_MATERIAL_FLAGS_ALPHA_MODE_BLEND, STANDARD_MATERIAL_FLAGS_FOG_ENABLED_BIT},
 }
@@ -29,7 +29,8 @@ fn fragment(in: VertexOutput) -> FragmentOutput {
     let flow = vec2(5.6*p.x,3.3*p.y - 3.4*time);
     let wave = sky_noise(flow) - 0.5;
     let curl = sky_noise(flow*2.27 + wave*1.7 + vec2(1.7,time)) - 0.5;
-    let eddy = sky_noise(flow*5.81 + curl*2.62) - 0.5;
+    // Stretch fine folds along the updraft.
+    let eddy = sky_noise(flow*vec2(6.9,3.1) + curl*2.62 + vec2(wave*2.0,0.0)) - 0.5;
     let wobble = (wave + 0.53*curl + 0.22*eddy) * (0.055 + p.y*0.34);
     let q = vec2(p.x + wobble, p.y - 0.12*curl);
     let middle = plume(q,time,0.036,0.148,0.80);
@@ -41,12 +42,32 @@ fn fragment(in: VertexOutput) -> FragmentOutput {
     let aa = clamp(fwidth(shape)*0.69,0.028,0.26);
     let flame = smoothstep(-0.05-aa,0.18+aa,shape);
     let halo = smoothstep(-0.63,0.09,shape);
-    let alpha = envelope * (0.12*halo + 0.81*flame);
-    let core = smoothstep(0.16,0.84,shape-0.26*p.y+0.20*eddy);
+    let detail = 1.0 - smoothstep(0.012,0.045,fwidth(p.x));
+    let fold = eddy * detail;
+    let body = 0.12*halo + flame*(0.81 + 0.14*fold - 0.17*p.y);
+    let core = smoothstep(0.16,0.84,shape-0.32*p.y+0.44*fold);
     let streak = smoothstep(0.016,0.30,abs(shape-0.19+curl*0.14));
-    let density = (0.59+0.41*core) * (1.0-0.21*streak) + 0.21*eddy;
-    let heat = mix(vec3(1.5,0.10,0.006),radiance.rgb,smoothstep(-0.14,0.49,shape));
-    let color = heat * density * mix(vec3(1.0),vec3(1.8,4.1,13.5),core);
+    let density = (0.59+0.41*core) * (1.0-0.21*streak) + 0.32*fold;
+    let heat = mix(vec3(1.5,0.10,0.006),radiance.rgb,smoothstep(-0.14,0.49,shape-0.14*p.y));
+    let tongue = heat * density * mix(vec3(1.0),vec3(1.8,4.1,13.5),core);
+
+    // Pockets of heat stay on the fuel as the tongues lift away from it.
+    let coal = mix(0.5,sky_noise(p*vec2(23.0,15.0)+7.2),detail);
+    let ember = smoothstep(0.26,0.87,coal+0.22*wave);
+    let bed = (1.0-smoothstep(0.10,0.32,p.y)) * (0.12+0.56*ember);
+    let glow = radiance.rgb * vec3(0.78,0.31,0.10) * (0.32+0.68*ember);
+    let opacity = body + bed*(1.0-body);
+    // Both crossed planes share the hearth light's pulse. A slower fuel
+    // fluctuation keeps the peaks uneven, while the coals retain their heat.
+    let clock = globals.time;
+    let pulse = 0.14*sin(clock*11.3) + 0.085*sin(clock*20.7)
+        + 0.23*(sky_noise(vec2(clock*3.1,1.23))-0.5);
+    let color = mix(glow*(1.0+0.25*pulse),tongue*(1.0+pulse),body/max(opacity,0.0001));
+
+    // Suppress the thin vertical seam where one crossed plane turns edge-on.
+    let eye = normalize(view.world_position - in.world_position.xyz);
+    let facing = abs(dot(eye,in.world_normal));
+    let alpha = envelope * opacity * smoothstep(0.025,0.36,facing);
     var surface = pbr_input_new();
     surface.world_position = in.world_position;
     surface.material.flags = STANDARD_MATERIAL_FLAGS_ALPHA_MODE_BLEND | STANDARD_MATERIAL_FLAGS_FOG_ENABLED_BIT;

@@ -53,17 +53,26 @@ impl Shingle {
         center
     }
 
-    fn pebble(&mut self, base: Vec3, up: Vec3, seed: u32, wet: f32) {
+    fn pebble(&mut self, base: Vec3, up: Vec3, seed: u32, level: f32) {
         use foliage::scatter;
-        let radius = 0.052 + 0.32 * scatter(seed).powi(3);
+        let radius = 0.052 + 0.37 * scatter(seed).powi(3);
+        let sides = if radius < 0.12 { 7 } else { 9 };
         let ratio = 0.48 + scatter(seed + 1) * 0.48;
         let angle = scatter(seed + 2) * std::f32::consts::TAU;
         let major = Vec3::new(angle.cos(), 0., angle.sin());
         let minor = major.cross(up).normalize();
         let major = up.cross(minor);
-        let color = Vec3::new(0.095, 0.10, 0.11)
-            .lerp(Vec3::new(0.39, 0.30, 0.185), scatter(seed + 3))
-            * (1.0 - 0.44 * wet);
+        // Mostly slate and sandstone, with occasional ironstone and pale quartz.
+        let mineral = scatter(seed + 3);
+        let color = if mineral < 0.32 {
+            Vec3::new(0.105, 0.138, 0.166)
+        } else if mineral < 0.77 {
+            Vec3::new(0.335, 0.258, 0.173)
+        } else if mineral < 0.9 {
+            Vec3::new(0.295, 0.143, 0.078)
+        } else {
+            Vec3::new(0.51, 0.465, 0.37)
+        } * (0.68 + 0.6 * scatter(seed + 15));
         let lean = (scatter(seed + 4) - 0.5) * 0.51;
         let thickness = 0.68 + 0.56 * scatter(seed + 14);
         for (j, (height, width)) in [
@@ -77,29 +86,30 @@ impl Shingle {
         .enumerate()
         {
             let offset = self.vertices.len() as u32;
-            const SIDES: u32 = 9;
-            for i in 0..SIDES {
-                let theta = i as f32 * std::f32::consts::TAU / SIDES as f32;
-                let side = major * theta.cos() + minor * (ratio * theta.sin());
+            for i in 0..sides {
+                let theta = i as f32 * std::f32::consts::TAU / sides as f32;
+                let (sin, cos) = theta.sin_cos();
+                let side = major * cos + minor * (ratio * sin);
                 let r = width * (0.79 + scatter(seed + 5 + i) * 0.29);
                 let top = height * thickness + r * (0.12 * scatter(seed + 25 + i) - 0.06);
                 let v = base + radius * (side * r + major * lean * height + up * top * ratio);
-                let normal = (side * width * width + up * (height + 0.26)).normalize();
+                // The short axis curves more sharply around an oval stone.
+                let outward = major * (cos * ratio) + minor * sin;
+                let normal = (outward * width * width + up * (height + 0.26)).normalize();
                 self.vertices.push(v.to_array());
                 self.normals.push(normal.to_array());
+                // Pack height above the local water plane before recentering.
+                // Keep alpha 1.0 reserved for rushes in island_shingle.wgsl.
+                let shore_height = (0.4 + (v.y - level) * 0.5).clamp(0.0, 0.8);
+                let shade = 0.32 + height.max(0.0) * 1.41;
                 self.colors
-                    // Alpha encodes stone wetness. Blades use 1.0.
-                    .push(
-                        (color * (0.33 + height.max(0.0) * 1.38))
-                            .extend(wet * 0.75)
-                            .to_array(),
-                    );
+                    .push((color * shade).extend(shore_height).to_array());
                 if j > 0 {
                     let a = offset + i;
-                    let b = offset + (i + 1) % SIDES;
-                    self.triangles.extend([a - SIDES, a, b - SIDES]);
+                    let b = offset + (i + 1) % sides;
+                    self.triangles.extend([a - sides, a, b - sides]);
                     if width > 0.0 {
-                        self.triangles.extend([b - SIDES, a, b]);
+                        self.triangles.extend([b - sides, a, b]);
                     }
                 }
             }
@@ -188,11 +198,21 @@ fn shore_bars(
                 }
                 let bank = center.lerp(end, (level - bed) / (top - bed));
                 let lush = level > 0.5 && scatter(key + 1) < 0.44;
+                // Keep a loose scatter above the wash and a tighter pocket
+                // along the actual contour, even on a diagonal bank.
+                let uphill = surface
+                    .sample(bank.x, bank.y)
+                    .and_then(|(_, slope)| Vec2::from_array(slope).try_normalize())
+                    .unwrap_or(step);
                 for i in 0..9 {
                     let k = key + 2 + 19 * i;
-                    let at = bank
-                        + step.perp() * (scatter(k) - 0.5) * 2.9
-                        + step * (scatter(k + 1) - 0.32) * 1.42;
+                    let along = scatter(k) - 0.5;
+                    let across = scatter(k + 1) - 0.32;
+                    let at = if i < 5 {
+                        bank + step.perp() * along * 2.9 + step * across * 1.42
+                    } else {
+                        bank + uphill.perp() * along * 1.8 + uphill * across * 0.65
+                    };
                     let Some((y, slope)) = surface.sample(at.x, at.y) else {
                         continue;
                     };
@@ -206,7 +226,7 @@ fn shore_bars(
                     let up = Vec3::new(-slope[0], 1.0, -slope[1]).normalize();
                     let batch = clusters.entry((x / 16, z / 16)).or_default();
                     let base = Vec3::new(at.x, y, at.y);
-                    batch.pebble(base, up, k + 2, (1.0 - rise * 2.1).clamp(0., 1.));
+                    batch.pebble(base, up, k + 2, level);
                     if lush && i < 3 && (-0.085..0.34).contains(&rise) {
                         batch.rush(base, k + 4);
                     }
@@ -270,7 +290,7 @@ mod tests {
     fn fade_origin_tracks_distant_bank_without_moving_the_geometry() {
         let at = Vec3::new(15., 10., 137.);
         let mut batch = Shingle::default();
-        batch.pebble(at, Vec3::Y, 231, 0.5);
+        batch.pebble(at, Vec3::Y, 231, at.y);
         batch.rush(at, 238);
         let before = batch.vertices.clone();
         let origin = batch.recenter();
@@ -281,10 +301,30 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn tilted_stones_keep_a_level_waterline_after_recentering() {
+        let bank = Vec3::new(15., 9.65, 137.);
+        let mut batch = Shingle::default();
+        let up = Vec3::new(0.2, 1., -0.3).normalize();
+        batch.pebble(bank, up, 261, bank.y);
+        let stone_end = batch.vertices.len();
+        batch.rush(bank, 82);
+        let center = batch.recenter();
+        for (v, color) in batch.vertices.iter().zip(&batch.colors).take(stone_end) {
+            let rise = (color[3] - 0.4) * 2.0;
+            assert!((v[1] + center.y - rise - bank.y).abs() < 0.00001);
+            assert!(color[3] < 0.9);
+        }
+        assert!(batch.colors[stone_end..].iter().all(|c| c[3] == 1.0));
+    }
+
     #[test]
     fn bank_batches_have_valid_indices_and_no_degenerate_faces() {
         let mut batch = Shingle::default();
-        batch.pebble(Vec3::ZERO, Vec3::new(0.2, 1., -0.3).normalize(), 258, 1.);
+        for seed in [258, 261] {
+            batch.pebble(Vec3::ZERO, Vec3::new(0.2, 1., -0.3).normalize(), seed, 0.);
+        }
         batch.rush(Vec3::ZERO, 82);
         assert_eq!(batch.normals.len(), batch.vertices.len());
         assert_eq!(batch.colors.len(), batch.vertices.len());

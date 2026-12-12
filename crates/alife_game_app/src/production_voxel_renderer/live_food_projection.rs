@@ -44,6 +44,29 @@ fn keepsake_scale(object: &alife_world::WorldObject) -> Vec3 {
     Vec3::from_array(object.grounded_physical.shape) * 0.3 + Vec3::splat(0.1)
 }
 
+/// Outer fade edges in metres, fitted to the island props' lower silhouettes.
+/// The interaction radius would give even a tiny seed pod a metre-wide shadow.
+fn food_contact_radius(asset: &str, scale: f32) -> f32 {
+    let radius = match asset {
+        "honey_melon" => 0.43,
+        "sweet_root" | "lotus_bulb" => 0.30,
+        "meadow_seed_pod" | "hearth_acorn" => 0.16,
+        "golden_chantrelle" | "venom_puff_shroom" | "sunberry_cluster" => 0.19,
+        _ => 0.23,
+    };
+    radius * scale
+}
+
+fn food_pose(id: WorldEntityId, asset: &str, lift: f32, scale: f32) -> Transform {
+    // A stable golden angle per object keeps neighbouring stems from lining up.
+    let yaw = Quat::from_rotation_y((id.raw() % 4096) as f32 * 2.399_963);
+    // The root lies on its side from x=-0.56 to its tip at zero. Pivot
+    // around the thick part so it stays over the shadow and inside the grip.
+    let offset = if asset == "sweet_root" { 0.27 } else { 0.0 };
+    Transform::from_translation(yaw * Vec3::X * offset - Vec3::Y * (lift / scale))
+        .with_rotation(yaw)
+}
+
 /// Ground contact shared by handheld care items and fixed physical scenery.
 pub(super) fn grounded_object_origin(
     position: Vec3f,
@@ -107,7 +130,8 @@ pub(super) fn sync_care_objects(
                 let food = live.and_then(|world| world.island_food(object.id));
                 let (variety, scale) = food.map_or((FoodVariety::LanternPear, 1.), |food| {
                     let scale = if food.variety == FoodVariety::HoneyMelon {
-                        (f32::from(food.bites_left) / 3.).cbrt()
+                        // The shadow transform must stay invertible until despawn.
+                        (f32::from(food.bites_left.max(1)) / 3.).cbrt()
                     } else {
                         1.
                     };
@@ -125,7 +149,10 @@ pub(super) fn sync_care_objects(
     let translation = |object: &alife_world::WorldObject| {
         care_object_center(object, highlands.is_some(), &surface)
     };
-    let art_pose = |object: &alife_world::WorldObject, scale: f32| {
+    let art_pose = |object: &alife_world::WorldObject, asset: &str, scale: f32| {
+        if object.kind == WorldObjectKind::Food {
+            return food_pose(object.id, asset, keepsake_lift(object), scale);
+        }
         let care = care(object.id);
         let egg = dressing.and_then(|state| state.eggs.get(&object.id.raw()));
         let rock = egg
@@ -189,16 +216,30 @@ pub(super) fn sync_care_objects(
             transform.translation = next;
         }
         let (next_asset, scale) = asset(object);
+        // Groundlight caches the source transform. Put bite scale on the root
+        // so a stationary melon also gets a smaller shadow after each bite.
+        let food = object.kind == WorldObjectKind::Food;
+        let mut resize_contact = food && transform.scale != Vec3::splat(scale);
+        if resize_contact {
+            transform.scale = Vec3::splat(scale);
+        }
         for child in children.into_iter().flatten() {
             if let Ok((mut art, mut scene, mut pose)) = art_entities.get_mut(*child) {
                 if art.asset != next_asset {
                     if let Some(server) = server.as_ref() {
                         scene.0 = load(server, next_asset);
                         art.asset = next_asset;
+                        resize_contact |= food;
                     }
                 }
-                pose.set_if_neq(art_pose(object, scale));
+                pose.set_if_neq(art_pose(object, next_asset, scale));
             }
+        }
+        if resize_contact {
+            let radius = food_contact_radius(next_asset, scale);
+            commands
+                .entity(entity)
+                .insert(groundlight::ContactArea::new(radius));
         }
     }
     let evening = climate.is_some_and(|climate| {
@@ -209,49 +250,61 @@ pub(super) fn sync_care_objects(
     });
     for (id, object) in objects {
         let (asset, scale) = asset(object);
+        let mut root = Transform::from_translation(translation(object));
+        let radius = if object.kind == WorldObjectKind::Food {
+            root.scale = Vec3::splat(scale);
+            food_contact_radius(asset, scale)
+        } else {
+            object.radius
+        };
         commands
             .spawn((
                 Name::new(object.label.clone()),
                 LiveCareObject(WorldEntityId(id)),
-                groundlight::ContactArea::new(object.radius),
+                groundlight::ContactArea::new(radius),
                 Fvr04ProductionRuntimeSceneRoot,
-                Transform::from_translation(translation(object)),
+                root,
                 Visibility::default(),
             ))
             .with_children(|parent| {
                 if let Some(server) = server.as_ref() {
-                    parent.spawn((
-                        CareArt { asset },
-                        SceneRoot(load(server, asset)),
-                        art_pose(object, scale),
-                    ));
-                }
-                if care(object.id).is_some_and(|care| care.kind == IslandCareKind::Lantern) {
-                    parent.spawn((
-                        LanternLight,
-                        PointLight {
-                            intensity: if evening { 3450. } else { 0. },
-                            range: 10.4,
-                            color: Color::srgb(1., 0.65, 0.31),
-                            radius: 0.19,
-                            shadows_enabled: false,
-                            ..default()
-                        },
-                        Transform::from_xyz(0., 0.71, 0.),
-                    ));
+                    let art = parent
+                        .spawn((
+                            CareArt { asset },
+                            SceneRoot(load(server, asset)),
+                            art_pose(object, asset, scale),
+                        ))
+                        .id();
+                    if care(object.id).is_some_and(|care| care.kind == IslandCareKind::Lantern) {
+                        // AmberGlass is off-centre on the post. Inherit the prop's
+                        // rotation, lift and scale from the scene-root transform.
+                        parent.commands().spawn((
+                            ChildOf(art),
+                            LanternLight((id % 1024) as f32 * 2.399_963),
+                            PointLight {
+                                intensity: if evening { 3450. } else { 0. },
+                                range: 10.4,
+                                color: Color::srgb(1., 0.65, 0.31),
+                                radius: 0.19,
+                                shadows_enabled: false,
+                                ..default()
+                            },
+                            Transform::from_xyz(0.18, 0.965, 0.),
+                        ));
+                    }
                 }
             });
     }
 }
 
 #[derive(Component)]
-pub(super) struct LanternLight;
+pub(super) struct LanternLight(f32);
 
 #[cfg(feature = "gpu-runtime")]
 pub(super) fn animate_lanterns(
     runtime: Option<NonSend<ProductionGpuBrainRuntimeResource>>,
     time: Res<Time>,
-    mut lights: Query<&mut PointLight, With<LanternLight>>,
+    mut lights: Query<(&LanternLight, &mut PointLight)>,
 ) {
     let climate = runtime
         .as_ref()
@@ -263,9 +316,9 @@ pub(super) fn animate_lanterns(
         )
     });
     let t = time.elapsed_secs();
-    for mut light in &mut lights {
+    for (phase, mut light) in &mut lights {
         light.intensity = if evening {
-            3450. * (1. + 0.07 * (t * 10.).sin() + 0.03 * (t * 21.).sin())
+            3450. * (1. + 0.07 * (t * 10. + phase.0).sin() + 0.03 * (t * 21. - phase.0).sin())
         } else {
             0.
         };

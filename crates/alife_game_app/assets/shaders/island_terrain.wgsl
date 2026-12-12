@@ -383,6 +383,65 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
     surface.material.base_color = vec4(color,1.0);
     surface.diffuse_occlusion *= (1.0 - 0.37 * understory) * (1.0 - 0.68 * frame * ao);
     surface.diffuse_occlusion *= mix(1.0, mix(0.86, 1.0, clamp(n.y, 0.0, 1.0)), ao * 0.65);
+#else
+#ifdef VERTEX_COLORS
+    // Freestanding fractured blocks have no geographic UV. Their face,
+    // crown and bevel colours are linear stone reflectance. Alpha records
+    // the proximity of spray, never opacity.
+    let pos = in.world_position.xyz;
+    let n = normalize(surface.world_normal);
+    let top = smoothstep(0.34,0.86,abs(n.y));
+    let p = vec3(pos.x + 0.12*pos.y, pos.y*1.16 - 0.10*pos.x + 0.07*pos.z,
+        pos.z - 0.16*pos.y);
+    let weather = sky_noise(p.xz * 0.54 + p.y*vec2(-0.54,0.37));
+    let warp = sky_noise(p.xz*1.78 + p.y*vec2(0.48,1.11));
+    let cut = p * 0.214 + vec3(0.07*weather,0.031*warp,0.053*weather);
+    let dx = dpdx(cut);
+    let dy = dpdy(cut);
+    let pixel = max(length(dx),length(dy))*4.67;
+    let east = normalize(vec3(1.0,0.0,0.0) - n*n.x + vec3(0.0,0.0,0.0003));
+    let south = cross(east,n);
+    var stone: Contact;
+    if top > 0.0 {
+        stone = contact_tap(vec2(0.0,2.0),cut.xz,dx.xz,dy.xz);
+        stone.slope = vec2(dot(stone.slope,east.xz),dot(stone.slope,south.xz));
+    }
+    if top < 1.0 {
+        let wall = wall_contact(cut,dx,dy,n,east,south);
+        stone = blend_contact(wall,stone,top);
+    }
+    // Project the fine chips along an oblique cleavage plane. Suppress
+    // their contribution at grazing incidence and beyond their mip range.
+    let chips = vec2(dot(p,vec3(0.791,0.324,-0.604)),dot(p,vec3(-0.276,0.92,0.429)));
+    let chip_dx = dpdx(chips);
+    let chip_dy = dpdy(chips);
+    let visible = 1.0 - smoothstep(0.012,0.076,pixel);
+    var grit = 0.0;
+    if visible > 0.0 {
+        let chip = contact_tap(vec2(0.0,3.0),chips,chip_dx,chip_dy);
+        grit = visible * (chip.contrast-1.0);
+    }
+    let stain = smoothstep(0.21,0.82,weather + 0.29*(warp-0.5));
+    let joint = 1.0 - smoothstep(0.52,0.91,stone.contrast+0.061*warp);
+    let bedding = pos.y + pos.x*0.17 - pos.z*0.13 + 0.21*weather + 0.057*warp;
+    let mineral = (1.0 - smoothstep(0.009,0.041+pixel,abs(fract(bedding*0.68)-0.5)))
+        * stain * (1.0-smoothstep(0.014,0.083,pixel));
+    let facet = in.color.rgb * mix(vec3(0.58,0.71,0.83),vec3(1.16,1.04,0.92),stain);
+    let specks = smoothstep(0.84,1.05,warp + 0.32*grit + 0.14*stone.contrast);
+    let rock = facet + vec3(0.074,0.065,0.05)*mineral + vec3(0.063,0.073,0.041)*specks;
+    let rain = 1.0 - smoothstep(0.66,0.99,surface.material.perceptual_roughness);
+    let wet = max(in.color.a * (0.82+0.18*warp),rain*0.77);
+    let cap = smoothstep(0.45,0.94,n.y) * (1.0-smoothstep(69.0,119.0,pos.y));
+    let mat = cap * smoothstep(0.30,0.60,0.56*weather+0.39*warp+0.21*grit+0.14*stone.contrast);
+    let moss = mix(vec3(0.034,0.077,0.021),vec3(0.24,0.27,0.043),stain);
+    let relief = clamp(1.0 + 1.14*(stone.contrast-1.0) + 0.76*grit,0.34,1.92);
+    let granite = mix(rock*(1.0-0.49*wet),moss,0.89*mat);
+    surface.material.base_color = vec4(granite*relief*(1.0-0.41*joint),1.0);
+    surface.material.perceptual_roughness = mix(0.84,0.29,wet*(1.0-0.84*mat));
+    surface.diffuse_occlusion *= mix(1.0,stone.orm.r*(1.0-0.45*joint),terrain_tuning.x);
+    let gain = (0.94+0.66*visible) * (1.0-smoothstep(0.12,0.57,pixel));
+    surface.N = normalize(n + gain*(stone.slope.x*east + stone.slope.y*south));
+#endif
 #endif
     var out: FragmentOutput;
     out.color = main_pass_post_lighting_processing(surface, apply_pbr_lighting(surface));

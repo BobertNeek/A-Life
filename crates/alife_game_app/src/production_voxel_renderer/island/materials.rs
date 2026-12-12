@@ -15,7 +15,7 @@ use bevy::{
 };
 
 #[derive(Clone, Copy, Default, PartialEq, ShaderType)]
-struct SkyLight {
+pub(super) struct SkyLight {
     horizon: Vec4,
     zenith: Vec4,
     key_color: Vec4,
@@ -28,6 +28,7 @@ pub(in crate::production_voxel_renderer) fn install(app: &mut App) {
     app.add_plugins((
         MaterialPlugin::<Sky>::default(),
         MaterialPlugin::<Water>::default(),
+        MaterialPlugin::<falls::Torrent>::default(),
     ));
     rain::install(app);
     foliage::install(app);
@@ -124,6 +125,7 @@ pub(super) struct IslandMaterials {
     pub(super) bounds: Vec4,
     sky: Handle<Sky>,
     waters: [Handle<Water>; 4],
+    torrent: Handle<falls::Torrent>,
     light: Option<SkyLight>,
     emitters: Vec<Handle<Gltf>>,
     water_quality: u32,
@@ -179,7 +181,7 @@ const GLOW_ART: &[(&str, &[Emission])] = &[
         "props/lantern_pear",
         &[Emission {
             material: "OrchardPear",
-            daylight: 1.,
+            daylight: 0.16,
             evening: 1.37,
         }],
     ),
@@ -246,6 +248,14 @@ pub(super) fn spawn(
             waves: waves.clone(),
         })
     });
+    let torrent = world
+        .resource_mut::<Assets<falls::Torrent>>()
+        .add(falls::Torrent {
+            light: default(),
+            waves,
+            quality: water_quality,
+        });
+    falls::spawn(world, torrent.clone());
     let sky = world
         .resource_mut::<Assets<Sky>>()
         .add(Sky { light: default() });
@@ -280,6 +290,7 @@ pub(super) fn spawn(
         bounds,
         sky,
         waters,
+        torrent,
         light: None,
         emitters,
         water_quality,
@@ -429,6 +440,13 @@ pub(super) fn sync(
     };
     if previous.water_quality != water_quality {
         let waters = previous.waters.clone();
+        let torrent = previous.torrent.clone();
+        if let Some(falls) = world
+            .resource_mut::<Assets<falls::Torrent>>()
+            .get_mut(&torrent)
+        {
+            falls.quality = water_quality;
+        }
         world.resource_mut::<IslandMaterials>().water_quality = water_quality;
         let mut materials = world.resource_mut::<Assets<Water>>();
         for water in waters {
@@ -451,6 +469,13 @@ pub(super) fn sync(
     }
     let sky = previous.sky.clone();
     let waters = previous.waters.clone();
+    let torrent = previous.torrent.clone();
+    if let Some(falls) = world
+        .resource_mut::<Assets<falls::Torrent>>()
+        .get_mut(&torrent)
+    {
+        falls.light = light;
+    }
     world.resource_mut::<IslandMaterials>().light = Some(light);
     if let Some(asset) = world.resource_mut::<Assets<Sky>>().get_mut(&sky) {
         asset.light = light;

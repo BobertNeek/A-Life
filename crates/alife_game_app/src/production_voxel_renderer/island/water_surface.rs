@@ -2,6 +2,36 @@
 use super::*;
 use bevy::mesh::VertexAttributeValues;
 
+/// The unshaded source river omits normals. Bevy splits each triangle to
+/// generate them, making our foam and reflection jump along each row.
+/// Smooth across coincident positions without touching bank UVs or depth.
+pub(super) fn smooth_chute_normals(mesh: &mut Mesh) {
+    let (
+        Some(VertexAttributeValues::Float32x3(points)),
+        Some(VertexAttributeValues::Float32x3(normals)),
+    ) = (
+        mesh.attribute(Mesh::ATTRIBUTE_POSITION),
+        mesh.attribute(Mesh::ATTRIBUTE_NORMAL),
+    )
+    else {
+        return;
+    };
+    let mut sums = std::collections::HashMap::with_capacity(points.len() / 3);
+    for (&point, &normal) in points.iter().zip(normals) {
+        *sums.entry(point.map(f32::to_bits)).or_insert(Vec3::ZERO) += Vec3::from_array(normal);
+    }
+    let smooth: Vec<_> = points
+        .iter()
+        .zip(normals)
+        .map(|(&point, &normal)| {
+            sums[&point.map(f32::to_bits)]
+                .try_normalize()
+                .map_or(normal, |n| n.to_array())
+        })
+        .collect();
+    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, smooth);
+}
+
 pub(in crate::production_voxel_renderer) const SIZE: u32 = 768;
 
 #[derive(Resource)]

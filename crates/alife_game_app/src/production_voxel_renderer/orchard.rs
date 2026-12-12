@@ -593,29 +593,36 @@ mod plants {
                 },
                 |row| Vec3::from_array(row.position),
             );
+            // Turn the frame and its furrows together. A half-turn preserves
+            // the rectangular ground cover and the world-owned bed position.
+            let bias = (tile.x as f32 * 1.77 + tile.z as f32 * 2.45).sin();
+            let mut bed = Transform::from_translation(position);
+            if bias < 0.0 {
+                bed.rotate_y(std::f32::consts::PI);
+            }
             commands
                 .spawn((
                     GardenScene(tile, stage),
                     super::super::island::RaisedBed,
                     SceneRoot(scene("garden_bed_wood")),
-                    Transform::from_translation(position),
+                    bed,
                     Fvr04ProductionRuntimeSceneRoot,
                 ))
                 .with_children(|parent| {
-                    // Stagger the three runners within the rails. Keep their
-                    // offsets stable across growth, save/load and camera LOD.
-                    let phase = (tile.x as f32 * 1.77 + tile.z as f32 * 2.45).sin();
-                    for (x, z, yaw, scale) in [
-                        (-0.55, 0.05, -0.41, 0.62),
-                        (0.0, -0.035, 2.95, 0.76),
-                        (0.55, 0.02, 0.63, 0.65),
+                    // Seat seeds at furrow depth, below the 0.216 m crests.
+                    // Fan the taller middle vine forward and the sides back
+                    // so the fruit has room between neighboring leaves.
+                    for (x, z, yaw, spread, height) in [
+                        (-0.58, -0.125 + bias * 0.03, -0.62 + bias * 0.1, 0.62, 0.74),
+                        (0.0, 0.125 - bias * 0.035, 3.18 - bias * 0.15, 0.75, 0.90),
+                        (0.58, -0.10 - bias * 0.04, 0.55 + bias * 0.16, 0.65, 0.77),
                     ] {
                         parent.spawn((
                             CropScene,
                             SceneRoot(crop(stage)),
-                            Transform::from_xyz(x, 0.22, z)
-                                .with_rotation(Quat::from_rotation_y(yaw + phase * 0.27))
-                                .with_scale(Vec3::splat(scale)),
+                            Transform::from_xyz(x, 0.19, z)
+                                .with_rotation(Quat::from_rotation_y(yaw))
+                                .with_scale(Vec3::new(spread, height, spread)),
                         ));
                     }
                 });
