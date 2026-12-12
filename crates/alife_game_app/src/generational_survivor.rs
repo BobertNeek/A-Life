@@ -15,7 +15,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use alife_core::{
@@ -35,7 +35,9 @@ use alife_world::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::{GpuLiveBrainRuntime, GpuLiveTickOutcome, LiveBrainTickSummary};
+use crate::{
+    GpuLiveBrainRuntime, GpuLiveNoProgressReason, GpuLiveTickOutcome, LiveBrainTickSummary,
+};
 
 pub const GENERATIONAL_SURVIVOR_SCHEMA: &str = "alife.generational_survivor_graduation.v1";
 pub const GENERATIONAL_SURVIVOR_SCHEMA_VERSION: u16 = 1;
@@ -1267,7 +1269,17 @@ fn run_gpu_cohort(
 
     for _ in 0..config.ticks {
         tracker.provision_island(runtime.world_mut())?;
-        match runtime.tick_outcome() {
+        // Publishing a checkpoint can pause a tick. Count supplies and hunger only once.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let outcome = loop {
+            match runtime.tick_outcome() {
+                Ok(GpuLiveTickOutcome::NoProgress(
+                    GpuLiveNoProgressReason::CheckpointPublicationPending,
+                )) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(1)),
+                result => break result,
+            }
+        };
+        match outcome {
             Ok(GpuLiveTickOutcome::Progressed(summaries)) => {
                 ticks_executed += 1;
                 tracker.observe_tick(runtime.live_world(), &summaries);
