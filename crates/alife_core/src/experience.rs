@@ -1494,22 +1494,17 @@ impl MeasuredPhysiologyTransition {
         Ok(value)
     }
 
-    /// Fresh aversive change, including tissue harm when the pain drive is
-    /// already saturated. The maximum avoids counting the same injury once
-    /// as tissue damage, again as lost health, and again as increased pain.
+    /// A fresh rise in perceived pain reinforces withdrawal. Ongoing pain
+    /// remains a sensory input even when the receptor is saturated.
     pub fn aversive_harm(&self) -> f32 {
-        self.pain_delta
-            .raw()
-            .max(self.after.body.injury - self.before.body.injury)
-            .max(self.before.body.health - self.after.body.health)
-            .max(0.0)
+        self.pain_delta.raw().max(0.0)
     }
 
     /// The same oriented biological value used by sealed action credit.
     pub fn homeostatic_improvement(&self) -> f32 {
         self.before
             .value_profile()
-            .value_change(self.homeostatic_delta, self.energy_delta.raw())
+            .value_change(self.homeostatic_delta)
     }
 
     /// Genetic sensitivity changes valuation, never the measured injury.
@@ -1612,9 +1607,10 @@ pub struct PostActionOutcome {
     pub homeostatic_delta: HomeostaticDelta,
     pub reward_valence: SignedValence,
     pub frustration_delta: NormalizedScalar,
-    /// Fresh pain or tissue harm for learning and memory. The signed change
+    /// Fresh perceived pain for learning and memory. The signed change
     /// in the pain drive remains in `measured_physiology.pain_delta`.
     pub pain_delta: NormalizedScalar,
+    /// Physical accounting only. Neural valuation and recall use chemical changes.
     pub energy_delta: SignedValence,
     pub prediction_error: NormalizedScalar,
     pub contradiction_observed: bool,

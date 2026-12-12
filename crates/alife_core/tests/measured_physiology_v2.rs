@@ -19,6 +19,25 @@ fn mature_tick(phenotype: &alife_core::CreaturePhenotype) -> Tick {
 }
 
 #[test]
+fn physical_reserves_and_tissue_damage_have_to_reach_a_receptor() {
+    let phenotype = phenotype();
+    let before = BiochemistryState::new(&phenotype, mature_tick(&phenotype)).unwrap();
+    let mut after = before;
+    after.body.set_energy(0.15).unwrap();
+    after.body.set_health(0.50).unwrap();
+    let physical = MeasuredPhysiologyTransition::new(before, after).unwrap();
+    assert!(physical.energy_delta.raw() < 0.0);
+    assert_eq!(physical.homeostatic_improvement(), 0.0);
+    assert_eq!(physical.aversive_value(), 0.0);
+
+    after.homeostasis.drives.brain_atp -= 0.1;
+    after.homeostasis.drives.pain += 0.1;
+    let sensed = MeasuredPhysiologyTransition::new(before, after).unwrap();
+    assert!(sensed.homeostatic_improvement() < 0.0);
+    assert!(sensed.aversive_value() > 0.0);
+}
+
+#[test]
 fn harm_signal_counts_fresh_change_once_and_does_not_punish_unchanged_pain() {
     let phenotype = phenotype();
     let mut before = BiochemistryState::new(&phenotype, mature_tick(&phenotype)).unwrap();

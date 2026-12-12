@@ -68,6 +68,37 @@ fn bundle(world: &HeadlessWorld, duplicate_channels: bool, duration: u32) -> Mot
 }
 
 #[test]
+fn sensed_pain_tracks_chemistry_with_unchanged_tissue_and_surroundings() {
+    let mut world = founders();
+    let before = biology(&world);
+    for pain in [0.75, 0.0] {
+        world
+            .apply_organism_chemical_overrides(
+                OWN,
+                &alife_core::ChemicalOverrides {
+                    pain: Some(pain),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let current = biology(&world);
+        assert_eq!(current.body.injury, before.body.injury);
+        let report = world.sensory_report(OWN, world.tick()).unwrap();
+        let grounded = world
+            .perception_frame(
+                OWN,
+                world.tick(),
+                SensorProfile::GroundedTerrainVisionV1,
+                current.homeostasis,
+            )
+            .unwrap();
+        let sensed = grounded.sensory().channels.pain_signal;
+        assert_eq!(sensed, report.core_snapshot.channels.pain_signal);
+        assert_eq!(sensed.raw() > 0.0, pain > 0.0);
+    }
+}
+
+#[test]
 fn zero_affinity_founders_receive_stationary_touch_and_natural_loneliness_relief() {
     let mut separated = founders();
     let newborn = biology(&separated);

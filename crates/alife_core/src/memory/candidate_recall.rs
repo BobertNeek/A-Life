@@ -44,7 +44,7 @@ pub(super) fn candidate_record_from_patch_runtime(
         valence,
         if outcome.success { 1.0 } else { 0.0 },
         danger,
-        outcome.energy_delta.raw(),
+        drives.brain_atp,
     ]
     .map(|value| value.clamp(-1.0, 1.0));
     let salience = valence
