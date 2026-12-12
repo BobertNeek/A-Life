@@ -9,8 +9,6 @@
 @group(#{MATERIAL_BIND_GROUP}) @binding(101) var pigment_sampler: sampler;
 @group(#{MATERIAL_BIND_GROUP}) @binding(102) var relief: texture_2d<f32>;
 @group(#{MATERIAL_BIND_GROUP}) @binding(103) var relief_sampler: sampler;
-@group(#{MATERIAL_BIND_GROUP}) @binding(104) var contact_pigment: texture_2d<f32>;
-@group(#{MATERIAL_BIND_GROUP}) @binding(105) var contact_pigment_sampler: sampler;
 @group(#{MATERIAL_BIND_GROUP}) @binding(106) var contact_normal: texture_2d<f32>;
 @group(#{MATERIAL_BIND_GROUP}) @binding(107) var contact_normal_sampler: sampler;
 @group(#{MATERIAL_BIND_GROUP}) @binding(108) var contact_roughness: texture_2d<f32>;
@@ -42,15 +40,13 @@ fn contact_tap(slot: vec2<f32>, p: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> C
     let uv = slot * 0.25 + 0.017 + (1.0 - abs(fold)) * scale;
     let gx = dx * sign * scale;
     let gy = dy * sign * scale;
-    let dye = textureSampleGrad(contact_pigment, contact_pigment_sampler, uv, gx, gy).rgb;
-    let bump = textureSampleGrad(contact_normal, contact_normal_sampler, uv, gx, gy).xy;
+    let bump = textureSampleGrad(contact_normal, contact_normal_sampler, uv, gx, gy);
     let orm = textureSampleGrad(contact_roughness, contact_roughness_sampler, uv, gx, gy).rgb;
-    // The contact atlas is a high-pass dye over sRGB 199. Recover its contrast
-    // in linear light without blending in the neutral atlas background.
-    let contrast = clamp(dot(dye, vec3(0.2126, 0.7152, 0.0722)) / 0.571, 0.63, 1.45);
+    // Alpha holds the baked linear luminance. The neutral dye is sRGB 199.
+    let contrast = clamp(bump.a / 0.571, 0.49, 1.69);
     let normal_fade = smoothstep(vec2(0.0), vec2(0.08), 1.0 - abs(fold))
         * smoothstep(vec2(0.0), vec2(0.08), abs(fold));
-    return Contact(contrast, (bump * 2.0 - 1.0) * sign * normal_fade, orm);
+    return Contact(contrast, (bump.xy * 2.0 - 1.0) * sign * normal_fade, orm);
 }
 
 fn blend_contact(a: Contact, b: Contact, w: f32) -> Contact {
@@ -129,7 +125,12 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
 
     // The small warp breaks up mirror seams in the contact atlas. Anchor
     // it to world space so this texture stays put when the camera moves.
-    let p = world_pos.xz / 3.85 + vec2(patches,grass_variation) * 0.05;
+    // About 9 mm per texel on the turf. Keep the rock projection independent.
+    let warp = vec2(patches,grass_variation);
+    let p = world_pos.xz / 1.97 + warp * 0.045;
+    let stone_uv = world_pos.xz / 3.85 + warp * 0.05;
+    let stone_dx = dpdx(stone_uv);
+    let stone_dy = dpdy(stone_uv);
     let dx = dpdx(p);
     let dy = dpdy(p);
     let greenery = max(geographic.g - geographic.r, 0.0);
@@ -142,7 +143,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
         - world_pos.z * 0.12, world_pos.z) / 7.25 + vec3(grass_variation,patches,-grass_variation) * 0.047;
     let wall_dx = dpdx(wall);
     let wall_dy = dpdy(wall);
-    let foot_xz = 3.85 * max(length(dx), length(dy));
+    let foot_xz = mix(1.97 * max(length(dx), length(dy)),
+        3.85 * max(length(stone_dx),length(stone_dy)),rock);
     let foot_wall = 7.25 * max(length(wall_dx), length(wall_dy));
     let footprint = mix(foot_xz, foot_wall, cliff);
     let reach = mix(near, 1.0 - smoothstep(67.0,121.0,range), rock);
@@ -165,15 +167,20 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
                         + 0.7 * sin(dot(world_pos.xz, vec2(0.058, -0.091))));
         // When the high-frequency layer is below pixel scale, the base
         // substrate alone describes the visible topography.
-        let weight = (0.5 + 0.35 * noise) * (1.0 - smoothstep(0.019,0.044,footprint));
+        let turf_texel = 1.97 / (0.216 * 1024.0);
+        let secondary_texels = footprint * 1.63 / turf_texel;
+        let weight = 0.5 + 0.35 * noise;
         var detail: Contact;
         if rock < 1.0 {
-            detail = contact_pair(vec2(0.0, 0.0), vec2(2.0, 0.0), p, dx, dy, weight);
+            detail = contact_pair(vec2(0.0, 0.0), vec2(2.0, 0.0), p, dx, dy,
+                weight * (1.0 - smoothstep(1.8, 4.0, secondary_texels)));
         }
         if rock > 0.0 {
             var stone: Contact;
             if cliff < 1.0 {
-                stone = contact_pair(vec2(3.0, 1.0), vec2(0.0, 2.0), p, dx, dy, weight);
+                stone = contact_pair(vec2(3.0, 1.0), vec2(0.0, 2.0),
+                    stone_uv, stone_dx, stone_dy,
+                    weight * (1.0 - smoothstep(0.019,0.044,footprint)));
             }
             if cliff > 0.0 {
                 let face = wall_contact(wall, wall_dx, wall_dy, n, east, south);
@@ -184,9 +191,9 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
         // Let the edge of each patch follow the clover and the compressed
         // ground between plants. Fine grit remains visible through the gaps.
         let mat = leaf * (1.0 - rock) * strength;
-        let roots = (1.0 - smoothstep(0.68,0.994,detail.contrast + 0.105 * patches
-            - 0.117 * dry - 0.33 * understory - 0.68 * bed)) * mat;
-        let grain = 1.0 - smoothstep(0.008,0.022,footprint);
+        let roots = (1.0 - smoothstep(0.54,0.96,detail.contrast + 0.105 * patches
+            - 0.114 * dry - 0.39 * understory - 0.68 * bed)) * mat;
+        let grain = 1.0 - smoothstep(1.6,4.0,footprint * 3.24 / turf_texel);
         var grit = Contact(1.0,vec2(0.0),vec3(1.0));
         if grain > 0.0 && mat > 0.0 {
             let grit_uv = TURN * p * 3.24;
@@ -197,11 +204,14 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
         let humus = mix(vec3(0.043,0.021,0.010),vec3(0.139,0.079,0.030),dry);
         // Separate the yellow-green ridges of moss from dark soil below.
         // Modulate pigment independently of the surface's geometric normal.
-        let tips = smoothstep(1.03,1.34,detail.contrast) * mat;
+        let tips = smoothstep(0.97,1.52,detail.contrast + 0.23 * (grit.contrast - 1.0));
         let exposed = mix(geographic, vec3(0.166,0.147,0.121), cliff * 0.31);
-        let vegetation = exposed * strata * mix(vec3(1.0),vec3(1.21,1.14,0.78),tips);
+        // Cool the recessed leaves, leaving warmer edges in direct light.
+        let jade = mix(vec3(0.29,0.46,0.55),vec3(0.60,0.56,0.33),dry);
+        let foliage = mix(jade,vec3(0.87,0.98,0.57),tips);
+        let vegetation = exposed * strata * mix(vec3(1.0),foliage,mat);
         let litter = mix(vegetation,humus, max(0.78 * roots, smoothstep(0.08,0.87,bed)));
-        let flecks = mix(1.0,gravel,(0.26 * mat + 0.65 * roots));
+        let flecks = mix(1.0,gravel,0.53 * mat + 0.42 * roots);
         let recess = mix(1.0, clamp(1.0 + (detail.contrast - 1.0) * (1.58 + 0.79 * rock),0.36,1.54),strength);
         surface.material.base_color = vec4(litter * flecks * recess, 1.0);
         surface.material.perceptual_roughness = weather_roughness * mix(broad_roughness, detail.orm.g, strength);
@@ -214,7 +224,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
                 0.34, film);
         }
         surface.diffuse_occlusion *= mix(1.0, detail.orm.r, strength * 0.65 * ao);
-        let slope = (1.21 + 0.29 * cliff) * detail.slope + transpose(TURN) * grit.slope * (0.34 * mat + 0.61 * roots);
+        let slope = (1.21 + 0.29 * cliff + 0.55 * mat) * detail.slope
+            + transpose(TURN) * grit.slope * (0.62 * mat + 0.33 * roots);
         surface.N = normalize(broad_normal + strength * (east * slope.x + south * slope.y));
     } else if cliff * rock > 0.0 {
         surface.material.base_color = vec4(geographic * strata, 1.0);

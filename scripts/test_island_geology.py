@@ -70,6 +70,18 @@ def measure(path, level=2):
 
 
 class ShippingCoast(unittest.TestCase):
+    def test_island_v2_normal_alpha_tracks_linear_pigment(self):
+        art = ROOT / "crates/alife_game_app/assets/landscape/island-v2/geology"
+        with Image.open(art / "close-normal.png") as normal:
+            self.assertEqual(normal.mode, "RGBA")
+            packed = np.asarray(normal)[:, :, 3] / 255.0
+        with Image.open(art / "close-pigment.png") as pigment:
+            c = np.asarray(pigment) / 255.0
+        rgb = np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
+        np.testing.assert_allclose(
+            packed, rgb @ [0.2126, 0.7152, 0.0722], rtol=0, atol=0.5 / 255
+        )
+
     def test_contact_geometry_and_materials_across_all_lods(self):
         g = Glb(TERRAIN)
         h, ox, oz, spacing = field()

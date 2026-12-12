@@ -132,6 +132,11 @@ def atlas():
     # meshes interpolate geographic wetness without sampling a minified atlas.
     output[2][-4:, :, 0] = 255
     output[2][-4:, :, 1] = np.rint(np.linspace(0, 255, 1024)).astype(np.uint8)
+    # The close shader needs the pigment's luminance, not a second RGB
+    # sample. Store it in linear light alongside the normal so filtering and
+    # mip generation average light levels. Keep the glTF fallback maps intact.
+    luminance = linear(output[0] / 255.0) @ [0.2126, 0.7152, 0.0722]
+    output[1] = np.dstack((output[1], np.rint(255 * luminance).astype(np.uint8)))
     for name, im in zip(("close-pigment", "close-normal", "close-roughness"), output):
         Image.fromarray(im).save(OUT / (name + ".png"))
     return np.array(averages)

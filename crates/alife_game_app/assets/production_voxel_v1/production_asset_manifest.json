@@ -1170,22 +1170,22 @@
     {
       "asset_id": "island-v2-close-normal",
       "author": "A-Life terrain art",
-      "digest": "fnv1a64:f161f68791641235",
+      "digest": "fnv1a64:b6dbd1ff2857ba31",
       "external": false,
       "final_art": false,
       "generated": true,
       "generator": {
-        "config_path": "scripts/build_island_v2.py",
-        "date": "2026-12-08",
+        "config_path": "scripts/build_island_pbr_terrain.py",
+        "date": "2026-12-12",
         "seed": "authored-island-v2",
-        "tool": "island-v2 terrain bake"
+        "tool": "island-v2 PBR atlas bake"
       },
       "license": "A-Life-Generated-Source",
       "license_ref": "README.md",
       "local_path": "crates/alife_game_app/assets/landscape/island-v2/geology/close-normal.png",
       "placeholder": false,
       "replacement_policy": "regenerate-from-authored-island-curves",
-      "size_bytes": 1291044,
+      "size_bytes": 2210947,
       "source": "generated:island-v2-and-imagegen-material-study",
       "usage_category": "environment-dressing"
     },
