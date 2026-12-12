@@ -22,10 +22,13 @@ def stage_max(part):
 
 
 INHERITED_SCALE_MAX = {
-    'Head': 1.06 * stage_max('head'), 'Spine': 1.024 * stage_max('spine'),
+    'Head': 1.061 * stage_max('head'), 'Spine': 1.094 * stage_max('spine'),
     'Ear.L': 1.23 * stage_max('ears'), 'Ear.R': 1.23 * stage_max('ears'),
-    'Tail.01': 1.18, 'Palm.L': 1.07, 'Palm.R': 1.07,
+    'Tail.01': 1.18, 'Palm.L': 1.145, 'Palm.R': 1.145,
 }
+
+# Unlike clip-driven joints, these scales are set absolutely.
+GROOM_SCALE_MAX = {'Locks.L': 1.455, 'Locks.R': 1.455, 'Mantle': 1.14}
 
 
 def skin_radius(payload):
@@ -87,6 +90,8 @@ def skin_radius(payload):
                 scales[node] = max(scales[node], *(max(map(abs, row)) for row in values))
     for index, node in enumerate(nodes):
         scales[index] *= INHERITED_SCALE_MAX.get(node.get('name'), 1)
+        if node.get('name') in GROOM_SCALE_MAX:
+            scales[index] = max(scales[index], GROOM_SCALE_MAX[node['name']])
 
     largest = 0
     for mesh_node in (node for node in nodes if 'mesh' in node):
@@ -154,8 +159,10 @@ class HearthlingSkinBoundsTests(unittest.TestCase):
         # not arbitrary new transform mutations or Rust semantics.
         compact = ''.join(source.split())
         for formula in [
-            '0.80+0.43*ear', '0.94+0.09*mass+0.029*sex', '0.86+0.32*tail',
-            '0.97+0.054*mass', 'f32::from(value.min(15))/15.0',
+            '0.80+0.43*ear', '0.962+0.09*mass-0.009*sex', '0.86+0.32*tail',
+            '0.936+0.054*mass+0.039*sex,0.966,1.094', 'f32::from(value.min(15))/15.0',
+            'Vec3::new(1.02,1.06,1.08)', 'Vec3::new(1.14,1.09,1.09)',
+            '1.29,0.34*sweep', 'f32::from(a.accessory_trait&3)*0.055',
             'Vec3::new(0.95,0.94,0.98)', 'Vec3::new(1.07,1.02,1.06)',
         ]:
             self.assertIn(''.join(formula.split()), compact)

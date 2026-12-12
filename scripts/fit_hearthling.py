@@ -11,6 +11,11 @@ from pathlib import Path
 
 import numpy as np
 
+if __package__:
+    from .hearthling_locks import feather_brush, feather_locks, sculpt_locks
+else:
+    from hearthling_locks import feather_brush, feather_locks, sculpt_locks
+
 
 def read(b):
     size = struct.unpack_from("<I", b, 12)[0]
@@ -165,7 +170,7 @@ def brush_points(pos, donor):
         t,
     )
     width, _ = curve(
-        np.array([22, 38, 56, 72, 88, 101, 112, 119, 121, 116, 103, 83, 59, 26])[
+        np.array([45, 56, 67, 79, 90, 101, 112, 119, 121, 116, 103, 83, 59, 26])[
             :, None
         ]
         / 1000,
@@ -179,7 +184,7 @@ def brush_points(pos, donor):
     # outside the underlying skin. Ease back to the original root and cap.
     brush = np.maximum(width, 0) * np.tanh(3.5 * radius / np.maximum(0.012, core))
     brush += (radius - core) * 0.22
-    mix = smooth(t[:, None] / 2.0) * smooth((13.55 - t[:, None]) / 1.0)
+    mix = smooth((t[:, None] + 1.0) / 1.75) * smooth((13.55 - t[:, None]) / 1.0)
     result = target + unit(radial) * (radius + mix * (np.maximum(brush, 0) - radius))
     return result, phase
 
@@ -210,14 +215,19 @@ def fit(doc, data, donor, base):
         socket = np.clip((1.70 - radius) / 0.69, 0, 1)
         socket *= socket * (3 - 2 * socket)
         out[:, 0] -= np.sign(x) * (dx - 0.080) * 0.055 * socket
-        out[:, 1] -= ((y - 0.725) * 0.13 + 0.003) * socket
+        out[:, 1] -= ((y - 0.725) * 0.105 + 0.003) * socket
+        out[:, 1] += 0.0028 * (dx - 0.08) / 0.045 * socket
         out[:, 2] -= ((z - 0.137) * 0.29 + 0.007) * socket
         brow = np.exp(
             -(((dx - 0.084) / 0.062) ** 2)
             - ((y - 0.78) / 0.023) ** 2
             - ((z - 0.13) / 0.07) ** 2
         )
-        out[:, 2] += 0.006 * brow
+        out[:, 2] += 0.003 * brow
+        # Lift both sides of the mouth as a unit, including the lip seam,
+        # whisker roots and small teeth. Keep the jaw free to open.
+        smile = np.exp(-(((y - 0.621) / 0.038) ** 2) - ((dx - 0.067) / 0.035) ** 2)
+        out[:, 1] += 0.016 * smile * smooth((z - 0.122) / 0.057)
         # A round, raised pinna with an uninterrupted rim. Shorten the
         # diagonal point most strongly at its tip and keep the base seated.
         ex = dx - 0.180
@@ -305,7 +315,15 @@ def fit(doc, data, donor, base):
             # jaw weights so opening animations can still clear the muzzle.
             jaw = (weight * (names == "Jaw")).sum(1)
             old[:, 1] += jaw * (0.030 + 0.007 * np.clip(abs(old[:, 0]) / 0.06, 0, 1))
-            tw = (np.char.startswith(names, "Tail.") * weight).sum(1)
+            # A spring bone moves a fibre without changing where it grows.
+            # Preserve its full longitudinal position for the warp and dye.
+            tw = (
+                (
+                    np.char.startswith(names, "Tail.")
+                    | np.char.startswith(names, "Fur.Plume.")
+                )
+                * weight
+            ).sum(1)
             ew = (np.char.startswith(names, "Ear") * weight).sum(1)
             warped, t = deform(old, tw, ew)
             # Transport the authored normals, tangents and blink deltas.
@@ -333,9 +351,33 @@ def fit(doc, data, donor, base):
                     normal * (1 - eyes[:, None]) + unit(eye_normal) * eyes[:, None]
                 )
             normal[:] = unit(apply(normal, -cof))
+            if q["material"] == 0 and tw.any():
+                # The donor's tail was narrow with a sudden bulb at the tip.
+                # Derive a continuous normal from the wider swept profile
+                # rather than stretching the old shoulder across the bend.
+                brush = (tw > 0.99) & (t > 0.0)
+                phase = t[brush]
+                center, axis = curve(BRUSH_POSE, phase * 12.6)
+                slope = np.interp(
+                    phase,
+                    [0, 0.32, 0.51, 0.66, 0.83, 1],
+                    [0.2, 0.23, 0.1, -0.08, -0.36, -0.51],
+                )
+                swept = unit(unit(warped[brush] - center) - slope[:, None] * unit(axis))
+                blend = (0.9 * smooth(phase / 0.17) * smooth((1 - phase) / 0.10))[
+                    :, None
+                ]
+                normal[brush] = unit(normal[brush] * (1 - blend) + swept * blend)
             if "TANGENT" in a:
                 tangents = arr(doc, data, a["TANGENT"])
                 tangents[:, :3] = unit(apply(tangents[:, :3]))
+                if q["material"] == 0 and tw.any():
+                    vec = tangents[brush, :3]
+                    tangents[brush, :3] = unit(
+                        vec
+                        - normal[brush]
+                        * np.sum(vec * normal[brush], axis=1, keepdims=True)
+                    )
             neutral = warped.copy()
             for target in q.get("targets", []):
                 delta = arr(doc, data, target["POSITION"])
@@ -371,10 +413,11 @@ def fit(doc, data, donor, base):
 
                 brow = patch(0.084, 0.785 + 0.12 * (dx - 0.084), 0.037, 0.021)
                 ruff = patch(0.143, 0.658 + 0.35 * (dx - 0.143), 0.071, 0.040)
-                ivory = np.maximum(brow, ruff) * front
+                muzzle = patch(0.035, 0.629, 0.075, 0.049) * smooth((z - 0.12) / 0.064)
+                ivory = np.maximum(np.maximum(brow, ruff), muzzle) * front
                 shadow = patch(0.083, 0.721, 0.067, 0.048)
                 streak = patch(0.085 - 0.46 * (y - 0.7), 0.683, 0.018, 0.046)
-                mask = np.maximum(shadow, streak) * front
+                mask = np.maximum(shadow, 0.66 * streak) * front
                 extra.append(
                     (a, np.stack((t * tw - ivory, bib - mask), axis=1).astype("<f4"))
                 )
@@ -397,155 +440,6 @@ def fit(doc, data, donor, base):
             }
         )
         data = data + uv.tobytes()
-    doc["buffers"][0]["byteLength"] = len(data)
-    return data
-
-
-def layer_locks(doc, data):
-    """Comb the hero forelock and chest into the existing hair-card draw."""
-    q = next((p for p in doc["meshes"][0]["primitives"] if p["material"] == 4), None)
-    if q is None:
-        return data
-    a = q["attributes"]
-    skin_ids = doc["skins"][0]["joints"]
-    bones = [doc["nodes"][i]["name"] for i in skin_ids]
-    rng = np.random.default_rng(1029)
-    strands = []
-
-    def tuft(start, bend, tip, width, count, mane=False):
-        for i in range(count):
-            # Independent arcs, fine tapered flyaways over a broad undercoat.
-            arc = np.array([start, bend, tip], float)
-            amount = 1 if i == 0 else rng.uniform(0.24, 0.84)
-            arc[:, 0] += rng.uniform(-0.46, 0.46) * width
-            arc[:, 1] += rng.uniform(-0.18, 0.18) * width
-            arc[:, 2] += rng.uniform(-4, 4)
-            arc[2] += rng.normal(size=3) * [9, 8, 4]
-            arc[1, 2] += (1 - amount) * 9
-            strands.append((arc * 0.001, amount * width * 0.001, mane))
-
-    for side in [-1, 1]:
-        # Follow the brow up, then turn out past the ears, mirrored in the bind
-        # pose. The two skull controls break this symmetry on each individual.
-        for dx in [0, 34, 68, 99]:
-            tuft(
-                [side * dx, 821, 101],
-                [side * (dx + 14), 880, 169 - dx * 0.13],
-                [side * (dx + 81), 875 + dx * 0.33, 91 - dx * 0.16],
-                53,
-                5,
-            )
-        for dx in [5, 43, 80]:
-            tuft(
-                [side * dx, 853, 96],
-                [side * (dx - 8), 935, 143 - dx * 0.26],
-                [side * (dx + 69), 936 - dx * 0.25, 34],
-                38,
-                4,
-            )
-        tuft(
-            [side * 132, 811, 104], [side * 178, 864, 155], [side * 203, 841, 81], 47, 5
-        )
-        # Unequal curved bangs break the straight edge at the forehead.
-        for dx in [10, 51, 87]:
-            tuft(
-                [side * dx, 875, 107],
-                [side * (dx + 32), 843, 175],
-                [side * (dx + 83), 787 + side * 12, 124],
-                40,
-                5,
-            )
-        # Locks grow down towards the sternum. Their entire length follows
-        # the mantle, contracting under the jaw where there is no full mane.
-        for dx in [0, 34, 70, 107, 145]:
-            tuft(
-                [side * dx, 581, 114],
-                [side * (dx + 34), 477 + dx * 0.09, 235 - dx * 0.27],
-                [side * (dx + 8), 369 + dx * 0.57, 152 - dx * 0.41],
-                53,
-                6,
-                True,
-            )
-        for dx in [115, 151]:
-            tuft(
-                [side * dx, 604, 96],
-                [side * (dx + 27), 530, 167],
-                [side * (dx + 79), 466, 25],
-                55,
-                4,
-                True,
-            )
-
-    arcs = np.stack([s[0] for s in strands])
-    widths = np.array([s[1] for s in strands])[:, None, None]
-    beard = np.array([s[2] for s in strands])[:, None, None]
-    count = len(strands)
-    t = np.linspace(0, 1, 7)[None, :, None]
-    root, control, tip = (arcs[:, i : i + 1] for i in range(3))
-    mid = root * (1 - t) ** 2 + 2 * control * t * (1 - t) + tip * t**2
-    along = (control - root) * (1 - t) + (tip - control) * t
-    normal = unit(
-        np.concatenate(
-            [
-                mid[:, :, :1] * 2,
-                np.where(beard, -0.33, 0.52) + t * 0.20,
-                np.ones_like(mid[:, :, :1]),
-            ],
-            axis=2,
-        ).reshape(-1, 3)
-    )
-    tangent = unit(np.cross(along.reshape(-1, 3), normal))
-    span = widths * (0.54 + 0.47 * np.sin(t * np.pi)) * (1 - 0.91 * t**3)
-    positions = (
-        mid[:, :, None, :]
-        + (span * tangent.reshape(count, 7, 3))[:, :, None, :]
-        * np.array([-0.5, 0.5])[None, None, :, None]
-    )
-    xyz = positions.reshape(-1, 3)
-    n = len(xyz)
-    uv = (
-        np.arange(count)[:, None, None, None] % 16 // [1, 4] % 4
-        + np.stack(np.meshgrid([0.025, 0.975], 0.975 - 0.95 * t.ravel()), axis=-1)
-    ) / 4
-    phase = np.broadcast_to(t, (count, 7, 2)).reshape(-1)
-    collar = np.repeat(beard.ravel(), 14)
-    mix = smooth((xyz[:, 0] + 0.052) / 0.104)
-    influence = np.where(
-        collar, smooth((0.622 - xyz[:, 1]) / 0.097), smooth((xyz[:, 1] - 0.762) / 0.084)
-    )
-    joint = np.tile(
-        [bones.index(k) for k in ("Locks.L", "Locks.R", "Head", "Mantle")], (n, 1)
-    )
-    joint[collar, 2] = bones.index("Neck")
-    weights = np.column_stack(
-        (mix * influence, (1 - mix) * influence, 1 - influence, np.zeros(n))
-    )
-    weights[collar, :2] = 0
-    weights[collar, 3] = influence[collar]
-    extra = {
-        "POSITION": xyz,
-        "NORMAL": normal.repeat(2, axis=0),
-        "TANGENT": np.column_stack((tangent.repeat(2, axis=0), np.ones(n))),
-        "TEXCOORD_0": uv.reshape(-1, 2),
-        "COLOR_0": np.tile([0.28, 0.18, 0.11, 1.0], (n, 1)),
-        "TEXCOORD_1": np.column_stack((-2 - phase, 2 + phase)),
-        "JOINTS_0": joint,
-        "WEIGHTS_0": weights,
-    }
-    first = doc["accessors"][a["POSITION"]]["count"]
-    start = np.arange(count)[:, None, None] * 14 + np.arange(6)[None, :, None] * 2
-    indices = (first + start + [0, 2, 1, 1, 2, 3]).reshape(-1, 1)
-    for key, index in [*a.items(), ("indices", q["indices"])]:
-        old = arr(doc, data, index)
-        more = indices if key == "indices" else extra[key]
-        out = np.concatenate([old, more.astype(old.dtype)])
-        desc = doc["accessors"][index]
-        view = doc["bufferViews"][desc["bufferView"]]
-        view.update(byteOffset=len(data), byteLength=out.nbytes)
-        desc.update(count=len(out))
-        if key == "POSITION":
-            desc.update(min=out.min(0).tolist(), max=out.max(0).tolist())
-        data = data + out.tobytes()
     doc["buffers"][0]["byteLength"] = len(data)
     return data
 
@@ -639,6 +533,14 @@ def rig_groom(doc, data):
             -2
             - np.clip(np.maximum((y - 0.754) / 0.175, (0.648 - y) / 0.244), 0, 1)[shell]
         )
+        # Recess the old solid cap and bib behind the layered curls.
+        p[shell, 2] -= (0.025 * (rise + drop) * smooth(p[:, 2] / 0.10))[shell]
+        cap = 0.049 if q["material"] == 4 else 0.035
+        p[shell, 1] += (0.030 * drop**2 - cap * rise**2)[shell]
+        p[shell, 0] *= 0.92
+        doc["accessors"][a["POSITION"]].update(
+            min=p.min(0).tolist(), max=p.max(0).tolist()
+        )
         for k in np.flatnonzero(crown | collar):
             # Retain the dynamic weights. Split the rigid attachment between
             # adjacent controls with a smooth falloff through the hairline.
@@ -714,7 +616,9 @@ def bake():
         restore_held_blinks(doc, blob)
         blob = fit(doc, blob, donor, base)
         blob = rig_groom(doc, blob)
-        blob = layer_locks(doc, blob)
+        blob = sculpt_locks(doc, blob, arr)
+        blob = feather_locks(doc, blob, arr)
+        blob = feather_brush(doc, blob, arr, BRUSH_POSE, curve)
         # Repack once after extending the groom. Leave no obsolete vertex
         # or inverse-bind data in the runtime file.
         packed = bytearray()

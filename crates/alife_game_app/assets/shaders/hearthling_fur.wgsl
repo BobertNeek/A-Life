@@ -135,6 +135,14 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
     if !guard_hair {
         groom = textureSample(flow_map, flow_sampler, in.uv).rgb;
     }
+    var zones = vec2(0.0);
+#ifdef VERTEX_UVS_B
+    zones = in.uv_b;
+#endif
+    let lock = !guard_hair && zones.y > 3.5;
+    if lock {
+        groom = vec3(0.5,1.0,1.0);
+    }
     let coverage = smoothstep(0.065, 0.67, groom.b);
     let traits = get_tag(in.instance_index);
     let wet = f32(traits & 255u) / 255.0;
@@ -151,12 +159,14 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
         let grazing = 1.0-smoothstep(0.085,0.48,abs(dot(n,v)));
         opacity = card_alpha * end_fade * edge * grazing * mix(0.83,0.58,wet);
 #ifdef VERTEX_UVS_B
-        if in.uv_b.y > 1.5 {
+        if in.uv_b.y < -2.5 {
+            opacity = card_alpha * end_fade * edge * mix(0.54,0.32,wet);
+        } else if in.uv_b.y > 1.5 {
             // Raised locks are visible head-on. Taper them through the
             // hairline and keep the fine fibres individually translucent.
-            let shaft = in.uv_b.y - 2.0;
-            let ends = smoothstep(0.0,0.21,shaft)*(1.0-smoothstep(0.75,1.0,shaft));
-            opacity = card_alpha * ends * edge * mix(0.91,0.65,wet);
+            let shaft = -in.uv_b.x - 2.0;
+            let ends = smoothstep(0.0,0.18,shaft)*(1.0-smoothstep(0.76,1.0,shaft));
+            opacity = card_alpha * ends * edge * mix(0.93,0.67,wet);
         } else if in.uv_b.x < -1.5 {
             opacity *= 0.42;
         }
@@ -174,30 +184,47 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
         value = mix(root * 0.89, value, 0.27);
     }
 #endif
-    var zones = vec2(0.0);
-#ifdef VERTEX_UVS_B
-    zones = in.uv_b;
-#endif
-    var dye_base = coat_pigment(traits, value, zones);
-    if zones.y > 1.5 {
-        dye_base *= 0.76 + card_alpha*0.22 + 0.13*sin(71.0*in.uv.x);
-    }
     let hero_coat = coat.x > 0.5 && !guard_hair;
+    var thin = 0.0;
+    if hero_coat {
+        thin = textureSample(ear_map, ear_sampler, in.uv).r;
+    }
+    // A warm, thin inner ear shows through even on cool-coloured coats.
+    var dye_base = coat_pigment(traits, value, zones);
+    dye_base = mix(dye_base,vec3(0.61,0.204,0.128)*(0.44+value*3.8),smoothstep(0.1,0.85,thin)*0.84);
+    if zones.x > 0.0 {
+        surface.N = unit(mix(surface.N,n,0.87));
+    }
+    if lock {
+        let phase = clamp(-2.0-zones.x,0.0,1.0);
+        let lightness = 0.68 + 0.28*smoothstep(0.05,0.71,phase);
+        dye_base = coat_pigment(traits,0.128,zones) * lightness;
+        if zones.y > 7.5 {
+            dye_base = mix(dye_base,vec3(0.83,0.72,0.56),0.69);
+        }
+        surface.N = n;
+    } else if zones.y > 1.5 {
+        if zones.y > 13.5 {
+            dye_base = mix(dye_base,vec3(0.95,0.80,0.62),0.84);
+        }
+        dye_base *= 0.70 + card_alpha*0.20 + 0.15*sin(207.0*in.uv.x);
+    }
     let camera_offset = view.world_position - in.world_position.xyz;
     let detail = select(0.0, 1.0 - smoothstep(144.0, 324.0, dot(camera_offset, camera_offset)), hero_coat);
     let direction = groom.rg * 2.0 - 1.0;
     let across = vec2(-direction.y, direction.x) * inverseSqrt(max(dot(direction,direction), 0.001));
-    let footprint = length(vec2(dot(dpdx(in.uv),across), dot(dpdy(in.uv),across)));
+    let strand_uv = select(in.uv,vec2(zones.y*0.14,-zones.x*0.09),lock);
+    let footprint = length(vec2(dot(dpdx(strand_uv),across), dot(dpdy(strand_uv),across)));
     let comb = detail * coverage * (1.0 - smoothstep(0.00084,0.0024,footprint));
     var tuft = 0.0;
     if comb > 0.0 {
         let fine = 1.0 - smoothstep(0.00022,0.00068,footprint);
-        let curl = fibres(in.uv, across, 42.0);
+        let curl = fibres(strand_uv, across, 42.0);
         let flick = across + (0.26 * curl) * direction;
-        let locks = fibres(in.uv, flick, 104.0);
+        let locks = fibres(strand_uv, flick, 104.0);
         // Vary the phase along a lock to break up parallel comb marks.
-        let streak = fibres(in.uv + across*(0.00044*locks),flick,202.0);
-        let down = fibres(in.uv + across*(0.00032*streak),across - direction*0.13,355.0);
+        let streak = fibres(strand_uv + across*(0.00044*locks),flick,202.0);
+        let down = fibres(strand_uv + across*(0.00032*streak),across - direction*0.13,355.0);
         tuft = comb * (0.24*curl + 0.31*locks + 0.64*streak + fine*0.66*down);
         dye_base *= 1.0 + 0.214 * tuft;
     }
@@ -237,7 +264,6 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
     if hero_coat {
         // Keep sampling and derivatives uniform across each primitive. Only
         // the costly extra per-light work fades out from 12 to 18 metres.
-        let thin = textureSample(ear_map, ear_sampler, in.uv).r;
         diffuse_rim += detail * detailed_scatter(
             in, surface.frag_coord.xy, surface.is_orthographic, n, v, t, dye, rim, wet, thin, detail,
         );
@@ -272,9 +298,9 @@ fn coat_pigment(traits: u32, value: f32, zones: vec2<f32>) -> vec3<f32> {
     // siblings keep dark roots throughout, others have pale sunlit ends.
     if zones.x < -1.5 {
         let ends = smoothstep(0.0,1.0,-zones.x-2.0);
-        let root = pelt * (0.48 + 0.41*crest - 0.14*male);
-        let tip = mix(highlight,cream,0.46*crest*crest);
-        return mix(root,tip,(0.14 + 0.86*crest)*ends) * (0.64 + 0.36*strand);
+        let root = pelt * (0.36 + 0.32*crest - 0.12*male);
+        let tip = mix(highlight,cream,0.53*crest*crest);
+        return mix(root,tip,(0.16 + 0.84*crest)*ends*ends) * (0.56 + 0.44*strand);
     }
 
     let white = smoothstep(0.22,0.49,value);
@@ -284,22 +310,25 @@ fn coat_pigment(traits: u32, value: f32, zones: vec2<f32>) -> vec3<f32> {
     if zones.x > 0.0 {
         // One uninterrupted sweep from the rump to the tip. The tail gene
         // varies both the length of the fade and the amount of pale down.
-        let end = mix(highlight,cream,0.72*tail*tail);
-        let fade = smoothstep(0.36-0.32*tail,1.0,zones.x);
-        return mix(dye,end*(0.57+0.43*strand),fade*(0.58+0.42*tail));
+        let end = mix(highlight,cream,0.56*tail*tail);
+        let fade = smoothstep(0.35-0.21*tail,1.0,zones.x);
+        // Follow the inherited colour gradient through the donor's light
+        // tip. The old diffuse texture carries a sudden change of pigment.
+        let base = pelt * (0.80+0.21*strand);
+        return mix(base,end*(0.76+0.12*strand),fade*(0.58+0.42*tail));
     }
 
     let bib = smoothstep(0.78-0.49*bib_size,0.96-0.38*bib_size,zones.y);
     dye = mix(dye,cream*(0.44+0.29*strand),bib*0.87);
     // Fade the ivory into the socket before it reaches the moving lid.
     // The same rest-space mask follows the skin through a blink.
-    let socket = smoothstep(0.26,0.86,-zones.y);
+    let socket = smoothstep(0.34,0.91,-zones.y);
     let brow_ruff = smoothstep(0.12,0.68,-zones.x + 0.085*markings) * (1.0-0.64*socket);
     let cheek = mix(highlight,cream,0.36+0.64*brow_ruff);
     dye = mix(dye,cheek*(0.44+0.24*strand),brow_ruff*0.96);
     let eye_mask = socket * (1.0 - 0.78*brow_ruff);
     let ink = vec3(0.021,0.012,0.010) + primary*0.105;
-    return mix(dye,ink*strand,eye_mask*(0.60+markings*0.28));
+    return mix(dye,ink*strand,eye_mask*(0.52+markings*0.25));
 }
 
 fn detailed_scatter(
