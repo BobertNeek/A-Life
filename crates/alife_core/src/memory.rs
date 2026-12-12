@@ -897,7 +897,7 @@ impl MemoryRecord {
                 contact_likelihood: NormalizedScalar(contact_likelihood),
                 prediction_error: outcome.prediction_error,
                 pain_delta: outcome.pain_delta,
-                energy_delta: outcome.energy_delta,
+                energy_delta: SignedValence::new(outcome.homeostatic_delta.drives.brain_atp)?,
             },
             affordance_bias: NormalizedScalar::new(max_affordance(pre_action))?,
             danger_bias: NormalizedScalar::new(negative_reward.max(pain).max(disappointment))?,

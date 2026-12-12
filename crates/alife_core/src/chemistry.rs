@@ -54,10 +54,13 @@ impl BiologicalValueProfile {
         *self == Self::default()
     }
 
-    pub fn value_change(&self, delta: HomeostaticDelta, energy: f32) -> f32 {
+    pub fn value_change(&self, delta: HomeostaticDelta) -> f32 {
         let mut drives = delta.drives.to_array();
-        // Fresh injury has its own non-duplicated signal, including saturation.
+        // A rise in pain is valued separately from relief.
         drives[3] = drives[3].min(0.0);
+        // Nutrition relieves hunger and raises dopamine. Only their overlap
+        // counts as feeding relief. ATP retains its own drive sensitivity.
+        let feeding_relief = (-delta.drives.hunger).min(delta.hormones.dopamine).max(0.0);
         let value = self
             .drives
             .iter()
@@ -76,7 +79,7 @@ impl BiologicalValueProfile {
                 })
                 .map(|(w, d)| w * d)
                 .sum::<f32>()
-            + self.energy * energy;
+            + self.energy * feeding_relief;
         value.clamp(-1.0, 1.0)
     }
 }

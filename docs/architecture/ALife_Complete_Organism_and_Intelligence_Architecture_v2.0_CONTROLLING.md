@@ -468,7 +468,9 @@ Drives are brain-facing summaries of viability-relevant state, not the primary b
 
 ### 11.3 Neural receptor and neuroemitter interfaces
 
-The biochemical-to-brain interface is a compact receptor frame plus direct interoceptive inputs. The brain-to-biochemistry interface is a compact neural-emission frame built from GPU-friendly summaries rather than full neuron readback.
+The brain senses internal physiology through chemical receptors. Energy shortage can raise hunger, food can reduce it, and tissue damage can raise pain. Inherited differences in production, clearance and receptor sensitivity can therefore change behaviour with the same neural weights. Raw energy, health and injury belong to physical accounting and diagnostics. They must not provide additional inputs to action selection, reinforcement or recall. External senses and movement feedback still report what the animal encountered and how it moved.
+
+The brain returns a compact neural-emission frame built from GPU-friendly summaries.
 
 Reference neural-emission sources include regional mean/max activity, tile or assembly activation, prediction residuals, selected motor channels, unresolved-gap voltage, and sustained executive or social state.
 

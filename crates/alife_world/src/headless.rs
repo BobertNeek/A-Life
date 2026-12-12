@@ -5430,8 +5430,9 @@ impl HeadlessWorld {
             f32::from(ground.is_some_and(|height| (observer.position.y - height).abs() <= 0.1));
         if let Some(record) = record {
             sensory.channels.pain_signal = NormalizedScalar::new(
-                (record.biochemistry().body.injury * gain(SensorCapability::Interoception))
-                    .clamp(0.0, 1.0),
+                (record.biochemistry().homeostasis.drives.pain
+                    * gain(SensorCapability::Interoception))
+                .clamp(0.0, 1.0),
             )?;
         }
         if let Some(observation) = observer
@@ -5757,7 +5758,13 @@ impl HeadlessWorld {
         let hearing_gain = sensor_gain(SensorCapability::Hearing);
         let chemical_gain = sensor_gain(SensorCapability::Chemical);
         let touch_gain = sensor_gain(SensorCapability::Touch);
-        let interoceptive_gain = sensor_gain(SensorCapability::Interoception);
+        let pain = self
+            .organism_registry
+            .get(organism_id)
+            .map_or(0.0, |record| {
+                record.biochemistry().homeostasis.drives.pain
+                    * sensor_gain(SensorCapability::Interoception)
+            });
         let proprioceptive_gain = embodiment.map_or(1.0, EmbodimentState::proprioceptive_gain);
         let contact_entities = visible_entities
             .iter()
@@ -5770,7 +5777,6 @@ impl HeadlessWorld {
         let mut smell = [0.0_f32; SENSORY_SMELL_CHANNEL_COUNT];
         let mut tactile = [0.0_f32; SENSORY_TACTILE_CHANNEL_COUNT];
         let mut affordances = AffordanceBits::NONE;
-        let mut pain = 0.0_f32;
         let mut vocal_tokens = [None; MAX_HEARD_TOKENS];
         let mut social_proximity = [None; MAX_SOCIAL_AGENTS];
         let mut heard_index = 0;
@@ -5788,10 +5794,6 @@ impl HeadlessWorld {
                 WorldObjectKind::Hazard => {
                     visual[1] = visual[1].max(salience);
                     smell[1] = smell[1].max(salience);
-                    pain = pain.max(proximity_salience(
-                        visible.distance,
-                        HEADLESS_CONTACT_RADIUS * 2.0,
-                    ));
                 }
                 WorldObjectKind::Ball
                 | WorldObjectKind::ActivityToy
@@ -5897,7 +5899,7 @@ impl HeadlessWorld {
             auditory,
             smell,
             tactile,
-            NormalizedScalar::new((pain * touch_gain.max(interoceptive_gain)).clamp(0.0, 1.0))?,
+            NormalizedScalar::new(pain.clamp(0.0, 1.0))?,
             NormalizedScalar::new(
                 ((visible_entities.len() as f32 / MAX_VISIBLE_ENTITIES as f32)
                     * proprioceptive_gain)
