@@ -4,6 +4,8 @@ Offline GPU and opt-in CPU training execute the same compiled neural/learning se
 
 ## Active workflows
 
+Use the [N2048 survival benchmark](../benchmarks/n2048-survival.md) to evaluate Standard2048 candidates. Only its full qualification run can mark a brain ready for Island deployment.
+
 | Guide | Purpose |
 | --- | --- |
 | [current-checkpoint.md](current-checkpoint.md) | **Canonical native serial workflow** (`scripts/run_current_care.py`, self-contained `current.alife-checkpoint` replacing legacy history retention) |

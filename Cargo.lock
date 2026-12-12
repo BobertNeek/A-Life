@@ -157,6 +157,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "thiserror 2.0.18",
  "wgpu 27.0.1",
  "windows-sys 0.61.2",

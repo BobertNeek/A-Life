@@ -1237,7 +1237,7 @@ impl BiochemicalPhenotype {
             regulatory(FATIGUE, drives.fatigue, drive_decay),
             regulatory(FEAR, drives.fear, drive_decay),
             regulatory(PAIN, drives.pain, drive_decay),
-            regulatory(LONELINESS, drives.loneliness, drive_decay),
+            regulatory(LONELINESS, drives.loneliness, 0.99995),
             regulatory(CURIOSITY, drives.curiosity, drive_decay),
             material(BRAIN_ATP, drives.brain_atp, drive_decay),
             regulatory(TEMPERATURE, drives.temperature_stress, drive_decay),
@@ -1291,6 +1291,15 @@ impl BiochemicalPhenotype {
                 REPRODUCTIVE,
                 0.85,
             ),
+            // Social contact relieves the need that builds up while awake.
+            BiochemicalEmitter {
+                cadence_ticks: crate::BiochemistryCadence::early_mammal().metabolism_ticks,
+                ..emitter(
+                    BiochemicalSourceLocus::Awake,
+                    LONELINESS,
+                    endocrine.parameters.loneliness_drift_per_update,
+                )
+            },
         ];
         let mut receptors = vec![
             drive_receptor(HUNGER, DriveChannel::Hunger),
@@ -1641,6 +1650,24 @@ impl BiochemicalGraphState {
                 neural_emitter_evaluations: neural_evaluations,
             },
         ))
+    }
+
+    pub(crate) fn developmental_homeostasis(
+        &mut self,
+        phenotype: &BiochemicalPhenotype,
+        puberty_reached: bool,
+    ) -> Result<HomeostaticSnapshot, ScaffoldContractError> {
+        // Decay can restore a nonzero baseline even without a mate encounter.
+        if !puberty_reached {
+            if let Some(index) = phenotype.species_index(ids::REPRODUCTIVE) {
+                self.concentrations[index] = 0.0;
+            }
+        }
+        let mut snapshot = self.derive_homeostasis(phenotype)?;
+        if !puberty_reached {
+            snapshot.drives.reproductive_drive = 0.0;
+        }
+        Ok(snapshot)
     }
 
     pub fn derive_homeostasis(

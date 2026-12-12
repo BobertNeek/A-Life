@@ -394,6 +394,24 @@ impl CpuFoundationTrainer {
         self.graph
             .forward(&self.phenotype, self.weights(), sequence)
     }
+    fn forward_with_vnext(
+        &self,
+        sequence: &TrainingSequence,
+        context: &mut crate::VNextReplayContext,
+    ) -> Result<replay::Tape, TrainingError> {
+        sequence.validate_for_vnext(&self.phenotype, Some(context))?;
+        let mut kv = context.initial_kv_scratchpad.clone();
+        let tape = self.graph.forward_with_vnext(
+            &self.phenotype,
+            self.weights(),
+            sequence,
+            &context.config,
+            &context.sparse_edges,
+            &mut kv,
+        )?;
+        context.initial_kv_scratchpad = kv;
+        Ok(tape)
+    }
     /// One atomic AdamW commit after complete finite/age validation. Ages remain
     /// integers throughout serialization and restoration, including >2^24.
     pub fn apply_gradients(&mut self, gradients: &[f32]) -> Result<f32, TrainingError> {

@@ -51,6 +51,11 @@ path = "src/bin/evaluate_saved_life_retention.rs"
 required-features = ["foundation-training"]
 
 [[bin]]
+name = "generational_survivor_eval"
+path = "src/bin/generational_survivor_eval.rs"
+required-features = ["foundation-training"]
+
+[[bin]]
 name = "qualia_v3_stage"
 path = "src/bin/qualia_v3_stage.rs"
 required-features = ["hot-weight-workbench"]
@@ -134,6 +139,7 @@ image = { version = "0.25.10", default-features = false, features = ["png"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2 = { version = "=0.10.9", optional = true }
+tempfile = { version = "3", optional = true }
 thiserror.workspace = true
 zstd.workspace = true
 wgpu = { version = "=27.0.1", optional = true }
@@ -184,7 +190,7 @@ bevy-app = [
     "dep:wgpu",
 ]
 gpu-runtime = ["dep:alife_archive", "dep:alife_gpu_backend", "dep:alife_runtime"]
-foundation-training = ["gpu-runtime", "dep:alife_training", "alife_training/receipt-lineage", "alife_runtime/training-rollout", "dep:sha2", "dep:bytemuck"]
+foundation-training = ["gpu-runtime", "dep:alife_training", "alife_training/receipt-lineage", "alife_runtime/training-rollout", "dep:sha2", "dep:bytemuck", "dep:tempfile"]
 cpu-training = ["foundation-training", "alife_training/cpu-backend"]
 gpu-tests = [
     "gpu-runtime",

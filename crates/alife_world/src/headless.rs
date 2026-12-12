@@ -1758,6 +1758,51 @@ impl HeadlessWorld {
         Some(resolved)
     }
 
+    /// Begin a fresh evaluation at adulthood, without simulating childhood.
+    /// Founders retain their own genomes and start with ordinary mature chemistry.
+    pub fn start_with_adult_founders(&mut self) -> Result<(), ScaffoldContractError> {
+        if self.tick != Tick::ZERO {
+            return Err(ScaffoldContractError::InvalidId);
+        }
+        let mut state = self.save_state();
+        let records = state
+            .organism_records
+            .as_mut()
+            .ok_or(ScaffoldContractError::InvalidId)?;
+        let now = records
+            .iter()
+            .map(|r| u64::from(r.phenotype().development.maturation_duration_ticks))
+            .max()
+            .ok_or(ScaffoldContractError::InvalidId)?;
+        for record in records {
+            let phenotype = record.phenotype().clone();
+            let age = u64::from(phenotype.development.maturation_duration_ticks);
+            let biology =
+                alife_core::BiochemistryState::new_with_age(&phenotype, Tick(now), Tick(age))?;
+            *record = WorldOrganismRecord::new(
+                record.organism_id(),
+                record.world_entity_id(),
+                record.genome().clone(),
+                phenotype,
+                biology,
+                Tick(now - age),
+            )
+            .map_err(map_organism_registry_error)?;
+        }
+        state.tick = Tick(now);
+        if let Some(climate) = state.island_climate {
+            let day = crate::ISLAND_DAY_TICKS;
+            let offset = (u64::from(climate.start_offset) + day - now % day) % day;
+            state.island_climate = Some(crate::IslandClimate::at(
+                self.seed,
+                state.tick,
+                offset as u32,
+            ));
+        }
+        *self = Self::from_save_state(&state)?;
+        Ok(())
+    }
+
     /// Place a newly created world on the playable island.
     pub fn enable_island_for_new_game(&mut self) -> Result<(), ScaffoldContractError> {
         self.enable_terrain_for_new_game(crate::island_terrain(), Vec3f::new(80.0, 0.0, 250.0))
@@ -2894,6 +2939,11 @@ impl HeadlessWorld {
             .organism_registry
             .get(paternal_id)
             .ok_or(ScaffoldContractError::InvalidId)?;
+        if !maternal.biochemistry().development.puberty_reached
+            || !paternal.biochemistry().development.puberty_reached
+        {
+            return Ok(None);
+        }
         let paternal_object = self
             .objects
             .get(&paternal.world_entity_id().raw())
@@ -5284,8 +5334,9 @@ impl HeadlessWorld {
             f32::from(ground.is_some_and(|height| (observer.position.y - height).abs() <= 0.1));
         if let Some(record) = record {
             sensory.channels.pain_signal = NormalizedScalar::new(
-                (record.biochemistry().body.injury * gain(SensorCapability::Interoception))
-                    .clamp(0.0, 1.0),
+                (record.biochemistry().homeostasis.drives.pain
+                    * gain(SensorCapability::Interoception))
+                .clamp(0.0, 1.0),
             )?;
         }
         if let Some(observation) = observer
@@ -5539,7 +5590,13 @@ impl HeadlessWorld {
         let hearing_gain = sensor_gain(SensorCapability::Hearing);
         let chemical_gain = sensor_gain(SensorCapability::Chemical);
         let touch_gain = sensor_gain(SensorCapability::Touch);
-        let interoceptive_gain = sensor_gain(SensorCapability::Interoception);
+        let pain = self
+            .organism_registry
+            .get(organism_id)
+            .map_or(0.0, |record| {
+                record.biochemistry().homeostasis.drives.pain
+                    * sensor_gain(SensorCapability::Interoception)
+            });
         let proprioceptive_gain = embodiment.map_or(1.0, EmbodimentState::proprioceptive_gain);
         let contact_entities = visible_entities
             .iter()
@@ -5552,7 +5609,6 @@ impl HeadlessWorld {
         let mut smell = [0.0_f32; SENSORY_SMELL_CHANNEL_COUNT];
         let mut tactile = [0.0_f32; SENSORY_TACTILE_CHANNEL_COUNT];
         let mut affordances = AffordanceBits::NONE;
-        let mut pain = 0.0_f32;
         let mut vocal_tokens = [None; MAX_HEARD_TOKENS];
         let mut social_proximity = [None; MAX_SOCIAL_AGENTS];
         let mut heard_index = 0;
@@ -5570,10 +5626,6 @@ impl HeadlessWorld {
                 WorldObjectKind::Hazard => {
                     visual[1] = visual[1].max(salience);
                     smell[1] = smell[1].max(salience);
-                    pain = pain.max(proximity_salience(
-                        visible.distance,
-                        HEADLESS_CONTACT_RADIUS * 2.0,
-                    ));
                 }
                 WorldObjectKind::Ball
                 | WorldObjectKind::ActivityToy
@@ -5679,7 +5731,7 @@ impl HeadlessWorld {
             auditory,
             smell,
             tactile,
-            NormalizedScalar::new((pain * touch_gain.max(interoceptive_gain)).clamp(0.0, 1.0))?,
+            NormalizedScalar::new(pain.clamp(0.0, 1.0))?,
             NormalizedScalar::new(
                 ((visible_entities.len() as f32 / MAX_VISIBLE_ENTITIES as f32)
                     * proprioceptive_gain)
@@ -11996,6 +12048,28 @@ mod task_4_3a2_tests {
             .collect::<Vec<_>>();
         records.sort_unstable_by_key(|record| record.organism_id().raw());
         records
+    }
+
+    #[test]
+    fn juveniles_do_not_trigger_a_mating_response_in_either_direction() {
+        let (world, next_tick) = prepared_world_with_birth_ticks(
+            Vec3f::new(0.5, 0.0, 0.0),
+            COMPATIBILITY_FAMILY_ID,
+            Tick::ZERO,
+            Tick(600),
+        );
+        assert!(
+            !world
+                .organism_registry()
+                .get(PATERNAL_ID)
+                .unwrap()
+                .biochemistry()
+                .development
+                .puberty_reached
+        );
+        for id in [MATERNAL_ID, PATERNAL_ID] {
+            assert_eq!(world.mating_response(id, next_tick).unwrap(), 0.0);
+        }
     }
 
     #[test]
