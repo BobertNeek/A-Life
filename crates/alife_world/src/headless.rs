@@ -1758,6 +1758,51 @@ impl HeadlessWorld {
         Some(resolved)
     }
 
+    /// Begin a fresh evaluation at adulthood, without simulating childhood.
+    /// Founders retain their own genomes and start with ordinary mature chemistry.
+    pub fn start_with_adult_founders(&mut self) -> Result<(), ScaffoldContractError> {
+        if self.tick != Tick::ZERO {
+            return Err(ScaffoldContractError::InvalidId);
+        }
+        let mut state = self.save_state();
+        let records = state
+            .organism_records
+            .as_mut()
+            .ok_or(ScaffoldContractError::InvalidId)?;
+        let now = records
+            .iter()
+            .map(|r| u64::from(r.phenotype().development.maturation_duration_ticks))
+            .max()
+            .ok_or(ScaffoldContractError::InvalidId)?;
+        for record in records {
+            let phenotype = record.phenotype().clone();
+            let age = u64::from(phenotype.development.maturation_duration_ticks);
+            let biology =
+                alife_core::BiochemistryState::new_with_age(&phenotype, Tick(now), Tick(age))?;
+            *record = WorldOrganismRecord::new(
+                record.organism_id(),
+                record.world_entity_id(),
+                record.genome().clone(),
+                phenotype,
+                biology,
+                Tick(now - age),
+            )
+            .map_err(map_organism_registry_error)?;
+        }
+        state.tick = Tick(now);
+        if let Some(climate) = state.island_climate {
+            let day = crate::ISLAND_DAY_TICKS;
+            let offset = (u64::from(climate.start_offset) + day - now % day) % day;
+            state.island_climate = Some(crate::IslandClimate::at(
+                self.seed,
+                state.tick,
+                offset as u32,
+            ));
+        }
+        *self = Self::from_save_state(&state)?;
+        Ok(())
+    }
+
     /// Place a newly created world on the playable island.
     pub fn enable_island_for_new_game(&mut self) -> Result<(), ScaffoldContractError> {
         self.enable_terrain_for_new_game(crate::island_terrain(), Vec3f::new(80.0, 0.0, 250.0))
@@ -2894,6 +2939,11 @@ impl HeadlessWorld {
             .organism_registry
             .get(paternal_id)
             .ok_or(ScaffoldContractError::InvalidId)?;
+        if !maternal.biochemistry().development.puberty_reached
+            || !paternal.biochemistry().development.puberty_reached
+        {
+            return Ok(None);
+        }
         let paternal_object = self
             .objects
             .get(&paternal.world_entity_id().raw())
@@ -11998,6 +12048,28 @@ mod task_4_3a2_tests {
             .collect::<Vec<_>>();
         records.sort_unstable_by_key(|record| record.organism_id().raw());
         records
+    }
+
+    #[test]
+    fn juveniles_do_not_trigger_a_mating_response_in_either_direction() {
+        let (world, next_tick) = prepared_world_with_birth_ticks(
+            Vec3f::new(0.5, 0.0, 0.0),
+            COMPATIBILITY_FAMILY_ID,
+            Tick::ZERO,
+            Tick(600),
+        );
+        assert!(
+            !world
+                .organism_registry()
+                .get(PATERNAL_ID)
+                .unwrap()
+                .biochemistry()
+                .development
+                .puberty_reached
+        );
+        for id in [MATERNAL_ID, PATERNAL_ID] {
+            assert_eq!(world.mating_response(id, next_tick).unwrap(), 0.0);
+        }
     }
 
     #[test]

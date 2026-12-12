@@ -102,6 +102,7 @@ impl Default for GraduationThresholds {
 #[derive(Debug, Clone)]
 pub struct GenerationalSurvivorConfig {
     pub checkpoint_path: PathBuf,
+    pub adult_founders: bool,
     pub founders: u16,
     pub ticks: u64,
     pub seed: u64,
@@ -114,6 +115,7 @@ impl GenerationalSurvivorConfig {
     pub fn new(checkpoint_path: PathBuf) -> Self {
         Self {
             checkpoint_path,
+            adult_founders: false,
             founders: 4,
             ticks: 6_000,
             seed: 2_026_120_901,
@@ -197,10 +199,20 @@ pub struct SurvivalPhysiologyMetrics {
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct FounderAccess {
     pub hungry_ticks: u64,
     pub hungry_ticks_with_food: u64,
     pub ticks_without_toy: u64,
+    pub meals_eaten: u64,
+    pub last_meal_tick: Option<u64>,
+    pub end_energy: f32,
+    pub peak_hunger: f32,
+    pub peak_loneliness: f32,
+    pub puberty_tick: Option<u64>,
+    pub peak_reproductive_drive: f32,
+    pub adult_opportunity_ticks: u64,
+    pub ready_ticks: u64,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -260,6 +272,8 @@ pub struct GenerationalSurvivorReport {
     pub habitat: String,
     pub seed: u64,
     pub founders_requested: u16,
+    #[serde(default)]
+    pub adult_founders: bool,
     pub ticks_requested: u64,
     pub ticks_executed: u64,
     pub extinct_at_tick: Option<u64>,
@@ -547,27 +561,13 @@ impl CohortTracker {
                         let item = if let Some(item) = previous {
                             world.editor_move_object(item.id, position)?;
                             item.id
+                        } else if food {
+                            let variety =
+                                FoodVariety::from_seed(id.raw().wrapping_add(world.tick().raw()));
+                            world.spawn_player_food(position, variety)?
                         } else {
-                            let kind = if food {
-                                WorldObjectKind::Food
-                            } else {
-                                WorldObjectKind::Ball
-                            };
-                            world.editor_spawn_object(alife_world::WorldEditorSpawnSpec {
-                                label: format!(
-                                    "island supply {:?} {} {}",
-                                    kind,
-                                    id.raw(),
-                                    world.tick().raw()
-                                ),
-                                kind,
-                                organism_id: None,
-                                position,
-                                radius: 0.24,
-                                nutrition: if food { 0.65 } else { 0.0 },
-                                hazard_pain: 0.0,
-                                token_id: None,
-                            })?
+                            let label = format!("island ball {} {}", id.raw(), world.tick().raw());
+                            world.spawn_toy(&label, position, true)?
                         };
                         reserved.insert(item.raw());
                         self.placed_supplies.insert(key, item);
@@ -624,7 +624,7 @@ impl CohortTracker {
                         .map(|t| t.raw())
                         .unwrap_or(world.tick().raw());
                     entry.death_tick = Some(death_tick);
-                    let death_age = death_tick.saturating_sub(entry.birth_tick);
+                    let death_age = death_tick.saturating_sub(record.birth_tick().raw());
                     entry.cause_of_death = Some(classify_death_cause(
                         bio.body.energy.min(entry.last_energy),
                         bio.body.health.min(entry.last_health),
@@ -663,7 +663,12 @@ impl CohortTracker {
                     raw,
                     OrganismTelemetry {
                         generation: gen,
-                        birth_tick: record.birth_tick().raw(),
+                        // Founders only earn survival time observed during this trial.
+                        birth_tick: if initial {
+                            world.tick().raw()
+                        } else {
+                            record.birth_tick().raw()
+                        },
                         death_tick,
                         cause_of_death,
                         reached_puberty: puberty,
@@ -691,30 +696,60 @@ impl CohortTracker {
             if let Some(kind) = summary.selected_action_kind {
                 *self.action_counts.entry(format!("{kind:?}")).or_insert(0) += 1;
             }
-            let mut ate_in_motor = false;
+            let mut meals = 0;
             if let Some(motor) = &summary.motor_execution {
                 for receipt in &motor.channel_receipts {
                     if receipt.command.primitive == HeadlessActionIds::EAT
                         && receipt.phase == ActionPhase::Completed
                         && receipt.physical.contact == alife_core::PhysicalContactKind::Consumed
                     {
-                        self.meals_eaten = self.meals_eaten.saturating_add(1);
-                        ate_in_motor = true;
+                        meals += 1;
                     }
                 }
             }
-            if !ate_in_motor
+            if meals == 0
                 && summary.selected_action_id == Some(HeadlessActionIds::EAT)
                 && summary.patch_success == Some(true)
                 && summary.physical_contact == Some(alife_core::PhysicalContactKind::Consumed)
             {
-                self.meals_eaten = self.meals_eaten.saturating_add(1);
+                meals = 1;
+            }
+            self.meals_eaten = self.meals_eaten.saturating_add(meals);
+            if let Some(founder) = self
+                .supplies
+                .as_mut()
+                .and_then(|s| s.founder_access.get_mut(&summary.organism_id.raw()))
+            {
+                founder.meals_eaten += meals;
+                if meals != 0 {
+                    founder.last_meal_tick = Some(world.tick().raw());
+                }
             }
         }
 
         for record in world.organism_registry().iter() {
             if !record.lifecycle().is_alive() {
                 continue;
+            }
+            if let Some(founder) = self
+                .supplies
+                .as_mut()
+                .and_then(|s| s.founder_access.get_mut(&record.organism_id().raw()))
+            {
+                let bio = record.biochemistry();
+                let drives = &bio.homeostasis.drives;
+                founder.end_energy = bio.body.energy;
+                founder.peak_hunger = founder.peak_hunger.max(drives.hunger);
+                founder.peak_loneliness = founder.peak_loneliness.max(drives.loneliness);
+                founder.peak_reproductive_drive = founder
+                    .peak_reproductive_drive
+                    .max(drives.reproductive_drive);
+                if bio.development.puberty_reached {
+                    founder.puberty_tick.get_or_insert(world.tick().raw());
+                    founder.adult_opportunity_ticks +=
+                        u64::from(bio.reproduction.mating_opportunity >= 0.5);
+                    founder.ready_ticks += u64::from(bio.reproduction.ready);
+                }
             }
             let sleeping =
                 record.sleep_phase() != SleepPhase::Awake || record.biochemistry().body.sleeping;
@@ -1036,6 +1071,7 @@ impl CohortTracker {
             habitat: config.habitat.as_str().to_string(),
             seed: config.seed,
             founders_requested: config.founders,
+            adult_founders: config.adult_founders,
             ticks_requested: config.ticks,
             ticks_executed,
             extinct_at_tick: self.extinct_at_tick,
@@ -1062,7 +1098,7 @@ impl CohortTracker {
             ecology,
             genetic_diversity_by_generation,
             runtime_errors: self.runtime_errors.clone(),
-            graduation_passed,
+            graduation_passed: graduation_passed && !config.adult_founders,
             thresholds: config.thresholds.clone(),
             criteria,
         }
@@ -1223,6 +1259,9 @@ fn build_cohort_world(
     };
     if config.habitat == GenerationalHabitat::Island {
         game.world.enable_island_v2_for_new_game()?;
+    }
+    if config.adult_founders {
+        game.world.start_with_adult_founders()?;
     }
     game.world.validate_organism_bindings()?;
     Ok(game)
@@ -2010,6 +2049,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn adult_trial_preserves_founders_and_starts_without_a_partner_signal() {
+        let config = CanonicalNewGameConfig::phase3(2026120901, 2).unwrap();
+        let foundation = FoundationWeightAsset::builtin_nano512_v1(config.sensor_profile).unwrap();
+        let mut world = alife_world::create_canonical_new_game(&config, &foundation)
+            .unwrap()
+            .world;
+        world.enable_island_v2_for_new_game().unwrap();
+        let before: Vec<_> = world
+            .organism_registry()
+            .iter()
+            .map(|r| (r.organism_id(), r.genome().clone()))
+            .collect();
+        world.start_with_adult_founders().unwrap();
+        world.validate_organism_bindings().unwrap();
+        for (id, genome) in before {
+            let record = world.organism_registry().get(id).unwrap();
+            assert_eq!(record.genome(), &genome);
+            assert!(reached_maturity(record, world.tick()));
+            assert!(record.biochemistry().development.puberty_reached);
+            assert_eq!(record.biochemistry().reproduction.mating_opportunity, 0.0);
+            assert!(!record.biochemistry().reproduction.ready);
+        }
+        assert!(world.start_with_adult_founders().is_err());
+    }
+
+    #[test]
     fn island_replaces_lost_food_and_toys_for_hungry_founders() {
         let config = CanonicalNewGameConfig::phase3(2026120901, 4).unwrap();
         let foundation = FoundationWeightAsset::builtin_nano512_v1(config.sensor_profile).unwrap();
@@ -2030,15 +2095,22 @@ mod tests {
         tracker.provision_island(&mut game.world).unwrap();
         let initial = tracker.supplies.clone().unwrap();
         assert!(initial.food_replenishments > 0 && initial.toy_replenishments > 0);
-        for item in tracker.placed_supplies.values() {
+        for ((_, food), item) in &tracker.placed_supplies {
+            if *food {
+                assert!(game.world.island_food(*item).is_some());
+            }
             game.world.editor_remove_object(*item).unwrap();
         }
         tracker.provision_island(&mut game.world).unwrap();
+        tracker.observe_tick(&game.world, &[]);
         let after = tracker.supplies.unwrap();
         assert!(after.food_replenishments > initial.food_replenishments);
         assert!(after.toy_replenishments > initial.toy_replenishments);
         assert_eq!(after.founder_access.len(), 4);
         for a in after.founder_access.values() {
+            assert_eq!(a.peak_hunger, 0.85);
+            assert_eq!((a.meals_eaten, a.last_meal_tick), (0, None));
+            assert_eq!((a.puberty_tick, a.ready_ticks), (None, 0));
             assert_eq!(
                 (
                     a.hungry_ticks,
