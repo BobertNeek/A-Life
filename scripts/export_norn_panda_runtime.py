@@ -1445,9 +1445,13 @@ def export_glb(
         def channel(node_id, path, fr, val, typ):
             ft = np.asarray(fr, dtype="f4")
             vv = np.ascontiguousarray(val, "f4")
+            # Reduce whole keyframes. A single held blink still needs one
+            # weight per lid, including when both lids have equal values.
             if len(ft) > 1 and np.max(np.abs(vv - vv[0])) < 1e-6:
                 ft = ft[:1]
                 vv = vv[:1]
+            if path == "weights":
+                vv = vv.ravel()
             key = ft.tobytes()
             if key not in times:
                 times[key] = acc(np.float32((ft - 1.0) / 24.0), "SCALAR", limit=True)
@@ -1486,7 +1490,7 @@ def export_glb(
             for j in range(H.shape[1]):
                 channel(len(body_names) + 1 + j, "rotation", clip["hframes"], H[:, j], "VEC4")
             # Merged Eyelids node with 2 morph weights [Blink.L, Blink.R]
-            channel(eyelids_node_id, "weights", frames, BL.ravel(), "SCALAR")
+            channel(eyelids_node_id, "weights", frames, BL, "SCALAR")
 
         doc["animations"].append(anim)
 

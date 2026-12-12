@@ -13,9 +13,18 @@ import struct
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+ASSETS = ROOT / 'crates/alife_game_app/assets/creatures/hearthling'
+STAGES = json.loads((ASSETS / 'life-stages.json').read_bytes())['stages'].values()
+
+
+def stage_max(part):
+    return max(1, *(max(stage.get(part, [1])) for stage in STAGES))
+
+
 INHERITED_SCALE_MAX = {
-    'head': 1.06, 'ear.L': 1.15, 'ear.R': 1.15, 'tail.00': 1.10,
-    'hand.L': 1.07, 'hand.R': 1.07,
+    'Head': 1.06 * stage_max('head'), 'Spine': 1.024 * stage_max('spine'),
+    'Ear.L': 1.23 * stage_max('ears'), 'Ear.R': 1.23 * stage_max('ears'),
+    'Tail.01': 1.18, 'Palm.L': 1.07, 'Palm.R': 1.07,
 }
 
 
@@ -61,10 +70,18 @@ def skin_radius(payload):
             sampler = animation['samplers'][channel['sampler']]
             assert sampler.get('interpolation', 'LINEAR') in ('LINEAR', 'STEP')
             node, path = channel['target']['node'], channel['target']['path']
-            assert path in ('translation', 'rotation', 'scale')
+            assert path in ('translation', 'rotation', 'scale', 'weights')
             values = accessor(sampler['output'])
             assert all(math.isfinite(value) for row in values for value in row)
-            if path == 'translation':
+            if path == 'weights':
+                mesh = document['meshes'][nodes[node]['mesh']]
+                keys = document['accessors'][sampler['input']]['count']
+                assert len(values) == keys * len(mesh['weights'])
+                assert all(0 <= w <= 1 for (w,) in values)
+                held = {'Sleep curled': 1.0, 'Fatigue': 0.68}.get(animation['name'])
+                if held is not None:
+                    assert all(math.isclose(w, held, abs_tol=1e-6) for (w,) in values)
+            elif path == 'translation':
                 translations[node] = max(translations[node], *(norm(row) for row in values))
             elif path == 'scale':
                 scales[node] = max(scales[node], *(max(map(abs, row)) for row in values))
@@ -89,14 +106,15 @@ def skin_radius(payload):
         skin = document['skins'][mesh_node['skin']]
         inverse_binds = accessor(skin['inverseBindMatrices'])
         for primitive in document['meshes'][mesh_node['mesh']]['primitives']:
-            assert not primitive.get('targets')
+            morphs = [accessor(target['POSITION']) for target in primitive.get('targets', [])]
             attributes = primitive['attributes']
             assert not any(name.startswith(('JOINTS_1', 'WEIGHTS_1')) for name in attributes)
             positions = accessor(attributes['POSITION'])
             weights = accessor(attributes['WEIGHTS_0'])
             joints = accessor(attributes['JOINTS_0'])
             assert len(positions) == len(weights) == len(joints)
-            for position, row_weights, row_joints in zip(positions, weights, joints):
+            assert all(len(morph) == len(positions) for morph in morphs)
+            for vertex, (position, row_weights, row_joints) in enumerate(zip(positions, weights, joints)):
                 assert all(math.isfinite(w) and w >= 0 for w in row_weights)
                 total = sum(row_weights)
                 assert total > 0
@@ -107,6 +125,12 @@ def skin_radius(payload):
                     local = [sum(matrix[column * 4 + row] * point[column]
                                  for column in range(4)) for row in range(3)]
                     bound = norm(local)
+                    # Include the full displacement of both lids, even when
+                    # they move independently. Deltas have homogeneous w=0.
+                    for morph in morphs:
+                        delta = morph[vertex]
+                        bound += norm(sum(matrix[column * 4 + row] * delta[column]
+                                          for column in range(3)) for row in range(3))
                     index = skin['joints'][joint]
                     visited = set()
                     while True:
@@ -125,24 +149,23 @@ def skin_radius(payload):
 
 class HearthlingSkinBoundsTests(unittest.TestCase):
     def test_shipping_skin_and_inherited_scales_fit_runtime_box(self):
-        payload = (ROOT / 'crates/alife_game_app/assets/creatures/hearthling/hearthling.glb').read_bytes()
-        source = (ROOT / 'crates/alife_game_app/src/production_voxel_renderer/hearthling.rs').read_text()
+        source = (ROOT / 'crates/alife_game_app/src/production_voxel_renderer/hearthling.rs').read_text(encoding='utf-8')
         # These small guards detect edits to the mirrored formula fragments,
         # not arbitrary new transform mutations or Rust semantics.
         compact = ''.join(source.split())
         for formula in [
-            '0.85+ear*0.30', '0.94+ear*0.12', '0.90+tail*0.20',
+            '0.80+0.43*ear', '0.94+0.09*mass+0.029*sex', '0.86+0.32*tail',
+            '0.97+0.054*mass', 'f32::from(value.min(15))/15.0',
             'Vec3::new(0.95,0.94,0.98)', 'Vec3::new(1.07,1.02,1.06)',
-            'let ear = f32::from(visual.appearance.ear_muzzle_trait) / 15.0;',
-            'let tail = f32::from(visual.appearance.tail_trait) / 15.0;',
         ]:
             self.assertIn(''.join(formula.split()), compact)
         extent = float(re.search(r'const SKINNED_BOUND_HALF_EXTENT: f32 = ([0-9.]+);', source)[1])
         self.assertIn('Vec3::splat(-SKINNED_BOUND_HALF_EXTENT)', compact)
         self.assertIn('Vec3::splat(SKINNED_BOUND_HALF_EXTENT)', compact)
-        radius = skin_radius(payload)
-        # Reserve numerical headroom rather than relying on a rounded equality.
-        self.assertLess(radius + 1e-4, extent)
+        for suffix in ('', '_elder', '_lod1', '_lod2'):
+            with self.subTest(suffix=suffix):
+                radius = skin_radius((ASSETS / f'hearthling{suffix}.glb').read_bytes())
+                self.assertLess(radius + 1e-4, extent)
 
 
 if __name__ == '__main__':

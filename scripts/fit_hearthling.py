@@ -75,22 +75,116 @@ def unit(v):
     return v / np.maximum(np.linalg.norm(v, axis=1, keepdims=True), 1e-9)
 
 
+def smooth(x):
+    t = np.clip(x, 0, 1)
+    return t * t * (3 - 2 * t)
+
+
+def curve(points, t):
+    """Position and tangent on a uniform Catmull-Rom spline."""
+    n = len(points) - 1
+    i = np.clip(np.floor(t).astype(int), 0, n - 1)
+    f = (t - i)[:, None]
+    padded = np.vstack(
+        [2 * points[0] - points[1], points, 2 * points[n] - points[n - 1]]
+    )
+    a, b, c, d = (padded[i + j] for j in range(4))
+    u = 0.5 * (c - a)
+    v = a - 2.5 * b + 2 * c - 0.5 * d
+    w = 0.5 * (d - a) + 1.5 * (b - c)
+    return b + f * (u + f * (v + f * w)), u + f * (2 * v + 3 * f * w)
+
+
+# Centre lines in the local bind pose, measured in millimetres. Project the
+# donor onto a single swept cross section all the way through the tail bend.
+BRUSH_SOURCE = (
+    np.array(
+        [
+            [72, 233, -81],
+            [107, 213, -122],
+            [153, 199, -159],
+            [197, 201, -196],
+            [232, 220, -228],
+            [258, 255, -259],
+            [273, 302, -271],
+            [270, 354, -265],
+            [264, 406, -254],
+            [263, 445, -252],
+            [270, 481, -258],
+            [288, 523, -279],
+            [317, 572, -329],
+            [340, 612, -366],
+        ]
+    )
+    / 1000
+)
+
+BRUSH_POSE = (
+    np.array(
+        [
+            [72, 233, -81],
+            [105, 214, -132],
+            [146, 206, -178],
+            [188, 214, -219],
+            [221, 234, -254],
+            [247, 266, -282],
+            [264, 307, -303],
+            [274, 354, -319],
+            [280, 404, -331],
+            [286, 448, -344],
+            [297, 490, -360],
+            [312, 532, -381],
+            [333, 574, -409],
+            [356, 611, -441],
+        ]
+    )
+    / 1000
+)
+
+
+def brush_points(pos, donor):
+    # Seed a continuous footpoint from the nearest knot. All surface layers
+    # share the same warp, including card tips outside the skin.
+    t = np.argmin(((pos[:, None, :] - BRUSH_SOURCE) ** 2).sum(2), axis=1).astype(float)
+    for _ in range(5):
+        p, d = curve(BRUSH_SOURCE, t)
+        t += np.clip(((pos - p) * d).sum(1) / (d * d).sum(1), -0.8, 0.8)
+    p, d = curve(BRUSH_SOURCE, t)
+    target, axis = curve(BRUSH_POSE, t)
+    radial = pos - p
+    # Minimal rotation from donor tangent to the new tangent.
+    d, axis = unit(d), unit(axis)
+    k = np.cross(d, axis)
+    turn = np.cross(k, radial)
+    radial += turn + np.cross(k, turn) / (1 + (d * axis).sum(1, keepdims=True))
+    # Smooth widths along the whole curve. Retain the asymmetry of the
+    # tuft without blowing up the unevenness of the narrow underlying core.
+    core, _ = curve(
+        np.array([20, 25, 33, 32, 26, 24, 24, 21, 18, 18, 28, 51, 44, 27])[:, None]
+        / 1000,
+        t,
+    )
+    width, _ = curve(
+        np.array([22, 36, 50, 62, 70, 76, 86, 97, 106, 110, 108, 99, 77, 33])[:, None]
+        / 1000,
+        t,
+    )
+    phase = np.clip(t / 12.6, 0, 1)
+    radius = np.linalg.norm(radial, axis=1, keepdims=True)
+    profile = np.interp(phase, np.linspace(0.08, 0.92, 5), donor)[:, None]
+    width *= 0.83 + 0.17 * profile / 0.108
+    boost = np.maximum(width - core, 0)
+    result = (
+        target
+        + radial
+        + unit(radial) * boost * np.tanh(1.68 * radius / np.maximum(0.012, core))
+    )
+    return result, phase
+
+
 def fit(doc, data, donor, base):
     ear, face, tail = donor
     q = doc["meshes"][0]["primitives"][0]
-    # Neutral centre line of the panda rig, in metres from root to tip.
-    line = np.array(
-        [
-            [0.071, 0.231, -0.082],
-            [0.146, 0.207, -0.169],
-            [0.229, 0.219, -0.236],
-            [0.272, 0.302, -0.262],
-            [0.265, 0.406, -0.263],
-            [0.268, 0.478, -0.255],
-            [0.315, 0.586, -0.336],
-        ]
-    )
-    steps = np.diff(line, axis=0)
 
     def deform(pos, tail_weight, ear_weight):
         x, y, z = pos.T
@@ -122,13 +216,32 @@ def fit(doc, data, donor, base):
             - ((z - 0.13) / 0.07) ** 2
         )
         out[:, 2] += 0.006 * brow
-        # Round the crown and fan ears out around their existing attachment.
-        tip = np.clip((y - 0.77) / 0.23, 0.0, 1.0) * ear_weight
-        out[:, 1] -= (0.25 - ear[1]) * 0.27 * tip
-        out[:, 0] += (
-            np.sign(x) * tip * (ear[0] * 0.25 - 0.26 * np.maximum(dx - 0.23, 0.0))
-        )
-        out[:, 2] += tip * 0.035
+        # A round, raised pinna with an uninterrupted rim. Shorten the
+        # diagonal point most strongly at its tip and keep the base seated.
+        ex = dx - 0.180
+        ey = y - 0.782
+        along = 0.70 * ex + 0.714 * ey
+        across = 0.714 * ex - 0.70 * ey
+        cap = smooth((along - 0.088) / 0.152)
+        pad = smooth((along + 0.048) / 0.145)
+        curl = along - cap * (0.14 - ear[1]) - pad * 1.77 * across**2
+        fan = across * (1.0 + 0.08 * pad)
+        ear_mix = smooth(ear_weight / 0.55)
+        out[:, 0] += np.sign(x) * (0.555 * curl + 0.832 * fan - ex) * ear_mix
+        out[:, 1] += (0.832 * curl - 0.555 * fan - ey) * ear_mix
+        out[:, 2] += (0.028 * pad + 0.21 * ex - 0.08 * z) * ear_mix
+        # Round out the cheeks around the socket and blend into the ruff.
+        jowl = np.exp(-(((y - 0.646) / 0.080) ** 2)) * smooth((dx - 0.075) / 0.099)
+        out[:, 0] += np.sign(x) * 0.018 * jowl
+        out[:, 2] += 0.018 * jowl * smooth((z - 0.021) / 0.11)
+        crest = smooth((y - 0.83) / 0.14) * (1 - ear_mix)
+        out[:, 1] -= 0.024 * crest
+        out[:, 0] *= 1.0 + 0.04 * crest
+        # Plush toes and lower legs keep their planted sole height.
+        paw = 1 - smooth((y - 0.03) / 0.104)
+        out[:, 0] += 0.19 * (x - np.sign(x) * 0.142) * paw
+        out[:, 2] += 0.010 * paw * smooth((z - 0.07) / 0.080)
+        out[:, 1] += 0.011 * paw * smooth(y / 0.038)
         torso = np.exp(-(((y - 0.383) / 0.143) ** 2)) * np.clip(1.7 - dx * 4.0, 0, 1)
         out[:, 0] *= 1.0 + torso * 0.087
         out[:, 2] *= 1.0 + torso * 0.092
@@ -137,98 +250,17 @@ def fit(doc, data, donor, base):
             * np.exp(-(((y - 0.034) / 0.048) ** 2))
             * np.clip((z + 0.02) / 0.115, 0, 1)
         )
-        # Blend donor cross sections around the existing 6-joint curve. Card
-        # tips and underlying skin receive the same bounded radial displacement.
+        # Relax the paws away from the belly without shifting the elbows.
+        wrist = smooth((z - 0.084) / 0.075) * smooth((dx - 0.075) / 0.085)
+        wrist *= np.exp(-(((y - 0.294) / 0.104) ** 2))
+        out[:, 0] += np.sign(x) * 0.018 * wrist
+        out[:, 1] -= 0.012 * wrist
+        out[:, 2] += 0.014 * wrist
         t = np.zeros(len(pos))
         mask = tail_weight > 0.002
         if mask.any():
-            coords = pos[mask]
-            u = np.clip(
-                ((coords[:, None, :] - line[:-1]) * steps).sum(2)
-                / (steps * steps).sum(1),
-                0,
-                1,
-            )
-            candidate = line[:-1] + u[:, :, None] * steps
-            best = np.argmin(((candidate - coords[:, None, :]) ** 2).sum(2), axis=1)
-            ix = np.arange(len(coords))
-            phase = (best + u[ix, best]) / len(steps)
-            t[mask] = phase
-            radial = coords - candidate[ix, best]
-            width = np.interp(phase, np.linspace(0.08, 0.92, 5), tail)
-            root_fade = np.clip(phase * 5, 0, 1)
-            radius = np.linalg.norm(radial, axis=1)
-            amount = np.clip(width - 0.038, 0.008, 0.054) * root_fade
-            base_offset = unit(radial) * (amount * np.tanh(radius / 0.025))[:, None]
-            # The original tail narrows to 17 mm below its tip tuft. Fit the
-            # upright section by height so a nearby joint cannot pinch it.
-            h = coords[:, 1]
-            levels = [0.22, 0.26, 0.30, 0.34, 0.38, 0.42, 0.46, 0.50, 0.54, 0.58, 0.61]
-            axis_x = np.interp(
-                h,
-                levels,
-                [
-                    0.242,
-                    0.256,
-                    0.274,
-                    0.273,
-                    0.269,
-                    0.262,
-                    0.265,
-                    0.288,
-                    0.30,
-                    0.31,
-                    0.32,
-                ],
-            )
-            axis_z = np.interp(
-                h,
-                levels,
-                [
-                    -0.24,
-                    -0.262,
-                    -0.272,
-                    -0.263,
-                    -0.253,
-                    -0.25,
-                    -0.255,
-                    -0.276,
-                    -0.297,
-                    -0.313,
-                    -0.339,
-                ],
-            )
-            ray = coords - np.stack((axis_x, h, axis_z), axis=1)
-            r = np.linalg.norm(ray, axis=1)
-            core = np.interp(
-                h,
-                levels,
-                [
-                    0.040,
-                    0.036,
-                    0.029,
-                    0.024,
-                    0.021,
-                    0.018,
-                    0.022,
-                    0.042,
-                    0.056,
-                    0.046,
-                    0.027,
-                ],
-            )
-            taper = np.sqrt(np.clip((0.633 - h) / 0.15, 0, 1))
-            profile = np.interp(
-                h, [0.22, 0.33, 0.44, 0.55, 0.61], tail[[1, 2, 2, 3, 4]]
-            )
-            brush = (profile * taper - core) * np.tanh(1.9 * r / core)
-            upright = unit(ray) * brush[:, None]
-            upright[:, 2] -= np.clip((h - 0.29) * 0.33, 0, 0.075)
-            curve = np.clip((h - 0.24) / 0.085, 0, 1)
-            curve = (curve * curve * (3 - 2 * curve))[:, None]
-            out[mask] += (base_offset * (1 - curve) + upright * curve) * tail_weight[
-                mask, None
-            ]
+            brush, t[mask] = brush_points(pos[mask], tail)
+            out[mask] += (brush - out[mask]) * smooth(tail_weight[mask, None] / 0.65)
         return out, t
 
     extra = []
@@ -362,6 +394,33 @@ def fit(doc, data, donor, base):
     return data
 
 
+def restore_held_blinks(doc, data):
+    """The pinned donor flattened constant two-lid poses before reducing keys."""
+    for clip in doc["animations"]:
+        for channel in clip["channels"]:
+            target = channel["target"]
+            if target["path"] != "weights":
+                continue
+            sampler = clip["samplers"][channel["sampler"]]
+            mesh = doc["meshes"][doc["nodes"][target["node"]]["mesh"]]
+            frames = doc["accessors"][sampler["input"]]["count"]
+            count = len(mesh["weights"])
+            output = doc["accessors"][sampler["output"]]
+            if output["count"] == frames * count:
+                continue
+            if (frames, count, output["count"]) != (1, 2, 1) or clip["name"] not in (
+                "Sleep curled",
+                "Fatigue",
+            ):
+                raise ValueError(f"Unexpected morph key count in {clip['name']}")
+            view = doc["bufferViews"][output["bufferView"]]
+            pair = arr(doc, data, sampler["output"]).tobytes() * count
+            view.update(byteOffset=len(data), byteLength=len(pair))
+            output["count"] = count
+            data.extend(pair)
+    doc["buffers"][0]["byteLength"] = len(data)
+
+
 def bake():
     path = ROOT.parents[1] / "production_voxel_v1/production_asset_manifest.json"
     manifest = json.loads(path.read_bytes())
@@ -373,6 +432,7 @@ def bake():
     base = np.ptp(pos[labels[np.arange(len(pos)), w.argmax(1)] == "Head"], axis=0)
     for file in sorted(ROOT.glob("hearthling*.glb")):
         doc, blob = source("d7d120c1", file.name)
+        restore_held_blinks(doc, blob)
         blob = fit(doc, blob, donor, base)
         js = json.dumps(doc, separators=(",", ":")).encode()
         js += b" " * (-len(js) % 4)
