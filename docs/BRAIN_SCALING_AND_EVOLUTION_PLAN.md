@@ -28,7 +28,7 @@ Why this order matters:
 
 ### Staged Sequence
 
-1. **`N2048` Surgical Base + Reflex/Drive RL:** Lock the clean symbolic/speech base (`R62` + framework mask) and run isolated plastic-reserve RL to form robust animal reflexes, survival viability, and fast aversive conditioning.
+1. Train the `N2048` core for robust animal reflexes, survival and rapid withdrawal from harm. Use the [N2048 survival benchmark](benchmarks/n2048-survival.md) for progress and deployment. The core retains simple caregiver cues and grounded speech.
 2. **Finish Playable Game & World (`N2048`):** Complete the working care loop, community & generational play, archive/save continuity, grounded world objects/tools, and `50 creatures @ 20 FPS` profiling/optimization.
 3. **World Epoch 1 (Live-World Evolution on `N2048`):** Run multi-generation colonies under realistic ecological pressure (patch depletion, hazards, social groups, periodic nursery/teacher speech exposure).
    - **Darwinian vs. promoted inheritance:** Ordinary mating (`GeneticRebuild`) evolves the genome, diploid `BiologicalValueProfile`, chemical reactions/receptors, lifespan/organ wear, and innate plasticity schedules without cloning adult minds. Selecting a standout adult and running **Breed Promotion** (`DurableLearnedFounder`) captures both the evolved biology and consolidated lifetime skills into a sanitized founder.

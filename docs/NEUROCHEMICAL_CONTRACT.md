@@ -92,6 +92,8 @@ In `R62`'s CSR synapse graph, `InteroceptiveMotivational` (`n256..n271`) project
 
 ## 6. Training, Bio-Steering Gate & Island Integration Rules
 
+The [N2048 survival benchmark](benchmarks/n2048-survival.md) defines the current deployment criteria. Low hunger is a comparison condition. Eating while full is allowed. Thirst remains a simulation channel and earns no standalone points.
+
 1. **Harness-Only Chemical Overrides (`hot_weight_workbench`):**
    - Training and benchmark room specs may specify optional `initial_chemicals` (initial drives/hormones applied after spawn) and `chemical_clamp` (optional per-tick hold for clean dose-response measurement). Live gameplay never uses clamps.
 2. **Paired Dose-Response Crucible Arms:**
