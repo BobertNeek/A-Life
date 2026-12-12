@@ -4,6 +4,7 @@ mod foliage;
 pub(super) mod materials;
 mod nursery;
 pub(super) mod sanctuary_render;
+mod shoreline;
 mod terrain_layers;
 pub(super) mod water_surface;
 use super::*;
@@ -402,7 +403,9 @@ fn register_water(
         warn!("Island water scene has no projectable surface");
     } else {
         info!("Island water: {wet_cells} projected cells");
+        materials::mark_banks(&mut images, &materials, &water, &island.surface);
         commands.insert_resource(water);
+        commands.queue(shoreline::spawn);
     }
 }
 

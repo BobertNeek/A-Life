@@ -1163,7 +1163,11 @@ fn build_production_voxel_frontend_app_shell_inner(
 ) -> Result<(App, crate::ProductionVoxelLaunchSummary), GameAppShellError> {
     #[cfg(feature = "gpu-runtime")]
     let initial_runtime_settings = {
-        let start_paused = launch.app_launch.start_paused || summary.ui_settings.paused;
+        // Hold the portrait lineup in place while the renderer warms up.
+        // Ordinary performance runs always keep the simulation running.
+        let portrait = std::env::var_os("ALIFE_GRAPHICS_CAPTURE_DIR").is_some()
+            && std::env::var("ALIFE_GRAPHICS_CAPTURE_FAMILY").as_deref() == Ok("generations");
+        let start_paused = launch.app_launch.start_paused || summary.ui_settings.paused || portrait;
         let mode = summary.ui_settings.playback_mode();
         summary.ui_settings.paused = start_paused;
         summary.ui_settings.run_mode = Some(mode);

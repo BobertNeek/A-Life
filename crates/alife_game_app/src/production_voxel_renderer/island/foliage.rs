@@ -11,7 +11,7 @@ use bevy::{
 
 pub(super) type FoliageMaterial = ExtendedMaterial<StandardMaterial, Wind>;
 const PATCH: f32 = 7.0;
-const DRAW_RANGE: f32 = 52.0;
+const DRAW_RANGE: f32 = 34.0;
 
 #[derive(Clone, Copy, Default, PartialEq, ShaderType)]
 struct WindUniform {
@@ -61,6 +61,7 @@ pub(super) enum WindSurface {
 pub(super) struct WindMaterials {
     cached: BTreeMap<(AssetId<StandardMaterial>, bool), Handle<FoliageMaterial>>,
     grass: Handle<FoliageMaterial>,
+    canopy: Option<Handle<FoliageMaterial>>,
     shared: Wind,
     next_cull: f32,
     last_foliage_ratio: f32,
@@ -68,14 +69,123 @@ pub(super) struct WindMaterials {
 }
 
 #[derive(Component)]
-struct GrassPatch;
+struct GrassPatch(IVec2);
 
-pub(super) fn start(
-    world: &mut World,
-    terrain: &alife_world::TerrainSurface,
-    heights: Handle<Image>,
-    bounds: Vec4,
-) {
+pub(super) const TREE_RANGE: f32 = 158.0;
+
+// Beyond the authored scenes, keep the wooded ridgelines in one opaque draw.
+// UV0 holds each tree's root in world space for the distance hand-off.
+pub(super) fn distant_canopy(world: &mut World) {
+    let mut positions = Vec::new();
+    let mut normals = Vec::new();
+    let mut colors = Vec::new();
+    let mut roots = Vec::new();
+    let mut indices = Vec::new();
+    for (i, row) in alife_world::island_dressing::island_dressing()
+        .iter()
+        .enumerate()
+    {
+        let (height, width, dye) = match row.kind.as_str() {
+            "highland_pine" => (13.8, 3.6, [0.035, 0.11, 0.065]),
+            "coastal_cypress" => (9.9, 3.5, [0.055, 0.14, 0.06]),
+            "silver_birch" => (9.5, 3.2, [0.13, 0.25, 0.047]),
+            "hearth_oak" => (10.1, 5.6, [0.071, 0.17, 0.035]),
+            "autumn_maple" => (10.4, 4.0, [0.42, 0.12, 0.023]),
+            "river_willow" => (9.0, 5.8, [0.085, 0.21, 0.06]),
+            "golden_peach_tree" | "lantern_pear_tree" | "sun_fig_tree" => {
+                (5.0, 3.1, [0.09, 0.20, 0.04])
+            }
+            _ => continue,
+        };
+        let root = Vec3::from_array(row.position);
+        let pine = row.kind == "highland_pine";
+        let seed = i as u32 * 43;
+        let tint = Vec3::from_array(dye) * (0.72 + 0.5 * scatter(seed));
+        let mut ring = |y: f32, radius: f32, shade: Vec3, normal_y: f32, join: bool| {
+            const N: u32 = 7;
+            let base = positions.len() as u32;
+            for k in 0..N {
+                let angle = row.yaw + k as f32 * std::f32::consts::TAU / N as f32;
+                let radial = Vec3::new(angle.cos(), 0., angle.sin());
+                let irregular = scatter(seed + k + 7);
+                let offset =
+                    radial * (width * radius * (0.78 + 0.32 * irregular)) + Vec3::Y * height * y;
+                positions.push((root + offset * row.scale).to_array());
+                normals.push((radial + Vec3::Y * normal_y).normalize().to_array());
+                colors.push((shade * (0.8 + 0.4 * irregular)).extend(1.).to_array());
+                roots.push(root.xz().to_array());
+                if join {
+                    let a = base + k;
+                    let b = base + (k + 1) % N;
+                    indices.extend([a - N, a, b, b, b - N, a - N]);
+                }
+            }
+        };
+        let bark = Vec3::new(0.064, 0.037, 0.017);
+        ring(-0.04, 0.09, bark, 0., false);
+        ring(0.62, 0.04, bark, 0., true);
+        if pine {
+            for j in 0..3 {
+                let h = j as f32 * 0.19;
+                ring(0.24 + h, 1. - h * 1.4, tint * 0.55, 0.2, false);
+                ring(0.62 + h, 0.01, tint * 1.2, 1., true);
+            }
+        } else {
+            ring(0.36, 0.06, tint * 0.35, -0.6, false);
+            ring(0.57, 1.0, tint * 0.67, 0.12, true);
+            ring(0.82, 0.77, tint, 0.8, true);
+            ring(1.0, 0., tint * 1.22, 3., true);
+        }
+    }
+    if positions.is_empty() {
+        return;
+    }
+    let mesh = Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::RENDER_WORLD,
+    )
+    .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
+    .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
+    .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, colors)
+    .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, roots)
+    .with_inserted_indices(Indices::U32(indices));
+    let mesh = world.resource_mut::<Assets<Mesh>>().add(mesh);
+    let mut extension = world.resource::<WindMaterials>().shared.clone();
+    extension.tuning.settings = Vec4::new(-1., 0., TREE_RANGE, 0.);
+    let material = world
+        .resource_mut::<Assets<FoliageMaterial>>()
+        .add(FoliageMaterial {
+            base: StandardMaterial {
+                perceptual_roughness: 0.95,
+                ..default()
+            },
+            extension,
+        });
+    world.resource_mut::<WindMaterials>().canopy = Some(material.clone());
+    world.spawn((
+        Name::new("Distant island forest"),
+        Mesh3d(mesh),
+        MeshMaterial3d(material),
+        NotShadowCaster,
+        bevy::picking::Pickable::IGNORE,
+        Fvr04ProductionRuntimeSceneRoot,
+    ));
+}
+
+// Each slot wraps on a world-aligned lattice. Walking across a cell boundary
+// only moves the trailing edge of the pool, beyond the shader fade.
+const GRID_RADIUS: i32 = 5;
+fn patch_cell(slot: IVec2, center: IVec2) -> IVec2 {
+    let side = GRID_RADIUS * 2 + 1;
+    let first = center - IVec2::splat(GRID_RADIUS);
+    first
+        + IVec2::new(
+            (slot.x - first.x).rem_euclid(side),
+            (slot.y - first.y).rem_euclid(side),
+        )
+}
+
+pub(super) fn start(world: &mut World, heights: Handle<Image>, bounds: Vec4) {
     let pigment = world
         .resource::<AssetServer>()
         .load("landscape/island-v2/geology/pigment.png");
@@ -101,37 +211,13 @@ pub(super) fn start(
             extension: grass_wind,
         });
     let mesh = world.resource_mut::<Assets<Mesh>>().add(grass_patch());
-    let areas = [
-        (Vec2::new(95., 185.), 95.),
-        (Vec2::new(105., 82.), 39.),
-        (Vec2::new(-245., 0.), 68.),
-        (Vec2::new(-201., 164.), 56.),
-        (Vec2::new(17., 125.), 44.),
-        (Vec2::new(31., 213.), 44.),
-        (Vec2::new(247., 80.), 40.),
-        (Vec2::new(175., -163.), 37.),
-    ];
-    for z in -51..50 {
-        for x in -51..50 {
-            let at = Vec2::new(x as f32, z as f32) * PATCH;
-            if !areas
-                .iter()
-                .any(|(center, radius)| at.distance_squared(*center) <= radius * radius)
-            {
-                continue;
-            }
-            let Some((height, gradient)) = terrain.sample(at.x, at.y) else {
-                continue;
-            };
-            if height < 0.5 || Vec2::from_array(gradient).length_squared() > 1.8 {
-                continue;
-            }
+    for z in -GRID_RADIUS..=GRID_RADIUS {
+        for x in -GRID_RADIUS..=GRID_RADIUS {
             world.spawn((
-                GrassPatch,
+                GrassPatch(IVec2::new(x, z)),
                 Mesh3d(mesh.clone()),
                 MeshMaterial3d(grass.clone()),
-                Transform::from_xyz(at.x, height, at.y)
-                    .with_rotation(Quat::from_rotation_y(1.570_796_4 * ((x ^ z) & 3) as f32)),
+                Transform::default(),
                 Aabb::from_min_max(Vec3::new(-4., -8., -4.), Vec3::new(4., 8., 4.)),
                 Visibility::Hidden,
                 NotShadowCaster,
@@ -143,6 +229,7 @@ pub(super) fn start(
     world.insert_resource(WindMaterials {
         cached: BTreeMap::new(),
         grass,
+        canopy: None,
         shared,
         next_cull: 0.,
         last_foliage_ratio: 0.75,
@@ -150,7 +237,7 @@ pub(super) fn start(
     });
 }
 
-fn scatter(seed: u32) -> f32 {
+pub(super) fn scatter(seed: u32) -> f32 {
     let n = seed.wrapping_mul(747_796_405).wrapping_add(2_891_336_453);
     let m = ((n >> ((n >> 28) + 4)) ^ n).wrapping_mul(277_803_737);
     ((m >> 22) ^ m) as f32 / u32::MAX as f32
@@ -180,12 +267,12 @@ fn grass_patch() -> Mesh {
         );
         let turn = scatter(i * 11 + 4) * std::f32::consts::TAU;
         let lush = scatter(i + 613);
-        let blade_color = [0.19 + lush * 0.26, 0.34 + lush * 0.21, 0.085 + lush * 0.10];
+        let blade_color = [0.065 + lush * 0.18, 0.18 + lush * 0.22, 0.028 + lush * 0.04];
         for blade in 0..5 {
             let angle = turn + 2.399_963 * blade as f32;
             let outward = Vec3::new(angle.cos(), 0., angle.sin());
-            let across = Vec3::Y.cross(outward) * (0.020 + 0.016 * lush);
-            let height = (0.15 + lush * 0.34) * (1. - blade as f32 * 0.093);
+            let across = Vec3::Y.cross(outward) * (0.012 + 0.012 * lush);
+            let height = (0.12 + lush * 0.25) * (1. - blade as f32 * 0.093);
             let base = root + outward * (0.035 + blade as f32 * 0.009);
             let mid = base + Vec3::Y * (height * 0.60) + outward * 0.040;
             let tip = base + Vec3::Y * height + outward * (height * 0.55);
@@ -220,7 +307,13 @@ fn grass_patch() -> Mesh {
             }
         }
         if i % 53 == 0 {
-            let head = root + Vec3::Y * 0.39;
+            let head = root + Vec3::Y * (0.24 + lush * 0.22);
+            let petal_color = match i % 4 {
+                0 => [0.98, 0.53, 0.035],
+                1 => [0.47, 0.21, 0.86],
+                2 => [0.85, 0.09, 0.035],
+                _ => [0.90, 0.82, 0.63],
+            };
             shape(
                 &[(root, 0.), (root + Vec3::X * 0.017, 0.), (head, 1.)],
                 [0.20, 0.38, 0.12],
@@ -232,12 +325,13 @@ fn grass_patch() -> Mesh {
                 let side = Vec3::Y.cross(along) * 0.34;
                 shape(
                     &[
-                        (head + along * 0.15, 1.),
-                        (head + along + side, 1.),
-                        (head + along - side, 1.),
+                        (head, 1.),
+                        (head + along * 0.62 + side + Vec3::Y * 0.012, 1.),
+                        (head + along + Vec3::Y * 0.022, 1.),
+                        (head + along * 0.62 - side + Vec3::Y * 0.012, 1.),
                     ],
-                    [0.90, 0.82, 0.63],
-                    &[0, 1, 2],
+                    petal_color,
+                    &[0, 1, 2, 0, 2, 3],
                 );
             }
             shape(
@@ -296,6 +390,7 @@ fn apply_wind(
 pub(super) fn sync(
     world: &mut World,
     focus: Vec3,
+    surface: &alife_world::TerrainSurface,
     weather: alife_world::IslandWeather,
     day: f32,
     sun: Vec3,
@@ -320,16 +415,25 @@ pub(super) fn sync(
         cache.next_cull = now + 0.18;
         cache.last_foliage_ratio = foliage_ratio;
         cache.last_reduced_motion = reduced_motion;
-        let kept_quarters = (foliage_ratio * 4.0).round() as u32;
         let draw_range = DRAW_RANGE * foliage_ratio.sqrt();
-        for (entity, pose, mut visibility) in world
-            .query_filtered::<(Entity, &Transform, &mut Visibility), With<GrassPatch>>()
+        let center = (focus.xz() / PATCH).round().as_ivec2();
+        for (slot, mut pose, mut visibility) in world
+            .query::<(&GrassPatch, &mut Transform, &mut Visibility)>()
             .iter_mut(world)
         {
-            let in_density = foliage_ratio > 0.0 && (entity.index().index() % 4) < kept_quarters;
-            let visible = in_density
-                && pose.translation.xz().distance_squared(focus.xz()) < draw_range * draw_range;
-            visibility.set_if_neq(if visible {
+            let cell = patch_cell(slot.0, center);
+            let at = cell.as_vec2() * PATCH;
+            let ground = (at.distance_squared(focus.xz()) < draw_range * draw_range)
+                .then(|| surface.sample(at.x, at.y))
+                .flatten()
+                .filter(|(y, slope)| *y > 0.45 && Vec2::from_array(*slope).length_squared() < 1.8);
+            if let Some((y, _)) = ground {
+                let turn = (cell.x ^ cell.y) & 3;
+                pose.set_if_neq(Transform::from_xyz(at.x, y, at.y).with_rotation(
+                    Quat::from_rotation_y(std::f32::consts::FRAC_PI_2 * turn as f32),
+                ));
+            }
+            visibility.set_if_neq(if ground.is_some() {
                 Visibility::Inherited
             } else {
                 Visibility::Hidden
@@ -355,7 +459,12 @@ pub(super) fn sync(
         tuning.sunlight = sun.normalize().extend(day);
         let tuning = *tuning;
         let mut materials = world.resource_mut::<Assets<FoliageMaterial>>();
-        for handle in cache.cached.values().chain([&cache.grass]) {
+        for handle in cache
+            .cached
+            .values()
+            .chain([&cache.grass])
+            .chain(cache.canopy.iter())
+        {
             let Some(asset) = materials.get(handle) else {
                 continue;
             };
@@ -363,7 +472,10 @@ pub(super) fn sync(
             let mut new = tuning;
             new.settings.x = old.settings.x;
             new.settings.z = old.settings.z;
-            if old.focus.distance_squared(new.focus) > 0.35
+            new.settings.w = draw_range;
+            if settings_changed
+                || old.settings.w != draw_range
+                || old.focus.distance_squared(new.focus) > 0.35
                 || (old.settings.y - new.settings.y).abs() > 0.015
                 || old.sunlight.distance_squared(new.sunlight) > 0.0008
             {
@@ -373,4 +485,18 @@ pub(super) fn sync(
             }
         }
     });
+}
+
+#[test]
+fn patch_pool_is_contiguous_across_negative_coordinates_and_wraps() {
+    for center in [IVec2::ZERO, IVec2::new(-33, 27), IVec2::new(29, -48)] {
+        let mut cells = std::collections::HashSet::new();
+        for z in -GRID_RADIUS..=GRID_RADIUS {
+            for x in -GRID_RADIUS..=GRID_RADIUS {
+                let cell = patch_cell(IVec2::new(x, z), center);
+                assert!((cell - center).abs().max_element() <= GRID_RADIUS);
+                assert!(cells.insert(cell));
+            }
+        }
+    }
 }

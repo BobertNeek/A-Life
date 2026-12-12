@@ -2521,20 +2521,8 @@ fn fvr04_creature_visual_records_from_save(
                     organism_id.raw()
                 ),
             })?;
-        let appearance = save
-            .world
-            .organism_records
-            .as_ref()
-            .and_then(|records| {
-                records
-                    .iter()
-                    .find(|record| record.organism_id() == organism_id)
-            })
-            .map_or(creature.appearance, |record| {
-                creature
-                    .appearance
-                    .with_body_phenotype(&record.phenotype().body)
-            });
+        // Body contributions have already been blended into the birth record.
+        let appearance = creature.appearance;
         let position = object.position;
         let rendered = world_position_for_render(position, save.world.terrain.is_some());
         let tile = VoxelTileCoord::new(rendered.x.floor() as i32, rendered.z.floor() as i32);
@@ -4333,9 +4321,7 @@ fn fvr04_live_creature_visual_record(
         &presentation.biochemistry.homeostasis,
         presentation.sleep_phase,
         selected_action_kind,
-        // Match initial/restored projection: the canonical body owns hue/size.
-        // All other saved cosmetic genes pass through unchanged.
-        appearance.with_body_phenotype(&presentation.phenotype.body),
+        appearance,
     )
     .ok()?;
     let cognitive = frame.cognitive_for_organism(organism_id);

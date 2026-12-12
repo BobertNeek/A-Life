@@ -53,7 +53,73 @@ use bevy::ecs::system::{EntityCommands, SystemParam};
 use bevy::prelude::{First, PostUpdate, Query, ViewVisibility};
 use std::io::Write;
 
+// Optional real-time camera track for repeatable motion and streaming reviews.
+// Rows are [seconds, eye xyz, aim xyz, vertical fov]. The clock starts once
+// the island is ready. Benchmark runs need no screenshot readback.
+#[derive(Resource)]
+struct CameraTrack {
+    keys: Vec<[f32; 8]>,
+    start: Option<f64>,
+}
+
+fn review_flight(
+    time: Res<Time<bevy::time::Real>>,
+    island: Option<Res<island::IslandAssets>>,
+    mut track: ResMut<CameraTrack>,
+    mut cameras: Query<(
+        &mut Transform,
+        &mut Projection,
+        &mut Fvr03ProductionVoxelCamera,
+    )>,
+) {
+    if !island.is_some_and(|assets| assets.spawned) {
+        return;
+    }
+    let now = time.elapsed_secs_f64();
+    let t = (now - *track.start.get_or_insert(now)) as f32;
+    let keys = &track.keys;
+    let i = keys
+        .partition_point(|row| row[0] <= t)
+        .clamp(1, keys.len() - 1);
+    let (a, b) = (keys[i - 1], keys[i]);
+    let u = ((t - a[0]) / (b[0] - a[0])).clamp(0., 1.);
+    let key: [f32; 8] = std::array::from_fn(|j| a[j] + (b[j] - a[j]) * u);
+    let [_, x, y, z, tx, ty, tz, fov] = key;
+    let eye = Vec3::new(x, y, z);
+    let aim = Vec3::new(tx, ty, tz);
+    if eye.distance_squared(aim) < 0.01 {
+        return;
+    }
+    for (mut transform, mut projection, mut view) in &mut cameras {
+        transform.set_if_neq(Transform::from_translation(eye).looking_at(aim, Vec3::Y));
+        *projection = Projection::Perspective(bevy::camera::PerspectiveProjection {
+            fov,
+            near: 0.12,
+            far: 2600.,
+            ..default()
+        });
+        view.mode = Fvr03ProductionVoxelCameraMode::Orbit;
+    }
+}
+
 pub(super) fn install(app: &mut App) {
+    if super::renderer_benchmark::enabled() {
+        if let Ok(value) = std::env::var("ALIFE_GRAPHICS_CAMERA_TRACK") {
+            match serde_json::from_str::<Vec<[f32; 8]>>(&value) {
+                Ok(keys)
+                    if keys.len() >= 2
+                        && keys.iter().all(|k| {
+                            k.iter().all(|x| x.is_finite()) && (0.35..1.5).contains(&k[7])
+                        })
+                        && keys.windows(2).all(|w| w[0][0] < w[1][0]) =>
+                {
+                    app.insert_resource(CameraTrack { keys, start: None })
+                        .add_systems(First, review_flight);
+                }
+                _ => eprintln!("Invalid ALIFE_GRAPHICS_CAMERA_TRACK, using the player camera"),
+            }
+        }
+    }
     app.init_resource::<PrimaryWindowScreenshot>()
         .add_systems(First, reset_screenshot_request)
         .add_systems(
@@ -113,6 +179,8 @@ pub(super) struct CaptureView<'w, 's> {
         Query<'w, 's, (&'static Transform, &'static Projection), With<Fvr03ProductionVoxelCamera>>,
     hand: Option<Res<'w, god_hand::HandInteraction>>,
     selection: Res<'w, Fvr03ProductionVoxelSelectionResource>,
+    #[cfg(feature = "gpu-runtime")]
+    view_climate: Option<Res<'w, crate::bevy_shell::LastCommittedIslandClimate>>,
     models: Query<'w, 's, (&'static ChildOf, &'static hearthling::HearthlingModel)>,
 }
 
@@ -152,6 +220,8 @@ pub(super) fn capture_player_view(
         hand,
         selection,
         models,
+        #[cfg(feature = "gpu-runtime")]
+        view_climate,
     } = view;
     if !session.initialized {
         session.directory = std::env::var_os("ALIFE_GRAPHICS_CAPTURE_DIR").map(PathBuf::from);
@@ -165,7 +235,11 @@ pub(super) fn capture_player_view(
                 Err(error) => eprintln!("Action trace could not open: {error}"),
             }
         }
-        session.next_at = 2.0;
+        session.next_at = std::env::var("ALIFE_GRAPHICS_CAPTURE_START_SECONDS")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.)
+            .unwrap_or(2.0);
         session.maximum = std::env::var("ALIFE_GRAPHICS_CAPTURE_MAX_FRAMES")
             .ok()
             .and_then(|s| s.parse::<u32>().ok())
@@ -174,7 +248,7 @@ pub(super) fn capture_player_view(
         session.interval = std::env::var("ALIFE_GRAPHICS_CAPTURE_INTERVAL_SECONDS")
             .ok()
             .and_then(|s| s.parse::<f64>().ok())
-            .filter(|v| v.is_finite() && *v >= 0.125)
+            .filter(|v| v.is_finite() && *v >= 1.0 / 30.0)
             .unwrap_or(0.125);
         session.initialized = true;
     }
@@ -309,6 +383,34 @@ pub(super) fn capture_player_view(
         });
     #[cfg(not(feature = "gpu-runtime"))]
     let climate: Option<serde_json::Value> = None;
+    #[cfg(feature = "gpu-runtime")]
+    let climate = climate.or_else(|| {
+        let c = view_climate.as_deref()?.0?;
+        Some(serde_json::json!({"day":c.day, "tick_of_day":c.tick_of_day, "phase":format!("{:?}", c.phase()), "weather": c.weather}))
+    });
+    // Some scenery releases its CPU buffers on upload. Screenshots must
+    // remain usable without retaining a second copy of every island mesh.
+    let mut triangles = 0;
+    let mut unavailable = 0;
+    for (mesh, visible) in &visible_meshes {
+        if !visible.get() {
+            continue;
+        }
+        let count = meshes
+            .get(&mesh.0)
+            .and_then(|m| match m.try_indices_option().ok()? {
+                Some(indices) => Some(indices.len()),
+                None => m
+                    .try_attribute(Mesh::ATTRIBUTE_POSITION)
+                    .ok()
+                    .map(|v| v.len()),
+            });
+        if let Some(n) = count {
+            triangles += n / 3;
+        } else {
+            unavailable += 1;
+        }
+    }
     let receipt = serde_json::json!({
         "terrain_binding": highlands.as_ref().map(|t| t.0.binding()),
         "island_climate": climate,
@@ -324,8 +426,8 @@ pub(super) fn capture_player_view(
         }),
         "hand": hand.as_ref().map(|h|serde_json::json!({"held":h.held.map(|id|id.raw()),"contact":h.position.map(|p|p.to_array())})),
         "visible_mesh_primitives": visible_meshes.iter().filter(|(_,v)| v.get()).count(),
-        "visible_mesh_triangles_before_batching": visible_meshes.iter().filter(|(_,v)| v.get())
-            .filter_map(|(m,_)| meshes.get(&m.0)).map(|m| m.indices().map_or(m.count_vertices(),|i| i.len())/3).sum::<usize>(),
+        "visible_mesh_triangles_before_batching": triangles,
+        "visible_meshes_without_cpu_buffers": unavailable,
         "paused": ux.settings.paused, "elapsed_seconds": time.elapsed_secs_f64(),
         "last_player_action": ux.last_action,
         "last_player_error": ux.last_error,

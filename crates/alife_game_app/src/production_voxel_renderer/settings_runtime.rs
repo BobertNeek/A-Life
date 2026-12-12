@@ -179,7 +179,9 @@ impl PlayerSettingsState {
             dirty_display_apply: true,
             dirty_graphics_apply: true,
             auto_save_elapsed_secs: 0.0,
-            record_performance: summary.record_performance,
+            // Match the launch present mode. Otherwise the first settings sync
+            // silently reinstates VSync and the unfocused window cap during capture.
+            record_performance: summary.record_performance || super::renderer_benchmark::enabled(),
             dry_run: summary.dry_run,
             adapter_name: summary.diagnostics.adapter_name.clone(),
             backend_api: summary.diagnostics.backend_api.clone(),

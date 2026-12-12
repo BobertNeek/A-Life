@@ -54,8 +54,8 @@ fn groom_light(
     let wrap = smoothstep(-0.21, 0.72, facing);
     let specular = (vec3(1.0, 0.87, 0.72) * primary * mix(0.024, 0.064, wet)
         + vec3(1.0, 0.42, 0.20) * secondary * mix(0.026, 0.009, wet)) * wrap;
-    let velvet = mix(dye, vec3(0.81, 0.56, 0.36), 0.48)
-        * rim * (0.26 * behind + 0.065 * wrap) * (1.0 - wet * 0.76);
+    let velvet = mix(sqrt(max(dye,vec3(0.0))), vec3(0.97, 0.68, 0.39), 0.38)
+        * rim * (0.36 * behind + 0.073 * wrap) * (1.0 - wet * 0.76);
     let ear = vec3(1.0, 0.27, 0.12) * thin * (0.31 * behind + 0.09 * rim)
         * smoothstep(0.0, 0.82, -facing);
     return (specular + velvet + ear) * radiance;
@@ -65,6 +65,28 @@ fn groom_light(
 fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOutput {
     var surface = pbr_input_from_standard_material(in, front);
     surface.material.base_color = alpha_discard(surface.material, surface.material.base_color);
+    if coat.z > 0.5 {
+        // A broad strip of sky and a narrow catchlight reflect across the
+        // convex cornea. Both fade with daylight and move with the gaze.
+        let reflection = reflect(-surface.V, unit(surface.world_normal));
+        let vr = (view.view_from_world * vec4(reflection, 0.0)).xyz;
+        let sky = smoothstep(0.02, 0.87, reflection.y);
+        var window_light = smoothstep(0.96, 0.998, dot(vr, normalize(vec3(-0.39, 0.53, 0.75))));
+#ifdef VERTEX_UVS_B
+        let lens = in.uv_b + vr.xy * 0.085;
+        let spot = length(lens - vec2(-0.235,0.205));
+        let width = clamp(fwidth(spot)*0.52,0.024,0.24);
+        let edge = 1.0 - smoothstep(0.10-width,0.10+width,spot);
+        let pin = 1.0 - smoothstep(0.02,0.086+width,length(lens-vec2(0.19,-0.24)));
+        window_light = edge + pin*0.26 + 0.12*window_light;
+#endif
+        let fill = clamp(lights.ambient_color.rgb * view.exposure * 12.0, vec3(0.05), vec3(1.0));
+        let reflected = fill * (vec3(0.05,0.11,0.17)*sky + vec3(1.87,1.8,1.67)*window_light);
+        let eye = apply_pbr_lighting(surface);
+        var result: FragmentOutput;
+        result.color = main_pass_post_lighting_processing(surface, vec4(eye.rgb + reflected, eye.a));
+        return result;
+    }
     let guard_hair = coat.y > 0.5;
     // Cutout cards already carry authored strand pigment. Leave the detailed
     // groom and extra light/shadow evaluations to the underlying smooth skin.
@@ -73,12 +95,46 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
         groom = textureSample(flow_map, flow_sampler, in.uv).rgb;
     }
     let coverage = smoothstep(0.065, 0.67, groom.b);
-    let wet = f32(get_tag(in.instance_index) & 255u) / 255.0;
+    let traits = get_tag(in.instance_index);
+    let wet = f32(traits & 255u) / 255.0;
     let damp = wet * coverage;
     let n = unit(surface.world_normal);
     let v = surface.V;
     let rim = pow(1.0 - clamp(dot(n, v), 0.0, 1.0), 3.0);
-    surface.material.base_color = vec4(surface.material.base_color.rgb * (1.0 - 0.25 * damp), surface.material.base_color.a);
+    // Re-dye only the chromatic pelt, preserving the groom's fibre contrast
+    // and ivory muzzle. The same instance tag follows skin, cards and all LODs.
+    let warmth = f32((traits >> 8u) & 15u) / 15.0;
+    let shade = f32((traits >> 12u) & 15u) / 15.0;
+    let markings = f32((traits >> 16u) & 15u) / 15.0;
+    let bib_size = f32((traits >> 20u) & 15u) / 15.0;
+    let tail = f32((traits >> 24u) & 15u) / 15.0;
+    let male = f32((traits >> 28u) & 1u);
+    let pigment = surface.material.base_color.rgb;
+    let value = dot(pigment,vec3(0.2126,0.7152,0.0722));
+    let chestnut = mix(vec3(0.23,0.097,0.042),vec3(0.67,0.193,0.038),warmth);
+    let ash = mix(vec3(0.093,0.099,0.108),vec3(0.39,0.24,0.135),warmth);
+    let guard = mix(ash,chestnut,smoothstep(0.08,0.89,warmth));
+    let tawny = mix(guard,vec3(0.85,0.55,0.26),0.46*shade*shade);
+    let cream = vec3(0.98,0.85,0.64);
+    let white = smoothstep(0.22,0.49,value);
+    let strand = clamp(value*10.2,0.08,1.75);
+    var dye_base = mix(tawny * strand * (0.63+shade*0.54),cream*value*1.24,white);
+    let mask = 1.0-smoothstep(0.017,0.089,value);
+    dye_base *= 1.0 - mask*(0.26 + 0.36*markings + 0.08*male);
+#ifdef VERTEX_UVS_B
+    let bib = smoothstep(0.78-0.49*bib_size,0.96-0.38*bib_size,in.uv_b.y);
+    dye_base = mix(dye_base,cream*(0.44+0.29*strand),bib*0.87);
+    let brow_ruff = smoothstep(0.18,0.76,-in.uv_b.x + 0.14*markings);
+    dye_base = mix(dye_base,cream*(0.29+0.35*strand),brow_ruff*0.94);
+    let eye_mask = smoothstep(0.14,0.88,-in.uv_b.y);
+    dye_base = mix(dye_base, vec3(0.037,0.018,0.012)*strand,eye_mask*(0.62+markings*0.35));
+    let u = in.uv_b.x;
+    let band = smoothstep(-0.23,0.27,sin(u*28.0-1.3+tail*2.6));
+    let striped = mix(tawny*0.38, mix(tawny,cream,0.46), band) * strand;
+    dye_base = mix(dye_base,striped,smoothstep(0.04,0.22,u)*(0.32+markings*0.6));
+    dye_base = mix(dye_base,cream*(strand*0.43+0.27),smoothstep(0.81,0.95,u)*0.89);
+#endif
+    surface.material.base_color = vec4(dye_base * (1.0 - 0.34 * damp), surface.material.base_color.a);
     surface.material.perceptual_roughness = mix(surface.material.perceptual_roughness, 0.30, damp * 0.91);
     surface.N = unit(mix(surface.N, n, damp * 0.43));
     let dye = surface.material.base_color.rgb;

@@ -381,22 +381,40 @@ def shrine(m):
                         1.52 + r * sin(a) + (0.12 if j == 5 and r > 1.8 else 0),
                     ]
                 )
-        for face in [
-            (0, 1, 2, 3),
-            (7, 6, 5, 4),
-            (0, 4, 5, 1),
-            (1, 5, 6, 2),
-            (2, 6, 7, 3),
-            (3, 7, 4, 0),
-        ]:
-            q = np.array([pts[k] for k in face])
+        # Keep the spring line, opening and outer silhouette. Recess the two
+        # faces slightly into a weathered chamfer rather than a razor edge.
+        front = np.array(pts[:4])
+        back = np.array(pts[4:])
+        center = (front + back) * 0.5
+        grain = 0.94 + 0.06 * cos(2.4 * j)
+        layers = []
+        for face, inset, offset in (
+            (front, 0.14, 0.0),
+            (front, 0.035, 0.025),
+            (front, 0.0, 0.055),
+            (back, 0.0, 0.055),
+            (back, 0.035, 0.025),
+            (back, 0.14, 0.0),
+        ):
+            ring = face + (face.mean(axis=0) - face) * inset
+            ring[:, 1] += np.sign(center[:, 1] - face[:, 1]) * offset
+            layers.append(ring)
+
+        def panel(q, material, shade):
             m.geom(
-                "Moss" if face[0] == 1 and j % 4 else "Granite",
-                q,
-                [(0, 1, 2), (0, 2, 3)],
+                material, q, [(0, 1, 2), (0, 2, 3)],
                 np.c_[q[:, 0] + q[:, 1] * 0.67, -q[:, 2] + q[:, 1] * 0.66],
-                (0.82, 0.88, 0.83),
+                np.array((0.82, 0.88, 0.83)) * grain * shade,
             )
+
+        panel(layers[0], "Granite", 1.0)
+        panel(layers[-1][::-1], "Granite", 1.0)
+        for band, (near, far) in enumerate(pairwise(layers)):
+            for k in range(4):
+                nxt = (k + 1) % 4
+                material = "Moss" if k == 1 and j % 4 else "Granite"
+                shade = 0.66 if k in (0, 2) and band == 2 else 1.0
+                panel(np.array([near[k], far[k], far[nxt], near[nxt]]), material, shade)
 
     # Low-relief genealogical tree on the weathered keystone, with branching vines at the feet.
     def relief(line, r):

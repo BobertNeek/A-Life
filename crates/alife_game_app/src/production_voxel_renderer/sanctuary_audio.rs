@@ -668,6 +668,9 @@ pub(crate) fn synthesize_cue(cue: AudioCue, spatial_enabled: bool) -> Arc<[f32]>
 }
 
 pub(crate) fn install(app: &mut App, dry_run: bool) {
+    // Silent captures disable AudioPlugin before it creates the mixer.
+    // Registering playback systems without it requires a missing AudioOutput.
+    let dry_run = dry_run || !app.is_plugin_added::<bevy::audio::AudioPlugin>();
     app.init_resource::<AudioEventQueue>()
         .init_resource::<AudioMixAtomics>()
         .insert_resource(AudioDryRun(dry_run));

@@ -26,6 +26,11 @@ struct Geography {
     #[uniform(110)]
     // x: AO strength (0.0 .. 1.0)
     tuning: Vec4,
+    #[texture(111)]
+    #[sampler(112)]
+    ground: Handle<Image>,
+    #[uniform(113)]
+    bounds: Vec4,
 }
 
 impl MaterialExtension for Geography {
@@ -49,17 +54,21 @@ pub(super) fn install(app: &mut App) {
 
 fn bind_layers(
     island: Option<Res<IslandAssets>>,
+    maps: Option<Res<super::materials::IslandMaterials>>,
     gfx: Option<Res<super::super::settings_runtime::GraphicsQualityRuntime>>,
     gltfs: Res<Assets<Gltf>>,
     base_materials: Res<Assets<StandardMaterial>>,
     mut materials: ResMut<Assets<TerrainMaterial>>,
-    mut cached: Local<Option<(AssetId<Gltf>, Handle<TerrainMaterial>)>>,
+    mut cached: Local<Option<(AssetId<Image>, Handle<TerrainMaterial>)>>,
     mut commands: Commands,
     chunks: Query<(Entity, &TerrainLod, Has<ContactLayers>)>,
 ) {
     let ao_strength = gfx.as_deref().map_or(1.0, |g| g.ao_strength);
     let Some(island) = island.filter(|island| island.v2) else {
         *cached = None;
+        return;
+    };
+    let Some(maps) = maps else {
         return;
     };
     let Some(gltf) = gltfs.get(&island.terrain) else {
@@ -74,7 +83,7 @@ fn bind_layers(
     };
     if cached
         .as_ref()
-        .is_none_or(|(id, _)| *id != island.terrain.id())
+        .is_none_or(|(id, _)| *id != maps.heights.id())
     {
         let Some(geo) = gltf
             .named_materials
@@ -101,6 +110,8 @@ fn bind_layers(
         let material = materials.add(TerrainMaterial {
             base,
             extension: Geography {
+                ground: maps.heights.clone(),
+                bounds: maps.bounds,
                 pigment: pigment.clone(),
                 relief: relief.clone(),
                 contact_pigment,
@@ -109,7 +120,7 @@ fn bind_layers(
                 tuning: Vec4::new(ao_strength, 0.0, 0.0, 0.0),
             },
         });
-        *cached = Some((island.terrain.id(), material));
+        *cached = Some((maps.heights.id(), material));
     }
     let Some((_, handle)) = cached.as_ref() else {
         return;

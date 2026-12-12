@@ -42,20 +42,29 @@ fn fragment(in: Dome) -> @location(0) vec4<f32> {
     var color = sky_gradient(light, dir);
     let drift = globals.time * vec2(0.011, -0.006);
     let domain = dir.xz / (0.16 + max(dir.y, 0.0)) * 3.15 + vec2(6.7, -3.2) + drift;
+    // Shear the high layer relative to the slower cumulus deck. Both project
+    // onto the sky dome and retain their position as the camera moves.
+    let high = domain * vec2(0.61,2.17) - drift * 1.35;
+    let ice = smoothstep(0.52,0.82,sky_noise(high) * 0.68 + sky_noise(high * 2.7) * 0.32);
+    color = mix(color, vec3(0.78,0.82,0.92),ice * daylight * (1.0-rain) * 0.19 * smoothstep(0.02,0.35,dir.y));
     let density = cloud(domain);
     let cover = smoothstep(mix(0.51, 0.32, rain), mix(0.68, 0.56, rain), density)
         * smoothstep(-0.025, 0.16, dir.y);
-    let lit = smoothstep(-0.12, 0.12, density - cloud(domain + light.key_direction.xz * 0.24));
-    let cloud_shadow = mix(vec3(0.022, 0.028, 0.072), vec3(0.35, 0.42, 0.52), daylight);
-    let cloud_rim = mix(vec3(0.064, 0.096, 0.19), vec3(0.98, 0.92, 0.81), daylight);
+    let lit = smoothstep(-0.10, 0.13, density - cloud(domain + light.key_direction.xz * 0.33)
+        + (density - 0.56) * 0.31 + 0.024 * light.key_direction.y);
+    let cloud_shadow = mix(vec3(0.022, 0.028, 0.072), vec3(0.28, 0.36, 0.51), daylight);
+    let cloud_rim = mix(vec3(0.064, 0.096, 0.19), vec3(1.34, 1.29, 1.13), daylight);
     let clouds = mix(cloud_shadow, cloud_rim, lit)
         * mix(vec3(1.0), vec3(1.14, 0.71, 0.68), twilight);
     let along = max(dot(dir, light.key_direction.xyz), 0.0);
     let disc = smoothstep(0.99973, 0.99987, along);
     let glow = pow(along, 45.0) * 0.17 + pow(along, 440.0) * 0.34;
-    color += sky_stars(light, dir) * (1.0 - cover);
+    let silver = pow(along, 11.0) * 0.7 * (1.0 - rain) * daylight * (1.0 - cover) * cover;
+    if daylight < 1.0 {
+        color += sky_stars(light, dir) * (1.0 - cover);
+    }
     color = mix(color, mix(clouds, vec3(0.17, 0.21, 0.29), rain * 0.77), cover * 0.9);
-    color += light.key_color.rgb * (glow + disc * mix(2.6, 5.0, daylight))
+    color += light.key_color.rgb * (silver + glow + disc * mix(2.6, 5.0, daylight))
         * (1.0 - rain * 0.97) * (1.0 - cover * 0.94) * (1.0 - mist * 0.65);
     return vec4(color, 1.0);
 }

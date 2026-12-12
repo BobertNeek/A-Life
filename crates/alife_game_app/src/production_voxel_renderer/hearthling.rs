@@ -163,14 +163,7 @@ impl HungryEars {
         }
     }
 }
-const COAT_TINTS: [[f32; 3]; 6] = [
-    [1.00, 1.00, 1.00],
-    [1.14, 0.90, 0.72],
-    [1.12, 1.04, 0.80],
-    [0.92, 0.90, 1.12],
-    [0.88, 1.06, 0.86],
-    [0.86, 1.00, 1.14],
-];
+#[cfg(test)]
 const COAT_MATERIAL_NAMES: [&str; 2] = ["Norn Panda | Furred skin", "Norn Panda | Masked fur"];
 
 #[derive(Default)]
@@ -219,7 +212,7 @@ impl OutcomeFeedback {
             self.speech_remaining = SPEECH_FEEDBACK_SECONDS;
         }
         // The receipt is the authority: a care pulse fires only for a newer
-        // applied tick than the last one shown. No receipt means no pulse —
+        // applied tick than the last one shown. No receipt means no pulse â€”
         // unknown is never rendered as a nod, a flinch, or a "nothing felt"
         // pose.
         match care {
@@ -284,36 +277,18 @@ fn advance_walk(distance: f32, forward_scale: f32, seconds: f32) -> f32 {
 #[derive(Resource, Default)]
 struct SharedHearthlingAssets {
     graphs: BTreeMap<bevy::asset::AssetId<Gltf>, (Handle<AnimationGraph>, Vec<AnimationNodeIndex>)>,
-    coats: BTreeMap<(bevy::asset::AssetId<StandardMaterial>, usize), Handle<StandardMaterial>>,
     details: details::DetailAssets,
 }
 
-impl SharedHearthlingAssets {
-    fn coat(
-        &mut self,
-        source: &Handle<StandardMaterial>,
-        palette_family: u8,
-        materials: &mut Assets<StandardMaterial>,
-    ) -> Handle<StandardMaterial> {
-        let palette = usize::from(palette_family) % COAT_TINTS.len();
-        if palette == 0 {
-            return source.clone();
-        }
-        self.coats
-            .entry((source.id(), palette))
-            .or_insert_with(|| {
-                let mut material = materials.get(source).expect("loaded glTF material").clone();
-                let color = material.base_color.to_linear();
-                let tint = COAT_TINTS[palette];
-                material.base_color = Color::linear_rgba(
-                    color.red * tint[0],
-                    color.green * tint[1],
-                    color.blue * tint[2],
-                    color.alpha,
-                );
-                materials.add(material)
-            })
-            .clone()
+// All variants use the same skinned meshes and material handles. Anatomy
+// is sampled from the saved visual genes in the rig's local axes.
+fn gene(value: u8) -> f32 {
+    f32::from(value.min(15)) / 15.0
+}
+fn dimorphism(appearance: CreatureAppearanceGenome) -> f32 {
+    match appearance.sex() {
+        alife_world::AppearanceSex::Male => 1.0,
+        alife_world::AppearanceSex::Female => -1.0,
     }
 }
 
@@ -325,7 +300,7 @@ pub(super) struct HearthlingVisual {
     moved: bool,
     feedback: OutcomeFeedback,
     /// Decayed familiarity value from the last frame sync, in [-1, 1].
-    /// `None` means the row carries no record — unknown, so the creature
+    /// `None` means the row carries no record â€” unknown, so the creature
     /// stands in its default pose. A standing value, not an event: it is
     /// re-read every changed frame and never pulses or latches.
     familiarity: Option<f32>,
@@ -369,6 +344,9 @@ impl HearthlingVisual {
 
     pub(super) fn capture_feedback(&self) -> serde_json::Value {
         serde_json::json!({
+            "sex": format!("{:?}",self.appearance.sex()),
+            "appearance": self.appearance,
+            "stage": self.stage,
             "last_confirmed_ingestion_tick": self.feedback.last_ingestion_tick,
             "last_emitted_utterance_id": self.feedback.last_utterance_id,
             "last_care_tick": self.feedback.last_care_tick,
@@ -405,7 +383,7 @@ pub(super) fn spawn(world: &mut World, root: Entity, appearance: CreatureAppeara
     let previous_position = world.get::<Transform>(root).unwrap().translation;
     world.entity_mut(root).insert((
         HearthlingVisual::new(appearance, previous_position),
-        fur::CoatWetness::default(),
+        fur::CoatWetness::new(appearance),
     ));
     world
         .spawn((
@@ -444,6 +422,7 @@ impl HearthlingModel {
 
 pub(super) fn update_models(
     server: Option<Res<AssetServer>>,
+    spawner: Option<Res<bevy::scene::SceneSpawner>>,
     mut handles: Local<Option<[(Handle<Gltf>, Handle<Scene>); 4]>>,
     cameras: Query<
         (&Transform, &Projection),
@@ -453,6 +432,7 @@ pub(super) fn update_models(
     roots: Query<(&Transform, &HearthlingVisual), Without<HearthlingModel>>,
     mut models: Query<(
         &ChildOf,
+        Option<&SceneInstance>,
         &mut HearthlingModel,
         &mut SceneRoot,
         &mut Transform,
@@ -475,7 +455,7 @@ pub(super) fn update_models(
         terrain.as_ref().map(|terrain| terrain.0.surface().as_ref()),
     );
     let [mid, far] = stage_art().lod_switch_distance_m;
-    for (parent, mut model, mut scene, mut pose) in &mut models {
+    for (parent, instance, mut model, mut scene, mut pose) in &mut models {
         let Ok((root, visual)) = roots.get(parent.parent()) else {
             continue;
         };
@@ -520,7 +500,16 @@ pub(super) fn update_models(
         };
         pose.scale = Vec3::splat(stage_art().stages[stage].scale);
         if (model.model, model.elder) != (target, elder) {
-            if !server.is_loaded_with_dependencies(handles[target].0.id()) {
+            // Bevy queues the spawn before the scene assets are ready. A
+            // despawn of a pending instance cannot remove its future children.
+            // Finish the current request first, then switch directly to the
+            // latest requested age/LOD without leaving a second rig behind.
+            if !spawner
+                .as_ref()
+                .zip(instance)
+                .is_some_and(|(spawner, id)| spawner.instance_is_ready(**id))
+                || !server.is_loaded_with_dependencies(handles[target].0.id())
+            {
                 continue;
             }
             model.gltf = handles[target].0.clone();
@@ -643,7 +632,7 @@ fn outcome_rotation(
     let care = pulse(feedback.care_remaining, CARE_FEEDBACK_SECONDS);
     // A creature that knows the player carries it in its resting pose:
     // head forward and ears up when trusting, head back and ears flat
-    // when wary. Unknown means no history, so no offset — a stranger
+    // when wary. Unknown means no history, so no offset â€” a stranger
     // stands as it stands. The pose is continuous and quiet, about half
     // the care pulse, so it reads as carriage rather than a reaction. It
     // composes with the pulse below: a fresh nod on a trusting creature
@@ -698,9 +687,12 @@ pub(super) fn apply_head_direction(
             let sampled = match bone.part {
                 ExpressionBone::Head => head_rotation(transform.rotation, marker.head_yaw),
                 ExpressionBone::Ear(side) => {
+                    let spread = (gene(visual.appearance.ear_muzzle_trait) - 0.5) * 0.38
+                        - dimorphism(visual.appearance) * 0.044;
                     transform.rotation
                         * Quat::from_rotation_z(
-                            side * stage_art().stages[visual.stage].ear_roll_deg.to_radians(),
+                            side * (stage_art().stages[visual.stage].ear_roll_deg.to_radians()
+                                + spread),
                         )
                 }
                 _ => transform.rotation,
@@ -763,7 +755,12 @@ pub(super) fn scale(appearance: CreatureAppearanceGenome) -> Vec3 {
     let mass = f32::from(appearance.body_mass_trait)
         / f32::from(alife_world::CREATURE_APPEARANCE_GENE_BUCKETS - 1);
     // Norn Panda rest height is 1.000 m; scale adults into the cozy ~1.25..1.40 m world silhouette.
-    Vec3::new(1.18 + mass * 0.22, 1.24 + mass * 0.16, 1.18 + mass * 0.20)
+    let sex = dimorphism(appearance);
+    Vec3::new(
+        1.15 + mass * 0.22 + sex * 0.041,
+        1.22 + mass * 0.16 + sex * 0.018,
+        1.16 + mass * 0.19 + sex * 0.026,
+    )
 }
 
 pub(super) fn hand_scale(appearance: CreatureAppearanceGenome) -> Vec3 {
@@ -853,7 +850,13 @@ fn ready(
         nose: mesh_for_material(details::NOSE),
         corneas: mesh_for_material(details::CORNEA),
     };
-    let inherited_hands = hand_scale(visual.appearance);
+    let appearance = visual.appearance;
+    let inherited_hands = hand_scale(appearance);
+    let ear = gene(appearance.ear_muzzle_trait);
+    let tail = gene(appearance.tail_trait);
+    let mass = gene(appearance.body_mass_trait);
+    let sex = dimorphism(appearance);
+    let tuft = gene(appearance.accessory_trait);
     let mut mesh_count = 0;
     let mut fur_count = 0;
     for entity in children.iter_descendants(event.entity) {
@@ -871,13 +874,23 @@ fn ready(
                     bind_rotation: transform.rotation,
                 });
             }
-            let ear = f32::from(visual.appearance.ear_muzzle_trait) / 15.0;
-            let tail = f32::from(visual.appearance.tail_trait) / 15.0;
             let scale = match name.as_str() {
-                "Ear.L" | "Ear.R" => Some(Vec3::new(1.0, 0.85 + ear * 0.30, 1.0)),
-                "Head" => Some(Vec3::new(0.94 + ear * 0.12, 1.0, 1.0)),
-                "Tail.01" => Some(Vec3::splat(0.90 + tail * 0.20)),
-                "Spine" => Some(Vec3::ONE),
+                "Ear.L" | "Ear.R" => Some(Vec3::new(
+                    0.85 + 0.25 * tuft,
+                    0.90 + 0.17 * ear,
+                    0.80 + 0.43 * ear,
+                )),
+                "Head" => Some(Vec3::new(
+                    0.94 + 0.09 * mass + 0.029 * sex,
+                    1.01 - 0.034 * ear,
+                    1.00 + 0.04 * ear,
+                )),
+                "Tail.01" => Some(Vec3::new(
+                    0.86 + 0.30 * tail,
+                    0.86 + 0.30 * tail,
+                    0.86 + 0.32 * tail,
+                )),
+                "Spine" => Some(Vec3::new(0.97 + 0.054 * mass, 1.0, 1.0)),
                 "Palm.L" | "Palm.R" if inherited_hands != Vec3::ONE => Some(inherited_hands),
                 _ => None,
             };
@@ -933,15 +946,7 @@ fn ready(
                 .named_materials
                 .iter()
                 .find_map(|(name, material)| (material == &handle.0).then_some(name.as_ref()));
-            let mut base = elder_variant.unwrap_or_else(|| {
-                if visual.stage != "Elder"
-                    && name.is_some_and(|name| COAT_MATERIAL_NAMES.contains(&name))
-                {
-                    shared.coat(&handle.0, visual.appearance.palette_family, &mut materials)
-                } else {
-                    handle.0.clone()
-                }
-            });
+            let mut base = elder_variant.unwrap_or_else(|| handle.0.clone());
             if let Some(detail) = name.and_then(details::Detail::named) {
                 details::apply_detail_entity_flags(&mut commands, entity, detail);
                 if let Some(visibility) = detail.visibility() {
@@ -950,14 +955,16 @@ fn ready(
                 }
                 base = shared.details.material(detail, &base, &mut materials);
             }
-            let role = name.and_then(fur::role);
+            let cornea = name == Some(details::CORNEA);
+            let role = name.and_then(fur::role).or(cornea.then_some(false));
             if let (Some(hairs), Some(coats), Some(extended)) = (
                 role,
                 coats.as_deref_mut(),
                 coat_material_assets.as_deref_mut(),
             ) {
-                if let Some(material) = coats.coat(&base, hero, hairs, &materials, extended) {
-                    fur_count += 1;
+                if let Some(material) = coats.coat(&base, hero, hairs, cornea, &materials, extended)
+                {
+                    fur_count += usize::from(!cornea);
                     commands
                         .entity(entity)
                         .remove::<MeshMaterial3d<StandardMaterial>>()
@@ -1083,7 +1090,7 @@ pub(super) fn animate(
                 let utterance = emitted_utterance_id(&utterances, marker.organism_id, tick);
                 // The receipt is the authority: the nod/flinch fires only
                 // for a receipt this row actually carries. No receipt means
-                // no pulse — unknown stays unrendered, never a "nothing
+                // no pulse â€” unknown stays unrendered, never a "nothing
                 // felt" pose. A multi-kind receipt pulses once, for its
                 // display kind; the debug readout keeps the full set.
                 let care = frame.current.organism(marker.stable_id).and_then(|row| {
@@ -1154,7 +1161,8 @@ pub(super) fn animate(
         if visual.moved {
             visual.walk_seconds = advance_walk(
                 distance,
-                transform.scale.z.abs().max(f32::EPSILON),
+                (transform.scale.z.abs() * stage_art().stages[visual.stage].scale)
+                    .max(f32::EPSILON),
                 visual.walk_seconds,
             );
         }
@@ -1248,47 +1256,6 @@ pub(super) fn animate(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn all_gene_buckets_reuse_a_bounded_material_pool_without_changing_sources() {
-        let mut materials = Assets::<StandardMaterial>::default();
-        let original = StandardMaterial {
-            base_color: Color::linear_rgba(0.8, 0.6, 0.4, 0.9),
-            perceptual_roughness: 0.72,
-            ..default()
-        };
-        let sources = [
-            materials.add(original.clone()),
-            materials.add(original.clone()),
-        ];
-        let mut shared = SharedHearthlingAssets::default();
-        let mut handles = BTreeMap::new();
-        for _ in 0..64 {
-            for gene in 0..alife_world::CREATURE_APPEARANCE_GENE_BUCKETS {
-                for source in &sources {
-                    let handle = shared.coat(source, gene, &mut materials);
-                    let key = (source.id(), usize::from(gene) % COAT_TINTS.len());
-                    if let Some(previous) = handles.insert(key, handle.clone()) {
-                        assert_eq!(previous, handle);
-                    }
-                    if key.1 == 0 {
-                        assert_eq!(&handle, source);
-                    }
-                    let tinted = materials.get(&handle).unwrap();
-                    assert_eq!(tinted.perceptual_roughness, original.perceptual_roughness);
-                    assert_eq!(tinted.base_color.to_linear().alpha, 0.9);
-                }
-            }
-        }
-        assert_eq!(shared.coats.len(), 2 * (COAT_TINTS.len() - 1));
-        assert_eq!(materials.len(), 2 * COAT_TINTS.len());
-        for source in sources {
-            assert_eq!(
-                materials.get(&source).unwrap().base_color,
-                original.base_color
-            );
-        }
-    }
 
     #[test]
     fn shipping_clips_resample_hand_and_other_inherited_bone_scales() {

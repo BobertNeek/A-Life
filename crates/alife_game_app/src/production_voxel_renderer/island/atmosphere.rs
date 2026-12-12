@@ -88,11 +88,11 @@ fn lighting(climate: IslandClimate) -> Lighting {
             .mix(&Color::srgb(0.58, 0.73, 0.82), daylight)
             .mix(&Color::srgb(0.92, 0.65, 0.66), gold * 0.86),
         ambient: Color::srgb(0.31, 0.37, 1.0)
-            .mix(&Color::srgb(0.78, 0.86, 0.98), daylight)
+            .mix(&Color::srgb(0.83, 0.91, 1.0), daylight)
             .mix(&Color::srgb(0.88, 0.70, 0.86), gold),
-        fill: 285. + 350. * daylight.max(gold),
+        fill: 285. + 475. * daylight.max(gold),
         fog: Color::srgb(0.097, 0.136, 0.32)
-            .mix(&Color::srgb(0.49, 0.65, 0.81), daylight)
+            .mix(&Color::srgb(0.54, 0.70, 0.86), daylight)
             .mix(&Color::srgb(0.68, 0.52, 0.64), gold * 0.72),
         haze: 0.69 + gold * 0.09,
     };
@@ -363,7 +363,7 @@ pub(in crate::production_voxel_renderer) fn sync(world: &mut World) {
         let density = match climate.weather {
             IslandWeather::Rain => 0.0080,
             IslandWeather::Mist => 0.0140,
-            _ => 0.0041,
+            _ => 0.0049,
         };
         let altitude = (-focus.y.max(0.) / 95.).exp();
         let overhead = 1. / (1. + (camera_distance - 75.).max(0.) / 165.);
@@ -389,6 +389,7 @@ pub(in crate::production_voxel_renderer) fn sync(world: &mut World) {
     foliage::sync(
         world,
         focus,
+        &surface,
         climate.weather,
         smooth(-0.14, 0.22, orbit.sin()),
         lighting.position,

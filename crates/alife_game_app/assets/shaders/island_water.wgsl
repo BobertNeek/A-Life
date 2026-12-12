@@ -74,14 +74,26 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let reflected = reflect(-eye, normal);
     let fresnel = 0.027 + 0.89 * pow(1.0 - facing, mix(4.4, 3.1, river));
     let day = light.weather.x;
-    let deep = mix(vec3(0.005, 0.022, 0.057), vec3(0.012, 0.111, 0.158), day);
-    let shallow = mix(vec3(0.021, 0.061, 0.075), vec3(0.19, 0.33, 0.23), day);
-    let water = mix(shallow, deep, 1.0 - exp(-depth * select(0.50, 0.19, ocean)));
+    let deep = mix(vec3(0.003, 0.014, 0.044), vec3(0.007, 0.072, 0.119), day);
+    // Wavelength-dependent loss over the refracted path down to the bed.
+    let path = depth * inverseSqrt(0.44 + 0.56 * facing * facing);
+    let transmission = exp(-path * select(vec3(1.12,0.48,0.62), vec3(0.87,0.27,0.33),ocean));
+    let sand = mix(vec3(0.019,0.054,0.066),vec3(0.39,0.47,0.32),day);
+    let lagoon = mix(vec3(0.006,0.038,0.071),vec3(0.015,0.34,0.32),day);
+    let bottom = mix(sand,lagoon, smoothstep(0.08,1.9,path));
+    let caustic_uv = xy * 2.9 + ripples * 3.9;
+    let interference = sin(caustic_uv.x + sin(caustic_uv.y + t * 0.57))
+        + sin(caustic_uv.y * 1.37 + sin(caustic_uv.x - t * 0.73));
+    let caustic = (1.0 - smoothstep(0.0,0.21 + fwidth(interference),abs(interference)))
+        * (1.0 - smoothstep(0.14,0.85,fwidth(interference))) * ripple_range * day * (1.0-light.weather.z);
+    let water = mix(deep, bottom * (0.89 + 0.26 * broken_front + 0.44 * caustic), transmission);
     let halfway = normalize(eye + light.key_direction.xyz);
-    let glints = pow(max(dot(normal, halfway), 0.0), mix(130.0, 64.0, light.weather.z))
-        * (1.0 - light.weather.z * 0.88) * (0.52 + 0.58 * ripple_range);
-    let shore = (1.0 - smoothstep(0.13, 0.95 + 0.23 * broken_front, depth))
-        * smoothstep(0.40, 0.74, sky_noise(xy * 1.29 - vec2(0.23, current * 0.25) * t));
+    let glints = pow(max(dot(normal, halfway), 0.0), mix(390.0, 105.0, light.weather.z))
+        * (1.0 - light.weather.z * 0.88) * (0.67 + 3.8 * ripple_range);
+    let advance = sin(depth * 11.0 - t * 1.7 + broken_front * 3.4);
+    let wash = 1.0 - smoothstep(0.035, 0.62 + 0.18 * advance, depth);
+    let bubbles = sky_noise(xy * 4.13 + ripples + vec2(0.27,-0.14)*t);
+    let shore = wash * smoothstep(0.34, 0.72, bubbles + 0.32 * broken_front + 0.19 * advance);
     let plume = vec2(at.x * 1.41 + at.y * 0.88, at.z * 0.73 + at.y * 1.39 + t * 2.6);
     let flow_ribbons = vec2(plume.x * 2.8, plume.y * 0.41);
     let aeration = smoothstep(0.30, 0.70, sky_noise(flow_ribbons) * 0.67 + sky_noise(plume * 2.34) * 0.33);
@@ -93,7 +105,7 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     var color = mix(water, sky_gradient(light, reflected) + star_reflection, fresnel)
         + light.key_color.rgb * glints * select(1.0, 0.5, quality == 0u);
     color = mix(color, whitewater, foam * foam_scale);
-    let aerial = (1.0 - exp(-distance * (0.0021 + 0.002 * light.weather.w))) * 0.79;
+    let aerial = (1.0 - exp(-distance * (0.0014 + 0.003 * light.weather.w))) * 0.73;
     color = mix(color, light.horizon.rgb * 0.78, aerial);
     let clarity = mix(0.30, 0.96, 1.0 - exp(-depth * 0.94));
     let opacity = max(foam, mix(clarity, 0.97, fresnel));

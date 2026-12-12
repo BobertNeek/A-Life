@@ -15,8 +15,19 @@ const POSE_CONTACTS: [Vec3; 5] = [
 fn pose_transform(camera_rotation: Quat, contact: Vec3, extent: f32, state: usize) -> Transform {
     let carrying = state == 3;
     let scale = pointer_scale(extent, carrying);
-    // Right-hand asset: fingers +Y, dorsal surface -Z, thumb +X.
-    let rotation = camera_rotation * Quat::from_rotation_y(std::f32::consts::PI);
+    // Right-hand asset: fingers +Y, dorsal surface -Z, thumb +X. Only the
+    // camera heading follows the player. The palm stays over the ground
+    // even when looking straight down. Reach from the lower right.
+    let right = camera_rotation * Vec3::X;
+    let heading = (-right.z).atan2(right.x);
+    let dip: f32 = match state {
+        1 => 15.0,
+        2 | 3 => 22.0,
+        _ => 9.0,
+    };
+    let rotation = Quat::from_rotation_y(heading + 37_f32.to_radians())
+        * Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2 - dip.to_radians())
+        * Quat::from_rotation_y(std::f32::consts::PI);
     let lift = if matches!(state, 2 | 3) {
         0.0
     } else {
@@ -956,7 +967,9 @@ pub(super) fn animate(
     let Some((camera, projection)) = cameras.iter().next() else {
         return;
     };
-    let visible = !menu::captures_input(menu)
+    let visible = !(super::renderer_benchmark::enabled()
+        && std::env::var_os("ALIFE_GRAPHICS_CAPTURE_FAMILY").is_some())
+        && !menu::captures_input(menu)
         && !care_dock::captures_input(dock)
         && windows
             .single()
@@ -987,6 +1000,13 @@ pub(super) fn animate(
             }
             _ => 10.0,
         },
+        Projection::Perspective(p) => {
+            // Bound apparent size when the camera comes close to the target.
+            let depth = hand.position.map_or(5., |position| {
+                (position - camera.translation).dot(*camera.forward())
+            });
+            (2. * depth * (p.fov * 0.5).tan()).max(0.1)
+        }
         _ => 10.0,
     };
     for (mut transform, mut visibility) in &mut hands {
@@ -1148,6 +1168,27 @@ pub(super) fn cancel_for_menu(world: &mut World) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn palm_faces_ground_and_all_five_contacts_remain_anchored() {
+        let point = Vec3::new(4., 1., -2.);
+        for pitch in [0.0, -0.6, -1.55] {
+            let camera = Quat::from_rotation_y(1.2) * Quat::from_rotation_x(pitch);
+            for (state, anchor) in POSE_CONTACTS.into_iter().enumerate() {
+                let pose = pose_transform(camera, point, 20., state);
+                assert!((pose.rotation * Vec3::NEG_Z).y > 0.9);
+                let fingers = pose.rotation * Vec3::Y;
+                assert!(fingers.dot(camera * Vec3::X) < -0.5);
+                assert!((-0.4..0.0).contains(&fingers.y));
+                let lift = if matches!(state, 2 | 3) { 0. } else { 0.24 };
+                assert!(
+                    pose.transform_point(anchor)
+                        .distance(point + Vec3::Y * lift)
+                        < 1e-5
+                );
+            }
+        }
+    }
 
     #[cfg(not(feature = "qualia-village-review"))]
     #[test]

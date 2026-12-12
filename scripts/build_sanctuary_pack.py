@@ -276,6 +276,30 @@ class Model:
                     )
                 )
             rings.append(ring)
+        weathered = self.name in {
+            "lineage_shrine", "stepping_stones", "trail_cairn",
+            "mossy_boulder_a", "mossy_boulder_b",
+        }
+        if weathered:
+            # Two additional cut planes per corner. Keeping the original ring
+            # centres and seed also keeps stacked stones seated after rebaking.
+            rock = np.asarray(rings)
+            prev = np.roll(rock, 1, axis=1)
+            following = np.roll(rock, -1, axis=1)
+            rock = np.stack([
+                0.78 * rock + 0.22 * prev,
+                0.78 * rock + 0.22 * following,
+            ], axis=2).reshape(len(rings), 2 * sides, 3)
+            sides *= 2
+            rings = []
+            for low, high in zip(rock, rock[1:]):
+                rings.extend([low, 0.5 * (low + high)])
+            rings.append(rock[-1])
+            for j, ring in enumerate(rings[1:-1], 1):
+                offset = ring - center
+                erosion = 0.038 * np.sin(9 * ring[:, 0] + 6 * ring[:, 1] + 17 * ring[:, 2])
+                ring[:, :2] += offset[:, :2] * erosion[:, None]
+                ring[:, 2] += sz * 0.011 * np.cos(j + ring[:, 0] * 7)
         top = np.mean(rings[-1], axis=0) + [0, 0, 0.016 * sz]
         surface = mat
         if moss > 0.01 and mat in ("Basalt", "Granite"):
@@ -291,12 +315,18 @@ class Model:
         for j, ring in enumerate(rings):
             for k in range(sides + 1):
                 verts.append(ring[k % sides])
-                tex.append((shift + k / sides, 0.97 - j * 0.218))
+                tex.append((shift + k / sides, 0.97 - j * 0.872 / (len(rings) - 1)))
                 if j and k:
                     i = len(verts) - 1
                     o = i - sides - 1
                     faces.extend(((o - 1, o, i), (o - 1, i, i - 1)))
-        self.geom(surface, verts, faces, tex, tint)
+        if weathered:
+            # Cavity shade at the soil line and under the next slab.
+            shade = np.interp(np.linspace(0, 1, len(rings)), [0, 0.36, 0.8, 1], [0.41, 0.86, 1, 0.93])
+            wall_tint = np.repeat(shade, sides + 1)[:, None] * tint
+        else:
+            wall_tint = tint
+        self.geom(surface, verts, faces, tex, wall_tint)
         cap = [*rings[-1], top]
         self.geom(
             "Moss" if moss > 0.48 else mat,

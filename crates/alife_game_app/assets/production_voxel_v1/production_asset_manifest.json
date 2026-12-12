@@ -70,22 +70,22 @@
     {
       "asset_id": "approved-hearthling",
       "author": "A-Life approved Blender art",
-      "digest": "fnv1a64:f12feb5ee98ddd6c",
+      "digest": "fnv1a64:c79f68185fb7c126",
       "external": false,
       "final_art": false,
       "generated": true,
       "generator": {
-        "config_path": "scripts/build_hearthling_hero.py",
-        "date": "2026-12-08",
+        "config_path": "scripts/fit_hearthling.py",
+        "date": "2026-12-12",
         "seed": "hearthling",
-        "tool": "Hearthling sculpt and groom bake"
+        "tool": "Hearthling shared skinned mesh fit"
       },
       "license": "A-Life-Generated-Source",
       "license_ref": "README.md",
       "local_path": "crates/alife_game_app/assets/creatures/hearthling/hearthling.glb",
       "placeholder": false,
       "replacement_policy": "edit-blender-source-and-refresh-manifest",
-      "size_bytes": 3964224,
+      "size_bytes": 4204248,
       "source": "generated:hearthling-fur-sculpt",
       "usage_category": "creatures"
     },
@@ -1522,13 +1522,13 @@
     {
       "asset_id": "approved-sanctuary-stepping-stones",
       "author": "A-Life sanctuary art",
-      "digest": "fnv1a64:08019c4f3c935479",
+      "digest": "fnv1a64:f0cd9dbb22bd95be",
       "external": false,
       "final_art": false,
       "generated": true,
       "generator": {
         "config_path": "scripts/build_sanctuary_pack.py",
-        "date": "2026-12-08",
+        "date": "2026-12-12",
         "seed": "stepping_stones",
         "tool": "authored sanctuary mesh and painted botanical atlas"
       },
@@ -1537,20 +1537,20 @@
       "local_path": "crates/alife_game_app/assets/landscape/island-v2/sanctuary/stepping_stones.glb",
       "placeholder": false,
       "replacement_policy": "regenerate-from-authored-sanctuary-source",
-      "size_bytes": 26168,
+      "size_bytes": 66432,
       "source": "generated:sanctuary-mesh-and-imagegen-textures",
       "usage_category": "environment-dressing"
     },
     {
       "asset_id": "approved-sanctuary-lineage-shrine",
       "author": "A-Life sanctuary art",
-      "digest": "fnv1a64:e93b0d4f7e66b478",
+      "digest": "fnv1a64:b32f5a025c32f4de",
       "external": false,
       "final_art": false,
       "generated": true,
       "generator": {
         "config_path": "scripts/build_sanctuary_pack.py",
-        "date": "2026-12-08",
+        "date": "2026-12-12",
         "seed": "lineage_shrine",
         "tool": "authored sanctuary mesh and painted botanical atlas"
       },
@@ -1559,7 +1559,7 @@
       "local_path": "crates/alife_game_app/assets/landscape/island-v2/sanctuary/lineage_shrine.glb",
       "placeholder": false,
       "replacement_policy": "regenerate-from-authored-sanctuary-source",
-      "size_bytes": 51596,
+      "size_bytes": 137500,
       "source": "generated:sanctuary-mesh-and-imagegen-textures",
       "usage_category": "environment-dressing"
     },
@@ -1588,13 +1588,13 @@
     {
       "asset_id": "approved-sanctuary-trail-cairn",
       "author": "A-Life sanctuary art",
-      "digest": "fnv1a64:01083c8cbc70d3c7",
+      "digest": "fnv1a64:409d19e7bf7daaf1",
       "external": false,
       "final_art": false,
       "generated": true,
       "generator": {
         "config_path": "scripts/build_sanctuary_pack.py",
-        "date": "2026-12-08",
+        "date": "2026-12-12",
         "seed": "trail_cairn",
         "tool": "authored sanctuary mesh and painted botanical atlas"
       },
@@ -1603,20 +1603,20 @@
       "local_path": "crates/alife_game_app/assets/landscape/island-v2/sanctuary/trail_cairn.glb",
       "placeholder": false,
       "replacement_policy": "regenerate-from-authored-sanctuary-source",
-      "size_bytes": 21092,
+      "size_bytes": 61408,
       "source": "generated:sanctuary-mesh-and-imagegen-textures",
       "usage_category": "environment-dressing"
     },
     {
       "asset_id": "approved-sanctuary-mossy-boulder-a",
       "author": "A-Life sanctuary art",
-      "digest": "fnv1a64:4eb903f23d9b8ba3",
+      "digest": "fnv1a64:91bcb27abf5cf048",
       "external": false,
       "final_art": false,
       "generated": true,
       "generator": {
         "config_path": "scripts/build_sanctuary_pack.py",
-        "date": "2026-12-08",
+        "date": "2026-12-12",
         "seed": "mossy_boulder_a",
         "tool": "authored sanctuary mesh and painted botanical atlas"
       },
@@ -1625,20 +1625,20 @@
       "local_path": "crates/alife_game_app/assets/landscape/island-v2/sanctuary/mossy_boulder_a.glb",
       "placeholder": false,
       "replacement_policy": "regenerate-from-authored-sanctuary-source",
-      "size_bytes": 15168,
+      "size_bytes": 43708,
       "source": "generated:sanctuary-mesh-and-imagegen-textures",
       "usage_category": "environment-dressing"
     },
     {
       "asset_id": "approved-sanctuary-mossy-boulder-b",
       "author": "A-Life sanctuary art",
-      "digest": "fnv1a64:08aae3f1cf97cc62",
+      "digest": "fnv1a64:e8b53f30f5b6d6b9",
       "external": false,
       "final_art": false,
       "generated": true,
       "generator": {
         "config_path": "scripts/build_sanctuary_pack.py",
-        "date": "2026-12-08",
+        "date": "2026-12-12",
         "seed": "mossy_boulder_b",
         "tool": "authored sanctuary mesh and painted botanical atlas"
       },
@@ -1647,7 +1647,7 @@
       "local_path": "crates/alife_game_app/assets/landscape/island-v2/sanctuary/mossy_boulder_b.glb",
       "placeholder": false,
       "replacement_policy": "regenerate-from-authored-sanctuary-source",
-      "size_bytes": 14720,
+      "size_bytes": 38032,
       "source": "generated:sanctuary-mesh-and-imagegen-textures",
       "usage_category": "environment-dressing"
     },
@@ -3018,66 +3018,66 @@
     {
       "asset_id": "approved-hearthling-lod1",
       "author": "A-Life approved Blender art",
-      "digest": "fnv1a64:74634dbf0e72f70a",
+      "digest": "fnv1a64:261f200b0682168f",
       "external": false,
       "final_art": false,
       "generated": true,
       "generator": {
-        "config_path": "scripts/build_hearthling_hero.py",
-        "date": "2026-12-08",
+        "config_path": "scripts/fit_hearthling.py",
+        "date": "2026-12-12",
         "seed": "hearthling_lod1",
-        "tool": "Hearthling sculpt and groom bake"
+        "tool": "Hearthling shared skinned mesh fit"
       },
       "license": "A-Life-Generated-Source",
       "license_ref": "README.md",
       "local_path": "crates/alife_game_app/assets/creatures/hearthling/hearthling_lod1.glb",
       "placeholder": false,
       "replacement_policy": "regenerate-from-authored-creature-source",
-      "size_bytes": 487436,
+      "size_bytes": 511484,
       "source": "generated:hearthling-fur-sculpt",
       "usage_category": "creatures"
     },
     {
       "asset_id": "approved-hearthling-lod2",
       "author": "A-Life approved Blender art",
-      "digest": "fnv1a64:a757bfa93cd1695d",
+      "digest": "fnv1a64:205fcd0db468c89d",
       "external": false,
       "final_art": false,
       "generated": true,
       "generator": {
-        "config_path": "scripts/build_hearthling_hero.py",
-        "date": "2026-12-08",
+        "config_path": "scripts/fit_hearthling.py",
+        "date": "2026-12-12",
         "seed": "hearthling_lod2",
-        "tool": "Hearthling sculpt and groom bake"
+        "tool": "Hearthling shared skinned mesh fit"
       },
       "license": "A-Life-Generated-Source",
       "license_ref": "README.md",
       "local_path": "crates/alife_game_app/assets/creatures/hearthling/hearthling_lod2.glb",
       "placeholder": false,
       "replacement_policy": "regenerate-from-authored-creature-source",
-      "size_bytes": 393560,
+      "size_bytes": 404948,
       "source": "generated:hearthling-fur-sculpt",
       "usage_category": "creatures"
     },
     {
       "asset_id": "approved-hearthling-elder",
       "author": "A-Life approved Blender art",
-      "digest": "fnv1a64:0dc62cefa6ea4040",
+      "digest": "fnv1a64:0ef62aa5165fbeda",
       "external": false,
       "final_art": false,
       "generated": true,
       "generator": {
-        "config_path": "scripts/build_hearthling_hero.py",
-        "date": "2026-12-08",
+        "config_path": "scripts/fit_hearthling.py",
+        "date": "2026-12-12",
         "seed": "hearthling_elder",
-        "tool": "Hearthling sculpt and groom bake"
+        "tool": "Hearthling shared skinned mesh fit"
       },
       "license": "A-Life-Generated-Source",
       "license_ref": "README.md",
       "local_path": "crates/alife_game_app/assets/creatures/hearthling/hearthling_elder.glb",
       "placeholder": false,
       "replacement_policy": "regenerate-from-authored-creature-source",
-      "size_bytes": 3964236,
+      "size_bytes": 4204260,
       "source": "generated:hearthling-fur-sculpt",
       "usage_category": "creatures"
     },

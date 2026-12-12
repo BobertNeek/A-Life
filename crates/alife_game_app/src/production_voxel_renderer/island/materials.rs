@@ -113,6 +113,8 @@ impl Material for Water {
 
 #[derive(Resource)]
 pub(super) struct IslandMaterials {
+    pub(super) heights: Handle<Image>,
+    pub(super) bounds: Vec4,
     sky: Handle<Sky>,
     waters: [Handle<Water>; 3],
     light: Option<SkyLight>,
@@ -216,7 +218,7 @@ pub(super) fn spawn(
         terrain.width as f32 * terrain.spacing,
         terrain.depth as f32 * terrain.spacing,
     );
-    foliage::start(world, terrain, heights.clone(), bounds);
+    foliage::start(world, heights.clone(), bounds);
     let water_quality = world
         .get_resource::<super::super::settings_runtime::GraphicsQualityRuntime>()
         .map_or(2_u32, |g| match g.water_quality {
@@ -268,6 +270,8 @@ pub(super) fn spawn(
         .map(|(path, _)| server.load(format!("landscape/island-v2/{path}.glb")))
         .collect();
     world.insert_resource(IslandMaterials {
+        heights,
+        bounds,
         sky,
         waters,
         light: None,
@@ -291,6 +295,31 @@ fn terrain_heights(surface: &alife_world::TerrainSurface) -> Image {
             data.extend_from_slice(&[hi, lo, if dry { 255 } else { 0 }, 255]);
         }
     }
+    // The spare channel carries a soft footprint for static scenery. Bake once
+    // in the height grid so soil and grass agree even beyond shadow cascades.
+    for row in alife_world::island_dressing::island_dressing() {
+        let radius = match row.kind.as_str() {
+            "hearth_pavilion" => 5.5,
+            "ancient_mother_tree" => 8.0,
+            "hearth_oak" | "river_willow" | "autumn_maple" => 5.0,
+            "highland_pine" | "silver_birch" | "coastal_cypress" => 3.8,
+            "mossy_boulder_a" | "mossy_boulder_b" | "lineage_shrine" => 2.8,
+            "garden_bed_wood" | "woven_nest_bed" => 1.8,
+            name if name.ends_with("_tree") => 3.0,
+            _ => continue,
+        } * row.scale;
+        let x = (row.position[0] - surface.origin_x) / surface.spacing;
+        let z = (row.position[2] - surface.origin_z) / surface.spacing;
+        let r = radius / surface.spacing;
+        for j in (z - r).max(0.) as usize..=((z + r) as usize).min(surface.depth - 1) {
+            for i in (x - r).max(0.) as usize..=((x + r) as usize).min(surface.width - 1) {
+                let d2 = ((i as f32 - x).powi(2) + (j as f32 - z).powi(2)) / (r * r);
+                let open = 1.0 - (1.0 - d2).max(0.).powi(2);
+                let alpha = &mut data[(j * surface.width + i) * 4 + 3];
+                *alpha = (*alpha).min((255.0 * open) as u8);
+            }
+        }
+    }
     let mut image = Image::new(
         Extent3d {
             width: surface.width as u32,
@@ -300,10 +329,39 @@ fn terrain_heights(surface: &alife_world::TerrainSurface) -> Image {
         TextureDimension::D2,
         data,
         TextureFormat::Rgba8Unorm,
-        RenderAssetUsages::RENDER_WORLD,
+        RenderAssetUsages::default(),
     );
     image.sampler = ImageSampler::linear();
     image
+}
+
+// Reuse the water triangles projected during scene registration. A positive
+// altitude alone cannot distinguish dry grass from a high mountain lake.
+pub(super) fn mark_banks(
+    images: &mut Assets<Image>,
+    material: &IslandMaterials,
+    water: &super::water_surface::BakedWater,
+    surface: &alife_world::TerrainSurface,
+) {
+    let Some(data) = images
+        .get_mut(&material.heights)
+        .and_then(|image| image.data.as_mut())
+    else {
+        return;
+    };
+    for (cell, pixel) in data.chunks_exact_mut(4).enumerate() {
+        if pixel[2] == 0 {
+            continue;
+        }
+        let x = surface.origin_x + (cell % surface.width) as f32 * surface.spacing;
+        let z = surface.origin_z + (cell / surface.width) as f32 * surface.spacing;
+        let at = Vec2::new(x, z);
+        let level = water.height(at);
+        if level.is_finite() {
+            let ground = u16::from_be_bytes([pixel[0], pixel[1]]) as f32 / 128.0 - 128.0;
+            pixel[2] = (255.0 * super::atmosphere::smooth(-0.04, 0.48, ground - level)) as u8;
+        }
+    }
 }
 
 pub(super) fn sync(
@@ -441,8 +499,8 @@ pub(super) fn enable_hdr(entity: &mut EntityWorldMut) {
     entity.insert((
         Hdr,
         Bloom {
-            intensity: 0.17,
-            low_frequency_boost: 0.44,
+            intensity: 0.095,
+            low_frequency_boost: 0.31,
             prefilter: BloomPrefilter {
                 threshold: 1.25,
                 threshold_softness: 0.66,

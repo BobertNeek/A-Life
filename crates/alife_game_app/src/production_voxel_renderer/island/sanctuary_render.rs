@@ -66,6 +66,7 @@ pub(super) fn start(world: &mut World, terrain: &alife_world::WorldTerrain) {
     #[cfg(not(feature = "gpu-runtime"))]
     let dressed = false;
     if dressed {
+        foliage::distant_canopy(world);
         world.insert_resource(Dressing {
             active: BTreeMap::new(),
             models: BTreeMap::new(),
@@ -470,7 +471,7 @@ fn update_dressing(world: &mut World, focus: Vec3) {
             let limit = if small {
                 62.
             } else if tree {
-                245.
+                foliage::TREE_RANGE
             } else {
                 165.
             };

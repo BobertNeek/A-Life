@@ -16,6 +16,10 @@
 @group(#{MATERIAL_BIND_GROUP}) @binding(109) var contact_roughness_sampler: sampler;
 @group(#{MATERIAL_BIND_GROUP}) @binding(110) var<uniform> terrain_tuning: vec4<f32>;
 
+@group(#{MATERIAL_BIND_GROUP}) @binding(111) var ground: texture_2d<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(112) var ground_sampler: sampler;
+@group(#{MATERIAL_BIND_GROUP}) @binding(113) var<uniform> bounds: vec4<f32>;
+
 const TURN: mat2x2<f32> = mat2x2<f32>(
     vec2(0.798636, 0.601815), vec2(-0.601815, 0.798636),
 );
@@ -63,7 +67,18 @@ fn contact_pair(slot_a: vec2<f32>, slot_b: vec2<f32>, p: vec2<f32>,
 fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOutput {
     var surface = pbr_input_from_standard_material(in, front);
 #ifdef VERTEX_UVS_B
-    let geographic = textureSample(pigment, pigment_sampler, in.uv_b).rgb;
+    let land = textureSample(pigment, pigment_sampler, in.uv_b).rgb;
+    let world_pos = in.world_position.xyz;
+    let unshaded = textureSample(ground, ground_sampler, (world_pos.xz - bounds.xy)/bounds.zw).a;
+    let understory = (1.0 - unshaded) * terrain_tuning.x;
+    let leaf = smoothstep(0.0,0.09,land.g - land.r*0.86);
+    let soil = mix(land, vec3(0.096,0.057,0.026), 0.53 * understory * leaf);
+    // Slow shifts from deep grass to sun-dried clearings. Keep the
+    // geological tint visible through both, including far terrain LODs.
+    let grass_variation = sin(dot(world_pos.xz,vec2(0.18,0.24)) + land.r*8.0)
+        * sin(dot(world_pos.xz,vec2(-0.33,0.13)) + land.g*7.0);
+    let pasture = mix(vec3(0.18,0.29,0.24),vec3(0.61,0.57,0.29),0.42+0.41*grass_variation);
+    let geographic = soil * mix(vec3(1.0),pasture,leaf) * (1.0 - 0.45 * understory);
     let relief_normal = textureSample(relief, relief_sampler, in.uv_b).rgb * 2.0 - 1.0;
     let n = normalize(surface.world_normal);
     let east = normalize(vec3(1.0, 0.0, 0.0) - n * n.x + vec3(0.0, 0.0, 0.001));
@@ -72,7 +87,6 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
     surface.material.base_color = vec4(geographic, 1.0);
     surface.N = broad_normal;
 
-    let world_pos = in.world_position.xyz;
     let p = world_pos.xz / 4.7;
     let dx = dpdx(p);
     let dy = dpdy(p);
@@ -87,11 +101,12 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
     let foot_xz = 4.7 * max(length(dx), length(dy));
     let foot_wall = 4.7 * max(length(dx_wall), length(dy_wall));
     let footprint = mix(foot_xz, foot_wall, cliff);
-    let strength = 1.0 - smoothstep(0.025, 0.24, footprint);
+    let strength = 1.0 - smoothstep(0.016, 0.145, footprint);
     let greenery = max(geographic.g - geographic.r, 0.0);
     let rock = smoothstep(0.10, 0.30, 1.0 - n.y - greenery * 0.6);
     let broad_roughness = mix(0.84, 0.68, rock);
-    let weather_roughness = surface.material.perceptual_roughness;
+    let tide = (1.0 - smoothstep(0.11, 1.1, world_pos.y)) * (1.0 - rock);
+    let weather_roughness = mix(surface.material.perceptual_roughness, 0.38, tide);
     surface.material.perceptual_roughness = weather_roughness * broad_roughness;
     // Subtle world-space geological rock strata on steep cliffs so vertical faces
     // stay crisp and banded even beyond close-detail fade range.
@@ -116,14 +131,18 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
                 contact_pair(vec2(0.0, 0.0), vec2(2.0, 0.0), p, dx, dy, weight),
                 contact_pair(vec2(3.0, 1.0), vec2(0.0, 2.0), p_rock, dx_rock, dy_rock, weight), rock);
         }
-        surface.material.base_color = vec4(geographic * strata * mix(1.0, detail.contrast, strength * 0.64), 1.0);
+        let root_litter = smoothstep(0.72,1.23,detail.contrast);
+        let detail_color = mix(vec3(1.0),mix(vec3(0.72,0.69,0.52),vec3(1.08,1.07,0.94),root_litter),leaf*strength);
+        surface.material.base_color = vec4(geographic * strata * detail_color * mix(1.0, detail.contrast, strength * 0.93), 1.0);
         surface.material.perceptual_roughness = weather_roughness * mix(broad_roughness, detail.orm.g, strength);
         surface.diffuse_occlusion *= mix(1.0, detail.orm.r, strength * 0.65 * ao);
-        surface.N = normalize(broad_normal + strength * 0.48
+        surface.N = normalize(broad_normal + strength * 0.68
             * (east * detail.slope.x + south * detail.slope.y));
     } else if cliff * rock > 0.0 {
         surface.material.base_color = vec4(geographic * strata, 1.0);
     }
+    surface.material.base_color = vec4(surface.material.base_color.rgb * (1.0 - 0.33 * tide), 1.0);
+    surface.diffuse_occlusion *= (1.0 - 0.37 * understory);
     surface.diffuse_occlusion *= mix(1.0, mix(0.86, 1.0, clamp(n.y, 0.0, 1.0)), ao * 0.65);
 #endif
     var out: FragmentOutput;

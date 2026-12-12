@@ -20,7 +20,7 @@ pub(super) struct HearthlingFurExtension {
     #[sampler(103)]
     ear_thinness: Handle<Image>,
     #[uniform(104)]
-    // x: hero detail, y: the alpha-cutout guard-hair slot
+    // x: hero detail, y: alpha-cutout guard hair, z: clear cornea
     coat: Vec4,
 }
 
@@ -34,7 +34,7 @@ impl MaterialExtension for HearthlingFurExtension {
 pub(super) struct CoatAssets {
     flow: Handle<Image>,
     ear_thinness: Handle<Image>,
-    materials: BTreeMap<(bevy::asset::AssetId<StandardMaterial>, bool, bool), Handle<Coat>>,
+    materials: BTreeMap<(bevy::asset::AssetId<StandardMaterial>, bool, bool, bool), Handle<Coat>>,
     pending_mips: BTreeMap<bevy::asset::AssetId<Image>, Handle<Image>>,
     filtered: BTreeSet<bevy::asset::AssetId<Image>>,
 }
@@ -95,10 +95,11 @@ impl CoatAssets {
         base: &Handle<StandardMaterial>,
         hero: bool,
         guard_hairs: bool,
+        cornea: bool,
         standard: &Assets<StandardMaterial>,
         materials: &mut Assets<Coat>,
     ) -> Option<Handle<Coat>> {
-        let key = (base.id(), hero, guard_hairs);
+        let key = (base.id(), hero, guard_hairs, cornea);
         if let Some(handle) = self.materials.get(&key) {
             return Some(handle.clone());
         }
@@ -139,7 +140,12 @@ impl CoatAssets {
             extension: HearthlingFurExtension {
                 flow: self.flow.clone(),
                 ear_thinness: self.ear_thinness.clone(),
-                coat: Vec4::new(f32::from(hero), f32::from(guard_hairs), 0., 0.),
+                coat: Vec4::new(
+                    f32::from(hero),
+                    f32::from(guard_hairs),
+                    f32::from(cornea),
+                    0.,
+                ),
             },
         });
         self.materials.insert(key, handle.clone());
@@ -149,14 +155,38 @@ impl CoatAssets {
 
 #[derive(Component, Default)]
 pub(super) struct CoatWetness {
+    pigments: u32,
     displayed: f32,
     last_authority: Option<(alife_core::Tick, f32)>,
     wading: bool,
 }
 
 impl CoatWetness {
+    pub(super) fn new(appearance: CreatureAppearanceGenome) -> Self {
+        let mut pigments = 0;
+        for (index, axis) in [
+            appearance.palette_family,
+            appearance.fur_pattern,
+            appearance.marking_density,
+            appearance.accessory_trait,
+            appearance.tail_trait,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            pigments |= u32::from(axis.min(15)) << (8 + 4 * index);
+        }
+        if matches!(appearance.sex(), alife_world::AppearanceSex::Male) {
+            pigments |= 1 << 28;
+        }
+        Self {
+            pigments,
+            ..default()
+        }
+    }
+
     pub(super) fn tag(&self) -> MeshTag {
-        MeshTag((self.displayed * 255.).round() as u32)
+        MeshTag(self.pigments | (self.displayed * 255.).round() as u32)
     }
 
     fn sample(
@@ -256,6 +286,22 @@ pub(super) fn guard_hair_lighting(commands: &mut Commands, entity: Entity) {
 mod tests {
     use super::*;
     use alife_core::Tick;
+
+    #[test]
+    fn pigment_variation_is_per_instance_and_survives_wetting() {
+        let mut appearance = CreatureAppearanceGenome::default();
+        let mut unique = BTreeSet::new();
+        for gene in 0..16 {
+            appearance.palette_family = gene;
+            let mut coat = CoatWetness::new(appearance);
+            let pigment = coat.tag().0 >> 8;
+            assert!(unique.insert(pigment));
+            assert_eq!(coat.tag().0 & 255, 0);
+            coat.sample(Tick::ZERO, 0., true, 0.1, 1.);
+            assert_eq!(coat.tag().0 >> 8, pigment);
+            assert_ne!(coat.tag().0 & 255, 0);
+        }
+    }
 
     #[test]
     fn rainy_coat_drips_while_sheltered_coat_keeps_drying() {
