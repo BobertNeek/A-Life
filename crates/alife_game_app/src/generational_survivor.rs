@@ -103,6 +103,7 @@ impl Default for GraduationThresholds {
 pub struct GenerationalSurvivorConfig {
     pub checkpoint_path: PathBuf,
     pub adult_founders: bool,
+    pub natural_supplies: bool,
     pub founders: u16,
     pub ticks: u64,
     pub seed: u64,
@@ -116,6 +117,7 @@ impl GenerationalSurvivorConfig {
         Self {
             checkpoint_path,
             adult_founders: false,
+            natural_supplies: false,
             founders: 4,
             ticks: 6_000,
             seed: 2_026_120_901,
@@ -259,6 +261,31 @@ pub struct GraduationCriterionResult {
     pub description: String,
 }
 
+/// Per-animal evidence. A meal, sleep and another meal must belong to the same life.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct IndividualSurvival {
+    pub generation: u32,
+    pub meals: u64,
+    pub first_meal_tick: Option<u64>,
+    pub last_meal_tick: Option<u64>,
+    pub slept_after_meal: bool,
+    pub ate_after_sleep: bool,
+    pub premature_reproductive_drive: bool,
+    pub matured: bool,
+    pub alive: bool,
+}
+
+impl IndividualSurvival {
+    fn observe_meals(&mut self, tick: u64, meals: u64) {
+        if meals > 0 {
+            self.first_meal_tick.get_or_insert(tick);
+            self.last_meal_tick = Some(tick);
+            self.meals += meals;
+            self.ate_after_sleep |= self.slept_after_meal;
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GenerationalSurvivorReport {
     pub schema: String,
@@ -274,6 +301,10 @@ pub struct GenerationalSurvivorReport {
     pub founders_requested: u16,
     #[serde(default)]
     pub adult_founders: bool,
+    #[serde(default)]
+    pub natural_supplies: bool,
+    #[serde(default)]
+    pub individuals: BTreeMap<u64, IndividualSurvival>,
     pub ticks_requested: u64,
     pub ticks_executed: u64,
     pub extinct_at_tick: Option<u64>,
@@ -325,6 +356,7 @@ struct OrganismTelemetry {
 }
 
 struct CohortTracker {
+    individuals: BTreeMap<u64, IndividualSurvival>,
     supplies: Option<IslandSupplies>,
     placed_supplies: BTreeMap<(u64, bool), alife_core::WorldEntityId>,
     initial_edible_foods: usize,
@@ -437,6 +469,7 @@ fn median_sorted(values: &mut [f64]) -> f64 {
 impl CohortTracker {
     fn new(world: &HeadlessWorld) -> Self {
         let mut tracker = Self {
+            individuals: BTreeMap::new(),
             supplies: world
                 .island_dressing_state()
                 .map(|_| IslandSupplies::default()),
@@ -487,6 +520,7 @@ impl CohortTracker {
     fn provision_island(
         &mut self,
         world: &mut HeadlessWorld,
+        natural_supplies: bool,
     ) -> Result<(), alife_core::ScaffoldContractError> {
         let Some(supplies) = self.supplies.as_mut() else {
             return Ok(());
@@ -532,6 +566,8 @@ impl CohortTracker {
                 let supplied = if let Some(item) = available {
                     reserved.insert(item.id.raw());
                     true
+                } else if natural_supplies {
+                    false
                 } else {
                     // Pick a reachable spot outside immediate pickup range. The animal still has to act.
                     let spot = (0..8).find_map(|i| {
@@ -605,6 +641,9 @@ impl CohortTracker {
                 .map(|v| v.hydration);
             let matured = reached_maturity(record, world.tick());
             let puberty = bio.development.puberty_reached;
+            let life = self.individuals.entry(raw).or_default();
+            life.premature_reproductive_drive |=
+                !puberty && bio.homeostasis.drives.reproductive_drive != 0.0;
 
             if let Some(entry) = self.organisms.get_mut(&raw) {
                 if entry.death_tick.is_some() {
@@ -715,6 +754,10 @@ impl CohortTracker {
                 meals = 1;
             }
             self.meals_eaten = self.meals_eaten.saturating_add(meals);
+            self.individuals
+                .entry(summary.organism_id.raw())
+                .or_default()
+                .observe_meals(world.tick().raw(), meals);
             if let Some(founder) = self
                 .supplies
                 .as_mut()
@@ -754,6 +797,12 @@ impl CohortTracker {
             let sleeping =
                 record.sleep_phase() != SleepPhase::Awake || record.biochemistry().body.sleeping;
             if sleeping {
+                let life = self
+                    .individuals
+                    .entry(record.organism_id().raw())
+                    .or_default();
+                life.slept_after_meal |=
+                    life.last_meal_tick.is_some_and(|t| t < world.tick().raw());
                 self.sleep_ticks = self.sleep_ticks.saturating_add(1);
                 self.rest_ticks = self.rest_ticks.saturating_add(1);
             } else if let Some(summary) = summary_by_org.get(&record.organism_id().raw()) {
@@ -1059,6 +1108,13 @@ impl CohortTracker {
             },
         };
 
+        let mut individuals = self.individuals.clone();
+        for (id, org) in &self.organisms {
+            let life = individuals.entry(*id).or_default();
+            life.generation = org.generation;
+            life.matured = org.matured_adult;
+            life.alive = org.death_tick.is_none();
+        }
         GenerationalSurvivorReport {
             schema: GENERATIONAL_SURVIVOR_SCHEMA.to_string(),
             schema_version: GENERATIONAL_SURVIVOR_SCHEMA_VERSION,
@@ -1072,6 +1128,8 @@ impl CohortTracker {
             seed: config.seed,
             founders_requested: config.founders,
             adult_founders: config.adult_founders,
+            natural_supplies: config.natural_supplies,
+            individuals,
             ticks_requested: config.ticks,
             ticks_executed,
             extinct_at_tick: self.extinct_at_tick,
@@ -1341,7 +1399,7 @@ fn run_gpu_cohort(
     let mut ticks_executed = 0u64;
 
     for _ in 0..config.ticks {
-        tracker.provision_island(runtime.world_mut())?;
+        tracker.provision_island(runtime.world_mut(), config.natural_supplies)?;
         // Publishing a checkpoint can pause a tick. Count supplies and hunger only once.
         let deadline = Instant::now() + Duration::from_secs(60);
         let outcome = loop {
@@ -1606,7 +1664,7 @@ fn run_cpu_cohort(
     let mut sampling_counter = 0u32;
 
     for _ in 0..config.ticks {
-        tracker.provision_island(&mut game.world)?;
+        tracker.provision_island(&mut game.world, config.natural_supplies)?;
         let alive_ids: Vec<OrganismId> = game
             .world
             .organism_registry()
@@ -2092,7 +2150,12 @@ mod tests {
                 .unwrap();
         }
         let mut tracker = CohortTracker::new(&game.world);
-        tracker.provision_island(&mut game.world).unwrap();
+        let count = game.world.object_count();
+        tracker.provision_island(&mut game.world, true).unwrap();
+        assert_eq!(game.world.object_count(), count);
+        assert!(tracker.placed_supplies.is_empty());
+        let mut tracker = CohortTracker::new(&game.world);
+        tracker.provision_island(&mut game.world, false).unwrap();
         let initial = tracker.supplies.clone().unwrap();
         assert!(initial.food_replenishments > 0 && initial.toy_replenishments > 0);
         for ((_, food), item) in &tracker.placed_supplies {
@@ -2101,7 +2164,7 @@ mod tests {
             }
             game.world.editor_remove_object(*item).unwrap();
         }
-        tracker.provision_island(&mut game.world).unwrap();
+        tracker.provision_island(&mut game.world, false).unwrap();
         tracker.observe_tick(&game.world, &[]);
         let after = tracker.supplies.unwrap();
         assert!(after.food_replenishments > initial.food_replenishments);
