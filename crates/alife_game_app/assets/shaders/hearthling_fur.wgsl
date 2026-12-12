@@ -254,10 +254,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
 // The same tag and rest-space coordinates travel with the skin and cards at
 // all distances. Keep the original albedo's fine fibres and ivory muzzle.
 fn coat_pigment(traits: u32, value: f32, zones: vec2<f32>) -> vec3<f32> {
-    // The inherited hue is a weighted mean. Follow the spectrum from
-    // amber through red and violet to blue and green as it increases.
-    let spectrum = array<u32,16>(11u,10u,4u,12u,0u,8u,14u,3u,7u,2u,9u,13u,1u,6u,5u,15u);
-    let family = 2u * spectrum[(traits >> 8u) & 15u];
+    let family = 2u * ((traits >> 8u) & 15u);
     let primary = families[family].rgb;
     let highlight = families[family + 1u].rgb;
     let shade = f32((traits >> 12u) & 15u) / 15.0;

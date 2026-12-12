@@ -62,6 +62,11 @@ struct CameraTrack {
     start: Option<f64>,
 }
 
+/// Normalized viewport location for an unattended hover shot. This supplies
+/// only a pick ray. It never changes OS focus, cursor position or buttons.
+#[derive(Resource)]
+pub(super) struct ReviewPointer(pub(super) Vec2);
+
 fn review_flight(
     time: Res<Time<bevy::time::Real>>,
     island: Option<Res<island::IslandAssets>>,
@@ -104,6 +109,18 @@ fn review_flight(
 
 pub(super) fn install(app: &mut App) {
     if super::renderer_benchmark::enabled() {
+        if std::env::var_os("ALIFE_GRAPHICS_CAPTURE_DIR").is_some() {
+            if let Ok(raw) = std::env::var("ALIFE_GRAPHICS_CAPTURE_POINTER") {
+                match serde_json::from_str::<[f32; 2]>(&raw) {
+                    Ok([x, y]) if (0.0..1.0).contains(&x) && (0.0..1.0).contains(&y) => {
+                        app.insert_resource(ReviewPointer(Vec2::new(x, y)));
+                    }
+                    _ => eprintln!(
+                        "Invalid ALIFE_GRAPHICS_CAPTURE_POINTER, expected normalized [x,y]"
+                    ),
+                }
+            }
+        }
         if let Ok(value) = std::env::var("ALIFE_GRAPHICS_CAMERA_TRACK") {
             match serde_json::from_str::<Vec<[f32; 8]>>(&value) {
                 Ok(keys)

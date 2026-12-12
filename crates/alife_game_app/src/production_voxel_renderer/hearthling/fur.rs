@@ -11,25 +11,26 @@ use bevy::{
 
 pub(super) type Coat = ExtendedMaterial<StandardMaterial, HearthlingFurExtension>;
 
-// Pelt and guard-hair highlight pairs in sRGB. Keep the two colours close
-// enough in hue to blend through the locks and the length of the tail.
+// The inherited hue is a weighted mean. Keep these sRGB pelt and guard-hair
+// pairs ordered from amber through red and violet to blue and green.
+// Within a pair the hues blend through the locks and the length of the tail.
 // Convert once per shared material, never per animal or frame.
 const COAT_FAMILIES: [[[u8; 3]; 2]; 16] = [
-    [[183, 48, 38], [255, 149, 72]],   // Rowan
-    [[34, 137, 156], [116, 233, 204]], // Lagoon
-    [[89, 74, 157], [191, 176, 255]],  // Iris
-    [[169, 57, 113], [255, 146, 145]], // Wild rose
-    [[214, 85, 28], [255, 190, 82]],   // Fox
-    [[51, 128, 90], [177, 214, 115]],  // Fern
-    [[26, 115, 115], [121, 222, 173]], // Jade
-    [[125, 70, 155], [248, 153, 208]], // Orchid
-    [[191, 60, 76], [255, 167, 122]],  // Coral
-    [[55, 88, 166], [97, 209, 237]],   // Kingfisher
-    [[190, 106, 44], [254, 205, 129]], // Honey
     [[211, 146, 41], [255, 221, 138]], // Amber
+    [[190, 106, 44], [254, 205, 129]], // Honey
+    [[214, 85, 28], [255, 190, 82]],   // Fox
     [[153, 65, 35], [247, 139, 67]],   // Copper
-    [[67, 122, 178], [164, 221, 255]], // Glacier
+    [[183, 48, 38], [255, 149, 72]],   // Rowan
+    [[191, 60, 76], [255, 167, 122]],  // Coral
     [[138, 43, 85], [251, 120, 147]],  // Mulberry
+    [[169, 57, 113], [255, 146, 145]], // Wild rose
+    [[125, 70, 155], [248, 153, 208]], // Orchid
+    [[89, 74, 157], [191, 176, 255]],  // Iris
+    [[55, 88, 166], [97, 209, 237]],   // Kingfisher
+    [[67, 122, 178], [164, 221, 255]], // Glacier
+    [[34, 137, 156], [116, 233, 204]], // Lagoon
+    [[26, 115, 115], [121, 222, 173]], // Jade
+    [[51, 128, 90], [177, 214, 115]],  // Fern
     [[112, 140, 60], [246, 218, 98]],  // Meadow
 ];
 

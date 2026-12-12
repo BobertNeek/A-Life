@@ -1041,6 +1041,7 @@ type HandTransformFilter = (With<GodHand>, Without<Fvr03ProductionVoxelCamera>);
 )]
 pub(super) fn animate(
     time: Res<Time<bevy::time::Real>>,
+    review: Option<Res<graphics_capture::ReviewPointer>>,
     menu: Option<Res<menu::MenuState>>,
     dock: Option<Res<care_dock::State>>,
     hand: Res<HandInteraction>,
@@ -1057,9 +1058,10 @@ pub(super) fn animate(
         && std::env::var_os("ALIFE_GRAPHICS_CAPTURE_FAMILY").is_some())
         && !menu::captures_input(menu)
         && !care_dock::captures_input(dock)
-        && windows
-            .single()
-            .is_ok_and(|(w, _)| w.focused && w.cursor_position().is_some())
+        && (review.is_some()
+            || windows
+                .single()
+                .is_ok_and(|(w, _)| w.focused && w.cursor_position().is_some()))
         && hand.position.is_some();
     let state = if hand.held.is_some() {
         3

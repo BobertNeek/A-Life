@@ -35,8 +35,8 @@ use bevy::{
         Entity, EulerRot, GlobalTransform, Handle, Image, KeyCode, Local, Mesh, Mesh3d,
         MeshMaterial3d, MessageReader, MessageWriter, MouseButton, Name, Node, ParamSet,
         PositionType, Projection, Quat, Res, ResMut, Resource, StandardMaterial, Text, TextColor,
-        TextFont, Time, Torus, Transform, Update, Val, Vec3, Visibility, Window, With, Without,
-        World,
+        TextFont, Time, Torus, Transform, Update, Val, Vec2, Vec3, Visibility, Window, With,
+        Without, World,
     },
     render::{
         render_resource::PrimitiveTopology,
@@ -5163,6 +5163,7 @@ fn v0_need_bar(value: f32) -> String {
 )]
 fn handle_fvr03_mouse_selection(
     mouse: Res<ButtonInput<MouseButton>>,
+    review: Option<Res<graphics_capture::ReviewPointer>>,
     windows: bevy::prelude::Query<&Window, With<PrimaryWindow>>,
     cameras: bevy::prelude::Query<(&Camera, &GlobalTransform), With<Fvr03ProductionVoxelCamera>>,
     scene: Res<Fvr03ProductionVoxelSceneResource>,
@@ -5197,8 +5198,13 @@ fn handle_fvr03_mouse_selection(
         };
         #[cfg(not(feature = "gpu-runtime"))]
         let chime = || None;
+        let cursor = match &review {
+            Some(pointer) => pointer.0 * window.size(),
+            None if window.focused => window.cursor_position()?,
+            None => return None,
+        };
         sample_fvr03_world_pointer(
-            window,
+            cursor,
             camera,
             camera_transform,
             Some(&*scene),
@@ -5212,7 +5218,7 @@ fn handle_fvr03_mouse_selection(
         &mut hand,
         &mut selection,
         sample,
-        mouse.just_pressed(MouseButton::Left),
+        review.is_none() && mouse.just_pressed(MouseButton::Left),
     );
 }
 
@@ -5221,7 +5227,7 @@ fn handle_fvr03_mouse_selection(
 /// grid scene remains the fallback when either is absent.
 #[allow(clippy::too_many_arguments)]
 fn sample_fvr03_world_pointer(
-    window: &Window,
+    cursor: Vec2,
     camera: &Camera,
     camera_transform: &GlobalTransform,
     scene: Option<&Fvr03ProductionVoxelSceneResource>,
@@ -5230,12 +5236,7 @@ fn sample_fvr03_world_pointer(
     surface: &creature_grounding::RenderedTerrainSurface,
     chime: impl FnOnce() -> Option<WorldEntityId>,
 ) -> Option<(Vec3, StableVoxelObjectRef)> {
-    if !window.focused {
-        return None;
-    }
-    let ray = camera
-        .viewport_to_world(camera_transform, window.cursor_position()?)
-        .ok()?;
+    let ray = camera.viewport_to_world(camera_transform, cursor).ok()?;
     let position = if let Some(terrain) = terrain {
         let hit = terrain.surface().ray_hit(
             Vec3f::new(ray.origin.x, ray.origin.y, ray.origin.z),
