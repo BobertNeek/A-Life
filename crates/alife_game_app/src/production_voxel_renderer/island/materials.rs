@@ -91,6 +91,9 @@ pub(super) struct Water {
     has_detail: u32,
     #[uniform(10)]
     quality: u32,
+    #[texture(11)]
+    #[sampler(12)]
+    waves: Handle<Image>,
 }
 
 impl Material for Water {
@@ -232,6 +235,7 @@ pub(super) fn spawn(
             crate::player_settings::QualityLevel::High => 2,
             crate::player_settings::QualityLevel::Ultra => 3,
         });
+    let waves = world.resource_mut::<Assets<Image>>().add(waves::texture());
     let mut water_assets = world.resource_mut::<Assets<Water>>();
     let waters = std::array::from_fn(|kind| {
         water_assets.add(Water {
@@ -243,6 +247,7 @@ pub(super) fn spawn(
             detail: None,
             has_detail: 0,
             quality: water_quality,
+            waves: waves.clone(),
         })
     });
     let sky = world

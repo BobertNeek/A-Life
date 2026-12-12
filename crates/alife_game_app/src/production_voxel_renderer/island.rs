@@ -10,6 +10,7 @@ pub(super) mod sanctuary_render;
 mod shoreline;
 mod terrain_layers;
 pub(super) mod water_surface;
+mod waves;
 use super::*;
 use bevy::{
     gltf::{Gltf, GltfMesh},

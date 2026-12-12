@@ -87,7 +87,7 @@ impl BakedWater {
             .count()
     }
 
-    pub(super) fn height(&self, at: Vec2) -> f32 {
+    pub(in crate::production_voxel_renderer) fn height(&self, at: Vec2) -> f32 {
         let uv = (at - self.min) / self.span;
         if uv.cmpge(Vec2::ZERO).all() && uv.cmplt(Vec2::ONE).all() {
             let p = (uv * SIZE as f32).as_uvec2();

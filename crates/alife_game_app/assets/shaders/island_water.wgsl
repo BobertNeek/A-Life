@@ -1,6 +1,7 @@
 #import bevy_pbr::{
     forward_io::VertexOutput,
-    mesh_view_bindings::{globals, view, lights},
+    mesh_view_bindings::{globals, view, lights, fog},
+    fog::exponential_fog,
     mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT,
     shadows::fetch_directional_shadow,
 }
@@ -17,6 +18,12 @@
 @group(#{MATERIAL_BIND_GROUP}) @binding(8) var detail_sampler: sampler;
 @group(#{MATERIAL_BIND_GROUP}) @binding(9) var<uniform> has_detail: u32;
 @group(#{MATERIAL_BIND_GROUP}) @binding(10) var<uniform> quality: u32;
+@group(#{MATERIAL_BIND_GROUP}) @binding(11) var waves: texture_2d<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(12) var wave_sampler: sampler;
+
+const CROSS_WIND: mat2x2<f32> = mat2x2<f32>(
+    vec2(0.8,0.6), vec2(-0.6,0.8),
+);
 
 // Test the reflected ray against the same height field as the grass and
 // shore. A soft horizon avoids stepping as the camera crosses a narrow bank.
@@ -25,7 +32,30 @@ fn bank_hit(at: vec3<f32>, ray: vec3<f32>, travel: f32) -> f32 {
     let bank_uv = (p.xz - bounds.xy) / bounds.zw;
     let bed = textureSampleLevel(heights, heights_sampler, bank_uv, 0.0);
     let y = dot(bed.rg * 255.0, vec2(256.0, 1.0)) / 128.0 - 128.0;
-    return smoothstep(-0.10 * travel, 0.06 * travel, y - p.y);
+    // A marks the canopy footprint baked into the terrain. Include a soft
+    // silhouette above the bank without forcing a second scene render.
+    let canopy = (1.0 - bed.a) * 5.5;
+    return smoothstep(-0.078 * travel, 0.046 * travel, y + canopy - p.y);
+}
+
+// Match the sanctuary deck profile used by the walkable surface. A single
+// correction to a flat ray intersection is enough for the shallow arch.
+fn timber_hit(at: vec3<f32>, ray: vec3<f32>, center: vec2<f32>) -> f32 {
+    let start = at.xz - center;
+    if max(abs(start.x),abs(start.y)) > 28.0 || ray.y < 0.06 {
+        return 0.0;
+    }
+    let left = textureSampleLevel(heights,heights_sampler,(center - vec2(11.0,0.0) - bounds.xy)/bounds.zw,0.0).rg;
+    let right = textureSampleLevel(heights,heights_sampler,(center + vec2(11.0,0.0) - bounds.xy)/bounds.zw,0.0).rg;
+    let decode = vec2(256.0,1.0) * (255.0 / 128.0);
+    let west = dot(left,decode) - 128.0;
+    let east = dot(right,decode) - 128.0;
+    let travel = (0.5*(west+east) + 0.51 - at.y)/ray.y;
+    let along = clamp((start.x + travel*ray.x + 11.0) / 22.0,0.0,1.0);
+    let underside = mix(west,east,along) - 0.18 + 2.78*along*(1.0-along);
+    let hit = abs(start + ray.xz * ((underside - at.y) / ray.y));
+    let edge = smoothstep(vec2(10.7,1.06),vec2(11.1,1.34),hit);
+    return (1.0 - edge.x)*(1.0 - edge.y)*smoothstep(0.0,0.4,underside - at.y);
 }
 
 // Two trains of damped capillary waves, each local to the drop that made it.
@@ -60,14 +90,17 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     }
     let waterfall = kind == 2u;
     let ocean = kind == 0u;
-    let river = smoothstep(48.0, 111.0, at.z) * (1.0 - smoothstep(255.0, 315.0, at.z));
-    let current = mix(0.10, 0.59, river) * select(1.0, 0.40, ocean);
+    // The downhill direction is the horizontal part of the sheet normal.
+    let face = cross(dpdx(at),dpdy(at));
+    let incline = face.xz * sign(face.y) / max(0.0000001,length(face));
+    let river = select(smoothstep(0.009,0.073,length(incline)),0.0,ocean);
     let t = globals.time;
     let wet_pixel = max(length(dpdx(at.xz)),length(dpdy(at.xz)));
     let impact_gain = light.weather.z * light.key_direction.w;
     var impacts = vec2(0.0);
     // The walkable bridge spans the channel. Leave the reach below it calm.
-    let deck = abs(at.xz - vec2(15.0,130.0));
+    let bridge = vec2(15.0,130.0);
+    let deck = abs(at.xz - bridge);
     if !waterfall && impact_gain > 0.0 && distance < 46.0 && wet_pixel < 0.052
         && (deck.x > 11.0 || deck.y > 1.23) {
         impacts = drop_slope(at.xz,t,wet_pixel);
@@ -88,34 +121,30 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
         return vec4(color,mask * min(0.92,0.39+shine+0.3*length(impacts)));
     }
 #endif
-    let xy = at.xz + select(vec2(0.0), vec2(at.y, -at.y) * 0.73, waterfall);
-    let downstream = xy - vec2(0.17, 0.98) * current * t;
-    let broken_front = sky_noise(xy * 0.81 + vec2(0.30, -0.17) * t) - 0.5;
-    // Two independent moving ripple fields. The derivative and distance
-    // attenuations prevent grazing-angle shimmer and ocean moire.
-    let a = dot(downstream, vec2(4.9, 2.3)) - t * 0.9
-        + broken_front * 3.1 + sin(dot(xy, vec2(-0.61, 0.45)) + t * 0.51);
-    let b = dot(downstream, vec2(-3.2, 5.8)) - t * 1.3
-        - broken_front * 2.6 + sin(dot(xy, vec2(0.4, 0.39)) - t * 0.72);
-    let ripple_far = select(select(138.0, 195.0, quality >= 3u), select(55.0, 98.0, quality == 1u), quality <= 1u);
-    let ripple_range = 1.0 - smoothstep(18.0, ripple_far, distance);
-    var ripples = vec2(0.83, 0.55) * sin(a) * (1.0 - smoothstep(0.9, 3.1, fwidth(a)));
+    // Advection speeds are constant across each sheet. Vary amplitude
+    // instead of multiplying time by a spatial gradient, which stretches
+    // the pattern as a session ages. Down the falls, follow the drop.
+    let xy = select(at.xz, vec2(at.x,at.z - 0.83 * at.y), waterfall);
+    let drift = select(select(vec2(0.068,0.38), vec2(0.41,0.16),ocean),
+        vec2(0.0,3.82), waterfall);
+    let scale = select(0.105,0.055,ocean);
+    let swell = textureSample(waves,wave_sampler,(xy - drift*t)*scale);
+    let range = select(select(138.0,195.0,quality >= 3u),select(55.0,98.0,quality == 1u),quality <= 1u);
+    let ripple_range = 1.0 - smoothstep(18.0,range,distance);
+    var slope = swell.rg*2.0 - 1.0;
+    var cross_wave = vec4(0.5,0.5,0.21,0.5);
     if quality >= 1u {
-        ripples += vec2(-0.49, 0.87) * sin(b) * (1.0 - smoothstep(0.9, 3.1, fwidth(b)));
+        let other = CROSS_WIND * ((xy - drift*t*0.54) * (scale * 2.63));
+        cross_wave = textureSample(waves,wave_sampler,other + vec2(0.04,-0.05)*t);
+        slope += transpose(CROSS_WIND) * (cross_wave.rg*2.0 - 1.0) * 0.53;
     }
-    ripples *= ripple_range * (0.034 + light.weather.z * 0.040);
-    ripples += impacts * 0.16;
     if has_detail != 0u && quality >= 2u {
-        let uv = downstream * 0.46;
-        let veins = textureSample(surface_detail, detail_sampler, uv).rg * 2.0 - 1.0;
-        ripples += veins * ripple_range * 0.046;
+        let veins = textureSample(surface_detail,detail_sampler,(xy - drift*t) * 0.39).rg * 2.0 - 1.0;
+        slope += 0.14 * veins * (1.0 - smoothstep(0.01,0.055,wet_pixel));
     }
-    if quality >= 2u {
-        let riffle = vec2(dot(downstream, vec2(8.3, 17.7)), dot(downstream, vec2(-9.6, 21.1)))
-            + vec2(b, -a) * 0.44 + broken_front * 6.0 + vec2(0.9, -1.2) * t;
-        let attenuation = 1.0 - smoothstep(vec2(0.52),vec2(2.8),fwidth(riffle));
-        ripples += attenuation * sin(riffle) * ripple_range * (0.017 + 0.032 * river);
-    }
+    let wind = select(0.074 + 0.069 * river,0.135,ocean) + 0.075 * light.weather.z;
+    let ripples = slope * wind * ripple_range + impacts * 0.16;
+    let broken_front = swell.a - 0.5;
     var coverage = 1.0;
 #ifdef VERTEX_UVS_A
     if waterfall {
@@ -126,7 +155,7 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
         coverage = smoothstep(0.001, 0.026, clearance);
     }
 #endif
-    var normal = vec3(0.0, 1.0, 0.0);
+    var normal = normalize(vec3(incline.x * 0.45, 1.0, incline.y * 0.45));
 #ifdef VERTEX_NORMALS
     if waterfall {
         normal = normalize(in.world_normal) * select(-1.0, 1.0, in.world_normal.y > 0.0);
@@ -136,43 +165,73 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     normal = normalize(normal + vec3(ripples.x, 0.0, ripples.y) * (1.0 - cascade * 0.72));
     let facing = clamp(dot(normal, eye), 0.0, 1.0);
     let reflected = reflect(-eye, normal);
-    let fresnel = 0.037 + 0.90 * pow(1.0 - facing, mix(4.4, 3.1, river));
+    let fresnel = 0.044 + 0.94 * pow(1.0 - facing, 3.38);
     let day = light.weather.x;
-    let deep = mix(vec3(0.003, 0.014, 0.044), vec3(0.007, 0.072, 0.119), day);
+    let deep = mix(vec3(0.002,0.010,0.032),vec3(0.004,0.061,0.116),day);
     // Wavelength-dependent loss over the refracted path down to the bed.
     let path = depth * inverseSqrt(0.44 + 0.56 * facing * facing);
-    let transmission = exp(-path * select(vec3(1.12,0.48,0.62), vec3(0.87,0.27,0.33),ocean));
-    let sand = mix(vec3(0.019,0.054,0.066),vec3(0.39,0.47,0.32),day);
-    let lagoon = mix(vec3(0.006,0.038,0.071),vec3(0.015,0.34,0.32),day);
-    let bottom = mix(sand,lagoon, smoothstep(0.08,1.9,path));
-    let caustic_uv = xy * 6.2 + ripples * 5.1 + broken_front * 2.0;
-    let interference = sin(caustic_uv.x + sin(caustic_uv.y + t * 0.57))
-        + sin(caustic_uv.y * 1.37 + sin(caustic_uv.x - t * 0.73));
-    let caustic = (1.0 - smoothstep(0.0,0.21 + fwidth(interference),abs(interference)))
-        * (1.0 - smoothstep(0.14,0.85,fwidth(interference))) * ripple_range * day * (1.0-light.weather.z);
-    let water = mix(deep, bottom * (0.82 + 0.32 * broken_front + 0.33 * caustic), transmission);
+    let transmission = exp(-path * select(vec3(1.19,0.46,0.51),vec3(0.87,0.27,0.33),ocean));
+    let sand = mix(vec3(0.018,0.039,0.053),vec3(0.48,0.43,0.23),day);
+    let lagoon = mix(vec3(0.004,0.028,0.055),vec3(0.016,0.34,0.29),day);
+    // Hold colour variation on the bottom still while the caustics sweep
+    // across it. Short rays see individual flecks of gravel in the shallows.
+    var bed_gain = 1.0;
+    if quality >= 1u && depth < 2.6 && wet_pixel < 0.14 && !waterfall {
+        let gravel_uv = at.xz * 0.48 + ripples * min(0.41,0.21 * depth);
+        let gravel = textureSampleLevel(waves,wave_sampler,gravel_uv,
+            max(0.0,log2(max(wet_pixel*123.0,0.01))));
+        let exposed = (1.0 - smoothstep(0.48,2.6,depth)) * (1.0 - smoothstep(0.04,0.14,wet_pixel));
+        bed_gain += ((gravel.a-0.5)*0.62 + (gravel.b-0.21)*0.43) * exposed;
+    }
+    let bottom = mix(sand,lagoon,smoothstep(0.05,1.65,path))*bed_gain;
+    // Concentrated light follows the two refracting wave fields. The mip
+    // chain converges to grey so the fine highlights vanish at grazing angles.
+    let flux = swell.b * 0.67 + cross_wave.b * 0.33;
+    let sun = day * (1.0 - light.weather.z) * (1.0 - light.weather.w*0.62);
+    let caustic = (flux-0.21) * sun * ripple_range * 1.42 * smoothstep(0.04,0.44,path);
     let halfway = normalize(eye + light.key_direction.xyz);
-    let glints = pow(max(dot(normal, halfway), 0.0), mix(390.0, 105.0, light.weather.z))
-        * (1.0 - light.weather.z * 0.88) * (0.67 + 3.8 * ripple_range);
-    let advance = sin(depth * 11.0 - t * 1.7 + broken_front * 3.4);
-    let wash = 1.0 - smoothstep(0.035, 0.62 + 0.18 * advance, depth);
-    let bubbles = sky_noise(xy * 4.13 + ripples + vec2(0.27,-0.14)*t);
-    let shore = wash * smoothstep(0.34, 0.72, bubbles + 0.32 * broken_front + 0.19 * advance);
-    let plume = vec2(at.x * 1.41 + at.y * 0.88, at.z * 0.73 + at.y * 1.39 + t * 2.6);
-    let flow_ribbons = vec2(plume.x * 2.8, plume.y * 0.41);
-    let aeration = smoothstep(0.30, 0.70, sky_noise(flow_ribbons) * 0.67 + sky_noise(plume * 2.34) * 0.33);
-    let foam = max(shore * mix(0.48, 0.23, river), cascade * (0.18 + aeration * 0.77)) * coverage;
-    let whitewater = mix(vec3(0.16, 0.23, 0.39), vec3(0.69, 0.84, 0.79), day);
+    let spec = clamp(dot(normal,halfway),0.0,1.0);
+    let glints = (0.24 * pow(spec,142.0) + 4.5 * pow(spec,830.0) * ripple_range)
+        * (1.0 - light.weather.z * 0.93);
+    // Froth gathers in short broken arcs, carried by the incoming crest.
+    let advance = sin(depth * 13.0 + t * 1.96 + broken_front * 2.4);
+    let wash = 1.0 - smoothstep(0.04,0.48 + 0.14*advance,depth);
+    let bubbles = cross_wave.a * 0.52 + swell.b * 0.32 + 0.36 * swell.a;
+    let shore = wash * smoothstep(0.35,0.73,bubbles + 0.17*advance);
+    var foam = shore * select(0.33,0.76,ocean);
+    if ocean && depth < 0.84 {
+        let line = depth - 0.24 - 0.12*advance - 0.17*broken_front;
+        let crest = 1.0 - smoothstep(0.018,0.12,abs(line));
+        foam = max(foam,crest * smoothstep(0.2,0.77,bubbles) * ripple_range);
+    }
+    if waterfall {
+        // Uneven curtains parallel to the actual fall. Use world height
+        // for the streaks so they keep flowing on the nearly vertical cuts.
+        let chute = vec2(at.x*0.59,at.z*0.047-at.y*0.104-t*0.71);
+        let ribbons = sky_noise(chute) * 0.45 + sky_noise(chute*vec2(3.81,2.49)) * 0.55;
+        let aeration = smoothstep(0.21,0.84,ribbons+0.37*broken_front+0.19*(cross_wave.a-0.5));
+        // The three chutes in Mist_Falls widen into pools below the
+        // vertical faces. Carry short-lived trails of froth into each pool.
+        let chute_end = select(vec2(-18.4,-110.7),
+            select(vec2(-9.3,-145.9),vec2(-7.7,-183.6),at.z < -166.0),at.z < -128.0);
+        let pool = (at.xz - chute_end) / vec2(6.9,5.4);
+        let spray = 1.0 - smoothstep(0.32,1.19,length(pool) + 0.49*broken_front);
+        let churn = spray * smoothstep(0.15,0.71,bubbles + aeration*0.21);
+        foam = max(max(foam,churn),cascade * (0.23 + 0.77*aeration));
+    }
+    let whitewater = mix(vec3(0.12,0.19,0.31),vec3(1.06,1.31,1.26),day);
     let star_gain = select(0.0, select(0.38, 0.52, quality >= 3u), quality >= 2u);
     let star_reflection = sky_stars(light, reflected) * ripple_range * star_gain;
     let foam_scale = select(1.0, 0.65, quality == 0u);
     var bank = 0.0;
+    var timber = 0.0;
     var shadow = 1.0;
-    if quality >= 2u && distance < 110.0 {
+    if quality >= 1u && distance < 110.0 {
         let near = 1.0 - smoothstep(65.0,110.0,distance);
-        if !ocean && !waterfall {
+        if !ocean && !waterfall && facing < 0.81 {
             bank = max(bank_hit(at, reflected, 4.0),
-                max(bank_hit(at, reflected, 9.0), bank_hit(at, reflected, 19.0))) * near;
+                max(bank_hit(at, reflected, 9.0), bank_hit(at, reflected, 19.0))) * near * (1.0 - smoothstep(0.62,0.81,facing));
+            timber = timber_hit(at,reflected,bridge) * near * (1.0 - smoothstep(0.62,0.81,facing));
         }
         if lights.n_directional_lights > 0u {
             if (lights.directional_lights[0].flags & DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u {
@@ -181,16 +240,27 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
             }
         }
     }
-    let sky = sky_gradient(light, reflected) + star_reflection;
-    let mirror = mix(sky, vec3(0.036,0.091,0.042) * (day + 0.14), bank);
+    var sky = sky_gradient(light,reflected) * (1.0 + 0.52*sun) + star_reflection;
+    // One broad octave for the reflected cloud deck. At grazing angles
+    // the fine octaves would sparkle instead of reading as diffuse light.
+    if quality >= 2u && facing < 0.56 && sun > 0.0 {
+        let cloud_uv = reflected.xz / (0.16 + max(reflected.y,0.0)) * 3.15
+            + vec2(6.7,-3.2) + t*vec2(0.011,-0.006);
+        let cloud = smoothstep(0.55,0.91,sky_noise(cloud_uv));
+        sky += vec3(0.34,0.31,0.23) * cloud * sun * smoothstep(0.0,0.16,reflected.y)
+            * (1.0 - smoothstep(0.28,0.56,facing));
+    }
+    let grove = mix(sky,vec3(0.022,0.067,0.026)*(day+0.14),bank);
+    let mirror = mix(grove,vec3(0.045,0.024,0.011)*(day+0.14),timber);
+    let water = mix(deep,bottom * (0.88 + 0.17 * broken_front + caustic*shadow),transmission);
     var color = mix(water, mirror, fresnel)
-        + light.key_color.rgb * glints * shadow * (1.0 - bank) * select(1.0, 0.5, quality == 0u);
+        + light.key_color.rgb * glints * shadow * (1.0 - max(bank,timber)) * select(1.0, 0.5, quality == 0u);
     color = mix(color, whitewater, foam * foam_scale);
     color += whitewater * (0.068 * length(impacts));
     color *= mix(vec3(0.34,0.46,0.56), vec3(1.0), shadow);
-    let aerial = (1.0 - exp(-distance * (0.0014 + 0.003 * light.weather.w))) * 0.73;
-    color = mix(color, light.horizon.rgb * 0.78, aerial);
-    let clarity = mix(0.30, 0.96, 1.0 - exp(-depth * 0.94));
+    // Same camera density, altitude scaling and quality toggle as the banks.
+    color = exponential_fog(fog,vec4(color,1.0),distance,vec3(0.0)).rgb;
+    let clarity = mix(0.31,0.97,1.0 - exp(-depth * 1.18));
     let opacity = max(foam, mix(clarity, 0.97, fresnel));
     let margin = select(smoothstep(-0.05, 0.21, at.y - floor_y), 1.0, waterfall);
     return vec4(color, select(max(opacity, cascade * 0.93) * coverage * margin, 1.0, ocean));

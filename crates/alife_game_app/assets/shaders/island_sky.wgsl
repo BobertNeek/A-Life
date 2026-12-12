@@ -1,4 +1,4 @@
-#import bevy_pbr::{forward_io::Vertex, mesh_view_bindings::{globals, view}}
+#import bevy_pbr::{forward_io::Vertex, mesh_view_bindings::{globals, view, fog}}
 #import alife::island_sky_light::{SkyLight, sky_gradient, sky_noise, sky_stars}
 
 @group(#{MATERIAL_BIND_GROUP}) @binding(0) var<uniform> light: SkyLight;
@@ -26,10 +26,13 @@ fn vertex(in: Vertex) -> Dome {
 }
 
 fn cloud(p: vec2<f32>) -> f32 {
-    return sky_noise(p) * 0.57
-        + sky_noise(p * 2.12 + vec2(10.2, 4.7)) * 0.27
-        + sky_noise(p * 4.51 - vec2(3.2, 7.4)) * 0.11
-        + sky_noise(p * 9.3) * 0.05;
+    let rotation = mat2x2<f32>(vec2(0.76,0.65),vec2(-0.65,0.76));
+    let billow = rotation * p * 2.12 + vec2(10.2,4.7);
+    let curl = rotation * billow * 2.17;
+    return sky_noise(p) * 0.53
+        + sky_noise(billow) * 0.25
+        + sky_noise(curl) * 0.13
+        + sky_noise(rotation * curl * 2.32) * 0.09;
 }
 
 @fragment
@@ -47,7 +50,9 @@ fn fragment(in: Dome) -> @location(0) vec4<f32> {
     let high = domain * vec2(0.61,2.17) - drift * 1.35;
     let ice = smoothstep(0.52,0.82,sky_noise(high) * 0.68 + sky_noise(high * 2.7) * 0.32);
     color = mix(color, vec3(0.78,0.82,0.92),ice * daylight * (1.0-rain) * 0.19 * smoothstep(0.02,0.35,dir.y));
-    let density = cloud(domain);
+    // Fine edges move with their parent cloud, avoiding a sliding screen grain.
+    let edge = sky_noise(domain*17.8) * 0.57 + sky_noise(domain*34.1) * 0.43;
+    let density = cloud(domain) + (edge-0.5)*0.096;
     let cover = smoothstep(mix(0.51, 0.32, rain), mix(0.68, 0.56, rain), density)
         * smoothstep(-0.025, 0.16, dir.y);
     let lit = smoothstep(-0.10, 0.13, density - cloud(domain + light.key_direction.xz * 0.33)
@@ -66,5 +71,7 @@ fn fragment(in: Dome) -> @location(0) vec4<f32> {
     color = mix(color, mix(clouds, vec3(0.17, 0.21, 0.29), rain * 0.77), cover * 0.9);
     color += light.key_color.rgb * (silver + glow + disc * mix(2.6, 5.0, daylight))
         * (1.0 - rain * 0.97) * (1.0 - cover * 0.94) * (1.0 - mist * 0.65);
-    return vec4(color, 1.0);
+    let murk = (0.21 + 0.57*mist + 0.27*rain)
+        * (1.0 - smoothstep(0.0,0.19 + mist*0.32,dir.y));
+    return vec4(mix(color,fog.base_color.rgb,murk*fog.base_color.a),1.0);
 }

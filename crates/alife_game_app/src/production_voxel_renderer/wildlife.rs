@@ -10,6 +10,29 @@ pub(super) struct WildlifeActor {
     model: &'static str,
 }
 
+// The otter GLB has its feet on y=0 and muzzle along -X. The world's
+// heading is measured from +Z. Only seat the displayed pose; retain the
+// saved path and use the bare bed under bridges.
+fn otter_pose(
+    mut at: Vec3,
+    yaw: f32,
+    bed: f32,
+    normal: Vec3,
+    level: f32,
+    dive: bool,
+    tick: f32,
+) -> Transform {
+    let immersion = if dive { 0.63 } else { 0.28 };
+    let swim = ((level - bed - 0.08) / 0.31).clamp(0., 1.);
+    let bob = (tick * 0.25).sin();
+    at.y = bed.max(level - immersion + bob * 0.033 * swim);
+    let up = normal.lerp(Vec3::Y, swim).normalize();
+    let rotation = Quat::from_rotation_arc(Vec3::Y, up)
+        * Quat::from_rotation_y(yaw + std::f32::consts::FRAC_PI_2)
+        * Quat::from_rotation_x(bob * 0.09 * swim);
+    Transform::from_translation(at).with_rotation(rotation)
+}
+
 pub(super) fn sync(
     mut commands: Commands,
     server: Option<Res<AssetServer>>,
@@ -26,6 +49,7 @@ pub(super) fn sync(
         (With<Fvr03ProductionVoxelCamera>, Without<WildlifeActor>),
     >,
     terrain: Option<Res<creature_grounding::SelectedTerrain>>,
+    water: Option<Res<island::water_surface::BakedWater>>,
 ) {
     let (Some(server), Some(runtime)) = (server, runtime) else {
         return;
@@ -73,7 +97,6 @@ pub(super) fn sync(
                 MeadowHopper => position.y += (tick * 0.38).sin().max(0.) * 0.16,
                 SunButterfly | ReedDragonfly => roll = (tick * 0.57).sin() * 0.26,
                 CoastalGull | ForestSongbird => roll = (tick * 0.13).sin() * 0.20,
-                RiverOtter => roll = (tick * 0.25).sin() * 0.12,
                 BristleBoar if animal.mode == WildlifeMode::Warning => {
                     pitch = 0.16 + (tick * 0.56).sin() * 0.10;
                     position.y += (tick * 0.56).sin().max(0.) * 0.08;
@@ -81,14 +104,39 @@ pub(super) fn sync(
                 _ => {}
             }
         }
-        let pose = Transform::from_translation(position).with_rotation(Quat::from_euler(
+        let mut pose = Transform::from_translation(position).with_rotation(Quat::from_euler(
             EulerRot::YXZ,
             yaw,
             pitch,
             roll,
         ));
-        let visible =
-            camera.is_none_or(|camera| camera.distance_squared(position) < 135.0_f32.powi(2));
+        if animal.kind == RiverOtter && !carried {
+            if let (Some(terrain), Some(water)) = (&terrain, &water) {
+                let ground = terrain.0.surface();
+                let sample = |x, z| ground.bed_height(x, z);
+                let x = position.x;
+                let z = position.z;
+                if let Some(bed) = sample(x, z) {
+                    let normal = Vec3::new(
+                        sample(x - 0.29, z).unwrap_or(bed) - sample(x + 0.29, z).unwrap_or(bed),
+                        0.58,
+                        sample(x, z - 0.29).unwrap_or(bed) - sample(x, z + 0.29).unwrap_or(bed),
+                    )
+                    .normalize();
+                    pose = otter_pose(
+                        position,
+                        yaw,
+                        bed,
+                        normal,
+                        water.height(position.xz()).max(0.),
+                        animal.mode == WildlifeMode::Startled,
+                        tick,
+                    );
+                }
+            }
+        }
+        let visible = camera
+            .is_none_or(|camera| camera.distance_squared(pose.translation) < 135.0_f32.powi(2));
         Some((animal.id, (model, pose, visible)))
     });
     let mut pending: BTreeMap<_, _> = visuals.collect();
@@ -121,5 +169,24 @@ pub(super) fn sync(
                 Fvr04ProductionRuntimeSceneRoot,
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn otter_mesh_faces_along_the_path_and_sits_on_bank_or_water() {
+        let at = Vec3::new(9., 14., 127.);
+        let slope = Vec3::new(0.4, 1., 0.25).normalize();
+        let bank = otter_pose(at, 0., 12., slope, 10., false, 0.);
+        assert_eq!(bank.translation, Vec3::new(9., 12., 127.));
+        assert!((bank.rotation * Vec3::Y).distance(slope) < 0.001);
+        let swim = otter_pose(at, 0., 8., slope, 10., false, 0.);
+        assert!((swim.rotation * Vec3::NEG_X).distance(Vec3::Z) < 0.001);
+        assert!(swim.translation.y < 10. && swim.translation.y + 0.36 > 10.);
+        let dive = otter_pose(at, 0., 9.7, slope, 10., true, 0.);
+        assert_eq!(dive.translation.y, 9.7);
     }
 }
