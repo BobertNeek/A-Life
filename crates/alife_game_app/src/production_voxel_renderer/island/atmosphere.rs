@@ -13,6 +13,7 @@ struct Firefly {
 struct CameraBaseline(bevy::camera::ClearColorConfig, AmbientLight, DistanceFog);
 
 pub(super) fn restore_camera(world: &mut World) {
+    world.remove_resource::<WeatherBlend>();
     let camera = world
         .query::<(Entity, &CameraBaseline)>()
         .iter(world)
@@ -30,8 +31,36 @@ pub(super) fn restore_camera(world: &mut World) {
     }
 }
 
+// Light, air and reflections ease together. Actual precipitation and
+// shelter still follow the committed world immediately.
+#[derive(Resource, Clone, Copy, PartialEq)]
+struct WeatherBlend(Vec2);
+
+impl WeatherBlend {
+    fn target(weather: IslandWeather) -> Self {
+        Self(match weather {
+            IslandWeather::Clear | IslandWeather::Breeze => Vec2::ZERO,
+            IslandWeather::Rain => Vec2::X,
+            IslandWeather::Mist => Vec2::Y,
+        })
+    }
+
+    fn advance(self, target: Self, seconds: f32) -> Self {
+        Self(self.0.move_towards(target.0, seconds / 2.5))
+    }
+
+    fn rain(self) -> f32 {
+        smooth(0., 1., self.0.x)
+    }
+
+    fn mist(self) -> f32 {
+        smooth(0., 1., self.0.y)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Lighting {
+    daylight: f32,
     sun: Color,
     lux: f32,
     position: Vec3,
@@ -40,13 +69,24 @@ struct Lighting {
     fill: f32,
     fog: Color,
     haze: f32,
+    density: f32,
+    scattering: f32,
 }
 
-fn lighting(climate: IslandClimate) -> Lighting {
-    let time = climate.tick_of_day as f32 / ISLAND_DAY_TICKS as f32;
+// Bevy measures fog from the camera origin. Orthographic views back that
+// origin hundreds of metres away for shadow coverage, even at close zoom.
+// Use one visible screen height at the focus, matching the island's LOD eye.
+fn fog_distance_scale(distance: f32, ortho_height: Option<f32>) -> f32 {
+    let scale = ortho_height.map_or(1., |height| (height / distance.max(0.01)).min(1.));
+    scale / (1. + (distance * scale - 75.).max(0.) / 165.)
+}
+
+fn lighting(tick_of_day: u32, weather: WeatherBlend) -> Lighting {
+    let time = tick_of_day as f32 / ISLAND_DAY_TICKS as f32;
     let orbital = (time - 0.25) * std::f32::consts::TAU;
     let altitude = orbital.sin();
-    let daylight = smooth(-0.14, 0.22, altitude);
+    // Same dawn and dusk interval as the sky and its water reflections.
+    let daylight = smooth(-0.15, 0.23, altitude);
     // Follow the solar arc across the phase boundaries. A step in either
     // the colour or the elevation is particularly conspicuous in shadows.
     let gold = (1. - smooth(0.02, 0.52, altitude.abs())) * smooth(-0.25, 0.03, altitude) * 0.92;
@@ -54,9 +94,14 @@ fn lighting(climate: IslandClimate) -> Lighting {
     let daylight_ink = Color::srgb(1.0, 0.96, 0.89);
     let warm = Color::srgb(1.0, 0.61, 0.30);
     use bevy::color::Mix;
+    let rain = weather.rain();
+    let mist = weather.mist();
+    let clear = (1. - rain - mist).max(0.);
+    let key = 3300. + 9500. * daylight.max(gold * 0.72);
     let mut result = Lighting {
+        daylight,
         sun: night.mix(&daylight_ink, daylight).mix(&warm, gold * 0.88),
-        lux: 3300. + 9500. * daylight.max(gold * 0.72),
+        lux: key * (clear + 0.27 * rain + 0.62 * mist),
         position: Vec3::new(-orbital.cos(), 0.19 + altitude.abs() * 0.72, -0.46),
         sky: Color::srgb(0.085, 0.105, 0.235)
             .mix(&Color::srgb(0.69, 0.84, 0.96), daylight)
@@ -64,31 +109,36 @@ fn lighting(climate: IslandClimate) -> Lighting {
         ambient: Color::srgb(0.31, 0.37, 1.0)
             .mix(&Color::srgb(0.83, 0.91, 1.0), daylight)
             .mix(&Color::srgb(0.88, 0.70, 0.86), gold),
-        fill: 285. + 545. * daylight.max(gold),
+        // More diffuse illumination under cloud keeps wet coats and timber
+        // readable without restoring the clear sky's directional highlights.
+        fill: (285. + 545. * daylight.max(gold)) * clear
+            + (510. + 280. * daylight) * rain
+            + (285. + 605. * daylight.max(gold)) * mist,
         fog: Color::srgb(0.097, 0.136, 0.32)
             .mix(&Color::srgb(0.48, 0.68, 0.88), daylight)
             .mix(&Color::srgb(0.68, 0.52, 0.64), gold * 0.72),
-        haze: 0.59 + gold * 0.09,
+        haze: (0.59 + gold * 0.09) * clear + 0.73 * rain + 0.91 * mist,
+        // One squared falloff keeps the foreground clear and avoids a
+        // discontinuity when the old and new visibility curves cross.
+        density: 0.0036 * clear + 0.0062 * rain + 0.0125 * mist,
+        scattering: (0.20 * daylight + 0.08 * gold) * (clear + 0.24 * mist),
     };
-    match climate.weather {
-        IslandWeather::Rain => {
-            result.lux *= 0.27;
-            result.sun = night.mix(&Color::srgb(0.84, 0.89, 0.97), daylight);
-            result.sky = result.sky.mix(&Color::srgb(0.43, 0.51, 0.61), daylight);
-            result.ambient =
-                Color::srgb(0.44, 0.53, 0.82).mix(&Color::srgb(0.68, 0.75, 0.88), daylight);
-            result.fill = 510. + 210. * daylight;
-            result.fog = result.fog.mix(&Color::srgb(0.39, 0.46, 0.57), daylight);
-            result.haze = 0.73;
-        }
-        IslandWeather::Mist => {
-            result.lux *= 0.62;
-            result.fog = result
-                .fog
-                .mix(&Color::srgb(0.69, 0.74, 0.72), 0.52 * daylight);
-            result.haze = 0.91;
-        }
-        IslandWeather::Clear | IslandWeather::Breeze => {}
+    if mist > 0. {
+        let veil = Color::srgb(0.69, 0.74, 0.72);
+        result.fog = result.fog.mix(&veil, 0.52 * daylight * mist);
+        result.sky = result.sky.mix(&result.fog, 0.44 * mist);
+    }
+    if rain > 0. {
+        let overcast = night.mix(&Color::srgb(0.84, 0.89, 0.97), daylight);
+        let diffuse = Color::srgb(0.44, 0.53, 0.82).mix(&Color::srgb(0.72, 0.78, 0.88), daylight);
+        result.sun = result.sun.mix(&overcast, rain);
+        result.sky = result
+            .sky
+            .mix(&Color::srgb(0.43, 0.51, 0.61), daylight * rain);
+        result.ambient = result.ambient.mix(&diffuse, rain);
+        result.fog = result
+            .fog
+            .mix(&Color::srgb(0.39, 0.46, 0.57), daylight * rain);
     }
     result
 }
@@ -218,10 +268,18 @@ pub(in crate::production_voxel_renderer) fn sync(world: &mut World) {
     else {
         return;
     };
-    let lighting = lighting(climate);
+    // Start restored worlds at their actual conditions. Keep the blend
+    // independent of render rate and don't dirty it between transitions.
+    let target = WeatherBlend::target(climate.weather);
+    let delta = world.resource::<Time>().delta_secs();
+    let mut blend = world.get_resource_or_insert_with(|| target);
+    let weather = blend.advance(target, delta);
+    blend.set_if_neq(weather);
+    let lighting = lighting(climate.tick_of_day, weather);
     materials::sync(
         world,
-        climate,
+        climate.tick_of_day,
+        Vec2::new(weather.rain(), weather.mist()),
         lighting.sky,
         lighting.sun,
         lighting.position,
@@ -243,17 +301,16 @@ pub(in crate::production_voxel_renderer) fn sync(world: &mut World) {
         graphics.map_or(0.65, |g| g.ao_strength),
         graphics.is_none_or(|g| g.contact_shadows_enabled),
         lighting.lux,
-        raining,
+        weather.rain(),
+        world.get_resource::<water_surface::BakedWater>(),
     );
+    let gfx_settings = graphics.map(|g| (g.atmospheric_fog, g.effects_quality));
     for mut setting in world
         .query::<&mut illumination::IslandLight>()
         .iter_mut(world)
     {
         setting.set_if_neq(optics);
     }
-    let gfx_settings = world
-        .get_resource::<super::super::settings_runtime::GraphicsQualityRuntime>()
-        .map(|g| (g.atmospheric_fog, g.effects_quality));
     let (fog_tier, effects_tier) = gfx_settings.unwrap_or((
         crate::player_settings::QualityLevelWithOff::Medium,
         crate::player_settings::QualityLevelWithOff::High,
@@ -279,56 +336,70 @@ pub(in crate::production_voxel_renderer) fn sync(world: &mut World) {
         .iter_mut(world)
     {
         focus = focus_on_surface(pose, &surface);
-        near_enough_for_shadows = view_height(projection) < 240.;
+        let height = view_height(projection);
+        near_enough_for_shadows = height < 240.;
         camera_rotation = pose.rotation;
         span = if matches!(projection, Projection::Perspective(_)) {
             18.
         } else {
-            (view_height(projection) * 0.9).clamp(13., 56.)
+            (height * 0.9).clamp(13., 56.)
         };
         let camera_distance = pose.translation.distance(focus);
-        camera.clear_color = bevy::camera::ClearColorConfig::Custom(lighting.sky);
-        ambient.color = lighting.ambient;
-        ambient.brightness = lighting.fill;
-        fog.color = lighting
+        use bevy::camera::ClearColorConfig;
+        if !matches!(camera.clear_color, ClearColorConfig::Custom(color) if color == lighting.sky) {
+            camera.clear_color = ClearColorConfig::Custom(lighting.sky);
+        }
+        if ambient.color != lighting.ambient || ambient.brightness != lighting.fill {
+            ambient.color = lighting.ambient;
+            ambient.brightness = lighting.fill;
+        }
+        let color = lighting
             .fog
             .with_alpha((lighting.haze * fog_scale).clamp(0.0, 1.0));
+        // Bevy already multiplies inscattering by the directional light.
+        // Suppress the camera's permanent amber halo at night and in rain.
+        let scatter = Color::srgba(1., 0.94, 0.84, lighting.scattering * fog_scale.min(1.));
         let altitude = (-focus.y.max(0.) / 95.).exp();
-        let overhead = 1. / (1. + (camera_distance - 75.).max(0.) / 165.);
-        let air = altitude * overhead * fog_scale;
-        // Preserve local contrast in clear air while separating successive
-        // ridges. Suspended droplets also scatter light close to the lens.
-        fog.falloff = match climate.weather {
-            IslandWeather::Clear | IslandWeather::Breeze => FogFalloff::ExponentialSquared {
-                density: 0.0036 * air,
-            },
-            IslandWeather::Rain => FogFalloff::Exponential {
-                density: 0.0068 * air,
-            },
-            IslandWeather::Mist => FogFalloff::Exponential {
-                density: 0.0140 * air,
-            },
-        };
+        let ortho_height = matches!(projection, Projection::Orthographic(_)).then_some(height);
+        let distance_scale = fog_distance_scale(camera_distance, ortho_height);
+        let density = lighting.density * altitude * distance_scale * fog_scale;
+        if fog.color != color
+            || fog.directional_light_color != scatter
+            || !matches!(fog.falloff, FogFalloff::ExponentialSquared { density: old } if old == density)
+        {
+            fog.color = color;
+            fog.directional_light_color = scatter;
+            fog.falloff = FogFalloff::ExponentialSquared { density };
+        }
     }
     for (mut light, mut pose, sun) in world
         .query::<(&mut DirectionalLight, &mut Transform, &TerrainSun)>()
         .iter_mut(world)
     {
-        light.color = lighting.sun;
-        light.illuminance = lighting.lux;
-        light.shadows_enabled = sun.enabled && near_enough_for_shadows && !raining;
-        pose.rotation = Transform::from_translation(lighting.position)
+        // Switch off cascades only once the key has dimmed. Otherwise the
+        // first rainy frame illuminates sheltered ground with full sunlight.
+        let shadows = sun.enabled && near_enough_for_shadows && weather.rain() < 0.96;
+        if light.color != lighting.sun
+            || light.illuminance != lighting.lux
+            || light.shadows_enabled != shadows
+        {
+            light.color = lighting.sun;
+            light.illuminance = lighting.lux;
+            light.shadows_enabled = shadows;
+        }
+        let rotation = Transform::from_translation(lighting.position)
             .looking_at(Vec3::ZERO, Vec3::Y)
             .rotation;
+        if pose.rotation != rotation {
+            pose.rotation = rotation;
+        }
     }
-    let orbit =
-        (climate.tick_of_day as f32 / ISLAND_DAY_TICKS as f32 - 0.25) * std::f32::consts::TAU;
     foliage::sync(
         world,
         focus,
         &surface,
         climate.weather,
-        smooth(-0.14, 0.22, orbit.sin()),
+        lighting.daylight,
         lighting.position,
     );
     let elapsed = world.resource::<Time>().elapsed_secs();
@@ -380,5 +451,43 @@ pub(in crate::production_voxel_renderer) fn sync(world: &mut World) {
         } else {
             Visibility::Hidden
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cloud_cover_eases_at_the_same_rate_across_frame_rates() {
+        let clear = WeatherBlend::target(IslandWeather::Clear);
+        let rain = WeatherBlend::target(IslandWeather::Rain);
+        let mist = WeatherBlend::target(IslandWeather::Mist);
+        for fps in [24, 60, 120] {
+            let mut weather = clear;
+            for _ in 0..fps {
+                weather = weather.advance(rain, 1. / fps as f32);
+            }
+            assert!((weather.rain() - clear.advance(rain, 1.).rain()).abs() < 0.0001);
+            let noon = (ISLAND_DAY_TICKS / 2) as u32;
+            let partial = lighting(noon, weather);
+            assert!(
+                lighting(noon, clear).lux > partial.lux && partial.lux > lighting(noon, rain).lux
+            );
+            assert!(weather.advance(mist, 4.) == mist);
+        }
+        assert_eq!(lighting(0, clear).scattering, 0.);
+        assert_eq!(lighting((ISLAND_DAY_TICKS / 2) as u32, rain).scattering, 0.);
+    }
+
+    #[test]
+    fn orthographic_shadow_setback_does_not_thicken_fog() {
+        for height in [15., 30., 120.] {
+            let field = height * fog_distance_scale(height, None);
+            for distance in [300., 650., 1200.] {
+                let survey = distance * fog_distance_scale(distance, Some(height));
+                assert!((survey - field).abs() < 0.0001);
+            }
+        }
     }
 }

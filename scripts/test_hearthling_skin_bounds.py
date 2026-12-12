@@ -7,10 +7,10 @@ fixture if that presentation behavior changes. This is not a frame-rate benchmar
 """
 import json
 import math
-from pathlib import Path
 import re
 import struct
 import unittest
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 ASSETS = ROOT / 'crates/alife_game_app/assets/creatures/hearthling'
@@ -115,6 +115,13 @@ def skin_radius(payload):
             attributes = primitive['attributes']
             assert not any(name.startswith(('JOINTS_1', 'WEIGHTS_1')) for name in attributes)
             positions = accessor(attributes['POSITION'])
+            if 'TANGENT' in attributes:
+                material = document['materials'][primitive['material']]['name']
+                if 'Iris and sclera' in material:
+                    normals = accessor(attributes['NORMAL'])
+                    tangents = accessor(attributes['TANGENT'])
+                    assert all(abs(sum(a * b for a, b in zip(n, t[:3]))) < 1e-4
+                               for n, t in zip(normals, tangents, strict=True)), material
             weights = accessor(attributes['WEIGHTS_0'])
             joints = accessor(attributes['JOINTS_0'])
             assert len(positions) == len(weights) == len(joints)

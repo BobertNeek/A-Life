@@ -1,6 +1,6 @@
-//! Display-only sky and water driven by the island's authoritative climate.
+//! Display-only sky, water and authored prop materials driven by island climate.
 use super::*;
-use alife_world::{IslandClimate, IslandWeather, ISLAND_DAY_TICKS};
+use alife_world::ISLAND_DAY_TICKS;
 use bevy::{
     asset::RenderAssetUsages,
     camera::visibility::NoFrustumCulling,
@@ -24,12 +24,30 @@ pub(super) struct SkyLight {
     weather: Vec4,
 }
 
+impl SkyLight {
+    fn needs_update(&self, next: &Self) -> bool {
+        // Preserve solar motion and effects-quality changes during a transition.
+        if self.key_direction.distance_squared(next.key_direction) >= 0.000025 {
+            return true;
+        }
+        let weather = next.weather.zw();
+        if self.weather.zw() == weather {
+            return self.horizon.distance_squared(next.horizon) >= 0.000025;
+        }
+        // The horizon already follows the blend. Compare against the last
+        // uploaded weights and always deliver the final clear, rainy or misty sky.
+        [Vec2::ZERO, Vec2::X, Vec2::Y].contains(&weather)
+            || (self.weather.zw() - weather).abs().max_element() >= 1. / 64.
+    }
+}
+
 pub(in crate::production_voxel_renderer) fn install(app: &mut App) {
     app.add_plugins((
         MaterialPlugin::<Sky>::default(),
         MaterialPlugin::<Water>::default(),
         MaterialPlugin::<falls::Torrent>::default(),
     ));
+    app.add_observer(register_bank_depth);
     rain::install(app);
     foliage::install(app);
     terrain_layers::install(app);
@@ -149,6 +167,13 @@ const GLOW_ART: &[(&str, &[Emission])] = &[
     (
         "sanctuary/volcanic_emberstone",
         &[
+            // The thin orange cracks use a brighter map than the exposed core.
+            // Keep their texture at night instead of blooming over the basalt.
+            Emission {
+                material: "MagmaCrust",
+                daylight: 0.62,
+                evening: 0.70,
+            },
             Emission {
                 material: "LavaCore",
                 daylight: 0.83,
@@ -166,15 +191,15 @@ const GLOW_ART: &[(&str, &[Emission])] = &[
         &[Emission {
             material: "AmberGlass",
             daylight: 0.12,
-            evening: 1.3,
+            evening: 1.16,
         }],
     ),
     (
         "props/egg_incubator_cradle",
         &[Emission {
             material: "AmberGlass",
-            daylight: 0.32,
-            evening: 0.42,
+            daylight: 0.12,
+            evening: 0.32,
         }],
     ),
     (
@@ -195,6 +220,66 @@ impl IslandMaterials {
     pub(super) fn freshwater(&self, waterfall: bool) -> Handle<Water> {
         self.waters[1 + usize::from(waterfall)].clone()
     }
+}
+
+// register_water assigns the river material after projecting the original GLB
+// for gameplay. A mesh handle can be shared across nodes with different poses.
+fn register_bank_depth(
+    added: On<Add, MeshMaterial3d<Water>>,
+    materials: Option<Res<IslandMaterials>>,
+    island: Option<Res<IslandAssets>>,
+    mut parts: Query<(&MeshMaterial3d<Water>, &mut Mesh3d)>,
+    transforms: bevy::transform::helper::TransformHelper,
+    mut meshes: ResMut<Assets<Mesh>>,
+) {
+    let (Some(materials), Some(island), Ok((material, mut handle))) =
+        (materials, island, parts.get_mut(added.entity))
+    else {
+        return;
+    };
+    if material.0 != materials.waters[1] {
+        return;
+    }
+    let (Some(source), Ok(pose)) = (
+        meshes.get(&handle.0),
+        transforms.compute_global_transform(added.entity),
+    ) else {
+        return;
+    };
+    if let Some(mesh) = river_depth_mesh(source, &pose, &island.surface) {
+        handle.0 = meshes.add(mesh);
+    }
+}
+
+fn river_depth_mesh(
+    source: &Mesh,
+    pose: &GlobalTransform,
+    surface: &alife_world::TerrainSurface,
+) -> Option<Mesh> {
+    use bevy::mesh::VertexAttributeValues::{Float32x3, Float32x4};
+    let Float32x3(positions) = source.try_attribute(Mesh::ATTRIBUTE_POSITION).ok()? else {
+        return None;
+    };
+    let mut mesh = source.clone();
+    let Float32x4(colors) = mesh.try_attribute_mut(Mesh::ATTRIBUTE_COLOR).ok()? else {
+        return None;
+    };
+    if positions.len() != colors.len() {
+        return None;
+    }
+    // The river is clipped to individual bed triangles, so vertical depth
+    // interpolates exactly. Tag the unused alpha of authored RGB vertices
+    // outside the glTF color range. Leave incompatible meshes wholly untouched.
+    for (position, color) in positions.iter().zip(colors) {
+        let p = pose.transform_point(Vec3::from_array(*position));
+        let depth = p.y - surface.bed_height(p.x, p.z)?;
+        if color[3] != 1.0 || !depth.is_finite() {
+            return None;
+        }
+        color[3] = -1.0 - depth.max(0.0);
+    }
+    mesh.asset_usage = RenderAssetUsages::RENDER_WORLD;
+    Some(mesh)
 }
 
 impl Water {
@@ -385,28 +470,19 @@ pub(super) fn mark_banks(
 
 pub(super) fn sync(
     world: &mut World,
-    climate: IslandClimate,
+    tick_of_day: u32,
+    rain_mist: Vec2,
     horizon: Color,
     sun: Color,
     direction: Vec3,
 ) {
     use bevy::color::Mix;
 
-    let orbit =
-        (climate.tick_of_day as f32 / ISLAND_DAY_TICKS as f32 - 0.25) * std::f32::consts::TAU;
+    let orbit = (tick_of_day as f32 / ISLAND_DAY_TICKS as f32 - 0.25) * std::f32::consts::TAU;
     let day = super::atmosphere::smooth(-0.15, 0.23, orbit.sin());
     let twilight = (1. - super::atmosphere::smooth(0.02, 0.42, orbit.sin().abs()))
         * super::atmosphere::smooth(-0.25, 0.03, orbit.sin());
-    let rain = if climate.weather == IslandWeather::Rain {
-        1.
-    } else {
-        0.
-    };
-    let mist = if climate.weather == IslandWeather::Mist {
-        1.
-    } else {
-        0.
-    };
+    let [rain, mist] = rain_mist.to_array();
     let zenith = Color::srgb(0.025, 0.037, 0.145)
         .mix(&Color::srgb(0.22, 0.43, 0.69), day)
         .mix(&Color::srgb(0.30, 0.28, 0.56), twilight * 0.74)
@@ -458,13 +534,7 @@ pub(super) fn sync(
     let Some(previous) = world.get_resource::<IslandMaterials>() else {
         return;
     };
-    // Waves and clouds use the render clock. Rebind the palette only when the
-    // ecological clock crosses a visible lighting threshold.
-    if previous.light.is_some_and(|old| {
-        old.weather.zw() == light.weather.zw()
-            && old.key_direction.distance_squared(light.key_direction) < 0.000025
-            && old.horizon.distance_squared(light.horizon) < 0.000025
-    }) {
+    if previous.light.is_some_and(|old| !old.needs_update(&light)) {
         return;
     }
     let sky = previous.sky.clone();
@@ -488,6 +558,31 @@ pub(super) fn sync(
     }
 }
 
+// Multipliers on the authored metallic-roughness maps. Limit these to the
+// named GLB: the cradle studs and the lantern chimney share a glass texture.
+fn prop_finish(path: &str, gltf: &Gltf, materials: &mut Assets<StandardMaterial>) {
+    let (name, roughness, metallic) = match path {
+        // Oxidised iron retains a diffuse response in the lantern's shadow.
+        "props/camp_lantern" => ("Iron", 1., 0.62),
+        "props/egg_incubator_cradle" => ("AmberGlass", 1.35, 1.),
+        // Broader highlights on waxy skin than on polished amber glass.
+        "props/lantern_pear" => ("OrchardPear", 1.28, 1.),
+        _ => return,
+    };
+    let Some(id) = gltf.named_materials.get(name) else {
+        return;
+    };
+    if materials.get(id).is_some_and(|m| {
+        m.metallic_roughness_texture.is_some()
+            && (m.perceptual_roughness != roughness || m.metallic != metallic)
+    }) {
+        if let Some(material) = materials.get_mut(id) {
+            material.perceptual_roughness = roughness;
+            material.metallic = metallic;
+        }
+    }
+}
+
 fn update_glow(
     island: Option<Res<IslandMaterials>>,
     gltfs: Option<Res<Assets<Gltf>>>,
@@ -500,11 +595,14 @@ fn update_glow(
     let Some(light) = island.light else {
         return;
     };
-    let dark = (1. - light.weather.x).max(light.weather.y * 0.82);
-    for (handle, (_, recipes)) in island.emitters.iter().zip(GLOW_ART) {
+    // Fade the twilight contribution with the remaining daylight. Taking the
+    // brighter of the two made the glass dim briefly as the wick brightened.
+    let dark = 1. - light.weather.x * (1. - 0.40 * light.weather.y);
+    for (handle, (path, recipes)) in island.emitters.iter().zip(GLOW_ART) {
         let Some(gltf) = gltfs.get(handle) else {
             continue;
         };
+        prop_finish(path, gltf, &mut materials);
         for recipe in *recipes {
             let Some(id) = gltf.named_materials.get(recipe.material) else {
                 continue;
@@ -519,10 +617,7 @@ fn update_glow(
                 original.green * intensity,
                 original.blue * intensity,
             );
-            if materials
-                .get(id)
-                .is_some_and(|material| material.emissive != glow)
-            {
+            if material.emissive != glow {
                 if let Some(material) = materials.get_mut(id) {
                     material.emissive = glow;
                 }
@@ -622,6 +717,65 @@ pub(in crate::production_voxel_renderer) fn filter_terrain_texture_with_anisotro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sky_updates_are_sparse_but_always_reach_the_weather_endpoint() {
+        let palette = |weights: Vec2| SkyLight {
+            weather: Vec4::new(1., 0., weights.x, weights.y),
+            horizon: weights.extend(0.).extend(1.),
+            ..default()
+        };
+        let mut uploaded = palette(Vec2::ZERO);
+        for end in [Vec2::X, Vec2::Y, Vec2::ZERO] {
+            let start = uploaded.weather.zw();
+            let mut writes = 0;
+            for frame in 1..=300 {
+                let t = atmosphere::smooth(0., 1., frame as f32 / 300.);
+                let next = palette(start.lerp(end, t));
+                if uploaded.needs_update(&next) {
+                    uploaded = next;
+                    writes += 1;
+                }
+                let error = (uploaded.weather.zw() - next.weather.zw()).abs();
+                assert!(error.max_element() < 1. / 64.);
+            }
+            assert!((1..=64).contains(&writes));
+            assert_eq!(uploaded.weather.zw(), end);
+            assert!(!uploaded.needs_update(&palette(end)));
+        }
+    }
+
+    #[test]
+    fn river_depth_uses_the_placed_bed_and_preserves_shared_vertex_colors() {
+        use bevy::mesh::{PrimitiveTopology, VertexAttributeValues::Float32x4};
+        let terrain = alife_world::island_v2_terrain();
+        let surface = terrain.surface();
+        let mut source = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        );
+        // Clipped bank vertex where bilinear sampling gives 11 cm of false depth.
+        let bank = [40.039555, 17.962975, 0.6645557];
+        source.insert_attribute(Mesh::ATTRIBUTE_POSITION, vec![bank]);
+        let pose = GlobalTransform::IDENTITY;
+        assert!(river_depth_mesh(&source, &pose, surface).is_none());
+        let color = [0.2, 0.4, 0.6, 1.0];
+        source.insert_attribute(Mesh::ATTRIBUTE_COLOR, vec![color]);
+        let read = |mesh: &Mesh| {
+            let Float32x4(colors) = mesh.attribute(Mesh::ATTRIBUTE_COLOR).unwrap() else {
+                panic!("expected float vertex colors");
+            };
+            colors[0]
+        };
+        for lift in [0.0, 0.5] {
+            let pose = GlobalTransform::from_translation(Vec3::Y * lift);
+            let mesh = river_depth_mesh(&source, &pose, surface).unwrap();
+            let packed = read(&mesh);
+            assert_eq!(packed[..3], color[..3]);
+            assert!((packed[3] + 1.0 + lift).abs() < 0.0001);
+        }
+        assert_eq!(read(&source), color);
+    }
 
     #[test]
     fn grass_and_water_follow_the_bed_below_the_walkable_bridge() {

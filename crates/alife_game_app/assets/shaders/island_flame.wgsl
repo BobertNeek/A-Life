@@ -24,7 +24,12 @@ fn plume(p: vec2<f32>, t: f32, center: f32, width: f32, height: f32) -> f32 {
 fn fragment(in: VertexOutput) -> FragmentOutput {
     let uv = in.uv;
     // Offset the two crossed log planes so the flames don't move in lockstep.
-    let time = globals.time + 2.71*abs(in.world_normal.x);
+    let clock = globals.time;
+    let time = clock + 2.71*abs(in.world_normal.x);
+    // Keep the same beat as the pavilion point light. The slower changes
+    // in fuel feed both the brightness and the height of the flame.
+    let fuel = sky_noise(vec2(clock*3.1,1.23)) - 0.5;
+    let pulse = 0.14*sin(clock*11.3) + 0.085*sin(clock*20.7) + 0.23*fuel;
     let p = vec2(uv.x-0.5,1.0-uv.y);
     let flow = vec2(5.6*p.x,3.3*p.y - 3.4*time);
     let wave = sky_noise(flow) - 0.5;
@@ -32,7 +37,7 @@ fn fragment(in: VertexOutput) -> FragmentOutput {
     // Stretch fine folds along the updraft.
     let eddy = sky_noise(flow*vec2(6.9,3.1) + curl*2.62 + vec2(wave*2.0,0.0)) - 0.5;
     let wobble = (wave + 0.53*curl + 0.22*eddy) * (0.055 + p.y*0.34);
-    let q = vec2(p.x + wobble, p.y - 0.12*curl);
+    let q = vec2(p.x + wobble, p.y*(1.0 - 0.20*fuel) - 0.12*curl);
     let middle = plume(q,time,0.036,0.148,0.80);
     let left = plume(q,time,-0.195,0.138,0.49);
     let right = plume(q,time,0.242,0.106,0.59);
@@ -45,9 +50,10 @@ fn fragment(in: VertexOutput) -> FragmentOutput {
     let detail = 1.0 - smoothstep(0.012,0.045,fwidth(p.x));
     let fold = eddy * detail;
     let body = 0.12*halo + flame*(0.81 + 0.14*fold - 0.17*p.y);
-    let core = smoothstep(0.16,0.84,shape-0.32*p.y+0.44*fold);
-    let streak = smoothstep(0.016,0.30,abs(shape-0.19+curl*0.14));
-    let density = (0.59+0.41*core) * (1.0-0.21*streak) + 0.32*fold;
+    // A brighter folded sheet catches the eye inside the translucent orange edge.
+    let rim = 1.0-smoothstep(0.012,0.105+aa,abs(shape-0.22+0.19*curl+0.16*fold));
+    let core = smoothstep(0.16,0.84,shape-0.32*p.y+0.44*fold+0.15*rim);
+    let density = 0.43 + 0.36*core + 0.25*rim + 0.31*fold;
     let heat = mix(vec3(1.5,0.10,0.006),radiance.rgb,smoothstep(-0.14,0.49,shape-0.14*p.y));
     let tongue = heat * density * mix(vec3(1.0),vec3(1.8,4.1,13.5),core);
 
@@ -56,18 +62,24 @@ fn fragment(in: VertexOutput) -> FragmentOutput {
     let ember = smoothstep(0.26,0.87,coal+0.22*wave);
     let bed = (1.0-smoothstep(0.10,0.32,p.y)) * (0.12+0.56*ember);
     let glow = radiance.rgb * vec3(0.78,0.31,0.10) * (0.32+0.68*ember);
-    let opacity = body + bed*(1.0-body);
-    // Both crossed planes share the hearth light's pulse. A slower fuel
-    // fluctuation keeps the peaks uneven, while the coals retain their heat.
-    let clock = globals.time;
-    let pulse = 0.14*sin(clock*11.3) + 0.085*sin(clock*20.7)
-        + 0.23*(sky_noise(vec2(clock*3.1,1.23))-0.5);
-    let color = mix(glow*(1.0+0.25*pulse),tongue*(1.0+pulse),body/max(opacity,0.0001));
+    let coal_weight = bed*(1.0-body);
+    let fire = body + coal_weight;
+    let lit = glow*((1.0+0.25*pulse)*coal_weight) + tongue*((1.0+pulse)*body);
+
+    // Thin exhaust drifts more slowly than the burning gases. Only reveal it
+    // in the gaps above the fire, leaving the stonework visible through it.
+    let draft = sky_noise(vec2(8.0*p.x + 0.9*wave, 3.2*p.y - 1.37*time));
+    let wisp = p.x + 0.28*(draft-0.5) + 0.12*curl;
+    let smoke = 0.105 * smoothstep(0.35,0.78,p.y) * (1.0-smoothstep(0.02,0.23,abs(wisp)))
+        * smoothstep(0.25,0.78,draft+0.32*wave) * (1.0-fire);
+    let haze = vec3(0.19,0.155,0.13) + vec3(0.36,0.12,0.02)*halo*(1.0+pulse);
+    let opacity = fire + smoke;
+    let color = (lit + haze*smoke) / max(opacity,0.0001);
 
     // Suppress the thin vertical seam where one crossed plane turns edge-on.
-    let eye = normalize(view.world_position - in.world_position.xyz);
-    let facing = abs(dot(eye,in.world_normal));
-    let alpha = envelope * opacity * smoothstep(0.025,0.36,facing);
+    let eye = view.world_position.xz - in.world_position.xz;
+    let facing = abs(dot(eye,in.world_normal.xz)) * inverseSqrt(max(dot(eye,eye),0.0001));
+    let alpha = envelope * opacity * smoothstep(0.25,0.60,facing);
     var surface = pbr_input_new();
     surface.world_position = in.world_position;
     surface.material.flags = STANDARD_MATERIAL_FLAGS_ALPHA_MODE_BLEND | STANDARD_MATERIAL_FLAGS_FOG_ENABLED_BIT;

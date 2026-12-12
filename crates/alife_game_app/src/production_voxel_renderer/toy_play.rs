@@ -23,6 +23,8 @@ pub(super) fn default_aim(
 }
 
 #[cfg(feature = "gpu-runtime")]
+mod articulation;
+#[cfg(feature = "gpu-runtime")]
 pub(super) use live::install;
 #[cfg(feature = "gpu-runtime")]
 mod live {
@@ -43,7 +45,98 @@ mod live {
         spawned: bool,
     }
 
+    /// The glTF origins sit on the floor. Keep the roll on the art child so
+    /// the hand, picking and ground contact all retain the shared care root.
+    #[derive(Component)]
+    struct Roll {
+        previous: Option<Vec3>,
+        orientation: Quat,
+        wheel: bool,
+    }
+
+    fn register_rolls(
+        mut commands: Commands,
+        art: Query<(Entity, &SceneRoot, &Transform), Added<live_food_projection::CareArt>>,
+    ) {
+        for (entity, scene, pose) in &art {
+            let Some(path) = scene.0.path() else { continue };
+            let wheel = match path.path().file_name().and_then(|name| name.to_str()) {
+                Some("wooden_bell_wheel.glb") => true,
+                Some("stitched_ball.glb") => false,
+                _ => continue,
+            };
+            commands.entity(entity).insert(Roll {
+                previous: None,
+                orientation: pose.rotation,
+                wheel,
+            });
+        }
+    }
+
+    impl Roll {
+        fn advance(&mut self, position: Option<Vec3>, radius: f32) {
+            let previous = std::mem::replace(&mut self.previous, position);
+            let (Some(from), Some(to)) = (previous, position) else {
+                return;
+            };
+            let travel = (to - from).with_y(0.);
+            let distance = travel.length();
+            // Match the care projection's cutoff for teleports and releases.
+            if !(0.0001..=0.72).contains(&distance) {
+                return;
+            }
+            let axis = Vec3::Y.cross(travel) / distance;
+            if self.wheel {
+                // Steer the local Z axle to the nearest perpendicular. Reversing
+                // travel then reverses the spin without flipping the bell over.
+                let axle = self.orientation * Vec3::Z;
+                let nearest = if axle.dot(axis) < 0. { -axis } else { axis };
+                self.orientation = Quat::from_rotation_arc(axle, nearest) * self.orientation;
+            }
+            self.orientation =
+                (Quat::from_axis_angle(axis, distance / radius) * self.orientation).normalize();
+        }
+    }
+
+    fn roll_art(
+        frame: Option<Res<LiveBrainPresentationFrameResource>>,
+        hand: Option<Res<god_hand::HandInteraction>>,
+        roots: Query<(&live_food_projection::LiveCareObject, &Transform), Without<Roll>>,
+        mut art: Query<(&ChildOf, &mut Transform, &mut Roll)>,
+    ) {
+        let Some(frame) = frame.filter(|f| f.is_changed()) else {
+            return;
+        };
+        let held = hand.as_ref().and_then(|hand| hand.held);
+        for (child, mut pose, mut roll) in &mut art {
+            let Ok((id, root)) = roots.get(child.parent()) else {
+                continue;
+            };
+            let Some(object) = frame.current.object(id.0) else {
+                continue;
+            };
+            let loose = object.carried_by.is_none() && held != Some(id.0);
+            // Measured from the exported soles to the hub and leather centre.
+            let radius = pose.scale.y * if roll.wheel { 0.313 } else { 0.202 };
+            roll.advance(loose.then_some(root.translation), radius);
+            // Undo the parent's sphere rotation, then pin the authored centre
+            // one visual radius above the original foot, even while carried.
+            let inverse = root.rotation.inverse();
+            let lift = live_food_projection::keepsake_lift(object);
+            pose.rotation = inverse * roll.orientation;
+            pose.translation =
+                inverse * (Vec3::Y * (radius - lift)) - pose.rotation * (Vec3::Y * radius);
+        }
+    }
+
     pub(in crate::production_voxel_renderer) fn install(app: &mut App) {
+        articulation::install(app);
+        app.add_systems(
+            Update,
+            (register_rolls, roll_art)
+                .chain()
+                .in_set(ProductionVoxelPresentationSet::ProceduralAnimation),
+        );
         app.init_resource::<Gesture>().add_systems(
             Update,
             (gesture.run_if(allowed), cancel.run_if(not(allowed)))

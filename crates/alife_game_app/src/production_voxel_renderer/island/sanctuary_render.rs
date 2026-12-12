@@ -1,6 +1,9 @@
 //! Render the world-owned sanctuary layout using its authored glTF scenes.
 use super::*;
 mod craft;
+mod playthings;
+mod roof;
+mod shrine;
 use alife_world::island_dressing::island_dressing;
 use alife_world::sanctuary::{sanctuary_placements, SanctuaryModel};
 use bevy::camera::primitives::Aabb;
@@ -36,6 +39,7 @@ type Fire = ExtendedMaterial<StandardMaterial, Flame>;
 struct HearthMaterial(Handle<Fire>);
 
 pub(super) fn install(app: &mut App) {
+    app.add_observer(playthings::dress);
     app.add_plugins(MaterialPlugin::<Fire>::default());
     let fire = app.world_mut().resource_mut::<Assets<Fire>>().add(Fire {
         base: StandardMaterial {
@@ -85,6 +89,9 @@ struct HearthLight {
 }
 
 #[derive(Component)]
+pub(super) struct PavilionBounce;
+
+#[derive(Component)]
 struct RainPuddle;
 
 #[derive(Component)]
@@ -127,7 +134,7 @@ pub(super) fn start(world: &mut World, terrain: &alife_world::WorldTerrain) {
         let model = placement.model;
         let path = format!("landscape/island-v2/sanctuary/{}.glb", model.asset());
         let load = |lod| server.load::<Scene>(GltfAssetLabel::Scene(lod).from_asset(path.clone()));
-        let pose = Transform::from_xyz(
+        let mut pose = Transform::from_xyz(
             placement.position.x,
             placement.position.y,
             placement.position.z,
@@ -135,6 +142,7 @@ pub(super) fn start(world: &mut World, terrain: &alife_world::WorldTerrain) {
         .with_rotation(Quat::from_rotation_y(placement.yaw))
         .with_scale(Vec3::splat(placement.scale));
         if !dressed || model == SanctuaryModel::Emberstone {
+            align_landmark(&mut pose, model.asset(), terrain.surface());
             let mut root = world.spawn((
                 Name::new(model.asset()),
                 SceneRoot(load(0)),
@@ -176,6 +184,27 @@ pub(super) fn start(world: &mut World, terrain: &alife_world::WorldTerrain) {
                 },
                 Fvr04ProductionRuntimeSceneRoot,
             ));
+            if !emberstone {
+                // Warm light reflected from the thatch reaches faces turned away from the fire.
+                let bounce = pose.transform_point(Vec3::new(0., 2.30, 1.35));
+                world.spawn((
+                    Name::new("Pavilion reflected firelight"),
+                    PavilionBounce,
+                    Transform::from_translation(bounce).looking_to(Vec3::NEG_Y, Vec3::Z),
+                    SpotLight {
+                        color: Color::srgb(1., 0.80, 0.58),
+                        intensity: 0.,
+                        range: 4.2,
+                        radius: 0.65,
+                        inner_angle: 0.78,
+                        outer_angle: 1.22,
+                        shadows_enabled: false,
+                        ..default()
+                    },
+                    Visibility::Hidden,
+                    Fvr04ProductionRuntimeSceneRoot,
+                ));
+            }
             let mote_source = pose.transform_point(if emberstone {
                 Vec3::new(0., 0.83, 0.)
             } else {
@@ -200,6 +229,29 @@ pub(super) fn start(world: &mut World, terrain: &alife_world::WorldTerrain) {
         }
     }
     spawn_mist_falls_cliff_rocks(world, terrain, &server);
+}
+
+fn align_landmark(pose: &mut Transform, kind: &str, surface: &alife_world::TerrainSurface) {
+    if !matches!(
+        kind,
+        "mossy_boulder_a" | "mossy_boulder_b" | "volcanic_emberstone" | "ancient_mother_tree"
+    ) {
+        return;
+    }
+    // IslandPlacement omits ground_normal. Reproduce build_island_dressing.py's
+    // centred grade, including where the footprint crosses a triangle edge.
+    // The anchor already includes the authored sink. Apply the tilt after yaw.
+    const D: f32 = 0.22;
+    let Vec3 { x, z, .. } = pose.translation;
+    if let [Some(west), Some(east), Some(north), Some(south)] = [
+        surface.bed_height(x - D, z),
+        surface.bed_height(x + D, z),
+        surface.bed_height(x, z - D),
+        surface.bed_height(x, z + D),
+    ] {
+        let up = Vec3::new(west - east, 2. * D, north - south).normalize();
+        pose.rotation = Quat::from_rotation_arc(Vec3::Y, up) * pose.rotation;
+    }
 }
 
 fn spawn_mist_falls_cliff_rocks(
@@ -285,17 +337,21 @@ fn configure_scene(
     for child in children.iter_descendants(ready.entity) {
         let mut entity = commands.entity(child);
         entity.insert(bevy::picking::Pickable::IGNORE);
-        if pavilion
-            && std::iter::once(child)
-                .chain(parents.get(child).ok().map(ChildOf::parent))
-                .any(|id| {
-                    names
-                        .get(id)
-                        .is_ok_and(|name| name.as_str().starts_with("Thatched_roof_Thatch_"))
-                })
-        {
+        if pavilion {
             if let Ok((mesh, Some(material))) = meshes.get(child) {
-                craft::dress(&mut entity, mesh, material, &mut shapes, &mut materials);
+                let part = |prefix: &str| {
+                    std::iter::once(child)
+                        .chain(parents.get(child).ok().map(ChildOf::parent))
+                        .any(|id| names.get(id).is_ok_and(|n| n.as_str().starts_with(prefix)))
+                };
+                if part("Thatched_roof_Thatch_") {
+                    craft::dress(&mut entity, mesh, material, &mut shapes, &mut materials);
+                    entity.queue(roof::finish_reeds);
+                } else if part("Frame_Timber_") {
+                    if let Some(frame) = shapes.get(&mesh.0).and_then(roof::grain) {
+                        entity.insert(Mesh3d(shapes.add(frame)));
+                    }
+                }
             }
         }
         if names
@@ -568,7 +624,9 @@ fn update_dressing(world: &mut World, focus: Vec3) {
             } else {
                 165.
             };
-            if distance > limit {
+            // The mother tree has no batched canopy. Keep its own third
+            // scene beyond the forest handoff, with the usual shadow cutoff.
+            if distance > limit && row.kind != SanctuaryModel::MotherTree.asset() {
                 if let Some(&(entity, _)) = dressing.active.get(&index) {
                     // Keep the parent alive while Bevy may still be attaching
                     // asynchronous glTF children. The hidden instance can be reused.
@@ -604,12 +662,16 @@ fn update_dressing(world: &mut World, focus: Vec3) {
                         server.load(GltfAssetLabel::Scene(level).from_asset(row.asset.clone()))
                     })
                 });
+                let mut pose = Transform::from_translation(position)
+                    .with_rotation(Quat::from_rotation_y(row.yaw))
+                    .with_scale(Vec3::splat(row.scale));
+                if let Some(island) = world.get_resource::<IslandAssets>() {
+                    align_landmark(&mut pose, &row.kind, &island.surface);
+                }
                 let mut root = world.spawn((
                     Name::new(row.kind.clone()),
                     SceneRoot(scenes[lod].clone()),
-                    Transform::from_translation(position)
-                        .with_rotation(Quat::from_rotation_y(row.yaw))
-                        .with_scale(Vec3::splat(row.scale)),
+                    pose,
                     Fvr04ProductionRuntimeSceneRoot,
                     DressingRange(true),
                     bevy::picking::Pickable::IGNORE,
@@ -618,6 +680,9 @@ fn update_dressing(world: &mut World, focus: Vec3) {
                     root.insert(SmallDressing);
                 }
                 root.observe(configure_scene);
+                if matches!(row.kind.as_str(), "lineage_shrine" | "stepping_stones") {
+                    root.observe(shrine::dress);
+                }
                 dressing.active.insert(index, (root.id(), lod));
                 added += 1;
             }

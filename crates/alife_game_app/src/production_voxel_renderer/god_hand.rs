@@ -21,9 +21,9 @@ fn pose_transform(camera_rotation: Quat, contact: Vec3, extent: f32, state: usiz
     let right = camera_rotation * Vec3::X;
     let heading = (-right.z).atan2(right.x);
     let dip: f32 = match state {
-        1 => 15.0,
-        2 | 3 => 22.0,
-        _ => 9.0,
+        1 => 8.0,
+        2 | 3 => 11.0,
+        _ => 5.0,
     };
     let rotation = Quat::from_rotation_y(heading + 37_f32.to_radians())
         * Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2 - dip.to_radians())
@@ -47,9 +47,37 @@ fn pointer_scale(extent: f32, carrying: bool) -> f32 {
         (extent / 24.0).clamp(0.1, 70.0)
     }
 }
+
+/// Raise only the visible hand. Keep the ray hit and the pose's X/Z anchor fixed.
+fn clear_ground(
+    pose: &mut Transform,
+    state: usize,
+    ground: Vec3,
+    height: impl Fn(Vec3) -> Option<f32>,
+) {
+    let scale = pose.scale.x;
+    let across = pose.rotation * Vec3::NEG_X;
+    let back = across.cross(Vec3::Y);
+    // Bounds of the skinned Hover and Release poses at five degrees. The
+    // fingers reach 0.196 below the anchor, the wrist sits at least 0.21 above.
+    let mut floor = ground.y + 0.20 * scale;
+    for z in [-0.10, 0.50, 1.10, 1.70, 2.32] {
+        let depth = if z <= 1.10 { 0.20 } else { -0.18 };
+        for x in [-0.50, 0.22, 0.94] {
+            let at = ground + (across * x + back * z) * scale;
+            if let Some(y) = height(at) {
+                floor = floor.max(y + depth * scale);
+            }
+        }
+    }
+    let anchor = pose.transform_point(POSE_CONTACTS[state]);
+    pose.translation.y += (floor + 0.07 - anchor.y).max(0.);
+}
+
 #[derive(Resource, Default)]
 pub(super) struct HandInteraction {
     pub ground: Option<Vec3>,
+    ground_hover: bool,
     pressed: Option<(StableVoxelObjectRef, f64, Vec2)>,
     pub held: Option<WorldEntityId>,
     pub placement_valid: Option<bool>,
@@ -1002,11 +1030,11 @@ pub(super) fn input(
                 frame.refresh_world_objects(runtime.runtime.world());
             }
         }
-        // The pointing fingertip belongs on the picked body, not one metre above
-        // the terrain behind it. A committed hold or stroke still takes priority.
+        // A committed hold or stroke takes priority over the hovered body.
         let contact = contact_id(&hand)
             .or_else(|| hand.stroke.map(|(id, _)| id))
             .or_else(|| selection.hovered.and_then(|target| target.stable_id));
+        hand.ground_hover = contact.is_none();
         if let Some(id) = contact {
             hand.position = runtime.runtime.world().entity(id).map(|object| {
                 let scale = creatures
@@ -1021,12 +1049,13 @@ pub(super) fn input(
                 )
             });
         } else {
-            hand.position = hand.ground.map(|p| p + Vec3::Y * 1.0);
+            hand.position = hand.ground;
         }
     }
     #[cfg(not(feature = "gpu-runtime"))]
     {
-        hand.position = hand.ground.map(|p| p + Vec3::Y * 1.0);
+        hand.ground_hover = true;
+        hand.position = hand.ground;
         let _ = &mut frame;
         let _ = &mut selection;
     }
@@ -1045,6 +1074,7 @@ pub(super) fn animate(
     menu: Option<Res<menu::MenuState>>,
     dock: Option<Res<care_dock::State>>,
     hand: Res<HandInteraction>,
+    surface: Res<creature_grounding::RenderedTerrainSurface>,
     selection: Res<Fvr03ProductionVoxelSelectionResource>,
     cameras: Query<(&Transform, &Projection), HandCameraFilter>,
     mut hands: Query<(&mut Transform, &mut Visibility), HandTransformFilter>,
@@ -1108,6 +1138,9 @@ pub(super) fn animate(
                 stroke_offset(start, time.elapsed_secs_f64(), camera.rotation, extent)
             });
             *transform = pose_transform(camera.rotation, contact + stroke, extent, state);
+            if visible && hand.ground_hover && matches!(state, 0 | 4) {
+                clear_ground(&mut transform, state, contact, |at| surface.height(at));
+            }
         }
     }
     if let Ok((_, mut cursor)) = windows.single_mut() {
@@ -1264,7 +1297,9 @@ mod tests {
             let camera = Quat::from_rotation_y(1.2) * Quat::from_rotation_x(pitch);
             for (state, anchor) in POSE_CONTACTS.into_iter().enumerate() {
                 let pose = pose_transform(camera, point, 20., state);
-                assert!((pose.rotation * Vec3::NEG_Z).y > 0.9);
+                assert!((pose.rotation * Vec3::NEG_Z).y > 0.98);
+                let scale = if state == 3 { 1. } else { 20. / 24. };
+                assert_eq!(pose.scale, Vec3::splat(scale));
                 let fingers = pose.rotation * Vec3::Y;
                 assert!(fingers.dot(camera * Vec3::X) < -0.5);
                 assert!((-0.4..0.0).contains(&fingers.y));
@@ -1274,6 +1309,39 @@ mod tests {
                         .distance(point + Vec3::Y * lift)
                         < 1e-5
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn ground_hover_clears_fingers_and_wrist_without_moving_the_aim() {
+        let ground = Vec3::new(3., 7., -2.);
+        // Lowest skinned fingertip in each clip and the trailing wrist.
+        for (state, tip) in [
+            (0, Vec3::new(-0.15797, 2.15985, 0.55599)),
+            (4, Vec3::new(-0.16386, 2.21449, 0.48093)),
+        ] {
+            for extent in [1., 8., 30., 96.] {
+                for yaw in [0., 1.4, -2.5] {
+                    let camera = Quat::from_rotation_y(yaw);
+                    let original = pose_transform(camera, ground, extent, state);
+                    for grade in [Vec3::ZERO, Vec3::X, Vec3::NEG_X, Vec3::Z, Vec3::NEG_Z] {
+                        let height = |at: Vec3| ground.y + (at - ground).dot(grade) * 0.65;
+                        let mut pose = original;
+                        clear_ground(&mut pose, state, ground, |at| Some(height(at)));
+                        let aim = pose.transform_point(POSE_CONTACTS[state]);
+                        assert!((aim - ground).with_y(0.).length() < 1e-5);
+                        assert_eq!(pose.scale, original.scale);
+                        assert_eq!(pose.rotation, original.rotation);
+                        if grade == Vec3::ZERO && extent <= 30. {
+                            assert!(aim.y - ground.y < 0.4);
+                        }
+                        for point in [tip, Vec3::new(0.07339, 0.0002, 0.04114)] {
+                            let p = pose.transform_point(point);
+                            assert!(p.y >= height(p) + 0.06);
+                        }
+                    }
+                }
             }
         }
     }

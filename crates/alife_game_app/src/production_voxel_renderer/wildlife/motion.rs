@@ -58,7 +58,7 @@ impl Motion<'_, '_> {
             MeadowBunny => 8,
             RiverOtter => 7,
             BristleBoar => 6,
-            CoastalGull | ForestSongbird | SunButterfly | ReedDragonfly => 3,
+            CoastalGull | ForestSongbird | SunButterfly | ReedDragonfly => 5,
             _ => return,
         };
         let pose = |i| transform(kind, i, tick, actor.id, swim);
@@ -159,16 +159,52 @@ fn transform(kind: WildlifeKind, i: usize, tick: f32, id: u16, swim: f32) -> Tra
     let stride = t * 19. + phase;
     let hop = t * 7.;
     match kind {
-        CoastalGull | ForestSongbird | SunButterfly | ReedDragonfly => {
-            let (height, reach, stroke) = match kind {
-                CoastalGull => {
-                    // Interleave flapping and gliding.
-                    let effort = smooth(-0.28, 0.48, (1.46 * t + phase).sin());
-                    (0.106, 0.055, (12. * t + phase).sin() * effort * 0.55 - 0.09)
-                }
-                ForestSongbird => (0.079, 0.035, (27. * t + phase).sin() * 0.81),
-                SunButterfly => (0.027, 0.004, (22. * t + phase).sin() * 0.69 + 0.04),
-                _ => (0.045, 0.005, (35. * t + phase).sin() * 0.27),
+        CoastalGull | ForestSongbird => {
+            let gull = kind == CoastalGull;
+            let (height, reach, wrist, beat, effort) = if gull {
+                // Straighten the long handwing on the glide.
+                (
+                    0.106,
+                    0.055,
+                    Vec3::new(-0.08, 0.22, side * 0.46),
+                    12. * t + phase,
+                    smooth(-0.28, 0.48, (1.46 * t + phase).sin()),
+                )
+            } else {
+                (
+                    0.079,
+                    0.035,
+                    Vec3::new(0.02, 0.095, side * 0.133),
+                    27. * t + phase,
+                    1.,
+                )
+            };
+            let stroke = if gull {
+                beat.sin() * effort * 0.55 - 0.09
+            } else {
+                beat.sin() * 0.81
+            };
+            let shoulder = pivot(
+                Vec3::new(0., height, side * reach),
+                Quat::from_rotation_x(-side * stroke),
+            );
+            if i <= 2 {
+                return shoulder;
+            }
+            // The primaries trail the wrist on the recovery stroke. These
+            // joints are siblings, so carry the shoulder rotation through.
+            let flex = effort * beat.cos() * if gull { 0.23 } else { 0.37 };
+            shoulder * pivot(wrist, Quat::from_rotation_x(side * flex))
+        }
+        SunButterfly | ReedDragonfly => {
+            // Butterfly hindwings follow the forewings closely. Dragonflies
+            // row with two independent pairs of wings on the same thorax.
+            let (height, reach, stroke) = if kind == SunButterfly {
+                let beat = 22. * t + phase - if i > 2 { 0.19 } else { 0. };
+                (0.027, 0.004, beat.sin() * 0.69 + 0.04)
+            } else {
+                let beat = 35. * t + phase - if i > 2 { 1.92 } else { 0. };
+                (0.045, 0.005, beat.sin() * 0.27)
             };
             pivot(
                 Vec3::new(0., height, side * reach),
@@ -210,7 +246,7 @@ fn transform(kind: WildlifeKind, i: usize, tick: f32, id: u16, swim: f32) -> Tra
             let (x, y, swing) = match kind {
                 MeadowBunny => (
                     if front { -0.087 } else { 0.148 },
-                    0.15,
+                    0.09,
                     hop.sin().max(0.) * (if front { -0.49 } else { 0.61 }),
                 ),
                 RiverOtter => (
@@ -254,20 +290,34 @@ pub(super) fn weights(kind: WildlifeKind, p: Vec3, tile: u16) -> (u16, u16, f32)
     let right = u16::from(p.z > 0.);
     let leg = |split: f32| 2 + right + 2 * u16::from(p.x > split);
     match kind {
+        CoastalGull if p.z.abs() > 0.36 => (2 - right, 4 - right, smooth(0.36, 0.57, p.z.abs())),
         CoastalGull => (0, 2 - right, smooth(0.085, 0.19, p.z.abs())),
+        ForestSongbird if p.z.abs() > 0.10 => (2 - right, 4 - right, smooth(0.10, 0.17, p.z.abs())),
         ForestSongbird => (0, 2 - right, smooth(0.057, 0.08, p.z.abs())),
+        SunButterfly if tile == 4 => (0, 4 - right, 1.),
+        ReedDragonfly if tile == 5 => (0, 4 - right, 1.),
         SunButterfly | ReedDragonfly if matches!(tile, 4 | 5) => (0, 2 - right, 1.),
-        RiverOtter if tile == 1 && p.x > 0.41 => (0, 6, smooth(0.42, 0.76, p.x)),
+        // The underside of the first tail ring sits slightly forward of the
+        // hind knees. Keep the entire ring on the pelvis during a paddle.
+        RiverOtter if tile == 1 && (p.x > 0.41 || p.x > 0.39 && p.z.abs() < 0.10) => {
+            (0, 6, smooth(0.42, 0.76, p.x))
+        }
         RiverOtter if matches!(tile, 1 | 2) && p.y < 0.30 => (0, leg(0.), smooth(0.27, 0.10, p.y)),
         RiverOtter => (0, 1, smooth(-0.14, -0.35, p.x)),
         MeadowBunny if p.y > 0.355 => (1, 6 + right, smooth(0.38, 0.45, p.y)),
-        MeadowBunny if p.y < 0.12 => (
+        // Swing from the ankle, leaving the haunch above it in place. The
+        // hind toes reach forward to x=-0.032, just behind the foreleg.
+        MeadowBunny if p.y < 0.105 => (
             0,
-            leg(-0.06),
-            smooth(0.12, 0.047, p.y) * smooth(0.022, 0.063, p.z.abs()),
+            leg(-0.04),
+            smooth(0.105, 0.038, p.y) * smooth(0.022, 0.063, p.z.abs()),
         ),
         MeadowBunny => (0, 1, smooth(-0.04, -0.145, p.x)),
-        BristleBoar if p.y < 0.31 && p.x > -0.54 => (0, leg(0.), smooth(0.31, 0.14, p.y)),
+        // The forward hoof reaches x=-0.553. Include the full charcoal toe,
+        // otherwise the front ring of the hoof moves with the snout.
+        BristleBoar if p.y < 0.31 && (tile == 5 || p.x > -0.54) => {
+            (0, leg(0.), smooth(0.31, 0.14, p.y))
+        }
         BristleBoar => (0, 1, smooth(-0.27, -0.55, p.x)),
         _ => (0, 0, 0.),
     }

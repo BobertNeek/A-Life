@@ -149,6 +149,10 @@ def models(src):
             if folder != WILD:
                 shade(g)
             finish_materials(g, dest, folder == WILD)
+            if folder == ISLAND / "props" and path.name == "camp_lantern.glb":
+                from build_island_lantern import fit_lantern
+
+                fit_lantern(g)
             g.write(dest)
             print("PBR", path.stem, flush=True)
 

@@ -18,18 +18,34 @@ struct Stone {
 }
 
 impl Stone {
-    fn face(&mut self, points: [Vec3; 4], tint: Vec3, wet: f32) {
+    fn face(&mut self, mut points: [Vec3; 4], mut corners: [Vec3; 4], tint: Vec3, wet: f32) {
         let [a, b, c, d] = points;
-        let normal = (b - a).cross(c - a).normalize_or_zero();
-        let other = (b - c).cross(d - c).normalize_or_zero();
+        let mut normal = (b - a).cross(c - a).normalize_or_zero();
+        let mut other = (b - c).cross(d - c).normalize_or_zero();
+        // Uneven bevels can fold back on themselves across the b-c split.
+        // Use the a-d diagonal only where it restores a continuous face.
+        if normal.dot(other) < 0. {
+            let first = (d - b).cross(a - b).normalize_or_zero();
+            let second = (d - a).cross(c - a).normalize_or_zero();
+            if first.dot(second) > 0. {
+                points = [b, d, a, c];
+                corners = [corners[1], corners[3], corners[0], corners[2]];
+                normal = first;
+                other = second;
+            }
+        }
         if normal == Vec3::ZERO || other == Vec3::ZERO {
             return;
         }
         let common = (normal + other).normalize_or(normal);
         let first = self.positions.len() as u32;
-        for (p, n) in points.into_iter().zip([normal, common, common, other]) {
+        for ((p, n), corner) in points
+            .into_iter()
+            .zip([normal, common, common, other])
+            .zip(corners)
+        {
             self.positions.push(p.to_array());
-            self.normals.push(n.to_array());
+            self.normals.push(worn_edge(n, corner).to_array());
             self.colors.push(tint.extend(wet).to_array());
         }
         self.indices
@@ -38,19 +54,42 @@ impl Stone {
 
     // Build individual fractured slabs. Two broken bevels catch highlights,
     // while the cap and the underside meet the next band at different depths.
-    fn slab(&mut self, center: Vec3, front: Vec3, half: Vec3, seed: u32, wet: f32) {
-        let front = Quat::from_rotation_y((scatter(seed) - 0.5) * 0.84) * front;
+    fn slab(
+        &mut self,
+        center: Vec3,
+        front: Vec3,
+        half: Vec3,
+        seed: u32,
+        wet: f32,
+        surface: Option<&alife_world::TerrainSurface>,
+    ) {
+        let front = Quat::from_rotation_y((scatter(seed) - 0.5) * 0.35) * front;
         let side = Vec3::Y.cross(front);
-        let tilt = (scatter(seed + 1) - 0.5) * 0.74;
-        let lean = (scatter(seed + 2) - 0.5) * 0.53;
+        // A single steep triangle can point across a switchback. Pull in
+        // just the unsupported end when its underside clears the ground.
+        // The falls use their own authored water elevations.
+        let reach = |sign: f32| {
+            let end = center + side * (sign * half.x);
+            let Some(bed) = surface.and_then(|s| s.height(end.x, end.z)) else {
+                return 1.;
+            };
+            let gap = (center.y - half.y - bed).max(0.);
+            (half.y / (half.y + gap)).max(0.38)
+        };
+        let ends = [reach(-1.), reach(1.)];
+        // Neighbouring fractures share the same bedding plane. Keep small
+        // differences between blocks without pitching their ends into space.
+        let bedding = (center.x * 0.104 - center.z * 0.083 + center.y * 0.029).sin();
+        let tilt = bedding * 0.105 + (scatter(seed + 1) - 0.5) * 0.23;
+        let lean = (scatter(seed + 2) - 0.5) * 0.38;
         // Exposed bedding dips down the slope. Erode one shoulder more
         // than the other, leaving wedges instead of level, square ledges.
         let dip = 0.12 + scatter(seed + 5) * 0.41;
         let shoulder = 0.38 + scatter(seed + 64) * 0.44;
         let crown = 0.09 + scatter(seed + 65) * 0.29;
-        let hue = scatter(seed + 3);
-        let pigment = Vec3::new(0.101, 0.115, 0.136).lerp(Vec3::new(0.256, 0.201, 0.149), hue)
-            * (0.67 + 0.61 * scatter(seed + 4));
+        let hue = 0.25 + 0.22 * bedding + 0.49 * scatter(seed + 3);
+        let pigment = Vec3::new(0.112, 0.129, 0.148).lerp(Vec3::new(0.238, 0.184, 0.139), hue)
+            * (0.84 + 0.32 * scatter(seed + 4));
         let mut rings = [[Vec3::ZERO; 8]; 4];
         let mut caps = [Vec3::ZERO; 2];
         for (i, (x, z)) in [
@@ -67,7 +106,7 @@ impl Stone {
         .enumerate()
         {
             let k = seed + 6 + i as u32 * 7;
-            let x = x + (scatter(k) - 0.5) * 0.31;
+            let x = (x + (scatter(k) - 0.5) * 0.31) * ends[usize::from(x > 0.)];
             let z = z + (scatter(k + 1) - 0.5) * 0.28;
             let top = 0.59 + scatter(k + 2) * 0.55;
             let bottom = -0.61 - scatter(k + 3) * 0.62;
@@ -91,12 +130,29 @@ impl Stone {
                 }
             }
         }
+        // One shared normal per corner of the broken bevel, before duplicating
+        // vertices for each facet. This adds no geometry or runtime mesh work.
+        let mut corners = [[Vec3::ZERO; 8]; 4];
+        for j in 0_usize..4 {
+            for i in 0..8 {
+                let around = rings[j][(i + 1) % 8] - rings[j][(i + 7) % 8];
+                let below = if j == 0 { caps[0] } else { rings[j - 1][i] };
+                let above = if j == 3 { caps[1] } else { rings[j + 1][i] };
+                corners[j][i] = (above - below).cross(around).normalize_or_zero();
+            }
+        }
         for j in 0..3 {
             for i in 0..8 {
                 let n = (i + 1) % 8;
                 self.face(
                     [rings[j][i], rings[j + 1][i], rings[j][n], rings[j + 1][n]],
-                    pigment * [0.49, 0.88, 1.02][j],
+                    [
+                        corners[j][i],
+                        corners[j + 1][i],
+                        corners[j][n],
+                        corners[j + 1][n],
+                    ],
+                    pigment * [0.61, 0.93, 1.0][j],
                     wet,
                 );
             }
@@ -112,9 +168,10 @@ impl Stone {
                     normal = -normal;
                 }
                 let first = self.positions.len() as u32;
-                for p in [caps[j], b, a] {
+                let rim = corners[ring];
+                for (p, corner) in [(caps[j], normal), (b, rim[(i + 1) % 8]), (a, rim[i])] {
                     self.positions.push(p.to_array());
-                    self.normals.push(normal.to_array());
+                    self.normals.push(worn_edge(normal, corner).to_array());
                     self.colors.push(
                         (pigment * if j == 0 { 0.33 } else { 1.03 })
                             .extend(wet)
@@ -140,6 +197,12 @@ impl Stone {
         .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, self.colors)
         .with_inserted_indices(Indices::U32(self.indices))
     }
+}
+
+fn worn_edge(face: Vec3, corner: Vec3) -> Vec3 {
+    // Keep the split sharp where the two sides of a fracture oppose each other.
+    face.lerp(corner, 0.38 * face.dot(corner).clamp(0., 1.))
+        .normalize_or(face)
 }
 
 fn terraces(surface: &alife_world::TerrainSurface) -> BTreeMap<(usize, usize), Stone> {
@@ -201,16 +264,22 @@ fn terraces(surface: &alife_world::TerrainSurface) -> BTreeMap<(usize, usize), S
                 let Some((bed, [sx, sz])) = surface.sample(pos.x, pos.z) else {
                     continue;
                 };
-                if sx.hypot(sz) < 0.54 {
+                let local_grade = sx.hypot(sz);
+                if local_grade < 0.54 || surface.walkable(pos.x, pos.z) {
                     continue;
                 }
-                pos.y = bed - 0.58;
+                let downhill = Vec3::new(-sx, 0., -sz) / local_grade;
+                // On a convex turn, a long slab tangent to the original
+                // contour can jut across the trail. Follow the new contour
+                // and shorten the ends where the grade eases into a shelf.
+                let exposure = ((local_grade - 0.54) / 0.85).clamp(0., 1.);
                 let half = Vec3::new(
-                    3.2 + scatter(k + 1) * 2.64,
-                    (height / bands as f32) * (0.64 + 0.61 * scatter(k + 2)),
-                    thickness * (0.66 + 0.52 * scatter(k + 3)),
+                    (3.2 + scatter(k + 1) * 2.64) * (0.73 + 0.27 * exposure),
+                    (height / bands as f32) * (0.68 + 0.46 * scatter(k + 2)),
+                    thickness * (0.61 + 0.44 * scatter(k + 3)),
                 );
-                group.slab(pos, front, half, k + 4, 0.);
+                pos.y = bed - 0.42 - half.y * (0.41 - 0.20 * exposure);
+                group.slab(pos, downhill, half, k + 4, 0., Some(surface));
             }
         }
     }
@@ -252,6 +321,7 @@ fn gorge() -> Stone {
                         ),
                         s + 8,
                         1. - m as f32 * 0.42,
+                        None,
                     );
                 }
             }
@@ -266,6 +336,7 @@ fn gorge() -> Stone {
                     Vec3::new(scale, scale * 0.95, scale * 0.83),
                     s + 10,
                     1.,
+                    None,
                 );
             }
         }

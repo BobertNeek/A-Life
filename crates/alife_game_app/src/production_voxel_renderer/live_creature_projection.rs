@@ -158,10 +158,10 @@ pub(super) fn project_live_world_to_fvr04_creature_roots(world: &mut World) {
                     return;
                 }
 
-                let tile_summaries = world
-                    .get_resource::<Fvr03ProductionVoxelSceneResource>()
-                    .map(|scene| scene.tile_summaries_by_tile.clone())
-                    .unwrap_or_default();
+                // Preparation only reads the scene. Borrow its tile index until
+                // the batch is ready so a single birth never copies the terrain.
+                let scene = world.resource::<Fvr03ProductionVoxelSceneResource>();
+                let tile_summaries = &scene.tile_summaries_by_tile;
                 let mut newborns = Vec::with_capacity(pending_newborns.len());
                 for object in pending_newborns {
                     let Some(appearance) = frame.current.organism(object.id).and_then(|row| {
@@ -194,29 +194,18 @@ pub(super) fn project_live_world_to_fvr04_creature_roots(world: &mut World) {
                         newborns.push(record);
                     }
                 }
-                let max_visible = world
-                    .get_resource::<Fvr04CreatureSpawnContext>()
-                    .map(|context| usize::from(context.settings.max_visible_creatures))
-                    .unwrap_or(0);
-                let current_visible = world
-                    .get_resource::<Fvr03ProductionVoxelSceneResource>()
-                    .map(|scene| scene.creature_render_count)
-                    .unwrap_or(0);
-                newborns.truncate(max_visible.saturating_sub(current_visible));
+                let Some(context) = world.get_resource::<Fvr04CreatureSpawnContext>() else {
+                    return;
+                };
+                let max_visible = usize::from(context.settings.max_visible_creatures);
+                newborns.truncate(max_visible.saturating_sub(scene.creature_render_count));
                 if newborns.is_empty() {
                     return;
                 }
 
-                let prepared = {
-                    let Some(context) = world.remove_resource::<Fvr04CreatureSpawnContext>() else {
-                        return;
-                    };
-                    let result = prepare_fvr04_creature_batch(&newborns, &tile_summaries, &context);
-                    world.insert_resource(context);
-                    let Ok(prepared) = result else {
-                        return;
-                    };
-                    prepared
+                let Ok(prepared) = prepare_fvr04_creature_batch(&newborns, tile_summaries, context)
+                else {
+                    return;
                 };
                 let added_scene = spawn_fvr04_prepared_creature_batch(world, prepared);
                 let added_count = added_scene.rendered_creature_count;

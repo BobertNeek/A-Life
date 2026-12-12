@@ -2254,7 +2254,8 @@ pub fn spawn_fvr03_production_voxel_scene(
             orchard::sync_plants,
             wildlife::sync,
             live_food_projection::animate_lanterns,
-            orchard::fx::project,
+            // Flush newly sown beds before positioning their first receipt.
+            orchard::fx::project.after(orchard::sync_plants),
             orchard::fx::drift,
         )
             .in_set(ProductionVoxelPresentationSet::AuthoritativeProjection),

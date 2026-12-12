@@ -20,8 +20,11 @@ fn sky_gradient(light: SkyLight, dir: vec3<f32>) -> vec3<f32> {
     let horizon = light.horizon.rgb + vec3(0.81, 0.24, 0.035) * turn;
     let zenith = light.zenith.rgb * mix(1.0, 0.14 + 0.86 * light.weather.x, light.weather.z);
     let blue = mix(horizon, zenith, height);
-    let scatter = light.weather.x * clear * (0.14 + 0.24 * forward);
-    return blue + scatter * vec3(0.28, 0.50, 0.82);
+    // Separate blue skylight from the warmer forward scatter in the
+    // marine layer. Keep the strongest colour away from the sun.
+    let diffuse = vec3(0.020, 0.064, 0.160) * (1.0 + 0.52 * forward);
+    let marine = vec3(0.24, 0.205, 0.155) * forward * forward * (1.0 - 0.84 * height);
+    return blue + light.weather.x * clear * (diffuse + marine);
 }
 
 fn sky_hash(p: vec2<f32>) -> f32 {

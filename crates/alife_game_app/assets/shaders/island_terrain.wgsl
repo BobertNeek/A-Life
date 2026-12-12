@@ -65,6 +65,14 @@ const TURN: mat2x2<f32> = mat2x2<f32>(
     vec2(0.798636, 0.601815), vec2(-0.601815, 0.798636),
 );
 
+// The cuts below the summit alternate between grid-aligned faces. Turn both
+// wall projections across the grid so neither collapses along a switchback.
+// The normal and tangent axes must follow the same turn as the coordinates.
+fn wall_frame(v: vec3<f32>) -> vec3<f32> {
+    let xz = TURN * v.xz;
+    return vec3(xz.x, v.y, xz.y);
+}
+
 struct Contact {
     contrast: f32,
     slope: vec2<f32>,
@@ -73,7 +81,7 @@ struct Contact {
 
 // Each atlas slot has an authored border. Mirror within the inset interior and
 // supply unwrapped gradients so that folds cannot select a different mip.
-fn contact_tap(slot: vec2<f32>, p: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> Contact {
+fn atlas_contact(slot: vec2<f32>, p: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, with_orm: bool) -> Contact {
     let fold = fract(p * 0.5) * 2.0 - 1.0;
     let sign = select(vec2(1.0), vec2(-1.0), fold > vec2(0.0));
     let scale = 0.216;
@@ -81,12 +89,21 @@ fn contact_tap(slot: vec2<f32>, p: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> C
     let gx = dx * sign * scale;
     let gy = dy * sign * scale;
     let bump = textureSampleGrad(contact_normal, contact_normal_sampler, uv, gx, gy);
-    let orm = textureSampleGrad(contact_roughness, contact_roughness_sampler, uv, gx, gy).rgb;
+    // Distant banks need only the normal and its packed luminance. Even the
+    // grass/gravel crossfade uses at most two atlas reads for the bank.
+    var orm = vec3(1.0);
+    if with_orm {
+        orm = textureSampleGrad(contact_roughness, contact_roughness_sampler, uv, gx, gy).rgb;
+    }
     // Alpha holds the baked linear luminance. The neutral dye is sRGB 199.
     let contrast = clamp(bump.a / 0.571, 0.49, 1.69);
     let normal_fade = smoothstep(vec2(0.0), vec2(0.08), 1.0 - abs(fold))
         * smoothstep(vec2(0.0), vec2(0.08), abs(fold));
     return Contact(contrast, (bump.xy * 2.0 - 1.0) * sign * normal_fade, orm);
+}
+
+fn contact_tap(slot: vec2<f32>, p: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> Contact {
+    return atlas_contact(slot,p,dx,dy,true);
 }
 
 fn blend_contact(a: Contact, b: Contact, w: f32) -> Contact {
@@ -108,16 +125,16 @@ fn contact_pair(slot_a: vec2<f32>, slot_b: vec2<f32>, p: vec2<f32>,
 // Project each exposed face independently. Blending coordinates instead makes
 // the mip level and texture scale depend on how fast the face turns.
 fn wall_contact(p: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>,
-                n: vec3<f32>, east: vec3<f32>, south: vec3<f32>) -> Contact {
+                n: vec3<f32>, east: vec3<f32>, south: vec3<f32>, with_orm: bool) -> Contact {
     let side = smoothstep(0.11, 0.89, n.x*n.x / max(0.001, dot(n.xz,n.xz)));
     var face: Contact;
     var bump: vec3<f32>;
     if side < 1.0 {
-        face = contact_tap(vec2(3.0, 1.0), p.xy, dx.xy, dy.xy);
+        face = atlas_contact(vec2(3.0, 1.0), p.xy, dx.xy, dy.xy, with_orm);
         bump = vec3(face.slope, 0.0);
     }
     if side > 0.0 {
-        let other = contact_tap(vec2(0.0, 2.0), p.zy, dx.zy, dy.zy);
+        let other = atlas_contact(vec2(0.0, 2.0), p.zy, dx.zy, dy.zy, with_orm);
         face = blend_contact(face, other, side);
         bump = mix(bump, vec3(0.0,other.slope.y,other.slope.x), side);
     }
@@ -129,7 +146,7 @@ fn wall_contact(p: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>,
 // slopes of the summit's switchbacks. On steep ground, fit a broader
 // plane to the height field, independent of chunk tessellation.
 fn cliff_normal(uv: vec2<f32>, cells: vec2<f32>, normal: vec3<f32>) -> vec3<f32> {
-    let steep = 1.0 - smoothstep(0.43,0.82,normal.y);
+    let steep = 1.0 - smoothstep(0.53,0.82,normal.y);
     if steep <= 0.0 {
         return normal;
     }
@@ -144,8 +161,8 @@ fn cliff_normal(uv: vec2<f32>, cells: vec2<f32>, normal: vec3<f32>) -> vec3<f32>
     let delta = vec2(dot(nw+sw-ne-se,units),dot(nw+ne-sw-se,units)) / (4.0*d*bounds.zw);
     let plane = normalize(vec3(delta.x,1.0,delta.y));
     // Keep sharp ridge crests where averaging opposite faces flattens them.
-    let same_side = smoothstep(0.58,0.93,dot(plane,normal));
-    return normalize(mix(normal,plane,0.94 * same_side * steep));
+    let same_side = smoothstep(0.44,0.85,dot(plane,normal));
+    return normalize(mix(normal,plane,same_side * steep));
 }
 
 @fragment
@@ -159,7 +176,12 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
     let cells = vec2<f32>(textureDimensions(ground));
     let geo_uv = (grid_uv * cells - 0.5) / (cells - 1.0);
     let land = textureSample(pigment, pigment_sampler, geo_uv).rgb;
-    let range = distance(view.world_position,world_pos);
+    // The survey camera is backed away for clipping. Match the visible
+    // height used by island::viewing_eye instead of its artificial altitude.
+    var range = distance(view.world_position,world_pos);
+    if view.clip_from_view[3].w == 1.0 {
+        range = 2.0 / abs(view.clip_from_view[1].y);
+    }
     let near = 1.0 - smoothstep(33.0,94.0,range);
     let ground_mask = textureSample(ground, ground_sampler, grid_uv);
     let unshaded = ground_mask.a;
@@ -184,6 +206,13 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
     let geographic = soil * mix(vec3(1.0),pasture,leaf) * (1.0 - 0.45 * understory);
     let relief_normal = textureSample(relief, relief_sampler, geo_uv).rgb * 2.0 - 1.0;
     let n = cliff_normal(grid_uv,cells,normalize(surface.world_normal));
+    // Smooth lighting spans the lip of a cut. Limit how far its slope can
+    // pull the overhead trail texture down the face, or stone up onto the path.
+    let world_dx = dpdx(world_pos);
+    let world_dy = dpdy(world_pos);
+    let area = cross(world_dx,world_dy);
+    let face_up = abs(area.y) * inverseSqrt(max(dot(area,area),1e-20));
+    let projection_up = clamp(n.y,face_up - 0.10,face_up + 0.15);
     // The cascades scale the normal bias by the shadow texel size.
     // Extend the bias on steep, smooth-shaded faces where a single coarse
     // triangle otherwise darkens most of its neighbour at grazing angles.
@@ -193,8 +222,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
     let south = cross(east, n);
     // Horizontal relief smears into vertical combs on the sides of the
     // plateau. Use the side projections below for that part of the slope.
-    let planar = smoothstep(0.47,0.91,n.y);
-    let broad_normal = normalize(n * relief_normal.z
+    let planar = smoothstep(0.61,0.94,projection_up);
+    let broad_normal = normalize(n * max(0.48,relief_normal.z)
         + (east * relief_normal.x + south * relief_normal.y) * planar);
     surface.material.base_color = vec4(geographic, 1.0);
     surface.N = broad_normal;
@@ -204,7 +233,11 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
     // About 9 mm per texel on the turf. Keep the rock projection independent.
     let warp = vec2(patches,grass_variation);
     let p = world_pos.xz / 1.97 + warp * 0.045;
-    let stone_uv = world_pos.xz / 3.85 + warp * 0.05;
+    // Do not warp cliff coordinates with the overhead pigment map. A single
+    // row of grass along a switchback otherwise drags across the entire cut.
+    let fold = sin(dot(world_pos.xz,vec2(0.15,0.092)));
+    let seam = world_pos.y + dot(world_pos.xz,vec2(0.061,-0.089)) + 0.71 * fold;
+    let stone_uv = world_pos.xz / 3.85 + vec2(fold,-fold) * 0.074;
     let stone_dx = dpdx(stone_uv);
     let stone_dy = dpdy(stone_uv);
     let dx = dpdx(p);
@@ -212,33 +245,37 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
     let greenery = max(geographic.g - geographic.r, 0.0);
     // High shelves expose stone even where the cliff levels off.
     let shelf = smoothstep(32.0,66.0,world_pos.y) * (1.0 - 0.78 * leaf);
-    let rock = max(shelf, smoothstep(0.10, 0.30, 1.0 - n.y - greenery * 0.6));
-    let cliff = smoothstep(0.09, 0.37, 1.0 - n.y) * rock;
+    let rock = max(shelf, smoothstep(0.10, 0.30, 1.0 - projection_up - greenery * 0.6));
+    let cliff = smoothstep(0.08, 0.33, 1.0 - projection_up) * rock;
+    // At threefold stretch even the colour map leaves long vertical streaks.
+    let stain = smoothstep(0.49,0.70,projection_up);
     // Larger blocks on the wall, with a slight incline along the bedding.
-    let wall = vec3(world_pos.x, world_pos.y * 1.42 + world_pos.x * 0.09
-        - world_pos.z * 0.12, world_pos.z) / 7.25 + vec3(grass_variation,patches,-grass_variation) * 0.047;
+    let cut = wall_frame(world_pos);
+    let wall_n = wall_frame(n);
+    let wall_east = wall_frame(east);
+    let wall_south = wall_frame(south);
+    // Compensate for the oblique wall projections without moving the bedding.
+    let wall = vec3(cut.x + 0.23*fold, 1.42*seam, cut.z - 0.31*fold)
+        * (vec3(1.75, 1.0, 1.75) / 7.25);
     let wall_dx = dpdx(wall);
     let wall_dy = dpdy(wall);
-    let foot_xz = mix(1.97 * max(length(dx), length(dy)),
-        3.85 * max(length(stone_dx),length(stone_dy)),rock);
-    let foot_wall = 7.25 * max(length(wall_dx), length(wall_dy));
-    let footprint = mix(foot_xz, foot_wall, cliff);
+    // Filter by metres per pixel, independent of atlas warp and projection.
+    let footprint = max(length(world_dx),length(world_dy));
     let reach = mix(near, 1.0 - smoothstep(67.0,121.0,range), rock);
     // Cover the centimetre-scale texture with metre-scale detail as the
     // camera climbs. Use unwrapped derivatives even inside material branches.
-    let bank_uv = TURN * (world_pos.xz / 26.3 + warp * 0.019);
+    let bank_uv = TURN * (world_pos.xz / 19.7 + warp * 0.019);
     let bank_dx = dpdx(bank_uv);
     let bank_dy = dpdy(bank_uv);
-    let seam = world_pos.y + dot(world_pos.xz,vec2(0.061,-0.089))
-        + 0.71 * sin(dot(world_pos.xz,vec2(0.15,0.092))) + 0.3 * grass_variation;
-    let ledge = vec3(world_pos.x,1.23*seam,world_pos.z) / 31.7
-        + vec3(patches,grass_variation,-patches) * 0.010;
+    let scree_uv = TURN * (world_pos.xz / 14.3 + vec2(fold,-fold) * 0.034);
+    let scree_dx = dpdx(scree_uv);
+    let scree_dy = dpdy(scree_uv);
+    let ledge = vec3(cut.x,1.23*seam,cut.z) / 24.6;
     let ledge_dx = dpdx(ledge);
     let ledge_dy = dpdy(ledge);
     // Cross-cut the larger beds with smaller fractures at a different dip.
-    let joint = vec3(world_pos.x + world_pos.y*0.37,
-        world_pos.y - 0.24*world_pos.x + 0.33*world_pos.z,
-        world_pos.z - world_pos.y*0.42) / 11.8;
+    let joint = vec3(cut.x + cut.y*0.37,
+        cut.y - 0.24*cut.x + 0.33*cut.z, cut.z - cut.y*0.42) / 11.8;
     let joint_dx = dpdx(joint);
     let joint_dy = dpdy(joint);
     let strength = reach * (1.0 - smoothstep(0.029, 0.19 + 0.14 * rock, footprint));
@@ -273,7 +310,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
                     weight * (1.0 - smoothstep(0.019,0.044,footprint)));
             }
             if cliff > 0.0 {
-                let face = wall_contact(wall, wall_dx, wall_dy, n, east, south);
+                let face = wall_contact(wall, wall_dx, wall_dy, wall_n, wall_east, wall_south, true);
                 stone = blend_contact(stone, face, cliff);
             }
             detail = blend_contact(detail, stone, rock);
@@ -287,7 +324,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
         var grit = Contact(1.0,vec2(0.0),vec3(1.0));
         if grain > 0.0 && mat > 0.0 {
             let grit_uv = TURN * p * 3.24;
-            let fine_detail = contact_tap(vec2(1.0,1.0),grit_uv,TURN * dx * 3.24,TURN * dy * 3.24);
+            let fine_detail = atlas_contact(vec2(1.0,1.0),grit_uv,TURN * dx * 3.24,TURN * dy * 3.24,false);
             grit = blend_contact(grit,fine_detail,grain);
         }
         let gravel = clamp(1.0 + 2.7 * (grit.contrast - 1.0),0.48,1.72);
@@ -295,14 +332,20 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
         // Separate the yellow-green ridges of moss from dark soil below.
         // Modulate pigment independently of the surface's geometric normal.
         let tips = smoothstep(0.97,1.52,detail.contrast + 0.23 * (grit.contrast - 1.0));
-        let exposed = mix(geographic, vec3(0.166,0.147,0.121), cliff * 0.31);
+        // Exposed rock takes its colour from the same warm and cool minerals
+        // as the projecting blocks, with the original soil along the trail.
+        let mineral = mix(vec3(0.112,0.129,0.148),vec3(0.238,0.184,0.139),
+            smoothstep(0.53,1.46,detail.contrast + 0.11*fold));
+        let exposed = mix(geographic, mineral, cliff * (1.0 - 0.28 * stain));
         // Cool the recessed leaves, leaving warmer edges in direct light.
         let jade = mix(vec3(0.29,0.46,0.55),vec3(0.60,0.56,0.33),dry);
         let foliage = mix(jade,vec3(0.87,0.98,0.57),tips);
         let vegetation = exposed * strata * mix(vec3(1.0),foliage,mat);
         let litter = mix(vegetation,humus, max(0.78 * roots, smoothstep(0.08,0.87,bed)));
         let flecks = mix(1.0,gravel,0.53 * mat + 0.42 * roots);
-        let recess = mix(1.0, clamp(1.0 + (detail.contrast - 1.0) * (1.58 + 0.79 * rock),0.36,1.54),strength);
+        // Preserve mineral variation on steep walls where the atlas clips easily.
+        let contrast_gain = 1.58 + 0.79 * rock - 0.62 * cliff;
+        let recess = mix(1.0, clamp(1.0 + (detail.contrast - 1.0) * contrast_gain,0.36,1.54),strength);
         surface.material.base_color = vec4(litter * flecks * recess, 1.0);
         surface.material.perceptual_roughness = weather_roughness * mix(broad_roughness, detail.orm.g, strength);
         if rainfall > 0.0 {
@@ -343,7 +386,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
             let field = sky_noise(TURN * world_pos.xz * 0.109 + vec2(basin,land.g)*1.72);
             let aridity = 0.56 * basin + 0.38 * field + 0.06 * dry
                 - 0.17 * understory + 0.38 * (land.r - land.g);
-            straw = smoothstep(0.35,0.79,aridity);
+            straw = mix(dry,smoothstep(0.35,0.79,aridity),smoothstep(0.0,0.28,1.0-reach));
         }
         let ochre = mix(vec3(0.30,0.46,0.43),vec3(0.91,0.74,0.40),straw);
         let forest = mix(land,soil,0.81) * (1.0 - 0.61 * understory);
@@ -351,33 +394,45 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
         var relief_delta = vec2(0.0);
         let resolved = 1.0 - smoothstep(0.35,1.74,footprint);
         if cliff < 1.0 && resolved > 0.0 {
-            let bank = contact_tap(vec2(1.0,0.0),bank_uv,bank_dx,bank_dy);
+            // Use gravel on exposed shelves, retaining the meadow on flats.
+            // Blend samples so a sharp change of grade cannot smear either.
+            var bank: Contact;
+            if rock < 1.0 {
+                bank = atlas_contact(vec2(1.0,0.0),bank_uv,bank_dx,bank_dy,false);
+            }
+            if rock > 0.0 {
+                let scree = atlas_contact(vec2(0.0,3.0),scree_uv,scree_dx,scree_dy,false);
+                bank = blend_contact(bank,scree,rock);
+            }
             let carpet = (bank.contrast - 1.0) * resolved * (1.0 - cliff);
             distant *= clamp(1.0 + 0.95 * carpet,0.49,1.59);
             distant *= mix(vec3(1.0),vec3(1.17,1.08,0.82),turf * smoothstep(0.04,0.41,carpet));
             relief_delta += transpose(TURN) * bank.slope * (0.63 * resolved * (1.0 - cliff));
         }
         if cliff > 0.0 && resolved > 0.0 {
-            let ledges = wall_contact(ledge,ledge_dx,ledge_dy,n,east,south);
+            let ledges = wall_contact(ledge,ledge_dx,ledge_dy,wall_n,wall_east,wall_south,false);
             // Cold fissures, warmer ledge faces and pockets of vegetation
             // on the shelves. Keep paths and the pale summit visible.
             var block = ledges.contrast - 1.0;
             let joint_weight = 1.0 - smoothstep(0.13,0.55,footprint);
             if joint_weight > 0.0 {
-                let faults = wall_contact(joint,joint_dx,joint_dy,n,east,south);
+                let faults = wall_contact(joint,joint_dx,joint_dy,wall_n,wall_east,wall_south,false);
                 block = mix(block,faults.contrast - 1.0,0.39 * joint_weight);
                 relief_delta += faults.slope * (0.69 * joint_weight * cliff);
             }
             let crack = 1.0 - smoothstep(-0.48,-0.03,block + 0.07 * strata_wave);
-            let lichen = smoothstep(0.47,0.82,n.y) * smoothstep(0.05,0.39,grass_variation - block);
-            let granite = mix(vec3(0.070,0.079,0.097),vec3(0.262,0.225,0.180),
-                smoothstep(-0.37,0.40,block + 0.063 * strata_wave));
+            let lichen = smoothstep(0.47,0.82,n.y) * smoothstep(0.05,0.39,grass_variation - block)
+                * (1.0 - smoothstep(72.0,119.0,world_pos.y));
+            let granite = mix(vec3(0.087,0.101,0.119),vec3(0.244,0.201,0.155),
+                smoothstep(-0.37,0.40,block + 0.063 * strata_wave + 0.08 * fold));
             let outcrop = mix(granite,vec3(0.089,0.118,0.048),lichen*0.61);
-            let strata_tint = mix(land,outcrop,0.84) * strata * (1.0 - 0.46 * crack);
+            let strata_tint = mix(land,outcrop,1.0 - 0.16 * stain) * strata * (1.0 - 0.46 * crack);
             distant = mix(distant,strata_tint,cliff * resolved);
             relief_delta += ledges.slope * (cliff * 0.74 * resolved);
         }
-        color = mix(color,distant,1.0 - reach);
+        // At grazing angles the contact atlas can disappear well before the
+        // distance cutoff. Let the larger beds fill that interval as well.
+        color = mix(color,distant,max(1.0 - reach,middle * (1.0 - strength)));
         surface.N = normalize(surface.N + middle * (east * relief_delta.x + south * relief_delta.y));
     }
     surface.material.base_color = vec4(color,1.0);
@@ -398,7 +453,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
     let cut = p * 0.214 + vec3(0.07*weather,0.031*warp,0.053*weather);
     let dx = dpdx(cut);
     let dy = dpdy(cut);
-    let pixel = max(length(dx),length(dy))*4.67;
+    let pixel = max(length(dpdx(pos)),length(dpdy(pos)));
     let east = normalize(vec3(1.0,0.0,0.0) - n*n.x + vec3(0.0,0.0,0.0003));
     let south = cross(east,n);
     var stone: Contact;
@@ -407,19 +462,22 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
         stone.slope = vec2(dot(stone.slope,east.xz),dot(stone.slope,south.xz));
     }
     if top < 1.0 {
-        let wall = wall_contact(cut,dx,dy,n,east,south);
+        let wall = wall_contact(cut,dx,dy,n,east,south,true);
         stone = blend_contact(wall,stone,top);
     }
     // Project the fine chips along an oblique cleavage plane. Suppress
     // their contribution at grazing incidence and beyond their mip range.
-    let chips = vec2(dot(p,vec3(0.791,0.324,-0.604)),dot(p,vec3(-0.276,0.92,0.429)));
+    let chip_u = vec3(0.7586,0.5674,-0.5813);
+    let chip_v = vec3(-0.368,0.9654,0.4934);
+    let chips = vec2(dot(pos,chip_u),dot(pos,chip_v));
     let chip_dx = dpdx(chips);
     let chip_dy = dpdy(chips);
     let visible = 1.0 - smoothstep(0.012,0.076,pixel);
+    let incidence = abs(dot(n,normalize(cross(chip_u,chip_v))));
     var grit = 0.0;
-    if visible > 0.0 {
-        let chip = contact_tap(vec2(0.0,3.0),chips,chip_dx,chip_dy);
-        grit = visible * (chip.contrast-1.0);
+    if visible > 0.0 && incidence > 0.12 {
+        let chip = atlas_contact(vec2(0.0,3.0),chips,chip_dx,chip_dy,false);
+        grit = visible * smoothstep(0.12,0.46,incidence) * (chip.contrast-1.0);
     }
     let stain = smoothstep(0.21,0.82,weather + 0.29*(warp-0.5));
     let joint = 1.0 - smoothstep(0.52,0.91,stone.contrast+0.061*warp);
@@ -431,9 +489,12 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
     let rock = facet + vec3(0.074,0.065,0.05)*mineral + vec3(0.063,0.073,0.041)*specks;
     let rain = 1.0 - smoothstep(0.66,0.99,surface.material.perceptual_roughness);
     let wet = max(in.color.a * (0.82+0.18*warp),rain*0.77);
-    let cap = smoothstep(0.45,0.94,n.y) * (1.0-smoothstep(69.0,119.0,pos.y));
-    let mat = cap * smoothstep(0.30,0.60,0.56*weather+0.39*warp+0.21*grit+0.14*stone.contrast);
-    let moss = mix(vec3(0.034,0.077,0.021),vec3(0.24,0.27,0.043),stain);
+    // Patchy growth follows the fractures onto shoulders, leaving dry crowns
+    // bare. Spray sustains a darker moss below the lip of each fall.
+    let cap = smoothstep(0.28,0.85,n.y) * (1.0-smoothstep(69.0,119.0,pos.y));
+    let growth = 0.53*weather + 0.37*warp + 0.18*grit + 0.13*joint + 0.12*in.color.a;
+    let mat = cap * smoothstep(0.41,0.68,growth);
+    let moss = mix(vec3(0.031,0.061,0.017),vec3(0.162,0.189,0.056),stain) * (1.0 - 0.29*wet);
     let relief = clamp(1.0 + 1.14*(stone.contrast-1.0) + 0.76*grit,0.34,1.92);
     let granite = mix(rock*(1.0-0.49*wet),moss,0.89*mat);
     surface.material.base_color = vec4(granite*relief*(1.0-0.41*joint),1.0);

@@ -6,9 +6,17 @@ use bevy::{
     camera::visibility::NoFrustumCulling,
     mesh::{Indices, PrimitiveTopology},
     pbr::{Material, MaterialPlugin},
-    render::render_resource::AsBindGroup,
+    render::render_resource::{AsBindGroup, ShaderType},
     shader::ShaderRef,
 };
+
+#[derive(Clone, Copy, ShaderType)]
+struct RainCover {
+    pavilion: Vec4,
+    bridge: Vec4,
+    banks: Vec4,
+    tree_den: Vec4,
+}
 
 #[derive(Asset, TypePath, AsBindGroup, Clone)]
 struct Shower {
@@ -18,9 +26,7 @@ struct Shower {
     #[sampler(2)]
     heights: Handle<Image>,
     #[uniform(3)]
-    pavilion: Vec4,
-    #[uniform(4)]
-    bridge: Vec4,
+    cover: RainCover,
 }
 
 impl Material for Shower {
@@ -68,25 +74,38 @@ fn rain_mesh() -> Mesh {
     .with_inserted_indices(Indices::U32(indices))
 }
 
-fn structures(surface: &alife_world::TerrainSurface) -> (Vec4, Vec4) {
-    use alife_world::sanctuary::{BRIDGE_XZ, PAVILION_XZ};
+fn structures(surface: &alife_world::TerrainSurface) -> RainCover {
+    use alife_world::sanctuary::{BRIDGE_XZ, MOTHER_TREE_XZ, PAVILION_XZ};
     let [x, z] = PAVILION_XZ;
     // Same foundation sink, eaves and ridge as the placement and thatch mesh.
     let floor = surface.bed_height(x, z).unwrap_or_default() - 0.10;
     let pavilion = Vec4::new(x, z, floor + 3.26, floor + 5.71);
     let [x, z] = BRIDGE_XZ;
-    let deck = surface.height(x, z).unwrap_or_default();
-    (pavilion, Vec4::new(x, z, deck, 11.))
+    // The arch spans two sloping banks. Sample both edges of the boards
+    // at their mean half-width (the authored planks range from 1.15 to 1.23).
+    let bridge = Vec4::new(x, z, 11., 1.19);
+    let corner = |dx: f32, dz: f32| surface.bed_height(x + dx, z + dz).unwrap_or_default() + 0.055;
+    let banks = Vec4::new(
+        corner(-bridge.z, -bridge.w),
+        corner(bridge.z, -bridge.w),
+        corner(-bridge.z, bridge.w),
+        corner(bridge.z, bridge.w),
+    );
+    let [x, z] = MOTHER_TREE_XZ;
+    RainCover {
+        pavilion,
+        bridge,
+        banks,
+        tree_den: Vec4::new(x, z, 2.5, 2.6),
+    }
 }
 
 pub(super) fn spawn(world: &mut World, surface: &alife_world::TerrainSurface) {
     let maps = world.resource::<materials::IslandMaterials>();
-    let (pavilion, bridge) = structures(surface);
     let field = Shower {
         bounds: maps.bounds,
         heights: maps.heights.clone(),
-        pavilion,
-        bridge,
+        cover: structures(surface),
     };
     let material = world.resource_mut::<Assets<Shower>>().add(field);
     let mesh = world.resource_mut::<Assets<Mesh>>().add(rain_mesh());
@@ -171,7 +190,8 @@ mod tests {
     #[test]
     fn rain_obstacles_follow_the_live_layout_and_walkable_deck() {
         let terrain = alife_world::island_v2_terrain();
-        let (roof, bridge) = structures(terrain.surface());
+        let cover = structures(terrain.surface());
+        let roof = cover.pavilion;
         let pavilion = alife_world::sanctuary::sanctuary_placements(&terrain)
             .into_iter()
             .find(|p| p.model == alife_world::sanctuary::SanctuaryModel::Pavilion)
@@ -181,6 +201,20 @@ mod tests {
             Vec2::new(pavilion.position.x, pavilion.position.z)
         );
         assert!((roof.z - pavilion.position.y - 3.26).abs() < 0.01);
-        assert!(bridge.z > terrain.surface().bed_height(bridge.x, bridge.y).unwrap() + 1.);
+        let bridge = cover.bridge;
+        for side in [0., 1.] {
+            let z = bridge.y + (2. * side - 1.) * 1.15;
+            let banks = cover.banks.xy().lerp(cover.banks.zw(), side);
+            for t in [0., 0.25, 0.5, 0.75, 1.] {
+                let x = bridge.x + (2. * t - 1.) * bridge.z;
+                let deck = (1. - t) * banks.x + t * banks.y + 2.78 * t * (1. - t);
+                let height = terrain.surface().height(x, z).unwrap();
+                assert!((height - deck).abs() < 0.02);
+            }
+        }
+        assert_eq!(
+            cover.tree_den.xy().to_array(),
+            alife_world::sanctuary::MOTHER_TREE_XZ
+        );
     }
 }

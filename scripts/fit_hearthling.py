@@ -371,12 +371,16 @@ def fit(doc, data, donor, base):
             if "TANGENT" in a:
                 tangents = arr(doc, data, a["TANGENT"])
                 tangents[:, :3] = unit(apply(tangents[:, :3]))
+                # The ellipsoid and brush normals replace the transported
+                # normals above. Rebuild their tangent planes for normal maps.
+                changed = eyes > 0.0
                 if q["material"] == 0 and tw.any():
-                    vec = tangents[brush, :3]
-                    tangents[brush, :3] = unit(
-                        vec
-                        - normal[brush]
-                        * np.sum(vec * normal[brush], axis=1, keepdims=True)
+                    changed |= brush
+                if changed.any():
+                    vec = tangents[changed, :3]
+                    n = normal[changed]
+                    tangents[changed, :3] = unit(
+                        vec - n * np.sum(vec * n, axis=1, keepdims=True)
                     )
             neutral = warped.copy()
             for target in q.get("targets", []):

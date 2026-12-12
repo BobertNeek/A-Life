@@ -15,6 +15,8 @@ pub(super) struct Chute {
     pub lip: Vec3,
     pub impact: Vec3,
     pub width: f32,
+    // Metres of rise per metre upstream on the last river triangle.
+    approach_grade: f32,
 }
 
 // Cross sections of the authored Mist_Falls mesh, from north to south.
@@ -24,18 +26,41 @@ pub(super) const CHUTES: [Chute; 3] = [
         lip: Vec3::new(-11.0, 66.754, -191.55),
         impact: Vec3::new(-7.1, 47.35, -181.55),
         width: 5.75,
+        approach_grade: 0.043,
     },
     Chute {
         lip: Vec3::new(-5.0, 46.049, -151.90),
         impact: Vec3::new(-9.2, 29.75, -143.85),
         width: 6.45,
+        approach_grade: 0.043,
     },
     Chute {
         lip: Vec3::new(-12.0, 28.329, -116.45),
         impact: Vec3::new(-17.7, 19.16, -107.80),
         width: 8.65,
+        approach_grade: 0.159,
     },
 ];
+
+impl Chute {
+    fn drop_height(self) -> f32 {
+        self.lip.y - self.impact.y + 0.48
+    }
+
+    fn flight_seconds(self) -> f32 {
+        (2.0 * self.drop_height() / 9.81).sqrt()
+    }
+
+    fn center(self, t: f32) -> Vec3 {
+        let mut p = self.lip.lerp(self.impact, t);
+        p.y = if t < 0.0 {
+            self.lip.y + (self.lip.z - p.z) * self.approach_grade
+        } else {
+            self.lip.y - self.drop_height() * t * t
+        };
+        p
+    }
+}
 
 #[derive(Asset, TypePath, AsBindGroup, Clone)]
 pub(super) struct Torrent {
@@ -90,13 +115,15 @@ impl Jets {
         let broad = layer == 0;
         let offset = if broad { 0.0 } else { 0.36 + 1.65 * s };
         let width = if broad { 16 } else { 4 };
-        let drop = fall.lip.y - fall.impact.y + 0.48;
-        let seconds = (2.0 * drop / 9.81).sqrt();
-        for j in 0..=32 {
-            let t = j as f32 / 32.0;
-            let mut mid = fall.lip.lerp(fall.impact, t);
-            mid.y = fall.lip.y - drop * t * t;
-            mid.z += offset * t + 0.22 * t * (1.0 - t);
+        let seconds = fall.flight_seconds();
+        // One extra row eases the clear sheet onto the moving river. Keep
+        // the rim shared by all the streams before their paths separate.
+        let first = if broad { -1 } else { 0 };
+        for j in first..=32 {
+            let t = if j < 0 { -0.08 } else { j as f32 / 32.0 };
+            let mut mid = fall.center(t);
+            let release = (t / 0.18).clamp(0.0, 1.0);
+            mid.z += offset * t;
             mid.x += lane * fall.width * (1.0 + 0.31 * t)
                 + (scatter(seed + 1) - 0.5) * t * if broad { 0.0 } else { 1.18 };
             for k in 0..=width {
@@ -106,18 +133,31 @@ impl Jets {
                 let fluting =
                     0.18 * (phase + 1.6 * t).sin() + 0.081 * (phase * 2.31 - 4.1 * t).cos();
                 let mut p = mid + Vec3::X * across;
-                p.z += fluting * (0.21 + 0.79 * t) + (k as f32 * 1.3 + s * 20.).sin() * 0.065;
-                p.y += fluting * (1.0 - t) * 0.34 * (t / 0.06).min(1.0);
+                p.z += release
+                    * (fluting * (0.21 + 0.79 * t) + (k as f32 * 1.3 + s * 20.).sin() * 0.065);
+                p.y += fluting * (1.0 - t) * 0.34 * release;
                 self.points.push(p.to_array());
                 self.uv.push([side, t]);
                 self.params.push([s, radius, seconds, layer as f32]);
-                if j > 0 && k > 0 {
+                if j > first && k > 0 {
                     let d = self.points.len() as u16 - 1;
                     let b = d - (width + 1);
                     self.quad(b - 1, b, d - 1, d);
                 }
             }
         }
+    }
+
+    fn billboard(&mut self, base: Vec3, params: [f32; 4]) {
+        let a = self.points.len() as u16;
+        for uv in [[-1., -1.], [1., -1.], [-1., 1.], [1., 1.]] {
+            self.points.push(base.to_array());
+            self.uv.push(uv);
+            self.params.push(params);
+        }
+        // Both sprite axes rotate together in the camera plane. Their
+        // winding stays front-facing even when a droplet turns downward.
+        self.indices.extend([a, a + 1, a + 2, a + 1, a + 3, a + 2]);
     }
 
     fn particles(&mut self, fall: Chute, seed: u32) {
@@ -127,14 +167,26 @@ impl Jets {
             let lane = (scatter(key + 1) - 0.5) * fall.width * 1.13;
             let kind = if i < 38 { 2.0 } else { 3.0 };
             let base = fall.impact + Vec3::new(lane, 0.18, 0.37 + 1.1 * scatter(key + 2));
-            let a = self.points.len() as u16;
-            for uv in [[-1., -1.], [1., -1.], [-1., 1.], [1., 1.]] {
-                self.points.push(base.to_array());
-                self.uv.push(uv);
-                self.params
-                    .push([s, scatter(key + 3), scatter(key + 4), kind]);
-            }
-            self.quad(a, a + 1, a + 2, a + 3);
+            self.billboard(base, [s, scatter(key + 3), scatter(key + 4), kind]);
+        }
+        // Spindrift breaks off the face and flanks with the sheet's local
+        // velocity. Pack velocity and a phase seed into the existing stream.
+        let seconds = fall.flight_seconds();
+        let drift = (fall.impact - fall.lip) / seconds;
+        for i in 0..192 {
+            let key = seed + 2500 + 8 * i;
+            let t = 0.065 + 0.52 * scatter(key);
+            let side = 2.0 * scatter(key + 1) - 1.0;
+            let lane = side.signum() * (0.48 - 0.48 * (1.0 - side.abs()).powi(2));
+            let mut base = fall.center(t);
+            base.x += lane * fall.width * (1.0 + 0.25 * t);
+            base.z += t * (0.38 + scatter(key + 2));
+            let velocity = Vec3::new(
+                drift.x + lane * (0.7 + 3.1 * scatter(key + 3)),
+                -9.81 * seconds * t + 1.35 * scatter(key + 4),
+                drift.z + 0.6 + 1.85 * scatter(key + 5),
+            );
+            self.billboard(base, velocity.extend(4.0 + scatter(key + 6)).to_array());
         }
     }
 
@@ -173,12 +225,34 @@ pub(super) fn spawn(world: &mut World, material: Handle<Torrent>) {
             Mesh3d(handle),
             MeshMaterial3d(material.clone()),
             Transform::from_translation(center),
-            // Shader-animated mist billows past the initial particle positions.
+            // Bevy recomputes bounds for a newly added Mesh3d. Keep the
+            // moving spray's envelope instead of just its emission points.
+            bevy::camera::visibility::NoAutoAabb,
             bevy::camera::primitives::Aabb::from_min_max(Vec3::splat(-16.0), Vec3::splat(16.0)),
             NotShadowCaster,
             bevy::picking::Pickable::IGNORE,
             Fvr04ProductionRuntimeSceneRoot,
         ));
+    }
+}
+
+#[test]
+fn spawned_chutes_keep_bounds_for_downstream_spray() {
+    use bevy::camera::{primitives::Aabb, visibility::NoAutoAabb};
+
+    let mut world = World::new();
+    world.init_resource::<Assets<Mesh>>();
+    spawn(&mut world, Handle::default());
+    let mut chutes = world.query_filtered::<(&Transform, &Aabb), With<NoAutoAabb>>();
+    assert_eq!(chutes.iter(&world).count(), CHUTES.len());
+    // Emitter offset, drift and the largest rotating billboard's half-diagonal.
+    let reach = 1.47 + (0.47 + 2.47 + 1.6) + 1.22_f32.hypot(1.0) * 2.69;
+    for fall in CHUTES {
+        let downstream = fall.impact + Vec3::Z * reach;
+        assert!(chutes.iter(&world).any(|(transform, bounds)| {
+            let point = downstream - transform.translation;
+            point.cmpge(bounds.min().into()).all() && point.cmple(bounds.max().into()).all()
+        }));
     }
 }
 
@@ -191,11 +265,36 @@ fn streams_follow_gravity_and_finish_below_each_pool() {
             .indices
             .iter()
             .all(|&i| usize::from(i) < jets.points.len()));
-        let center = |row: usize| Vec3::from_array(jets.points[row * 17 + 8]);
-        assert!((center(0) - fall.lip).length() < 0.24);
-        assert!(jets.points[..17].iter().all(|p| p[1] == fall.lip.y));
+        let center = |row: usize| Vec3::from_array(jets.points[(row + 1) * 17 + 8]);
+        let approach = Vec3::from_array(jets.points[8]);
+        assert!(approach.y > fall.lip.y && approach.z < fall.lip.z);
+        assert!((center(0) - fall.lip).length() < 0.001);
+        assert!(jets.points[17..34]
+            .iter()
+            .all(|p| p[1] == fall.lip.y && p[2] == fall.lip.z));
         assert!(center(32).y < fall.impact.y);
         assert!((center(32).xz() - fall.impact.xz()).length() < 0.37);
         assert!((center(16).y - fall.lip.lerp(fall.impact, 0.25).y).abs() < 0.24);
+    }
+}
+
+#[test]
+fn airborne_drops_fade_before_the_pool_and_stay_inside_the_chute_bounds() {
+    for (index, fall) in CHUTES.into_iter().enumerate() {
+        let mut jets = Jets::default();
+        jets.particles(fall, 4701 + index as u32 * 5000);
+        let origin = fall.impact.lerp(fall.lip, 0.5);
+        let mut seen = false;
+        for (&start, &[vx, vy, vz, kind]) in jets.points.iter().zip(&jets.params).step_by(4) {
+            if kind < 4.0 {
+                continue;
+            }
+            seen = true;
+            let life = 0.24 + 0.25 * (kind - 4.0);
+            let end = Vec3::from_array(start) + Vec3::new(vx, vy - 4.905 * life, vz) * life;
+            assert!(end.z > start[2] && end.y > fall.impact.y);
+            assert!((end - origin).abs().max_element() < 15.9);
+        }
+        assert!(seen);
     }
 }

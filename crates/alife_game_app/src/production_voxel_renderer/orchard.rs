@@ -5,6 +5,8 @@ mod court;
 #[cfg(feature = "gpu-runtime")]
 pub(super) mod fx;
 #[cfg(feature = "gpu-runtime")]
+mod planter;
+#[cfg(feature = "gpu-runtime")]
 mod wick_pot;
 #[cfg(feature = "gpu-runtime")]
 use alife_world::orchard::OrchardGesture;
@@ -395,7 +397,10 @@ mod plants {
     #[derive(Component)]
     pub(in crate::production_voxel_renderer) struct Plant(VoxelTileCoord, OrchardStage);
     #[derive(Component)]
-    pub(in crate::production_voxel_renderer) struct GardenScene(VoxelTileCoord, OrchardStage);
+    pub(in crate::production_voxel_renderer) struct GardenScene(
+        pub(super) VoxelTileCoord,
+        OrchardStage,
+    );
 
     #[derive(Component)]
     pub(in crate::production_voxel_renderer) struct CropScene;
@@ -578,6 +583,9 @@ mod plants {
                 }
             }
         }
+        if !beds.is_empty() {
+            commands.init_resource::<planter::Frame>();
+        }
         for (tile, stage) in beds {
             let authored = alife_world::island_dressing::island_dressing()
                 .iter()
@@ -596,9 +604,9 @@ mod plants {
             // Turn the frame and its furrows together. A half-turn preserves
             // the rectangular ground cover and the world-owned bed position.
             let bias = (tile.x as f32 * 1.77 + tile.z as f32 * 2.45).sin();
-            let mut bed = Transform::from_translation(position);
+            let mut bed = planter::seat(position, |at| surface.height(at));
             if bias < 0.0 {
-                bed.rotate_y(std::f32::consts::PI);
+                bed.rotate_local_y(std::f32::consts::PI);
             }
             commands
                 .spawn((
@@ -608,6 +616,7 @@ mod plants {
                     bed,
                     Fvr04ProductionRuntimeSceneRoot,
                 ))
+                .observe(planter::fit_rails)
                 .with_children(|parent| {
                     // Seat seeds at furrow depth, below the 0.216 m crests.
                     // Fan the taller middle vine forward and the sides back

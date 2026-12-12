@@ -13,10 +13,18 @@ use bevy::{
 pub(super) type FoliageMaterial = ExtendedMaterial<StandardMaterial, Wind>;
 const PATCH: f32 = 7.0;
 const DRAW_RANGE: f32 = 34.0;
+const CONTACT_RADIUS: i32 = 5;
+const GRID_RADIUS: i32 = CONTACT_RADIUS + 1;
+
+fn meadow_range(density: f32) -> f32 {
+    // Spend the upper two settings on the shared coarse patch only.
+    DRAW_RANGE * density.sqrt() + 10.0 * (2.0 * density - 1.0).max(0.0)
+}
 
 #[derive(Clone, Copy, Default, PartialEq, ShaderType)]
 struct WindUniform {
     bounds: Vec4,
+    // XYZ is the shared focus. W is the handoff distance for paired trees only.
     focus: Vec4,
     // Mode (foliage, authored grass, instanced grass), wind strength, translucency.
     settings: Vec4,
@@ -56,15 +64,16 @@ pub(super) fn install(app: &mut App) {
     );
 }
 
-#[derive(Component)]
+#[derive(Component, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum WindSurface {
     Leaves,
     AuthoredGroundCover,
+    PairedCrown,
 }
 
 #[derive(Resource)]
 pub(super) struct WindMaterials {
-    cached: BTreeMap<(AssetId<StandardMaterial>, bool), Handle<FoliageMaterial>>,
+    cached: BTreeMap<(AssetId<StandardMaterial>, WindSurface), Handle<FoliageMaterial>>,
     grass: Handle<FoliageMaterial>,
     patches: [Handle<Mesh>; 3],
     pub(super) root_map: Handle<Image>,
@@ -81,8 +90,8 @@ pub(super) struct WindMaterials {
 struct GrassPatch(IVec2);
 
 // Share the actual culled patch turns with the terrain. Each row has an
-// occupancy mask and two bits per cell for the quarter turn. Wrap by the
-// same lattice as the patch pool, including west and north of the origin.
+// occupancy mask and two bits per cell for the quarter turn. Terrain samples
+// an 11x11 window. Never wrap a distant patch onto a nearer contact slot.
 #[derive(Clone, Copy, Default, PartialEq, ShaderType)]
 pub(super) struct MeadowCover {
     focus: Vec4,
@@ -90,8 +99,11 @@ pub(super) struct MeadowCover {
 }
 
 impl MeadowCover {
-    fn mark(&mut self, cell: IVec2, turn: u32) {
-        let side = GRID_RADIUS * 2 + 1;
+    fn mark(&mut self, cell: IVec2, center: IVec2, turn: u32) {
+        if (cell - center).abs().max_element() > CONTACT_RADIUS {
+            return;
+        }
+        let side = self.rows.len() as i32;
         let x = cell.x.rem_euclid(side);
         let row = &mut self.rows[cell.y.rem_euclid(side) as usize];
         row.x |= 1 << x;
@@ -110,7 +122,8 @@ pub(super) fn distant_canopy(world: &mut World) {
             .resource::<AssetServer>()
             .load(format!("landscape/island-v2/materials/{species}-paint.png"));
         let mut extension = world.resource::<WindMaterials>().shared.clone();
-        extension.tuning.settings = Vec4::new(-1., 0., TREE_RANGE, 0.);
+        extension.tuning.focus.w = TREE_RANGE;
+        extension.tuning.settings = Vec4::new(-1., 0., 0.22, 0.);
         let material = world
             .resource_mut::<Assets<FoliageMaterial>>()
             .add(FoliageMaterial {
@@ -138,7 +151,6 @@ pub(super) fn distant_canopy(world: &mut World) {
 
 // Each slot wraps on a world-aligned lattice. Walking across a cell boundary
 // only moves the trailing edge of the pool, beyond the shader fade.
-const GRID_RADIUS: i32 = 5;
 fn patch_cell(slot: IVec2, center: IVec2) -> IVec2 {
     let side = GRID_RADIUS * 2 + 1;
     let first = center - IVec2::splat(GRID_RADIUS);
@@ -226,6 +238,8 @@ fn apply_wind(
     mut materials: ResMut<Assets<FoliageMaterial>>,
     originals: Option<Res<Assets<StandardMaterial>>>,
     leaves: Query<(Entity, &MeshMaterial3d<StandardMaterial>, &WindSurface)>,
+    parents: Query<&ChildOf>,
+    scenes: Query<&Name, With<SceneRoot>>,
 ) {
     let (Some(cache), Some(originals)) = (cache.as_mut(), originals) else {
         return;
@@ -235,9 +249,25 @@ fn apply_wind(
             continue;
         };
         let grass = matches!(mode, WindSurface::AuthoredGroundCover);
-        let shared = &cache.shared;
-        let mut extension = shared.clone();
-        let converted = cache.cached.entry((handle.id(), grass)).or_insert_with(|| {
+        // Only the streamed tree roots have a matching batched crown. Other
+        // foliage (including the mother tree) must never fade out with them.
+        let kind = if !grass
+            && !cache.canopy.is_empty()
+            && parents
+                .iter_ancestors(entity)
+                .find_map(|parent| scenes.get(parent).ok())
+                .is_some_and(|name| canopy::species(name.as_str()).is_some())
+        {
+            WindSurface::PairedCrown
+        } else {
+            *mode
+        };
+        let cache = &mut **cache;
+        let converted = cache.cached.entry((handle.id(), kind)).or_insert_with(|| {
+            let mut extension = cache.shared.clone();
+            if kind == WindSurface::PairedCrown {
+                extension.tuning.focus.w = TREE_RANGE;
+            }
             extension.tuning.settings.x = f32::from(grass);
             extension.tuning.settings.z = if grass { 0.16 } else { 0.26 };
             materials.add(FoliageMaterial {
@@ -294,10 +324,11 @@ pub(super) fn sync(
         cache.next_cull = now + 0.18;
         cache.last_foliage_ratio = foliage_ratio;
         cache.last_reduced_motion = reduced_motion;
-        let draw_range = DRAW_RANGE * foliage_ratio.sqrt();
+        let draw_range = meadow_range(foliage_ratio);
         let center = (focus.xz() / PATCH).round().as_ivec2();
+        let contact_range = (draw_range - 5.).clamp(0., CONTACT_RADIUS as f32 * PATCH);
         let mut cover = MeadowCover {
-            focus: Vec4::new(focus.x, focus.z, (draw_range - 5.).max(0.), PATCH),
+            focus: Vec4::new(focus.x, focus.z, contact_range, PATCH),
             ..default()
         };
         for (slot, mut pose, mut visibility, mut mesh) in world
@@ -318,7 +349,7 @@ pub(super) fn sync(
                 }
                 let turn =
                     (scatter((cell.x as u32).wrapping_mul(7351) ^ cell.y as u32) * 4.) as u32;
-                cover.mark(cell, turn);
+                cover.mark(cell, center, turn);
                 pose.set_if_neq(Transform::from_xyz(at.x, y, at.y).with_rotation(
                     Quat::from_rotation_y(std::f32::consts::FRAC_PI_2 * turn as f32),
                 ));
@@ -340,7 +371,7 @@ pub(super) fn sync(
                 alife_world::IslandWeather::Mist => 0.15,
             }
         };
-        let garden = garden_ground::update(world, focus.xz());
+        let garden = garden_ground::update(world);
         let cover = world.resource::<garden_ground::Cover>().image.clone();
         let tuning = &mut cache.shared.tuning;
         tuning.garden = garden.extend(0.);
@@ -364,6 +395,7 @@ pub(super) fn sync(
             };
             let old = asset.extension.tuning;
             let mut new = tuning;
+            new.focus.w = old.focus.w;
             new.settings.x = old.settings.x;
             new.settings.z = old.settings.z;
             new.settings.w = draw_range;
@@ -371,9 +403,10 @@ pub(super) fn sync(
             let update_cover = handle == &cache.grass && asset.extension.garden_cover != cover;
             if settings_changed
                 || update_cover
-                || old.garden != new.garden
-                || old.settings.w != draw_range
-                || old.focus.distance_squared(new.focus) > 0.35
+                || (handle == &cache.grass
+                    && (old.garden != new.garden || old.settings.w != draw_range))
+                || ((handle == &cache.grass || old.focus.w > 0.)
+                    && old.focus.xz().distance_squared(new.focus.xz()) > 0.35)
                 || (old.settings.y - new.settings.y).abs() > 0.015
                 || old.sunlight.distance_squared(new.sunlight) > 0.0008
             {
@@ -386,6 +419,24 @@ pub(super) fn sync(
             }
         }
     });
+}
+
+#[test]
+fn distant_meadow_preserves_the_near_contact_window() {
+    assert!(meadow_range(1.) <= (GRID_RADIUS as f32 + 0.5) * PATCH);
+    let center = IVec2::new(-18, 32);
+    let mut cover = MeadowCover::default();
+    for z in -GRID_RADIUS..=GRID_RADIUS {
+        for x in -GRID_RADIUS..=GRID_RADIUS {
+            let offset = IVec2::new(x, z);
+            let outer = offset.abs().max_element() > CONTACT_RADIUS;
+            cover.mark(center + offset, center, if outer { 3 } else { 1 });
+        }
+    }
+    for row in cover.rows {
+        assert_eq!(row.x, 0x7ff);
+        assert_eq!(row.y, 0x155555);
+    }
 }
 
 #[test]

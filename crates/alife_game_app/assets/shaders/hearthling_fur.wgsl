@@ -92,6 +92,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
         let reflection = reflect(-surface.V, unit(surface.world_normal));
         let vr = (view.view_from_world * vec4(reflection, 0.0)).xyz;
         let sky = smoothstep(0.02, 0.87, reflection.y);
+        var aperture = 1.0;
         var window_light = smoothstep(0.96, 0.998, dot(vr, normalize(vec3(-0.39, 0.53, 0.75))));
 #ifdef VERTEX_UVS_B
         // Coordinates are centred on each cornea, +Y toward the upper lid.
@@ -111,6 +112,9 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
         let honey = mix(vec3(0.24,0.073,0.017),vec3(0.86,0.348,0.063),lower);
         let pigment = mix(surface.material.base_color.rgb,honey*(1.0+detail*striae),ring*0.86);
         let corner = smoothstep(0.83,1.07,radius);
+        // The lids block the environment as well as the direct light.
+        // Attenuate the grazing reflection at both corners of the eye.
+        aperture = (1.0 - 0.62*corner) * (0.61 + 0.39*lid);
         surface.material.base_color = vec4(pigment*lid*(1.0-0.68*corner),1.0);
         // A soft oval reflection with a small trailing glint. Limit its
         // energy once the reflected patch becomes smaller than a pixel.
@@ -126,7 +130,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
         let reflected = fill * (vec3(0.014,0.036,0.064)*sky + vec3(1.87,1.8,1.67)*window_light);
         let eye = apply_pbr_lighting(surface);
         var result: FragmentOutput;
-        result.color = main_pass_post_lighting_processing(surface, vec4(eye.rgb + reflected, eye.a));
+        result.color = main_pass_post_lighting_processing(surface, vec4((eye.rgb + reflected)*aperture, eye.a));
         return result;
     }
     // Hair cards already carry authored strand pigment. Leave the detailed
@@ -210,7 +214,12 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
         dye_base *= 0.70 + card_alpha*0.20 + 0.15*sin(207.0*in.uv.x);
     }
     let camera_offset = view.world_position - in.world_position.xyz;
-    let detail = select(0.0, 1.0 - smoothstep(144.0, 324.0, dot(camera_offset, camera_offset)), hero_coat);
+    var distance_sq = dot(camera_offset, camera_offset);
+    if surface.is_orthographic {
+        let height = 2.0 / abs(view.clip_from_view[1].y);
+        distance_sq = height * height;
+    }
+    let detail = select(0.0, 1.0 - smoothstep(144.0, 324.0, distance_sq), hero_coat);
     let direction = groom.rg * 2.0 - 1.0;
     let across = vec2(-direction.y, direction.x) * inverseSqrt(max(dot(direction,direction), 0.001));
     let strand_uv = select(in.uv,vec2(zones.y*0.14,-zones.x*0.09),lock);
@@ -224,7 +233,10 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
         let locks = fibres(strand_uv, flick, 104.0);
         // Vary the phase along a lock to break up parallel comb marks.
         let streak = fibres(strand_uv + across*(0.00044*locks),flick,202.0);
-        let down = fibres(strand_uv + across*(0.00032*streak),across - direction*0.13,355.0);
+        var down = 0.0;
+        if fine > 0.0 {
+            down = fibres(strand_uv + across*(0.00032*streak),across - direction*0.13,355.0);
+        }
         tuft = comb * (0.24*curl + 0.31*locks + 0.64*streak + fine*0.66*down);
         dye_base *= 1.0 + 0.214 * tuft;
     }
@@ -327,8 +339,8 @@ fn coat_pigment(traits: u32, value: f32, zones: vec2<f32>) -> vec3<f32> {
     let cheek = mix(highlight,cream,0.36+0.64*brow_ruff);
     dye = mix(dye,cheek*(0.44+0.24*strand),brow_ruff*0.96);
     let eye_mask = socket * (1.0 - 0.78*brow_ruff);
-    let ink = vec3(0.021,0.012,0.010) + primary*0.105;
-    return mix(dye,ink*strand,eye_mask*(0.52+markings*0.25));
+    let ink = vec3(0.018,0.011,0.013) + primary*0.064;
+    return mix(dye,ink*strand,eye_mask*(0.59+markings*0.24));
 }
 
 fn detailed_scatter(

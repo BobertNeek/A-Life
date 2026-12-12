@@ -15,7 +15,7 @@ pub(super) const CORNEA: &str = "Norn Panda | Iris and sclera";
 const MOUTH_AND_PAWS: &str = "Norn Panda | Mouth and ivory";
 const IRIS: &str = "Norn Panda | Iris and sclera";
 const WHISKERS: &str = "Norn Panda | Whiskers";
-const WET_ROUGHNESS: f32 = 0.22;
+const WET_ROUGHNESS: f32 = 0.34;
 
 #[derive(Clone, Copy)]
 pub(super) enum Detail {
@@ -89,8 +89,10 @@ impl DetailAssets {
         material.emissive_texture = None;
         match detail {
             Detail::Nose => {
+                // Retain a soft, damp highlight on the bridge without
+                // reflecting a hard grey border around both nostrils.
                 material.perceptual_roughness = WET_ROUGHNESS;
-                material.reflectance = 0.55;
+                material.reflectance = 0.38;
             }
             Detail::MouthAndPaws => {
                 material.perceptual_roughness = 0.38;

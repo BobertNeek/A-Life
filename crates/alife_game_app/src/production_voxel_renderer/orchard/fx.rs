@@ -6,7 +6,7 @@ use alife_world::orchard::OrchardReceipt;
 pub(in crate::production_voxel_renderer) struct SoilPreview;
 #[derive(Component)]
 pub(in crate::production_voxel_renderer) struct Mote {
-    base: Vec3,
+    base: Transform,
     index: u8,
     kind: Kind,
     age: f32,
@@ -43,6 +43,7 @@ pub(in crate::production_voxel_renderer) fn project(
     surface: Res<creature_grounding::RenderedTerrainSurface>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    beds: Query<(&plants::GardenScene, &Transform), Without<SoilPreview>>,
     mut preview: Query<(Entity, &mut Transform), With<SoilPreview>>,
 ) {
     let target = if dock.garden_armed {
@@ -66,6 +67,18 @@ pub(in crate::production_voxel_renderer) fn project(
         }
         return;
     }
+    let soil_pose = |tile| {
+        // These are unparented scene roots. Use the actual offset, grade and
+        // half-turn, including on the first frame of a newly sown bed.
+        if let Some((_, bed)) = beds.iter().find(|(garden, _)| garden.0 == tile) {
+            let mut pose = *bed;
+            // Soil crests reach 0.237 m, plus up to 7 mm at a planting lip.
+            pose.translation = bed.transform_point(Vec3::Y * 0.25);
+            pose
+        } else {
+            Transform::from_translation(ground(tile, &surface))
+        }
+    };
     let EffectArt {
         ring,
         bead,
@@ -90,8 +103,8 @@ pub(in crate::production_voxel_renderer) fn project(
         }
     });
     if let Some(tile) = target {
-        let transform = Transform::from_translation(ground(tile, &surface))
-            .with_rotation(Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2));
+        let mut transform = soil_pose(tile);
+        transform.rotate_local_x(-std::f32::consts::FRAC_PI_2);
         if let Ok((_, mut t)) = preview.single_mut() {
             t.set_if_neq(transform);
         } else {
@@ -116,7 +129,7 @@ pub(in crate::production_voxel_renderer) fn project(
             OrchardReceipt::Watching => (Kind::Observe, 2),
             OrchardReceipt::Picked(_) => (Kind::Pollen, 3),
         };
-        let base = ground(tile, &surface);
+        let base = soil_pose(tile);
         for i in 0..7 {
             commands.spawn((
                 Mote {
@@ -127,7 +140,7 @@ pub(in crate::production_voxel_renderer) fn project(
                 },
                 Mesh3d(bead.clone()),
                 MeshMaterial3d(pigment[index].clone()),
-                Transform::from_translation(base).with_scale(Vec3::ZERO),
+                Transform::from_translation(base.translation).with_scale(Vec3::ZERO),
                 bevy::picking::Pickable::IGNORE,
             ));
         }
@@ -167,7 +180,9 @@ pub(in crate::production_voxel_renderer) fn drift(
                 Vec3::splat(0.026),
             ),
         };
-        pose.translation = mote.base + Vec3::new(rad * angle.cos(), height, rad * angle.sin());
+        // The footprint follows the soil while rain and loft stay vertical.
+        let offset = Vec3::new(rad * angle.cos(), 0., rad * angle.sin());
+        pose.translation = mote.base.transform_point(offset) + Vec3::Y * height;
         pose.scale = scale * (1. - t * t);
     }
 }

@@ -367,22 +367,43 @@ pub(super) fn spawn(world: &mut World) {
     );
     icons.0.extend(super::parchment_glyphs::load(world));
 
+    // Only the painted panels should intercept the hand. Let flex layout
+    // measure the day label and controls, then wrap a separate urgent alert.
+    let top_row = world
+        .spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Px(12.),
+                right: Val::Px(12.),
+                top: Val::Px(12.),
+                flex_wrap: FlexWrap::Wrap,
+                align_items: AlignItems::FlexStart,
+                column_gap: Val::Px(8.),
+                row_gap: Val::Px(8.),
+                ..default()
+            },
+            FocusPolicy::Pass,
+            Pickable::IGNORE,
+        ))
+        .id();
     let strip = root(
         world,
         Strip,
         Node {
-            position_type: PositionType::Absolute,
-            top: Val::Px(12.),
-            right: Val::Px(12.),
-            height: Val::Px(40.),
+            max_width: Val::Percent(100.),
+            min_height: Val::Px(40.),
+            flex_wrap: FlexWrap::Wrap,
+            justify_content: JustifyContent::Center,
             align_items: AlignItems::Center,
             column_gap: Val::Px(2.),
+            row_gap: Val::Px(4.),
             padding: UiRect::axes(Val::Px(8.), Val::Px(4.)),
             ..paper::border(2., 12.)
         },
         Role::Toolbar,
         "Sanctuary",
     );
+    world.entity_mut(strip).insert(ChildOf(top_row));
     world.spawn((
         Day,
         paper::text("Day 1", 14.),
@@ -653,9 +674,6 @@ pub(super) fn spawn(world: &mut World) {
         world,
         Alert,
         Node {
-            position_type: PositionType::Absolute,
-            left: Val::Px(12.),
-            top: Val::Px(12.),
             height: Val::Px(38.),
             max_width: Val::Px(180.),
             padding: UiRect::axes(Val::Px(8.), Val::Px(4.)),
@@ -667,6 +685,7 @@ pub(super) fn spawn(world: &mut World) {
         "Urgent creature",
     );
     world.entity_mut(alert).insert((
+        ChildOf(top_row),
         Control::Urgent,
         Visibility::Hidden,
         BorderColor::all(paper::CORAL),
@@ -786,16 +805,130 @@ fn set_text<M: Component>(world: &mut World, value: &str) {
     }
 }
 
-fn set_visible<M: Component>(world: &mut World, show: bool) {
-    for (mut visibility, mut node, mut accessibility, mut interaction) in world
-        .query_filtered::<(
-            &mut Visibility,
-            &mut Node,
-            &mut AccessibilityNode,
-            &mut Interaction,
-        ), With<M>>()
+fn sync_strip(world: &mut World, size: Vec2, inset: Vec2) -> Option<Entity> {
+    let scale = world
+        .get_resource::<bevy::ui::UiScale>()
+        .map_or(1., |s| s.0);
+    let margin = Vec2::splat(12.) + inset / scale;
+    // Leave space for a multi-digit day before switching to the wider buttons.
+    let compact = size.x / scale - 2. * margin.x < 400.;
+    let (strip, parent, mut node) = world
+        .query_filtered::<(Entity, &ChildOf, &mut Node), With<Strip>>()
+        .iter_mut(world)
+        .next()?;
+    let row = parent.parent();
+    let gap = Val::Px(if compact { 1. } else { 2. });
+    let padding = UiRect::axes(Val::Px(if compact { 4. } else { 8. }), Val::Px(4.));
+    if node.column_gap != gap || node.padding != padding {
+        node.column_gap = gap;
+        node.padding = padding;
+    }
+    let mut row = world.get_mut::<Node>(row)?;
+    let side = Val::Px(margin.x);
+    let top = Val::Px(margin.y);
+    if row.left != side || row.right != side || row.top != top {
+        row.left = side;
+        row.right = side;
+        row.top = top;
+    }
+    let width = Val::Px(if compact { 20. } else { 27. });
+    for (parent, mut node) in world
+        .query_filtered::<(&ChildOf, &mut Node), With<Control>>()
         .iter_mut(world)
     {
+        if parent.parent() == strip && node.width != width {
+            node.width = width;
+        }
+    }
+    Some(strip)
+}
+
+fn sync_panels(
+    world: &mut World,
+    size: Vec2,
+    debug: bool,
+    card_visible: bool,
+    card_bottom: f32,
+    has_alert: bool,
+) -> Option<Entity> {
+    let settings = world
+        .get_resource::<super::settings_runtime::PlayerSettingsState>()
+        .map(|s| s.live_preview());
+    let (show_strip, show_card, inset, background, border) = if let Some(live) = settings {
+        let safe_area = f32::from(live.display.safe_area_percent.clamp(85, 100));
+        let opacity = f32::from(live.interface.hud_opacity_percent.clamp(25, 100)) / 100.0;
+        (
+            live.interface.show_status_bar,
+            live.interface.show_creature_panel,
+            Some(size * (((100.0 - safe_area) * 0.5) * 0.01)),
+            paper::PAPER.with_alpha(paper::PAPER.alpha() * opacity),
+            if live.accessibility.high_contrast_mode {
+                Color::WHITE
+            } else {
+                paper::WALNUT
+            },
+        )
+    } else {
+        let contrast = world
+            .resource::<Fvr05ProductionUxStateResource>()
+            .settings
+            .preferences
+            .high_contrast;
+        let background = if contrast {
+            paper::PAPER.with_alpha(1.)
+        } else {
+            paper::PAPER
+        };
+        let border = if contrast { paper::INK } else { paper::WALNUT };
+        (true, true, None, background, border)
+    };
+
+    // Writing a Node dirties its layout tree. Resolve the safe area and panel
+    // preferences before comparing with the previous frame's final geometry.
+    for (
+        card,
+        strip,
+        mut node,
+        mut visibility,
+        mut accessibility,
+        mut interaction,
+        mut bg,
+        mut rim,
+    ) in world
+        .query_filtered::<(
+            Has<Card>,
+            Has<Strip>,
+            &mut Node,
+            &mut Visibility,
+            &mut AccessibilityNode,
+            &mut Interaction,
+            &mut BackgroundColor,
+            &mut BorderColor,
+        ), Or<(With<Card>, With<Strip>, With<Alert>)>>()
+        .iter_mut(world)
+    {
+        if card || strip {
+            bg.set_if_neq(BackgroundColor(background));
+            rim.set_if_neq(BorderColor::all(border));
+            if let Some(inset) = inset.filter(|_| card) {
+                let left = Val::Px(12.0 + inset.x);
+                if node.left != left {
+                    node.left = left;
+                }
+            }
+        }
+        let (active, enabled) = if card {
+            let bottom = Val::Px(card_bottom + inset.map_or(0.0, |v| v.y));
+            if node.bottom != bottom {
+                node.bottom = bottom;
+            }
+            (card_visible, show_card)
+        } else if strip {
+            (!debug, show_strip)
+        } else {
+            (!debug && has_alert, true)
+        };
+        let show = active && enabled;
         visibility.set_if_neq(if show {
             Visibility::Inherited
         } else {
@@ -805,43 +938,23 @@ fn set_visible<M: Component>(world: &mut World, show: bool) {
         if node.display != display {
             node.display = display;
         }
-        if show {
-            accessibility.clear_hidden();
-        } else {
-            accessibility.set_hidden();
+        if accessibility.is_hidden() == show {
+            if show {
+                accessibility.clear_hidden();
+            } else {
+                accessibility.set_hidden();
+            }
+        }
+        // A settings override only hides the panel. Preserve the input reset
+        // when the panel itself is inactive, regardless of the override.
+        if !active {
             interaction.set_if_neq(Interaction::None);
         }
     }
+    sync_strip(world, size, inset.unwrap_or_default())
 }
 
 pub(super) fn sync(world: &mut World) {
-    let high_contrast = world
-        .get_resource::<super::settings_runtime::PlayerSettingsState>()
-        .map_or_else(
-            || {
-                world
-                    .get_resource::<Fvr05ProductionUxStateResource>()
-                    .is_some_and(|ux| ux.settings.preferences.high_contrast)
-            },
-            |ps| ps.live_preview().accessibility.high_contrast_mode,
-        );
-    let border = BorderColor::all(if high_contrast {
-        paper::INK
-    } else {
-        paper::WALNUT
-    });
-    let background = if high_contrast {
-        paper::PAPER.with_alpha(1.)
-    } else {
-        paper::PAPER
-    };
-    for (mut frame, mut fill) in world
-        .query_filtered::<(&mut BorderColor, &mut BackgroundColor), Or<(With<Card>, With<Strip>)>>()
-        .iter_mut(world)
-    {
-        frame.set_if_neq(border);
-        fill.set_if_neq(BackgroundColor(background));
-    }
     let ux = world.resource::<Fvr05ProductionUxStateResource>();
     let (debug, paused, speed) = (
         ux.debug_mode,
@@ -895,42 +1008,15 @@ pub(super) fn sync(world: &mut World) {
         12.
     };
     let card_visible = !debug && name.is_some() && size.y >= card_bottom + CARD_HEIGHT + 55.;
-    set_visible::<Card>(world, card_visible);
-    set_visible::<Strip>(world, !debug);
-    set_visible::<Alert>(world, !debug && alert.is_some());
+    let strip = sync_panels(
+        world,
+        size,
+        debug,
+        card_visible,
+        card_bottom,
+        alert.is_some(),
+    );
     sync_portrait(world, selected.filter(|_| card_visible));
-    let strip = world
-        .query_filtered::<Entity, With<Strip>>()
-        .iter(world)
-        .next();
-    for (parent, mut node) in world
-        .query_filtered::<(&ChildOf, &mut Node), With<Control>>()
-        .iter_mut(world)
-    {
-        if Some(parent.parent()) == strip {
-            let w = if size.x < 390. { 20. } else { 27. };
-            if node.width != Val::Px(w) {
-                node.width = Val::Px(w);
-            }
-        }
-    }
-    for mut node in world
-        .query_filtered::<&mut Node, With<Alert>>()
-        .iter_mut(world)
-    {
-        let top = Val::Px(if size.x < 560. { 60. } else { 12. });
-        if node.top != top {
-            node.top = top;
-        }
-    }
-    for mut node in world
-        .query_filtered::<&mut Node, With<Card>>()
-        .iter_mut(world)
-    {
-        if node.bottom != Val::Px(card_bottom) {
-            node.bottom = Val::Px(card_bottom);
-        }
-    }
     let climate = island::atmosphere::world_climate(world);
     let day = format!(
         "Day {}",
@@ -1160,74 +1246,19 @@ pub(super) fn sync(world: &mut World) {
             accessible.set_hidden();
         }
     }
-    apply_player_settings(world, size, debug, card_bottom, has_alert, strip);
+    apply_player_settings(world, debug, has_alert, strip);
 }
 
-fn apply_player_settings(
-    world: &mut World,
-    size: Vec2,
-    debug: bool,
-    card_bottom: f32,
-    has_alert: bool,
-    strip: Option<Entity>,
-) {
-    let Some((
-        show_status_bar,
-        show_creature_panel,
-        show_corner_buttons,
-        hud_opacity,
-        safe_area_pct,
-        cb_mode,
-        cb_intensity,
-        high_contrast,
-    )) = world
-        .get_resource::<super::settings_runtime::PlayerSettingsState>()
-        .map(|s| {
-            let live = s.live_preview();
-            (
-                live.interface.show_status_bar,
-                live.interface.show_creature_panel,
-                live.interface.show_corner_buttons,
-                f32::from(live.interface.hud_opacity_percent.clamp(25, 100)) / 100.0,
-                live.display.safe_area_percent.clamp(85, 100),
-                live.accessibility.colorblind_mode,
-                f32::from(live.accessibility.colorblind_intensity_percent.min(100)) / 100.0,
-                live.accessibility.high_contrast_mode,
-            )
-        })
+fn apply_player_settings(world: &mut World, debug: bool, has_alert: bool, strip: Option<Entity>) {
+    let Some(settings) = world.get_resource::<super::settings_runtime::PlayerSettingsState>()
     else {
         return;
     };
-
-    let inset_x = ((100.0 - f32::from(safe_area_pct)) * 0.5) * 0.01 * size.x;
-    let inset_y = ((100.0 - f32::from(safe_area_pct)) * 0.5) * 0.01 * size.y;
-    let panel_bg = paper::PAPER.with_alpha(paper::PAPER.alpha() * hud_opacity);
-    let panel_border = if high_contrast {
-        BorderColor::all(Color::WHITE)
-    } else {
-        BorderColor::all(paper::WALNUT)
-    };
-
-    for (mut node, mut vis, mut acc, mut bg, mut border) in world
-        .query_filtered::<(
-            &mut Node,
-            &mut Visibility,
-            &mut AccessibilityNode,
-            &mut BackgroundColor,
-            &mut BorderColor,
-        ), With<Strip>>()
-        .iter_mut(world)
-    {
-        node.left = Val::Px(12.0 + inset_x);
-        node.top = Val::Px(12.0 + inset_y);
-        bg.set_if_neq(BackgroundColor(panel_bg));
-        border.set_if_neq(panel_border);
-        if !show_status_bar {
-            node.display = Display::None;
-            vis.set_if_neq(Visibility::Hidden);
-            acc.set_hidden();
-        }
-    }
+    let live = settings.live_preview();
+    let show_corner =
+        !debug && live.interface.show_status_bar && live.interface.show_corner_buttons;
+    let cb_mode = live.accessibility.colorblind_mode;
+    let cb_intensity = f32::from(live.accessibility.colorblind_intensity_percent.min(100)) / 100.0;
 
     for (control, mut node, mut vis, mut acc, parent) in world
         .query::<(
@@ -1245,12 +1276,14 @@ fn apply_player_settings(
                 Control::Menu | Control::Photos | Control::Garden | Control::Map
             )
         {
-            let show_corner = !debug && show_status_bar && show_corner_buttons;
-            node.display = if show_corner {
+            let display = if show_corner {
                 Display::Flex
             } else {
                 Display::None
             };
+            if node.display != display {
+                node.display = display;
+            }
             vis.set_if_neq(if show_corner {
                 Visibility::Inherited
             } else {
@@ -1261,27 +1294,6 @@ fn apply_player_settings(
             } else {
                 acc.set_hidden();
             }
-        }
-    }
-
-    for (mut node, mut vis, mut acc, mut bg, mut border) in world
-        .query_filtered::<(
-            &mut Node,
-            &mut Visibility,
-            &mut AccessibilityNode,
-            &mut BackgroundColor,
-            &mut BorderColor,
-        ), With<Card>>()
-        .iter_mut(world)
-    {
-        node.left = Val::Px(12.0 + inset_x);
-        node.bottom = Val::Px(card_bottom + inset_y);
-        bg.set_if_neq(BackgroundColor(panel_bg));
-        border.set_if_neq(panel_border);
-        if debug || !show_creature_panel {
-            node.display = Display::None;
-            vis.set_if_neq(Visibility::Hidden);
-            acc.set_hidden();
         }
     }
 

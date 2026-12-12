@@ -504,7 +504,10 @@ pub(super) fn update_models(
         } else {
             target_lod
         };
-        pose.scale = Vec3::splat(stage_art().stages[stage].scale);
+        let scale = Vec3::splat(stage_art().stages[stage].scale);
+        if pose.scale != scale {
+            pose.scale = scale;
+        }
         if (model.model, model.elder) != (target, elder) {
             // Bevy queues the spawn before the scene assets are ready. A
             // despawn of a pending instance cannot remove its future children.
@@ -1234,19 +1237,15 @@ pub(super) fn animate(
         let target = marker.base_translation;
         let blend = 1.0 - (-30.0 * time.delta_secs().min(0.1)).exp();
         if !ux.settings.paused {
-            transform.translation.x =
-                visual.previous_position.x + (target.x - visual.previous_position.x) * blend;
-            transform.translation.z =
-                visual.previous_position.z + (target.z - visual.previous_position.z) * blend;
-            if Vec2::new(
-                target.x - transform.translation.x,
-                target.z - transform.translation.z,
-            )
-            .length_squared()
-                < 0.000001
-            {
-                transform.translation.x = target.x;
-                transform.translation.z = target.z;
+            let from = visual.previous_position.xz();
+            let mut next = from + (target.xz() - from) * blend;
+            if next.distance_squared(target.xz()) < 0.000001 {
+                next = target.xz();
+            }
+            // Unchanged writes would dirty the entire rig between world ticks.
+            if transform.translation.xz() != next {
+                transform.translation.x = next.x;
+                transform.translation.z = next.y;
             }
         }
         let delta = transform.translation - visual.previous_position;
@@ -1279,7 +1278,10 @@ pub(super) fn animate(
         }
         // Turning in place is a real action too. Heading must never be
         // inferred from displacement, which can be blocked or sideways.
-        transform.rotation = body_rotation(marker.body_yaw);
+        let rotation = body_rotation(marker.body_yaw);
+        if transform.rotation != rotation {
+            transform.rotation = rotation;
+        }
     }
     for (mut player, mut model) in &mut players {
         let Ok((_, mut visual, marker)) = transforms.get_mut(model.root) else {

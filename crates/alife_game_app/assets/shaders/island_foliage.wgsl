@@ -24,19 +24,26 @@ struct WindUniform {
 @group(#{MATERIAL_BIND_GROUP}) @binding(105) var garden_cover: texture_2d<f32>;
 @group(#{MATERIAL_BIND_GROUP}) @binding(106) var garden_sampler: sampler;
 
+// Both representations use the planted root, even for an overhanging crown.
+// Finish before the 158 m scene cut so the two culling clocks can differ.
+fn canopy_blend(base: vec2<f32>) -> f32 {
+    let range = distance(base, wind.focus.xz);
+    return smoothstep(wind.focus.w - 28.0, wind.focus.w - 8.0, range);
+}
+
 @vertex
 fn vertex(in: Vertex) -> VertexOutput {
     var out: VertexOutput;
     let model = mesh_functions::get_world_from_local(in.instance_index);
     var position = mesh_functions::mesh_position_local_to_world(model, vec4(in.position, 1.0));
     let distant = wind.settings.x < -0.5;
-    var fill = 1.0;
+    var fill = 0.0;
+    if !distant && wind.focus.w > 0.0 {
+        fill = canopy_blend(model[3].xz);
+    }
 #ifdef VERTEX_UVS_B
-    // Root distance is constant across all branch and wood triangles.
-    // Feather the proxy in just before the streamed scene is retired.
     if distant {
-        let range = distance(in.uv_b, wind.focus.xz);
-        fill = smoothstep(wind.settings.z - 6.0, wind.settings.z - 0.75, range);
+        fill = canopy_blend(in.uv_b);
         if fill <= 0.0 {
             out.position = vec4(0.0, 0.0, -1.0, 1.0);
             return out;
@@ -53,6 +60,7 @@ fn vertex(in: Vertex) -> VertexOutput {
     var tier = 0.0;
     var organ = 0.0;
     var shade = 0.0;
+    var blade_flare = 0.0;
     if instanced_grass {
 #ifdef VERTEX_UVS_B
         // The entire plant samples one position, even when the petals extend
@@ -68,7 +76,9 @@ fn vertex(in: Vertex) -> VertexOutput {
         let range = distance(root, wind.focus.xz);
         let detail_end = min(reach, select(select(reach, 13.0, tier > 0.5), 7.0, tier > 1.5));
         let fade = 1.0 - smoothstep(0.61 * detail_end, detail_end, range);
-        if fade <= 0.0 || range >= reach {
+        // Skip all texture reads when even the tallest tuft would be culled.
+        let vigor = vec2(1.09, 0.33);
+        if fade * (vigor.x + vigor.y) < 0.09 {
             out.position = vec4(0.0,0.0,-1.0,1.0);
             return out;
         }
@@ -87,18 +97,40 @@ fn vertex(in: Vertex) -> VertexOutput {
             openness = min(openness, 1.0 - smoothstep(0.04,0.58,cover));
         }
         let tuft = sin(dot(root, vec2(1.68, 0.74))) * sin(dot(root, vec2(-0.54, 2.34)));
-        shade = 0.5 + 0.5 * sin(dot(root, vec2(7.1,3.2)) + 3.0*tuft);
         let density = smoothstep(0.65, 0.98, bed.b) * growth * smoothstep(0.06, 0.64, openness);
-        height = density * fade * (1.09 + 0.33 * tuft);
+        height = density * fade * (vigor.x + vigor.y * tuft);
         if height < 0.09 {
             out.position = vec4(0.0,0.0,-1.0,1.0);
             return out;
         }
+        shade = 0.5 + 0.5 * sin(dot(root, vec2(7.1,3.2)) + 3.0*tuft);
         // Shrink out of sight as a unit. A collapsed plant has no horizontal
         // footprint to shimmer while the patch leaves the pool.
-        let span = smoothstep(0.09,0.50,height);
+        var span = smoothstep(0.09,0.50,height);
+        var lift = in.position.y;
+        if tier < 0.5 {
+            // Compensate only when a pixel spans a substantial part of a
+            // blade. Measure at the root so flowers stay joined during zoom.
+            let eye = view.world_position - vec3(root.x, bed_y, root.y);
+            let depth = select(dot(eye, view.world_from_view[2].xyz), 1.0, view.clip_from_view[3].w == 1.0);
+            let pixel = 2.0 * depth / (view.main_pass_viewport.w * abs(view.clip_from_view[1].y));
+            let coarse = smoothstep(0.008, 0.036, pixel);
+            if organ >= 0.0 {
+                blade_flare = 0.018 * coarse * span * (1.0 - organ*organ);
+            } else {
+                // Tier zero contains only blades and complete flower clusters.
+                // Widen stem, petals and pollen about the same planted base.
+                span *= 1.02 + 0.12*shade + 0.36*coarse;
+#ifdef VERTEX_UVS_A
+                if organ > -4.5 {
+                    let tip = organ + 4.0;
+                    lift += tip*tip*(0.014*shade - 0.006) + 0.003*in.uv.x*in.uv.x;
+                }
+#endif
+            }
+        }
         let horizontal = mix(root, position.xz, span);
-        position = vec4(horizontal.x, bed_y - 0.026 + in.position.y*height, horizontal.y, 1.0);
+        position = vec4(horizontal.x, bed_y - 0.026 + lift*height, horizontal.y, 1.0);
 #ifdef VERTEX_COLORS
         anchor = in.color.a * height * mix(0.63,0.88,shade);
 #endif
@@ -125,12 +157,16 @@ fn vertex(in: Vertex) -> VertexOutput {
         let bend = vec3(front, 0.16 * flutter + 0.09 * curl, 0.49 * front + 0.21 * curl);
         position += vec4(bend * (anchor * wind.settings.y * 0.32), 0.0);
     }
-    out.world_position = position;
-    out.position = position_world_to_clip(position.xyz);
 #ifdef VERTEX_NORMALS
     let normal = mesh_functions::mesh_normal_local_to_world(in.normal, in.instance_index);
+    if instanced_grass {
+        // The opposing edge normals open the blade without extra triangles.
+        position += vec4(normal.x, 0.0, normal.z, 0.0) * blade_flare;
+    }
     out.world_normal = normalize(select(normal, mix(normal, vec3(0.0, 1.0, 0.0), select(0.78,0.22,instanced_grass)), grass));
 #endif
+    out.world_position = position;
+    out.position = position_world_to_clip(position.xyz);
 #ifdef VERTEX_UVS_A
     out.uv = vec2(in.uv.x - 4.0*tier, in.uv.y);
 #endif
@@ -149,15 +185,24 @@ fn vertex(in: Vertex) -> VertexOutput {
 #endif
 #ifdef VERTEX_COLORS
     out.color = vec4(in.color.rgb, select(1.0,in.color.a,distant));
+    if !distant && wind.focus.w > 0.0 {
+        // Gentle per-tree pigmentation stays fixed through all three glTF
+        // levels. The authored leaves use the texture for their alpha mask.
+        let hue = fract(dot(model[3].xz, vec2(0.137, 0.283)));
+        let tint = mix(vec3(0.77,0.90,0.98), vec3(1.16,1.06,0.86), hue);
+        out.color = vec4(in.color.rgb * tint, fill);
+    }
     if instanced_grass {
         let top = in.color.rgb;
-        let dry = smoothstep(0.03,0.87,sin(dot(root,vec2(0.18,0.24)) + soil.r*8.0)
-            * sin(dot(root,vec2(-0.33,0.13)) + soil.g*7.0));
-        let tip = top * mix(vec3(0.52,0.88,0.57),vec3(1.47,0.89,0.39),dry);
-        let t = sqrt(in.color.a);
-        var dye = mix(soil * vec3(0.10,0.17,0.15), tip, 0.28 + 0.72*t)
-            * mix(0.20, 1.14, t) * mix(0.57,1.0,openness) * (0.76+0.36*shade);
-        if organ < -0.5 {
+        var dye: vec3<f32>;
+        if organ >= -0.5 {
+            let dry = smoothstep(0.03,0.87,sin(dot(root,vec2(0.18,0.24)) + soil.r*8.0)
+                * sin(dot(root,vec2(-0.33,0.13)) + soil.g*7.0));
+            let tip = top * mix(vec3(0.52,0.88,0.57),vec3(1.47,0.89,0.39),dry);
+            let t = sqrt(in.color.a);
+            dye = mix(soil * vec3(0.10,0.17,0.15), tip, 0.28 + 0.72*t)
+                * mix(0.20, 1.14, t) * mix(0.57,1.0,openness) * (0.76+0.36*shade);
+        } else {
             // Petals, seed heads and low clover retain their own pigments.
             let low_leaf = organ > -2.5;
             let pigment_factor = select(vec3(0.85,0.68,0.74),vec3(0.29,0.35,0.19),low_leaf);
@@ -187,32 +232,46 @@ fn vertex(in: Vertex) -> VertexOutput {
 fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> FragmentOutput {
     let distant = wind.settings.x < -0.5;
     let leaves = !distant && wind.settings.x < 0.5;
-    var surface = pbr_input_from_standard_material(in, is_front || wind.settings.x > 0.5 || distant);
-    var transmission = wind.settings.z;
-#ifdef VERTEX_UVS_B
-#ifdef VERTEX_UVS_A
+    let paired = wind.focus.w > 0.0;
+    var painted = in;
 #ifdef VERTEX_COLORS
-    if distant {
-        // Trunk vertices have zero alpha. Their pigment comes straight from
-        // the mesh. Only sprays sample the alpha mask for silhouette coverage.
-        let footprint = max(length(dpdx(in.uv)), length(dpdy(in.uv)));
-        let crown = in.color.a > 0.5;
-        let fine = smoothstep(0.16, 0.62, footprint);
-        let cutoff = mix(0.40, 0.21, fine);
-        if crown && surface.material.base_color.a < cutoff {
-            discard;
-        }
-        if in.uv_b.x < 1.0 {
-            let dither = fract(52.982 * fract(dot(floor(in.position.xy), vec2(0.06711056,0.00583715))));
-            if dither > in.uv_b.x {
-                discard;
-            }
-        }
-        let dye = select(in.color.rgb, surface.material.base_color.rgb, crown);
-        surface.material.base_color = vec4(dye, 1.0);
-        transmission = select(0.0, 0.19, crown);
+    if paired && !distant {
+        painted.color.a = 1.0;
     }
 #endif
+    var surface = pbr_input_from_standard_material(painted, is_front || wind.settings.x > 0.5 || distant);
+    var transmission = wind.settings.z;
+#ifdef VERTEX_UVS_A
+#ifdef VERTEX_COLORS
+    if paired {
+        // At the coarsest mip a willow spray averages only 21% coverage.
+        // Keep the central foliage and taper its perimeter as the leaf mask
+        // becomes subpixel, instead of resolving a whole rectangular card.
+        let footprint = max(length(dpdx(in.uv)), length(dpdy(in.uv)));
+        let local = in.uv * 2.0 - 1.0;
+        let edge = smoothstep(0.61,1.21,dot(local,local));
+        let fine = smoothstep(0.09,0.56,footprint);
+        let cutoff = mix(0.40, 0.15 + 0.39*edge, fine);
+        // The same screen sample belongs to exactly one crown. No time
+        // component, so a stationary camera never crawls through the blend.
+        let dither = fract(52.982 * fract(dot(floor(in.position.xy), vec2(0.06711056,0.00583715))));
+        if !distant {
+            if dither < in.color.a {
+                discard;
+            }
+            surface.material.alpha_cutoff = cutoff;
+        } else {
+#ifdef VERTEX_UVS_B
+            let crown = in.color.a > 0.5;
+            if dither >= in.uv_b.x || (crown && surface.material.base_color.a < cutoff) {
+                discard;
+            }
+            let dye = select(in.color.rgb, surface.material.base_color.rgb, crown);
+            surface.material.base_color = vec4(dye, 1.0);
+            transmission = select(0.0, wind.settings.z, crown);
+#endif
+        }
+    }
 #endif
 #endif
     // Bevy forces opaque materials to alpha one here. Resolve the distant
@@ -233,7 +292,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         var finish = vec3(1.0);
         if organ >= 0.0 {
             let striae = cos(23.0 * axis + 2.1*organ) * (1.0 - smoothstep(0.03,0.21,width));
-            finish = vec3(0.86 + 0.38*spine + 0.23*rim + 0.09*striae);
+            // A raised midrib separates the lit and shaded halves of the fold.
+            finish = vec3(0.88 + 0.25*spine + 0.18*rim + 0.08*striae + 0.11*in.uv.x);
             surface.material.perceptual_roughness = mix(0.82,0.58,organ);
         } else if organ >= -2.1 {
             let lengthwise = organ + 2.0;
@@ -249,10 +309,11 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         } else if organ >= -4.1 {
             let y = organ + 4.0;
             let fleck = sky_noise(in.uv*vec2(9.2,4.5));
-            let veins = sin(19.0*axis + 0.95*fleck - 2.7*y) * (1.0 - smoothstep(0.04,0.24,width));
+            let veins = sin((14.0+7.0*y)*axis + 0.95*fleck - 2.7*y) * (1.0 - smoothstep(0.04,0.24,width));
             let throat = smoothstep(0.17,0.68,y+0.078*fleck);
+            let guide = (1.0-throat) * (0.35 + 0.65*spine);
             finish = vec3(0.42+0.19*fleck+0.21*rim+0.26*spine+0.14*veins+0.23*y)
-                * mix(vec3(0.71,0.34,0.25),vec3(1.0),throat);
+                * mix(vec3(0.71,0.34,0.25),vec3(1.0),throat) + vec3(0.68,0.40,0.07)*guide;
             surface.material.perceptual_roughness = 0.71;
 #ifdef VERTEX_UVS_B
         } else if organ < -5.5 {

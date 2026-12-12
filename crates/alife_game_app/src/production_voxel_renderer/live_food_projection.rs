@@ -4,6 +4,8 @@ use alife_world::{island_dressing::IslandCareKind, FoodVariety};
 use bevy::gltf::GltfAssetLabel;
 use bevy::prelude::*;
 
+mod botany;
+
 #[derive(Component)]
 pub(super) struct LiveCareObject(pub(super) WorldEntityId);
 
@@ -63,8 +65,19 @@ fn food_pose(id: WorldEntityId, asset: &str, lift: f32, scale: f32) -> Transform
     // The root lies on its side from x=-0.56 to its tip at zero. Pivot
     // around the thick part so it stays over the shadow and inside the grip.
     let offset = if asset == "sweet_root" { 0.27 } else { 0.0 };
+    // Vary the proportions of orchard fruit without changing volume, bite
+    // scale, the ground pivot or the world-owned interaction sphere.
+    let proportions = match asset {
+        "lantern_pear" | "golden_peach" | "sun_fig" | "honey_melon" | "sunberry_cluster" => {
+            let seed = id.raw().wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let width = 0.96 + (seed >> 56) as f32 * (0.08 / 255.);
+            Vec3::new(width, 1. / (width * width), width)
+        }
+        _ => Vec3::ONE,
+    };
     Transform::from_translation(yaw * Vec3::X * offset - Vec3::Y * (lift / scale))
         .with_rotation(yaw)
+        .with_scale(proportions)
 }
 
 /// Ground contact shared by handheld care items and fixed physical scenery.
@@ -89,6 +102,7 @@ pub(super) fn sync_care_objects(
     frame: Option<Res<LiveBrainPresentationFrameResource>>,
     surface: Res<creature_grounding::RenderedTerrainSurface>,
     server: Option<Res<AssetServer>>,
+    harvest: Option<botany::HarvestAssets>,
     #[cfg(feature = "gpu-runtime")] runtime: Option<NonSend<ProductionGpuBrainRuntimeResource>>,
     mut object_entities: Query<(Entity, &LiveCareObject, &mut Transform, Option<&Children>)>,
     mut art_entities: Query<
@@ -96,6 +110,10 @@ pub(super) fn sync_care_objects(
         Without<LiveCareObject>,
     >,
 ) {
+    // Scene assets can finish streaming while the world clock is paused.
+    if let (Some(server), Some(mut harvest)) = (server.as_deref(), harvest) {
+        harvest.finish_loaded(server, &mut commands);
+    }
     let Some(frame) = frame else {
         return;
     };

@@ -4,6 +4,7 @@ import io
 import json
 from collections import defaultdict
 from functools import lru_cache
+from itertools import pairwise
 from math import cos, pi, sin, tau
 from pathlib import Path
 
@@ -36,6 +37,15 @@ SPECIES = (
     "river_willow",
     "coastal_cypress",
 )
+# Match projected leaf coverage after thinning to half and a quarter of the sprays.
+# Open birch foliage and willow curtains need more overlap than dense oak.
+CROWN_LOD_SCALE = {
+    "hearth_oak": (1.26, 1.56),
+    "autumn_maple": (1.30, 1.59),
+    "silver_birch": (1.37, 1.78),
+    "highland_pine": (1.29, 1.60),
+    "river_willow": (1.31, 1.68),
+}
 LANDMARKS = (
     "hearth_pavilion",
     "wooden_bridge",
@@ -292,7 +302,7 @@ class Model:
             ], axis=2).reshape(len(rings), 2 * sides, 3)
             sides *= 2
             rings = []
-            for low, high in zip(rock, rock[1:]):
+            for low, high in pairwise(rock):
                 rings.extend([low, 0.5 * (low + high)])
             rings.append(rock[-1])
             for j, ring in enumerate(rings[1:-1], 1):
@@ -387,7 +397,11 @@ class Model:
         if self.detail:
             if self.sprays % (2 if self.detail == 1 else 4):
                 return
-            expansion = 1.18 if self.detail == 1 else 1.42
+            scales = CROWN_LOD_SCALE.get(self.name) if self.role == "Canopy" else None
+            # Preserve ground clearance on the lowest drooping boughs.
+            if min(base[2], base[2] + axis[2]) < 0.40:
+                scales = None
+            expansion = (scales or (1.18, 1.42))[self.detail - 1]
             base = base - axis * (expansion - 1) * 0.5
             axis = axis * expansion
             width *= expansion
@@ -415,6 +429,21 @@ class Model:
                 [values[k] for k in subset] for values in (pts, uv, norms)
             )
             faces = [(0, 1, 3), (0, 3, 2)]
+            if scales:
+                # Fold broad sprays along the existing diagonal. Keep the centre
+                # fixed and leave narrow or nearly parallel twig axes alone.
+                span = min(width, np.linalg.norm(axis))
+                along = unit(axis)
+                normal = np.cross(right, along)
+                if span > 0.40 and np.linalg.norm(normal) > 0.48:
+                    ridge = unit(normal) * (0.055 * span)
+                    pts[0] += ridge
+                    pts[3] += ridge
+                    pts[1] -= ridge
+                    pts[2] -= ridge
+                    tilt = (right - along) * 0.08
+                    norms[1] = unit(norms[1] + tilt)
+                    norms[2] = unit(norms[2] - tilt)
         self.geom(mat, pts, faces, uv, tint, norms)
 
     def emit(self, asset, materials, lod):

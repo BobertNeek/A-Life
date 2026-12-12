@@ -27,6 +27,22 @@ const CROSS_WIND: mat2x2<f32> = mat2x2<f32>(
     vec2(0.8,0.6), vec2(-0.6,0.8),
 );
 
+// Match island_sky on the downward camera ray. Below the horizon there
+// are no clouds or stars, but the local sun glow and weather haze remain.
+fn sea_horizon(dir: vec3<f32>) -> vec3<f32> {
+    let along = max(dot(dir, light.key_direction.xyz), 0.0);
+    let glare = 1.0 / (1.0 + 180.0 * (1.0 - along));
+    let disc = smoothstep(0.99989, 0.99996, along);
+    let sun = smoothstep(0.08, 0.40, light.weather.x);
+    let glow = sun * (glare * (0.21 + 0.82 * glare) + disc * mix(2.6, 9.0, light.weather.x));
+    let rain = light.weather.z;
+    let mist = light.weather.w;
+    let color = sky_gradient(light, dir) + light.key_color.rgb * glow
+        * (1.0 - rain) * (1.0 - mist * 0.76);
+    let murk = 0.21 + 0.57 * mist + 0.27 * rain;
+    return mix(color, fog.base_color.rgb, murk * fog.base_color.a);
+}
+
 // Test the reflected ray against the same height field as the grass and
 // shore. A soft horizon avoids stepping as the camera crosses a narrow bank.
 fn bank_hit(at: vec3<f32>, ray: vec3<f32>, travel: f32) -> f32 {
@@ -87,17 +103,44 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     // that depth into open water instead of tracing the square map boundary
     // with a sudden change in transmission.
     let offshore = max(abs(uv - 0.5) - 0.5, vec2(0.0)) * bounds.zw;
-    let depth = mix(max(0.03,at.y - floor_y), 26.0, smoothstep(0.0,44.0,length(offshore)));
-    let distance = length(view.world_position - at);
-    var eye = normalize(view.world_position - at);
+    // River vertices carry exact depth over the triangulated bed. Bilinear
+    // heights alone can leave a visible hard edge along a clipped bank.
+#ifdef VERTEX_COLORS
+    let has_bank_depth = kind == 1u && in.color.a < -0.5;
+    let bed_depth = select(at.y - floor_y, max(0.0, -1.0 - in.color.a), has_bank_depth);
+#else
+    let has_bank_depth = false;
+    let bed_depth = at.y - floor_y;
+#endif
+    let depth = mix(max(0.03,bed_depth), 26.0, smoothstep(0.0,44.0,length(offshore)));
+    let depth_pixel = min(0.045, fwidth(bed_depth));
+    var detail_distance: f32;
+    var eye: vec3<f32>;
     if view.clip_from_view[3][3] == 1.0 {
+        // Match viewing_eye at focus. The visible height spans two clip
+        // units, independent of the camera backoff for terrain clearance.
+        detail_distance = 2.0 / abs(view.clip_from_view[1][1]);
         eye = view.world_from_view[2].xyz;
+    } else {
+        detail_distance = length(view.world_position - at);
+        eye = normalize(view.world_position - at);
     }
     let waterfall = kind == 2u;
     let ocean = kind == 0u;
+    // The inland mesh has steep closing triangles that dive through the
+    // opaque sea. Suppress their false reflection normals and blend out the
+    // river over submerged ground before the ocean depth test cuts it off.
+    // Keep the river over its own exposed banks and up in the hills.
+    var river_alpha = 1.0;
+    var slope_gain = 1.0;
+    if kind == 1u {
+        let submerged = smoothstep(0.0,0.84,-floor_y);
+        river_alpha = smoothstep(0.46*submerged,0.22 + 1.22*submerged,at.y);
+        slope_gain = smoothstep(0.72,1.6,at.y);
+    }
     // The downhill direction is the horizontal part of the sheet normal.
     let face = cross(dpdx(at),dpdy(at));
-    let incline = face.xz * sign(face.y) / max(0.0000001,length(face));
+    let incline = face.xz * sign(face.y) * slope_gain / max(0.0000001,length(face));
     let river = select(smoothstep(0.009,0.073,length(incline)),0.0,ocean);
     let t = globals.time;
     let wet_pixel = max(length(dpdx(at.xz)),length(dpdy(at.xz)));
@@ -106,13 +149,13 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     // The walkable bridge spans the channel. Leave the reach below it calm.
     let bridge = vec2(15.0,130.0);
     let deck = abs(at.xz - bridge);
-    if !waterfall && impact_gain > 0.0 && distance < 46.0 && wet_pixel < 0.052
+    if !waterfall && impact_gain > 0.0 && detail_distance < 46.0 && wet_pixel < 0.052
         && (deck.x > 11.0 || deck.y > 1.23) {
         impacts = drop_slope(at.xz,t,wet_pixel);
         if quality >= 2u {
             impacts += drop_slope(at.xz * 1.51 + vec2(1.7,0.4),t*1.16,wet_pixel*1.51);
         }
-        impacts *= impact_gain * (1.0 - smoothstep(28.0,46.0,distance));
+        impacts *= impact_gain * (1.0 - smoothstep(28.0,46.0,detail_distance));
     }
 #ifdef VERTEX_UVS_A
     if kind == 3u {
@@ -138,7 +181,7 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let scale = select(0.105,0.055,ocean);
     let swell = textureSample(waves,wave_sampler,(xy - drift*t)*scale);
     let range = select(select(138.0,195.0,quality >= 3u),select(55.0,98.0,quality == 1u),quality <= 1u);
-    let ripple_range = 1.0 - smoothstep(18.0,range,distance);
+    let ripple_range = 1.0 - smoothstep(18.0,range,detail_distance);
     var slope = swell.rg*2.0 - 1.0;
     var cross_wave = vec4(0.5,0.5,0.21,0.5);
     if quality >= 1u {
@@ -201,16 +244,12 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let spec = clamp(dot(normal,halfway),0.0,1.0);
     let glints = (0.24 * pow(spec,142.0) + 4.5 * pow(spec,830.0) * ripple_range)
         * (1.0 - light.weather.z * 0.93);
-    // Froth gathers in short broken arcs, carried by the incoming crest.
-    let advance = sin(depth * 13.0 + t * 1.96 + broken_front * 2.4);
-    let wash = 1.0 - smoothstep(0.04,0.48 + 0.14*advance,depth);
     let bubbles = cross_wave.a * 0.52 + swell.b * 0.32 + 0.36 * swell.a;
-    let shore = wash * smoothstep(0.35,0.73,bubbles + 0.17*advance);
-    var foam = shore * select(0.33,0.76,ocean);
-    if ocean && depth < 0.84 {
-        let line = depth - 0.24 - 0.12*advance - 0.17*broken_front;
-        let crest = 1.0 - smoothstep(0.018,0.12,abs(line));
-        foam = max(foam,crest * smoothstep(0.2,0.77,bubbles) * ripple_range);
+    var foam = 0.0;
+    if !ocean {
+        let advance = sin(depth * 13.0 + t * 1.96 + broken_front * 2.4);
+        let wash = 1.0 - smoothstep(0.04,0.48 + 0.14*advance,depth);
+        foam = 0.33 * wash * smoothstep(0.35,0.73,bubbles + 0.17*advance);
     }
     if waterfall {
         // Uneven curtains parallel to the actual fall. Use world height
@@ -233,7 +272,7 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
         let churn = plume * max(bubbles_at_base,fringe);
         // The old shell is the darker turbulent water behind free jets.
         // Keep its white silhouette as the individual ribbons recede.
-        let veil = mix(0.29,1.0,smoothstep(48.0,146.0,distance));
+        let veil = mix(0.29,1.0,smoothstep(48.0,146.0,detail_distance));
         foam = max(max(foam,churn),cascade * (0.12+0.88*aeration) * veil);
     }
     let whitewater = mix(vec3(0.12,0.19,0.31),vec3(1.06,1.31,1.26),day);
@@ -243,8 +282,8 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     var bank = 0.0;
     var timber = 0.0;
     var shadow = 1.0;
-    if quality >= 1u && distance < 110.0 {
-        let near = 1.0 - smoothstep(65.0,110.0,distance);
+    if quality >= 1u && detail_distance < 110.0 {
+        let near = 1.0 - smoothstep(65.0,110.0,detail_distance);
         if !ocean && !waterfall && facing < 0.81 {
             bank = max(bank_hit(at, reflected, 4.0),
                 max(bank_hit(at, reflected, 9.0), bank_hit(at, reflected, 19.0))) * near * (1.0 - smoothstep(0.62,0.81,facing));
@@ -272,15 +311,38 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let water = mix(deep,bottom * (0.88 + 0.17 * broken_front + caustic*shadow),transmission);
     var color = mix(water, mirror, fresnel)
         + light.key_color.rgb * glints * shadow * (1.0 - max(bank,timber)) * select(1.0, 0.5, quality == 0u);
-    // The ocean draws opaque to preserve its depth. Carry the beach colour
-    // into the shallows and let broken swash begin just offshore. Otherwise
-    // a solid white contour traces the coarse sand triangles at all times.
-    if ocean {
-        let swash = at.y - floor_y + 0.069*broken_front + 0.027*advance;
-        let lace = smoothstep(0.015,0.16,swash);
-        let grains = 0.91 + 0.18*sky_noise(at.xz*3.4);
-        color = mix(sand*grains, color, smoothstep(-0.02,0.29,swash));
-        foam *= lace * (0.52 + 0.46*smoothstep(0.27,0.66,bubbles));
+    if ocean && depth < 0.56 {
+        // Match the film on the shingle. Expose the actual wet beach as
+        // the wash pulls back. At grazing angles keep the sea closed.
+        let phase = t*1.96 + dot(at.xz,vec2(0.57,-0.36));
+        let ebb = 0.5 - 0.5*sin(phase);
+        let reach = smoothstep(0.14,0.41,eye.y) * (1.0-smoothstep(38.0,74.0,detail_distance));
+        let fine = select(0.0,1.0-smoothstep(0.019,0.076,wet_pixel),quality >= 1u);
+        var froth = cross_wave;
+        if fine > 0.0 {
+            let uv_froth = CROSS_WIND * (at.xz*0.23 + ripples*0.074)
+                + vec2(0.014,-0.021)*t + vec2(0.026,-0.044)*ebb;
+            froth = textureSampleLevel(waves,wave_sampler,uv_froth,
+                max(0.0,log2(max(wet_pixel*59.0,0.01))));
+        }
+        let fingers = 0.062*broken_front + 0.048*(cross_wave.a-0.5) + 0.036*(froth.a-0.5)*fine;
+        let retreat = reach * max(0.0,0.013 + 0.098*ebb*ebb + fingers);
+        let swash = max(0.0,bed_depth) - retreat;
+        if swash < 0.0 {
+            discard;
+        }
+        // A narrow, torn leading lip leaves fine webs of bubbles behind.
+        // Filter the threads into patches before they shrink below a pixel.
+        let patches = smoothstep(0.24,0.72,bubbles + 0.31*(froth.a-0.5)*fine);
+        let rim = 1.0-smoothstep(0.003,0.017 + 0.017*patches + depth_pixel,swash);
+        let threads = 1.0-smoothstep(0.009,0.064,abs(froth.a + 0.26*broken_front - 0.5));
+        let cells = max(threads, smoothstep(0.24,0.76,froth.b));
+        let lace = mix(0.22,cells,fine);
+        let trail = 1.0-smoothstep(0.021,0.17 + 0.13*ebb,swash);
+        let lip = rim * smoothstep(0.05,0.94,patches + 0.19*lace) * (1.0 - 0.38*ebb);
+        foam = max(lip, trail * lace * (0.18 + 0.69*patches)) * ripple_range;
+        let shore_sand = sand * bed_gain * (0.86 - 0.48*light.weather.z);
+        color = mix(shore_sand,color,smoothstep(0.0,0.096,swash));
     }
     color = mix(color, whitewater, foam * foam_scale);
     color += whitewater * (0.068 * length(impacts));
@@ -289,11 +351,25 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
 #ifdef DISTANCE_FOG
     color = apply_fog(fog,vec4(color,1.0),at,view.world_position).rgb;
 #endif
+    // Fade in reciprocal radius for a gradual transition on screen.
+    // Finish inside all four sides of the 10 km sea, after distance fog.
+    if ocean && view.clip_from_view[3][3] != 1.0 {
+        let offset = at.xz - (bounds.xy + 0.5 * bounds.zw);
+        let radius_sq = dot(offset, offset);
+        // A high overview still looks down on the water at the frame corners.
+        let start = clamp(view.world_position.y * 5.0, 1400.0, 3000.0);
+        if radius_sq > start * start {
+            let sea = smoothstep(1.0 / 4200.0, 1.0 / start, inverseSqrt(radius_sq));
+            color = mix(sea_horizon(-eye), color, sea);
+        }
+    }
     let clarity = mix(0.31,0.97,1.0 - exp(-depth * 1.18));
-    // Adjacent inland sheets can overlap at a channel mouth. Seal the
-    // deeper bed, retaining translucency where a bank meets the water.
-    let seal = select(0.0, smoothstep(0.21,0.74,depth), !ocean && !waterfall);
+    // At an inlet the opaque sea runs under the river. Finish fading out
+    // the bed by sea level so a second, moving foam rim can't show through.
+    // Preserve shallow bank contact and the separate river-to-sea fade.
+    let seal_depth = clamp(at.y, 0.32, 0.74);
+    let seal = select(0.0, smoothstep(0.21,seal_depth,depth), !ocean && !waterfall);
     let opacity = max(foam, mix(mix(clarity, 0.97, fresnel), 1.0, seal));
-    let margin = select(smoothstep(-0.05, 0.21, at.y - floor_y), 1.0, waterfall);
-    return vec4(color, select(max(opacity, cascade * 0.93) * coverage * margin, 1.0, ocean));
+    let margin = select(smoothstep(select(-0.05, 0.0, has_bank_depth), 0.21, bed_depth), 1.0, waterfall);
+    return vec4(color, select(max(opacity, cascade * 0.93) * coverage * margin * river_alpha, 1.0, ocean));
 }

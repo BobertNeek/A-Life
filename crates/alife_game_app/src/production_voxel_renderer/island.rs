@@ -415,6 +415,7 @@ fn register_water(
     } else {
         info!("Island water: {wet_cells} projected cells");
         materials::mark_banks(&mut images, &materials, &water, &island.surface);
+        water.bake_contacts(&mut images);
         commands.insert_resource(water);
         commands.queue(shoreline::spawn);
     }

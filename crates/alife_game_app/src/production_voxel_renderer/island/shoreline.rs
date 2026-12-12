@@ -216,7 +216,16 @@ fn shore_bars(
                     let Some((y, slope)) = surface.sample(at.x, at.y) else {
                         continue;
                     };
-                    let rise = y - level;
+                    // A bar can span several metres of sloping river. Use the
+                    // water beneath this stone for both placement and its wet
+                    // line. Beyond the mesh edge retain the bank's level.
+                    let local = if level > 0.0 { water.height(at) } else { 0.0 };
+                    let waterline = if local.is_finite() {
+                        local.max(0.0)
+                    } else {
+                        level
+                    };
+                    let rise = y - waterline;
                     if !(-0.16..0.58).contains(&rise)
                         || Vec2::from_array(slope).length_squared() > 1.75
                         || surface.bed_height(at.x, at.y) != Some(y)
@@ -226,7 +235,7 @@ fn shore_bars(
                     let up = Vec3::new(-slope[0], 1.0, -slope[1]).normalize();
                     let batch = clusters.entry((x / 16, z / 16)).or_default();
                     let base = Vec3::new(at.x, y, at.y);
-                    batch.pebble(base, up, k + 2, level);
+                    batch.pebble(base, up, k + 2, waterline);
                     if lush && i < 3 && (-0.085..0.34).contains(&rise) {
                         batch.rush(base, k + 4);
                     }
