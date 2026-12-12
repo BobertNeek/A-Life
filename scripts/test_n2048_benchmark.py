@@ -4,7 +4,7 @@ from fractions import Fraction
 
 from n2048_scoring import (DEV_SEEDS, FULL_TICKS, PRIVATE_TRIALS, REFLEX, TRANSFER,
                             SCREEN_TICKS, grade_island, maze, meal, release, score,
-                            selective_response, requested)
+                            selective_response, requested, named)
 
 
 def population(seed, ticks=FULL_TICKS):
@@ -27,6 +27,18 @@ def run(seed, ticks=FULL_TICKS):
 
 
 class BenchmarkTests(unittest.TestCase):
+    def test_naming_uses_visibility_at_the_speech_decision(self):
+        def frame(tick, visible):
+            return dict(before=dict(tick=tick, visible=visible, objects=[dict(slot="meal", id=11)]),
+                        after=dict(tick=tick + 1))
+
+        utterance = dict(paid=True, token_ids=[1], world_tick="8")
+        row = dict(alive_at_end=True, creature_utterances=[utterance],
+                   interval_observations=[frame(7, [11]), frame(8, [])])
+        self.assertFalse(named(row, "meal", {1}))
+        utterance["world_tick"] = "7"
+        self.assertTrue(named(row, "meal", {1}))
+
     def test_drive_selectivity_and_completion_are_distinct(self):
         self.assertEqual(selective_response([2, 8, 8], True), 0)
         self.assertEqual(selective_response([2, 2, 8], False), Fraction(1, 2))

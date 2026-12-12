@@ -235,13 +235,11 @@ fn stage_new_game(
         ) {
             stage_review_family(&mut game)?;
         }
-        sync_review_creatures(&mut game);
     }
     #[cfg(debug_assertions)]
     if std::env::var_os("ALIFE_GRAPHICS_CAPTURE_DIR").is_some() {
         if let Ok(pose) = std::env::var("ALIFE_GRAPHICS_CAPTURE_HEARTHLING") {
             stage_review_portrait(&mut game.world, &pose)?;
-            sync_review_creatures(&mut game);
         }
     }
     if game.world.organism_registry().len() != usize::from(request.population)
@@ -253,6 +251,9 @@ fn stage_new_game(
         ));
     }
 
+    // Island placement sets the founders' thirst after the canonical summaries
+    // were created. Persist the actual starting biology in every launch mode.
+    sync_founder_summaries(&mut game);
     let mut runtime_config = request.config;
     runtime_config.brain_class = config.brain_class;
     let save = PortableSaveFile::from_headless_world(
@@ -280,8 +281,7 @@ fn stage_new_game(
     Ok(staged)
 }
 
-#[cfg(debug_assertions)]
-fn sync_review_creatures(game: &mut alife_world::CanonicalNewGame) {
+fn sync_founder_summaries(game: &mut alife_world::CanonicalNewGame) {
     for creature in &mut game.creatures {
         if let Some(record) = game.world.organism_registry().get(creature.organism_id) {
             let body = record.biochemistry();

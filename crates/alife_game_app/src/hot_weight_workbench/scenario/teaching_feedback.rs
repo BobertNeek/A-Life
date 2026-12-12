@@ -81,14 +81,19 @@ impl TeachingFeedback {
                 cue_offset_ticks,
                 intent,
             } => {
-                let cue = cues
+                let mut matching = cues
                     .iter()
-                    .find(|cue| cue.spec.offset_ticks == *cue_offset_ticks)
-                    .ok_or_else(|| {
-                        Error::request(
-                            "movement feedback requires a scheduled command at its cue offset",
-                        )
-                    })?;
+                    .filter(|cue| cue.spec.offset_ticks == *cue_offset_ticks);
+                let cue = matching.next().ok_or_else(|| {
+                    Error::request(
+                        "movement feedback requires a scheduled command at its cue offset",
+                    )
+                })?;
+                if matching.next().is_some() {
+                    return Err(Error::request(
+                        "movement feedback requires a unique command at its cue offset",
+                    ));
+                }
                 (
                     target,
                     Some(CommandTimer {
@@ -194,11 +199,8 @@ impl RoomRun {
             }
             0.02
         } else {
-            let appetite = self
-                .observed_pre
-                .as_ref()
-                .and_then(|o| o["hunger"].as_f64())
-                .unwrap_or(0.0);
+            // Feedback must be independent of optional observation logging.
+            let appetite = f64::from(evidence.patch.pre_action().homeostasis().drives.hunger);
             if object.kind != WorldObjectKind::Food
                 || appetite <= 0.15
                 || d <= 0.001
@@ -225,6 +227,35 @@ impl RoomRun {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn movement_feedback_needs_one_unambiguous_cue() {
+        let mut resolver = RoomTargetResolver::default();
+        resolver.insert("fruit".into(), WorldEntityId(1));
+        let rule = FeedbackRule::MovementCommand {
+            target: "fruit".into(),
+            cue_offset_ticks: 6,
+            intent: MovementIntent::Approach,
+        };
+        let cue = Utterance {
+            spec: ScheduledUtteranceSpec {
+                offset_ticks: 6,
+                source_position: Vec3f {
+                    x: 0.,
+                    y: 0.,
+                    z: 0.,
+                },
+                addressee_organism: false,
+                address_peer: false,
+                words: vec!["come".into()],
+            },
+            addressee: None,
+            tokens: vec![LanguageTokenId::new(1).unwrap()],
+        };
+        assert!(TeachingFeedback::new(&rule, &resolver, &[]).is_err());
+        assert!(TeachingFeedback::new(&rule, &resolver, std::slice::from_ref(&cue)).is_ok());
+        assert!(TeachingFeedback::new(&rule, &resolver, &[cue.clone(), cue]).is_err());
+    }
 
     #[test]
     fn cue_must_be_heard_and_actionable_for_three_simulated_seconds() {

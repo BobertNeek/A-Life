@@ -1784,8 +1784,17 @@ impl HeadlessWorld {
         for record in records {
             let phenotype = record.phenotype().clone();
             let age = u64::from(phenotype.development.maturation_duration_ticks);
-            let biology =
+            let mut biology =
                 alife_core::BiochemistryState::new_with_age(&phenotype, Tick(now), Tick(age))?;
+            if let Some(vitals) = self.island_vitals(record.organism_id()) {
+                biology.apply_hydration_stress_sync(
+                    &phenotype,
+                    alife_core::HydrationStressSync {
+                        dehydration: Some(1.0 - vitals.hydration),
+                        ..Default::default()
+                    },
+                )?;
+            }
             *record = WorldOrganismRecord::new(
                 record.organism_id(),
                 record.world_entity_id(),
@@ -1797,6 +1806,9 @@ impl HeadlessWorld {
             .map_err(map_organism_registry_error)?;
         }
         state.tick = Tick(now);
+        if let Some(life) = &mut state.island_life {
+            life.rebase_starting_food(state.tick);
+        }
         if let Some(climate) = state.island_climate {
             let day = crate::ISLAND_DAY_TICKS;
             let offset = (u64::from(climate.start_offset) + day - now % day) % day;

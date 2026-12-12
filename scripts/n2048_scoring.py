@@ -121,7 +121,7 @@ def named(row, slot, tokens):
         if nouns:
             return bool(row["alive_at_end"] and u["paid"] and nouns <= tokens and any(
                 obj in r["before"]["visible"]
-                and int(r["before"]["tick"]) <= int(u["world_tick"]) <= int(r["after"]["tick"])
+                and int(r["before"]["tick"]) == int(u["world_tick"])
                 for r in row["interval_observations"]))
     return False
 

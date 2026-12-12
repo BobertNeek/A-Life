@@ -105,6 +105,28 @@ mod tests {
     }
 
     #[test]
+    fn adult_start_preserves_thirst_and_food_age() {
+        let mut world = nursery();
+        world.start_with_adult_founders().unwrap();
+        let world = via_json(&world);
+        let founder = OrganismId(1);
+        let bio = world
+            .organism_registry()
+            .get(founder)
+            .unwrap()
+            .biochemistry();
+        assert_eq!(
+            bio.homeostasis.drives.extension[1],
+            1.0 - world.island_vitals(founder).unwrap().hydration
+        );
+        let foods = &world.island_life.as_ref().unwrap().foods;
+        assert!(!foods.is_empty());
+        assert!(foods
+            .values()
+            .all(|food| food.born == world.tick() && food.changed == world.tick()));
+    }
+
+    #[test]
     fn shelter_rain_freshwater_and_salt_keep_distinct_saved_body_readings() {
         let world = nursery();
         let founder = OrganismId(1);
@@ -974,6 +996,16 @@ pub struct IslandLife {
     pub bodies: BTreeMap<u64, IslandVitals>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dressing: Option<super::island_dressing::IslandDressingState>,
+}
+
+impl IslandLife {
+    // Adult trials skip childhood without simulating any food aging or regrowth.
+    pub(super) fn rebase_starting_food(&mut self, now: Tick) {
+        for food in self.foods.values_mut() {
+            food.born = now;
+            food.changed = now;
+        }
+    }
 }
 
 const SOURCES: [[f32; 2]; 14] = [

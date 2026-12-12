@@ -400,6 +400,13 @@ impl PpoBatch {
         &self.transitions
     }
 
+    fn matches_replay_rows(&self, candidate_counts: impl Iterator<Item = usize>) -> bool {
+        self.transitions
+            .iter()
+            .map(|transition| usize::from(transition.action.candidate_count))
+            .eq(candidate_counts)
+    }
+
     /// Validate once against the collection policy before starting its bounded
     /// optimization epochs. Epochs reuse these frozen old probabilities/values.
     /// Slice AFTER full-trajectory GAE. A replay-window edge is not a biological
@@ -1748,7 +1755,22 @@ fn evaluate_ppo_group(
     version: u64,
     auxiliary_scale: f32,
 ) -> Result<Vec<f32>, TrainingError> {
-    let window = windows[0];
+    // A missing row in one room can cancel an extra row in another.
+    // Check each room before pairing actions with flattened logits.
+    for window in windows {
+        let active = window
+            .sequence
+            .ticks
+            .get(window.sequence.burn_in_ticks..)
+            .ok_or_else(invalid)?;
+        if !window
+            .batch
+            .matches_replay_rows(active.iter().map(|tick| tick.candidates.len()))
+        {
+            return Err(invalid());
+        }
+    }
+    let window = windows.first().ok_or_else(invalid)?;
     if let Some(kvs) = initial_kvs {
         let sequences = windows
             .iter()
@@ -2207,6 +2229,13 @@ mod tests {
             },
         ];
         let batch = PpoBatch::from_rollout(7, transitions.clone(), config).unwrap();
+        let first = batch.window(0..2).unwrap();
+        let second = batch.window(2..3).unwrap();
+        assert!(first.matches_replay_rows([1, 1].into_iter()));
+        assert!(second.matches_replay_rows([1].into_iter()));
+        assert!(!first.matches_replay_rows([1].into_iter()));
+        assert!(!second.matches_replay_rows([1, 1].into_iter()));
+        assert!(!first.matches_replay_rows([1, 2].into_iter()));
         assert_eq!(batch.advantages(), &[1.0234375, 3.0, -1.0]);
         assert_eq!(batch.returns(), &[3.0234375, 7.0, 5.0]);
         assert!(batch.validate_policy_version(8).is_err());
