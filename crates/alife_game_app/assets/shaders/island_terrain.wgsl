@@ -9,6 +9,8 @@
 @group(#{MATERIAL_BIND_GROUP}) @binding(101) var pigment_sampler: sampler;
 @group(#{MATERIAL_BIND_GROUP}) @binding(102) var relief: texture_2d<f32>;
 @group(#{MATERIAL_BIND_GROUP}) @binding(103) var relief_sampler: sampler;
+@group(#{MATERIAL_BIND_GROUP}) @binding(104) var root_map: texture_2d<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(105) var root_sampler: sampler;
 @group(#{MATERIAL_BIND_GROUP}) @binding(106) var contact_normal: texture_2d<f32>;
 @group(#{MATERIAL_BIND_GROUP}) @binding(107) var contact_normal_sampler: sampler;
 @group(#{MATERIAL_BIND_GROUP}) @binding(108) var contact_roughness: texture_2d<f32>;
@@ -20,6 +22,42 @@
 @group(#{MATERIAL_BIND_GROUP}) @binding(113) var<uniform> bounds: vec4<f32>;
 @group(#{MATERIAL_BIND_GROUP}) @binding(114) var garden_cover: texture_2d<f32>;
 @group(#{MATERIAL_BIND_GROUP}) @binding(115) var garden_sampler: sampler;
+
+struct MeadowCover {
+    focus: vec4<f32>,
+    rows: array<vec4<u32>,11>,
+}
+@group(#{MATERIAL_BIND_GROUP}) @binding(116) var<uniform> meadow: MeadowCover;
+
+// Undo the exact quarter turn of the live cell. The two extra grass tiers
+// disappear inside their mesh cutoffs, so their contact must fade there too.
+fn root_contact(pos: vec2<f32>, footprint: f32) -> f32 {
+    let reach = meadow.focus.z;
+    let range = distance(pos,meadow.focus.xy);
+    if range >= reach || footprint >= 0.057 {
+        return 0.0;
+    }
+    let size = meadow.focus.w;
+    let cell = floor(pos / size + 0.5);
+    let side = vec2<i32>(11);
+    let slot = vec2<u32>((vec2<i32>(cell) % side + side) % side);
+    let row = meadow.rows[slot.y];
+    if (row.x & (1u << slot.x)) == 0u {
+        return 0.0;
+    }
+    let turn = (row.y >> (slot.x * 2u)) & 3u;
+    let offset = pos - cell*size;
+    let local = select(offset,vec2(-offset.y,offset.x),(turn & 1u) != 0u)
+        * select(1.0,-1.0,(turn & 2u) != 0u);
+    let sample_uv = local / (size + 1.0) + 0.5;
+    let shade = textureSampleLevel(root_map,root_sampler,sample_uv,0.0).rgb;
+    let ends = min(vec3(reach,13.0,7.0),vec3(reach));
+    let layers = 1.0 - smoothstep(0.61*ends,ends,vec3(range));
+    let edge = max(abs(local.x),abs(local.y));
+    let feather = 1.0 - smoothstep(0.5*size-0.066,0.5*size,edge);
+    return min(0.76,dot(shade*layers,vec3(0.61,0.62,0.24)))
+        * feather * (1.0 - smoothstep(0.018,0.057,footprint));
+}
 
 const TURN: mat2x2<f32> = mat2x2<f32>(
     vec2(0.798636, 0.601815), vec2(-0.601815, 0.798636),
@@ -95,7 +133,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
     // pigment before exchanging chunks, including when viewed from above.
     let range = distance(view.world_position,world_pos);
     let near = 1.0 - smoothstep(33.0,94.0,range);
-    let unshaded = textureSample(ground, ground_sampler, (world_pos.xz - bounds.xy)/bounds.zw).a;
+    let ground_mask = textureSample(ground, ground_sampler, (world_pos.xz - bounds.xy)/bounds.zw);
+    let unshaded = ground_mask.a;
     var bed = 0.0;
     if terrain_tuning.w > 0.0 {
         let garden_uv = (world_pos.xz - terrain_tuning.yz) * terrain_tuning.w;
@@ -224,6 +263,12 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
                 0.34, film);
         }
         surface.diffuse_occlusion *= mix(1.0, detail.orm.r, strength * 0.65 * ao);
+        if mat > 0.0 && ao > 0.0 && ground_mask.b > 0.65 {
+            let grass = smoothstep(0.65,0.98,ground_mask.b) * smoothstep(0.06,0.64,unshaded)
+                * (1.0 - smoothstep(0.04,0.58,bed));
+            let shade = root_contact(world_pos.xz,footprint) * grass * mat * ao;
+            surface.material.base_color = vec4(surface.material.base_color.rgb * (1.0 - shade),1.0);
+        }
         let slope = (1.21 + 0.29 * cliff + 0.55 * mat) * detail.slope
             + transpose(TURN) * grit.slope * (0.62 * mat + 0.33 * roots);
         surface.N = normalize(broad_normal + strength * (east * slope.x + south * slope.y));

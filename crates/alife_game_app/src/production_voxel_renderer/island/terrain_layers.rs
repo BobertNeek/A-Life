@@ -16,7 +16,7 @@ struct Geography {
     relief: Handle<Image>,
     #[texture(104)]
     #[sampler(105)]
-    contact_pigment: Handle<Image>,
+    root_map: Handle<Image>,
     #[texture(106)]
     #[sampler(107)]
     contact_normal: Handle<Image>,
@@ -34,6 +34,8 @@ struct Geography {
     #[texture(114)]
     #[sampler(115)]
     garden_cover: Handle<Image>,
+    #[uniform(116)]
+    meadow: foliage::MeadowCover,
 }
 
 impl MaterialExtension for Geography {
@@ -59,6 +61,7 @@ fn bind_layers(
     island: Option<Res<IslandAssets>>,
     maps: Option<Res<super::materials::IslandMaterials>>,
     garden: Option<Res<garden_ground::Cover>>,
+    wind: Option<Res<foliage::WindMaterials>>,
     gfx: Option<Res<super::super::settings_runtime::GraphicsQualityRuntime>>,
     gltfs: Res<Assets<Gltf>>,
     base_materials: Res<Assets<StandardMaterial>>,
@@ -72,7 +75,7 @@ fn bind_layers(
         *cached = None;
         return;
     };
-    let (Some(maps), Some(garden)) = (maps, garden) else {
+    let (Some(maps), Some(garden), Some(wind)) = (maps, garden, wind) else {
         return;
     };
     let Some(gltf) = gltfs.get(&island.terrain) else {
@@ -107,8 +110,7 @@ fn bind_layers(
             return;
         };
         let mut base = contact.clone();
-        let (Some(contact_pigment), Some(contact_normal), Some(contact_roughness)) = (
-            base.base_color_texture.take(),
+        let (Some(contact_normal), Some(contact_roughness)) = (
             base.normal_map_texture.take(),
             base.metallic_roughness_texture.take(),
         ) else {
@@ -116,6 +118,7 @@ fn bind_layers(
         };
         // The baked UV0 and vertex colors change per ground cell. Sample the
         // authored contact maps in world space and use UV1 for the base color.
+        base.base_color_texture = None;
         base.occlusion_texture = None;
         let material = materials.add(TerrainMaterial {
             base,
@@ -124,7 +127,8 @@ fn bind_layers(
                 bounds: maps.bounds,
                 pigment: pigment.clone(),
                 relief: relief.clone(),
-                contact_pigment,
+                root_map: wind.root_map.clone(),
+                meadow: wind.cover,
                 contact_normal,
                 contact_roughness,
                 garden_cover: garden.image.clone(),
@@ -140,11 +144,13 @@ fn bind_layers(
         material.base.perceptual_roughness != contact.perceptual_roughness
             || material.extension.tuning != tuning
             || material.extension.garden_cover != garden.image
+            || material.extension.meadow != wind.cover
     }) {
         let material = materials.get_mut(handle).expect("cached terrain material");
         material.base.perceptual_roughness = contact.perceptual_roughness;
         material.extension.tuning = tuning;
         material.extension.garden_cover = garden.image.clone();
+        material.extension.meadow = wind.cover;
     }
     for (entity, lod, layered) in &chunks {
         match (lod.current == 0, layered) {

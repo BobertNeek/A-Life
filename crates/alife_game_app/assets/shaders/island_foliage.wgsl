@@ -44,34 +44,62 @@ fn vertex(in: Vertex) -> VertexOutput {
     var height = 1.0;
     var soil = vec3(1.0);
     var openness = 1.0;
+    var root = position.xz;
+    var tier = 0.0;
+    var organ = 0.0;
+    var shade = 0.0;
     if instanced_grass {
-        let uv = (position.xz - wind.bounds.xy) / wind.bounds.zw;
+#ifdef VERTEX_UVS_B
+        // The entire plant samples one position, even when the petals extend
+        // over a bank or the edge of a bed. UV1 is local to the rotated patch.
+        root = mesh_functions::mesh_position_local_to_world(model,
+            vec4(in.uv_b.x, 0.0, in.uv_b.y, 1.0)).xz;
+#ifdef VERTEX_UVS_A
+        tier = floor((in.uv.x + 2.0) * 0.25);
+        organ = in.uv.y;
+#endif
+#endif
+        let reach = max(0.01, wind.settings.w - 5.0);
+        let range = distance(root, wind.focus.xz);
+        let detail_end = min(reach, select(select(reach, 13.0, tier > 0.5), 7.0, tier > 1.5));
+        let fade = 1.0 - smoothstep(0.61 * detail_end, detail_end, range);
+        if fade <= 0.0 || range >= reach {
+            out.position = vec4(0.0,0.0,-1.0,1.0);
+            return out;
+        }
+        let uv = (root - wind.bounds.xy) / wind.bounds.zw;
         let bed = textureSampleLevel(height_field, height_sampler, uv, 0.0);
         let bed_y = dot(bed.rg * 255.0, vec2(256.0, 1.0)) / 128.0 - 128.0;
-        let reach = max(0.01, wind.settings.w - 5.0);
-        let fade = 1.0 - smoothstep(reach * 0.66, reach, distance(position.xz, wind.focus.xz));
         soil = textureSampleLevel(pigment, pigment_sampler, uv, 0.0).rgb;
         let growth = smoothstep(-0.009, 0.048, soil.g - soil.r * 0.86);
-        // Roll off before the frame so even a wind-blown tip stays clear.
         openness = bed.a;
         if wind.garden.z > 0.0 {
-            let cover_uv = (position.xz - wind.garden.xy) * wind.garden.z;
+            let cover_uv = (root - wind.garden.xy) * wind.garden.z;
             let cover = textureSampleLevel(garden_cover, garden_sampler, cover_uv, 0.0).r;
-            openness = min(bed.a, 1.0 - smoothstep(0.08,0.67,cover));
+            openness = min(openness, 1.0 - smoothstep(0.04,0.58,cover));
         }
-        let tuft = sin(dot(position.xz, vec2(1.68, 0.74))) * sin(dot(position.xz, vec2(-0.54, 2.34)));
-        height = fade * smoothstep(0.65, 0.98, bed.b) * growth
-            * smoothstep(0.06, 0.64, openness) * (1.02 + 0.46 * tuft);
-        position.y = bed_y - 0.037 + in.position.y * height;
+        let tuft = sin(dot(root, vec2(1.68, 0.74))) * sin(dot(root, vec2(-0.54, 2.34)));
+        shade = 0.5 + 0.5 * sin(dot(root, vec2(7.1,3.2)) + 3.0*tuft);
+        let density = smoothstep(0.65, 0.98, bed.b) * growth * smoothstep(0.06, 0.64, openness);
+        height = density * fade * (1.09 + 0.33 * tuft);
+        if height < 0.09 {
+            out.position = vec4(0.0,0.0,-1.0,1.0);
+            return out;
+        }
+        // Shrink out of sight as a unit. A collapsed plant has no horizontal
+        // footprint to shimmer while the patch leaves the pool.
+        let span = smoothstep(0.09,0.50,height);
+        let horizontal = mix(root, position.xz, span);
+        position = vec4(horizontal.x, bed_y - 0.026 + in.position.y*height, horizontal.y, 1.0);
 #ifdef VERTEX_COLORS
-        anchor = in.color.a * height;
+        anchor = in.color.a * height * mix(0.63,0.88,shade);
 #endif
     } else if grass {
         anchor = 0.13 + 0.08 * sin(dot(position.xz, vec2(1.3, 0.6)));
     }
     let time = globals.time;
-    let gust = sin(time * 1.17 - dot(position.xz, vec2(0.105, 0.079)));
-    let flutter = sin(time * 2.43 + dot(position.xz, vec2(0.81, 0.42)));
+    let gust = sin(time * 1.17 - dot(root, vec2(0.105, 0.079)));
+    let flutter = sin(time * 2.43 + dot(root, vec2(0.81, 0.42)));
     let sway = (gust * 0.75 + flutter * 0.25) * anchor * select(wind.settings.y * 0.32, 0.0, distant);
     position += vec4(sway, 0.0, sway * 0.54, 0.0);
     out.world_position = position;
@@ -81,10 +109,17 @@ fn vertex(in: Vertex) -> VertexOutput {
     out.world_normal = normalize(select(normal, mix(normal, vec3(0.0, 1.0, 0.0), select(0.78,0.22,instanced_grass)), grass));
 #endif
 #ifdef VERTEX_UVS_A
-    out.uv = in.uv;
+    out.uv = vec2(in.uv.x - 4.0*tier, in.uv.y);
 #endif
 #ifdef VERTEX_UVS_B
     out.uv_b = in.uv_b;
+#ifdef VERTEX_NORMALS
+    if instanced_grass && organ < -5.5 {
+        // The centre of the pollen dome has a vertical normal. Its ring
+        // tilts at 45 degrees, giving a stable unit disk as the flower sways.
+        out.uv_b = in.normal.xz * 1.414214;
+    }
+#endif
 #endif
 #ifdef VERTEX_TANGENTS
     out.world_tangent = mesh_functions::mesh_tangent_local_to_world(model, in.tangent, in.instance_index);
@@ -93,16 +128,27 @@ fn vertex(in: Vertex) -> VertexOutput {
     out.color = vec4(in.color.rgb, select(1.0,in.color.a,distant));
     if instanced_grass {
         let top = in.color.rgb;
-        let flower = smoothstep(0.45, 0.79, max(top.r, top.b));
-        // Dark folded roots, sunlit tips. Keep the petal dyes independent of the soil.
-        let dry = smoothstep(0.03,0.87,sin(dot(position.xz,vec2(0.18,0.24)) + soil.r*8.0)
-            * sin(dot(position.xz,vec2(-0.33,0.13)) + soil.g*7.0));
-        let tip = top * mix(vec3(0.46,0.69,0.57),vec3(1.43,0.83,0.39),dry);
-        let blade = mix(soil * vec3(0.14,0.22,0.22), tip, 0.18 + 0.78 * in.color.a)
-            * mix(0.24, 1.04, in.color.a) * mix(0.58, 1.0, openness);
-        // A zero height still leaves the triangle's horizontal footprint.
-        // Carry growth to the fragment stage to cull those star-shaped slivers.
-        out.color = vec4(mix(blade, top, flower), min(1.0, height * 4.0));
+        let dry = smoothstep(0.03,0.87,sin(dot(root,vec2(0.18,0.24)) + soil.r*8.0)
+            * sin(dot(root,vec2(-0.33,0.13)) + soil.g*7.0));
+        let tip = top * mix(vec3(0.52,0.88,0.57),vec3(1.47,0.89,0.39),dry);
+        let t = sqrt(in.color.a);
+        var dye = mix(soil * vec3(0.10,0.17,0.15), tip, 0.28 + 0.72*t)
+            * mix(0.20, 1.14, t) * mix(0.57,1.0,openness) * (0.76+0.36*shade);
+        if organ < -0.5 {
+            // Petals, seed heads and low clover retain their own pigments.
+            let low_leaf = organ > -2.5;
+            let pigment_factor = select(vec3(0.85,0.68,0.74),vec3(0.29,0.35,0.19),low_leaf);
+            dye = top * pigment_factor * mix(0.64,0.97,openness);
+            if organ < -2.5 && organ > -4.5 {
+                let violet = smoothstep(0.34,0.90,sin(dot(root,vec2(0.56,0.78))));
+                let blue = smoothstep(0.31,0.45,top.b-top.r);
+                let red = smoothstep(0.23,0.43,top.r-top.g);
+                dye *= mix(vec3(1.0), vec3(1.0,0.52,0.52), red);
+                dye *= mix(vec3(1.0),mix(vec3(0.53,0.65,1.0),vec3(1.52,0.23,0.96),violet),blue);
+                dye *= mix(0.60,1.09,shade);
+            }
+        }
+        out.color = vec4(dye,1.0);
     }
 #endif
 #ifdef VERTEX_OUTPUT_INSTANCE_INDEX
@@ -116,11 +162,6 @@ fn vertex(in: Vertex) -> VertexOutput {
 
 @fragment
 fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> FragmentOutput {
-#ifdef VERTEX_COLORS
-    if wind.settings.x > 1.5 && in.color.a < 0.46 {
-        discard;
-    }
-#endif
     var surface = pbr_input_from_standard_material(in, is_front || wind.settings.x > 0.5);
     surface.material.base_color = alpha_discard(surface.material, surface.material.base_color);
 #ifdef VERTEX_UVS_A
@@ -154,16 +195,51 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let leaves = wind.settings.x > -0.5 && wind.settings.x < 0.5;
 #ifdef VERTEX_UVS_A
     if wind.settings.x > 1.5 {
-        // The center vein and thin translucent rim fade out together when a
-        // blade projects to fewer than two pixels. Flowers have negative V.
         let width = fwidth(in.uv.x);
-        let blade = step(0.0,in.uv.y) * (1.0 - smoothstep(0.42,1.1,width));
+#ifdef VERTEX_UVS_B
+        let disk_width = length(fwidth(in.uv_b));
+#endif
         let axis = abs(in.uv.x);
+        let organ = in.uv.y;
+        // Filter the midrib and translucent margins as the blade turns edge-on.
+        let visible = 1.0 - smoothstep(0.39,1.06,width);
         let spine = 1.0 - smoothstep(0.04,0.14 + width,axis);
-        let rim = smoothstep(0.63,1.0,axis);
-        let sheen = mix(1.0,0.87 + 0.26 * spine + 0.34 * rim,blade);
-        surface.material.base_color = vec4(surface.material.base_color.rgb * sheen,1.0);
-        surface.material.perceptual_roughness = mix(0.83,0.63,blade * max(0.0,in.uv.y));
+        let rim = smoothstep(0.65,1.0,axis);
+        var finish = vec3(1.0);
+        if organ >= 0.0 {
+            let striae = cos(23.0 * axis + 2.1*organ) * (1.0 - smoothstep(0.03,0.21,width));
+            finish = vec3(0.86 + 0.38*spine + 0.23*rim + 0.09*striae);
+            surface.material.perceptual_roughness = mix(0.82,0.58,organ);
+        } else if organ >= -2.1 {
+            let lengthwise = organ + 2.0;
+            // Pale chevron across the fold of each clover leaflet.
+            let mottling = sky_noise(in.uv*vec2(6.5,14.0));
+            let band = abs(lengthwise - 0.67 + 0.26*axis + 0.045*(mottling-0.5));
+            let arch = 1.0 - smoothstep(0.024,0.072+width*0.28,band);
+            let vein = abs(fract((lengthwise + 0.36*axis)*5.0) - 0.5);
+            let ribs = 1.0 - smoothstep(0.025,0.10 + width,vein);
+            finish = vec3(0.32+0.42*lengthwise+0.34*spine+0.24*rim+0.21*ribs+0.37*mottling)
+                + vec3(1.38,0.86,1.02)*arch;
+            surface.material.perceptual_roughness = 0.59;
+        } else if organ >= -4.1 {
+            let y = organ + 4.0;
+            let fleck = sky_noise(in.uv*vec2(9.2,4.5));
+            let veins = sin(19.0*axis + 0.95*fleck - 2.7*y) * (1.0 - smoothstep(0.04,0.24,width));
+            let throat = smoothstep(0.17,0.68,y+0.078*fleck);
+            finish = vec3(0.42+0.19*fleck+0.21*rim+0.26*spine+0.14*veins+0.23*y)
+                * mix(vec3(0.71,0.34,0.25),vec3(1.0),throat);
+            surface.material.perceptual_roughness = 0.71;
+#ifdef VERTEX_UVS_B
+        } else if organ < -5.5 {
+            let seed = sky_noise(in.uv_b*7.7);
+            let ring = 1.0 - smoothstep(0.08,0.27,abs(length(in.uv_b)-0.68));
+            let pollen = vec3(0.24,0.065,0.035) + vec3(0.88,0.49,0.23)*seed
+                + vec3(0.76,0.72,0.46)*ring;
+            finish = mix(vec3(0.91,0.63,0.48),pollen,1.0 - smoothstep(0.12,0.55,disk_width));
+#endif
+        }
+        surface.material.base_color = vec4(surface.material.base_color.rgb *
+            mix(vec3(1.0),finish,visible),1.0);
     }
 #endif
     if leaves {

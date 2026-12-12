@@ -1,8 +1,10 @@
 //! Shared, textured PBR wind materials and instanced ground cover.
+mod meadow;
 use super::*;
 use bevy::{
     asset::RenderAssetUsages,
     camera::primitives::Aabb,
+    math::UVec4,
     mesh::{Indices, PrimitiveTopology},
     pbr::{ExtendedMaterial, MaterialExtension, MaterialPlugin},
     render::render_resource::{AsBindGroup, ShaderType},
@@ -65,6 +67,9 @@ pub(super) enum WindSurface {
 pub(super) struct WindMaterials {
     cached: BTreeMap<(AssetId<StandardMaterial>, bool), Handle<FoliageMaterial>>,
     grass: Handle<FoliageMaterial>,
+    patches: [Handle<Mesh>; 3],
+    pub(super) root_map: Handle<Image>,
+    pub(super) cover: MeadowCover,
     canopy: Option<Handle<FoliageMaterial>>,
     shared: Wind,
     next_cull: f32,
@@ -74,6 +79,25 @@ pub(super) struct WindMaterials {
 
 #[derive(Component)]
 struct GrassPatch(IVec2);
+
+// Share the actual culled patch turns with the terrain. Each row has an
+// occupancy mask and two bits per cell for the quarter turn. Wrap by the
+// same lattice as the patch pool, including west and north of the origin.
+#[derive(Clone, Copy, Default, PartialEq, ShaderType)]
+pub(super) struct MeadowCover {
+    focus: Vec4,
+    rows: [UVec4; 11],
+}
+
+impl MeadowCover {
+    fn mark(&mut self, cell: IVec2, turn: u32) {
+        let side = GRID_RADIUS * 2 + 1;
+        let x = cell.x.rem_euclid(side);
+        let row = &mut self.rows[cell.y.rem_euclid(side) as usize];
+        row.x |= 1 << x;
+        row.y |= (turn & 3) << (2 * x);
+    }
+}
 
 pub(super) const TREE_RANGE: f32 = 158.0;
 
@@ -312,15 +336,19 @@ pub(super) fn start(world: &mut World, heights: Handle<Image>, bounds: Vec4) {
             },
             extension: grass_wind,
         });
-    let mesh = world.resource_mut::<Assets<Mesh>>().add(grass_patch());
+    let patches = std::array::from_fn(|level| {
+        world
+            .resource_mut::<Assets<Mesh>>()
+            .add(meadow::mesh(level))
+    });
     for z in -GRID_RADIUS..=GRID_RADIUS {
         for x in -GRID_RADIUS..=GRID_RADIUS {
             world.spawn((
                 GrassPatch(IVec2::new(x, z)),
-                Mesh3d(mesh.clone()),
+                Mesh3d(patches[0].clone()),
                 MeshMaterial3d(grass.clone()),
                 Transform::default(),
-                Aabb::from_min_max(Vec3::new(-4., -8., -4.), Vec3::new(4., 8., 4.)),
+                Aabb::from_min_max(Vec3::new(-4.5, -8., -4.5), Vec3::new(4.5, 8., 4.5)),
                 Visibility::Hidden,
                 NotShadowCaster,
                 bevy::picking::Pickable::IGNORE,
@@ -328,9 +356,15 @@ pub(super) fn start(world: &mut World, heights: Handle<Image>, bounds: Vec4) {
             ));
         }
     }
+    let root_map = world
+        .resource_mut::<Assets<Image>>()
+        .add(meadow::root_map());
     world.insert_resource(WindMaterials {
         cached: BTreeMap::new(),
         grass,
+        patches,
+        root_map,
+        cover: MeadowCover::default(),
         canopy: None,
         shared,
         next_cull: 0.,
@@ -343,151 +377,6 @@ pub(super) fn scatter(seed: u32) -> f32 {
     let n = seed.wrapping_mul(747_796_405).wrapping_add(2_891_336_453);
     let m = ((n >> ((n >> 28) + 4)) ^ n).wrapping_mul(277_803_737);
     ((m >> 22) ^ m) as f32 / u32::MAX as f32
-}
-
-fn grass_patch() -> Mesh {
-    let mut positions = Vec::new();
-    let mut normals = Vec::new();
-    let mut colors = Vec::new();
-    let mut indices = Vec::new();
-    let mut blade_uv = Vec::new();
-    let mut shape = |points: &[(Vec3, f32)], pigment: [f32; 3], faces: &[u32], blade: bool| {
-        let index = positions.len() as u32;
-        // Five-point ribbons have a shaded midrib and a folded cross section.
-        // Keep a negative UV for flower heads and clover.
-        let across = (points[1].0 - points[0].0).normalize_or_zero();
-        let radial = across.cross(Vec3::Y);
-        for (i, &(point, anchor)) in points.iter().enumerate() {
-            positions.push(point.to_array());
-            if blade {
-                let side = [-1., 1., 1., -1., 0.][i];
-                blade_uv.push([side, anchor]);
-                normals.push(
-                    (Vec3::Y * (0.43 + anchor) - radial * 0.7 + across * (side * 0.66))
-                        .normalize()
-                        .to_array(),
-                );
-            } else {
-                blade_uv.push([0., -1.]);
-                normals.push([0., 1., 0.]);
-            }
-            colors.push([pigment[0], pigment[1], pigment[2], anchor]);
-        }
-        indices.extend(faces.iter().map(|vertex| index + vertex));
-    };
-    // Shared patches hold tufts, low clover and a few taller blooms.
-    // World-space gusts and the terrain heightfield break up repetition.
-    for i in 0..256 {
-        let root = Vec3::new(
-            ((i % 16) as f32 + scatter(i * 13)) * PATCH / 16. - PATCH * 0.5,
-            0.,
-            ((i / 16) as f32 + scatter(i * 7 + 19)) * PATCH / 16. - PATCH * 0.5,
-        );
-        let turn = scatter(i * 11 + 4) * std::f32::consts::TAU;
-        let lush = scatter(i + 613);
-        let blade_color = [0.065 + lush * 0.18, 0.18 + lush * 0.22, 0.028 + lush * 0.04];
-        for blade in 0..5 {
-            let angle = turn + 2.399_963 * blade as f32;
-            let outward = Vec3::new(angle.cos(), 0., angle.sin());
-            let across = Vec3::Y.cross(outward) * (0.012 + 0.011 * scatter(i * 5 + blade + 115));
-            let height = (0.13 + lush * 0.24) * (0.67 + 0.43 * scatter(i * 5 + blade + 161));
-            let bend = height * (0.32 + 0.48 * scatter(i * 5 + blade + 77));
-            let base = root + outward * (0.035 + blade as f32 * 0.009);
-            let mid = base + Vec3::Y * (height * 0.60) + outward * (bend * 0.21);
-            let tip =
-                base + Vec3::Y * height + outward * bend + across * (scatter(i + blade) * 3. - 1.5);
-            shape(
-                &[
-                    (base - across, 0.),
-                    (base + across, 0.),
-                    (mid + across * 0.55, 0.45),
-                    (mid - across * 0.55, 0.45),
-                    (tip, 1.),
-                ],
-                blade_color,
-                &[0, 1, 2, 0, 2, 3, 3, 2, 4],
-                true,
-            );
-        }
-        if scatter(i + 2104) < 0.19 {
-            let center = root + Vec3::Y * 0.084;
-            for leaf in 0..3 {
-                let angle = turn + std::f32::consts::TAU / 3. * leaf as f32;
-                let along = Vec3::new(angle.cos(), 0., angle.sin()) * 0.087;
-                let side = Vec3::Y.cross(along) * 0.40;
-                shape(
-                    &[
-                        (center, 0.24),
-                        (center + along * 0.57 + side, 0.24),
-                        (center + along + Vec3::Y * 0.02, 0.24),
-                        (center + along * 0.57 - side, 0.24),
-                    ],
-                    [0.12, 0.35, 0.17],
-                    &[0, 1, 2, 0, 2, 3],
-                    false,
-                );
-            }
-        }
-        if scatter(i + 813) < 0.036 {
-            let stem = Vec3::new(turn.cos(), 0., turn.sin());
-            let head = root + Vec3::Y * (0.24 + lush * 0.22) + stem * 0.061;
-            let petal_color = match i % 5 {
-                0 => [0.98, 0.53, 0.035],
-                1 => [0.47, 0.21, 0.86],
-                2 => [0.85, 0.09, 0.035],
-                3 => [0.19, 0.41, 0.91],
-                _ => [0.90, 0.82, 0.63],
-            };
-            shape(
-                &[(root, 0.), (root + Vec3::X * 0.017, 0.), (head, 1.)],
-                [0.20, 0.38, 0.12],
-                &[0, 1, 2],
-                false,
-            );
-            let petals = if i % 2 == 0 { 5 } else { 8 };
-            for petal in 0..petals {
-                let angle = turn + std::f32::consts::TAU / petals as f32 * petal as f32;
-                let length = 0.047 + 0.028 * scatter(i * 11 + petal);
-                let along = Vec3::new(angle.cos(), 0., angle.sin()) * length;
-                let side = Vec3::Y.cross(along) * 0.34;
-                shape(
-                    &[
-                        (head, 1.),
-                        (head + along * 0.62 + side + Vec3::Y * 0.012, 1.),
-                        (
-                            head + along + Vec3::Y * (0.012 + 0.016 * stem.dot(along.normalize())),
-                            1.,
-                        ),
-                        (head + along * 0.62 - side + Vec3::Y * 0.012, 1.),
-                    ],
-                    petal_color,
-                    &[0, 1, 2, 0, 2, 3],
-                    false,
-                );
-            }
-            shape(
-                &[
-                    (head + Vec3::Y * 0.019, 1.),
-                    (head + Vec3::X * 0.021, 1.),
-                    (head + Vec3::Z * 0.021, 1.),
-                    (head - Vec3::X * 0.021, 1.),
-                    (head - Vec3::Z * 0.021, 1.),
-                ],
-                [0.92, 0.51, 0.07],
-                &[0, 2, 1, 0, 3, 2, 0, 4, 3, 0, 1, 4],
-                false,
-            );
-        }
-    }
-    Mesh::new(
-        PrimitiveTopology::TriangleList,
-        RenderAssetUsages::default(),
-    )
-    .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
-    .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
-    .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, colors)
-    .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, blade_uv)
-    .with_inserted_indices(Indices::U32(indices))
 }
 
 fn apply_wind(
@@ -552,19 +441,29 @@ pub(super) fn sync(
         cache.last_reduced_motion = reduced_motion;
         let draw_range = DRAW_RANGE * foliage_ratio.sqrt();
         let center = (focus.xz() / PATCH).round().as_ivec2();
-        for (slot, mut pose, mut visibility) in world
-            .query::<(&GrassPatch, &mut Transform, &mut Visibility)>()
+        let mut cover = MeadowCover {
+            focus: Vec4::new(focus.x, focus.z, (draw_range - 5.).max(0.), PATCH),
+            ..default()
+        };
+        for (slot, mut pose, mut visibility, mut mesh) in world
+            .query::<(&GrassPatch, &mut Transform, &mut Visibility, &mut Mesh3d)>()
             .iter_mut(world)
         {
             let cell = patch_cell(slot.0, center);
             let at = cell.as_vec2() * PATCH;
-            let ground = (at.distance_squared(focus.xz()) < draw_range * draw_range)
+            let distance_squared = at.distance_squared(focus.xz());
+            let ground = (distance_squared < draw_range * draw_range)
                 .then(|| surface.sample(at.x, at.y))
                 .flatten()
                 .filter(|(y, slope)| *y > 0.45 && Vec2::from_array(*slope).length_squared() < 1.8);
             if let Some((y, _)) = ground {
+                let level = meadow::level(distance_squared);
+                if mesh.0 != cache.patches[level] {
+                    mesh.0 = cache.patches[level].clone();
+                }
                 let turn =
                     (scatter((cell.x as u32).wrapping_mul(7351) ^ cell.y as u32) * 4.) as u32;
+                cover.mark(cell, turn);
                 pose.set_if_neq(Transform::from_xyz(at.x, y, at.y).with_rotation(
                     Quat::from_rotation_y(std::f32::consts::FRAC_PI_2 * turn as f32),
                 ));
@@ -575,6 +474,7 @@ pub(super) fn sync(
                 Visibility::Hidden
             });
         }
+        cache.cover = cover;
         let strength = if reduced_motion {
             0.0
         } else {
