@@ -2059,11 +2059,12 @@ mod tests {
         let before: Vec<_> = world
             .organism_registry()
             .iter()
-            .map(|r| r.genome().clone())
+            .map(|r| (r.organism_id(), r.genome().clone()))
             .collect();
         world.start_with_adult_founders().unwrap();
         world.validate_organism_bindings().unwrap();
-        for (record, genome) in world.organism_registry().iter().zip(before) {
+        for (id, genome) in before {
+            let record = world.organism_registry().get(id).unwrap();
             assert_eq!(record.genome(), &genome);
             assert!(reached_maturity(record, world.tick()));
             assert!(record.biochemistry().development.puberty_reached);
