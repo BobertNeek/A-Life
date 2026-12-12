@@ -20,7 +20,7 @@ pub(super) struct HearthlingFurExtension {
     #[sampler(103)]
     ear_thinness: Handle<Image>,
     #[uniform(104)]
-    // x: hero detail, y: alpha-cutout guard hair, z: clear cornea
+    // x: hero detail, y: translucent guard hair, z: clear cornea
     coat: Vec4,
 }
 
@@ -30,8 +30,32 @@ impl MaterialExtension for HearthlingFurExtension {
     }
 }
 
+#[derive(Asset, TypePath, AsBindGroup, Clone)]
+pub(super) struct Whisker {
+    #[uniform(100)]
+    tint: Vec4,
+}
+
+impl MaterialExtension for Whisker {
+    fn vertex_shader() -> ShaderRef {
+        "shaders/hearthling_whisker.wgsl".into()
+    }
+    fn fragment_shader() -> ShaderRef {
+        Self::vertex_shader()
+    }
+    fn enable_prepass() -> bool {
+        false
+    }
+    fn enable_shadows() -> bool {
+        false
+    }
+}
+
+pub(super) type Vibrissa = ExtendedMaterial<StandardMaterial, Whisker>;
+
 #[derive(Resource)]
 pub(super) struct CoatAssets {
+    pub(super) whiskers: Handle<Vibrissa>,
     flow: Handle<Image>,
     ear_thinness: Handle<Image>,
     materials: BTreeMap<(bevy::asset::AssetId<StandardMaterial>, bool, bool, bool), Handle<Coat>>,
@@ -41,6 +65,21 @@ pub(super) struct CoatAssets {
 
 pub(super) fn install(app: &mut App) {
     app.add_plugins(MaterialPlugin::<Coat>::default());
+    app.add_plugins(MaterialPlugin::<Vibrissa>::default());
+    let whiskers = app
+        .world_mut()
+        .resource_mut::<Assets<Vibrissa>>()
+        .add(Vibrissa {
+            base: StandardMaterial {
+                alpha_mode: bevy::render::alpha::AlphaMode::Blend,
+                double_sided: true,
+                cull_mode: None,
+                ..default()
+            },
+            extension: Whisker {
+                tint: Vec4::new(0.64, 0.52, 0.44, 1.),
+            },
+        });
     let server = app.world().resource::<AssetServer>();
     let flow = server.load_with_settings(
         "creatures/hearthling/groom/fur-flow.png",
@@ -52,6 +91,7 @@ pub(super) fn install(app: &mut App) {
     );
     super::shells::install(app, flow.clone(), ear_thinness.clone());
     app.insert_resource(CoatAssets {
+        whiskers,
         pending_mips: [flow.clone(), ear_thinness.clone()]
             .into_iter()
             .map(|image| (image.id(), image))
@@ -129,9 +169,9 @@ impl CoatAssets {
             base.perceptual_roughness = 0.83;
         }
         if guard_hairs {
-            if !matches!(base.alpha_mode, bevy::render::alpha::AlphaMode::Mask(_)) {
-                base.alpha_mode = bevy::render::alpha::AlphaMode::Mask(0.27);
-            }
+            // Filter individual fibres at the silhouette. These cards sit over
+            // an opaque skin that already supplies depth and casts shadows.
+            base.alpha_mode = bevy::render::alpha::AlphaMode::Blend;
             base.double_sided = true;
             base.cull_mode = None;
         }
@@ -286,6 +326,33 @@ pub(super) fn guard_hair_lighting(commands: &mut Commands, entity: Entity) {
 mod tests {
     use super::*;
     use alife_core::Tick;
+
+    #[test]
+    fn hair_keeps_partial_coverage_without_changing_the_opaque_coat() {
+        use bevy::render::alpha::AlphaMode;
+        let mut assets = CoatAssets {
+            whiskers: default(),
+            flow: default(),
+            ear_thinness: default(),
+            materials: default(),
+            pending_mips: default(),
+            filtered: default(),
+        };
+        let mut standard = Assets::<StandardMaterial>::default();
+        let base = standard.add(StandardMaterial::default());
+        let mut coats = Assets::<Coat>::default();
+        let mut material = |cards| {
+            assets
+                .coat(&base, true, cards, false, &standard, &mut coats)
+                .unwrap()
+        };
+        let skin = material(false);
+        let hair = material(true);
+        assert_eq!(material(true), hair);
+        assert_eq!(coats.get(&skin).unwrap().base.alpha_mode, AlphaMode::Opaque);
+        assert_eq!(coats.get(&hair).unwrap().base.alpha_mode, AlphaMode::Blend);
+        assert!(!Whisker::enable_prepass() && !Whisker::enable_shadows());
+    }
 
     #[test]
     fn pigment_variation_is_per_instance_and_survives_wetting() {

@@ -155,7 +155,7 @@ impl Source {
 struct Layer;
 
 pub(super) fn accepts_primitive(_lod: usize, _name: &str) -> bool {
-    // Norn Panda carries sculpted, rigged, spring-driven alpha-cutout fur cards
+    // Norn Panda carries sculpted, rigged, spring-driven translucent fur cards
     // ("Norn Panda | Masked fur"), so layered fur shells are unnecessary overdraw.
     false
 }

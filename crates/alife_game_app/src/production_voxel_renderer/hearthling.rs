@@ -949,6 +949,13 @@ fn ready(
             let mut base = elder_variant.unwrap_or_else(|| handle.0.clone());
             if let Some(detail) = name.and_then(details::Detail::named) {
                 details::apply_detail_entity_flags(&mut commands, entity, detail);
+                if let (details::Detail::Whiskers, Some(coats)) = (detail, coats.as_deref()) {
+                    commands
+                        .entity(entity)
+                        .remove::<MeshMaterial3d<StandardMaterial>>()
+                        .insert(MeshMaterial3d(coats.whiskers.clone()));
+                    continue;
+                }
                 if let Some(visibility) = detail.visibility() {
                     commands.entity(entity).insert(visibility);
                     continue;
