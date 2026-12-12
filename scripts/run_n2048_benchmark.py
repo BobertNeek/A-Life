@@ -7,7 +7,7 @@ import secrets
 import subprocess
 import tempfile
 
-from n2048_rooms import batches, suite
+from n2048_rooms import ROOM_REVISION, batches, suite
 from n2048_scoring import (DEV_SEEDS, PRIVATE_TRIALS, FULL_TICKS, SCREEN_TICKS,
                             grade_rooms, grade_island, score)
 from run_hot_weight_workbench_capacity import Client, daemon, sha256
@@ -95,14 +95,15 @@ def main():
             trials.append((seed, sides, cohort))
             if public:
                 save(output / f"rooms-{seed}.json", {
-                    "hardware": hardware, "checkpoint_sha256": digest,
+                    "hardware": hardware, "checkpoint_sha256": digest, "room_revision": ROOM_REVISION,
                     "orientations": {side: {"rates": {k: float(x) for k, x in rates.items()},
                                             "observations": info}
                                      for side, (rates, info) in sides.items()}})
         if sha256(checkpoint) != digest:
             raise ValueError("Checkpoint changed during evaluation")
     result = score(trials, args.qualify)
-    result.update(checkpoint_sha256=digest, binaries=fingerprints, hardware=hardware)
+    result.update(checkpoint_sha256=digest, binaries=fingerprints, hardware=hardware,
+                  room_revision=ROOM_REVISION)
     save(output / "score.json", result)
     print(json.dumps(result, indent=2))
 

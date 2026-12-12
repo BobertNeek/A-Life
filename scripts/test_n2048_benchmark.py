@@ -2,8 +2,9 @@
 import unittest
 from fractions import Fraction
 
+from n2048_rooms import side_rooms
 from n2048_scoring import (DEV_SEEDS, FULL_TICKS, PRIVATE_TRIALS, REFLEX, TRANSFER,
-                            SCREEN_TICKS, grade_island, maze, meal, release, score,
+                            SCREEN_TICKS, grade_island, maze, meal, picked, release, score,
                             selective_response, requested, named)
 
 
@@ -27,6 +28,19 @@ def run(seed, ticks=FULL_TICKS):
 
 
 class BenchmarkTests(unittest.TestCase):
+    def test_curiosity_requires_taking_custody_of_a_portable_toy(self):
+        world = dict(objects=[], ecology=dict(zones=[]))
+        actor = dict(position=dict(x=0., y=0., z=0.), body_yaw=0.)
+        rooms = side_rooms(world, actor, [], DEV_SEEDS[0], 1)
+        toy, = rooms["explore"]["spawn_props"]
+        self.assertEqual(toy["kind"], "ball")
+        obj = dict(slot=toy["label"], id=11, carrier=None)
+        frame = dict(before=dict(objects=[obj.copy()]), after=dict(objects=[obj]))
+        row = dict(alive_at_end=True, interval_observations=[frame])
+        self.assertFalse(picked(row, "toy"))
+        obj["carrier"] = 3
+        self.assertTrue(picked(row, "toy"))
+
     def test_naming_uses_visibility_at_the_speech_decision(self):
         def frame(tick, visible):
             return dict(before=dict(tick=tick, visible=visible, objects=[dict(slot="meal", id=11)]),

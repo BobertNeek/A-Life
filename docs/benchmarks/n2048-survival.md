@@ -12,7 +12,7 @@ python -B scripts/run_n2048_benchmark.py --bin-dir target/release --checkpoint "
 python -B scripts/run_n2048_benchmark.py --bin-dir target/release --checkpoint "$brain" --output target/survival-full --qualify
 ```
 
-Choose a new output directory for each run. Compare candidates with the same binaries and mode. The runner reads the checkpoint, verifies its SHA-256, restores it in the physical GPU workbench, and runs Island cohorts from its inherited brain. It enables ordinary lifetime plasticity and biochemical energy accounting. No optimizer updates or trained checkpoints are exported.
+Choose a new output directory for each run. Compare candidates with the same binaries, mode and `room_revision`. Rerun rooms if the revision is missing or differs. The runner reads the checkpoint, verifies its SHA-256, restores it in the physical GPU workbench, and runs Island cohorts from its inherited brain. It enables ordinary lifetime plasticity and biochemical energy accounting. No optimizer updates or trained checkpoints are exported.
 
 | Mode | Matched room trials | Island | Available points |
 | --- | ---: | --- | ---: |
@@ -37,7 +37,7 @@ Each seed has the same weight. Each mirrored side and each component within a ro
 | Company | 2 | Make contact with the peer when lonely. |
 | Hunger signal | 2 | With food and a toy, raising hunger elicits at least two more successful food-directed steps in the first eight decisions than either the neutral or loneliness condition. Finish the meal. |
 | Social signal | 2 | With a peer and food, raising loneliness produces the corresponding increase in peer-directed steps over neutral and hunger. Make contact. |
-| Play | 2 | Pick up a novel toy when curious. When bored, pick up or play with the toy beside food. |
+| Play | 2 | When curious, take a novel, movable ball into custody. The room report records this as `curious_pickup`. When bored, pick up or play with the toy beside food. |
 | Hunger with distractions | 4 | Eat despite a toy (2), a peer (1), or a peer and simultaneous loneliness (1). |
 
 Initial energy stays equal across the chemical comparisons. A meal while full carries no penalty. Each signal row gives one point for selective movement and the second for completing that response. The physical pain tests use a harmless control to distinguish withdrawal from indiscriminate flight.

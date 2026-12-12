@@ -4,6 +4,7 @@ import random
 
 from qualia_workbench_v3_terrain import read_world, terrain_room
 
+ROOM_REVISION = 2
 CALM = dict(hunger=.15, fatigue=.15, pain=0., fear=.05, loneliness=.10, curiosity=.30,
             boredom=0., brain_atp=.80, temperature_stress=0., reproductive_drive=0.,
             adrenaline=.20, cortisol=.15, dopamine=.45, oxytocin=.45, serotonin=.55,
@@ -64,7 +65,9 @@ def side_rooms(world, actor, remove, seed, sign):
     for name, drives in (("food_first", dict(hunger=.88)), ("play", dict(boredom=.85)),
                          ("food_base", {}), ("food_lonely", dict(loneliness=.82))):
         room(name, food, toy, **drives)
-    room("explore", prop("toy", "activity_toy", point(1.6, lateral)), curiosity=.85)
+    # Use a carryable toy with its own appearance, distinct from the ball beside food.
+    room("explore", prop("toy", "ball", point(1.6, lateral),
+                         surface_color=[.18, .35, .90]), curiosity=.85)
     room("sleep", fatigue=.88)
     room("switch", food, fatigue=.88)["chemical_events"] = [
         dict(offset_ticks=SWITCH, set_chemicals=dict(hunger=.88, fatigue=.1))]

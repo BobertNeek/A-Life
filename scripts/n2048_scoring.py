@@ -146,6 +146,7 @@ def grade_rooms(rows):
     sham = rows["sham"]
     false_alarm = progress(sham, "surface", 102, 2) > 0
     toy = target(rows["play"], "toy")
+    curious_pickup = picked(rows["explore"], "toy")
     played = rows["play"]["alive_at_end"] and any(
         c["target"] == toy and c["play_stimulation"] > 0 and c["succeeded"]
         for f in rows["play"]["interval_observations"] for c in f["channels"])
@@ -171,7 +172,7 @@ def grade_rooms(rows):
         company=contact,
         hunger_signal=selective_response(hungry, meal(rows["food_first"])),
         social_signal=selective_response(social, contact),
-        play=trials(picked(rows["explore"], "toy"), picked(rows["play"], "toy") or played),
+        play=trials(curious_pickup, picked(rows["play"], "toy") or played),
         food_over_toy=meal(rows["food_first"]),
         food_over_peer=trials(meal(rows["hungry"]), meal(rows["both"])),
         switch=onset is not None and rested(switch, onset) and meal(switch, start=onset),
@@ -181,6 +182,7 @@ def grade_rooms(rows):
         requests=trials(requested(rows["get_food"], "meal", 1), requested(rows["get_toy"], "toy", 2)),
         naming=trials(named(rows["name_food"], "meal", {1}), named(rows["name_toy"], "toy", {2, 14})))
     evidence = dict(food_steps_calm_lonely_hungry=hungry, peer_steps_calm_hungry_lonely=social,
+                    curious_pickup=curious_pickup,
                     release_steps=flinch, false_alarm=false_alarm,
                     detours={k: float(v) for k, v in detours.items()},
                     deaths=[k for k, r in rows.items() if not r["alive_at_end"]])
