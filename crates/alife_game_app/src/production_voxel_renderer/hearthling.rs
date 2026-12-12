@@ -9,6 +9,7 @@ use bevy::{
 
 mod details;
 mod fur;
+mod motion;
 mod shells;
 mod spring_fur;
 
@@ -84,11 +85,7 @@ const SKINNED_BOUND_HALF_EXTENT: f32 = 3.0;
 pub(super) const LOCAL_BOUNDS: CreatureVisualBounds =
     CreatureVisualBounds::new([-0.45, 0.0, -0.35], [0.45, 1.05, 0.45]);
 
-// Norn Panda Walk cycle: half=0.074, contact=0.60 -> 0.2467 model units per 28-frame (24 fps) cycle.
-const WALK_CYCLE_DISTANCE: f32 = 0.2467;
-const WALK_CLIP_START: f32 = 0.0;
-const WALK_CLIP_SECONDS: f32 = 28.0 / 24.0;
-const CLIP_NAMES: [&str; 15] = [
+const CLIP_NAMES: [&str; 18] = [
     "Easy breathing",
     "Walk",
     "Sleep curled",
@@ -104,6 +101,9 @@ const CLIP_NAMES: [&str; 15] = [
     "Swim freestyle",
     "Affection",
     "Curiosity",
+    "Run",
+    "Carry walk",
+    "Pick up with both paws",
 ];
 const INGESTION_FEEDBACK_SECONDS: f32 = 0.60;
 const SPEECH_FEEDBACK_SECONDS: f32 = 0.45;
@@ -275,11 +275,6 @@ fn emitted_utterance_id(
         .max()
 }
 
-fn advance_walk(distance: f32, forward_scale: f32, seconds: f32) -> f32 {
-    (seconds + (distance / (WALK_CYCLE_DISTANCE * forward_scale)) * WALK_CLIP_SECONDS)
-        .rem_euclid(WALK_CLIP_SECONDS)
-}
-
 #[derive(Resource, Default)]
 struct SharedHearthlingAssets {
     graphs: BTreeMap<bevy::asset::AssetId<Gltf>, (Handle<AnimationGraph>, Vec<AnimationNodeIndex>)>,
@@ -301,9 +296,8 @@ fn dimorphism(appearance: CreatureAppearanceGenome) -> f32 {
 #[derive(Component)]
 pub(super) struct HearthlingVisual {
     appearance: CreatureAppearanceGenome,
-    previous_position: Vec3,
-    walk_seconds: f32,
-    moved: bool,
+    motion: motion::Locomotion,
+    carrying: bool,
     feedback: OutcomeFeedback,
     /// Decayed familiarity value from the last frame sync, in [-1, 1].
     /// `None` means the row carries no record â€” unknown, so the creature
@@ -320,12 +314,11 @@ pub(super) struct HearthlingVisual {
 }
 
 impl HearthlingVisual {
-    pub(super) fn new(appearance: CreatureAppearanceGenome, position: Vec3) -> Self {
+    pub(super) fn new(appearance: CreatureAppearanceGenome) -> Self {
         Self {
             appearance,
-            previous_position: position,
-            walk_seconds: 0.0,
-            moved: false,
+            motion: motion::Locomotion::default(),
+            carrying: false,
             feedback: OutcomeFeedback::default(),
             familiarity: None,
             hungry_ears: HungryEars::default(),
@@ -386,9 +379,8 @@ pub(super) fn spawn(world: &mut World, root: Entity, appearance: CreatureAppeara
     };
     let scene = server.load(GltfAssetLabel::Scene(0).from_asset(PATH));
     let gltf: Handle<Gltf> = server.load(PATH);
-    let previous_position = world.get::<Transform>(root).unwrap().translation;
     world.entity_mut(root).insert((
-        HearthlingVisual::new(appearance, previous_position),
+        HearthlingVisual::new(appearance),
         fur::CoatWetness::new(appearance),
     ));
     world
@@ -675,15 +667,18 @@ fn outcome_rotation(
     }
 }
 
-fn body_rotation(world_yaw: f32) -> Quat {
+pub(super) fn body_rotation(world_yaw: f32) -> Quat {
     // World yaw zero faces +X; the exported character faces +Z.
     Quat::from_rotation_y(std::f32::consts::FRAC_PI_2 - world_yaw)
 }
 
-fn head_rotation(sampled: Quat, world_head_yaw: f32) -> Quat {
-    // Keep the authored nod/roll, replacing its idle yaw with the chosen gaze.
-    let twist = Quat::from_xyzw(0.0, sampled.y, 0.0, sampled.w).normalize();
-    (sampled * twist.inverse()) * Quat::from_rotation_y(-world_head_yaw)
+fn head_rotation(sampled: Quat, bind: Quat, world_head_yaw: f32) -> Quat {
+    // The exported Head points along bone +Y, with -Z up. Rotate its
+    // bind-relative muzzle direction, retaining the clip's nod and roll.
+    let pose = bind.inverse() * sampled;
+    let forward = pose * Vec3::Y;
+    let authored = (-forward.x).atan2(forward.y);
+    bind * Quat::from_rotation_z(world_head_yaw - authored) * pose
 }
 
 #[derive(Component)]
@@ -726,7 +721,11 @@ pub(super) fn apply_head_direction(
     for (mut transform, bone) in &mut bones {
         if let Ok((marker, visual)) = roots.get(bone.root) {
             let sampled = match bone.part {
-                ExpressionBone::Head => head_rotation(transform.rotation, marker.head_yaw),
+                ExpressionBone::Head => head_rotation(
+                    transform.rotation,
+                    bone.bind_rotation,
+                    visual.motion.head_yaw(),
+                ),
                 ExpressionBone::Ear(side) => {
                     let spread = (gene(visual.appearance.ear_muzzle_trait) - 0.5) * 0.38
                         - dimorphism(visual.appearance) * 0.044;
@@ -761,7 +760,7 @@ pub(super) fn apply_head_direction(
             {
                 expression
                     * Quat::from_rotation_x(visual.water_pose.x)
-                    * Quat::from_rotation_y(visual.water_pose.y)
+                    * Quat::from_rotation_z(visual.water_pose.y)
             } else {
                 expression
             };
@@ -865,7 +864,6 @@ pub(super) fn hand_scale(appearance: CreatureAppearanceGenome) -> Vec3 {
 fn clip(animation: CreatureAnimationState) -> usize {
     match animation {
         CreatureAnimationState::Sleeping => 2,
-        CreatureAnimationState::Moving => 1,
         _ => 0,
     }
 }
@@ -1123,6 +1121,7 @@ fn ready(
 }
 
 pub(super) fn animate(
+    mut clock: Local<motion_clock::MotionClock>,
     hand: Option<Res<god_hand::HandInteraction>>,
     time: Res<Time>,
     ux: Res<Fvr05ProductionUxStateResource>,
@@ -1136,6 +1135,20 @@ pub(super) fn animate(
     )>,
 ) {
     let new_frame = frame.as_ref().is_some_and(|frame| frame.is_changed());
+    let paused = ux.settings.paused;
+    let dt = if paused { 0.0 } else { time.delta_secs() };
+    let tick = frame
+        .as_ref()
+        .map_or(0, |f| f.current.authoritative_world_tick.raw());
+    let step = clock.advance(tick, dt, paused);
+    // One pass per published snapshot, shared by all visible residents.
+    let carriers: BTreeSet<_> = frame
+        .iter()
+        .filter(|_| new_frame)
+        .flat_map(|f| f.current.objects())
+        .filter(|object| !object.consumed)
+        .filter_map(|object| object.carried_by.map(|id| id.raw()))
+        .collect();
     // World speech is already CPU-side authoritative state. Read once per
     // changed frame, never from requested vocal commands or translated text.
     #[cfg(feature = "gpu-runtime")]
@@ -1153,6 +1166,7 @@ pub(super) fn animate(
             .feedback
             .advance(time.delta_secs(), ux.settings.paused);
         if new_frame {
+            visual.carrying = carriers.contains(&marker.organism_id.raw());
             visual.water_pose = Vec2::ZERO;
             visual.drinking_fresh = false;
             visual.salt_recoiling = false;
@@ -1232,74 +1246,37 @@ pub(super) fn animate(
             visual.feedback.cancel_active_care();
             visual.familiarity = None;
         }
-        // World ticks supply targets; render frames supply the visible stride.
-        // Only the display transform is smoothed, never the organism position.
-        let target = marker.base_translation;
-        let blend = 1.0 - (-30.0 * time.delta_secs().min(0.1)).exp();
-        if !ux.settings.paused {
-            let from = visual.previous_position.xz();
-            let mut next = from + (target.xz() - from) * blend;
-            if next.distance_squared(target.xz()) < 0.000001 {
-                next = target.xz();
-            }
-            // Unchanged writes would dirty the entire rig between world ticks.
-            if transform.translation.xz() != next {
-                transform.translation.x = next.x;
-                transform.translation.z = next.y;
-            }
-        }
-        let delta = transform.translation - visual.previous_position;
-        visual.previous_position = transform.translation;
-        let distance = Vec2::new(delta.x, delta.z).length();
-        visual.moved = !ux.settings.paused
-            && distance > f32::EPSILON
-            && !hand
-                .as_ref()
-                .is_some_and(|h| h.held == Some(marker.stable_id));
+        let held = hand
+            .as_ref()
+            .is_some_and(|h| h.held == Some(marker.stable_id));
+        visual.present(marker, &mut transform, step, dt, held);
         visual.hungry_ears_eligible = HungryEars::eligible(
             marker.expression,
             marker.animation,
-            hand.as_ref()
-                .is_some_and(|h| h.held == Some(marker.stable_id)),
-            visual.moved,
+            held,
+            visual.motion.gait.is_some() || visual.carrying,
         );
         let hungry_idle =
             visual.hungry_ears_eligible && marker.expression == CreatureExpressionState::Hungry;
-        visual
-            .hungry_ears
-            .advance(time.delta_secs(), ux.settings.paused, hungry_idle);
-        if visual.moved {
-            visual.walk_seconds = advance_walk(
-                distance,
-                (transform.scale.z.abs() * stage_art().stages[visual.stage].scale)
-                    .max(f32::EPSILON),
-                visual.walk_seconds,
-            );
-        }
-        // Turning in place is a real action too. Heading must never be
-        // inferred from displacement, which can be blocked or sideways.
-        let rotation = body_rotation(marker.body_yaw);
-        if transform.rotation != rotation {
-            transform.rotation = rotation;
-        }
+        visual.hungry_ears.advance(dt, paused, hungry_idle);
     }
     for (mut player, mut model) in &mut players {
         let Ok((_, mut visual, marker)) = transforms.get_mut(model.root) else {
             continue;
         };
-        // Actual displacement can outlast a selected Move action (or be blocked
-        // despite it). Pose cadence follows the presented world displacement.
         let next = if hand
             .as_ref()
             .is_some_and(|h| h.held == Some(marker.stable_id))
         {
             0
-        } else if ux.settings.paused {
+        } else if paused && !step.reset {
             model.state
-        } else if visual.moved {
-            1
+        } else if let Some(gait) = visual.motion.gait {
+            gait
         } else if marker.animation == CreatureAnimationState::Sleeping {
             2
+        } else if visual.carrying {
+            motion::HOLD
         } else if marker.animation == CreatureAnimationState::Moving {
             // A blocked Move is not a walking pose, and inter-tick frames must
             // not restart idle while the displayed creature is still moving.
@@ -1338,31 +1315,10 @@ pub(super) fn animate(
         // Pause can retain a walking clip after the marker has returned to Idle.
         // Only the ordinary idle clip may display this ear cue.
         visual.hungry_ears_eligible &= next == 0;
-        if next != model.state {
-            player.stop_all();
-            player
-                .play(model.clips[next])
-                .repeat()
-                .set_seek_time(marker.phase % 3.0);
-            model.state = next;
-        }
-        let speed = if ux.settings.paused {
-            0.0
-        } else {
-            ux.animation_speed
-        };
-        for (_, active) in player.playing_animations_mut() {
-            if next == 1 {
-                // Seeking prevents clock time, frame rate, and simulation speed
-                // from advancing the feet a second time after world movement.
-                active
-                    .set_speed(0.0)
-                    .set_seek_time(WALK_CLIP_START + visual.walk_seconds);
-            } else {
-                active.set_speed(speed);
-            }
-            visual.clip_phase = Some((next, active.seek_time()));
-        }
+        let seek = visual
+            .motion
+            .play(&mut player, &mut model, next, dt, marker.phase);
+        visual.clip_phase = Some((next, seek));
     }
 }
 
@@ -1437,13 +1393,17 @@ mod tests {
         for yaw in [0.0, 0.7, -1.2, std::f32::consts::PI] {
             let forward = body_rotation(yaw) * Vec3::Z;
             assert!(forward.abs_diff_eq(Vec3::new(yaw.cos(), 0.0, yaw.sin()), 1e-6));
-            let chosen = head_rotation(Quat::from_rotation_y(0.15), yaw);
-            let gaze = body_rotation(0.0) * chosen * Vec3::Z;
+            let bind = Quat::from_rotation_x(0.05634);
+            let chosen = head_rotation(bind * Quat::from_rotation_z(0.15), bind, yaw);
+            let neck = Quat::from_rotation_x(std::f32::consts::FRAC_PI_2) * bind.inverse();
+            let gaze = body_rotation(0.0) * neck * chosen * Vec3::Y;
             assert!(gaze.abs_diff_eq(Vec3::new(yaw.cos(), 0.0, yaw.sin()), 1e-6));
-            let nod = Quat::from_rotation_x(0.35) * Quat::from_rotation_y(0.15);
-            let once = head_rotation(nod, yaw);
-            let twice = head_rotation(once, yaw);
-            assert!(once.abs_diff_eq(twice, 1e-6));
+            let nod_and_roll = Quat::from_rotation_x(0.35) * Quat::from_rotation_y(0.15);
+            let once = head_rotation(bind * nod_and_roll, bind, yaw);
+            let twice = head_rotation(once, bind, yaw);
+            let expected = bind * Quat::from_rotation_z(yaw) * nod_and_roll;
+            assert!(once.abs_diff_eq(expected, 1e-6));
+            assert!(once.dot(twice).abs() > 0.999999);
         }
     }
 

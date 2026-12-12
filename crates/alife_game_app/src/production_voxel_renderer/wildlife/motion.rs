@@ -1,7 +1,7 @@
 //! Pose the static wildlife GLBs with small, shared, GPU-skinned rigs.
 //! All joints are siblings. Their transforms pivot around mesh-space rest
 //! landmarks, so every inverse bind matrix is the identity.
-use super::{pelage, Fvr03ProductionVoxelCamera, WildlifeActor};
+use super::{gait::Sample, pelage, Fvr03ProductionVoxelCamera, WildlifeActor};
 use alife_world::WildlifeKind::{self, *};
 use bevy::{
     camera::{
@@ -50,18 +50,19 @@ impl Motion<'_, '_> {
         commands: &mut Commands,
         root: Entity,
         actor: &mut WildlifeActor,
-        kind: WildlifeKind,
         tick: f32,
-        swim: f32,
+        sample: Sample,
     ) {
+        let kind = actor.target.kind;
         let count = match kind {
+            MossTortoise | PondFrog | DewBeetle | TideCrab | MeadowHopper => 5,
             MeadowBunny => 8,
             RiverOtter => 7,
             BristleBoar => 6,
             CoastalGull | ForestSongbird | SunButterfly | ReedDragonfly => 5,
             _ => return,
         };
-        let pose = |i| transform(kind, i, tick, actor.id, swim);
+        let pose = |i| transform(kind, i, tick, actor.id, sample);
         if !actor.joints.is_empty() {
             for (i, &joint) in actor.joints.iter().enumerate().skip(1) {
                 let Ok(mut local) = self.joints.get_mut(joint) else {
@@ -149,11 +150,12 @@ fn pivot(at: Vec3, rotation: Quat) -> Transform {
     Transform::from_translation(at - rotation * at).with_rotation(rotation)
 }
 
-fn transform(kind: WildlifeKind, i: usize, tick: f32, id: u16, swim: f32) -> Transform {
+fn transform(kind: WildlifeKind, i: usize, tick: f32, id: u16, sample: Sample) -> Transform {
     if i == 0 {
         return Transform::IDENTITY;
     }
     let t = tick * 0.05;
+    let swim = sample.swim;
     let phase = f32::from(id) * 1.37;
     let side = if i % 2 == 1 { 1. } else { -1. };
     let stride = t * 19. + phase;
@@ -211,6 +213,7 @@ fn transform(kind: WildlifeKind, i: usize, tick: f32, id: u16, swim: f32) -> Tra
                 Quat::from_rotation_x(-side * stroke),
             )
         }
+        MossTortoise | PondFrog | DewBeetle | TideCrab | MeadowHopper => sample.foot(kind, i - 1),
         MeadowBunny if i >= 6 => {
             let listen = smooth(0.66, 1., (t * 3.4 + phase + side).sin());
             let turn = 0.10 * (hop - 0.7).sin() - listen * 0.39;
@@ -218,7 +221,7 @@ fn transform(kind: WildlifeKind, i: usize, tick: f32, id: u16, swim: f32) -> Tra
                 Vec3::new(-0.166, 0.35, side * 0.06),
                 Quat::from_rotation_z(turn) * Quat::from_rotation_x(side * listen * 0.24),
             );
-            transform(kind, 1, tick, id, swim) * ear
+            transform(kind, 1, tick, id, sample) * ear
         }
         RiverOtter if i == 6 => {
             let sweep = (7. * t + phase).sin() * (0.15 + swim * 0.34);
@@ -243,37 +246,24 @@ fn transform(kind: WildlifeKind, i: usize, tick: f32, id: u16, swim: f32) -> Tra
         _ => {
             let front = i < 4;
             let diagonal = if front { side } else { -side };
-            let (x, y, swing) = match kind {
+            let planted = sample.foot(kind, i - 2);
+            let (x, y, swing, blend) = match kind {
                 MeadowBunny => (
                     if front { -0.087 } else { 0.148 },
                     0.09,
-                    hop.sin().max(0.) * (if front { -0.49 } else { 0.61 }),
+                    if front { -0.49 } else { 0.61 },
+                    sample.leap,
                 ),
                 RiverOtter => (
                     if front { -0.24 } else { 0.30 },
                     0.24,
-                    0.57 * diagonal * stride.sin() + swim * 0.64,
+                    0.57 * diagonal * stride.sin() + 0.64,
+                    swim,
                 ),
-                _ => (
-                    if front { -0.33 } else { 0.45 },
-                    0.39,
-                    0.18 * diagonal * (4. * t + phase).sin(),
-                ),
+                _ => return planted,
             };
-            let mut step = pivot(Vec3::new(x, y, 0.), Quat::from_rotation_z(swing));
-            // The feet sit a little ahead of the shoulder pivots. Compensate
-            // for the rotating toe dipping below the bank on the return arc.
-            // The rabbit only extends in midair, with lift supplied by the world.
-            if kind != MeadowBunny {
-                let toe = if kind == RiverOtter {
-                    0.04 + diagonal * (if front { 0.025 } else { 0.031 })
-                } else {
-                    0.035 + diagonal * 0.059
-                };
-                let (sin, cos) = swing.sin_cos();
-                let lift = toe * sin + 0.06 * sin * sin - (y - 0.03) * (1. - cos);
-                step.translation.y += lift.max(0.) * (1. - swim);
-            }
+            let mut step = pivot(Vec3::new(x, y, 0.), Quat::from_rotation_z(swing * blend));
+            step.translation += planted.translation * (1. - blend);
             step
         }
     }
@@ -289,7 +279,33 @@ pub(super) fn smooth(a: f32, b: f32, x: f32) -> f32 {
 pub(super) fn weights(kind: WildlifeKind, p: Vec3, tile: u16) -> (u16, u16, f32) {
     let right = u16::from(p.z > 0.);
     let leg = |split: f32| 2 + right + 2 * u16::from(p.x > split);
+    let pair = |other: bool, weight| (0, 1 + right + 2 * u16::from(other), weight);
+    let span = p.z.abs();
     match kind {
+        // Keep the carapace and belly fixed. Only the lower limbs reach
+        // this far out to the sides and below the shell or flank.
+        MossTortoise => pair(
+            p.x > 0.,
+            smooth(0.16, 0.065, p.y) * smooth(0.14, 0.218, span),
+        ),
+        PondFrog => pair(
+            p.x > 0.,
+            smooth(0.046, 0.013, p.y) * smooth(0.04, 0.066, span),
+        ),
+        MeadowHopper if p.x > 0. => {
+            pair(true, smooth(0.082, 0.012, p.y) * smooth(0.018, 0.031, span))
+        }
+        MeadowHopper => pair(false, smooth(0.037, 0.009, p.y)),
+        // The beetle walks on alternating tripods. The crab's four legs
+        // fan out past the edge of each side of its shell in X order.
+        DewBeetle => pair(
+            (-0.023..0.016).contains(&p.x),
+            smooth(0.024, 0.006, p.y) * smooth(0.024, 0.045, span),
+        ),
+        TideCrab if p.x > -0.029 => pair(
+            (0.010..0.050).contains(&p.x) || p.x > 0.089,
+            smooth(0.111, 0.156, span),
+        ),
         CoastalGull if p.z.abs() > 0.36 => (2 - right, 4 - right, smooth(0.36, 0.57, p.z.abs())),
         CoastalGull => (0, 2 - right, smooth(0.085, 0.19, p.z.abs())),
         ForestSongbird if p.z.abs() > 0.10 => (2 - right, 4 - right, smooth(0.10, 0.17, p.z.abs())),

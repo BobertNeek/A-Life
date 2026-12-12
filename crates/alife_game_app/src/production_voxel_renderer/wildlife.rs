@@ -4,6 +4,7 @@ use alife_world::{WildlifeKind, WildlifeMode};
 use bevy::gltf::GltfAssetLabel;
 use bevy::prelude::*;
 
+mod gait;
 mod motion;
 mod pelage;
 mod wake;
@@ -13,6 +14,8 @@ pub(super) struct WildlifeActor {
     id: u16,
     model: &'static str,
     joints: Vec<Entity>,
+    target: gait::Target,
+    track: gait::Track,
 }
 
 // The world measures flight above walkable terrain, including the bridge.
@@ -77,27 +80,21 @@ pub(super) fn sync(
     mut commands: Commands,
     server: Option<Res<AssetServer>>,
     runtime: Option<NonSend<ProductionGpuBrainRuntimeResource>>,
-    mut actors: Query<(
-        Entity,
-        &mut WildlifeActor,
-        &mut SceneRoot,
-        &mut Transform,
-        &mut Visibility,
-    )>,
+    mut actors: Query<(Entity, &mut WildlifeActor, &mut SceneRoot, &mut Visibility)>,
     cameras: Query<
         (&Transform, &Projection),
         (With<Fvr03ProductionVoxelCamera>, Without<WildlifeActor>),
     >,
     terrain: Option<Res<creature_grounding::SelectedTerrain>>,
     water: Option<Res<island::water_surface::BakedWater>>,
-    mut renderers: ParamSet<(motion::Motion, wake::Wakes)>,
+    mut wakes: wake::Wakes,
 ) {
     let (Some(server), Some(runtime)) = (server, runtime) else {
         return;
     };
     let world = runtime.runtime.world();
     let Some(state) = world.island_dressing_state() else {
-        renderers.p1().clear();
+        wakes.clear();
         for (entity, ..) in &actors {
             commands.entity(entity).despawn();
         }
@@ -138,9 +135,12 @@ pub(super) fn sync(
         let mut roll = 0.;
         if !carried {
             match animal.kind {
-                MeadowHopper => position.y += (tick * 0.38).sin().max(0.) * 0.16,
-                SunButterfly | ReedDragonfly => roll = (tick * 0.57).sin() * 0.26,
-                CoastalGull | ForestSongbird => roll = (tick * 0.13).sin() * 0.20,
+                SunButterfly | ReedDragonfly => {
+                    roll = (tick * 0.57 + f32::from(animal.id)).sin() * 0.26
+                }
+                CoastalGull | ForestSongbird => {
+                    roll = (tick * 0.13 + f32::from(animal.id)).sin() * 0.20
+                }
                 BristleBoar if animal.mode == WildlifeMode::Warning => {
                     pitch = 0.16 + (tick * 0.56).sin() * 0.10;
                     position.y += (tick * 0.56).sin().max(0.) * 0.08;
@@ -200,14 +200,29 @@ pub(super) fn sync(
                 align_footing(animal.kind, &mut pose, terrain.0.surface());
             }
         }
-        Some((animal.id, (model, pose, visible, animal.kind, swim)))
+        let target = gait::Target {
+            tick: world_tick,
+            kind: animal.kind,
+            pose,
+            swim,
+            carried,
+            // Same half-wave as the world's vertical displacement.
+            leap: if animal.kind == MeadowBunny
+                || animal.kind == PondFrog && animal.mode == WildlifeMode::Startled
+            {
+                (tick * 0.05 * 7.).sin().max(0.)
+            } else {
+                0.
+            },
+        };
+        Some((animal.id, (model, target, visible)))
     });
     let mut pending: BTreeMap<_, _> = visuals.collect();
     if let (Some(swimmer), Some(terrain), Some(water)) = (swimmer, &terrain, &water) {
         let rain = world
             .island_climate()
             .is_some_and(|climate| climate.weather == alife_world::IslandWeather::Rain);
-        renderers.p1().update(
+        wakes.update(
             &mut commands,
             swimmer,
             world_tick,
@@ -216,33 +231,30 @@ pub(super) fn sync(
             rain,
         );
     } else {
-        renderers.p1().clear();
+        wakes.clear();
     }
     let scene = |model| {
         server.load(GltfAssetLabel::Scene(0).from_asset(format!("creatures/wildlife/{model}.glb")))
     };
-    for (entity, mut actor, mut root, mut pose, mut visibility) in &mut actors {
-        let Some((model, target, visible, kind, swim)) = pending.remove(&actor.id) else {
+    for (entity, mut actor, mut root, mut visibility) in &mut actors {
+        let Some((model, target, visible)) = pending.remove(&actor.id) else {
             commands.entity(entity).despawn();
             continue;
         };
         if actor.model != model {
             actor.model = model;
             actor.joints.clear();
+            actor.track = gait::Track::new(target);
             root.0 = scene(model);
-        } else if visible {
-            renderers
-                .p0()
-                .animate(&mut commands, entity, &mut actor, kind, tick, swim);
         }
-        pose.set_if_neq(target);
+        actor.target = target;
         visibility.set_if_neq(if visible {
             Visibility::Inherited
         } else {
             Visibility::Hidden
         });
     }
-    for (id, (model, pose, visible, ..)) in pending {
+    for (id, (model, target, visible)) in pending {
         if visible {
             commands.spawn((
                 Name::new(model),
@@ -250,12 +262,45 @@ pub(super) fn sync(
                     id,
                     model,
                     joints: Vec::new(),
+                    target,
+                    track: gait::Track::new(target),
                 },
                 SceneRoot(scene(model)),
-                pose,
+                target.pose,
                 Fvr04ProductionRuntimeSceneRoot,
             ));
         }
+    }
+}
+
+// Update can be skipped while the GPU worker owns the world. Pose the most
+// recent observations every render frame, including the asynchronously loaded rigs.
+pub(super) fn present(
+    mut commands: Commands,
+    mut actors: Query<(Entity, &mut WildlifeActor, &mut Transform, &Visibility)>,
+    time: Res<Time>,
+    ux: Option<Res<Fvr05ProductionUxStateResource>>,
+    mut clock: Local<super::motion_clock::MotionClock>,
+    mut motion: motion::Motion,
+) {
+    let Some(tick) = actors.iter().next().map(|(_, actor, ..)| actor.target.tick) else {
+        return;
+    };
+    let step = clock.advance(
+        tick,
+        time.delta_secs(),
+        ux.as_ref().is_some_and(|ux| ux.settings.paused),
+    );
+    for (entity, mut actor, mut pose, visibility) in &mut actors {
+        let target = actor.target;
+        if *visibility == Visibility::Hidden || actor.model != target.kind.asset() {
+            actor.track = gait::Track::new(target);
+            pose.set_if_neq(target.pose);
+            continue;
+        }
+        let sample = actor.track.advance(target, step);
+        pose.set_if_neq(sample.pose);
+        motion.animate(&mut commands, entity, &mut actor, step.tick, sample);
     }
 }
 

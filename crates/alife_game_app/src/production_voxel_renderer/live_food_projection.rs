@@ -354,7 +354,14 @@ pub(super) struct CarrierOffsetScanCounts {
 /// Always start from the snapshot, so offsets cannot accumulate or survive release.
 pub(super) fn align_carried_care_objects(
     frame: Option<Res<LiveBrainPresentationFrameResource>>,
-    roots: Query<(&ProductionCreatureAssemblyRoot, &Transform), Without<LiveCareObject>>,
+    roots: Query<
+        (
+            &ProductionCreatureAssemblyRoot,
+            &Transform,
+            Has<hearthling::HearthlingVisual>,
+        ),
+        Without<LiveCareObject>,
+    >,
     mut objects: Query<(&LiveCareObject, &mut Transform), Without<ProductionCreatureAssemblyRoot>>,
     #[cfg(test)] mut scan_counts: Option<ResMut<CarrierOffsetScanCounts>>,
 ) {
@@ -362,43 +369,57 @@ pub(super) fn align_carried_care_objects(
         return;
     };
     // Rebuild from displayed roots only if this invocation needs a carrier.
-    let mut carrier_offsets: Option<BTreeMap<_, _>> = None;
+    let mut carrier_poses: Option<BTreeMap<_, _>> = None;
     for (marker, mut transform) in &mut objects {
         let Some(object) = frame.current.object(marker.0) else {
             continue;
         };
-        let offset = object
+        let position = world_position_for_render(object.position, false);
+        let position = object
             .carried_by
             .and_then(|carrier| {
-                let offsets = carrier_offsets.get_or_insert_with(|| {
+                let poses = carrier_poses.get_or_insert_with(|| {
                     #[cfg(test)]
                     if let Some(counts) = scan_counts.as_deref_mut() {
                         counts.builds += 1;
                     }
                     roots
                         .iter()
-                        .filter_map(|(root, transform)| {
+                        .filter_map(|(root, transform, rigged)| {
                             #[cfg(test)]
                             if let Some(counts) = scan_counts.as_deref_mut() {
                                 counts.visits += 1;
                             }
                             let carrier = frame.current.object(root.stable_id)?;
-                            (carrier.kind == WorldObjectKind::Agent
-                                && carrier.organism_id == Some(root.organism_id))
-                            .then_some((
+                            if carrier.kind != WorldObjectKind::Agent
+                                || carrier.organism_id != Some(root.organism_id)
+                            {
+                                return None;
+                            }
+                            let turn = if rigged {
+                                transform.rotation
+                                    * hearthling::body_rotation(carrier.body_yaw).inverse()
+                            } else {
+                                Quat::IDENTITY
+                            };
+                            Some((
                                 root.organism_id.raw(),
-                                transform.translation
-                                    - world_position_for_render(carrier.position, false),
+                                (
+                                    world_position_for_render(carrier.position, false),
+                                    transform.translation,
+                                    turn,
+                                ),
                             ))
                         })
                         .collect()
                 });
-                offsets.get(&carrier.raw()).copied()
+                poses.get(&carrier.raw()).copied()
             })
-            .unwrap_or(Vec3::ZERO);
-        // Hearthling heading follows world yaw directly; retain the world's grip
-        // offset and existing object height, correcting only the smoothed X/Z.
-        let position = world_position_for_render(object.position, false) + offset;
+            .map_or(position, |(origin, displayed, turn)| {
+                // Pivot the world grip around the displayed carrier while it turns.
+                // Grounding and the item's own optical lift still own its height.
+                displayed + turn * (position - origin).with_y(0.0)
+            });
         if transform.translation.x.to_bits() != position.x.to_bits()
             || transform.translation.z.to_bits() != position.z.to_bits()
         {
@@ -834,6 +855,38 @@ mod tests {
             .resource_mut::<LiveBrainPresentationFrameResource>()
             .current =
             LiveBrainPresentationFrame::try_new(Vec::new(), tick, objects.to_vec()).unwrap();
+    }
+
+    #[test]
+    fn carried_grip_turns_with_displayed_heading_between_ticks_and_resets_on_drop() {
+        let (mut app, mut objects, roots) = carried_fixture(true);
+        objects[0].body_yaw = std::f32::consts::PI;
+        objects[2].position.x = 3.5;
+        replace_objects(&mut app, &objects);
+        let id = objects[2].id;
+        app.world_mut()
+            .entity_mut(roots[0])
+            .insert(hearthling::HearthlingVisual::new(Default::default()));
+        // The world grip points along -X, the displayed creature still faces +Z.
+        app.update();
+        assert!(care_position(&mut app, id).abs_diff_eq(Vec3::new(3.0, 2.30, 5.5), 1e-5));
+
+        app.world_mut()
+            .get_mut::<Transform>(roots[0])
+            .unwrap()
+            .rotation = hearthling::body_rotation(0.0);
+        for _ in 0..2 {
+            app.world_mut().run_schedule(PostUpdate);
+            assert!(care_position(&mut app, id).abs_diff_eq(Vec3::new(3.5, 2.30, 5.0), 1e-5));
+        }
+
+        objects[2].carried_by = None;
+        replace_objects(&mut app, &objects);
+        app.update();
+        assert_eq!(
+            care_position(&mut app, id),
+            Vec3::new(3.5, 2.0 + keepsake_lift(&objects[2]), 6.0)
+        );
     }
 
     #[test]

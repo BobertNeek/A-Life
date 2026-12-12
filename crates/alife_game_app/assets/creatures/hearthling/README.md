@@ -1,9 +1,12 @@
 # Hearthling production model
 
-`hearthling.blend` is the editable refined biped; `hearthling.glb` is the shipping
-skinned mesh with idle, walk and sleep clips. Runtime appearance and animation
-project organism state. Walk phase follows ground distance, with a 1.44 model-unit
-left/right cycle scaled to the creature.
+`hearthling.blend` is the editable biped. The renderer samples the skinned
+`hearthling.glb` and its detail and age variants between committed world poses.
+Walk and Carry walk cover 0.2467 model units per cycle. Run covers 0.618.
+These distances come from the planted foot tracks and scale with the creature's
+forward size and life stage. All three clips share the same left-foot phase.
+When a carrier stops, the final planted pose of Pick up with both paws keeps
+the grip steady.
 
 During ordinary idle, the existing Hungry expression adds a small forward ear
 lean with a short fade. Pain, fear, sleep, movement, and player holding take

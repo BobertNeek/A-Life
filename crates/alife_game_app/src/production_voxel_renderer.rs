@@ -83,6 +83,7 @@ mod live_creature_projection;
 mod live_food_projection;
 mod live_sleep_feedback;
 pub(crate) mod menu;
+mod motion_clock;
 mod orchard;
 pub(crate) mod parchment;
 mod parchment_glyphs;
@@ -1763,9 +1764,10 @@ fn configure_production_voxel_presentation_schedule(app: &mut App) {
             .chain(),
     );
     app.add_systems(
-        Update,
+        bevy::prelude::PostUpdate,
         live_food_projection::align_carried_care_objects
-            .in_set(ProductionVoxelPresentationSet::RootReaders),
+            .after(creature_grounding::ground_creatures)
+            .before(bevy::transform::TransformSystems::Propagate),
     );
 }
 
@@ -2201,6 +2203,30 @@ pub fn spawn_fvr03_production_voxel_scene(
     #[cfg(feature = "gpu-runtime")]
     app.insert_resource(ProductionRuntimeLoadRequest::default());
     configure_production_voxel_presentation_schedule(app);
+    // DesktopUpdate can skip Update while the worker owns the world.
+    // Sample the last committed targets on every rendered frame, before
+    // Bevy evaluates the skeletons or the camera follows the displayed root.
+    app.add_systems(
+        bevy::prelude::PostUpdate,
+        (
+            animate_fvr04_creatures,
+            hearthling::animate,
+            hearthling::update_models.after(hearthling::animate),
+            creature_grounding::ground_creatures
+                .after(hearthling::animate)
+                .after(animate_fvr04_creatures),
+            sync_fvr11_creature_contact_shadows.after(creature_grounding::ground_creatures),
+            sync_fvr04_creature_label.after(creature_grounding::ground_creatures),
+        )
+            .before(bevy::app::AnimationSystems)
+            .before(sync_fvr04_camera_follow)
+            .before(bevy::transform::TransformSystems::Propagate),
+    );
+    #[cfg(feature = "gpu-runtime")]
+    app.add_systems(
+        bevy::prelude::PostUpdate,
+        wildlife::present.before(bevy::transform::TransformSystems::Propagate),
+    );
     app.add_systems(
         bevy::prelude::PostUpdate,
         (
@@ -2307,16 +2333,7 @@ pub fn spawn_fvr03_production_voxel_scene(
     )
     .add_systems(
         Update,
-        (
-            animate_fvr04_creatures,
-            hearthling::animate,
-            hearthling::update_models.after(hearthling::animate),
-            landscape::reveal_creatures,
-            creature_grounding::ground_creatures
-                .after(hearthling::animate)
-                .after(animate_fvr04_creatures),
-        )
-            .in_set(ProductionVoxelPresentationSet::ProceduralAnimation),
+        landscape::reveal_creatures.in_set(ProductionVoxelPresentationSet::ProceduralAnimation),
     )
     .add_systems(
         Update,
@@ -2324,9 +2341,7 @@ pub fn spawn_fvr03_production_voxel_scene(
             god_hand::highlight,
             live_sleep_feedback::sync,
             live_care_feedback::sync,
-            sync_fvr11_creature_contact_shadows,
             island::sanctuary_render::update,
-            sync_fvr04_creature_label,
             sync_fvr05_panel_visibility,
             sync_fvr05_overlay_visibility,
             sync_fvr05_top_runtime_bar,
