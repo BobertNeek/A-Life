@@ -105,40 +105,136 @@ pub(super) fn distant_canopy(world: &mut World) {
         let pine = row.kind == "highland_pine";
         let seed = i as u32 * 43;
         let tint = Vec3::from_array(dye) * (0.72 + 0.5 * scatter(seed));
-        let mut ring = |y: f32, radius: f32, shade: Vec3, normal_y: f32, join: bool| {
-            const N: u32 = 7;
+        // A tapered trunk and overlapping, independently tilted boughs.
+        // Each closed lobe costs 12 vertices. UV0 is still the parent root,
+        // even on lobes which project past the trunk at the hand-off.
+        let mut lobe = |id: u32, center: Vec3, radii: Vec3, shade: Vec3, is_trunk: bool| {
+            const SIDES: u32 = 5;
             let base = positions.len() as u32;
-            for k in 0..N {
-                let angle = row.yaw + k as f32 * std::f32::consts::TAU / N as f32;
-                let radial = Vec3::new(angle.cos(), 0., angle.sin());
-                let irregular = scatter(seed + k + 7);
-                let offset =
-                    radial * (width * radius * (0.78 + 0.32 * irregular)) + Vec3::Y * height * y;
-                positions.push((root + offset * row.scale).to_array());
-                normals.push((radial + Vec3::Y * normal_y).normalize().to_array());
-                colors.push((shade * (0.8 + 0.4 * irregular)).extend(1.).to_array());
+            let key = seed + id * 83;
+            let mut push = |offset: Vec3, normal: Vec3, gain: f32| {
+                positions.push((root + (center + radii * offset) * row.scale).to_array());
+                normals.push(normal.to_array());
+                colors.push(
+                    (shade * gain)
+                        .extend(if is_trunk { 0. } else { 1. })
+                        .to_array(),
+                );
                 roots.push(root.xz().to_array());
-                if join {
-                    let a = base + k;
-                    let b = base + (k + 1) % N;
-                    indices.extend([a - N, a, b, b, b - N, a - N]);
+            };
+            let axis = Vec3::new(
+                0.22 * scatter(key + 2) - 0.11,
+                1.,
+                0.29 * scatter(key + 5) - 0.145,
+            );
+            push(-axis, Vec3::NEG_Y, 0.44);
+            for layer in 0..2 {
+                let upper = layer == 1;
+                let y = if is_trunk {
+                    if upper {
+                        0.89
+                    } else {
+                        -0.95
+                    }
+                } else if upper {
+                    0.43
+                } else {
+                    -0.44
+                };
+                for k in 0..SIDES {
+                    let angle = row.yaw
+                        + id as f32 * 2.4
+                        + (k as f32 + 0.34 * layer as f32) * std::f32::consts::TAU / SIDES as f32;
+                    let radial = Vec3::new(angle.cos(), 0., angle.sin());
+                    let r = scatter(key + 7 + layer * SIDES + k);
+                    let radius = if is_trunk {
+                        1. - 0.36 * y
+                    } else if pine && upper {
+                        0.47
+                    } else {
+                        0.78 + 0.31 * r
+                    };
+                    let at =
+                        radial * radius + axis * (y + if is_trunk { 0. } else { (r - 0.5) * 0.32 });
+                    let tilt = if is_trunk {
+                        0.
+                    } else if pine {
+                        0.45
+                    } else {
+                        y
+                    };
+                    push(
+                        at,
+                        (radial + Vec3::Y * tilt).normalize(),
+                        0.82 + 0.31 * y + 0.18 * r,
+                    );
                 }
             }
+            push(axis, Vec3::Y, 1.34);
+            for k in 0..SIDES {
+                let a = base + 1 + k;
+                let b = base + 1 + (k + 1) % SIDES;
+                let c = a + SIDES;
+                let d = b + SIDES;
+                indices.extend([base, a, b, a, c, b, b, c, d, c, base + 1 + SIDES * 2, d]);
+            }
         };
-        let bark = Vec3::new(0.064, 0.037, 0.017);
-        ring(-0.04, 0.09, bark, 0., false);
-        ring(0.62, 0.04, bark, 0., true);
+        let birch = row.kind == "silver_birch";
+        let willow = row.kind == "river_willow";
+        let bark = if birch {
+            Vec3::new(0.32, 0.29, 0.22)
+        } else {
+            Vec3::new(0.064, 0.037, 0.017)
+        };
+        let trunk = width * if birch { 0.055 } else { 0.068 };
+        lobe(
+            0,
+            Vec3::Y * height * 0.28,
+            Vec3::new(trunk, height * 0.36, trunk),
+            bark,
+            true,
+        );
         if pine {
-            for j in 0..3 {
-                let h = j as f32 * 0.19;
-                ring(0.24 + h, 1. - h * 1.4, tint * 0.55, 0.2, false);
-                ring(0.62 + h, 0.01, tint * 1.2, 1., true);
+            for j in 0..5 {
+                let t = j as f32 * 0.25;
+                let radius = width * (1. - 0.63 * t);
+                let center = Vec3::Y * height * (0.37 + 0.48 * t);
+                lobe(
+                    j + 1,
+                    center,
+                    Vec3::new(radius, height * (0.21 - 0.05 * t), radius),
+                    tint * (0.67 + 0.52 * t),
+                    false,
+                );
             }
         } else {
-            ring(0.36, 0.06, tint * 0.35, -0.6, false);
-            ring(0.57, 1.0, tint * 0.67, 0.12, true);
-            ring(0.82, 0.77, tint, 0.8, true);
-            ring(1.0, 0., tint * 1.22, 3., true);
+            let sway =
+                Vec3::new(scatter(seed + 2) - 0.5, 0., scatter(seed + 3) - 0.5) * width * 0.39;
+            let apex = height * (0.76 + 0.05 * scatter(seed + 7));
+            lobe(
+                1,
+                sway + Vec3::Y * apex,
+                Vec3::new(width * 0.57, height * 0.26, width * 0.61),
+                tint * 1.09,
+                false,
+            );
+            for j in 0..5 {
+                let angle = row.yaw + j as f32 * 2.4;
+                let r = scatter(seed + 12 + j);
+                let side = Vec3::new(angle.cos(), 0., angle.sin());
+                let center = side * width * (0.37 + r * 0.22)
+                    + Vec3::Y * height * (0.49 + 0.20 * scatter(seed + 22 + j))
+                    + sway * 0.44;
+                let reach = width * (0.51 + 0.11 * scatter(seed + 34 + j));
+                let depth = height * (if willow { 0.34 } else { 0.22 } + 0.05 * r);
+                lobe(
+                    j + 2,
+                    center,
+                    Vec3::new(reach, depth, reach * 0.92),
+                    tint * (0.74 + r * 0.27),
+                    false,
+                );
+            }
         }
     }
     if positions.is_empty() {

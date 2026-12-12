@@ -28,6 +28,23 @@ fn bank_hit(at: vec3<f32>, ray: vec3<f32>, travel: f32) -> f32 {
     return smoothstep(-0.10 * travel, 0.06 * travel, y - p.y);
 }
 
+// Two trains of damped capillary waves, each local to the drop that made it.
+// Positions stay in world space as the camera pans. The final crest fades
+// before it reaches a cell boundary and before it is smaller than a pixel.
+fn drop_slope(xz: vec2<f32>, time: f32, pixel: f32) -> vec2<f32> {
+    let cell = floor(xz);
+    let rnd = fract(vec3(cell.xyx) * vec3(0.1031,0.11369,0.13787));
+    let h = rnd + dot(rnd,rnd.yzx + 19.19);
+    let r = fract((h.xxy + h.yzz) * h.zyx);
+    let delta = fract(xz) - (0.31 + 0.38*r.xy);
+    let d = length(delta) * (1.0 + 0.039 * sin(dot(delta, vec2(14.0,-11.0)) + r.y*6.28));
+    let age = fract(r.z + time*(0.78 + 0.6*r.y));
+    let wave = d - (0.238+0.101*r.x) * sqrt(age);
+    let crest = sin(94.0 * wave) * exp(-480.0 * wave * wave);
+    let fade = (1.0 - smoothstep(0.16,0.87,age)) * (1.0 - smoothstep(0.22,0.30,d));
+    return delta / max(0.008,d) * crest * fade * (1.0 - smoothstep(0.012,0.052,pixel));
+}
+
 @fragment
 fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let at = in.world_position.xyz;
@@ -46,6 +63,31 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let river = smoothstep(48.0, 111.0, at.z) * (1.0 - smoothstep(255.0, 315.0, at.z));
     let current = mix(0.10, 0.59, river) * select(1.0, 0.40, ocean);
     let t = globals.time;
+    let wet_pixel = max(length(dpdx(at.xz)),length(dpdy(at.xz)));
+    let impact_gain = light.weather.z * light.key_direction.w;
+    var impacts = vec2(0.0);
+    // The walkable bridge spans the channel. Leave the reach below it calm.
+    let deck = abs(at.xz - vec2(15.0,130.0));
+    if !waterfall && impact_gain > 0.0 && distance < 46.0 && wet_pixel < 0.052
+        && (deck.x > 11.0 || deck.y > 1.23) {
+        impacts = drop_slope(at.xz,t,wet_pixel);
+        if quality >= 2u {
+            impacts += drop_slope(at.xz * 1.51 + vec2(1.7,0.4),t*1.16,wet_pixel*1.51);
+        }
+        impacts *= impact_gain * (1.0 - smoothstep(28.0,46.0,distance));
+    }
+#ifdef VERTEX_UVS_A
+    if kind == 3u {
+        let radial = 2.0 * length(in.uv - 0.5);
+        let edge = 0.76 + 0.45 * (sky_noise(at.xz*3.9)-0.5) + 0.14 * (sky_noise(at.xz*11.0)-0.5);
+        let mask = 1.0 - smoothstep(edge-0.11,edge,radial);
+        let n = normalize(vec3(impacts.x*0.28,1.0,impacts.y*0.28));
+        let mirror = sky_gradient(light, reflect(-eye,n));
+        let shine = 0.17 + 0.71 * pow(1.0 - clamp(dot(eye,n),0.0,1.0),3.0);
+        let color = mix(vec3(0.031,0.044,0.039),mirror,shine)+0.054 * length(impacts);
+        return vec4(color,mask * min(0.92,0.39+shine+0.3*length(impacts)));
+    }
+#endif
     let xy = at.xz + select(vec2(0.0), vec2(at.y, -at.y) * 0.73, waterfall);
     let downstream = xy - vec2(0.17, 0.98) * current * t;
     let broken_front = sky_noise(xy * 0.81 + vec2(0.30, -0.17) * t) - 0.5;
@@ -62,6 +104,7 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
         ripples += vec2(-0.49, 0.87) * sin(b) * (1.0 - smoothstep(0.9, 3.1, fwidth(b)));
     }
     ripples *= ripple_range * (0.034 + light.weather.z * 0.040);
+    ripples += impacts * 0.16;
     if has_detail != 0u && quality >= 2u {
         let uv = downstream * 0.46;
         let veins = textureSample(surface_detail, detail_sampler, uv).rg * 2.0 - 1.0;
@@ -143,6 +186,7 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     var color = mix(water, mirror, fresnel)
         + light.key_color.rgb * glints * shadow * (1.0 - bank) * select(1.0, 0.5, quality == 0u);
     color = mix(color, whitewater, foam * foam_scale);
+    color += whitewater * (0.068 * length(impacts));
     color *= mix(vec3(0.34,0.46,0.56), vec3(1.0), shadow);
     let aerial = (1.0 - exp(-distance * (0.0014 + 0.003 * light.weather.w))) * 0.73;
     color = mix(color, light.horizon.rgb * 0.78, aerial);

@@ -5,6 +5,7 @@ mod garden_ground;
 pub(super) use garden_ground::RaisedBed;
 pub(super) mod materials;
 mod nursery;
+mod rain;
 pub(super) mod sanctuary_render;
 mod shoreline;
 mod terrain_layers;

@@ -37,32 +37,6 @@ fn vertex(in: Vertex) -> VertexOutput {
         out.position = vec4(0.0, 0.0, -1.0, 1.0);
         return out;
     }
-#ifdef VERTEX_COLORS
-    if distant {
-        // UV0 is the root position on the shared forest mesh. Keep trunk
-        // vertices fixed and vary the height and lateral spread of each tier.
-        let radial = position.xz - in.uv;
-        let seed = dot(in.uv, vec2(0.331,0.923));
-        let canopy = smoothstep(0.045,0.075,in.color.g);
-        let radial_length = length(radial);
-        let crown = smoothstep(0.34,1.22,radial_length);
-        let phase = seed + position.y;
-        let cluster = sin(dot(radial,vec2(1.72,2.06)) + phase);
-        // Offset each crown's leader independently from the lower branches.
-        // The upper trunk remains inside the lower ring of foliage.
-#ifdef VERTEX_NORMALS
-        let leader = canopy * smoothstep(0.42,0.94,in.normal.y);
-#else
-        let leader = 0.0;
-#endif
-        let lean = vec2(sin(seed * 1.37),cos(seed * 1.63)) * leader;
-        let spread = 0.153 * cluster + 0.069 * cos(seed * 3.0);
-        let offset = radial * spread * crown + lean * 0.63;
-        let lift = (0.83 * cluster * crown + leader * 0.53 * sin(seed)) *
-            smoothstep(0.0,0.96,radial_length + leader);
-        position += vec4(offset.x, lift, offset.y, 0.0);
-    }
-#endif
 #endif
     let instanced_grass = wind.settings.x > 1.5;
     let grass = wind.settings.x > 0.5;
@@ -116,7 +90,7 @@ fn vertex(in: Vertex) -> VertexOutput {
     out.world_tangent = mesh_functions::mesh_tangent_local_to_world(model, in.tangent, in.instance_index);
 #endif
 #ifdef VERTEX_COLORS
-    out.color = vec4(in.color.rgb, 1.0);
+    out.color = vec4(in.color.rgb, select(1.0,in.color.a,distant));
     if instanced_grass {
         let top = in.color.rgb;
         let flower = smoothstep(0.45, 0.79, max(top.r, top.b));
@@ -162,8 +136,13 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         let cluster = mix(broad,small,0.41 * (1.0 - smoothstep(0.26,0.91,area)));
         let leaf = smoothstep(0.30,0.72,cluster);
         let edge = 1.0 - abs(dot(surface.N,surface.V));
-        let crown = smoothstep(0.44,1.13,length(pos.xz - in.uv));
-        if cluster < (0.212 + edge * 0.32) * visibility * crown {
+        // The shared ridge mesh tags bark explicitly, including pale birches.
+#ifdef VERTEX_COLORS
+        let crown = in.color.a;
+#else
+        let crown = 1.0;
+#endif
+        if cluster < (0.227 + edge * 0.29) * visibility * crown {
             discard;
         }
         let tint = mix(vec3(0.30,0.42,0.40),vec3(1.94,1.66,0.87),leaf);

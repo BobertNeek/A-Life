@@ -3,20 +3,11 @@ use super::*;
 use alife_world::{DayPhase, IslandClimate, IslandWeather, ISLAND_DAY_TICKS, NURSERY_CENTER};
 
 #[derive(Component)]
-pub(super) struct WeatherParticle {
+struct Firefly {
     index: usize,
-    kind: ParticleKind,
+    center: Vec3,
+    halo: bool,
 }
-
-#[derive(Clone, Copy)]
-enum ParticleKind {
-    Rain,
-    Ripple,
-    Firefly { center: Vec3, halo: bool },
-}
-
-#[derive(Resource)]
-struct RippleFade(Vec<Handle<StandardMaterial>>);
 
 #[derive(Component, Clone)]
 struct CameraBaseline(bevy::camera::ClearColorConfig, AmbientLight, DistanceFog);
@@ -98,11 +89,11 @@ fn lighting(climate: IslandClimate) -> Lighting {
     };
     match climate.weather {
         IslandWeather::Rain => {
-            result.lux *= 0.14;
+            result.lux *= 0.24;
             result.sun = Color::srgb(0.66, 0.78, 0.97);
             result.sky = Color::srgb(0.30, 0.37, 0.49);
             result.ambient = Color::srgb(0.51, 0.62, 0.86);
-            result.fill = 480.;
+            result.fill = 510. + 115. * daylight;
             result.fog = Color::srgb(0.39, 0.46, 0.57);
             result.haze = 0.73;
         }
@@ -173,25 +164,12 @@ fn halo_texture() -> Image {
     )
 }
 
-const RAIN_COUNT: usize = 256;
-const RING_COUNT: usize = 60;
-
 pub(super) fn spawn_particles(world: &mut World, surface: &alife_world::TerrainSurface) {
+    rain::spawn(world, surface);
     let mut meshes = world.resource_mut::<Assets<Mesh>>();
-    let rain_mesh = meshes.add(Cuboid::new(0.013, 0.87, 0.013));
-    let ring_mesh = meshes.add(Annulus::new(0.79, 1.));
     let fly_mesh = meshes.add(Sphere::new(0.028).mesh().uv(8, 4));
     let halo_mesh = meshes.add(Rectangle::new(0.53, 0.53));
     let halo_image = world.resource_mut::<Assets<Image>>().add(halo_texture());
-    let rain = world
-        .resource_mut::<Assets<StandardMaterial>>()
-        .add(StandardMaterial {
-            base_color: Color::srgba(0.69, 0.81, 0.96, 0.46),
-            unlit: true,
-            alpha_mode: AlphaMode::Blend,
-            fog_enabled: false,
-            ..default()
-        });
     let fly = world
         .resource_mut::<Assets<StandardMaterial>>()
         .add(StandardMaterial {
@@ -210,38 +188,12 @@ pub(super) fn spawn_particles(world: &mut World, surface: &alife_world::TerrainS
             cull_mode: None,
             ..default()
         });
-    let rings = (0..10)
-        .map(|step| {
-            world
-                .resource_mut::<Assets<StandardMaterial>>()
-                .add(StandardMaterial {
-                    base_color: Color::srgba(0.64, 0.82, 0.95, 0.62 * (1. - step as f32 / 10.)),
-                    unlit: true,
-                    alpha_mode: AlphaMode::Blend,
-                    cull_mode: None,
-                    ..default()
-                })
-        })
-        .collect::<Vec<_>>();
     let firefly_patches = [
         (NURSERY_CENTER.x, NURSERY_CENTER.z, 14.),
         (68., 180., 9.),
         (26., 145., 13.),
         (33., 219., 13.),
     ];
-    for i in 0..RAIN_COUNT {
-        particle(world, i, ParticleKind::Rain, &rain_mesh, &rain);
-    }
-    for i in 0..RING_COUNT {
-        particle(
-            world,
-            i + RAIN_COUNT,
-            ParticleKind::Ripple,
-            &ring_mesh,
-            &rings[0],
-        );
-    }
-    world.insert_resource(RippleFade(rings));
     for (patch, (x, z, extent)) in firefly_patches.into_iter().enumerate() {
         for offset in 0..22 {
             let i = patch * 22 + offset;
@@ -249,44 +201,24 @@ pub(super) fn spawn_particles(world: &mut World, surface: &alife_world::TerrainS
             let z = z + (unit(i, 13) - 0.5) * extent * 2.;
             let y = surface.height(x, z).unwrap_or(0.) + 0.4 + unit(i, 22) * 2.1;
             let center = Vec3::new(x, y, z);
-            particle(
-                world,
-                i,
-                ParticleKind::Firefly {
-                    center,
-                    halo: false,
-                },
-                &fly_mesh,
-                &fly,
-            );
-            particle(
-                world,
-                i,
-                ParticleKind::Firefly { center, halo: true },
-                &halo_mesh,
-                &halo,
-            );
+            for (mesh, material, halo) in [(&fly_mesh, &fly, false), (&halo_mesh, &halo, true)] {
+                world.spawn((
+                    Firefly {
+                        index: i,
+                        center,
+                        halo,
+                    },
+                    Mesh3d(mesh.clone()),
+                    MeshMaterial3d(material.clone()),
+                    Transform::default(),
+                    Visibility::Hidden,
+                    NotShadowCaster,
+                    bevy::picking::Pickable::IGNORE,
+                    Fvr04ProductionRuntimeSceneRoot,
+                ));
+            }
         }
     }
-}
-
-fn particle(
-    world: &mut World,
-    index: usize,
-    kind: ParticleKind,
-    mesh: &Handle<Mesh>,
-    material: &Handle<StandardMaterial>,
-) {
-    world.spawn((
-        WeatherParticle { index, kind },
-        Mesh3d(mesh.clone()),
-        MeshMaterial3d(material.clone()),
-        Transform::default(),
-        Visibility::Hidden,
-        NotShadowCaster,
-        bevy::picking::Pickable::IGNORE,
-        Fvr04ProductionRuntimeSceneRoot,
-    ));
 }
 
 pub(in crate::production_voxel_renderer) fn sync(world: &mut World) {
@@ -411,92 +343,33 @@ pub(in crate::production_voxel_renderer) fn sync(world: &mut World) {
         }
     });
     let evening = matches!(climate.phase(), DayPhase::Dusk | DayPhase::Night);
-    let mut ripples = Vec::new();
-    let ring_materials = world
-        .get_resource::<RippleFade>()
-        .map(|set| set.0.clone())
-        .unwrap_or_default();
-    if raining && !ring_materials.is_empty() {
-        let water = world.get_resource::<water_surface::BakedWater>();
-        for ring in RAIN_COUNT..RAIN_COUNT + RING_COUNT {
-            let cycle = elapsed * 1.22 + unit(ring, 17);
-            let age = cycle.fract();
-            let seed = ring + cycle.floor() as usize * 97;
-            let point =
-                focus.xz() + Vec2::new(unit(seed, 5) - 0.5, unit(seed, 13) - 0.5) * (span * 1.46);
-            let (ground, gradient) = surface.sample(point.x, point.y).unwrap_or_default();
-            let wet = water
-                .map_or(f32::NEG_INFINITY, |water| water.height(point))
-                .max(0.);
-            let water = wet > ground;
-            let radius = (if water { 0.32 } else { 0.19 }) * (0.21 + 0.79 * age.sqrt());
-            let height = ground.max(wet) + if water { 0.032 } else { 0.048 };
-            let normal = if water {
-                Vec3::Y
-            } else {
-                Vec3::new(-gradient[0], 1., -gradient[1]).normalize()
-            };
-            ripples.push((Vec3::new(point.x, height, point.y), normal, radius, age));
-        }
-    }
-    for (particle, mut pose, mut visibility, mut material) in world
-        .query::<(
-            &WeatherParticle,
-            &mut Transform,
-            &mut Visibility,
-            &mut MeshMaterial3d<StandardMaterial>,
-        )>()
+    rain::sync(world, focus, span, raining, effects_tier);
+    for (fly, mut pose, mut visibility) in world
+        .query::<(&Firefly, &mut Transform, &mut Visibility)>()
         .iter_mut(world)
     {
-        let i = particle.index;
-        let allowed_by_tier = match effects_tier {
+        let Firefly {
+            index: i,
+            center,
+            halo,
+        } = *fly;
+        let allowed = match effects_tier {
             crate::player_settings::QualityLevelWithOff::Off => false,
-            crate::player_settings::QualityLevelWithOff::Low => {
-                !matches!(particle.kind, ParticleKind::Ripple) && i % 4 == 0
-            }
+            crate::player_settings::QualityLevelWithOff::Low => i % 4 == 0,
             crate::player_settings::QualityLevelWithOff::Medium => i % 2 == 0,
             crate::player_settings::QualityLevelWithOff::High => true,
         };
-        let active = allowed_by_tier
-            && match particle.kind {
-                ParticleKind::Rain if raining => {
-                    let t = (elapsed * 0.85 + unit(i, 17)).fract();
-                    let low = ((i % 5) as f32 - 2.) * 1.1;
-                    pose.translation = focus
-                        + Vec3::new(
-                            (unit(i, 3) - 0.5) * span * 2.15 + t * 4.8,
-                            13. + low - t * 13.,
-                            (unit(i, 11) - 0.5) * span * 1.8 + t * 1.55,
-                        );
-                    pose.rotation = Quat::from_rotation_z(0.36) * Quat::from_rotation_x(-0.11);
-                    true
-                }
-                ParticleKind::Ripple if raining && !ripples.is_empty() => {
-                    let (center, normal, radius, age) = ripples[i - RAIN_COUNT];
-                    pose.translation = center;
-                    pose.scale = Vec3::splat(radius);
-                    pose.rotation = Quat::from_rotation_arc(Vec3::Z, normal);
-                    let fade = &ring_materials[(age * ring_materials.len() as f32) as usize];
-                    if material.0 != *fade {
-                        material.0 = fade.clone();
-                    }
-                    true
-                }
-                ParticleKind::Firefly { center, halo }
-                    if evening && center.distance(focus) < 95. =>
-                {
-                    let phase = elapsed * (0.66 + unit(i, 12) * 0.55) + i as f32 * 2.4;
-                    pose.translation = center
-                        + Vec3::new(phase.sin(), (phase * 0.51).sin() * 0.58, phase.cos()) * 1.1;
-                    if halo {
-                        pose.translation += camera_rotation * Vec3::Z * 0.043;
-                        pose.rotation = camera_rotation;
-                    }
-                    pose.scale = Vec3::splat(0.52 + 0.53 * (phase.cos() * 0.5 + 0.5));
-                    true
-                }
-                _ => false,
-            };
+        let active = evening && allowed && center.distance(focus) < 95.;
+        if active {
+            let phase = elapsed * (0.66 + unit(i, 12) * 0.55) + i as f32 * 2.4;
+            pose.translation =
+                center + Vec3::new(phase.sin(), (phase * 0.51).sin() * 0.58, phase.cos()) * 1.1;
+            if halo {
+                pose.translation += camera_rotation * Vec3::Z * 0.043;
+                pose.rotation = camera_rotation;
+            }
+            pose.scale = Vec3::splat(0.52 + 0.53 * (phase.cos() * 0.5 + 0.5));
+        }
         visibility.set_if_neq(if active {
             Visibility::Inherited
         } else {

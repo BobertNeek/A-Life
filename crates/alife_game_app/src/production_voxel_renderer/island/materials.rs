@@ -29,6 +29,7 @@ pub(in crate::production_voxel_renderer) fn install(app: &mut App) {
         MaterialPlugin::<Sky>::default(),
         MaterialPlugin::<Water>::default(),
     ));
+    rain::install(app);
     foliage::install(app);
     terrain_layers::install(app);
     hearthling::install_fur(app);
@@ -116,7 +117,7 @@ pub(super) struct IslandMaterials {
     pub(super) heights: Handle<Image>,
     pub(super) bounds: Vec4,
     sky: Handle<Sky>,
-    waters: [Handle<Water>; 3],
+    waters: [Handle<Water>; 4],
     light: Option<SkyLight>,
     emitters: Vec<Handle<Gltf>>,
     water_quality: u32,
@@ -186,6 +187,10 @@ const GLOW_ART: &[(&str, &[Emission])] = &[
 ];
 
 impl IslandMaterials {
+    pub(super) fn puddle(&self) -> Handle<Water> {
+        self.waters[3].clone()
+    }
+
     pub(super) fn freshwater(&self, waterfall: bool) -> Handle<Water> {
         self.waters[1 + usize::from(waterfall)].clone()
     }
@@ -394,11 +399,20 @@ pub(super) fn sync(
         .mix(&Color::srgb(0.22, 0.43, 0.69), day)
         .mix(&Color::srgb(0.30, 0.28, 0.56), twilight * 0.74)
         .mix(&Color::srgb(0.22, 0.28, 0.37), rain);
+    // The spare directional component controls rain impacts in the water shader.
+    let impacts = world
+        .get_resource::<super::super::settings_runtime::GraphicsQualityRuntime>()
+        .map_or(1., |g| match g.effects_quality {
+            crate::player_settings::QualityLevelWithOff::Off
+            | crate::player_settings::QualityLevelWithOff::Low => 0.,
+            crate::player_settings::QualityLevelWithOff::Medium => 0.6,
+            crate::player_settings::QualityLevelWithOff::High => 1.,
+        });
     let light = SkyLight {
         horizon: color_vec(horizon),
         zenith: color_vec(zenith),
         key_color: color_vec(sun),
-        key_direction: direction.normalize().extend(0.),
+        key_direction: direction.normalize().extend(impacts),
         weather: Vec4::new(day, twilight, rain, mist),
     };
     let water_quality = world

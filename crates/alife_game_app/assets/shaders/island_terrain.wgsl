@@ -69,6 +69,26 @@ fn contact_pair(slot_a: vec2<f32>, slot_b: vec2<f32>, p: vec2<f32>,
     return blend_contact(a, b, w);
 }
 
+// Project each exposed face independently. Blending coordinates instead makes
+// the mip level and texture scale depend on how fast the face turns.
+fn wall_contact(p: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>,
+                n: vec3<f32>, east: vec3<f32>, south: vec3<f32>) -> Contact {
+    let side = smoothstep(0.11, 0.89, n.x*n.x / max(0.001, dot(n.xz,n.xz)));
+    var face: Contact;
+    var bump: vec3<f32>;
+    if side < 1.0 {
+        face = contact_tap(vec2(3.0, 1.0), p.xy, dx.xy, dy.xy);
+        bump = vec3(face.slope, 0.0);
+    }
+    if side > 0.0 {
+        let other = contact_tap(vec2(0.0, 2.0), p.zy, dx.zy, dy.zy);
+        face = blend_contact(face, other, side);
+        bump = mix(bump, vec3(0.0,other.slope.y,other.slope.x), side);
+    }
+    face.slope = vec2(dot(bump,east),dot(bump,south));
+    return face;
+}
+
 @fragment
 fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOutput {
     var surface = pbr_input_from_standard_material(in, front);
@@ -112,22 +132,26 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
     let p = world_pos.xz / 3.85 + vec2(patches,grass_variation) * 0.05;
     let dx = dpdx(p);
     let dy = dpdy(p);
-    let cliff = smoothstep(0.22, 0.58, 1.0 - n.y);
-    let horiz = (world_pos.x * abs(n.z) + world_pos.z * abs(n.x)) / (abs(n.x) + abs(n.z) + 1e-4);
-    let p_wall = vec2(horiz, world_pos.y * 1.15) / 4.7;
-    let dx_wall = dpdx(p_wall);
-    let dy_wall = dpdy(p_wall);
-    let p_rock = mix(p, p_wall, cliff);
-    let dx_rock = mix(dx, dx_wall, cliff);
-    let dy_rock = mix(dy, dy_wall, cliff);
-    let foot_xz = 3.85 * max(length(dx), length(dy));
-    let foot_wall = 4.7 * max(length(dx_wall), length(dy_wall));
-    let footprint = mix(foot_xz, foot_wall, cliff);
-    let strength = near * (1.0 - smoothstep(0.029, 0.19, footprint));
     let greenery = max(geographic.g - geographic.r, 0.0);
-    let rock = smoothstep(0.10, 0.30, 1.0 - n.y - greenery * 0.6);
+    // High shelves expose stone even where the cliff levels off.
+    let shelf = smoothstep(32.0,66.0,world_pos.y) * (1.0 - 0.78 * leaf);
+    let rock = max(shelf, smoothstep(0.10, 0.30, 1.0 - n.y - greenery * 0.6));
+    let cliff = smoothstep(0.09, 0.37, 1.0 - n.y) * rock;
+    // Larger blocks on the wall, with a slight incline along the bedding.
+    let wall = vec3(world_pos.x, world_pos.y * 1.42 + world_pos.x * 0.09
+        - world_pos.z * 0.12, world_pos.z) / 7.25 + vec3(grass_variation,patches,-grass_variation) * 0.047;
+    let wall_dx = dpdx(wall);
+    let wall_dy = dpdy(wall);
+    let foot_xz = 3.85 * max(length(dx), length(dy));
+    let foot_wall = 7.25 * max(length(wall_dx), length(wall_dy));
+    let footprint = mix(foot_xz, foot_wall, cliff);
+    let reach = mix(near, 1.0 - smoothstep(67.0,121.0,range), rock);
+    let strength = reach * (1.0 - smoothstep(0.029, 0.19 + 0.14 * rock, footprint));
     let broad_roughness = mix(0.84, 0.68, rock);
     let tide = (1.0 - smoothstep(0.11, 1.1, world_pos.y)) * (1.0 - rock);
+    // Atmosphere lowers the contact material roughness in rain. Retain a
+    // drier layer under cover and let the exposed low parts collect a film.
+    let rainfall = 1.0 - smoothstep(0.66,0.99,surface.material.perceptual_roughness);
     let weather_roughness = mix(surface.material.perceptual_roughness, 0.38, tide);
     surface.material.perceptual_roughness = weather_roughness * broad_roughness;
     // Subtle world-space geological rock strata on steep cliffs so vertical faces
@@ -142,18 +166,20 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
         // When the high-frequency layer is below pixel scale, the base
         // substrate alone describes the visible topography.
         let weight = (0.5 + 0.35 * noise) * (1.0 - smoothstep(0.019,0.044,footprint));
-        // Slope and geographic pigment are continuous across triangles. Blend
-        // the two substrates independently of the flat per-face atlas ID, using
-        // single-tap wall projection on steep cliff faces to avoid UV stretching.
         var detail: Contact;
-        if rock <= 0.0 {
+        if rock < 1.0 {
             detail = contact_pair(vec2(0.0, 0.0), vec2(2.0, 0.0), p, dx, dy, weight);
-        } else if rock >= 1.0 {
-            detail = contact_pair(vec2(3.0, 1.0), vec2(0.0, 2.0), p_rock, dx_rock, dy_rock, weight);
-        } else {
-            detail = blend_contact(
-                contact_pair(vec2(0.0, 0.0), vec2(2.0, 0.0), p, dx, dy, weight),
-                contact_pair(vec2(3.0, 1.0), vec2(0.0, 2.0), p_rock, dx_rock, dy_rock, weight), rock);
+        }
+        if rock > 0.0 {
+            var stone: Contact;
+            if cliff < 1.0 {
+                stone = contact_pair(vec2(3.0, 1.0), vec2(0.0, 2.0), p, dx, dy, weight);
+            }
+            if cliff > 0.0 {
+                let face = wall_contact(wall, wall_dx, wall_dy, n, east, south);
+                stone = blend_contact(stone, face, cliff);
+            }
+            detail = blend_contact(detail, stone, rock);
         }
         // Let the edge of each patch follow the clover and the compressed
         // ground between plants. Fine grit remains visible through the gaps.
@@ -172,14 +198,23 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
         // Separate the yellow-green ridges of moss from dark soil below.
         // Modulate pigment independently of the surface's geometric normal.
         let tips = smoothstep(1.03,1.34,detail.contrast) * mat;
-        let vegetation = geographic * strata * mix(vec3(1.0),vec3(1.21,1.14,0.78),tips);
+        let exposed = mix(geographic, vec3(0.166,0.147,0.121), cliff * 0.31);
+        let vegetation = exposed * strata * mix(vec3(1.0),vec3(1.21,1.14,0.78),tips);
         let litter = mix(vegetation,humus, max(0.78 * roots, smoothstep(0.08,0.87,bed)));
         let flecks = mix(1.0,gravel,(0.26 * mat + 0.65 * roots));
-        let recess = mix(1.0, clamp(detail.contrast * 1.58 - 0.58,0.36,1.54),strength);
+        let recess = mix(1.0, clamp(1.0 + (detail.contrast - 1.0) * (1.58 + 0.79 * rock),0.36,1.54),strength);
         surface.material.base_color = vec4(litter * flecks * recess, 1.0);
         surface.material.perceptual_roughness = weather_roughness * mix(broad_roughness, detail.orm.g, strength);
+        if rainfall > 0.0 {
+            let wet = rainfall * unshaded * (1.0 - bed) * strength;
+            let film = wet * smoothstep(0.83,0.99,n.y) * (1.0 - smoothstep(0.68,1.07,detail.contrast));
+            surface.material.base_color = vec4(surface.material.base_color.rgb *
+                (1.0 - 0.19 * wet - 0.13 * film),1.0);
+            surface.material.perceptual_roughness = mix(surface.material.perceptual_roughness,
+                0.34, film);
+        }
         surface.diffuse_occlusion *= mix(1.0, detail.orm.r, strength * 0.65 * ao);
-        let slope = 1.21 * detail.slope + transpose(TURN) * grit.slope * (0.34 * mat + 0.61 * roots);
+        let slope = (1.21 + 0.29 * cliff) * detail.slope + transpose(TURN) * grit.slope * (0.34 * mat + 0.61 * roots);
         surface.N = normalize(broad_normal + strength * (east * slope.x + south * slope.y));
     } else if cliff * rock > 0.0 {
         surface.material.base_color = vec4(geographic * strata, 1.0);
@@ -187,7 +222,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
     surface.material.base_color = vec4(surface.material.base_color.rgb * (1.0 - 0.33 * tide), 1.0);
     // Tight contact near a raised bed even when the sun shadow falls away.
     let frame = smoothstep(0.49,0.99,bed);
-    surface.material.base_color = vec4(mix(land,surface.material.base_color.rgb * (1.0 - 0.44 * frame),near),1.0);
+    surface.material.base_color = vec4(mix(land,surface.material.base_color.rgb * (1.0 - 0.44 * frame),reach),1.0);
     surface.diffuse_occlusion *= mix(1.0,(1.0 - 0.37 * understory) * (1.0 - 0.68 * frame * ao),near);
     surface.diffuse_occlusion *= mix(1.0, mix(0.86, 1.0, clamp(n.y, 0.0, 1.0)), ao * 0.65);
 #endif

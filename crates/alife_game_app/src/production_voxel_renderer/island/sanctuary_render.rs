@@ -199,16 +199,7 @@ fn spawn_mist_falls_cliff_rocks(
 
 fn spawn_puddles(world: &mut World, terrain: &alife_world::WorldTerrain) {
     let mesh = world.resource_mut::<Assets<Mesh>>().add(Circle::new(1.));
-    let material = world
-        .resource_mut::<Assets<StandardMaterial>>()
-        .add(StandardMaterial {
-            base_color: Color::srgba(0.25, 0.39, 0.49, 0.36),
-            alpha_mode: AlphaMode::Blend,
-            perceptual_roughness: 0.18,
-            reflectance: 0.66,
-            cull_mode: None,
-            ..default()
-        });
+    let material = world.resource::<materials::IslandMaterials>().puddle();
     for ([x, z], radius) in alife_world::sanctuary::RAIN_PUDDLES {
         if let Some((y, [dx, dz])) = terrain.surface().sample(x, z) {
             let normal = Vec3::new(-dx, 1., -dz).normalize();
