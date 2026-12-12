@@ -535,10 +535,10 @@ impl CohortTracker {
                 continue;
             };
             if !record.lifecycle().is_alive()
-                || !self
+                || self
                     .organisms
                     .get(&id.raw())
-                    .is_some_and(|o| o.generation == 1)
+                    .is_none_or(|o| o.generation != 1)
             {
                 continue;
             }
