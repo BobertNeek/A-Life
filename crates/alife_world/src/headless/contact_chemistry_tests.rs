@@ -88,7 +88,7 @@ fn sensed_pain_tracks_chemistry_with_unchanged_tissue_and_surroundings() {
             .perception_frame(
                 OWN,
                 world.tick(),
-                SensorProfile::GroundedObjectSlotsV1,
+                SensorProfile::GroundedTerrainVisionV1,
                 current.homeostasis,
             )
             .unwrap();
