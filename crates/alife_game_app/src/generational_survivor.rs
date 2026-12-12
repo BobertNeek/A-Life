@@ -18,19 +18,20 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(test)]
+use alife_core::FoundationWeightAsset;
 use alife_core::{
-    ActionKind, BrainScaleTier, CreaturePhenotype, DendriticBranchSet, FoundationWeightAsset,
-    GenomeId, PassiveBodyUpkeepPolicy, SensorProfile, SleepPhase, VNextNeuralConfig,
+    ActionKind, BrainScaleTier, CreaturePhenotype, DendriticBranchSet, GenomeId,
+    PassiveBodyUpkeepPolicy, PhenotypeCompilerInputs, SensorProfile, SleepPhase, VNextNeuralConfig,
 };
 use alife_gpu_backend::{
     GpuClosedLoopBackend, GpuLiveTopologyCheckpointV1, GpuRuntimeProfile, GpuV11SparseEdge,
 };
 use alife_training::CurrentTrainingCheckpointV1;
 use alife_world::{
-    create_canonical_new_game_with_n2048_candidate,
-    create_canonical_new_game_with_n2048_experimental_candidate, persistence::PortableSaveFile,
-    ActionPhase, CanonicalNewGame, CanonicalNewGameConfig, FoodStage, FoodVariety,
-    HeadlessActionIds, HeadlessWorld, OrganismLifecycle, WorldObject, WorldObjectKind,
+    create_canonical_new_game_with_n2048_checkpoint, persistence::PortableSaveFile, ActionPhase,
+    CanonicalNewGame, CanonicalNewGameConfig, FoodStage, FoodVariety, HeadlessActionIds,
+    HeadlessWorld, OrganismLifecycle, WorldObject, WorldObjectKind,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -331,7 +332,7 @@ struct GermlineV11 {
 struct LoadedCheckpointGermline {
     sha256: String,
     policy_version: u64,
-    foundation: FoundationWeightAsset,
+    compiler_inputs: PhenotypeCompilerInputs,
     sensor_profile: SensorProfile,
     germline_v11: Option<GermlineV11>,
     #[cfg(feature = "cpu-training")]
@@ -1244,8 +1245,7 @@ fn load_checkpoint_germline(
         .handoff
         .compiler_inputs
         .n2048_candidate_asset()
-        .ok_or("checkpoint handoff does not contain an N2048 foundation candidate asset")?
-        .clone();
+        .ok_or("checkpoint handoff does not contain an N2048 foundation candidate asset")?;
     let sensor_profile = foundation.manifest().sensor_profile();
     #[cfg(feature = "cpu-training")]
     let actor_config = checkpoint.handoff.actor.config;
@@ -1285,7 +1285,7 @@ fn load_checkpoint_germline(
     Ok(LoadedCheckpointGermline {
         sha256,
         policy_version,
-        foundation,
+        compiler_inputs: checkpoint.handoff.compiler_inputs,
         sensor_profile,
         germline_v11,
         #[cfg(feature = "cpu-training")]
@@ -1307,14 +1307,8 @@ fn build_cohort_world(
     let mut world_config = CanonicalNewGameConfig::phase3(config.seed, config.founders)?;
     world_config.brain_class = BrainScaleTier::Standard2048;
     world_config.sensor_profile = loaded.sensor_profile;
-    let mut game = if loaded.foundation.is_n2048_experimental_graph() {
-        create_canonical_new_game_with_n2048_experimental_candidate(
-            &world_config,
-            &loaded.foundation,
-        )?
-    } else {
-        create_canonical_new_game_with_n2048_candidate(&world_config, &loaded.foundation)?
-    };
+    let mut game =
+        create_canonical_new_game_with_n2048_checkpoint(&world_config, &loaded.compiler_inputs)?;
     if config.habitat == GenerationalHabitat::Island {
         game.world.enable_island_v2_for_new_game()?;
     }
@@ -1540,7 +1534,8 @@ fn run_cpu_cohort(
         let asset = genome
             .n2048_foundation_candidate
             .as_ref()
-            .unwrap_or(&loaded.foundation)
+            .or_else(|| loaded.compiler_inputs.n2048_candidate_asset())
+            .ok_or("missing inherited N2048 candidate")?
             .clone();
         let capacity = alife_core::BrainCapacityClass::n2048();
         let development = record

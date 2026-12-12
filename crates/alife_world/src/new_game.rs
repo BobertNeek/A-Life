@@ -130,6 +130,7 @@ pub fn create_canonical_new_game_with_awake_rest_research_v1(
         false,
         1,
         FreshRecoveryResearch::AwakeRestV1,
+        None,
     )
 }
 
@@ -147,6 +148,7 @@ pub fn create_canonical_new_game_with_recovery_timescale_research_v1(
         false,
         1,
         FreshRecoveryResearch::TimescaleV1,
+        None,
     )
 }
 
@@ -177,6 +179,30 @@ pub fn create_canonical_new_game_with_n2048_candidate(
         return Err(ScaffoldContractError::PhenotypeCompile);
     }
     create_n2048_candidate_inner(config, foundation)
+}
+
+/// Start new lives with the input coordinates that the trained weights learned.
+/// The checkpoint's personal experience and body state stay with its owner.
+pub fn create_canonical_new_game_with_n2048_checkpoint(
+    config: &CanonicalNewGameConfig,
+    inputs: &alife_core::PhenotypeCompilerInputs,
+) -> Result<CanonicalNewGame, ScaffoldContractError> {
+    let foundation = inputs
+        .n2048_candidate_asset()
+        .ok_or(ScaffoldContractError::PhenotypeCompile)?;
+    if foundation.is_n2048_experimental_graph() {
+        return create_canonical_new_game_with_n2048_experimental_candidate(config, foundation);
+    }
+    validate_n2048_inputs(config, foundation)?;
+    create_new_game_with_identity_and_research(
+        config,
+        foundation,
+        None,
+        false,
+        1,
+        FreshRecoveryResearch::None,
+        Some(inputs.genome().seeds.sensor_layout_seed),
+    )
 }
 
 fn create_n2048_candidate_inner(
@@ -310,6 +336,7 @@ fn create_new_game_with_identity(
         training_group,
         first_organism_id,
         FreshRecoveryResearch::None,
+        None,
     )
 }
 
@@ -320,6 +347,7 @@ fn create_new_game_with_identity_and_research(
     training_group: bool,
     first_organism_id: u64,
     recovery_research: FreshRecoveryResearch,
+    sensor_layout_seed: Option<u64>,
 ) -> Result<CanonicalNewGame, ScaffoldContractError> {
     let manifest = foundation.manifest();
     let foundation_identity = FoundationGeneticIdentity::new(
@@ -397,6 +425,7 @@ fn create_new_game_with_identity_and_research(
         }
         if config.brain_class == BrainScaleTier::Standard2048 {
             genome = genome.with_n2048_foundation_candidate(foundation.clone())?;
+            genome.n2048_sensor_layout_seed = sensor_layout_seed;
         }
         let phenotype = genome.express()?;
         let world_entity_id = world.spawn_social_agent(&world_label, organism_id, position, 0.0)?;

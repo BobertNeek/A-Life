@@ -11,6 +11,75 @@ fn phase3_game(population: u16) -> alife_world::CanonicalNewGame {
     .unwrap()
 }
 
+#[test]
+fn checkpoint_founders_and_their_child_inherit_the_trained_sensory_coordinates() {
+    use alife_core::{
+        BrainCapacityClass, BrainGenome, BrainScaleTier, CreatureGenome, DevelopmentState,
+        NormalizedScalar, PhenotypeCompiler,
+    };
+    let capacity = BrainCapacityClass::n2048();
+    let mut config = CanonicalNewGameConfig::phase3(812, 2).unwrap();
+    config.brain_class = BrainScaleTier::Standard2048;
+    config.sensor_profile = SensorProfile::GroundedTerrainVisionV1;
+    let compile = |brain: &BrainGenome| {
+        let development =
+            DevelopmentState::new(brain.id, Tick::ZERO, NormalizedScalar::new(1.).unwrap());
+        PhenotypeCompiler::compile_testing_procedural_baseline(
+            brain,
+            &capacity,
+            &development,
+            config.sensor_profile,
+        )
+        .unwrap()
+    };
+    let raw = compile(&BrainGenome::scaffold(491, capacity.id()));
+    let provisional = FoundationWeightAsset::from_phenotype_for_genetic_birth(&raw).unwrap();
+    let mut training = config.clone();
+    training.founder_seed_base = 393;
+    let donor =
+        alife_world::create_canonical_new_game_with_n2048_candidate(&training, &provisional)
+            .unwrap();
+    let founder = donor.world.organism_registry().iter().next().unwrap();
+    assert_eq!(founder.genome().n2048_sensor_layout_seed, None);
+    let source = &founder.phenotype().brain_genome;
+    let asset = FoundationWeightAsset::from_phenotype_for_genetic_birth(&compile(source)).unwrap();
+    let (reference, inputs) = PhenotypeCompiler::compile_n2048_foundation_candidate(
+        source.clone(),
+        DevelopmentState::new(source.id, Tick::ZERO, NormalizedScalar::new(1.).unwrap()),
+        asset,
+    )
+    .unwrap();
+    let game =
+        alife_world::create_canonical_new_game_with_n2048_checkpoint(&config, &inputs).unwrap();
+    let mut parents = game.world.organism_registry().iter().map(|r| r.genome());
+    let a = parents.next().unwrap();
+    let b = parents.next().unwrap();
+    assert_ne!(a.conception_seed, b.conception_seed);
+    let child = CreatureGenome::reproduce(a, b, 4019).unwrap();
+    for genome in [a, b, &child] {
+        let saved = serde_json::to_vec(genome).unwrap();
+        let restored: CreatureGenome = serde_json::from_slice(&saved).unwrap();
+        let brain = restored.express().unwrap().brain_genome;
+        let (actual, _) = PhenotypeCompiler::compile_n2048_foundation_candidate(
+            brain.clone(),
+            DevelopmentState::new(brain.id, Tick::ZERO, NormalizedScalar::new(1.).unwrap()),
+            restored.n2048_foundation_candidate.unwrap(),
+        )
+        .unwrap();
+        let got = actual.sensor_encoder().assignments();
+        let expected = reference.sensor_encoder().assignments();
+        assert_eq!(
+            brain.seeds.sensor_layout_seed,
+            source.seeds.sensor_layout_seed
+        );
+        // The child's inherited acuity can add receptors to the trained map.
+        if genome.parent_genome_ids.is_empty() {
+            assert_eq!(got.len(), expected.len());
+        }
+        assert!(expected.iter().all(|a| got.contains(a)));
+    }
+}
+
 fn grab_registered_food(
     world: &mut alife_world::HeadlessWorld,
     organism: alife_core::OrganismId,

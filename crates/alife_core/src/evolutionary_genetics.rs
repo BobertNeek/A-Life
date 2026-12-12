@@ -849,6 +849,10 @@ pub struct CreatureGenome {
     pub nano512_action_credit_candidate_v2: Option<crate::Nano512ActionCreditCandidateV2>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub n2048_foundation_candidate: Option<crate::FoundationWeightAsset>,
+    /// Sensory coordinates inherited with a trained V1 policy. Bare foundations
+    /// and genomes without a checkpoint use their individual scaffold layout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub n2048_sensor_layout_seed: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compact_development_prior: Option<crate::CompactDevelopmentPriorV1>,
     pub provenance: GeneticLineageProvenance,
@@ -995,6 +999,7 @@ impl CreatureGenome {
             return Err(ScaffoldContractError::PhenotypeCompile);
         }
         self.n2048_foundation_candidate = Some(asset);
+        self.n2048_sensor_layout_seed = None;
         self.validate_contract()?;
         Ok(self)
     }
@@ -1047,6 +1052,7 @@ impl CreatureGenome {
             nano512_readout_candidate: None,
             nano512_action_credit_candidate_v2: None,
             n2048_foundation_candidate: None,
+            n2048_sensor_layout_seed: None,
             compact_development_prior: None,
             provenance: GeneticLineageProvenance::founder(species_seed),
             body: BodyChromosome {
@@ -1149,6 +1155,9 @@ impl CreatureGenome {
     /// A V1 dependency may be rebound only within its exact learned coordinates
     /// and hereditary weight payload.
     pub fn compatible_n2048_foundation_assets(&self, other: &Self) -> bool {
+        if self.n2048_sensor_layout_seed != other.n2048_sensor_layout_seed {
+            return false;
+        }
         match (
             &self.n2048_foundation_candidate,
             &other.n2048_foundation_candidate,
@@ -1250,6 +1259,7 @@ impl CreatureGenome {
             nano512_readout_candidate: maternal.nano512_readout_candidate.clone(),
             nano512_action_credit_candidate_v2: maternal.nano512_action_credit_candidate_v2.clone(),
             n2048_foundation_candidate: maternal.n2048_foundation_candidate.clone(),
+            n2048_sensor_layout_seed: maternal.n2048_sensor_layout_seed,
             compact_development_prior: crate::CompactDevelopmentPriorV1::blend(
                 maternal.compact_development_prior,
                 paternal.compact_development_prior,
@@ -1789,6 +1799,9 @@ fn express_brain_genome(
 ) -> Result<BrainGenome, ScaffoldContractError> {
     let brain_class_id = source.expressed_brain_class()?;
     let mut genome = BrainGenome::scaffold(source.conception_seed, brain_class_id);
+    if let Some(seed) = source.n2048_sensor_layout_seed {
+        genome.seeds.sensor_layout_seed = seed;
+    }
     let construction = &source.brain.construction;
     genome.procedural_distance_gain =
         (construction.maternal_distance_gain + construction.paternal_distance_gain) * 0.5;
@@ -3139,6 +3152,18 @@ impl Validate for CreatureGenome {
             parent.validate()?;
         }
         self.foundation.validate_contract()?;
+        if let Some(seed) = self.n2048_sensor_layout_seed {
+            if seed == 0
+                || !self
+                    .n2048_foundation_candidate
+                    .as_ref()
+                    .is_some_and(|asset| {
+                        asset.manifest().foundation_id() == crate::FoundationId::N2048_V1
+                    })
+            {
+                return Err(ScaffoldContractError::PhenotypeCompile);
+            }
+        }
         if let Some(asset) = &self.n2048_foundation_candidate {
             asset.encode_canonical()?;
             let manifest = asset.manifest();
