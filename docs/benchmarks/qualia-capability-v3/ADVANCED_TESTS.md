@@ -1,6 +1,8 @@
 
 # Running the full rubric
 
+For Standard2048 deployment use the [N2048 survival benchmark](../n2048-survival.md). The broader Qualia research rubric below includes later brain tiers and normalizes partial development runs.
+
 Qualia v3 reserves 100 points. Tier A contributes 51.5, Tier B contributes 28, and Tier C contributes 20.5. The published native supplement covers 36 of the Tier A points. The frozen and flat evaluators cover its other 15.5.
 
 Generate the case inventory for the whole rubric.

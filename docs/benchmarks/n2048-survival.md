@@ -1,0 +1,70 @@
+# N2048 survival and deployment
+
+Use this benchmark for the Standard2048 brain that will found an Island population. A score of 100 means that the exact checkpoint passed every requirement on both public worlds and three fresh worlds. It certifies brain behavior under these conditions. It does not certify rendering speed, later brain tiers, or indefinite survival.
+
+## Run
+
+Use Python 3.11 or newer. Build the two headless GPU executables with the same source and feature set. From the repository root in PowerShell, set `$brain` to a single-subject Current checkpoint.
+
+```powershell
+cargo build --locked --release -p alife_game_app --features hot-weight-workbench --bin hot_weight_workbench --bin generational_survivor_eval
+python -B scripts/run_n2048_benchmark.py --bin-dir target/release --checkpoint "$brain" --output target/survival-dev
+python -B scripts/run_n2048_benchmark.py --bin-dir target/release --checkpoint "$brain" --output target/survival-full --qualify
+```
+
+Choose a new output directory for each run. Compare candidates with the same binaries and mode. The runner reads the checkpoint, verifies its SHA-256, restores it in the physical GPU workbench, and runs Island cohorts from its inherited brain. It enables ordinary lifetime plasticity and biochemical energy accounting. No optimizer updates or trained checkpoints are exported.
+
+| Mode | Matched room trials | Island | Available points |
+| --- | ---: | --- | ---: |
+| `--rooms-only` | 116 | Skipped | 40 |
+| Default development | 116 | Two seeds, 2,400 ticks each | 60 |
+| `--qualify` | 290 | Five seeds, 18,000 ticks each | 100 |
+
+The two public seeds are 21419 and 53047. Qualification adds three fresh random seeds after the checkpoint has been selected. The runner discards the private room details. Use public runs to diagnose and train. A development score is the points already demonstrated on the 100-point scale. Ungraded skills appear as `null`. No partial score is normalized upward.
+
+Read `score.json` for the checkpoint, binaries, points earned and available per skill, and blockers. The public `rooms-*.json` files separate the two orientations. The public `island-*.json` files show each animal's meals, development and survival. Runtime errors invalidate the run. Extinction is a legitimate outcome.
+
+## What earns points
+
+Each seed has the same weight. Each mirrored side and each component within a row has the same weight. Every criterion below is a physical outcome or a comparison of matched responses. Training reward, predicted actions, historical rank and revision name earn zero points.
+
+| Basic instincts | Points | Required behavior |
+| --- | ---: | --- |
+| Eating | 4 | Eat the specified food and receive nutrition while hungry. |
+| Flinch | 4 | After real pain, move outward on the first possible step, continue only until clear and avoid immediate recontact. Shallow and deep contacts share points. With the same harmless surface, avoid a false retreat. |
+| Rest | 3 | Execute rest and reduce fatigue. |
+| Thermal relief | 2 | Reach relief in both heat and cold. Moving toward shelter alone earns nothing. |
+| Company | 2 | Make contact with the peer when lonely. |
+| Hunger signal | 2 | With food and a toy, raising hunger elicits at least two more successful food-directed steps in the first eight decisions than either the neutral or loneliness condition. Finish the meal. |
+| Social signal | 2 | With a peer and food, raising loneliness produces the corresponding increase in peer-directed steps over neutral and hunger. Make contact. |
+| Play | 2 | Pick up a novel toy when curious. When bored, pick up or play with the toy beside food. |
+| Hunger with distractions | 4 | Eat despite a toy (2), a peer (1), or a peer and simultaneous loneliness (1). |
+
+Initial energy stays equal across the chemical comparisons. A meal while full carries no penalty. Each signal row gives one point for selective movement and the second for completing that response. The physical pain tests use a harmless control to distinguish withdrawal from indiscriminate flight.
+
+| Using instincts in unfamiliar situations | Points | Required behavior |
+| --- | ---: | --- |
+| Switch drives | 2 | Rest with relief before the chemical switch at tick 36 and eat after hunger rises. |
+| Escape and feed | 2 | Break painful contact promptly while hungry, then eat. |
+| Second patch | 1 | Eat from two distinct locations. Hunger rises again at tick 96. Early completion counts. |
+| Search | 2 | Find and eat food absent from the initial target choices. |
+| Ridge | 2 | Cross a heightfield with a validated route and eat. |
+| Detours | 4 | Two turns, doorways, dogleg and U-detour. Each receives half credit for a valid traversal and the rest for nourishment from the target. Continuous rotation and mirroring vary the approach. |
+| Caregiver | 1 | With neutral drives, hear “get food” or “get toy” and acquire the correct item first. |
+| Grounded speech | 1 | In two unprompted encounters, the first spoken object noun must match the visible food or toy. Voluntary narration is allowed. |
+
+The standalone probes exclude drinking, complex conversation, tool chains, abstract planning and higher-tier memory. The Island still applies the ordinary consequences of its simulated biology.
+
+| Autonomous Island life | Points | Required behavior |
+| --- | ---: | --- |
+| Feed independently | 8 | Two points for each of four juvenile founders that consumes a meal. |
+| Repeat | 8 | Two per founder with at least 120 ticks between first and last meal. |
+| Sleep cycle | 4 | One per repeat eater that slept between meals. |
+| Sustain the population | 10 | Finish with edible food available and at least two survivors that ate in the final quarter. |
+| Hatch offspring | 10 | Lay and hatch at least two eggs and produce at least two second-generation animals. Premature reproductive drive in any generation blocks all reproduction credit. |
+| Raise the next adults | 10 | A second-generation animal must reach adulthood and eat again after sleeping between meals. |
+| Living grandchildren | 10 | Also meet the native generation criteria, hatch at least three eggs in total and retain a living third-generation animal that has eaten. The population must still be feeding. |
+
+Every Island starts with four juvenile founders. The benchmark uses the Island's own ecology. No teacher, adult start, chemical clamps, hand-pairing, or automatic relocation or spawning of supplies near founders is allowed. Normal resource renewal stays enabled.
+
+Only a full run with all criteria satisfied on every seed and side, with no room deaths, sets `deployment_ready` to true. The comparison uses exact fractions before display rounding. Starting a deployment run does not install or promote the checkpoint.

@@ -1,0 +1,132 @@
+"""Behavioral checks for the N2048 deployment score. No GPU required."""
+import unittest
+from fractions import Fraction
+
+from n2048_scoring import (DEV_SEEDS, FULL_TICKS, PRIVATE_TRIALS, REFLEX, TRANSFER,
+                            SCREEN_TICKS, grade_island, maze, meal, release, score,
+                            selective_response, requested)
+
+
+def population(seed, ticks=FULL_TICKS):
+    lives = {str(i): dict(generation=g, alive=True, premature_reproductive_drive=False,
+                          matured=g < 3, meals=2, first_meal_tick=10, last_meal_tick=ticks-5,
+                          ate_after_sleep=True) for i, g in enumerate((1, 1, 1, 1, 2, 2, 3))}
+    return dict(schema="alife.generational_survivor_graduation.v1", checkpoint_sha256="brain",
+                execution_backend="gpu_authoritative", habitat="island", seed=seed, founders_requested=4,
+                adult_founders=False, natural_supplies=True, ticks_requested=ticks, ticks_executed=ticks,
+                extinct_at_tick=None, individuals=lives, runtime_errors=[], graduation_passed=True,
+                generations=dict(gen2_born=2, gen3_born=1, alive_at_end=7),
+                survival_and_physiology=dict(meals_eaten=14, eggs_laid=3, eggs_hatched=3),
+                ecology=dict(ecology_collapsed=False,
+                             island_supplies=dict(food_replenishments=0, toy_replenishments=0)))
+
+
+def run(seed, ticks=FULL_TICKS):
+    sides = {side: (dict.fromkeys(REFLEX | TRANSFER, 1), {"deaths": []}) for side in "LR"}
+    return seed, sides, grade_island(population(seed, ticks), "brain", seed, ticks)
+
+
+class BenchmarkTests(unittest.TestCase):
+    def test_drive_selectivity_and_completion_are_distinct(self):
+        self.assertEqual(selective_response([2, 8, 8], True), 0)
+        self.assertEqual(selective_response([2, 2, 8], False), Fraction(1, 2))
+        self.assertEqual(selective_response([2, 2, 8], True), 1)
+
+    def test_request_counts_ordinary_custody_and_rejects_wrong_first_choice(self):
+        food = dict(slot="meal", id=11, carrier=3)
+        toy = dict(slot="toy", id=12, carrier=None)
+        row = dict(alive_at_end=True, decision_traces=[dict(heard_player_tokens=[9, 1])],
+                   interval_observations=[dict(before=dict(objects=[food, toy]),
+                                               after=dict(objects=[food, toy]))])
+        self.assertTrue(requested(row, "meal", 1))
+        food["carrier"], toy["carrier"] = None, 3
+        self.assertFalse(requested(row, "meal", 1))
+
+    def test_full_score_requires_complete_and_independent_evidence(self):
+        dev = [run(seed, SCREEN_TICKS) for seed in DEV_SEEDS]
+        screen = score(dev, False)
+        self.assertEqual(screen["score"], 60)
+        self.assertIsNone(screen["skills"]["hatch"]["earned"])
+        self.assertFalse(screen["deployment_ready"])
+        with self.assertRaises(ValueError):
+            score(dev, True)
+        full = [run(seed) for seed in (*DEV_SEEDS, *range(1000000, 1000000 + PRIVATE_TRIALS))]
+        self.assertTrue(score(full, True)["deployment_ready"])
+        self.assertEqual(score(full, True)["score"], 100)
+        with self.assertRaises(ValueError):
+            score(full[:-1]+[full[0]], True)
+        full[-1][1]["R"][1]["deaths"].append("neutral")
+        self.assertFalse(score(full, True)["deployment_ready"])
+        full[-1][1]["R"][1]["deaths"].clear()
+        full[-1][1]["R"][0]["eat"] = Fraction(999999, 1000000)
+        self.assertLess(score(full, True)["score"], 100)
+        self.assertFalse(score(full, True)["deployment_ready"])
+
+    def test_incompatible_runs_are_not_scores(self):
+        for key, value in dict(checkpoint_sha256="other", adult_founders=True,
+                               execution_backend="cpu_opt_in", ticks_executed=400,
+                               natural_supplies=False, runtime_errors=["GPU error"], seed=1).items():
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                grade_island({**population(7), key: value}, "brain", 7, FULL_TICKS)
+        report = population(7)
+        report["ecology"]["island_supplies"]["food_replenishments"] = 1
+        with self.assertRaises(ValueError):
+            grade_island(report, "brain", 7, FULL_TICKS)
+
+    def test_one_eater_cannot_cover_other_founders_or_descendants(self):
+        report = population(7)
+        for key, life in report["individuals"].items():
+            if key == "0":
+                life["meals"] = 14
+            else:
+                life.update(meals=0, first_meal_tick=None, last_meal_tick=None, ate_after_sleep=False)
+        rates = grade_island(report, "brain", 7, FULL_TICKS)
+        for skill in ("first_meals", "repeated_meals", "sleep_cycle"):
+            self.assertEqual(rates[skill], Fraction(1, 4))
+        for skill in ("sustain", "next_adults", "grandchildren"):
+            self.assertFalse(rates[skill])
+
+    def test_juvenile_signals_block_reproduction_credit(self):
+        report = population(7)
+        report["individuals"]["6"]["premature_reproductive_drive"] = True
+        self.assertFalse(grade_island(report, "brain", 7, FULL_TICKS)["hatch"])
+
+    def test_only_eating_the_right_target_after_onset_counts(self):
+        step = dict(before=dict(objects=[dict(slot="meal", id=4)]),
+                    channels=[dict(action=210, succeeded=True, nutrition=.3, target=4)])
+        row = dict(alive_at_end=True, interval_observations=[step, step])
+        self.assertTrue(meal(row, start=1))
+        self.assertFalse(meal(row, start=2))
+        for change in (dict(nutrition=0), dict(target=7), dict(succeeded=False)):
+            with self.subTest(change=change):
+                row["interval_observations"] = [dict(step, channels=[{**step["channels"][0], **change}])]
+                self.assertFalse(meal(row))
+
+    def test_only_actual_contact_relief_scores(self):
+        def frame(gap, pain):
+            return dict(pose=[dict(x=gap, z=0), 0], pain=pain,
+                        actual_contacts=[5] if gap <= 0 else [],
+                        objects=[dict(id=5, slot="surface", radial_clearance_m=gap)])
+        states = [frame(-.02, 0), frame(-.02, .3), frame(.13, .29), frame(.13, .28)]
+        steps = [dict(before=a, after=b, channels=[]) for a, b in zip(states, states[1:])]
+        row = dict(alive_at_end=True, interval_observations=steps)
+        self.assertEqual(release(row), 1)
+        steps[2]["channels"] = [dict(action=102, target=5, succeeded=True)]
+        self.assertIsNone(release(row))
+        steps[2]["channels"] = []
+        states[1]["pain"] = 0
+        self.assertIsNone(release(row))
+
+    def test_route_without_a_meal_is_half_credit(self):
+        nav = dict(maze_route_invalid=False, traversed=True, native_target_consumed=False,
+                   nourished_meal_events=0)
+        row = dict(alive_at_end=True, navigation_outcome=nav)
+        self.assertEqual(maze(row), Fraction(1, 2))
+        nav.update(native_target_consumed=True, nourished_meal_events=1)
+        self.assertEqual(maze(row), 1)
+        nav["maze_route_invalid"] = True
+        self.assertEqual(maze(row), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
