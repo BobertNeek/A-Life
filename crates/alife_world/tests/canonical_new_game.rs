@@ -624,6 +624,86 @@ fn food_and_toy_variants_have_physical_gene_controlled_and_persistent_effects() 
 }
 
 #[test]
+fn sustained_activity_leaves_room_for_stronger_signals_and_recovery() {
+    use alife_core::{
+        BiochemistryState, BodyEventDelta, NeuralEmission, NeuralEmissionClass,
+        NeuralEmissionFrame, OrganismId,
+    };
+    let game = phase3_game(2);
+    let founder = game.world.organism_registry().get(OrganismId(1)).unwrap();
+    let phenotype = founder.phenotype();
+    let age = u64::from(phenotype.development.maturation_duration_ticks);
+    let start = BiochemistryState::new(phenotype, Tick(age)).unwrap();
+    let mut active = start;
+    for tick in 1..=128 {
+        let frame = NeuralEmissionFrame::new(
+            Tick(age + tick - 1),
+            tick,
+            vec![
+                NeuralEmission::new(NeuralEmissionClass::MotorCommitment, 1.0, 1.0).unwrap(),
+                NeuralEmission::new(NeuralEmissionClass::ExecutiveSustain, 1.0, 1.0).unwrap(),
+                NeuralEmission::new(NeuralEmissionClass::SocialState, 0.4, 1.0).unwrap(),
+            ],
+        )
+        .unwrap();
+        let event = BodyEventDelta {
+            perceived_novelty: 1.0,
+            temperature_stress: 0.006,
+            ..BodyEventDelta::zero()
+        };
+        active = active
+            .advance_with_neural_emission(
+                Tick(age + tick),
+                Tick(age + tick),
+                event,
+                Some(&frame),
+                phenotype,
+            )
+            .unwrap();
+    }
+    let high = active.homeostasis;
+    assert!(high.drives.curiosity > start.homeostasis.drives.curiosity);
+    assert!(high.hormones.acetylcholine > start.homeostasis.hormones.acetylcholine);
+    assert!(high.hormones.cortisol > start.homeostasis.hormones.cortisol);
+    assert!(high.hormones.oxytocin > start.homeostasis.hormones.oxytocin);
+    assert!(high.drives.temperature_stress > 0.0);
+    for level in [
+        high.drives.curiosity,
+        high.drives.temperature_stress,
+        high.hormones.acetylcholine,
+        high.hormones.oxytocin,
+        high.hormones.cortisol,
+    ] {
+        assert!(
+            level < 0.95,
+            "sustained input saturated a signal at {level}"
+        );
+    }
+    let contact = BodyEventDelta {
+        social_contact: 0.5,
+        ..BodyEventDelta::zero()
+    };
+    let peer = active.advance(Tick(age + 129), contact, phenotype).unwrap();
+    assert!(peer.homeostasis.hormones.oxytocin > high.hormones.oxytocin);
+    let injury = BodyEventDelta {
+        damage: 0.25,
+        ..BodyEventDelta::zero()
+    };
+    let hurt = active
+        .advance(Tick(age + 129), injury, phenotype)
+        .unwrap()
+        .homeostasis;
+    assert!(hurt.drives.pain > high.drives.pain);
+    assert!(hurt.hormones.cortisol > high.hormones.cortisol);
+    assert!(hurt.hormones.adrenaline > high.hormones.adrenaline);
+    let quiet = active
+        .advance(Tick(age + 145), BodyEventDelta::zero(), phenotype)
+        .unwrap();
+    assert!(quiet.homeostasis.drives.curiosity < high.drives.curiosity);
+    assert!(quiet.homeostasis.hormones.acetylcholine < high.hormones.acetylcholine);
+}
+
+#[test]
 fn canonical_new_game_creates_exact_requested_population() {
     let foundation =
         FoundationWeightAsset::builtin_nano512_v1(SensorProfile::GroundedObjectSlotsV1).unwrap();

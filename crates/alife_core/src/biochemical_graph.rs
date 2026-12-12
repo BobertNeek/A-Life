@@ -1192,7 +1192,9 @@ impl BiochemicalPhenotype {
             )
         });
         for (source, gain) in [
-            (BiochemicalSourceLocus::PerceivedNovelty, 0.04),
+            // Even continuous novelty leaves room for differences in temperament.
+            // At full expression the steady drive is .45 + .016 / .04 = .85.
+            (BiochemicalSourceLocus::PerceivedNovelty, 0.016),
             (BiochemicalSourceLocus::Investigation, -0.08),
         ] {
             let mut release = emitter(source, ids::CURIOSITY, gain);
@@ -1203,6 +1205,37 @@ impl BiochemicalPhenotype {
             .sort_by_key(|row| (target_order(row.target), row.source));
         self.compile()?;
         Ok(self)
+    }
+
+    /// Tune sustained inputs in the fresh founder recipe. Acute releases from
+    /// damage, care, contact and food retain their full effect.
+    pub(crate) fn calibrate_continuous_signals(&mut self) -> Result<(), ScaffoldContractError> {
+        for row in &mut self.emitters {
+            if row.source == BiochemicalSourceLocus::TemperatureStress {
+                match row.target {
+                    ids::TEMPERATURE => row.gain = 0.06,
+                    ids::CORTISOL => {
+                        // Discomfort is felt before it becomes a stressor. Even
+                        // at maximum exposure, stress alone settles near .84.
+                        row.threshold = 0.15;
+                        row.gain = 0.045;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for row in &mut self.neuroemitters {
+            // A sustained motor choice can emit both signals on every tick.
+            // Together they add at most .025 / .06 above the .5 baseline.
+            match (row.source, row.target) {
+                (NeuralEmissionClass::MotorCommitment, ids::ACETYLCHOLINE) => row.gain = 0.01,
+                (NeuralEmissionClass::ExecutiveSustain, ids::ACETYLCHOLINE) => row.gain = 0.015,
+                // Recalling a familiar peer leaves room for physical contact.
+                (NeuralEmissionClass::SocialState, ids::OXYTOCIN) => row.gain = 0.012,
+                _ => {}
+            }
+        }
+        self.compile()
     }
 
     /// Explicit fresh-genotype opt-in. Loaded organisms are never rewritten.

@@ -520,6 +520,12 @@ pub struct BiochemicalGraphChromosome {
 }
 
 impl BiochemicalGraphChromosome {
+    pub fn calibrate_founder_signals(&mut self) -> Result<(), ScaffoldContractError> {
+        self.maternal.calibrate_continuous_signals()?;
+        self.paternal.calibrate_continuous_signals()?;
+        self.validate_contract()
+    }
+
     pub fn with_health_distress(mut self, side: AlleleSide) -> Result<Self, ScaffoldContractError> {
         let homolog = match side {
             AlleleSide::Maternal => &mut self.maternal,

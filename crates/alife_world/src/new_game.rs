@@ -586,7 +586,7 @@ fn calibrate_inherited_founder_biochemistry(
             .with_social_disapproval_v1(allele)?
             .with_play_stimulation(allele)?;
     }
-    Ok(())
+    genome.chemistry.graph.calibrate_founder_signals()
 }
 
 fn enable_inherited_newborn_nociception(
