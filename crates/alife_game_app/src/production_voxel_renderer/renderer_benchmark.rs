@@ -1,8 +1,11 @@
-//! Opt-in presentation recording. No render readback and no display overlay.
+//! Opt-in presentation recording. GPU queries are a separate, optional run
+//! so normal frame pacing measurements never pay for the query readback.
 use super::*;
 use bevy::{
     core_pipeline::core_3d::{AlphaMask3d, Opaque3d, Transparent3d},
+    diagnostic::DiagnosticsStore,
     render::{
+        diagnostic::RenderDiagnosticsPlugin,
         render_phase::{
             BinnedPhaseItem, BinnedRenderPhase, ViewBinnedRenderPhases, ViewSortedRenderPhases,
         },
@@ -25,6 +28,10 @@ pub(super) fn install(app: &mut App) {
     let Some(path) = std::env::var_os(PATH) else {
         return;
     };
+    let profile_passes = std::env::var("ALIFE_RENDER_PASS_TIMINGS").as_deref() == Ok("1");
+    if profile_passes && !app.is_plugin_added::<RenderDiagnosticsPlugin>() {
+        app.add_plugins(RenderDiagnosticsPlugin);
+    }
     if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
         render_app
             .insert_resource(Recording {
@@ -40,6 +47,7 @@ pub(super) fn install(app: &mut App) {
                 #[cfg(feature = "gpu-runtime")]
                 baseline: Default::default(),
                 frames: Vec::new(),
+                passes: profile_passes.then(Default::default),
                 finished: false,
             })
             .add_systems(ExtractSchedule, extract_tick)
@@ -61,7 +69,35 @@ struct Recording {
     #[cfg(feature = "gpu-runtime")]
     baseline: crate::bevy_shell::ProductionTickProfile,
     frames: Vec<Frame>,
+    passes: Option<std::collections::BTreeMap<String, PassSamples>>,
     finished: bool,
+}
+
+#[derive(Default)]
+struct PassSamples {
+    last: Option<bevy::platform::time::Instant>,
+    ms: Vec<f64>,
+}
+
+impl PassSamples {
+    fn collect(&mut self, diagnostic: &bevy::diagnostic::Diagnostic, sampling: bool) {
+        let Some(latest) = diagnostic.measurement() else {
+            return;
+        };
+        // Bevy can publish several views under one path together. Sum that
+        // batch once, even when readback skips the next display frame.
+        if self.last.replace(latest.time) == Some(latest.time) || !sampling {
+            return;
+        }
+        let ms: f64 = diagnostic
+            .measurements()
+            .filter(|m| m.time == latest.time)
+            .map(|m| m.value)
+            .sum();
+        if ms.is_finite() && ms >= 0.0 {
+            self.ms.push(ms);
+        }
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -72,6 +108,7 @@ struct Frame {
 }
 
 fn extract_tick(
+    diagnostics: Extract<Option<Res<DiagnosticsStore>>>,
     frame: Extract<Option<Res<LiveBrainPresentationFrameResource>>>,
     terrain: Extract<Option<Res<island::IslandAssets>>>,
     water: Extract<Option<Res<island::water_surface::BakedWater>>>,
@@ -83,6 +120,23 @@ fn extract_tick(
     >,
     mut recording: ResMut<Recording>,
 ) {
+    if !recording.finished {
+        let sampling = recording.previous.is_some();
+        if let (Some(passes), Some(store)) = (&mut recording.passes, diagnostics.as_ref()) {
+            for diagnostic in store.iter() {
+                let Some(name) = diagnostic.path().as_str().strip_suffix("/elapsed_gpu") else {
+                    continue;
+                };
+                if let Some(pass) = passes.get_mut(name) {
+                    pass.collect(diagnostic, sampling);
+                } else {
+                    let mut pass = PassSamples::default();
+                    pass.collect(diagnostic, sampling);
+                    passes.insert(name.to_owned(), pass);
+                }
+            }
+        }
+    }
     #[cfg(feature = "gpu-runtime")]
     if let Some(profile) = profile.as_ref() {
         recording.profile = **profile;
@@ -167,7 +221,7 @@ fn sample(
     sorted_ms.sort_by(f64::total_cmp);
     let count = sorted_ms.len();
     let ticks = recording.tick.saturating_sub(recording.start_tick);
-    let evidence = serde_json::json!({
+    let mut evidence = serde_json::json!({
         "adapter": adapter.name,
         "graphics_backend": format!("{:?}", adapter.backend),
         "render_extent": [window.physical_width, window.physical_height],
@@ -186,6 +240,25 @@ fn sample(
         "main_3d_mesh_instances_mean": recording.frames.iter().map(|row| row.instances).sum::<usize>() as f64 / count as f64,
         "frames": recording.frames,
     });
+    if let Some(passes) = &mut recording.passes {
+        let mut results = serde_json::Map::new();
+        for (name, pass) in passes {
+            let n = pass.ms.len();
+            if n == 0 {
+                continue;
+            }
+            pass.ms.sort_unstable_by(f64::total_cmp);
+            results.insert(
+                name.clone(),
+                serde_json::json!({
+                    "samples": n,
+                    "mean_ms": pass.ms.iter().sum::<f64>() / n as f64,
+                    "p95_ms": pass.ms[(n * 95).div_ceil(100) - 1],
+                }),
+            );
+        }
+        evidence["gpu_pass_timings"] = serde_json::Value::Object(results);
+    }
     #[cfg(feature = "gpu-runtime")]
     let evidence = {
         let mut evidence = evidence;
