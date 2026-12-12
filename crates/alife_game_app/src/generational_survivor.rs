@@ -1264,6 +1264,40 @@ fn run_gpu_cohort(
         }
     }
 
+    // Sleep transitions need a journal publisher even in a disposable evaluation.
+    // Bind the exact founder brains after their inherited topology is installed.
+    let assets = archive_dir.path().join("world-assets");
+    fs::create_dir(&assets)?;
+    let save = archive_dir.path().join("world.json");
+    let mut settings = alife_world::RuntimeConfig::deterministic_default(
+        config.seed,
+        BrainScaleTier::Standard2048,
+    );
+    settings.features.gpu_backend_enabled = true;
+    let mut creatures = game.creatures;
+    for creature in &mut creatures {
+        let body = runtime
+            .live_world()
+            .organism_registry()
+            .get(creature.organism_id)
+            .ok_or("missing cohort founder")?
+            .biochemistry();
+        creature.development_tick = body.development.last_update_tick;
+        creature.mind.tick = body.tick;
+        creature.mind.homeostasis = body.homeostasis;
+    }
+    let base = PortableSaveFile::from_headless_world(
+        format!("generational-cohort-{}", config.seed),
+        runtime.live_world(),
+        settings,
+        alife_world::AssetManifest::empty(),
+        creatures,
+    )?;
+    runtime.attach_durable_checkpoint_boundary(&save, &assets, base)?;
+    let exact = runtime.capture_portable_checkpoint()?;
+    crate::GpuDurableSaveManifest::publish_snapshot(&save, &assets, &exact)?;
+    runtime.rebind_durable_checkpoint_boundary(&save, &assets, &exact)?;
+
     let mut tracker = CohortTracker::new(runtime.live_world());
     let mut ticks_executed = 0u64;
 
