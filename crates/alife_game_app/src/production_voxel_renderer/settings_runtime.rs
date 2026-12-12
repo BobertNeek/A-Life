@@ -930,7 +930,9 @@ fn apply_display_settings(
             if window.present_mode != target_present_mode {
                 window.present_mode = target_present_mode;
             }
-            if settings.dirty_display_apply && !settings.dry_run {
+            // A hidden review window must never request exclusive fullscreen
+            // or replace the capture resolution with the player's monitor size.
+            if settings.dirty_display_apply && !settings.dry_run && window.visible {
                 if window.mode != desired_mode {
                     window.mode = desired_mode;
                 }

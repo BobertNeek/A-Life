@@ -1155,6 +1155,52 @@ fn automation_audio_is_disabled_before_the_device_opens() {
     }
 }
 
+// Keep the real swapchain and screenshot path without opening a desktop
+// window. Only a timed measurement can opt in, so an ordinary game never
+// becomes invisible because a review variable was left in the environment.
+fn review_window(mut window: Window, timed: bool, measuring: bool, background: bool) -> Window {
+    if timed && measuring && background {
+        window.mode = WindowMode::Windowed;
+        window.visible = false;
+        window.focused = false;
+    }
+    window
+}
+
+#[cfg(test)]
+#[test]
+fn only_explicit_timed_measurements_may_hide_the_game_window() {
+    for timed in [false, true] {
+        for measuring in [false, true] {
+            for background in [false, true] {
+                let fullscreen = WindowMode::BorderlessFullscreen(MonitorSelection::Primary);
+                let window = review_window(
+                    Window {
+                        mode: fullscreen,
+                        visible: true,
+                        focused: true,
+                        ..default()
+                    },
+                    timed,
+                    measuring,
+                    background,
+                );
+                let hidden = timed && measuring && background;
+                assert_eq!(window.visible, !hidden);
+                assert_eq!(window.focused, !hidden);
+                assert_eq!(
+                    window.mode,
+                    if hidden {
+                        WindowMode::Windowed
+                    } else {
+                        fullscreen
+                    }
+                );
+            }
+        }
+    }
+}
+
 fn build_production_voxel_frontend_app_shell_inner(
     launch: &crate::ProductionVoxelLaunchConfig,
     #[cfg_attr(not(feature = "gpu-runtime"), allow(unused_mut))]
@@ -1235,15 +1281,20 @@ fn build_production_voxel_frontend_app_shell_inner(
             })
             .set(production_voxel_render_plugin(launch.record_performance))
             .set(WindowPlugin {
-                primary_window: Some(Window {
-                    title: summary.window_title.clone(),
-                    name: Some("alife.production_voxel_frontend".to_string()),
-                    resolution: summary.resolution.into(),
-                    mode: window_mode,
-                    present_mode,
-                    window_theme: Some(WindowTheme::Dark),
-                    ..default()
-                }),
+                primary_window: Some(review_window(
+                    Window {
+                        title: summary.window_title.clone(),
+                        name: Some("alife.production_voxel_frontend".to_string()),
+                        resolution: summary.resolution.into(),
+                        mode: window_mode,
+                        present_mode,
+                        window_theme: Some(WindowTheme::Dark),
+                        ..default()
+                    },
+                    launch.smoke_seconds.is_some(),
+                    measuring_performance,
+                    std::env::var("ALIFE_BACKGROUND_RENDER").as_deref() == Ok("1"),
+                )),
                 exit_condition: ExitCondition::OnPrimaryClosed,
                 ..default()
             });
