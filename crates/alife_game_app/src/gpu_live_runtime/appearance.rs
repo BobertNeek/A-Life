@@ -78,6 +78,16 @@ impl CreatureAppearanceCache {
                 Err(ScaffoldContractError::BrainOwnershipMismatch)
             };
         }
+        if let Some(appearance) = record.birth_appearance() {
+            self.entries.insert(
+                raw,
+                CachedAppearance {
+                    genome_id: genome.id,
+                    appearance,
+                },
+            );
+            return Ok(());
+        }
         let parent_appearance = |parent: Option<&GenomeId>| {
             parent.and_then(|genome_id| {
                 // Genome IDs can be shared by cloned individuals. Existing
@@ -98,7 +108,10 @@ impl CreatureAppearanceCache {
                 parent_b,
                 genome.conception_seed,
             ),
-            _ => CreatureAppearanceGenome::default(),
+            _ => CreatureAppearanceGenome::founder_for_species(
+                raw.saturating_sub(1) as u8,
+                genome.conception_seed,
+            ),
         }
         .with_body_phenotype(&record.phenotype().body);
         self.entries.insert(

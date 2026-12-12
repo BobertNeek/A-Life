@@ -1,4 +1,6 @@
 //! The persistent, interactive subset of the authored island dressing.
+mod generation_capture;
+
 use super::*;
 use crate::island_dressing::{island_dressing, IslandCareKind};
 use crate::VoxelTileCoord;
@@ -61,6 +63,8 @@ pub struct IslandDressingState {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IslandEgg {
     pub genome: alife_core::CreatureGenome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub appearance: Option<crate::CreatureAppearanceGenome>,
     pub habitat: crate::HabitatId,
     pub provision: f32,
     pub hatch_at: Tick,
@@ -912,7 +916,7 @@ impl HeadlessWorld {
             .genome()
             .clone();
         let habitat = staged.habitats.membership(adult).unwrap().habitat_id;
-        staged.lay_island_egg(Vec3f::new(100.3, 0., 187.9), habitat, genome, 0.48)?;
+        staged.lay_island_egg(Vec3f::new(100.3, 0., 187.9), habitat, genome, None, 0.48)?;
         *self = staged;
         Ok(())
     }
@@ -985,6 +989,7 @@ impl HeadlessWorld {
         position: Vec3f,
         habitat: crate::HabitatId,
         genome: alife_core::CreatureGenome,
+        appearance: Option<crate::CreatureAppearanceGenome>,
         provision: f32,
     ) -> Result<(), ScaffoldContractError> {
         let label = format!("hearthling-egg-{}", self.next_entity_id);
@@ -994,6 +999,7 @@ impl HeadlessWorld {
             id.raw(),
             IslandEgg {
                 genome,
+                appearance,
                 habitat,
                 provision,
                 hatch_at,
@@ -1036,6 +1042,7 @@ impl HeadlessWorld {
             let mut record =
                 WorldOrganismRecord::newborn(child, entity, egg.genome, phenotype, self.tick)
                     .map_err(map_organism_registry_error)?;
+            record.birth_appearance = egg.appearance;
             record
                 .set_birth_energy(egg.provision)
                 .map_err(map_organism_registry_error)?;
@@ -1240,8 +1247,14 @@ mod tests {
             .genome()
             .clone();
         let habitat = world.habitats.membership(founder).unwrap().habitat_id;
+        let appearance = world
+            .organism_registry
+            .get(founder)
+            .unwrap()
+            .birth_appearance();
+        assert!(appearance.is_some());
         world
-            .lay_island_egg(Vec3f::new(99., 0., 182.), habitat, genome, 0.5)
+            .lay_island_egg(Vec3f::new(99., 0., 182.), habitat, genome, appearance, 0.5)
             .unwrap();
         let egg = WorldEntityId(
             *world
@@ -1265,6 +1278,7 @@ mod tests {
         world.hatch_island_eggs().unwrap();
         assert!(world.entity(egg).is_none());
         let newborn = world.organism_registry.get(OrganismId(2)).unwrap();
+        assert_eq!(newborn.birth_appearance(), appearance);
         let body = world.entity(newborn.world_entity_id()).unwrap();
         assert_eq!((body.position.x, body.position.z), (104., 184.));
         assert_eq!(newborn.age_at(world.tick()).unwrap(), Tick::ZERO);

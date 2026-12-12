@@ -400,7 +400,7 @@ fn create_new_game_with_identity_and_research(
         }
         let phenotype = genome.express()?;
         let world_entity_id = world.spawn_social_agent(&world_label, organism_id, position, 0.0)?;
-        let record = WorldOrganismRecord::newborn(
+        let mut record = WorldOrganismRecord::newborn(
             organism_id,
             world_entity_id,
             genome,
@@ -409,6 +409,7 @@ fn create_new_game_with_identity_and_research(
         )
         .map_err(|_| ScaffoldContractError::InvalidId)?;
         let creature = initial_creature_save(&record, slot, founder_seed, config.brain_class)?;
+        record.birth_appearance = Some(creature.appearance);
         let receipt = CanonicalFounderReceipt {
             organism_id,
             world_entity_id,

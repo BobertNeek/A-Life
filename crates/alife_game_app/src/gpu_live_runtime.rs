@@ -7149,7 +7149,15 @@ impl GpuLiveBrainRuntime {
         )
         .map_err(|error| {
             invalid_receipt(format!("managed breeding child record rejected: {error}"))
-        })?;
+        })?
+        .with_parent_appearances(
+            self.appearances
+                .get(receipt.first_parent, first_record.genome().id)
+                .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?,
+            self.appearances
+                .get(receipt.second_parent, second_record.genome().id)
+                .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?,
+        );
         candidate_world.register_organism_record(child_record)?;
         let mut authority = candidate_world.habitat_authority().clone();
         authority

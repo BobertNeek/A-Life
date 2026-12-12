@@ -168,7 +168,13 @@ fn sync_appearances(
                     child_app.inherited_from(a, b),
                     "offspring appearance must satisfy Mendelian inheritance invariant"
                 );
-                child_app.with_body_phenotype(&record.phenotype().body)
+                let expected = child_app.with_body_phenotype(&record.phenotype().body);
+                assert_eq!(
+                    record.birth_appearance(),
+                    Some(expected),
+                    "the world must carry the actual parents' blended traits through birth"
+                );
+                expected
             }
             _ => CreatureAppearanceGenome::founder_for_species(
                 (raw.saturating_sub(1) % 8) as u8,

@@ -224,16 +224,22 @@ fn stage_new_game(
     }
     game.world
         .set_age_death_disabled_for_new_game(request.disable_age_death)?;
-    #[cfg(debug_assertions)]
     if std::env::var_os("ALIFE_GRAPHICS_CAPTURE_DIR").is_some()
-        && std::env::var_os("ALIFE_GRAPHICS_CAPTURE_FAMILY").is_some()
+        && std::env::var("ALIFE_GRAPHICS_CAPTURE_FAMILY").as_deref() == Ok("generations")
     {
-        game.world.prepare_island_family_capture()?;
-        if matches!(
-            std::env::var("ALIFE_GRAPHICS_CAPTURE_MENU").as_deref(),
-            Ok("kinship" | "play")
-        ) {
-            stage_review_family(&mut game)?;
+        game.prepare_island_generation_capture()?;
+    } else {
+        #[cfg(debug_assertions)]
+        if std::env::var_os("ALIFE_GRAPHICS_CAPTURE_DIR").is_some()
+            && std::env::var_os("ALIFE_GRAPHICS_CAPTURE_FAMILY").is_some()
+        {
+            game.world.prepare_island_family_capture()?;
+            if matches!(
+                std::env::var("ALIFE_GRAPHICS_CAPTURE_MENU").as_deref(),
+                Ok("kinship" | "play")
+            ) {
+                stage_review_family(&mut game)?;
+            }
         }
     }
     #[cfg(debug_assertions)]

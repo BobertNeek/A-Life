@@ -199,6 +199,10 @@ impl GpuLiveBrainRuntime {
         }
         base.replace_headless_world_snapshot(&self.world)?;
 
+        // A fresh runtime initially has only organism records. Install the
+        // exact saved cosmetics before any descendant can inherit from them.
+        let mut appearances = CreatureAppearanceCache::default();
+        appearances.seed_saved(&base.creatures)?;
         let save_path = save_path.as_ref();
         let asset_root = asset_root.as_ref();
         GpuDurableSaveManifest::publish_snapshot(save_path, asset_root, &base)?;
@@ -218,6 +222,7 @@ impl GpuLiveBrainRuntime {
         };
         let durable_reference = durability.durable_reference()?;
         self.backend.note_durable_checkpoint(durable_reference)?;
+        self.appearances = appearances;
         self.canonical_save_id = Some(canonical_save_id);
         self.checkpoint_durability = Some(durability);
         Ok(())

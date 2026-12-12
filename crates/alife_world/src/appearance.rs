@@ -135,6 +135,25 @@ impl CreaturePartSources {
     }
 }
 
+/// Dimorphic appearance is fixed at conception. It does not constrain which
+/// organism can contribute either gamete in the existing breeding simulation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppearanceSex {
+    Female,
+    Male,
+}
+
+impl AppearanceSex {
+    fn at_conception(seed: u64) -> Self {
+        if gene(seed, 0x70A1_0008) & 1 == 0 {
+            Self::Female
+        } else {
+            Self::Male
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct CreatureAppearanceGenome {
     pub schema_version: u16,
@@ -149,6 +168,8 @@ pub struct CreatureAppearanceGenome {
     pub body_mass_trait: u8,
     pub mutation_count: u16,
     pub bipedal_caveman_furry: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    birth_sex: Option<AppearanceSex>,
 }
 
 #[derive(Deserialize)]
@@ -166,6 +187,8 @@ struct CreatureAppearanceGenomeWire {
     body_mass_trait: u8,
     mutation_count: u16,
     bipedal_caveman_furry: bool,
+    #[serde(default)]
+    birth_sex: Option<AppearanceSex>,
 }
 
 impl<'de> Deserialize<'de> for CreatureAppearanceGenome {
@@ -198,6 +221,7 @@ impl<'de> Deserialize<'de> for CreatureAppearanceGenome {
             body_mass_trait: wire.body_mass_trait,
             mutation_count: wire.mutation_count,
             bipedal_caveman_furry: wire.bipedal_caveman_furry,
+            birth_sex: wire.birth_sex,
         };
         appearance
             .validate()
@@ -226,13 +250,29 @@ impl Default for CreatureAppearanceGenome {
 }
 
 impl CreatureAppearanceGenome {
-    /// Project the authoritative organism genes into the existing visual buckets.
-    /// Saved cosmetic details remain intact; hue and body size have one owner.
+    pub fn sex(self) -> AppearanceSex {
+        // Old saves have no sex marker. Use their immutable cosmetic genes,
+        // preserving the original bytes when a legacy creature is saved again.
+        self.birth_sex.unwrap_or_else(|| {
+            AppearanceSex::at_conception(u64::from(u32::from_le_bytes([
+                self.ear_muzzle_trait,
+                self.tail_trait,
+                self.fur_pattern,
+                self.accessory_trait,
+            ])))
+        })
+    }
+
+    /// Apply once, at birth. The core body genes modulate the cosmetic genes
+    /// without erasing variation in a cohort with identical founder biology.
     pub fn with_body_phenotype(mut self, body: &alife_core::BodyPhenotype) -> Self {
-        self.palette_family = (body.appearance_hue * 15.0).round().clamp(0.0, 15.0) as u8;
-        self.body_mass_trait = (body.size_scale * 15.0).round().clamp(0.0, 15.0) as u8;
+        let project =
+            |gene: u8, body: f32| (f32::from(gene) * 0.8 + body.clamp(0., 1.) * 3.).round() as u8;
+        self.palette_family = project(self.palette_family, body.appearance_hue);
+        self.body_mass_trait = project(self.body_mass_trait, body.size_scale);
         self
     }
+
     pub fn founder_for_species(species_archetype: u8, seed: u64) -> Self {
         let species_archetype = species_archetype % CREATURE_APPEARANCE_SPECIES_COUNT;
         Self {
@@ -248,6 +288,7 @@ impl CreatureAppearanceGenome {
             body_mass_trait: gene(seed, 0x70A1_0007),
             mutation_count: 0,
             bipedal_caveman_furry: true,
+            birth_sex: Some(AppearanceSex::at_conception(seed)),
         }
     }
 
@@ -268,16 +309,14 @@ impl CreatureAppearanceGenome {
     }
 
     pub fn offspring_from_parents(parent_a: Self, parent_b: Self, mutation_seed: u64) -> Self {
-        let mut child = Self {
+        let blend = |a, b, salt| blend_gene(a, b, mutation_seed, salt);
+        Self {
             schema_version: CREATURE_APPEARANCE_SCHEMA_VERSION,
-            species_archetype: choose_gene(
-                parent_a.species_archetype,
-                parent_b.species_archetype,
-                mutation_seed,
-                0x0F1,
-                CREATURE_APPEARANCE_SPECIES_COUNT,
-                false,
-            ),
+            species_archetype: if gene(mutation_seed, 0x0F1) & 1 == 0 {
+                parent_a.species_archetype
+            } else {
+                parent_b.species_archetype
+            },
             part_sources: CreaturePartSources {
                 head: choose_family(
                     parent_a.part_sources.head,
@@ -310,74 +349,20 @@ impl CreatureAppearanceGenome {
                     0x1F5,
                 ),
             },
-            palette_family: choose_gene(
-                parent_a.palette_family,
-                parent_b.palette_family,
-                mutation_seed,
-                0x0F2,
-                CREATURE_APPEARANCE_GENE_BUCKETS,
-                true,
-            ),
-            fur_pattern: choose_gene(
-                parent_a.fur_pattern,
-                parent_b.fur_pattern,
-                mutation_seed,
-                0x0F3,
-                CREATURE_APPEARANCE_GENE_BUCKETS,
-                true,
-            ),
-            marking_density: choose_gene(
-                parent_a.marking_density,
-                parent_b.marking_density,
-                mutation_seed,
-                0x0F4,
-                CREATURE_APPEARANCE_GENE_BUCKETS,
-                true,
-            )
-            .clamp(2, 15),
-            accessory_trait: choose_gene(
-                parent_a.accessory_trait,
-                parent_b.accessory_trait,
-                mutation_seed,
-                0x0F5,
-                CREATURE_APPEARANCE_GENE_BUCKETS,
-                true,
-            ),
-            ear_muzzle_trait: choose_gene(
-                parent_a.ear_muzzle_trait,
-                parent_b.ear_muzzle_trait,
-                mutation_seed,
-                0x0F6,
-                CREATURE_APPEARANCE_GENE_BUCKETS,
-                true,
-            ),
-            tail_trait: choose_gene(
-                parent_a.tail_trait,
-                parent_b.tail_trait,
-                mutation_seed,
-                0x0F7,
-                CREATURE_APPEARANCE_GENE_BUCKETS,
-                true,
-            ),
-            body_mass_trait: choose_gene(
-                parent_a.body_mass_trait,
-                parent_b.body_mass_trait,
-                mutation_seed,
-                0x0F8,
-                CREATURE_APPEARANCE_GENE_BUCKETS,
-                true,
-            ),
+            palette_family: blend(parent_a.palette_family, parent_b.palette_family, 0x0F2),
+            fur_pattern: blend(parent_a.fur_pattern, parent_b.fur_pattern, 0x0F3),
+            marking_density: blend(parent_a.marking_density, parent_b.marking_density, 0x0F4),
+            accessory_trait: blend(parent_a.accessory_trait, parent_b.accessory_trait, 0x0F5),
+            ear_muzzle_trait: blend(parent_a.ear_muzzle_trait, parent_b.ear_muzzle_trait, 0x0F6),
+            tail_trait: blend(parent_a.tail_trait, parent_b.tail_trait, 0x0F7),
+            body_mass_trait: blend(parent_a.body_mass_trait, parent_b.body_mass_trait, 0x0F8),
             mutation_count: parent_a
                 .mutation_count
                 .max(parent_b.mutation_count)
                 .saturating_add(1),
             bipedal_caveman_furry: parent_a.bipedal_caveman_furry && parent_b.bipedal_caveman_furry,
-        };
-
-        let forced_delta =
-            1 + (gene(mutation_seed, 0x0F9) % (CREATURE_APPEARANCE_GENE_BUCKETS - 1));
-        child.fur_pattern = (child.fur_pattern + forced_delta) % CREATURE_APPEARANCE_GENE_BUCKETS;
-        child
+            birth_sex: Some(AppearanceSex::at_conception(mutation_seed)),
+        }
     }
 
     pub fn validate(self) -> Result<(), ScaffoldContractError> {
@@ -454,14 +439,20 @@ fn choose_family(
     }
 }
 
-fn choose_gene(parent_a: u8, parent_b: u8, seed: u64, salt: u64, buckets: u8, mutate: bool) -> u8 {
-    let mixed = mix_seed(seed, salt, u64::from(parent_a), u64::from(parent_b));
-    let inherited = if mixed & 1 == 0 { parent_a } else { parent_b } % buckets;
-    if mutate && (mixed >> 3) & 0x3 == 0 {
-        (inherited + 1 + ((mixed >> 11) as u8 % (buckets - 1))) % buckets
-    } else {
-        inherited
-    }
+/// Independent, bounded dominance per quantitative trait. Both parents
+/// contribute 30-70%. Quantization can choose either adjacent bucket. A
+/// rare one-step mutation cannot turn a light coat into a dark one.
+fn blend_gene(a: u8, b: u8, seed: u64, salt: u64) -> u8 {
+    let bits = mix_seed(seed, salt, u64::from(a), u64::from(b));
+    let weight = 3 + (bits % 5) as u16;
+    let rounding = ((bits >> 8) % 10) as u16;
+    let mean = (u16::from(a) * weight + u16::from(b) * (10 - weight) + rounding) / 10;
+    let mutation = match (bits >> 16) & 0xf {
+        0 => -1,
+        1 => 1,
+        _ => 0,
+    };
+    (mean as i16 + mutation).clamp(0, i16::from(CREATURE_APPEARANCE_GENE_BUCKETS - 1)) as u8
 }
 
 fn gene(seed: u64, salt: u64) -> u8 {
@@ -481,6 +472,51 @@ fn mix_seed(a: u64, b: u64, c: u64, d: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quantitative_traits_blend_both_parents_and_vary_among_siblings() {
+        let uniform = |value| CreatureAppearanceGenome {
+            palette_family: value,
+            fur_pattern: value,
+            marking_density: value,
+            accessory_trait: value,
+            ear_muzzle_trait: value,
+            tail_trait: value,
+            body_mass_trait: value,
+            ..CreatureAppearanceGenome::default()
+        };
+        let mut siblings = std::collections::BTreeSet::new();
+        for seed in 1..=128 {
+            let child =
+                CreatureAppearanceGenome::offspring_from_parents(uniform(0), uniform(15), seed);
+            let traits = [
+                child.palette_family,
+                child.fur_pattern,
+                child.marking_density,
+                child.accessory_trait,
+                child.ear_muzzle_trait,
+                child.tail_trait,
+                child.body_mass_trait,
+            ];
+            assert!(traits.iter().all(|value| (3..=12).contains(value)));
+            siblings.insert(traits);
+            let repeated =
+                CreatureAppearanceGenome::offspring_from_parents(uniform(0), uniform(15), seed);
+            assert_eq!(child, repeated);
+        }
+        assert!(siblings.len() > 100);
+    }
+
+    #[test]
+    fn legacy_appearance_preserves_its_bytes_and_has_a_stable_sex() {
+        let mut legacy = CreatureAppearanceGenome::founder_for_species(4, 512);
+        legacy.birth_sex = None;
+        let bytes = serde_json::to_vec(&legacy).unwrap();
+        assert!(!std::str::from_utf8(&bytes).unwrap().contains("birth_sex"));
+        let restored: CreatureAppearanceGenome = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(restored.sex(), legacy.sex());
+        assert_eq!(serde_json::to_vec(&restored).unwrap(), bytes);
+    }
 
     #[test]
     fn schema_v1_migration_remains_frozen_to_the_original_eight_families() {

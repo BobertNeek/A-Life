@@ -1795,6 +1795,7 @@ impl HeadlessWorld {
                     },
                 )?;
             }
+            let appearance = record.birth_appearance;
             *record = WorldOrganismRecord::new(
                 record.organism_id(),
                 record.world_entity_id(),
@@ -1804,6 +1805,7 @@ impl HeadlessWorld {
                 Tick(now - age),
             )
             .map_err(map_organism_registry_error)?;
+            record.birth_appearance = appearance;
         }
         state.tick = Tick(now);
         if let Some(life) = &mut state.island_life {
@@ -2776,6 +2778,13 @@ impl HeadlessWorld {
                 Err(error) => return Err(error),
             };
             if let Some((child_genome, child_phenotype)) = conception {
+                // Resolve the actual individuals at conception. Genome IDs can
+                // be shared by clones, and either parent may die before hatch.
+                let parent = |id| candidate.organism_registry.get(id)?.birth_appearance;
+                let appearance = parent(maternal_id).zip(parent(paternal_id)).map(|(a, b)| {
+                    crate::CreatureAppearanceGenome::offspring_from_parents(a, b, conception_seed)
+                        .with_body_phenotype(&child_phenotype.body)
+                });
                 if candidate.island_dressing_state().is_some() {
                     let mut provision = 0.;
                     for parent_id in [maternal_id, paternal_id] {
@@ -2797,6 +2806,7 @@ impl HeadlessWorld {
                         child_position,
                         habitat_id,
                         child_genome,
+                        appearance,
                         provision.min(1.0),
                     )?;
                 } else {
@@ -2821,6 +2831,7 @@ impl HeadlessWorld {
                         next_tick,
                     )
                     .map_err(map_organism_registry_error)?;
+                    child_record.birth_appearance = appearance;
                     // Investment transfers actual reserves from parents into the newborn.
                     // It does not instruct either brain to perform parental care.
                     let mut provision = 0.0;

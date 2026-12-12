@@ -344,6 +344,10 @@ pub struct WorldOrganismRecord {
     genome: std::sync::Arc<CreatureGenome>,
     #[serde(with = "arc_serde")]
     phenotype: std::sync::Arc<CreaturePhenotype>,
+    // Available to the world at conception, including while the child is an
+    // egg. Older records have only the portable creature summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) birth_appearance: Option<crate::CreatureAppearanceGenome>,
     #[serde(skip)]
     genetic_validation: GeneticValidationCache,
     biochemistry: BiochemistryState,
@@ -391,6 +395,27 @@ impl WorldOrganismRecord {
 
     pub fn phenotype(&self) -> &CreaturePhenotype {
         &self.phenotype
+    }
+
+    pub fn birth_appearance(&self) -> Option<crate::CreatureAppearanceGenome> {
+        self.birth_appearance
+    }
+
+    /// Capture both donors while a managed birth still has their exact identities.
+    pub fn with_parent_appearances(
+        mut self,
+        first: crate::CreatureAppearanceGenome,
+        second: crate::CreatureAppearanceGenome,
+    ) -> Self {
+        self.birth_appearance = Some(
+            crate::CreatureAppearanceGenome::offspring_from_parents(
+                first,
+                second,
+                self.genome.conception_seed,
+            )
+            .with_body_phenotype(&self.phenotype.body),
+        );
+        self
     }
 
     pub fn biochemistry(&self) -> &BiochemistryState {
@@ -510,6 +535,7 @@ impl WorldOrganismRecord {
             world_entity_id,
             genome: std::sync::Arc::new(genome),
             phenotype: std::sync::Arc::new(phenotype),
+            birth_appearance: None,
             genetic_validation: GeneticValidationCache {
                 genetics: OnceLock::new(),
                 biochemistry: OnceLock::from((biochemistry, biochemistry_digest)),
