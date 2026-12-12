@@ -14,6 +14,7 @@
 @group(#{MATERIAL_BIND_GROUP}) @binding(102) var ear_map: texture_2d<f32>;
 @group(#{MATERIAL_BIND_GROUP}) @binding(103) var ear_sampler: sampler;
 @group(#{MATERIAL_BIND_GROUP}) @binding(104) var<uniform> coat: vec4<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(105) var<uniform> families: array<vec4<f32>, 32>;
 
 fn square(x: f32) -> f32 {
     return x * x;
@@ -98,21 +99,28 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
         // catch light. Subpixel radial fibres average out in wider shots.
         let iris = in.uv_b;
         let radius = length(iris);
-        let lid = 1.0 - 0.61*smoothstep(0.09,0.83,iris.y+0.24*iris.x*iris.x);
-        let ring = smoothstep(0.52,0.67,radius) * (1.0-smoothstep(0.78,0.88,radius));
+        let lid = 1.0 - 0.68*smoothstep(-0.12,0.64,iris.y+0.32*iris.x*iris.x);
+        let ring = smoothstep(0.48,0.60,radius) * (1.0-smoothstep(0.74,0.89,radius));
         let angle = atan2(iris.y,iris.x+0.00001);
         let striae = sin(angle*39.0 + sin(17.0*angle) + 2.5*radius) * 0.19
             + 0.15*sin(angle*73.0 - 4.0*radius);
         let detail = 1.0-smoothstep(0.021,0.075,fwidth(radius));
-        let honey = vec3(0.34,0.114,0.025) * (1.0 + detail*striae);
-        let pigment = mix(surface.material.base_color.rgb,honey,ring * (0.46-iris.y*0.27));
-        surface.material.base_color = vec4(pigment*lid*(1.0-0.39*smoothstep(0.85,1.01,radius)),1.0);
-        let lens = iris + vr.xy * 0.085;
-        let spot = length(lens - vec2(-0.235,0.205));
-        let width = clamp(fwidth(spot)*0.52,0.024,0.24);
-        let edge = 1.0 - smoothstep(0.10-width,0.10+width,spot);
-        let pin = 1.0 - smoothstep(0.02,0.086+width,length(lens-vec2(0.19,-0.24)));
-        window_light = edge*0.87 + pin*0.18 + 0.16*window_light;
+        // Light gathered below the pupil gives the gaze a warm crescent.
+        // Leave the pupil and the narrow outer iris border dark.
+        let lower = smoothstep(-0.34,0.56,-iris.y);
+        let honey = mix(vec3(0.21,0.068,0.019),vec3(0.64,0.255,0.054),lower);
+        let pigment = mix(surface.material.base_color.rgb,honey*(1.0+detail*striae),ring*0.74);
+        let corner = smoothstep(0.83,1.07,radius);
+        surface.material.base_color = vec4(pigment*lid*(1.0-0.68*corner),1.0);
+        // A soft oval reflection with a small trailing glint. Limit its
+        // energy once the reflected patch becomes smaller than a pixel.
+        let lens = iris + vr.xy * 0.14;
+        let spot = length((lens - vec2(-0.32,0.295)) * vec2(0.87,1.16));
+        let width = max(fwidth(spot)*0.56,0.038);
+        let edge = 1.0 - smoothstep(0.127-width,0.127+width,spot);
+        let pin = 1.0 - smoothstep(0.01,0.065+min(width,0.14),length(lens-vec2(0.26,-0.25)));
+        let resolved = min(1.0,0.15/width);
+        window_light = (edge*0.76 + pin*0.095)*resolved*resolved + 0.22*window_light;
 #endif
         let fill = clamp(lights.ambient_color.rgb * view.exposure * 12.0, vec3(0.05), vec3(1.0));
         let reflected = fill * (vec3(0.036,0.078,0.123)*sky + vec3(1.87,1.8,1.67)*window_light);
@@ -142,17 +150,20 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
         let edge = 1.0-smoothstep(0.32,0.49,abs(tile.x-0.5));
         let grazing = 1.0-smoothstep(0.085,0.48,abs(dot(n,v)));
         opacity = card_alpha * end_fade * edge * grazing * mix(0.83,0.58,wet);
+#ifdef VERTEX_UVS_B
+        if in.uv_b.y > 1.5 {
+            // Raised locks are visible head-on. Taper them through the
+            // hairline and keep the fine fibres individually translucent.
+            let shaft = in.uv_b.y - 2.0;
+            let ends = smoothstep(0.0,0.21,shaft)*(1.0-smoothstep(0.75,1.0,shaft));
+            opacity = card_alpha * ends * edge * mix(0.91,0.65,wet);
+        } else if in.uv_b.x < -1.5 {
+            opacity *= 0.42;
+        }
+#endif
         if opacity < 0.018 { discard; }
     }
     let rim = pow(1.0 - clamp(dot(n, v), 0.0, 1.0), 3.0);
-    // Re-dye only the chromatic pelt, preserving the groom's fibre contrast
-    // and ivory muzzle. The same instance tag follows skin, cards and all LODs.
-    let warmth = f32((traits >> 8u) & 15u) / 15.0;
-    let shade = f32((traits >> 12u) & 15u) / 15.0;
-    let markings = f32((traits >> 16u) & 15u) / 15.0;
-    let bib_size = f32((traits >> 20u) & 15u) / 15.0;
-    let tail = f32((traits >> 24u) & 15u) / 15.0;
-    let male = f32((traits >> 28u) & 1u);
     let pigment = surface.material.base_color.rgb;
     var value = dot(pigment,vec3(0.2126,0.7152,0.0722));
 #ifdef VERTEX_COLORS
@@ -163,29 +174,14 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
         value = mix(root * 0.89, value, 0.27);
     }
 #endif
-    let chestnut = mix(vec3(0.23,0.097,0.042),vec3(0.67,0.193,0.038),warmth);
-    let ash = mix(vec3(0.093,0.099,0.108),vec3(0.39,0.24,0.135),warmth);
-    let guard = mix(ash,chestnut,smoothstep(0.08,0.89,warmth));
-    let tawny = mix(guard,vec3(0.85,0.55,0.26),0.46*shade*shade);
-    let cream = vec3(0.98,0.85,0.64);
-    let white = smoothstep(0.22,0.49,value);
-    let strand = clamp(value*10.2,0.08,1.75);
-    var dye_base = mix(tawny * strand * (0.63+shade*0.54),cream*value*1.24,white);
-    let mask = 1.0-smoothstep(0.017,0.089,value);
-    dye_base *= 1.0 - mask*(0.26 + 0.36*markings + 0.08*male);
+    var zones = vec2(0.0);
 #ifdef VERTEX_UVS_B
-    let bib = smoothstep(0.78-0.49*bib_size,0.96-0.38*bib_size,in.uv_b.y);
-    dye_base = mix(dye_base,cream*(0.44+0.29*strand),bib*0.87);
-    let brow_ruff = smoothstep(0.18,0.76,-in.uv_b.x + 0.14*markings);
-    dye_base = mix(dye_base,cream*(0.29+0.35*strand),brow_ruff*0.94);
-    let eye_mask = smoothstep(0.14,0.88,-in.uv_b.y);
-    dye_base = mix(dye_base, vec3(0.037,0.018,0.012)*strand,eye_mask*(0.62+markings*0.35));
-    let u = in.uv_b.x;
-    let band = smoothstep(-0.23,0.27,sin(u*28.0-1.3+tail*2.6));
-    let striped = mix(tawny*0.38, mix(tawny,cream,0.46), band) * strand;
-    dye_base = mix(dye_base,striped,smoothstep(0.04,0.22,u)*(0.32+markings*0.6));
-    dye_base = mix(dye_base,cream*(strand*0.43+0.27),smoothstep(0.81,0.95,u)*0.89);
+    zones = in.uv_b;
 #endif
+    var dye_base = coat_pigment(traits, value, zones);
+    if zones.y > 1.5 {
+        dye_base *= 0.76 + card_alpha*0.22 + 0.13*sin(71.0*in.uv.x);
+    }
     let hero_coat = coat.x > 0.5 && !guard_hair;
     let camera_offset = view.world_position - in.world_position.xyz;
     let detail = select(0.0, 1.0 - smoothstep(144.0, 324.0, dot(camera_offset, camera_offset)), hero_coat);
@@ -223,8 +219,12 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
     let sky_side = smoothstep(-0.62, 0.83, dot(surface.N, vec3(-0.41,0.86,0.30)));
     let hemisphere = mix(vec3(0.66,0.56,0.49), vec3(1.12,1.17,1.24), sky_side);
     let indirect = lights.ambient_color.rgb * view.exposure;
+    // Light scattered through adjacent strands wraps under the forelock
+    // and chin. Bound it by the incoming sky and preserve contact shadows.
     let bounce = min(lit.rgb, indirect * dye * 1.4);
-    lit = vec4(lit.rgb + bounce * (hemisphere - 1.0) * coverage, lit.a);
+    let scatter = mix(vec3(0.54,0.39,0.26),vec3(0.34,0.31,0.27),sky_side);
+    let wrap = scatter * (1.0 - 0.81*damp);
+    lit = vec4(lit.rgb + bounce * (hemisphere - 1.0 + wrap) * coverage, lit.a);
     var diffuse_rim = mix(dye, vec3(0.7, 0.6, 0.48), 0.30)
         * lights.ambient_color.rgb * view.exposure * rim * 0.13 * (1.0 - wet * 0.8);
 
@@ -249,6 +249,55 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
     var out: FragmentOutput;
     out.color = main_pass_post_lighting_processing(surface, lit);
     return out;
+}
+
+// The same tag and rest-space coordinates travel with the skin and cards at
+// all distances. Keep the original albedo's fine fibres and ivory muzzle.
+fn coat_pigment(traits: u32, value: f32, zones: vec2<f32>) -> vec3<f32> {
+    let family = 2u * ((traits >> 8u) & 15u);
+    let primary = families[family].rgb;
+    let highlight = families[family + 1u].rgb;
+    let shade = f32((traits >> 12u) & 15u) / 15.0;
+    let markings = f32((traits >> 16u) & 15u) / 15.0;
+    let bib_size = f32((traits >> 20u) & 15u) / 15.0;
+    let tail = f32((traits >> 24u) & 15u) / 15.0;
+    let male = f32((traits >> 28u) & 1u);
+    let crest = f32(traits >> 29u) / 7.0;
+    let cream = mix(vec3(1.0,0.89,0.74),highlight,0.16);
+    let strand = clamp(value * 9.0,0.08,1.62);
+    let guard = mix(primary,highlight,0.34*shade*shade);
+    let pelt = guard * (0.48 + 0.64*shade);
+
+    // Separate locks have x in [-3,-2], from the tip to the scalp. Some
+    // siblings keep dark roots throughout, others have pale sunlit ends.
+    if zones.x < -1.5 {
+        let ends = smoothstep(0.0,1.0,-zones.x-2.0);
+        let root = pelt * (0.48 + 0.41*crest - 0.14*male);
+        let tip = mix(highlight,cream,0.46*crest*crest);
+        return mix(root,tip,(0.14 + 0.86*crest)*ends) * (0.64 + 0.36*strand);
+    }
+
+    let white = smoothstep(0.22,0.49,value);
+    var dye = mix(pelt * strand,cream*value*1.24,white);
+    let mask = 1.0-smoothstep(0.017,0.089,value);
+    dye *= 1.0 - mask*(0.26 + 0.36*markings + 0.08*male);
+    if zones.x > 0.0 {
+        // One uninterrupted sweep from the rump to the tip. The tail gene
+        // varies both the length of the fade and the amount of pale down.
+        let end = mix(highlight,cream,0.72*tail*tail);
+        let fade = smoothstep(0.36-0.32*tail,1.0,zones.x);
+        return mix(dye,end*(0.57+0.43*strand),fade*(0.58+0.42*tail));
+    }
+
+    let bib = smoothstep(0.78-0.49*bib_size,0.96-0.38*bib_size,zones.y);
+    dye = mix(dye,cream*(0.44+0.29*strand),bib*0.87);
+    let brow_ruff = smoothstep(0.12,0.68,-zones.x + 0.085*markings);
+    let cheek = mix(highlight,cream,0.36+0.64*brow_ruff);
+    dye = mix(dye,cheek*(0.44+0.24*strand),brow_ruff*0.96);
+    // Keep the tapered tear stripe and let ivory tufts cross the socket.
+    let eye_mask = smoothstep(0.22,0.89,-zones.y) * (1.0 - 0.78*brow_ruff);
+    let ink = vec3(0.018,0.011,0.009) + primary*0.074;
+    return mix(dye,ink*strand,eye_mask*(0.53+markings*0.38));
 }
 
 fn detailed_scatter(

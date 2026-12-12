@@ -15,6 +15,12 @@ mod spring_fur;
 pub(super) fn install_fur(app: &mut App) {
     fur::install(app);
     spring_fur::install(app);
+    app.add_systems(
+        PostUpdate,
+        relax_eyelids
+            .after(bevy::app::AnimationSystems)
+            .before(bevy::mesh::InheritWeightSystems),
+    );
     app.init_resource::<SharedHearthlingAssets>();
     let world = app.world_mut();
     let roughness = world
@@ -537,6 +543,7 @@ enum StageBone {
     Head,
     Ear,
     Spine,
+    Mantle,
     Other,
 }
 
@@ -676,6 +683,37 @@ fn head_rotation(sampled: Quat, world_head_yaw: f32) -> Quat {
     (sampled * twist.inverse()) * Quat::from_rotation_y(-world_head_yaw)
 }
 
+#[derive(Component)]
+struct HearthlingEyelids(Entity);
+
+fn resting_lid_weight(
+    sampled: f32,
+    animation: CreatureAnimationState,
+    expression: CreatureExpressionState,
+) -> f32 {
+    use CreatureAnimationState::{Idle, Moving, Resting};
+    match (animation, expression) {
+        (Idle | Moving | Resting, CreatureExpressionState::Tired) => sampled.max(0.20),
+        (Idle | Moving | Resting, CreatureExpressionState::Neutral) => sampled.max(0.11),
+        _ => sampled,
+    }
+}
+
+fn relax_eyelids(
+    roots: Query<&Fvr04ProductionCreatureVisualMarker>,
+    mut lids: Query<(&HearthlingEyelids, &mut bevy::mesh::morph::MorphWeights)>,
+) {
+    // The hero and elder clips sample Blink.L and Blink.R independently.
+    // Apply a floor before Bevy copies those weights to the mesh primitives.
+    for (lids, mut weights) in &mut lids {
+        if let Ok(marker) = roots.get(lids.0) {
+            for weight in weights.weights_mut() {
+                *weight = resting_lid_weight(*weight, marker.animation, marker.expression);
+            }
+        }
+    }
+}
+
 pub(super) fn apply_head_direction(
     roots: Query<(&Fvr04ProductionCreatureVisualMarker, &HearthlingVisual)>,
     mut bones: Query<(&mut Transform, &HearthlingPoseBone)>,
@@ -728,6 +766,41 @@ pub(super) fn apply_head_direction(
     }
 }
 
+// The bind axes of both crown controls follow the skull: X crosses the
+// face, Y points out of the forehead, -Z points up. Each inherits the
+// head animation. Only its local proportions and parting are new.
+fn forelock(a: CreatureAppearanceGenome, side: f32) -> (Vec3, Quat) {
+    let sweep = if a.part_sources.head.0 & 1 == 0 {
+        1.0
+    } else {
+        -1.0
+    };
+    let leading = side == sweep;
+    let length = f32::from(a.accessory_trait & 3) * 0.055;
+    let (width, depth, height, roll, pitch) = match a.accessory_trait >> 2 {
+        // Close crop, swept fringe, divided crest, high asymmetric quiff.
+        0 => (0.78, 0.92, 0.46, 0.05 * sweep, 0.06),
+        1 if leading => (1.11, 1.15, 0.90, -0.34 * sweep, 0.24),
+        1 => (0.76, 1.02, 0.60, -0.23 * sweep, 0.12),
+        2 => (0.83, 1.02, 1.04, -0.16 * side, -0.18),
+        _ if leading => (0.88, 1.08, 1.29, 0.34 * sweep, -0.15),
+        _ => (0.83, 0.94, 0.81, 0.22 * sweep, -0.12),
+    };
+    (
+        Vec3::new(width, depth, height + length),
+        Quat::from_rotation_y(roll) * Quat::from_rotation_x(pitch),
+    )
+}
+
+fn neck_fur(male: bool, stage: &str) -> Vec3 {
+    if male && stage == "Adult" {
+        Vec3::new(1.14, 1.09, 1.09)
+    } else {
+        // Draw the long beard up under the jaw and tuck the sides in.
+        Vec3::new(0.73, 0.69, 0.38)
+    }
+}
+
 pub(super) fn apply_inherited_proportions(
     mut bones: Query<(&mut Transform, &InheritedBoneScale)>,
     roots: Query<&HearthlingVisual>,
@@ -735,6 +808,18 @@ pub(super) fn apply_inherited_proportions(
     // All three authored clips sample scale on these bones, including at speed zero.
     // Apply the inherited multiplier after animation has restored the sampled scale.
     for (mut transform, scale) in &mut bones {
+        if matches!(scale.stage_bone, StageBone::Mantle) {
+            // These new controls have no scale keys. Set an absolute value
+            // so a paused pose and a birthday both work without reloading.
+            if let Ok(visual) = roots.get(scale.root) {
+                let male = visual.appearance.sex() == alife_world::AppearanceSex::Male;
+                let target = neck_fur(male, visual.stage);
+                if transform.scale != target {
+                    transform.scale = target;
+                }
+            }
+            continue;
+        }
         let profile = roots
             .get(scale.root)
             .ok()
@@ -744,7 +829,7 @@ pub(super) fn apply_inherited_proportions(
                 StageBone::Head => profile.head,
                 StageBone::Ear => profile.ears,
                 StageBone::Spine => profile.spine.unwrap_or([1.; 3]),
-                StageBone::Other => [1.; 3],
+                StageBone::Other | StageBone::Mantle => [1.; 3],
             })
         });
         transform.scale *= scale.inherited * stage;
@@ -851,7 +936,7 @@ fn ready(
         corneas: mesh_for_material(details::CORNEA),
     };
     let appearance = visual.appearance;
-    let inherited_hands = hand_scale(appearance);
+    let inherited_hands = hand_scale(appearance) * Vec3::new(1.02, 1.06, 1.08);
     let ear = gene(appearance.ear_muzzle_trait);
     let tail = gene(appearance.tail_trait);
     let mass = gene(appearance.body_mass_trait);
@@ -861,6 +946,21 @@ fn ready(
     let mut fur_count = 0;
     for entity in children.iter_descendants(event.entity) {
         if let Ok(name) = names.get(entity) {
+            if matches!(name.as_str(), "Locks.L" | "Locks.R") {
+                let side = if name.as_str() == "Locks.L" { 1. } else { -1. };
+                if let Ok(bind) = transforms.get(entity) {
+                    let (scale, rotation) = forelock(appearance, side);
+                    commands.entity(entity).insert(Transform {
+                        scale,
+                        rotation,
+                        ..*bind
+                    });
+                }
+                continue;
+            }
+            if name.as_str() == "Norn Panda | Eyelids" {
+                commands.entity(entity).insert(HearthlingEyelids(root));
+            }
             let part = match name.as_str() {
                 "Head" => Some(ExpressionBone::Head),
                 "Ear.L" => Some(ExpressionBone::Ear(1.0)),
@@ -881,16 +981,19 @@ fn ready(
                     0.80 + 0.43 * ear,
                 )),
                 "Head" => Some(Vec3::new(
-                    0.94 + 0.09 * mass + 0.029 * sex,
-                    1.01 - 0.034 * ear,
-                    1.00 + 0.04 * ear,
+                    0.962 + 0.09 * mass - 0.009 * sex,
+                    1.036 - 0.034 * ear,
+                    0.903 + 0.04 * ear,
                 )),
                 "Tail.01" => Some(Vec3::new(
                     0.86 + 0.30 * tail,
                     0.86 + 0.30 * tail,
                     0.86 + 0.32 * tail,
                 )),
-                "Spine" => Some(Vec3::new(0.97 + 0.054 * mass, 1.0, 1.0)),
+                "Mantle" => Some(Vec3::ONE),
+                // Lift the shoulders and narrow the torso. Compensate the
+                // inherited stretch above the neck to keep faces round.
+                "Spine" => Some(Vec3::new(0.936 + 0.054 * mass + 0.039 * sex, 0.966, 1.094)),
                 "Palm.L" | "Palm.R" if inherited_hands != Vec3::ONE => Some(inherited_hands),
                 _ => None,
             };
@@ -899,6 +1002,7 @@ fn ready(
                     "Head" => StageBone::Head,
                     "Ear.L" | "Ear.R" => StageBone::Ear,
                     "Spine" => StageBone::Spine,
+                    "Mantle" => StageBone::Mantle,
                     _ => StageBone::Other,
                 };
                 commands.entity(entity).insert(InheritedBoneScale {
@@ -1263,6 +1367,35 @@ pub(super) fn animate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mane_grows_only_on_adult_males() {
+        for stage in stage_art().stages.keys() {
+            for male in [false, true] {
+                let fur = neck_fur(male, stage);
+                assert!(fur.is_finite() && fur.min_element() > 0.);
+                assert_eq!(fur.z >= 1., male && stage == "Adult");
+            }
+        }
+    }
+
+    #[test]
+    fn relaxed_lids_preserve_blinks_sleep_and_alert_gaze() {
+        use CreatureAnimationState::{Curious, Idle, Sleeping};
+        use CreatureExpressionState::{Afraid, Neutral, Tired};
+        let rest = resting_lid_weight(0., Idle, Neutral);
+        let tired = resting_lid_weight(0., Idle, Tired);
+        assert!(0. < rest && rest < tired && tired < 0.3);
+        assert_eq!(resting_lid_weight(rest, Idle, Neutral), rest);
+        for sampled in [0., 0.06, 0.5, 1.] {
+            assert_eq!(resting_lid_weight(sampled, Sleeping, Tired), sampled);
+            assert_eq!(resting_lid_weight(sampled, Curious, Neutral), sampled);
+            assert_eq!(resting_lid_weight(sampled, Idle, Afraid), sampled);
+            if sampled >= tired {
+                assert_eq!(resting_lid_weight(sampled, Idle, Tired), sampled);
+            }
+        }
+    }
 
     #[test]
     fn shipping_clips_resample_hand_and_other_inherited_bone_scales() {

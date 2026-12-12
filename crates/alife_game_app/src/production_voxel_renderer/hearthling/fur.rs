@@ -11,6 +11,28 @@ use bevy::{
 
 pub(super) type Coat = ExtendedMaterial<StandardMaterial, HearthlingFurExtension>;
 
+// Pelt and guard-hair highlight pairs in sRGB. Keep the two colours close
+// enough in hue to blend through the locks and the length of the tail.
+// Convert once per shared material, never per animal or frame.
+const COAT_FAMILIES: [[[u8; 3]; 2]; 16] = [
+    [[183, 48, 38], [255, 149, 72]],   // Rowan
+    [[34, 137, 156], [116, 233, 204]], // Lagoon
+    [[89, 74, 157], [191, 176, 255]],  // Iris
+    [[169, 57, 113], [255, 146, 145]], // Wild rose
+    [[214, 85, 28], [255, 190, 82]],   // Fox
+    [[51, 128, 90], [177, 214, 115]],  // Fern
+    [[26, 115, 115], [121, 222, 173]], // Jade
+    [[125, 70, 155], [248, 153, 208]], // Orchid
+    [[191, 60, 76], [255, 167, 122]],  // Coral
+    [[55, 88, 166], [97, 209, 237]],   // Kingfisher
+    [[190, 106, 44], [254, 205, 129]], // Honey
+    [[211, 146, 41], [255, 221, 138]], // Amber
+    [[153, 65, 35], [247, 139, 67]],   // Copper
+    [[67, 122, 178], [164, 221, 255]], // Glacier
+    [[138, 43, 85], [251, 120, 147]],  // Mulberry
+    [[112, 140, 60], [246, 218, 98]],  // Meadow
+];
+
 #[derive(Asset, TypePath, AsBindGroup, Clone)]
 pub(super) struct HearthlingFurExtension {
     #[texture(100)]
@@ -22,6 +44,8 @@ pub(super) struct HearthlingFurExtension {
     #[uniform(104)]
     // x: hero detail, y: translucent guard hair, z: clear cornea
     coat: Vec4,
+    #[uniform(105)]
+    families: [Vec4; 32],
 }
 
 impl MaterialExtension for HearthlingFurExtension {
@@ -180,6 +204,11 @@ impl CoatAssets {
             extension: HearthlingFurExtension {
                 flow: self.flow.clone(),
                 ear_thinness: self.ear_thinness.clone(),
+                families: std::array::from_fn(|i| {
+                    let [r, g, b] = COAT_FAMILIES[i / 2][i % 2];
+                    let c = Color::srgb_u8(r, g, b).to_linear();
+                    Vec4::new(c.red, c.green, c.blue, 1.)
+                }),
                 coat: Vec4::new(
                     f32::from(hero),
                     f32::from(guard_hairs),
@@ -219,6 +248,9 @@ impl CoatWetness {
         if matches!(appearance.sex(), alife_world::AppearanceSex::Male) {
             pigments |= 1 << 28;
         }
+        // The remaining three bits control how much pale guard hair grows
+        // through the crest, independently of the base colour and tail.
+        pigments |= u32::from(appearance.ear_muzzle_trait.min(15) >> 1) << 29;
         Self {
             pigments,
             ..default()
