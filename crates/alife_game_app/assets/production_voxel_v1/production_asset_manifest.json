@@ -1478,13 +1478,13 @@
     {
       "asset_id": "approved-sanctuary-hearth-pavilion",
       "author": "A-Life sanctuary art",
-      "digest": "fnv1a64:247c7003a71653a2",
+      "digest": "fnv1a64:0e2a0cbd6bad6f6d",
       "external": false,
       "final_art": false,
       "generated": true,
       "generator": {
         "config_path": "scripts/build_sanctuary_pack.py",
-        "date": "2026-12-08",
+        "date": "2026-12-12",
         "seed": "hearth_pavilion",
         "tool": "authored sanctuary mesh and painted botanical atlas"
       },
@@ -1493,20 +1493,20 @@
       "local_path": "crates/alife_game_app/assets/landscape/island-v2/sanctuary/hearth_pavilion.glb",
       "placeholder": false,
       "replacement_policy": "regenerate-from-authored-sanctuary-source",
-      "size_bytes": 553020,
+      "size_bytes": 697388,
       "source": "generated:sanctuary-mesh-and-imagegen-textures",
       "usage_category": "environment-dressing"
     },
     {
       "asset_id": "approved-sanctuary-wooden-bridge",
       "author": "A-Life sanctuary art",
-      "digest": "fnv1a64:e0ab74242110c2ad",
+      "digest": "fnv1a64:323720e5004a53b3",
       "external": false,
       "final_art": false,
       "generated": true,
       "generator": {
         "config_path": "scripts/build_sanctuary_pack.py",
-        "date": "2026-12-08",
+        "date": "2026-12-12",
         "seed": "wooden_bridge",
         "tool": "authored sanctuary mesh and painted botanical atlas"
       },
@@ -1703,7 +1703,7 @@
       "generated": true,
       "generator": {
         "config_path": "scripts/build_island_props.py",
-        "date": "2026-12-08",
+        "date": "2026-12-12",
         "seed": "lantern_pear",
         "tool": "authored botanical and handcraft meshes"
       },
@@ -1714,8 +1714,8 @@
       "replacement_policy": "regenerate-from-authored-island-source",
       "source": "generated:island-v2-handcraft",
       "usage_category": "environment-dressing",
-      "digest": "fnv1a64:8227270dca557784",
-      "size_bytes": 20380
+      "digest": "fnv1a64:acfaa6b63378c15c",
+      "size_bytes": 21412
     },
     {
       "asset_id": "approved-island-sunberry-cluster",
@@ -1725,7 +1725,7 @@
       "generated": true,
       "generator": {
         "config_path": "scripts/build_island_props.py",
-        "date": "2026-12-08",
+        "date": "2026-12-12",
         "seed": "sunberry_cluster",
         "tool": "authored botanical and handcraft meshes"
       },
@@ -1736,8 +1736,8 @@
       "replacement_policy": "regenerate-from-authored-island-source",
       "source": "generated:island-v2-handcraft",
       "usage_category": "environment-dressing",
-      "digest": "fnv1a64:d300fbdacb860885",
-      "size_bytes": 34544
+      "digest": "fnv1a64:f1403b8da8dc8d56",
+      "size_bytes": 49544
     },
     {
       "asset_id": "approved-island-sun-fig",
@@ -1747,7 +1747,7 @@
       "generated": true,
       "generator": {
         "config_path": "scripts/build_island_props.py",
-        "date": "2026-12-08",
+        "date": "2026-12-12",
         "seed": "sun_fig",
         "tool": "authored botanical and handcraft meshes"
       },
@@ -1758,8 +1758,8 @@
       "replacement_policy": "regenerate-from-authored-island-source",
       "source": "generated:island-v2-handcraft",
       "usage_category": "environment-dressing",
-      "digest": "fnv1a64:3ea9f8db1fad1b02",
-      "size_bytes": 19560
+      "digest": "fnv1a64:156147827a2b92c4",
+      "size_bytes": 20644
     },
     {
       "asset_id": "approved-island-golden-peach",
@@ -1769,7 +1769,7 @@
       "generated": true,
       "generator": {
         "config_path": "scripts/build_island_props.py",
-        "date": "2026-12-08",
+        "date": "2026-12-12",
         "seed": "golden_peach",
         "tool": "authored botanical and handcraft meshes"
       },
@@ -1780,8 +1780,8 @@
       "replacement_policy": "regenerate-from-authored-island-source",
       "source": "generated:island-v2-handcraft",
       "usage_category": "environment-dressing",
-      "digest": "fnv1a64:2c91653baf16c4f8",
-      "size_bytes": 22888
+      "digest": "fnv1a64:42c941483d5f8170",
+      "size_bytes": 23972
     },
     {
       "asset_id": "approved-island-honey-melon",
@@ -2055,7 +2055,7 @@
       "generated": true,
       "generator": {
         "config_path": "scripts/build_island_props.py",
-        "date": "2026-12-08",
+        "date": "2026-12-12",
         "seed": "garden_bed_wood",
         "tool": "authored botanical and handcraft meshes"
       },
@@ -2066,8 +2066,8 @@
       "replacement_policy": "regenerate-from-authored-island-source",
       "source": "generated:island-v2-handcraft",
       "usage_category": "environment-dressing",
-      "digest": "fnv1a64:767cc1f7c60d8f4e",
-      "size_bytes": 36496
+      "digest": "fnv1a64:098a5c08c554de38",
+      "size_bytes": 81460
     },
     {
       "asset_id": "approved-island-crop-seed",
@@ -2099,7 +2099,7 @@
       "generated": true,
       "generator": {
         "config_path": "scripts/build_island_props.py",
-        "date": "2026-12-08",
+        "date": "2026-12-12",
         "seed": "crop_sprout",
         "tool": "authored botanical and handcraft meshes"
       },
@@ -2110,8 +2110,8 @@
       "replacement_policy": "regenerate-from-authored-island-source",
       "source": "generated:island-v2-handcraft",
       "usage_category": "environment-dressing",
-      "digest": "fnv1a64:29b7310695e4e79f",
-      "size_bytes": 8184
+      "digest": "fnv1a64:7211bff2abfc0e83",
+      "size_bytes": 16832
     },
     {
       "asset_id": "approved-island-crop-bloom",
@@ -2121,7 +2121,7 @@
       "generated": true,
       "generator": {
         "config_path": "scripts/build_island_props.py",
-        "date": "2026-12-08",
+        "date": "2026-12-12",
         "seed": "crop_bloom",
         "tool": "authored botanical and handcraft meshes"
       },
@@ -2132,8 +2132,8 @@
       "replacement_policy": "regenerate-from-authored-island-source",
       "source": "generated:island-v2-handcraft",
       "usage_category": "environment-dressing",
-      "digest": "fnv1a64:53ed787ab0718a2b",
-      "size_bytes": 42160
+      "digest": "fnv1a64:a5e79fcf6a93e587",
+      "size_bytes": 63768
     },
     {
       "asset_id": "approved-island-crop-ripe",
@@ -2143,7 +2143,7 @@
       "generated": true,
       "generator": {
         "config_path": "scripts/build_island_props.py",
-        "date": "2026-12-08",
+        "date": "2026-12-12",
         "seed": "crop_ripe",
         "tool": "authored botanical and handcraft meshes"
       },
@@ -2154,8 +2154,8 @@
       "replacement_policy": "regenerate-from-authored-island-source",
       "source": "generated:island-v2-handcraft",
       "usage_category": "environment-dressing",
-      "digest": "fnv1a64:84f22c704e8f163e",
-      "size_bytes": 64552
+      "digest": "fnv1a64:3f959acd1e52a48f",
+      "size_bytes": 86160
     },
     {
       "asset_id": "approved-island-sunberry-bush",
@@ -2165,7 +2165,7 @@
       "generated": true,
       "generator": {
         "config_path": "scripts/build_island_props.py",
-        "date": "2026-12-08",
+        "date": "2026-12-12",
         "seed": "sunberry_bush",
         "tool": "authored botanical and handcraft meshes"
       },
@@ -2176,8 +2176,8 @@
       "replacement_policy": "regenerate-from-authored-island-source",
       "source": "generated:island-v2-handcraft",
       "usage_category": "environment-dressing",
-      "digest": "fnv1a64:f09384ce92f1d3dd",
-      "size_bytes": 239272
+      "digest": "fnv1a64:30b30adf494dd772",
+      "size_bytes": 440264
     },
     {
       "asset_id": "approved-island-sweet-root-tuft",
@@ -2209,7 +2209,7 @@
       "generated": true,
       "generator": {
         "config_path": "scripts/build_island_props.py",
-        "date": "2026-12-08",
+        "date": "2026-12-12",
         "seed": "honey_melon_vine",
         "tool": "authored botanical and handcraft meshes"
       },
@@ -2220,8 +2220,8 @@
       "replacement_policy": "regenerate-from-authored-island-source",
       "source": "generated:island-v2-handcraft",
       "usage_category": "environment-dressing",
-      "digest": "fnv1a64:db84a8334a193528",
-      "size_bytes": 152132
+      "digest": "fnv1a64:175a4b963e1f8bc8",
+      "size_bytes": 173748
     },
     {
       "asset_id": "approved-island-meadow-seed-grass",

@@ -6,6 +6,7 @@
     pbr_functions::{alpha_discard, apply_pbr_lighting, main_pass_post_lighting_processing},
     view_transformations::position_world_to_clip,
 }
+#import alife::island_sky_light::sky_noise
 
 struct WindUniform {
     bounds: vec4<f32>,
@@ -33,6 +34,17 @@ fn vertex(in: Vertex) -> VertexOutput {
         out.position = vec4(0.0, 0.0, -1.0, 1.0);
         return out;
     }
+#ifdef VERTEX_COLORS
+    if distant {
+        // UV0 is the root position on the shared forest mesh. Keep trunk
+        // vertices fixed and vary the height and lateral spread of each tier.
+        let radial = position.xz - in.uv;
+        let crown = smoothstep(0.4, 1.5, length(radial));
+        let phase = dot(in.uv, vec2(0.331,0.923)) + position.y;
+        let cluster = sin(dot(radial,vec2(1.72,2.06)) + phase);
+        position += vec4(radial.x * 0.13, 0.87, radial.y * 0.13, 0.0) * cluster * crown;
+    }
+#endif
 #endif
     let instanced_grass = wind.settings.x > 1.5;
     let grass = wind.settings.x > 0.5;
@@ -50,8 +62,8 @@ fn vertex(in: Vertex) -> VertexOutput {
         let growth = smoothstep(-0.009, 0.048, soil.g - soil.r * 0.86);
         openness = bed.a;
         let tuft = sin(dot(position.xz, vec2(1.68, 0.74))) * sin(dot(position.xz, vec2(-0.54, 2.34)));
-        height = fade * smoothstep(0.22, 0.76, bed.b) * growth
-            * smoothstep(0.06, 0.64, openness) * (0.90 + 0.35 * tuft);
+        height = fade * smoothstep(0.65, 0.98, bed.b) * growth
+            * smoothstep(0.06, 0.64, openness) * (1.02 + 0.46 * tuft);
         position.y = bed_y - 0.037 + in.position.y * height;
 #ifdef VERTEX_COLORS
         anchor = in.color.a * height;
@@ -85,9 +97,14 @@ fn vertex(in: Vertex) -> VertexOutput {
         let top = in.color.rgb;
         let flower = smoothstep(0.45, 0.79, max(top.r, top.b));
         // Dark folded roots, sunlit tips. Keep the petal dyes independent of the soil.
-        let blade = mix(soil * vec3(0.19,0.29,0.24), top * vec3(0.59,0.73,0.65), 0.18 + 0.74 * in.color.a)
-            * mix(0.39, 1.02, in.color.a) * mix(0.58, 1.0, openness);
-        out.color = vec4(mix(blade, top, flower), 1.0);
+        let dry = smoothstep(0.03,0.87,sin(dot(position.xz,vec2(0.18,0.24)) + soil.r*8.0)
+            * sin(dot(position.xz,vec2(-0.33,0.13)) + soil.g*7.0));
+        let tip = top * mix(vec3(0.41,0.60,0.64),vec3(1.38,0.72,0.47),dry);
+        let blade = mix(soil * vec3(0.14,0.22,0.22), tip, 0.18 + 0.78 * in.color.a)
+            * mix(0.24, 1.04, in.color.a) * mix(0.58, 1.0, openness);
+        // A zero height still leaves the triangle's horizontal footprint.
+        // Carry growth to the fragment stage to cull those star-shaped slivers.
+        out.color = vec4(mix(blade, top, flower), min(1.0, height * 4.0));
     }
 #endif
 #ifdef VERTEX_OUTPUT_INSTANCE_INDEX
@@ -101,9 +118,41 @@ fn vertex(in: Vertex) -> VertexOutput {
 
 @fragment
 fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> FragmentOutput {
+#ifdef VERTEX_COLORS
+    if wind.settings.x > 1.5 && in.color.a < 0.46 {
+        discard;
+    }
+#endif
     var surface = pbr_input_from_standard_material(in, is_front || wind.settings.x > 0.5);
     surface.material.base_color = alpha_discard(surface.material, surface.material.base_color);
+#ifdef VERTEX_UVS_A
+    if wind.settings.x < -0.5 {
+        // Break up the broad facets at the scale of boughs, filtering out
+        // gaps before a cluster becomes smaller than a screen pixel.
+        let pos = in.world_position.xyz;
+        let bough = pos.xz * 0.79 + pos.y * vec2(0.61,-0.73);
+        let area = max(length(dpdx(bough)),length(dpdy(bough)));
+        let visibility = 1.0 - smoothstep(0.27,1.2,area);
+        let cluster = 0.71 * sky_noise(bough) + 0.29 * sky_noise(bough * 2.26);
+        let leaf = smoothstep(0.29,0.74,cluster);
+        let edge = 1.0 - abs(dot(surface.N,surface.V));
+        let crown = smoothstep(0.38,1.15,length(pos.xz - in.uv));
+        if cluster < (0.105 + edge * 0.32) * visibility * crown {
+            discard;
+        }
+        let tint = mix(vec3(0.36,0.49,0.50),vec3(1.57,1.38,0.90),leaf);
+        surface.material.base_color = vec4(surface.material.base_color.rgb *
+            mix(vec3(1.0),tint,visibility * crown),1.0);
+    }
+#endif
     let leaves = wind.settings.x > -0.5 && wind.settings.x < 0.5;
+    if wind.settings.x > 1.5 {
+        // The broad face of a blade and its curled edges catch different
+        // amounts of skylight even inside a single clump.
+        let grain = sin(dot(in.world_position.xz, vec2(133.0,57.0)) + in.world_position.y * 8.0);
+        let crease = 1.0 - smoothstep(0.9,3.0,fwidth(grain));
+        surface.material.base_color = vec4(surface.material.base_color.rgb * (0.95 + 0.13 * grain * crease),1.0);
+    }
     if leaves {
         let dye = surface.material.base_color.rgb;
         let chroma = smoothstep(0.0, 0.07, dye.g - dye.r * 0.86);

@@ -7,6 +7,73 @@ from build_island_props import UP, direction, flower, leaf, oval, shell, twig
 from build_sanctuary_props import beam
 
 
+def garden_leaf(m, base, angle, length, width, rise, bend, tint):
+    """Fold the two halves of a blade along a pale rib, with a drooping tip."""
+    if getattr(m, "botanical_lod", 0):
+        leaf(m, base, angle, length, width, rise, bend, "Leaf", tint)
+        return
+    along, cross = direction(angle), direction(angle + pi / 2)
+    points, tex, faces, colors = [], [], [], []
+    # A narrow root and tip keep a continuous quad strip with finite normals.
+    for j, span in enumerate((0.045, 0.62, 0.93, 1.0, 0.79, 0.47, 0.018)):
+        t = j / 6
+        side = sin(3.2 * angle + 1.3)
+        stem = (
+            np.asarray(base)
+            + along * length * t
+            + cross * side * width * 0.17 * t * t
+            + UP * (rise * t + bend * sin(pi * t) - 0.47 * width * t**3)
+        )
+        for k, u in enumerate((-1, -0.075, 0, 0.075, 1)):
+            roll = u * side * (0.5 * t - 0.18)
+            vein = 0.08 if k == 2 else 0
+            lift = roll + vein - 0.36 * abs(u) + 0.09 * sin(j * 2.8) * u
+            points.append(stem + span * width * (cross * u + UP * lift))
+            tex.append((0.5 + 0.47 * u, 1 - t))
+            value = (0.48 + 0.49 * t) * (1.36 if k == 2 else 1.0 - 0.10 * abs(u))
+            colors.append(np.asarray(tint) * value)
+            if j and k:
+                n = len(points) - 1
+                faces.extend(((n - 6, n - 1, n), (n - 6, n, n - 5)))
+    m.geom("Leaf", points, faces, tex, colors)
+
+
+def berry(m, c, radius, hue):
+    """Tapered berry with a recessed flower scar, using the same berry draw."""
+    if getattr(m, "botanical_lod", 0):
+        oval(m, c, (radius,) * 3, "Berry", hue)
+        return
+    profile = (
+        (0.18, -0.92),
+        (0.62, -0.79),
+        (0.95, -0.39),
+        (1.0, 0.13),
+        (0.83, 0.60),
+        (0.48, 0.92),
+        (0.15, 0.83),
+    )
+    points, tex, faces, colors = [], [], [], []
+    for j, (r, z) in enumerate(profile):
+        for k in range(10):
+            a = tau * (k % 9) / 9
+            w = r * (1 + 0.032 * sin(5 * a + 0.24 * j))
+            points.append(c + radius * (direction(a) * w + UP * z))
+            tex.append((k / 9, 1 - j / 6))
+            colors.append(np.asarray(hue) * (0.46 + 0.51 * j / 6 + 0.08 * cos(a)))
+            if j and k:
+                n = len(points) - 1
+                faces.extend(((n - 11, n - 10, n), (n - 11, n, n - 1)))
+    m.geom("Berry", points, faces, tex, colors)
+    for start in (0, 60):
+        cap = [(0, k, k + 1) for k in range(1, 8)]
+        m.geom(
+            "Berry",
+            points[start : start + 9],
+            cap if start else [f[::-1] for f in cap],
+            color=(0.18, 0.11, 0.09),
+        )
+
+
 def sprig(m, base, angle, size, fern=False):
     p = np.array(base)
     d = direction(angle)
@@ -204,22 +271,21 @@ def food(m, name):
         twig(
             m, [(0, 0, h - 0.011), (0.009, 0, h + 0.025), (0.032, 0, h + 0.046)], 0.012
         )
-        leaf(m, (0.014, 0, h + 0.02), 0.38, 0.11, 0.031, -0.019, 0.025)
+        garden_leaf(
+            m, (0.014, 0, h + 0.02), 0.38, 0.14, 0.041, -0.019, 0.025, (0.84, 1.0, 0.61)
+        )
     elif name == "sunberry_cluster":
         for k in range(10):
             a = k * 2.4
             elev = 0.05 + (k // 3) * 0.046
             pos = direction(a) * (0.030 + 0.020 * (k // 3)) + UP * elev
-            oval(
-                m,
-                pos,
-                (0.054, 0.054, 0.053),
-                "Berry",
-                (0.94, 0.75 + 0.022 * k, 0.80),
-                8,
+            radius = 0.052 + 0.006 * cos(2.7 * k)
+            berry(m, pos, radius, (0.85 + 0.14 * sin(a), 0.54 + 0.043 * k, 0.68))
+            twig(m, [pos + UP * radius * 0.80, [0, 0, 0.246]], 0.005, "Leaf", sides=4)
+        for angle in (0.26, 3.68):
+            garden_leaf(
+                m, (0, 0, 0.244), angle, 0.15, 0.048, -0.024, 0.038, (0.74, 1.0, 0.52)
             )
-            twig(m, [pos + UP * 0.047, [0, 0, 0.246]], 0.005, "Leaf", sides=4)
-        leaf(m, (0, 0, 0.244), 0.26, 0.15, 0.050, -0.024, 0.038)
     elif name == "honey_melon":
         melon(m, (0, 0, 0))
     elif name == "alpine_star_berry":
@@ -505,20 +571,79 @@ def food(m, name):
         )
 
 
+def tilled_soil(m):
+    # Sample the furrows as one continuous surface. Project in metres to
+    # keep the grain consistent through the crests and the troughs.
+    rng = np.random.default_rng(2491)
+    points, colors, tex, faces = [], [], [], []
+    for j, y in enumerate(np.linspace(-0.629, 0.629, 19)):
+        for i, x in enumerate(np.linspace(-0.99, 0.99, 43)):
+            px = x + rng.uniform(-0.011, 0.011)
+            py = y + rng.uniform(-0.012, 0.012)
+            ridge = 0.5 + 0.5 * cos(tau * (px + 0.015 * sin(11 * py)) / 0.33)
+            h = 0.188 + 0.028 * ridge + rng.uniform(-0.006, 0.006)
+            points.append((px, py, h))
+            tex.append((px * 2.7, py * 2.7))
+            edge = max(abs(px), abs(py) / 0.63)
+            value = (
+                (0.44 + 0.42 * ridge) * rng.uniform(0.79, 1.1) * (1 - 0.52 * edge**12)
+            )
+            colors.append((value, value * 0.82, value * 0.70))
+            if i and j:
+                n = len(points) - 1
+                faces.extend(((n - 44, n - 43, n), (n - 44, n, n - 1)))
+    m.geom("Soil", points, faces, tex, colors)
+    for index in rng.choice(len(points), 64, replace=False):
+        px, py, h = points[index]
+        if abs(px) < 0.92 and abs(py) < 0.56:
+            size = rng.uniform(0.009, 0.026)
+            # Broken clods use the existing soil batch.
+            t = rng.uniform(0.37, 0.97)
+            tip = (px + size * 0.25, py, h + size * 0.68)
+            base = [
+                (px + size * cos(a), py + 0.73 * size * sin(a), h - 0.006)
+                for a in (0, 1.5, 3.1, 4.9)
+            ]
+            m.geom(
+                "Soil",
+                [*base, tip],
+                [(k, (k + 1) % 4, 4) for k in range(4)],
+                color=(t, t * 0.91, t * 0.73),
+            )
+
+
 def vegetation(m, name):
     lod = getattr(m, "botanical_lod", 0)
     if name == "garden_bed_wood":
         for y in (-0.68, 0.68):
-            beam(m, (-1.09, y, 0.13), (1.09, y, 0.13), 0.14, 0.24)
+            beam(m, (-1.09, y, 0.083), (1.09, y, 0.083), 0.14, 0.334)
         for x in (-1.03, 1.03):
-            beam(m, (x, -0.60, 0.13), (x, 0.60, 0.13), 0.12, 0.23)
-        beam(m, (-0.99, 0, 0.11), (0.99, 0, 0.11), 1.23, 0.17, "Soil")
-        for j in range(6):
-            x = -0.82 + j * 0.32
-            oval(m, (x, 0, 0.17), (0.095, 0.61, 0.058), "Soil", sides=10)
+            beam(m, (x, -0.64, 0.08), (x, 0.64, 0.08), 0.12, 0.33)
+        tilled_soil(m)
         for x in (-1, 1):
             for y in (-0.68, 0.68):
                 twig(m, [(x, y, -0.015), (x + 0.014, y, 0.33)], 0.055, "Orchard")
+        # A split rail and small pegs reinforce the raised bed. The planting
+        # surface and the crop pivots stay at their authored height.
+        for y in (-0.68, 0.68):
+            beam(
+                m,
+                (-1.095, y, 0.155),
+                (1.095, y, 0.155),
+                0.147,
+                0.021,
+                tint=(0.40, 0.26, 0.17),
+            )
+            for x in (-0.94, 0.94):
+                for z in (0.084, 0.202):
+                    beam(
+                        m,
+                        (x, y - 0.085, z),
+                        (x, y + 0.085, z),
+                        0.027,
+                        0.027,
+                        tint=(0.29, 0.23, 0.18),
+                    )
     elif name in (
         "crop_seed",
         "crop_sprout",
@@ -549,14 +674,15 @@ def vegetation(m, name):
             ]
             twig(m, pts, 0.011 if stage < 3 else 0.018, "Leaf", sides=5)
             for j, p in enumerate(pts[1:]):
-                leaf(
+                garden_leaf(
                     m,
                     p,
                     a + (-1) ** j * 0.99,
-                    size * 0.41,
-                    size * 0.125,
-                    size * 0.16,
+                    size * (0.45 - j * 0.035),
+                    size * 0.122,
+                    size * (0.06 + j * 0.04),
                     0.16 * size,
+                    (0.65 + 0.08 * j, 1.0, 0.64),
                 )
             if stage >= 2:
                 flower(m, pts[-2] + UP * 0.03, 0.064, "Petal", (1, 0.60, 0.042))
@@ -603,26 +729,24 @@ def vegetation(m, name):
             for j in range(0, 7, (1, 2, 3)[lod]):
                 p = mid + (tip - mid) * j / 7
                 b = a + (-1) ** j * 1.14
-                leaf(
-                    m,
-                    p,
-                    b,
-                    0.19 if coastal else 0.23,
-                    0.036 if coastal else 0.063,
-                    0.038,
-                    0.059,
-                    "Leaf",
-                    (0.66, 0.83, 0.64) if coastal else (0.72, 0.96, 0.75),
-                )
-                if not coastal and j in (1, 4):
-                    m.role = "Ripe_berries"
-                    oval(
+                if coastal:
+                    leaf(m, p, b, 0.19, 0.036, 0.038, 0.059, "Leaf", (0.66, 0.83, 0.64))
+                else:
+                    garden_leaf(
                         m,
-                        p + direction(b) * 0.095 - UP * 0.028,
-                        (0.042, 0.042, 0.042),
-                        "Berry",
-                        sides=7,
+                        p,
+                        b + 0.29 * sin(k + j),
+                        0.217 + 0.035 * cos(j),
+                        0.060,
+                        0.018 + 0.057 * sin(3 * k + j),
+                        0.046,
+                        (0.59 + 0.13 * sin(b), 0.76 + 0.03 * j, 0.68),
                     )
+                if not coastal and j in (1, 4):
+                    center = p + direction(b) * 0.095 - UP * 0.028
+                    twig(m, [p, center + UP * 0.029], 0.004, "Leaf", sides=4)
+                    m.role = "Ripe_berries"
+                    berry(m, center, 0.043, (0.91 + 0.08 * cos(b), 0.76, 0.66))
                     m.role = "Body"
     elif name == "sweet_root_tuft":
         for p in [(-0.12, 0, 0), (0.09, 0.08, 0), (0.12, -0.13, 0)]:

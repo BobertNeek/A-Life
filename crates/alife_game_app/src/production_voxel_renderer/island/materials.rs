@@ -286,12 +286,14 @@ fn terrain_heights(surface: &alife_world::TerrainSurface) -> Image {
         for col in 0..surface.width {
             let x = surface.origin_x + col as f32 * surface.spacing;
             let z = surface.origin_z + row as f32 * surface.spacing;
-            let packed =
-                ((surface.height(x, z).unwrap_or(-24.) + 128.) * 128.).clamp(0., 65_535.) as u16;
+            // Water depth and foliage placement need the bare river bed.
+            // The walkable surface includes the arch of the wooden bridge.
+            let bed = surface.bed_height(x, z).unwrap_or(-24.);
+            let packed = ((bed + 128.) * 128.).clamp(0., 65_535.) as u16;
             let [hi, lo] = packed.to_be_bytes();
-            let dry = surface
-                .sample(x, z)
-                .is_some_and(|(height, [dx, dz])| height > 0.72 && dx * dx + dz * dz < 1.12);
+            let dry = surface.sample(x, z).is_some_and(|(height, [dx, dz])| {
+                bed > 0.72 && height <= bed && dx * dx + dz * dz < 1.12
+            });
             data.extend_from_slice(&[hi, lo, if dry { 255 } else { 0 }, 255]);
         }
     }
@@ -578,6 +580,24 @@ pub(in crate::production_voxel_renderer) fn filter_terrain_texture_with_anisotro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grass_and_water_follow_the_bed_below_the_walkable_bridge() {
+        let terrain = alife_world::island_v2_terrain();
+        let surface = terrain.surface();
+        let map = terrain_heights(surface);
+        let bytes = map.data.as_deref().unwrap();
+        let col = ((15.0 - surface.origin_x) / surface.spacing).round() as usize;
+        let row = ((130.0 - surface.origin_z) / surface.spacing).round() as usize;
+        let x = surface.origin_x + col as f32 * surface.spacing;
+        let z = surface.origin_z + row as f32 * surface.spacing;
+        let bed = surface.bed_height(x, z).unwrap();
+        assert!(surface.height(x, z).unwrap() > bed + 1.);
+        let offset = (row * surface.width + col) * 4;
+        let elevation = u16::from_be_bytes([bytes[offset], bytes[offset + 1]]) as f32 / 128. - 128.;
+        assert!((elevation - bed).abs() <= 1. / 128.);
+        assert_eq!(bytes[offset + 2], 0, "grass on the deck");
+    }
 
     #[test]
     fn terrain_mips_preserve_base_pixels_and_handle_rectangular_textures() {

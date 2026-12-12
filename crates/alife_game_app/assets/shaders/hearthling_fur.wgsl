@@ -42,6 +42,22 @@ fn strand_lobe(t: vec3<f32>, h: vec3<f32>, exponent: f32) -> f32 {
     return pow(clamp(1.0 - square(dot(t, h)), 0.0, 1.0), exponent);
 }
 
+// Four overlapping waves with independent phases. Measure across the comb
+// locally in each cell so that bends in the groom can't stretch the pattern
+// across the whole UV island. The signal moves with the animated skin.
+fn fibres(uv: vec2<f32>, across: vec2<f32>, frequency: f32) -> f32 {
+    let p = uv * frequency;
+    let f = fract(p);
+    let w = f * f * (3.0 - 2.0 * f);
+    let c = floor(p);
+    let seed = dot(c, vec2(0.1031, 0.11369));
+    let h = fract(seed + vec4(0.0, 0.1031, 0.11369, 0.21679));
+    let phases = fract(h * (h + 31.32) * (h + 7.13));
+    let distance = dot(f, across) - vec4(0.0, across, across.x + across.y);
+    let wave = sin((distance * (2.65 + h) + phases) * 6.283185);
+    return mix(mix(wave.x, wave.y, w.x), mix(wave.z, wave.w, w.x), w.y);
+}
+
 fn groom_light(
     n: vec3<f32>, v: vec3<f32>, t: vec3<f32>, l: vec3<f32>, dye: vec3<f32>,
     radiance: vec3<f32>, rim: f32, wet: f32, thin: f32,
@@ -63,7 +79,11 @@ fn groom_light(
 
 @fragment
 fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOutput {
-    var surface = pbr_input_from_standard_material(in, front);
+    let guard_hair = coat.y > 0.5;
+    // The groom carries outward-facing normals even where a thin card folds
+    // over. Flipping them on back faces leaves black shards in pale fur.
+    var surface = pbr_input_from_standard_material(in, front || guard_hair);
+    let card_alpha = surface.material.base_color.a;
     surface.material.base_color = alpha_discard(surface.material, surface.material.base_color);
     if coat.z > 0.5 {
         // A broad strip of sky and a narrow catchlight reflect across the
@@ -87,7 +107,6 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
         result.color = main_pass_post_lighting_processing(surface, vec4(eye.rgb + reflected, eye.a));
         return result;
     }
-    let guard_hair = coat.y > 0.5;
     // Cutout cards already carry authored strand pigment. Leave the detailed
     // groom and extra light/shadow evaluations to the underlying smooth skin.
     var groom = vec3(0.5, 0.5, 1.0);
@@ -100,6 +119,11 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
     let damp = wet * coverage;
     let n = unit(surface.world_normal);
     let v = surface.V;
+    // Interior detail comes from the combed undercoat. Keep long guard hairs
+    // on the silhouette, fading the sparser ends of each tuft first.
+    if guard_hair && abs(dot(n, v)) > mix(0.10, 0.34, card_alpha) {
+        discard;
+    }
     let rim = pow(1.0 - clamp(dot(n, v), 0.0, 1.0), 3.0);
     // Re-dye only the chromatic pelt, preserving the groom's fibre contrast
     // and ivory muzzle. The same instance tag follows skin, cards and all LODs.
@@ -110,7 +134,15 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
     let tail = f32((traits >> 24u) & 15u) / 15.0;
     let male = f32((traits >> 28u) & 1u);
     let pigment = surface.material.base_color.rgb;
-    let value = dot(pigment,vec3(0.2126,0.7152,0.0722));
+    var value = dot(pigment,vec3(0.2126,0.7152,0.0722));
+#ifdef VERTEX_COLORS
+    if guard_hair {
+        // Card RGB is a grey strand atlas. The root pigment lives in the
+        // vertex color and should survive mip filtering of the alpha mask.
+        let root = dot(in.color.rgb,vec3(0.2126,0.7152,0.0722));
+        value = mix(root * 0.89, value, 0.27);
+    }
+#endif
     let chestnut = mix(vec3(0.23,0.097,0.042),vec3(0.67,0.193,0.038),warmth);
     let ash = mix(vec3(0.093,0.099,0.108),vec3(0.39,0.24,0.135),warmth);
     let guard = mix(ash,chestnut,smoothstep(0.08,0.89,warmth));
@@ -134,17 +166,43 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
     dye_base = mix(dye_base,striped,smoothstep(0.04,0.22,u)*(0.32+markings*0.6));
     dye_base = mix(dye_base,cream*(strand*0.43+0.27),smoothstep(0.81,0.95,u)*0.89);
 #endif
-    surface.material.base_color = vec4(dye_base * (1.0 - 0.34 * damp), surface.material.base_color.a);
-    surface.material.perceptual_roughness = mix(surface.material.perceptual_roughness, 0.30, damp * 0.91);
-    surface.N = unit(mix(surface.N, n, damp * 0.43));
-    let dye = surface.material.base_color.rgb;
-    var lit = apply_pbr_lighting(surface);
-    var diffuse_rim = mix(dye, vec3(0.7, 0.6, 0.48), 0.30)
-        * lights.ambient_color.rgb * view.exposure * rim * 0.13 * (1.0 - wet * 0.8);
-
     let hero_coat = coat.x > 0.5 && !guard_hair;
     let camera_offset = view.world_position - in.world_position.xyz;
     let detail = select(0.0, 1.0 - smoothstep(144.0, 324.0, dot(camera_offset, camera_offset)), hero_coat);
+    let direction = groom.rg * 2.0 - 1.0;
+    let across = vec2(-direction.y, direction.x) * inverseSqrt(max(dot(direction,direction), 0.001));
+    let footprint = length(vec2(dot(dpdx(in.uv),across), dot(dpdy(in.uv),across)));
+    let comb = detail * coverage * (1.0 - smoothstep(0.00084,0.0024,footprint));
+    var tuft = 0.0;
+    if comb > 0.0 {
+        let fine = 1.0 - smoothstep(0.00022,0.00068,footprint);
+        let curl = fibres(in.uv, across, 52.0);
+        let flick = across + 0.17 * curl * direction;
+        tuft = comb * (0.34 * curl + 0.66 * fibres(in.uv, flick, 133.0)
+            + fine * 0.85 * fibres(in.uv, across, 245.0));
+        dye_base *= 1.0 + 0.19 * tuft;
+    }
+    if guard_hair {
+        surface.N = unit(mix(n, surface.N, 0.27));
+        dye_base *= mix(0.95,1.13,card_alpha);
+    }
+    surface.material.base_color = vec4(dye_base * (1.0 - 0.34 * damp), surface.material.base_color.a);
+    surface.material.perceptual_roughness = mix(surface.material.perceptual_roughness, 0.30, damp * 0.91);
+    surface.N = unit(mix(surface.N, n, damp * 0.43));
+    let t = strand_direction(in.world_position.xyz, in.uv, n, direction);
+    surface.N = unit(surface.N + cross(n,t) * (tuft * 0.105));
+    let dye = surface.material.base_color.rgb;
+    var lit = apply_pbr_lighting(surface);
+    // Diffuse sky is cooler and brighter than the reflected light coming
+    // up off the soil. Preserve the shape of the muzzle under a canopy.
+    let sky_side = smoothstep(-0.62, 0.83, dot(surface.N, vec3(-0.41,0.86,0.30)));
+    let hemisphere = mix(vec3(0.66,0.56,0.49), vec3(1.12,1.17,1.24), sky_side);
+    let indirect = lights.ambient_color.rgb * view.exposure;
+    let bounce = min(lit.rgb, indirect * dye * 1.4);
+    lit = vec4(lit.rgb + bounce * (hemisphere - 1.0) * coverage, lit.a);
+    var diffuse_rim = mix(dye, vec3(0.7, 0.6, 0.48), 0.30)
+        * lights.ambient_color.rgb * view.exposure * rim * 0.13 * (1.0 - wet * 0.8);
+
     if lights.n_directional_lights > 0u {
         let key = lights.directional_lights[0];
         let back = max(dot(-v, key.direction_to_light), 0.0);
@@ -155,7 +213,6 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
         // Keep sampling and derivatives uniform across each primitive. Only
         // the costly extra per-light work fades out from 12 to 18 metres.
         let thin = textureSample(ear_map, ear_sampler, in.uv).r;
-        let t = strand_direction(in.world_position.xyz, in.uv, surface.N, groom.rg * 2.0 - 1.0);
         diffuse_rim += detail * detailed_scatter(
             in, surface.frag_coord.xy, surface.is_orthographic, n, v, t, dye, rim, wet, thin, detail,
         );

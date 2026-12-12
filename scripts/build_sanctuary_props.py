@@ -40,10 +40,12 @@ def beam(m, start, end, width, depth, mat="Timber", tint=(1, 1, 1)):
             ],
             tint,
         )
-    for p in (s, e):
-        m.geom(
-            mat, [p + r for r in ring], [(0, k, k + 1) for k in range(1, 7)], color=tint
-        )
+    # The cut ends need their own planar UVs. Projecting a board lengthwise
+    # onto its end used to turn the grain into long vertical streaks.
+    end_uv = [(0.51 + v @ a, 0.48 + v @ b) for v in ring]
+    faces = [(0, k, k + 1) for k in range(1, 7)]
+    for p, cap in ((s, [f[::-1] for f in faces]), (e, faces)):
+        m.geom(mat, [p + r for r in ring], cap, end_uv, np.asarray(tint) * 0.78)
 
 
 def hearth(m):
@@ -121,12 +123,64 @@ def hearth(m):
         )
 
 
+def trestle(m, x):
+    # Two uneven planks, each pinned through the saddle of the trestle.
+    # Keep the seat edges, height and passage clearances of the old bench.
+    oak = (0.69, 0.53, 0.39)
+    heartwood = (0.44, 0.32, 0.23)
+    for side in (-1, 1):
+        px = x + side * 0.141
+        beam(
+            m,
+            (px, -0.84, 0.531),
+            (px, 1.72 + side * 0.015, 0.532),
+            0.267,
+            0.111,
+            tint=(1, 0.91, 0.78) if side == 1 else (0.83, 0.74, 0.64),
+        )
+    beam(m, (x, -0.71, 0.194), (x, 1.49, 0.194), 0.092, 0.111, tint=heartwood)
+    for y in (-0.58, 1.36):
+        beam(m, (x - 0.265, y, 0.434), (x + 0.265, y, 0.434), 0.18, 0.101, tint=oak)
+        for side in (-1, 1):
+            foot = x + side * 0.205
+            beam(
+                m, (foot, y, -0.01), (x + side * 0.115, y, 0.435), 0.14, 0.121, tint=oak
+            )
+            px = x + side * 0.141
+            beam(m, (px, y, 0.55), (px, y, 0.591), 0.036, 0.036, tint=heartwood)
+        beam(m, (x - 0.236, y, 0.197), (x + 0.236, y, 0.197), 0.139, 0.091, tint=oak)
+        beam(
+            m,
+            (x, y - 0.104, 0.196),
+            (x, y + 0.104, 0.196),
+            0.064,
+            0.068,
+            tint=heartwood,
+        )
+
+
 def pavilion(m):
     m.role = "Frame"
     for x in (-3.45, 3.45):
         for y in (-2.84, 2.84):
             m.rock((x, y, 0), (0.56, 0.50, 0.36), "Granite", 0.22, sides=9)
-            beam(m, (x, y, 0.21), (x + 0.06 * np.sign(x), y, 3.44), 0.38, 0.39)
+            beam(m, (x, y, 0.21), (x + 0.06 * np.sign(x), y, 3.19), 0.38, 0.39)
+            for height, width, thick in (
+                (0.36, 0.48, 0.19),
+                (0.49, 0.43, 0.047),
+                (2.69, 0.43, 0.055),
+                (2.82, 0.49, 0.16),
+                (2.95, 0.56, 0.082),
+            ):
+                cx = x + 0.06 * np.sign(x) * (height - 0.21) / 2.98
+                beam(
+                    m,
+                    (cx, y, height - thick / 2),
+                    (cx, y, height + thick / 2),
+                    width,
+                    width,
+                    tint=(0.62, 0.46, 0.32),
+                )
             for dx, dy in ((-np.sign(x), 0), (0, -np.sign(y))):
                 m.tube(
                     [
@@ -139,17 +193,15 @@ def pavilion(m):
                     7,
                 )
     for y in (-2.84, 2.84):
-        beam(m, (-3.80, y, 3.18), (3.80, y, 3.22), 0.32, 0.34)
+        beam(m, (-3.67, y, 3.09), (3.67, y, 3.09), 0.32, 0.27)
         for x in (-3.45, 0, 3.45):
             beam(m, (x, y, 3.10), (x * 0.53, 0, 5.38), 0.19, 0.19)
     for x in (-3.45, 3.45):
-        beam(m, (x, -3.1, 3.37), (x, 3.1, 3.37), 0.32, 0.34)
+        beam(m, (x, -2.98, 3.12), (x, 2.98, 3.12), 0.32, 0.28)
     beam(m, (-2.38, 0, 5.34), (2.38, 0, 5.36), 0.33, 0.34)
     # Pegged bench seats sit against the two sides, outside the open floor.
     for x in (-3.12, 3.12):
-        beam(m, (x, -0.84, 0.52), (x, 1.72, 0.52), 0.57, 0.14)
-        for y in (-0.58, 1.36):
-            beam(m, (x, y, 0.02), (x, y, 0.49), 0.22, 0.22)
+        trestle(m, x)
     m.role = "Thatched_roof"
     # Four hip planes meet on a short ridge. Scalloped overlapping eaves carry
     # separate straw ends and visible bundle ties at the ridge.
@@ -167,8 +219,13 @@ def pavilion(m):
             e = a * (1 - t) + b * t
             top = c * (1 - t) + d * t
             out = unit(e - top)
-            e += out * (0.06 * cos(7 * t) + 0.075 * sin(29 * t))
-            low = 3.02 + 0.10 * (2 * t - 1) ** 2 + 0.055 * sin(19 * t + face)
+            # Close the hips exactly and keep structural timbers under the eaves.
+            e += out * sin(pi * t) * (0.06 * cos(7 * t) + 0.075 * sin(29 * t))
+            low = (
+                3.19
+                + 0.10 * (2 * t - 1) ** 2
+                + 0.055 * sin(pi * t) * sin(19 * t + face)
+            )
             ends.append((e, top, low))
         for k in range(panels):
             pair = ends[k : k + 2]
@@ -181,8 +238,8 @@ def pavilion(m):
                     xy = e * (1 - fraction) + top * fraction
                     z = low + (5.71 - low) * fraction - 0.29 * sin(pi * fraction)
                     if edge and fraction > 0:
-                        xy += unit(e - top) * 0.095
-                        z -= 0.032
+                        xy += unit(e - top) * 0.135
+                        z -= 0.021
                     return [*xy, z]
 
                 q = [
@@ -200,13 +257,24 @@ def pavilion(m):
                     q = q[:3]
                     uv = uv[:3]
                     faces = [(0, 1, 2)]
+                # Stagger the straw courses and expose the darker cut underside.
+                stain = 0.93 + 0.07 * sin(1.7 * k + tier * 3.4)
                 m.geom(
                     "Thatch",
                     q,
                     faces,
-                    uv,
-                    (0.87 + 0.035 * tier, 0.80 + 0.04 * tier, 0.68 + 0.045 * tier),
+                    np.asarray(uv) + (tier * 0.43, 0),
+                    np.array((0.90, 0.79, 0.65)) * stain,
                 )
+                if tier:
+                    a0, a1 = np.asarray(q[:2])
+                    m.geom(
+                        "Thatch",
+                        [a0, a1, a1 - UP * 0.073, a0 - UP * 0.073],
+                        [(0, 1, 2), (0, 2, 3)],
+                        [(u0, 0), (u1, 0), (u1, 0.16), (u0, 0.16)],
+                        (0.39, 0.29, 0.18),
+                    )
                 if tier == 0:
                     p0, p1 = np.array(q[0]), np.array(q[1])
                     m.geom(
@@ -402,7 +470,9 @@ def shrine(m):
 
         def panel(q, material, shade):
             m.geom(
-                material, q, [(0, 1, 2), (0, 2, 3)],
+                material,
+                q,
+                [(0, 1, 2), (0, 2, 3)],
                 np.c_[q[:, 0] + q[:, 1] * 0.67, -q[:, 2] + q[:, 1] * 0.66],
                 np.array((0.82, 0.88, 0.83)) * grain * shade,
             )

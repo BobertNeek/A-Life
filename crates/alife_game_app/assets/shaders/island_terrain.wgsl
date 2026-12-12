@@ -77,7 +77,12 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
     // geological tint visible through both, including far terrain LODs.
     let grass_variation = sin(dot(world_pos.xz,vec2(0.18,0.24)) + land.r*8.0)
         * sin(dot(world_pos.xz,vec2(-0.33,0.13)) + land.g*7.0);
-    let pasture = mix(vec3(0.18,0.29,0.24),vec3(0.61,0.57,0.29),0.42+0.41*grass_variation);
+    // Break up open turf at the scale of turf banks, well above the size
+    // of the contact atlas. Use the local geology to displace the patches.
+    let patches = sin(dot(world_pos.xz,vec2(0.47,-0.35)) + land.g * 13.0)
+        * sin(dot(world_pos.xz,vec2(0.26,0.63)) + grass_variation * 2.7);
+    let dry = smoothstep(-0.43,0.86,grass_variation + patches * 0.36);
+    let pasture = mix(vec3(0.14,0.235,0.23),vec3(0.64,0.47,0.17),dry);
     let geographic = soil * mix(vec3(1.0),pasture,leaf) * (1.0 - 0.45 * understory);
     let relief_normal = textureSample(relief, relief_sampler, in.uv_b).rgb * 2.0 - 1.0;
     let n = normalize(surface.world_normal);
@@ -131,13 +136,23 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
                 contact_pair(vec2(0.0, 0.0), vec2(2.0, 0.0), p, dx, dy, weight),
                 contact_pair(vec2(3.0, 1.0), vec2(0.0, 2.0), p_rock, dx_rock, dy_rock, weight), rock);
         }
-        let root_litter = smoothstep(0.72,1.23,detail.contrast);
-        let detail_color = mix(vec3(1.0),mix(vec3(0.72,0.69,0.52),vec3(1.08,1.07,0.94),root_litter),leaf*strength);
-        surface.material.base_color = vec4(geographic * strata * detail_color * mix(1.0, detail.contrast, strength * 0.93), 1.0);
+        // Let the edge of each patch follow the clover and the compressed
+        // ground between plants. Fine grit remains visible through the gaps.
+        let mat = leaf * (1.0 - rock) * strength;
+        let roots = (1.0 - smoothstep(0.62,1.04,detail.contrast + 0.19 * patches
+            - 0.24 * dry - 0.34 * understory)) * mat;
+        let grit_uv = TURN * p * 3.24;
+        let grit = contact_tap(vec2(1.0,1.0),grit_uv,TURN * dx * 3.24,TURN * dy * 3.24);
+        let gravel = clamp(1.0 + 2.7 * (grit.contrast - 1.0),0.48,1.72);
+        let humus = mix(vec3(0.043,0.021,0.010),vec3(0.139,0.079,0.030),dry);
+        let litter = mix(geographic * strata, humus, 0.72 * roots);
+        let flecks = mix(1.0,gravel,(0.26 * mat + 0.65 * roots));
+        let recess = mix(1.0, clamp(detail.contrast * 1.32 - 0.32,0.43,1.4),strength);
+        surface.material.base_color = vec4(litter * flecks * recess, 1.0);
         surface.material.perceptual_roughness = weather_roughness * mix(broad_roughness, detail.orm.g, strength);
         surface.diffuse_occlusion *= mix(1.0, detail.orm.r, strength * 0.65 * ao);
-        surface.N = normalize(broad_normal + strength * 0.68
-            * (east * detail.slope.x + south * detail.slope.y));
+        let slope = 0.92 * detail.slope + transpose(TURN) * grit.slope * (0.34 * mat + 0.61 * roots);
+        surface.N = normalize(broad_normal + strength * (east * slope.x + south * slope.y));
     } else if cliff * rock > 0.0 {
         surface.material.base_color = vec4(geographic * strata, 1.0);
     }
