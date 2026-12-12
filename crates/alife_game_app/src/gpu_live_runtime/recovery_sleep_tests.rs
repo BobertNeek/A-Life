@@ -124,6 +124,38 @@ fn recovery_after_exact_capture_preserves_the_frozen_awake_source() {
     );
 }
 
+#[cfg(feature = "foundation-training")]
+#[test]
+fn survivor_does_not_spend_world_ticks_waiting_for_a_sleep_save() {
+    let mut runtime = fixture("survivor-save");
+    runtime.request_recovery_sleep(OrganismId(1)).unwrap();
+    let deadline = Instant::now() + std::time::Duration::from_secs(90);
+    while Instant::now() < deadline {
+        let before = runtime.world.tick();
+        let sleep = runtime.residents[&1].sleep_scheduler.state();
+        match runtime.survivor_tick_outcome().unwrap() {
+            GpuLiveTickOutcome::NoProgress(
+                GpuLiveNoProgressReason::CheckpointPublicationPending,
+            ) => {
+                assert_eq!(runtime.world.tick(), before);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            GpuLiveTickOutcome::NoProgress(reason) => panic!("{reason:?}"),
+            GpuLiveTickOutcome::Progressed(_) => {
+                if matches!(sleep.consolidation, ConsolidationState::Completed { .. }) {
+                    assert!(matches!(
+                        runtime.residents[&1].sleep_scheduler.state().consolidation,
+                        ConsolidationState::Committed { .. }
+                    ));
+                    drain(&mut runtime);
+                    return;
+                }
+            }
+        }
+    }
+    panic!("sleep save did not commit");
+}
+
 #[test]
 fn durable_recovery_completes_one_sleep_cycle_after_learning() {
     let mut runtime = fixture("cycle");

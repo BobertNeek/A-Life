@@ -4619,12 +4619,9 @@ fn seal_selection_in_world(
     let pre_action_context = cognitive_context.clone();
     let motor_condition = JointMotorCondition::from_bundle(&motor_bundle)?;
     let neural_evidence = decision.neural_evidence()?;
+    // Regional arousal requires a regional activity sample. A winning action
+    // can have an arbitrarily large logit even during routine movement.
     let mut emissions = vec![
-        NeuralEmission::new(
-            NeuralEmissionClass::RegionalArousal,
-            neural_evidence.logit.abs().tanh(),
-            neural_evidence.confidence.raw(),
-        )?,
         NeuralEmission::new(
             NeuralEmissionClass::MotorCommitment,
             decision.confidence.raw(),

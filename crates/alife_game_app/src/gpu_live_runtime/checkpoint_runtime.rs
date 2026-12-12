@@ -29,6 +29,34 @@ fn durable_world_snapshots_match(
 }
 
 impl GpuLiveBrainRuntime {
+    /// Offline cohorts must not age while a completed sleep cycle waits on disk.
+    /// The normal tick still owns the durable permit and commits the cycle.
+    #[cfg(feature = "foundation-training")]
+    pub(crate) fn survivor_tick_outcome(
+        &mut self,
+    ) -> Result<GpuLiveTickOutcome, GameAppShellError> {
+        if self.residents.values().any(|resident| {
+            matches!(
+                resident.sleep_scheduler.state().consolidation,
+                ConsolidationState::Completed { .. }
+            )
+        }) {
+            self.poll_sleep_journal_publication()?;
+            self.poll_exact_population_checkpoint()?;
+            if self.exact_checkpoint_coordinator.is_active()
+                && !matches!(
+                    self.exact_checkpoint_work,
+                    ExactPopulationCheckpointRuntimeWorkV1::AwaitingJournal { .. }
+                )
+            {
+                return Ok(GpuLiveTickOutcome::NoProgress(
+                    GpuLiveNoProgressReason::CheckpointPublicationPending,
+                ));
+            }
+        }
+        self.tick_outcome()
+    }
+
     #[cfg(feature = "foundation-training")]
     pub fn foundation_training_capture_metrics(
         &self,

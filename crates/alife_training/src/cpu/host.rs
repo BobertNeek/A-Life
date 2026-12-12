@@ -3075,12 +3075,8 @@ impl CpuCanonicalHost {
             let motor_condition = JointMotorCondition::from_bundle(&bundle)?;
             let mut forecast = r.predictor.predict(&source, &motor_condition)?;
             forecast.source_digest = frame.frame_digest().0;
+            // Match the GPU path. Only a regional activity sample can emit arousal.
             let mut neural_emissions = vec![
-                NeuralEmission::new(
-                    NeuralEmissionClass::RegionalArousal,
-                    output.candidate_logits[index as usize].abs().tanh(),
-                    confidence.raw(),
-                )?,
                 NeuralEmission::new(
                     NeuralEmissionClass::MotorCommitment,
                     confidence.raw(),

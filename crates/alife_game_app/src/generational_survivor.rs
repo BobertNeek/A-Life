@@ -1403,7 +1403,7 @@ fn run_gpu_cohort(
         // Publishing a checkpoint can pause a tick. Count supplies and hunger only once.
         let deadline = Instant::now() + Duration::from_secs(60);
         let outcome = loop {
-            match runtime.tick_outcome() {
+            match runtime.survivor_tick_outcome() {
                 Ok(GpuLiveTickOutcome::NoProgress(
                     GpuLiveNoProgressReason::CheckpointPublicationPending,
                 )) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(1)),
