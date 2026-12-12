@@ -356,6 +356,25 @@ struct OrganismTelemetry {
     phenotype: CreaturePhenotype,
 }
 
+impl OrganismTelemetry {
+    fn record_death(
+        &mut self,
+        tick: u64,
+        bio: &alife_core::BiochemistryState,
+        hydration: Option<f32>,
+    ) {
+        self.death_tick = Some(tick);
+        self.cause_of_death = Some(classify_death_cause(
+            bio.body.energy.min(self.last_energy),
+            bio.body.health.min(self.last_health),
+            bio.body.injury.max(self.last_injury),
+            hydration.or(self.last_hydration),
+            tick.saturating_sub(self.birth_tick),
+            self.reference_lifespan_ticks,
+        ));
+    }
+}
+
 struct CohortTracker {
     individuals: BTreeMap<u64, IndividualSurvival>,
     supplies: Option<IslandSupplies>,
@@ -657,22 +676,13 @@ impl CohortTracker {
                     entry.last_health = bio.body.health;
                     entry.last_injury = bio.body.injury;
                     entry.last_hydration = hydration;
-                } else if entry.death_tick.is_none() {
+                } else {
                     let death_tick = record
                         .lifecycle()
                         .death_tick()
                         .map(|t| t.raw())
                         .unwrap_or(world.tick().raw());
-                    entry.death_tick = Some(death_tick);
-                    let death_age = death_tick.saturating_sub(record.birth_tick().raw());
-                    entry.cause_of_death = Some(classify_death_cause(
-                        bio.body.energy.min(entry.last_energy),
-                        bio.body.health.min(entry.last_health),
-                        bio.body.injury.max(entry.last_injury),
-                        hydration.or(entry.last_hydration),
-                        death_age,
-                        entry.reference_lifespan_ticks,
-                    ));
+                    entry.record_death(death_tick, bio, hydration);
                 }
             } else {
                 let gen =
@@ -723,6 +733,21 @@ impl CohortTracker {
                         phenotype: record.phenotype().clone(),
                     },
                 );
+            }
+        }
+    }
+
+    // The GPU can retire a dead resident before the world registry is sampled.
+    // Its terminal biology is available only until the next tick.
+    fn observe_retirements(
+        &mut self,
+        terminal: impl Fn(alife_core::OrganismId) -> Option<alife_core::BiochemistryState>,
+    ) {
+        for (&id, entry) in &mut self.organisms {
+            if entry.death_tick.is_none() {
+                if let Some(bio) = terminal(alife_core::OrganismId(id)) {
+                    entry.record_death(bio.tick.raw(), &bio, None);
+                }
             }
         }
     }
@@ -1408,6 +1433,7 @@ fn run_gpu_cohort(
             Ok(GpuLiveTickOutcome::Progressed(summaries)) => {
                 ticks_executed += 1;
                 tracker.observe_tick(runtime.live_world(), &summaries);
+                tracker.observe_retirements(|id| runtime.foundation_terminal_biology(id));
             }
             Ok(GpuLiveTickOutcome::NoProgress(reason)) => {
                 tracker
@@ -2100,6 +2126,31 @@ pub fn run_generational_survivor_eval(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retired_gpu_resident_counts_as_dead_after_the_terminal_snapshot_expires() {
+        let config = CanonicalNewGameConfig::phase3(732, 2).unwrap();
+        let foundation = FoundationWeightAsset::builtin_nano512_v1(config.sensor_profile).unwrap();
+        let game = alife_world::create_canonical_new_game(&config, &foundation).unwrap();
+        let mut tracker = CohortTracker::new(&game.world);
+        let founder = game.world.organism_registry().iter().next().unwrap();
+        let mut final_state = *founder.biochemistry();
+        final_state.tick = alife_core::Tick(42);
+        final_state.body.energy = 0.0;
+        tracker.observe_retirements(|id| (id == founder.organism_id()).then_some(final_state));
+        tracker.observe_retirements(|_| None);
+        let retired = &tracker.organisms[&founder.organism_id().raw()];
+        assert_eq!(retired.death_tick, Some(42));
+        assert_eq!(retired.cause_of_death, Some(DeathCause::Starvation));
+        assert_eq!(
+            tracker
+                .organisms
+                .values()
+                .filter(|o| o.death_tick.is_none())
+                .count(),
+            1
+        );
+    }
 
     #[test]
     fn adult_trial_preserves_founders_and_starts_without_a_partner_signal() {
