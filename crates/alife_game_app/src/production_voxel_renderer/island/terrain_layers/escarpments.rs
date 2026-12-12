@@ -205,8 +205,92 @@ fn worn_edge(face: Vec3, corner: Vec3) -> Vec3 {
         .normalize_or(face)
 }
 
+fn in_chute(x: f32, z: f32) -> bool {
+    CHUTES.iter().any(|f| {
+        let u = ((z - f.lip.z) / (f.impact.z - f.lip.z)).clamp(0., 1.);
+        let mid = f.lip.lerp(f.impact, u);
+        (mid.x - x).abs() < f.width * 0.5 + 4.6 && (mid.z - z).abs() < 4.0
+    })
+}
+
+// A staggered sample can miss a whole ravine wall when its horizontal
+// footprint is just one cell. Follow each tall grid edge once, working up
+// the actual incline. The common edge belongs to both triangles, so their
+// roots meet even where the two sides face in very different directions.
+fn ribs(
+    surface: &alife_world::TerrainSurface,
+    mut place: impl FnMut(usize, usize, Vec3, Vec3, Vec3, u32),
+) {
+    let step = surface.spacing;
+    for row in 1..surface.depth - 1 {
+        for col in 1..surface.width - 1 {
+            let x = surface.origin_x + col as f32 * step;
+            let z = surface.origin_z + row as f32 * step;
+            let Some(y) = surface.bed_height(x, z) else {
+                continue;
+            };
+            if y < 4. {
+                continue;
+            }
+            for (axis, offset) in [Vec3::X, Vec3::Z].into_iter().enumerate() {
+                let end = Vec3::new(x, y, z) + offset * step;
+                let Some(other) = surface.bed_height(end.x, end.z) else {
+                    continue;
+                };
+                let rise = (other - y).abs();
+                if other < 4. || rise < 8. || rise < 2.5 * step {
+                    continue;
+                }
+                let a = Vec3::new(x, y, z);
+                let b = Vec3::new(end.x, other, end.z);
+                let (foot, crown) = if y < other { (a, b) } else { (b, a) };
+                let seed = ((row * surface.width + col) * 2 + axis) as u32 * 512;
+                let count = (rise / 4.9).round().clamp(2., 5.) as u32;
+                let span = rise / count as f32;
+                for j in 0..count {
+                    let k = seed + j * 91;
+                    let t = (j as f32 + 0.38 + 0.25 * scatter(k)) / count as f32;
+                    let root = foot.lerp(crown, t);
+                    // Take the bisector of the incident faces, so a rib
+                    // wraps around an exposed corner rather than jutting out.
+                    let delta = Vec3::Y.cross(offset) * (step * 0.035);
+                    let face = |p: Vec3| {
+                        surface
+                            .sample(p.x, p.z)
+                            .map(|(_, [dx, dz])| Vec3::new(-dx, 0., -dz).normalize_or_zero())
+                            .unwrap_or_default()
+                    };
+                    let front = (face(root - delta) + face(root + delta)).normalize_or_zero();
+                    if front == Vec3::ZERO
+                        || in_chute(root.x, root.z)
+                        || surface.walkable(root.x, root.z)
+                    {
+                        continue;
+                    }
+                    let half = Vec3::new(
+                        step * (0.58 + 0.56 * scatter(k + 1)),
+                        span * (0.54 + 0.31 * scatter(k + 2)),
+                        (0.88 + 0.98 * scatter(k + 3)) * (1.13 - t * 0.34),
+                    );
+                    place(row, col, root, front, half, k + 4);
+                }
+            }
+        }
+    }
+}
+
 fn terraces(surface: &alife_world::TerrainSurface) -> BTreeMap<(usize, usize), Stone> {
     let mut chunks = BTreeMap::<_, Stone>::new();
+    ribs(surface, |row, col, root, front, half, seed| {
+        chunks.entry((row / 32, col / 32)).or_default().slab(
+            root - Vec3::Y * (0.13 * half.y),
+            front,
+            half,
+            seed,
+            0.,
+            Some(surface),
+        );
+    });
     // Sample a staggered grid. Large cuts run across the grade. The lower
     // bands are pushed into the hillside so the crags have buried roots.
     for row in (2..surface.depth - 2).step_by(2) {
@@ -231,11 +315,7 @@ fn terraces(surface: &alife_world::TerrainSurface) -> BTreeMap<(usize, usize), S
             if y < 4. || slope < threshold {
                 continue;
             }
-            if CHUTES.iter().any(|f| {
-                let u = ((z - f.lip.z) / (f.impact.z - f.lip.z)).clamp(0., 1.);
-                let mid = f.lip.lerp(f.impact, u);
-                (mid.x - x).abs() < f.width * 0.5 + 4.6 && (mid.z - z).abs() < 4.0
-            }) {
+            if in_chute(x, z) {
                 continue;
             }
             let front = Vec3::new(-dx, 0., -dz).normalize();
@@ -365,6 +445,28 @@ pub(super) fn spawn(
             Fvr04ProductionRuntimeSceneRoot,
         ));
     }
+}
+
+#[test]
+fn cliff_ribs_stay_on_steep_ground_and_fit_the_geometry_budget() {
+    let terrain = alife_world::island_v2_terrain();
+    let surface = terrain.surface();
+    let mut count = 0;
+    let mut wall = [false; 3];
+    ribs(surface, |_, _, root, front, half, _| {
+        count += 1;
+        assert!(front.is_normalized() && half.min_element() > 0.);
+        assert!(!surface.walkable(root.x, root.z) && !in_chute(root.x, root.z));
+        assert!((surface.height(root.x, root.z).unwrap() - root.y).abs() < 0.001);
+        // The sheer bend above the northern trail used to miss entire bands.
+        if root.xz().distance(Vec2::new(70., -248.)) < 4. {
+            for (hit, y) in wall.iter_mut().zip([100., 105., 110.]) {
+                *hit |= (root.y - y).abs() < half.y;
+            }
+        }
+    });
+    assert!(wall.into_iter().all(|hit| hit));
+    assert!(count * 64 < 100_000);
 }
 
 #[test]

@@ -211,7 +211,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
     let world_dx = dpdx(world_pos);
     let world_dy = dpdy(world_pos);
     let area = cross(world_dx,world_dy);
-    let face_up = abs(area.y) * inverseSqrt(max(dot(area,area),1e-20));
+    let facet = area * inverseSqrt(max(dot(area,area),1e-20));
+    let face_up = abs(facet.y);
     let projection_up = clamp(n.y,face_up - 0.10,face_up + 0.15);
     // The cascades scale the normal bias by the shadow texel size.
     // Extend the bias on steep, smooth-shaded faces where a single coarse
@@ -251,12 +252,18 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
     let stain = smoothstep(0.49,0.70,projection_up);
     // Larger blocks on the wall, with a slight incline along the bedding.
     let cut = wall_frame(world_pos);
-    let wall_n = wall_frame(n);
+    // The lighting normal can point down the next switchback. Keep the
+    // projection close to the visible face so the rock grain never runs
+    // edge-on across a steep fold. The tangent frame still lights smoothly.
+    let outward = select(-facet,facet,facet.y >= 0.0);
+    let wall_n = wall_frame(mix(n,outward,0.84 * (1.0-smoothstep(0.38,0.76,face_up))));
     let wall_east = wall_frame(east);
     let wall_south = wall_frame(south);
-    // Compensate for the oblique wall projections without moving the bedding.
-    let wall = vec3(cut.x + 0.23*fold, 1.42*seam, cut.z - 0.31*fold)
-        * (vec3(1.75, 1.0, 1.75) / 7.25);
+    // Vary the fault line with elevation too. A purely horizontal offset
+    // leaves mirror-symmetric seams running from the valley to the rim.
+    let slip = sin(1.09*seam + 0.76*cut.x - 0.58*cut.z + fold);
+    let wall = vec3(cut.x + 0.23*fold + 0.18*slip, 1.42*seam, cut.z - 0.31*fold - 0.15*slip)
+        * (vec3(1.61, 1.0, 1.61) / 7.25);
     let wall_dx = dpdx(wall);
     let wall_dy = dpdy(wall);
     // Filter by metres per pixel, independent of atlas warp and projection.
@@ -310,7 +317,17 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
                     weight * (1.0 - smoothstep(0.019,0.044,footprint)));
             }
             if cliff > 0.0 {
-                let face = wall_contact(wall, wall_dx, wall_dy, wall_n, wall_east, wall_south, true);
+                var face = wall_contact(wall, wall_dx, wall_dy, wall_n, wall_east, wall_south, true);
+                // Cross the bedding with finer tilted fractures. Sample only
+                // the packed normal/luminance, retaining the base roughness.
+                let chips = 1.0 - smoothstep(0.018,0.067,footprint);
+                if chips > 0.0 {
+                    let fine = wall_contact(joint*7.3,joint_dx*7.3,joint_dy*7.3,
+                        wall_n,wall_east,wall_south,false);
+                    let intensity = chips * (0.64 + 0.26*slip);
+                    face.contrast = face.contrast + intensity*(fine.contrast-1.0);
+                    face.slope += intensity*fine.slope;
+                }
                 stone = blend_contact(stone, face, cliff);
             }
             detail = blend_contact(detail, stone, rock);
