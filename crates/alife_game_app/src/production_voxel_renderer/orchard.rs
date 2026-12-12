@@ -596,16 +596,26 @@ mod plants {
             commands
                 .spawn((
                     GardenScene(tile, stage),
+                    super::super::island::RaisedBed,
                     SceneRoot(scene("garden_bed_wood")),
                     Transform::from_translation(position),
                     Fvr04ProductionRuntimeSceneRoot,
                 ))
                 .with_children(|parent| {
-                    for x in [-0.56, 0., 0.56] {
+                    // Stagger the three runners within the rails. Keep their
+                    // offsets stable across growth, save/load and camera LOD.
+                    let phase = (tile.x as f32 * 1.77 + tile.z as f32 * 2.45).sin();
+                    for (x, z, yaw, scale) in [
+                        (-0.55, 0.05, -0.41, 0.62),
+                        (0.0, -0.035, 2.95, 0.76),
+                        (0.55, 0.02, 0.63, 0.65),
+                    ] {
                         parent.spawn((
                             CropScene,
                             SceneRoot(crop(stage)),
-                            Transform::from_xyz(x, 0.22, 0.).with_scale(Vec3::splat(0.72)),
+                            Transform::from_xyz(x, 0.22, z)
+                                .with_rotation(Quat::from_rotation_y(yaw + phase * 0.27))
+                                .with_scale(Vec3::splat(scale)),
                         ));
                     }
                 });

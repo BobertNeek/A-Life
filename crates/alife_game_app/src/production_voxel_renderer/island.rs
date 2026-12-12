@@ -1,6 +1,8 @@
 //! Island chunk and prop rendering for the playable world.
 pub(super) mod atmosphere;
 mod foliage;
+mod garden_ground;
+pub(super) use garden_ground::RaisedBed;
 pub(super) mod materials;
 mod nursery;
 pub(super) mod sanctuary_render;

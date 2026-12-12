@@ -38,6 +38,89 @@ def garden_leaf(m, base, angle, length, width, rise, bend, tint):
     m.geom("Leaf", points, faces, tex, colors)
 
 
+def vine_leaf(m, p, angle, size, age):
+    """Heart-shaped five-lobed melon leaf, with a raised branching vein."""
+    along, cross = direction(angle), direction(angle + pi / 2)
+    curl = sin(angle * 5 + age)
+    length = size * (0.4 - 0.043 * age) * (1 + 0.16 * curl)
+    width = length * (0.53 + 0.062 * cos(7 * angle))
+    rise = size * (0.12 + 0.076 * sin(5 * angle) + 0.018 * age)
+    tint = np.array([0.43 + 0.09 * age, 0.85 + 0.09 * curl, 0.52])
+    if getattr(m, "botanical_lod", 0):
+        leaf(m, p, angle, length, width, rise, 0.12 * size, "Leaf", tint)
+        return
+    start = p + UP * rise * 0.57 + along * (length * 0.15)
+    twig(m, [p, start], size * 0.013, "Leaf", sides=4, tint=tint)
+    points, tex, faces, colors = [], [], [], []
+    # Follow the outline back toward the stalk at the two basal lobes.
+    profile = (0.035, 0.77, 0.94, 0.72, 1.05, 0.86, 0.60, 0.68, 0.47, 0.29, 0.02)
+    ribs = (-1, -0.61, -0.05, 0, 0.05, 0.61, 1)
+    for j, span in enumerate(profile):
+        t = j / (len(profile) - 1)
+        for k, u in enumerate(ribs):
+            edge = abs(u)
+            x = t - edge * span * (0.24 - 0.22 * t)
+            y = u * span + 0.12 * curl * t * t
+            branch = (j - edge * 2.1) % 3.0
+            vein = max(0.0, 1.0 - min(branch, 3.0 - branch) * 2.1)
+            lift = (
+                0.32 * sin(pi * t)
+                + 0.20 * curl * t
+                - 0.23 * t**3
+                + span
+                * (
+                    0.15 * u * curl
+                    - 0.18 * edge
+                    + 0.07 * vein
+                    + (0.075 if u == 0 else 0)
+                )
+            )
+            points.append(
+                start
+                + along * length * x
+                + cross * width * y
+                + UP * (width * lift + rise * 0.43 * t)
+            )
+            tex.append((0.5 + 0.46 * u, 1 - t))
+            colors.append(
+                tint
+                * (0.55 + 0.36 * t + 0.16 * vein + 0.12 * edge)
+                * (np.array([1.79, 1.37, 1.09]) if u == 0 else 1)
+            )
+            if j and k:
+                n = len(points) - 1
+                w = len(ribs)
+                faces.extend(((n - w - 1, n - 1, n), (n - w - 1, n, n - w)))
+    m.geom("Leaf", points, faces, tex, colors)
+
+
+def vine_blossom(m, p, angle, size):
+    """A short peduncle and an unfurling tendril on the sunward runner."""
+    d, side = direction(angle), direction(angle + pi / 2)
+    head = p + (UP * 0.19 + side * 0.071) * size
+    twig(
+        m, [p, (p + head) * 0.5 + d * 0.032 * size, head], 0.011 * size, "Leaf", sides=4
+    )
+    flower(
+        m, head, 0.12 * size * (1 + 0.13 * cos(angle * 5)), "Petal", (1, 0.54, 0.026)
+    )
+    if not getattr(m, "botanical_lod", 0):
+        points = [p]
+        for t in np.linspace(0, 1, 15):
+            a = 1.65 * tau * t
+            r = 0.057 * (1 - 0.48 * t)
+            points.append(
+                p
+                + size
+                * (
+                    d * (0.085 + 0.24 * t)
+                    + side * (r * cos(a) - 0.14)
+                    + UP * (r * sin(a) + 0.10 * t)
+                )
+            )
+        twig(m, points, 0.005 * size, "Leaf", sides=4, tint=(0.73, 1.0, 0.40))
+
+
 def berry(m, c, radius, hue):
     """Tapered berry with a recessed flower scar, using the same berry draw."""
     if getattr(m, "botanical_lod", 0):
@@ -674,18 +757,10 @@ def vegetation(m, name):
             ]
             twig(m, pts, 0.011 if stage < 3 else 0.018, "Leaf", sides=5)
             for j, p in enumerate(pts[1:]):
-                garden_leaf(
-                    m,
-                    p,
-                    a + (-1) ** j * 0.99,
-                    size * (0.45 - j * 0.035),
-                    size * 0.122,
-                    size * (0.06 + j * 0.04),
-                    0.16 * size,
-                    (0.65 + 0.08 * j, 1.0, 0.64),
-                )
+                b = a + (-1) ** j * (1.09 + 0.25 * sin(5 * k + j))
+                vine_leaf(m, p, b, size, j)
             if stage >= 2:
-                flower(m, pts[-2] + UP * 0.03, 0.064, "Petal", (1, 0.60, 0.042))
+                vine_blossom(m, pts[-2], a, size)
             if stage == 4:
                 a = k * 2.4
                 for j in (1, 2, 3):
@@ -699,7 +774,11 @@ def vegetation(m, name):
                         bend=0.048,
                     )
             if stage >= 3 and k in (1, 3):
-                melon(m, d * size * 0.72, 0.45 if stage == 3 else 0.70)
+                fruit = pts[3].copy()
+                fruit[2] = 0.0
+                melon(
+                    m, fruit, (0.51 if stage == 3 else 0.70) * (0.86 if k == 1 else 1)
+                )
     elif name in ("sunberry_bush", "coastal_shrub"):
         coastal = name == "coastal_shrub"
         for k in range(([13, 8, 5] if coastal else [17, 10, 6])[lod]):

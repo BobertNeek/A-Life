@@ -20,6 +20,7 @@ struct WindUniform {
     // Mode (foliage, authored grass, instanced grass), wind strength, translucency.
     settings: Vec4,
     sunlight: Vec4,
+    garden: Vec4,
 }
 
 #[derive(Asset, TypePath, AsBindGroup, Clone)]
@@ -32,6 +33,9 @@ pub(super) struct Wind {
     #[texture(103)]
     #[sampler(104)]
     pigment: Handle<Image>,
+    #[texture(105)]
+    #[sampler(106)]
+    garden_cover: Handle<Image>,
 }
 
 impl MaterialExtension for Wind {
@@ -189,6 +193,7 @@ pub(super) fn start(world: &mut World, heights: Handle<Image>, bounds: Vec4) {
     let pigment = world
         .resource::<AssetServer>()
         .load("landscape/island-v2/geology/pigment.png");
+    let garden_cover = garden_ground::start(world);
     let shared = Wind {
         tuning: WindUniform {
             bounds,
@@ -197,6 +202,7 @@ pub(super) fn start(world: &mut World, heights: Handle<Image>, bounds: Vec4) {
         },
         heights,
         pigment,
+        garden_cover,
     };
     let mut grass_wind = shared.clone();
     grass_wind.tuning.settings = Vec4::new(2., 0.28, 0.18, 0.);
@@ -248,11 +254,27 @@ fn grass_patch() -> Mesh {
     let mut normals = Vec::new();
     let mut colors = Vec::new();
     let mut indices = Vec::new();
-    let mut shape = |points: &[(Vec3, f32)], pigment: [f32; 3], faces: &[u32]| {
+    let mut blade_uv = Vec::new();
+    let mut shape = |points: &[(Vec3, f32)], pigment: [f32; 3], faces: &[u32], blade: bool| {
         let index = positions.len() as u32;
-        for &(point, anchor) in points {
+        // Five-point ribbons have a shaded midrib and a folded cross section.
+        // Keep a negative UV for flower heads and clover.
+        let across = (points[1].0 - points[0].0).normalize_or_zero();
+        let radial = across.cross(Vec3::Y);
+        for (i, &(point, anchor)) in points.iter().enumerate() {
             positions.push(point.to_array());
-            normals.push([0., 1., 0.]);
+            if blade {
+                let side = [-1., 1., 1., -1., 0.][i];
+                blade_uv.push([side, anchor]);
+                normals.push(
+                    (Vec3::Y * (0.43 + anchor) - radial * 0.7 + across * (side * 0.66))
+                        .normalize()
+                        .to_array(),
+                );
+            } else {
+                blade_uv.push([0., -1.]);
+                normals.push([0., 1., 0.]);
+            }
             colors.push([pigment[0], pigment[1], pigment[2], anchor]);
         }
         indices.extend(faces.iter().map(|vertex| index + vertex));
@@ -271,11 +293,13 @@ fn grass_patch() -> Mesh {
         for blade in 0..5 {
             let angle = turn + 2.399_963 * blade as f32;
             let outward = Vec3::new(angle.cos(), 0., angle.sin());
-            let across = Vec3::Y.cross(outward) * (0.012 + 0.012 * lush);
-            let height = (0.12 + lush * 0.25) * (1. - blade as f32 * 0.093);
+            let across = Vec3::Y.cross(outward) * (0.012 + 0.011 * scatter(i * 5 + blade + 115));
+            let height = (0.13 + lush * 0.24) * (0.67 + 0.43 * scatter(i * 5 + blade + 161));
+            let bend = height * (0.32 + 0.48 * scatter(i * 5 + blade + 77));
             let base = root + outward * (0.035 + blade as f32 * 0.009);
-            let mid = base + Vec3::Y * (height * 0.60) + outward * 0.040;
-            let tip = base + Vec3::Y * height + outward * (height * 0.55);
+            let mid = base + Vec3::Y * (height * 0.60) + outward * (bend * 0.21);
+            let tip =
+                base + Vec3::Y * height + outward * bend + across * (scatter(i + blade) * 3. - 1.5);
             shape(
                 &[
                     (base - across, 0.),
@@ -286,9 +310,10 @@ fn grass_patch() -> Mesh {
                 ],
                 blade_color,
                 &[0, 1, 2, 0, 2, 3, 3, 2, 4],
+                true,
             );
         }
-        if i % 11 == 0 {
+        if scatter(i + 2104) < 0.19 {
             let center = root + Vec3::Y * 0.084;
             for leaf in 0..3 {
                 let angle = turn + std::f32::consts::TAU / 3. * leaf as f32;
@@ -303,45 +328,58 @@ fn grass_patch() -> Mesh {
                     ],
                     [0.12, 0.35, 0.17],
                     &[0, 1, 2, 0, 2, 3],
+                    false,
                 );
             }
         }
-        if i % 53 == 0 {
-            let head = root + Vec3::Y * (0.24 + lush * 0.22);
-            let petal_color = match i % 4 {
+        if scatter(i + 813) < 0.036 {
+            let stem = Vec3::new(turn.cos(), 0., turn.sin());
+            let head = root + Vec3::Y * (0.24 + lush * 0.22) + stem * 0.061;
+            let petal_color = match i % 5 {
                 0 => [0.98, 0.53, 0.035],
                 1 => [0.47, 0.21, 0.86],
                 2 => [0.85, 0.09, 0.035],
+                3 => [0.19, 0.41, 0.91],
                 _ => [0.90, 0.82, 0.63],
             };
             shape(
                 &[(root, 0.), (root + Vec3::X * 0.017, 0.), (head, 1.)],
                 [0.20, 0.38, 0.12],
                 &[0, 1, 2],
+                false,
             );
-            for petal in 0..5 {
-                let angle = turn + std::f32::consts::TAU / 5. * petal as f32;
-                let along = Vec3::new(angle.cos(), 0., angle.sin()) * 0.066;
+            let petals = if i % 2 == 0 { 5 } else { 8 };
+            for petal in 0..petals {
+                let angle = turn + std::f32::consts::TAU / petals as f32 * petal as f32;
+                let length = 0.047 + 0.028 * scatter(i * 11 + petal);
+                let along = Vec3::new(angle.cos(), 0., angle.sin()) * length;
                 let side = Vec3::Y.cross(along) * 0.34;
                 shape(
                     &[
                         (head, 1.),
                         (head + along * 0.62 + side + Vec3::Y * 0.012, 1.),
-                        (head + along + Vec3::Y * 0.022, 1.),
+                        (
+                            head + along + Vec3::Y * (0.012 + 0.016 * stem.dot(along.normalize())),
+                            1.,
+                        ),
                         (head + along * 0.62 - side + Vec3::Y * 0.012, 1.),
                     ],
                     petal_color,
                     &[0, 1, 2, 0, 2, 3],
+                    false,
                 );
             }
             shape(
                 &[
-                    (head + Vec3::Y * 0.013, 1.),
-                    (head + Vec3::X * 0.019, 1.),
-                    (head + Vec3::Z * 0.018, 1.),
+                    (head + Vec3::Y * 0.019, 1.),
+                    (head + Vec3::X * 0.021, 1.),
+                    (head + Vec3::Z * 0.021, 1.),
+                    (head - Vec3::X * 0.021, 1.),
+                    (head - Vec3::Z * 0.021, 1.),
                 ],
                 [0.92, 0.51, 0.07],
-                &[0, 1, 2],
+                &[0, 2, 1, 0, 3, 2, 0, 4, 3, 0, 1, 4],
+                false,
             );
         }
     }
@@ -352,6 +390,7 @@ fn grass_patch() -> Mesh {
     .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
     .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
     .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, colors)
+    .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, blade_uv)
     .with_inserted_indices(Indices::U32(indices))
 }
 
@@ -428,7 +467,8 @@ pub(super) fn sync(
                 .flatten()
                 .filter(|(y, slope)| *y > 0.45 && Vec2::from_array(*slope).length_squared() < 1.8);
             if let Some((y, _)) = ground {
-                let turn = (cell.x ^ cell.y) & 3;
+                let turn =
+                    (scatter((cell.x as u32).wrapping_mul(7351) ^ cell.y as u32) * 4.) as u32;
                 pose.set_if_neq(Transform::from_xyz(at.x, y, at.y).with_rotation(
                     Quat::from_rotation_y(std::f32::consts::FRAC_PI_2 * turn as f32),
                 ));
@@ -449,7 +489,10 @@ pub(super) fn sync(
                 alife_world::IslandWeather::Mist => 0.15,
             }
         };
+        let garden = garden_ground::update(world, focus.xz());
+        let cover = world.resource::<garden_ground::Cover>().image.clone();
         let tuning = &mut cache.shared.tuning;
+        tuning.garden = garden.extend(0.);
         tuning.focus = focus.extend(0.);
         if reduced_motion {
             tuning.settings.y = 0.0;
@@ -473,7 +516,11 @@ pub(super) fn sync(
             new.settings.x = old.settings.x;
             new.settings.z = old.settings.z;
             new.settings.w = draw_range;
+            // Only the grass variant reads the contact texture.
+            let update_cover = handle == &cache.grass && asset.extension.garden_cover != cover;
             if settings_changed
+                || update_cover
+                || old.garden != new.garden
                 || old.settings.w != draw_range
                 || old.focus.distance_squared(new.focus) > 0.35
                 || (old.settings.y - new.settings.y).abs() > 0.015
@@ -481,6 +528,9 @@ pub(super) fn sync(
             {
                 if let Some(asset) = materials.get_mut(handle) {
                     asset.extension.tuning = new;
+                    if update_cover {
+                        asset.extension.garden_cover = cover.clone();
+                    }
                 }
             }
         }

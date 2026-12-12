@@ -2110,8 +2110,8 @@
       "replacement_policy": "regenerate-from-authored-island-source",
       "source": "generated:island-v2-handcraft",
       "usage_category": "environment-dressing",
-      "digest": "fnv1a64:7211bff2abfc0e83",
-      "size_bytes": 16832
+      "digest": "fnv1a64:bfd1c66f21522778",
+      "size_bytes": 35840
     },
     {
       "asset_id": "approved-island-crop-bloom",
@@ -2132,8 +2132,8 @@
       "replacement_policy": "regenerate-from-authored-island-source",
       "source": "generated:island-v2-handcraft",
       "usage_category": "environment-dressing",
-      "digest": "fnv1a64:a5e79fcf6a93e587",
-      "size_bytes": 63768
+      "digest": "fnv1a64:7f72c900ac931cda",
+      "size_bytes": 132724
     },
     {
       "asset_id": "approved-island-crop-ripe",
@@ -2154,8 +2154,8 @@
       "replacement_policy": "regenerate-from-authored-island-source",
       "source": "generated:island-v2-handcraft",
       "usage_category": "environment-dressing",
-      "digest": "fnv1a64:3f959acd1e52a48f",
-      "size_bytes": 86160
+      "digest": "fnv1a64:dc8e6992ada36076",
+      "size_bytes": 155120
     },
     {
       "asset_id": "approved-island-sunberry-bush",
@@ -2220,8 +2220,8 @@
       "replacement_policy": "regenerate-from-authored-island-source",
       "source": "generated:island-v2-handcraft",
       "usage_category": "environment-dressing",
-      "digest": "fnv1a64:175a4b963e1f8bc8",
-      "size_bytes": 173748
+      "digest": "fnv1a64:b58869d20235d294",
+      "size_bytes": 247348
     },
     {
       "asset_id": "approved-island-meadow-seed-grass",

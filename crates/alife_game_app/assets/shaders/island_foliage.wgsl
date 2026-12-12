@@ -13,6 +13,7 @@ struct WindUniform {
     focus: vec4<f32>,
     settings: vec4<f32>,
     sunlight: vec4<f32>,
+    garden: vec4<f32>,
 }
 
 @group(#{MATERIAL_BIND_GROUP}) @binding(100) var<uniform> wind: WindUniform;
@@ -20,6 +21,8 @@ struct WindUniform {
 @group(#{MATERIAL_BIND_GROUP}) @binding(102) var height_sampler: sampler;
 @group(#{MATERIAL_BIND_GROUP}) @binding(103) var pigment: texture_2d<f32>;
 @group(#{MATERIAL_BIND_GROUP}) @binding(104) var pigment_sampler: sampler;
+@group(#{MATERIAL_BIND_GROUP}) @binding(105) var garden_cover: texture_2d<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(106) var garden_sampler: sampler;
 
 @vertex
 fn vertex(in: Vertex) -> VertexOutput {
@@ -39,10 +42,25 @@ fn vertex(in: Vertex) -> VertexOutput {
         // UV0 is the root position on the shared forest mesh. Keep trunk
         // vertices fixed and vary the height and lateral spread of each tier.
         let radial = position.xz - in.uv;
-        let crown = smoothstep(0.4, 1.5, length(radial));
-        let phase = dot(in.uv, vec2(0.331,0.923)) + position.y;
+        let seed = dot(in.uv, vec2(0.331,0.923));
+        let canopy = smoothstep(0.045,0.075,in.color.g);
+        let radial_length = length(radial);
+        let crown = smoothstep(0.34,1.22,radial_length);
+        let phase = seed + position.y;
         let cluster = sin(dot(radial,vec2(1.72,2.06)) + phase);
-        position += vec4(radial.x * 0.13, 0.87, radial.y * 0.13, 0.0) * cluster * crown;
+        // Offset each crown's leader independently from the lower branches.
+        // The upper trunk remains inside the lower ring of foliage.
+#ifdef VERTEX_NORMALS
+        let leader = canopy * smoothstep(0.42,0.94,in.normal.y);
+#else
+        let leader = 0.0;
+#endif
+        let lean = vec2(sin(seed * 1.37),cos(seed * 1.63)) * leader;
+        let spread = 0.153 * cluster + 0.069 * cos(seed * 3.0);
+        let offset = radial * spread * crown + lean * 0.63;
+        let lift = (0.83 * cluster * crown + leader * 0.53 * sin(seed)) *
+            smoothstep(0.0,0.96,radial_length + leader);
+        position += vec4(offset.x, lift, offset.y, 0.0);
     }
 #endif
 #endif
@@ -60,7 +78,13 @@ fn vertex(in: Vertex) -> VertexOutput {
         let fade = 1.0 - smoothstep(reach * 0.66, reach, distance(position.xz, wind.focus.xz));
         soil = textureSampleLevel(pigment, pigment_sampler, uv, 0.0).rgb;
         let growth = smoothstep(-0.009, 0.048, soil.g - soil.r * 0.86);
+        // Roll off before the frame so even a wind-blown tip stays clear.
         openness = bed.a;
+        if wind.garden.z > 0.0 {
+            let cover_uv = (position.xz - wind.garden.xy) * wind.garden.z;
+            let cover = textureSampleLevel(garden_cover, garden_sampler, cover_uv, 0.0).r;
+            openness = min(bed.a, 1.0 - smoothstep(0.08,0.67,cover));
+        }
         let tuft = sin(dot(position.xz, vec2(1.68, 0.74))) * sin(dot(position.xz, vec2(-0.54, 2.34)));
         height = fade * smoothstep(0.65, 0.98, bed.b) * growth
             * smoothstep(0.06, 0.64, openness) * (1.02 + 0.46 * tuft);
@@ -80,7 +104,7 @@ fn vertex(in: Vertex) -> VertexOutput {
     out.position = position_world_to_clip(position.xyz);
 #ifdef VERTEX_NORMALS
     let normal = mesh_functions::mesh_normal_local_to_world(in.normal, in.instance_index);
-    out.world_normal = normalize(select(normal, mix(normal, vec3(0.0, 1.0, 0.0), 0.78), grass));
+    out.world_normal = normalize(select(normal, mix(normal, vec3(0.0, 1.0, 0.0), select(0.78,0.22,instanced_grass)), grass));
 #endif
 #ifdef VERTEX_UVS_A
     out.uv = in.uv;
@@ -99,7 +123,7 @@ fn vertex(in: Vertex) -> VertexOutput {
         // Dark folded roots, sunlit tips. Keep the petal dyes independent of the soil.
         let dry = smoothstep(0.03,0.87,sin(dot(position.xz,vec2(0.18,0.24)) + soil.r*8.0)
             * sin(dot(position.xz,vec2(-0.33,0.13)) + soil.g*7.0));
-        let tip = top * mix(vec3(0.41,0.60,0.64),vec3(1.38,0.72,0.47),dry);
+        let tip = top * mix(vec3(0.46,0.69,0.57),vec3(1.43,0.83,0.39),dry);
         let blade = mix(soil * vec3(0.14,0.22,0.22), tip, 0.18 + 0.78 * in.color.a)
             * mix(0.24, 1.04, in.color.a) * mix(0.58, 1.0, openness);
         // A zero height still leaves the triangle's horizontal footprint.
@@ -130,29 +154,39 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         // Break up the broad facets at the scale of boughs, filtering out
         // gaps before a cluster becomes smaller than a screen pixel.
         let pos = in.world_position.xyz;
-        let bough = pos.xz * 0.79 + pos.y * vec2(0.61,-0.73);
+        let bough = pos.xz * 0.89 + pos.y * vec2(0.71,-0.85);
         let area = max(length(dpdx(bough)),length(dpdy(bough)));
-        let visibility = 1.0 - smoothstep(0.27,1.2,area);
-        let cluster = 0.71 * sky_noise(bough) + 0.29 * sky_noise(bough * 2.26);
-        let leaf = smoothstep(0.29,0.74,cluster);
+        let visibility = 1.0 - smoothstep(0.52,1.45,area);
+        let broad = sky_noise(bough * 0.78);
+        let small = sky_noise(bough * 2.54);
+        let cluster = mix(broad,small,0.41 * (1.0 - smoothstep(0.26,0.91,area)));
+        let leaf = smoothstep(0.30,0.72,cluster);
         let edge = 1.0 - abs(dot(surface.N,surface.V));
-        let crown = smoothstep(0.38,1.15,length(pos.xz - in.uv));
-        if cluster < (0.105 + edge * 0.32) * visibility * crown {
+        let crown = smoothstep(0.44,1.13,length(pos.xz - in.uv));
+        if cluster < (0.212 + edge * 0.32) * visibility * crown {
             discard;
         }
-        let tint = mix(vec3(0.36,0.49,0.50),vec3(1.57,1.38,0.90),leaf);
-        surface.material.base_color = vec4(surface.material.base_color.rgb *
-            mix(vec3(1.0),tint,visibility * crown),1.0);
+        let tint = mix(vec3(0.30,0.42,0.40),vec3(1.94,1.66,0.87),leaf);
+        let light = 0.34 * max(0.0,small - 0.54) * vec3(1.0,0.94,0.42);
+        surface.material.base_color = vec4(mix(surface.material.base_color.rgb,
+            surface.material.base_color.rgb*tint + light,visibility*crown),1.0);
     }
 #endif
     let leaves = wind.settings.x > -0.5 && wind.settings.x < 0.5;
+#ifdef VERTEX_UVS_A
     if wind.settings.x > 1.5 {
-        // The broad face of a blade and its curled edges catch different
-        // amounts of skylight even inside a single clump.
-        let grain = sin(dot(in.world_position.xz, vec2(133.0,57.0)) + in.world_position.y * 8.0);
-        let crease = 1.0 - smoothstep(0.9,3.0,fwidth(grain));
-        surface.material.base_color = vec4(surface.material.base_color.rgb * (0.95 + 0.13 * grain * crease),1.0);
+        // The center vein and thin translucent rim fade out together when a
+        // blade projects to fewer than two pixels. Flowers have negative V.
+        let width = fwidth(in.uv.x);
+        let blade = step(0.0,in.uv.y) * (1.0 - smoothstep(0.42,1.1,width));
+        let axis = abs(in.uv.x);
+        let spine = 1.0 - smoothstep(0.04,0.14 + width,axis);
+        let rim = smoothstep(0.63,1.0,axis);
+        let sheen = mix(1.0,0.87 + 0.26 * spine + 0.34 * rim,blade);
+        surface.material.base_color = vec4(surface.material.base_color.rgb * sheen,1.0);
+        surface.material.perceptual_roughness = mix(0.83,0.63,blade * max(0.0,in.uv.y));
     }
+#endif
     if leaves {
         let dye = surface.material.base_color.rgb;
         let chroma = smoothstep(0.0, 0.07, dye.g - dye.r * 0.86);

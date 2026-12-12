@@ -31,6 +31,9 @@ struct Geography {
     ground: Handle<Image>,
     #[uniform(113)]
     bounds: Vec4,
+    #[texture(114)]
+    #[sampler(115)]
+    garden_cover: Handle<Image>,
 }
 
 impl MaterialExtension for Geography {
@@ -55,6 +58,7 @@ pub(super) fn install(app: &mut App) {
 fn bind_layers(
     island: Option<Res<IslandAssets>>,
     maps: Option<Res<super::materials::IslandMaterials>>,
+    garden: Option<Res<garden_ground::Cover>>,
     gfx: Option<Res<super::super::settings_runtime::GraphicsQualityRuntime>>,
     gltfs: Res<Assets<Gltf>>,
     base_materials: Res<Assets<StandardMaterial>>,
@@ -68,7 +72,7 @@ fn bind_layers(
         *cached = None;
         return;
     };
-    let Some(maps) = maps else {
+    let (Some(maps), Some(garden)) = (maps, garden) else {
         return;
     };
     let Some(gltf) = gltfs.get(&island.terrain) else {
@@ -81,6 +85,12 @@ fn bind_layers(
     else {
         return;
     };
+    let tuning = Vec4::new(
+        ao_strength,
+        garden.mapping.x,
+        garden.mapping.y,
+        garden.mapping.z,
+    );
     if cached
         .as_ref()
         .is_none_or(|(id, _)| *id != maps.heights.id())
@@ -117,7 +127,8 @@ fn bind_layers(
                 contact_pigment,
                 contact_normal,
                 contact_roughness,
-                tuning: Vec4::new(ao_strength, 0.0, 0.0, 0.0),
+                garden_cover: garden.image.clone(),
+                tuning,
             },
         });
         *cached = Some((maps.heights.id(), material));
@@ -127,11 +138,13 @@ fn bind_layers(
     };
     if materials.get(handle).is_some_and(|material| {
         material.base.perceptual_roughness != contact.perceptual_roughness
-            || (material.extension.tuning.x - ao_strength).abs() > 1e-4
+            || material.extension.tuning != tuning
+            || material.extension.garden_cover != garden.image
     }) {
         let material = materials.get_mut(handle).expect("cached terrain material");
         material.base.perceptual_roughness = contact.perceptual_roughness;
-        material.extension.tuning.x = ao_strength;
+        material.extension.tuning = tuning;
+        material.extension.garden_cover = garden.image.clone();
     }
     for (entity, lod, layered) in &chunks {
         match (lod.current == 0, layered) {
