@@ -5,6 +5,8 @@
     pbr_functions::{apply_pbr_lighting, main_pass_post_lighting_processing},
 }
 
+#import alife::island_sky_light::sky_noise
+
 @group(#{MATERIAL_BIND_GROUP}) @binding(100) var pigment: texture_2d<f32>;
 @group(#{MATERIAL_BIND_GROUP}) @binding(101) var pigment_sampler: sampler;
 @group(#{MATERIAL_BIND_GROUP}) @binding(102) var relief: texture_2d<f32>;
@@ -123,17 +125,43 @@ fn wall_contact(p: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>,
     return face;
 }
 
+// The central differences stored at vertices pick up the alternating
+// slopes of the summit's switchbacks. On steep ground, fit a broader
+// plane to the height field, independent of chunk tessellation.
+fn cliff_normal(uv: vec2<f32>, cells: vec2<f32>, normal: vec3<f32>) -> vec3<f32> {
+    let steep = 1.0 - smoothstep(0.43,0.82,normal.y);
+    if steep <= 0.0 {
+        return normal;
+    }
+    // Four bilinear taps, each halfway between four adjacent heights.
+    // Decode differences directly from the two linear height bytes.
+    let d = vec2(1.5) / cells;
+    let nw = textureSampleLevel(ground,ground_sampler,uv - d,0.0).rg;
+    let ne = textureSampleLevel(ground,ground_sampler,uv + vec2(d.x,-d.y),0.0).rg;
+    let sw = textureSampleLevel(ground,ground_sampler,uv + vec2(-d.x,d.y),0.0).rg;
+    let se = textureSampleLevel(ground,ground_sampler,uv + d,0.0).rg;
+    let units = vec2(256.0,1.0) * (255.0 / 128.0);
+    let delta = vec2(dot(nw+sw-ne-se,units),dot(nw+ne-sw-se,units)) / (4.0*d*bounds.zw);
+    let plane = normalize(vec3(delta.x,1.0,delta.y));
+    // Keep sharp ridge crests where averaging opposite faces flattens them.
+    let same_side = smoothstep(0.58,0.93,dot(plane,normal));
+    return normalize(mix(normal,plane,0.94 * same_side * steep));
+}
+
 @fragment
 fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOutput {
     var surface = pbr_input_from_standard_material(in, front);
 #ifdef VERTEX_UVS_B
-    let land = textureSample(pigment, pigment_sampler, in.uv_b).rgb;
     let world_pos = in.world_position.xyz;
-    // The distant meshes use the catchment map directly. Return to that
-    // pigment before exchanging chunks, including when viewed from above.
+    // Height texels represent grid points. Geography spans the centres of
+    // the two outer samples, regardless of which LOD has the geographic UVs.
+    let grid_uv = (world_pos.xz - bounds.xy) / bounds.zw;
+    let cells = vec2<f32>(textureDimensions(ground));
+    let geo_uv = (grid_uv * cells - 0.5) / (cells - 1.0);
+    let land = textureSample(pigment, pigment_sampler, geo_uv).rgb;
     let range = distance(view.world_position,world_pos);
     let near = 1.0 - smoothstep(33.0,94.0,range);
-    let ground_mask = textureSample(ground, ground_sampler, (world_pos.xz - bounds.xy)/bounds.zw);
+    let ground_mask = textureSample(ground, ground_sampler, grid_uv);
     let unshaded = ground_mask.a;
     var bed = 0.0;
     if terrain_tuning.w > 0.0 {
@@ -154,11 +182,20 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
     let dry = smoothstep(-0.13,0.96,grass_variation + patches * 0.25);
     let pasture = mix(vec3(0.183,0.233,0.157),vec3(0.53,0.373,0.146),dry);
     let geographic = soil * mix(vec3(1.0),pasture,leaf) * (1.0 - 0.45 * understory);
-    let relief_normal = textureSample(relief, relief_sampler, in.uv_b).rgb * 2.0 - 1.0;
-    let n = normalize(surface.world_normal);
+    let relief_normal = textureSample(relief, relief_sampler, geo_uv).rgb * 2.0 - 1.0;
+    let n = cliff_normal(grid_uv,cells,normalize(surface.world_normal));
+    // The cascades scale the normal bias by the shadow texel size.
+    // Extend the bias on steep, smooth-shaded faces where a single coarse
+    // triangle otherwise darkens most of its neighbour at grazing angles.
+    let escarpment = (1.0 - smoothstep(0.52,0.79,n.y)) * smoothstep(12.0,40.0,range);
+    surface.world_normal = mix(surface.world_normal, n * 11.0, escarpment);
     let east = normalize(vec3(1.0, 0.0, 0.0) - n * n.x + vec3(0.0, 0.0, 0.001));
     let south = cross(east, n);
-    let broad_normal = normalize(n * relief_normal.z + east * relief_normal.x + south * relief_normal.y);
+    // Horizontal relief smears into vertical combs on the sides of the
+    // plateau. Use the side projections below for that part of the slope.
+    let planar = smoothstep(0.47,0.91,n.y);
+    let broad_normal = normalize(n * relief_normal.z
+        + (east * relief_normal.x + south * relief_normal.y) * planar);
     surface.material.base_color = vec4(geographic, 1.0);
     surface.N = broad_normal;
 
@@ -187,6 +224,23 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
     let foot_wall = 7.25 * max(length(wall_dx), length(wall_dy));
     let footprint = mix(foot_xz, foot_wall, cliff);
     let reach = mix(near, 1.0 - smoothstep(67.0,121.0,range), rock);
+    // Cover the centimetre-scale texture with metre-scale detail as the
+    // camera climbs. Use unwrapped derivatives even inside material branches.
+    let bank_uv = TURN * (world_pos.xz / 26.3 + warp * 0.019);
+    let bank_dx = dpdx(bank_uv);
+    let bank_dy = dpdy(bank_uv);
+    let seam = world_pos.y + dot(world_pos.xz,vec2(0.061,-0.089))
+        + 0.71 * sin(dot(world_pos.xz,vec2(0.15,0.092))) + 0.3 * grass_variation;
+    let ledge = vec3(world_pos.x,1.23*seam,world_pos.z) / 31.7
+        + vec3(patches,grass_variation,-patches) * 0.010;
+    let ledge_dx = dpdx(ledge);
+    let ledge_dy = dpdy(ledge);
+    // Cross-cut the larger beds with smaller fractures at a different dip.
+    let joint = vec3(world_pos.x + world_pos.y*0.37,
+        world_pos.y - 0.24*world_pos.x + 0.33*world_pos.z,
+        world_pos.z - world_pos.y*0.42) / 11.8;
+    let joint_dx = dpdx(joint);
+    let joint_dy = dpdy(joint);
     let strength = reach * (1.0 - smoothstep(0.029, 0.19 + 0.14 * rock, footprint));
     let broad_roughness = mix(0.84, 0.68, rock);
     let tide = (1.0 - smoothstep(0.11, 1.1, world_pos.y)) * (1.0 - rock);
@@ -195,10 +249,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
     let rainfall = 1.0 - smoothstep(0.66,0.99,surface.material.perceptual_roughness);
     let weather_roughness = mix(surface.material.perceptual_roughness, 0.38, tide);
     surface.material.perceptual_roughness = weather_roughness * broad_roughness;
-    // Subtle world-space geological rock strata on steep cliffs so vertical faces
-    // stay crisp and banded even beyond close-detail fade range.
-    let strata_wave = sin(world_pos.y * 1.65 + sin(world_pos.x * 0.19 + world_pos.z * 0.17) * 1.45)
-        + 0.45 * sin(world_pos.y * 3.7 + world_pos.x * 0.11 - world_pos.z * 0.13);
+    let strata_wave = sin(seam * 1.65) + 0.45 * sin(seam * 3.7);
     let strata = mix(1.0, clamp(0.92 + 0.11 * strata_wave, 0.78, 1.12), cliff * rock);
     let ao = clamp(terrain_tuning.x, 0.0, 1.0);
     if strength > 0.0 {
@@ -272,14 +323,65 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
         let slope = (1.21 + 0.29 * cliff + 0.55 * mat) * detail.slope
             + transpose(TURN) * grit.slope * (0.62 * mat + 0.33 * roots);
         surface.N = normalize(broad_normal + strength * (east * slope.x + south * slope.y));
-    } else if cliff * rock > 0.0 {
-        surface.material.base_color = vec4(geographic * strata, 1.0);
     }
     surface.material.base_color = vec4(surface.material.base_color.rgb * (1.0 - 0.33 * tide), 1.0);
     // Tight contact near a raised bed even when the sun shadow falls away.
     let frame = smoothstep(0.49,0.99,bed);
-    surface.material.base_color = vec4(mix(land,surface.material.base_color.rgb * (1.0 - 0.44 * frame),reach),1.0);
-    surface.diffuse_occlusion *= mix(1.0,(1.0 - 0.37 * understory) * (1.0 - 0.68 * frame * ao),near);
+    var color = surface.material.base_color.rgb * (1.0 - 0.44 * frame);
+    let middle = smoothstep(13.0,61.0,range);
+    if middle > 0.0 {
+        // The canopy footprint survives the end of the sun's shadow cascades.
+        // Dry shoulders separate exposed ground from cooler grass in hollows.
+        let turf = leaf * (1.0 - rock);
+        // The near blades share a periodic clumping function. At island
+        // scale that would stamp rows of yellow circles across the valley.
+        // Vary meadow colour over several catchments instead, following the
+        // underlying soil, contour lines and the edge of the woodland.
+        var straw = dry;
+        if turf > 0.0 && reach < 1.0 {
+            let basin = sky_noise(world_pos.xz * 0.026 + vec2(-0.062,0.037)*world_pos.y);
+            let field = sky_noise(TURN * world_pos.xz * 0.109 + vec2(basin,land.g)*1.72);
+            let aridity = 0.56 * basin + 0.38 * field + 0.06 * dry
+                - 0.17 * understory + 0.38 * (land.r - land.g);
+            straw = smoothstep(0.35,0.79,aridity);
+        }
+        let ochre = mix(vec3(0.30,0.46,0.43),vec3(0.91,0.74,0.40),straw);
+        let forest = mix(land,soil,0.81) * (1.0 - 0.61 * understory);
+        var distant = forest * mix(vec3(1.0),ochre,turf);
+        var relief_delta = vec2(0.0);
+        let resolved = 1.0 - smoothstep(0.35,1.74,footprint);
+        if cliff < 1.0 && resolved > 0.0 {
+            let bank = contact_tap(vec2(1.0,0.0),bank_uv,bank_dx,bank_dy);
+            let carpet = (bank.contrast - 1.0) * resolved * (1.0 - cliff);
+            distant *= clamp(1.0 + 0.95 * carpet,0.49,1.59);
+            distant *= mix(vec3(1.0),vec3(1.17,1.08,0.82),turf * smoothstep(0.04,0.41,carpet));
+            relief_delta += transpose(TURN) * bank.slope * (0.63 * resolved * (1.0 - cliff));
+        }
+        if cliff > 0.0 && resolved > 0.0 {
+            let ledges = wall_contact(ledge,ledge_dx,ledge_dy,n,east,south);
+            // Cold fissures, warmer ledge faces and pockets of vegetation
+            // on the shelves. Keep paths and the pale summit visible.
+            var block = ledges.contrast - 1.0;
+            let joint_weight = 1.0 - smoothstep(0.13,0.55,footprint);
+            if joint_weight > 0.0 {
+                let faults = wall_contact(joint,joint_dx,joint_dy,n,east,south);
+                block = mix(block,faults.contrast - 1.0,0.39 * joint_weight);
+                relief_delta += faults.slope * (0.69 * joint_weight * cliff);
+            }
+            let crack = 1.0 - smoothstep(-0.48,-0.03,block + 0.07 * strata_wave);
+            let lichen = smoothstep(0.47,0.82,n.y) * smoothstep(0.05,0.39,grass_variation - block);
+            let granite = mix(vec3(0.070,0.079,0.097),vec3(0.262,0.225,0.180),
+                smoothstep(-0.37,0.40,block + 0.063 * strata_wave));
+            let outcrop = mix(granite,vec3(0.089,0.118,0.048),lichen*0.61);
+            let strata_tint = mix(land,outcrop,0.84) * strata * (1.0 - 0.46 * crack);
+            distant = mix(distant,strata_tint,cliff * resolved);
+            relief_delta += ledges.slope * (cliff * 0.74 * resolved);
+        }
+        color = mix(color,distant,1.0 - reach);
+        surface.N = normalize(surface.N + middle * (east * relief_delta.x + south * relief_delta.y));
+    }
+    surface.material.base_color = vec4(color,1.0);
+    surface.diffuse_occlusion *= (1.0 - 0.37 * understory) * (1.0 - 0.68 * frame * ao);
     surface.diffuse_occlusion *= mix(1.0, mix(0.86, 1.0, clamp(n.y, 0.0, 1.0)), ao * 0.65);
 #endif
     var out: FragmentOutput;

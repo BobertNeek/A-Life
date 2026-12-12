@@ -81,8 +81,11 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let uv = (at.xz - bounds.xy) / bounds.zw;
     let packed = textureSample(heights, heights_sampler, uv).rg * 255.0;
     let floor_y = dot(packed, vec2(256.0, 1.0)) / 128.0 - 128.0;
-    let on_island = all(uv > vec2(0.0)) && all(uv < vec2(1.0));
-    let depth = select(12.0, max(0.03, at.y - floor_y), on_island);
+    // The height sampler clamps at the last seabed texel. Continue from
+    // that depth into open water instead of tracing the square map boundary
+    // with a sudden change in transmission.
+    let offshore = max(abs(uv - 0.5) - 0.5, vec2(0.0)) * bounds.zw;
+    let depth = mix(max(0.03,at.y - floor_y), 26.0, smoothstep(0.0,44.0,length(offshore)));
     let distance = length(view.world_position - at);
     var eye = normalize(view.world_position - at);
     if view.clip_from_view[3][3] == 1.0 {

@@ -1,4 +1,4 @@
-//! Single-pass contact and geographic geology for the near island mesh.
+//! Single-pass contact and geographic geology across all island mesh resolutions.
 use super::*;
 use bevy::pbr::{ExtendedMaterial, MaterialExtension, MaterialPlugin};
 use bevy::render::render_resource::AsBindGroup;
@@ -44,9 +44,6 @@ impl MaterialExtension for Geography {
     }
 }
 
-#[derive(Component)]
-struct ContactLayers;
-
 pub(super) fn install(app: &mut App) {
     app.add_plugins(MaterialPlugin::<TerrainMaterial>::default());
     app.add_systems(
@@ -68,7 +65,7 @@ fn bind_layers(
     mut materials: ResMut<Assets<TerrainMaterial>>,
     mut cached: Local<Option<(AssetId<Image>, Handle<TerrainMaterial>)>>,
     mut commands: Commands,
-    chunks: Query<(Entity, &TerrainLod, Has<ContactLayers>)>,
+    chunks: Query<Entity, (With<TerrainLod>, With<MeshMaterial3d<StandardMaterial>>)>,
 ) {
     let ao_strength = gfx.as_deref().map_or(1.0, |g| g.ao_strength);
     let Some(island) = island.filter(|island| island.v2) else {
@@ -116,8 +113,8 @@ fn bind_layers(
         ) else {
             return;
         };
-        // The baked UV0 and vertex colors change per ground cell. Sample the
-        // authored contact maps in world space and use UV1 for the base color.
+        // Map the same landscape onto every LOD in world space. The baked
+        // geographic UVs switch channels between contact and distant meshes.
         base.base_color_texture = None;
         base.occlusion_texture = None;
         let material = materials.add(TerrainMaterial {
@@ -152,21 +149,12 @@ fn bind_layers(
         material.extension.garden_cover = garden.image.clone();
         material.extension.meadow = wind.cover;
     }
-    for (entity, lod, layered) in &chunks {
-        match (lod.current == 0, layered) {
-            (true, false) => {
-                commands
-                    .entity(entity)
-                    .remove::<MeshMaterial3d<StandardMaterial>>()
-                    .insert((MeshMaterial3d(handle.clone()), ContactLayers));
-            }
-            (false, true) => {
-                commands
-                    .entity(entity)
-                    .remove::<(MeshMaterial3d<TerrainMaterial>, ContactLayers)>()
-                    .insert(MeshMaterial3d(lod.materials[lod.current].clone()));
-            }
-            _ => {}
-        }
+    // LOD swaps only exchange geometry. Keeping the same material avoids
+    // changing the whole chunk's shading when it crosses a distance threshold.
+    for entity in &chunks {
+        commands
+            .entity(entity)
+            .remove::<MeshMaterial3d<StandardMaterial>>()
+            .insert(MeshMaterial3d(handle.clone()));
     }
 }
