@@ -24,6 +24,7 @@ Required:
 
 Options:
   --founders <N>           Founding cohort size in 2..=8 (default: 4)
+  --adult-founders         Start founders at maturity for a reproduction test. No graduation.
   --ticks <T>              Simulation horizon in world ticks (default: 6000)
   --seed <S>               Deterministic world/founder seed (default: 2026120901)
   --habitat <island|gardens>
@@ -63,6 +64,7 @@ fn parse_args() -> Result<Option<CliArgs>, Error> {
     let mut checkpoint: Option<PathBuf> = None;
     let mut out_path: Option<PathBuf> = None;
     let mut founders: Option<u16> = None;
+    let mut adult_founders = false;
     let mut ticks: Option<u64> = None;
     let mut seed: Option<u64> = None;
     let mut habitat = GenerationalHabitat::Island;
@@ -81,6 +83,7 @@ fn parse_args() -> Result<Option<CliArgs>, Error> {
             "--checkpoint" => {
                 checkpoint = Some(PathBuf::from(next_value(&mut iter, "--checkpoint")?));
             }
+            "--adult-founders" => adult_founders = true,
             "--founders" => {
                 let raw = parse_str(next_value(&mut iter, "--founders")?, "--founders")?;
                 founders = Some(raw.parse()?);
@@ -154,6 +157,7 @@ fn parse_args() -> Result<Option<CliArgs>, Error> {
         config.seed = value;
     }
     config.habitat = habitat;
+    config.adult_founders = adult_founders;
     config.backend = backend;
     config.thresholds = thresholds;
 

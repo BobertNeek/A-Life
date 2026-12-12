@@ -835,12 +835,15 @@ impl BiochemistryState {
         let development_tick = cadence_boundary(age, cadence.development_ticks);
         let development = DevelopmentReadiness::derive(phenotype, age, development_tick)?;
         let biochemical_expression = development.biochemical_expression;
-        let graph_state = BiochemicalGraphState::new(
+        let mut graph_state = BiochemicalGraphState::new(
             &phenotype.chemistry.biochemical,
             tick,
             biochemical_expression,
         )?;
-        let homeostasis = graph_state.derive_homeostasis(&phenotype.chemistry.biochemical)?;
+        let homeostasis = graph_state.developmental_homeostasis(
+            &phenotype.chemistry.biochemical,
+            development.puberty_reached,
+        )?;
         let reproduction_tick = cadence_boundary(age, cadence.reproduction_ticks);
         let reproduction = ReproductionReadiness::derive(
             reproduction_tick,
@@ -873,7 +876,10 @@ impl BiochemistryState {
         event: BodyEventDelta,
         phenotype: &CreaturePhenotype,
     ) -> Result<Self, ScaffoldContractError> {
-        self.advance_with_age(next_tick, next_tick, event, phenotype)
+        Tick::validate_monotonic(self.tick, next_tick)?;
+        let elapsed = next_tick.raw() - self.tick.raw();
+        let age = Tick(self.development.age_ticks.raw().saturating_add(elapsed));
+        self.advance_with_age(next_tick, age, event, phenotype)
     }
 
     /// Stage measured successor error for the next successful biology update.
@@ -1118,16 +1124,24 @@ impl BiochemistryState {
                 )
             })
             .transpose()?;
-        let (graph_state, biochemical_work) = self.graph_state.advance_with_awake_rest_event_v1(
-            next_tick,
-            body,
-            event,
-            pending_frame.as_ref().or(neural),
+        let mut event = event;
+        if !development.puberty_reached {
+            event.mating_opportunity = 0.0;
+        }
+        let (mut graph_state, biochemical_work) =
+            self.graph_state.advance_with_awake_rest_event_v1(
+                next_tick,
+                body,
+                event,
+                pending_frame.as_ref().or(neural),
+                &phenotype.chemistry.biochemical,
+                biochemical_expression,
+                awake_rest,
+            )?;
+        let homeostasis = graph_state.developmental_homeostasis(
             &phenotype.chemistry.biochemical,
-            biochemical_expression,
-            awake_rest,
+            development.puberty_reached,
         )?;
-        let homeostasis = graph_state.derive_homeostasis(&phenotype.chemistry.biochemical)?;
         let reproduction = if reproduction_steps > 0 {
             ReproductionReadiness::derive(
                 cadence_boundary(next_age, self.cadence.reproduction_ticks),
@@ -1328,7 +1342,9 @@ impl BiochemistryState {
                 )?;
             }
         }
-        next.homeostasis = next.graph_state.derive_homeostasis(graph)?;
+        next.homeostasis = next
+            .graph_state
+            .developmental_homeostasis(graph, next.development.puberty_reached)?;
         if let Some(v) = overrides.hunger {
             next.homeostasis.drives.hunger = v;
         }
@@ -1353,7 +1369,10 @@ impl BiochemistryState {
         if let Some(v) = overrides.temperature_stress {
             next.homeostasis.drives.temperature_stress = v;
         }
-        if let Some(v) = overrides.reproductive_drive {
+        if let Some(v) = overrides
+            .reproductive_drive
+            .filter(|_| next.development.puberty_reached)
+        {
             next.homeostasis.drives.reproductive_drive = v;
         }
         if let Some(v) = overrides.boredom {
@@ -1438,7 +1457,9 @@ impl BiochemistryState {
             )?;
         }
         if graph_updated {
-            next.homeostasis = next.graph_state.derive_homeostasis(graph)?;
+            next.homeostasis = next
+                .graph_state
+                .developmental_homeostasis(graph, next.development.puberty_reached)?;
         }
         if let Some(dehydration) = sync.dehydration {
             next.homeostasis.drives.extension[1] = dehydration;
