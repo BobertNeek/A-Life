@@ -137,23 +137,28 @@ def grass(src):
     g.write(ASSETS / path)
 
 
-def models(src):
+def finish_model(path, dest, *, wild=False):
+    """Bake one raw mesh, using the same material layout for partial rebuilds."""
     from build_island_pbr_occlusion import shade
     from build_island_pbr_surfaces import finish_materials
 
     PACK.mkdir(exist_ok=True, parents=True)
+    g = Finish(path)
+    if not wild:
+        shade(g)
+    finish_materials(g, dest, wild)
+    if dest.name == "camp_lantern.glb":
+        from build_island_lantern import fit_lantern
+
+        fit_lantern(g)
+    g.write(dest)
+    return [dest.parent / image["uri"] for image in g.doc["images"]]
+
+
+def models(src):
     for folder in (ISLAND / "sanctuary", ISLAND / "props", WILD):
         for path in sorted((src / folder).glob("*.glb")):
-            g = Finish(path)
-            dest = ASSETS / folder / path.name
-            if folder != WILD:
-                shade(g)
-            finish_materials(g, dest, folder == WILD)
-            if folder == ISLAND / "props" and path.name == "camp_lantern.glb":
-                from build_island_lantern import fit_lantern
-
-                fit_lantern(g)
-            g.write(dest)
+            finish_model(path, ASSETS / folder / path.name, wild=folder == WILD)
             print("PBR", path.stem, flush=True)
 
 

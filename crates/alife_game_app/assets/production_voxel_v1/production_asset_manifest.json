@@ -1676,7 +1676,7 @@
     {
       "asset_id": "approved-sanctuary-ancient-mother-tree",
       "author": "A-Life sanctuary art",
-      "digest": "fnv1a64:f735aea1627cd702",
+      "digest": "fnv1a64:93c2c1b53c7b1c60",
       "external": false,
       "final_art": false,
       "generated": true,
@@ -1691,7 +1691,7 @@
       "local_path": "crates/alife_game_app/assets/landscape/island-v2/sanctuary/ancient_mother_tree.glb",
       "placeholder": false,
       "replacement_policy": "regenerate-from-authored-sanctuary-source",
-      "size_bytes": 6986720,
+      "size_bytes": 2558020,
       "source": "generated:sanctuary-mesh-and-imagegen-textures",
       "usage_category": "environment-dressing"
     },
@@ -8492,6 +8492,116 @@
       "size_bytes": 717363,
       "source": "generated:hearthling-fur-sculpt",
       "usage_category": "creatures"
+    },
+    {
+      "asset_id": "island-v2-pbr-heartwood-normal",
+      "author": "A-Life island art",
+      "digest": "fnv1a64:d995ff19a54b25dd",
+      "external": false,
+      "final_art": false,
+      "generated": true,
+      "generator": {
+        "config_path": "scripts/build_island_pbr.py",
+        "date": "2026-12-13",
+        "seed": "heartwood-normal",
+        "tool": "paint, tangent normal and material bake"
+      },
+      "license": "A-Life-Generated-Source",
+      "license_ref": "README.md",
+      "local_path": "crates/alife_game_app/assets/landscape/island-v2/materials/heartwood-normal.png",
+      "placeholder": false,
+      "replacement_policy": "regenerate-from-authored-island-source",
+      "size_bytes": 2024983,
+      "source": "generated:island-v2-pbr",
+      "usage_category": "environment-dressing"
+    },
+    {
+      "asset_id": "island-v2-pbr-heartwood-orm",
+      "author": "A-Life island art",
+      "digest": "fnv1a64:8d30d53a041b0fa0",
+      "external": false,
+      "final_art": false,
+      "generated": true,
+      "generator": {
+        "config_path": "scripts/build_island_pbr.py",
+        "date": "2026-12-13",
+        "seed": "heartwood-orm",
+        "tool": "paint, tangent normal and material bake"
+      },
+      "license": "A-Life-Generated-Source",
+      "license_ref": "README.md",
+      "local_path": "crates/alife_game_app/assets/landscape/island-v2/materials/heartwood-orm.png",
+      "placeholder": false,
+      "replacement_policy": "regenerate-from-authored-island-source",
+      "size_bytes": 932754,
+      "source": "generated:island-v2-pbr",
+      "usage_category": "environment-dressing"
+    },
+    {
+      "asset_id": "island-v2-pbr-heartwood-paint",
+      "author": "A-Life island art",
+      "digest": "fnv1a64:2d8b8a0c9f4a5b16",
+      "external": false,
+      "final_art": false,
+      "generated": true,
+      "generator": {
+        "config_path": "scripts/build_island_pbr.py",
+        "date": "2026-12-13",
+        "seed": "heartwood-paint",
+        "tool": "paint, tangent normal and material bake"
+      },
+      "license": "A-Life-Generated-Source",
+      "license_ref": "README.md",
+      "local_path": "crates/alife_game_app/assets/landscape/island-v2/materials/heartwood-paint.jpg",
+      "placeholder": false,
+      "replacement_policy": "regenerate-from-authored-island-source",
+      "size_bytes": 636287,
+      "source": "generated:island-v2-pbr",
+      "usage_category": "environment-dressing"
+    },
+    {
+      "asset_id": "island-v2-pbr-polypore-normal",
+      "author": "A-Life island art",
+      "digest": "fnv1a64:6d2c05b7bf5a16ec",
+      "external": false,
+      "final_art": false,
+      "generated": true,
+      "generator": {
+        "config_path": "scripts/build_island_pbr.py",
+        "date": "2026-12-13",
+        "seed": "polypore-normal",
+        "tool": "paint, tangent normal and material bake"
+      },
+      "license": "A-Life-Generated-Source",
+      "license_ref": "README.md",
+      "local_path": "crates/alife_game_app/assets/landscape/island-v2/materials/polypore-normal.png",
+      "placeholder": false,
+      "replacement_policy": "regenerate-from-authored-island-source",
+      "size_bytes": 66034,
+      "source": "generated:island-v2-pbr",
+      "usage_category": "environment-dressing"
+    },
+    {
+      "asset_id": "island-v2-pbr-polypore-orm",
+      "author": "A-Life island art",
+      "digest": "fnv1a64:f822960375bfd3bd",
+      "external": false,
+      "final_art": false,
+      "generated": true,
+      "generator": {
+        "config_path": "scripts/build_island_pbr.py",
+        "date": "2026-12-13",
+        "seed": "polypore-orm",
+        "tool": "paint, tangent normal and material bake"
+      },
+      "license": "A-Life-Generated-Source",
+      "license_ref": "README.md",
+      "local_path": "crates/alife_game_app/assets/landscape/island-v2/materials/polypore-orm.png",
+      "placeholder": false,
+      "replacement_policy": "regenerate-from-authored-island-source",
+      "size_bytes": 36498,
+      "source": "generated:island-v2-pbr",
+      "usage_category": "environment-dressing"
     }
   ],
   "pack_id": "production-voxel-v1",

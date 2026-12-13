@@ -22,7 +22,7 @@ def surface(m, material, rows, *, cap=False):
         centre = len(points)
         base = np.mean([points[start], points[-1]], axis=0)
         points = (*points, base)
-        uv = (*uv, np.mean(uv[start:], axis=0))
+        uv = (*uv, np.mean([uv[start], uv[-1]], axis=0))
         color = (*color, np.mean(color[start:], axis=0))
         faces.extend((centre, start + k, start + k + 1) for k in range(stride - 1))
     m.geom(material, points, faces, uv, color)
@@ -70,10 +70,19 @@ def shell(m):
                     0.23 * sin(3 * a) + 0.12 * cos(7 * a) - 0.51 * sin(t * pi * 0.5)
                 )
             sections.insert(0, lip.copy())
+        # Unroll the lining as a half disc. Use distance along the wood,
+        # including the lip, rather than the row index (which varies by LOD).
+        # The far wall closes with a finite patch of grain at the centre.
+        rings = np.array(sections)
+        steps = np.linalg.norm(np.diff(rings, axis=0), axis=2)
+        radius = np.linalg.norm(rings[-1, :, [0, 2]], axis=0)
+        distances = np.zeros_like(rings[:, :, 0])
+        distances[:-1] = np.cumsum(steps[::-1], axis=0)[::-1]
+        distances += radius
         rows = []
         for j, section in enumerate(sections):
             row = []
-            for a, (x, y, z) in zip(angles, section):
+            for a, (x, y, z), distance in zip(angles, section, distances[j]):
                 groove = sin(19 * a + 0.73 * y + 0.27 * sin(5 * a + y))
                 warm = 0.84 + 0.13 * groove + 0.07 * sin(a * 7 + y)
                 contact = 0.24 + 0.76 * min(1.0, max(0.0, z * 1.6))
@@ -84,13 +93,8 @@ def shell(m):
                         -0.49 * y + 0.92 * j / depth,
                     )
                 else:
-                    # Let the grain follow the lip, then spiral into the bowl.
-                    u = 0.46 * y + 0.12 * sin(a * 4 - y) - 0.27 * cos(2 * a)
-                    v = a * 1.54 + 0.085 * sin(y * 2 + 3 * a)
-                    # Scale by the actual surface depth so that grain stays in
-                    # place across LOD changes and rolls into the hollow.
-                    along = j / depth
-                    uv = (u + 0.22 * x + 0.72 * along, v - 0.23 * z)
+                    angle = a + 0.065 * sin(distance * 1.28 + 2 * a)
+                    uv = (0.32 * distance * cos(angle), 0.39 * distance * sin(angle))
                     glow = 0.97 - 0.30 * (1.0 + sin(2.7 * a + y)) * min(
                         1.0, max(0.0, 0.35 * y + 0.92)
                     )
@@ -143,7 +147,7 @@ def litter(m, rows):
                     [
                         (
                             spine + across * w * s + (0, 0, 0.004 * (abs(s) + f * f)),
-                            (f, s),
+                            (0.11 * f, 0.045 * s),
                             color * (1 - 0.28 * abs(s)),
                         )
                         for s in (-1, 0, 1)
@@ -169,9 +173,8 @@ def floor(m):
             )
             worn = 0.5 + 0.35 * cos(1.7 * x + 0.54 * y) + 0.15 * sin(4 * y - 3 * x)
             color = np.array([0.95, 1.0 - 0.35 * worn, 0.62]) * shade
-            row.append(
-                ((x, y, bed - 0.23 * (1 - t) ** 26), (x * 0.68, y * 0.68), color)
-            )
+            uv = (x * 0.61 + 0.11 * sin(2 * y + x), y * 0.6 + 0.14 * cos(1.7 * x - y))
+            row.append(((x, y, bed - 0.23 * (1 - t) ** 26), uv, color))
         rows.append(row)
     surface(m, "Moss", rows)
     if m.detail == 0:
@@ -234,16 +237,21 @@ def brackets(m, center, width):
     rows = []
     for r, z, shade in (
         (0.06, -0.16, (0.24, 0.10, 0.03)),
-        (0.96, -0.13, (0.70, 0.44, 0.24)),
-        (1.0, -0.046, (1.0, 0.78, 0.39)),
-        (0.92, 0.02, (0.91, 0.47, 0.14)),
-        (0.79, 0.05, (0.42, 0.14, 0.04)),
-        (0.63, 0.13, (0.79, 0.30, 0.05)),
+        (0.96, -0.10, (0.70, 0.44, 0.24)),
+        (1.0, -0.046, (1.0, 0.84, 0.55)),
+        (0.965, 0.002, (1.0, 0.72, 0.36)),
+        (0.91, 0.017, (0.85, 0.31, 0.07)),
+        (0.82, 0.043, (0.28, 0.064, 0.019)),
+        (0.76, 0.059, (0.62, 0.19, 0.034)),
+        (0.70, 0.092, (0.90, 0.39, 0.09)),
+        (0.63, 0.106, (0.38, 0.085, 0.03)),
+        (0.45, 0.16, (0.64, 0.20, 0.043)),
         (0.12, 0.22, (0.28, 0.065, 0.02)),
     ):
         row = []
-        for a in np.linspace(-pi, 0.0, 19 if m.detail == 0 else 10):
-            wiggle = 0.07 * sin(5 * a) + 0.039 * cos(11 * a)
+        for a in np.linspace(-pi, 0.0, 32 if m.detail == 0 else 12):
+            phase = 12.0 * center[2]
+            wiggle = 0.07 * sin(5 * a + phase) + 0.045 * cos(11 * a + 3 * r + phase)
             v = width * np.array(
                 [
                     r * (1 + wiggle) * cos(a),
@@ -255,7 +263,8 @@ def brackets(m, center, width):
             # leaving a thin, slightly tilted golden rim at the front.
             v[1] += 0.34 * (1.0 + sin(a) * r) ** 2
             v[2] += v[0] * 0.14 * sin(center[2] * 9.0)
-            row.append((center + v, (a, r), np.array(shade) * (0.48 - 0.52 * sin(a))))
+            uv = (a / pi + phase, r + 0.025 * sin(7 * a + phase))
+            row.append((center + v, uv, np.array(shade) * (0.48 - 0.52 * sin(a))))
         rows.append(row)
     surface(m, "Polypore", rows)
 

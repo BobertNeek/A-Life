@@ -53,22 +53,43 @@ def verify():
         / "crates/alife_game_app/assets/production_voxel_v1/production_asset_manifest.json"
     )
     rows = json.loads(manifest.read_text())["entries"]
-    for name in [*SPECIES, "ancient_mother_tree", *LANDMARKS]:
-        path = OUT / (name + ".glb")
+    checked = set()
+
+    def verify_file(path, prefix):
+        if path in checked:
+            return
         entries = [
             e for e in rows if e["local_path"] == path.relative_to(ROOT).as_posix()
         ]
-        assert len(entries) == 1 and entries[0]["asset_id"].startswith("approved-"), (
-            name
-        )
+        assert len(entries) == 1 and entries[0]["asset_id"].startswith(prefix), path
         data = path.read_bytes()
         digest = 0xCBF29CE484222325
         for b in data:
             digest = ((digest ^ b) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
         assert entries[0]["digest"] == f"fnv1a64:{digest:016x}" and entries[0][
             "size_bytes"
-        ] == len(data)
+        ] == len(data), path
+        checked.add(path)
+
+    for name in [*SPECIES, "ancient_mother_tree", *LANDMARKS]:
+        path = OUT / (name + ".glb")
+        verify_file(path, "approved-")
         g = Glb(path)
+        # A raw export can still have valid triangles and a matching digest.
+        # Check the actual shared textures required by the island renderer.
+        for image in g.doc["images"]:
+            texture = (path.parent / image["uri"]).resolve()
+            assert texture.parent == OUT.parent / "materials", texture
+            verify_file(texture, "island-v2-pbr-")
+        for mat in g.doc["materials"]:
+            orm = mat["pbrMetallicRoughness"]["metallicRoughnessTexture"]
+            assert mat["occlusionTexture"]["index"] == orm["index"], name
+            for slot, suffix in (
+                (orm, "-orm.png"),
+                (mat["normalTexture"], "-normal.png"),
+            ):
+                source = g.doc["textures"][slot["index"]]["source"]
+                assert g.doc["images"][source]["uri"].endswith(suffix), name
         counts = []
         assert g.doc["scene"] == 0 and g.doc["scenes"][0]["name"] == "LOD0"
         for index, scene in enumerate(g.doc["scenes"]):
@@ -187,7 +208,7 @@ def verify():
             )
         print(name, counts, flush=True)
     print(
-        "All 19 asset receipts match. Den and pavilion clearance and roof coverage passed.",
+        f"Verified {len(checked)} models and textures. Den and pavilion clearance and roof coverage passed.",
         flush=True,
     )
 
