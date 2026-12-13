@@ -821,12 +821,15 @@ fn sync_detected_monitors(
                 )
             })
             .collect();
-        if let Some(notice) = settings.applied.validate_against_monitors(&summary) {
+        let previous = settings.applied.display.clone();
+        let notice = settings.applied.validate_against_monitors(&summary);
+        settings.draft.hardware = settings.applied.hardware.clone();
+        if settings.applied.display != previous {
             settings.draft.display = settings.applied.display.clone();
             settings.dirty_display_apply = true;
-            if settings.recovery_notice.is_none() {
-                settings.recovery_notice = Some(notice);
-            }
+        }
+        if settings.recovery_notice.is_none() {
+            settings.recovery_notice = notice;
         }
     }
 }
@@ -967,7 +970,7 @@ fn apply_display_settings(
         .unwrap_or(UVec2::new(1280, 720));
     let desired_viewport = compute_aspect_viewport(win_phys, display.aspect_ratio);
 
-    let live = settings.live_preview().clone();
+    let live = settings.live_preview();
     let norm_brightness = (f32::from(live.display.brightness_percent.min(100)) - 50.0) / 50.0;
     let exposure = (norm_brightness * 0.75).clamp(-0.75, 0.75);
     let mid_gamma = (1.0 - norm_brightness * 0.22).clamp(0.75, 1.35);
@@ -1410,6 +1413,7 @@ fn sync_gamepad_settings_and_input(
     keyboard: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
     menu: Option<Res<menu::MenuState>>,
+    windows: Query<&Window, With<PrimaryWindow>>,
     #[cfg(feature = "gpu-runtime")] conversation: Option<Res<ProductionConversationLineageUiState>>,
     mut gamepads: Query<(Entity, &Gamepad, &mut GamepadSettings)>,
     mut rumble_writer: MessageWriter<GamepadRumbleRequest>,
@@ -1437,7 +1441,9 @@ fn sync_gamepad_settings_and_input(
         .is_some_and(|c| c.captures_menu_input());
     #[cfg(not(feature = "gpu-runtime"))]
     let conv_blocked = false;
-    let ui_blocked = menu.as_deref().is_some_and(menu::captures_input_state) || conv_blocked;
+    let ui_blocked = menu.as_deref().is_some_and(menu::captures_input_state)
+        || conv_blocked
+        || windows.iter().any(|window| !window.focused);
 
     let mut triggered_rumble = false;
     let trigger_test = std::mem::take(&mut settings.test_rumble_requested);

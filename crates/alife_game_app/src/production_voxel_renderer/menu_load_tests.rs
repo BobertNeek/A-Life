@@ -340,7 +340,7 @@ pub(super) fn ux() -> Fvr05ProductionUxStateResource {
     }
 }
 
-mod accessible_input {
+pub(super) mod accessible_input {
     use super::*;
 
     use bevy::a11y::ActionRequest;
@@ -402,8 +402,7 @@ mod accessible_input {
         .init_resource::<Messages<bevy::picking::backend::PointerHits>>();
     }
 
-    #[test]
-    fn actual_ui_focus_keeps_pointer_menu_open_and_save_functional() {
+    pub(in super::super) fn cpu_ui_app() -> App {
         let mut app = app();
         install_cpu_ui(&mut app);
         app.world_mut().spawn((
@@ -467,6 +466,12 @@ mod accessible_input {
         );
         frame(&mut app, &[], false);
         frame(&mut app, &[], false);
+        app
+    }
+
+    #[test]
+    fn actual_ui_focus_keeps_pointer_menu_open_and_save_functional() {
+        let mut app = cpu_ui_app();
         for (screen, action) in [(Screen::Closed, Action::Open), (Screen::Main, Action::Save)] {
             let entity = button(app.world_mut(), screen, action);
             let point = app

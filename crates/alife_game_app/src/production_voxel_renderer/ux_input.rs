@@ -60,24 +60,17 @@ fn requested_speed_with_settings(
     if fvr05_overlay_modifier_pressed(keyboard) {
         return None;
     }
-    if keyboard.just_pressed(KeyCode::Digit3) {
-        return Some(crate::ProductionRunMode::HeadlessMaxSpeed);
-    }
-    if super::settings_runtime::is_action_just_pressed(
-        settings,
-        keyboard,
-        crate::player_settings::GameAction::SpeedMax,
-    ) {
-        return Some(crate::ProductionRunMode::MaxSpeed);
-    }
-    if super::settings_runtime::is_action_just_pressed(
-        settings,
-        keyboard,
-        crate::player_settings::GameAction::Speed1x,
-    ) {
-        return Some(crate::ProductionRunMode::OneX);
-    }
-    None
+    use crate::{player_settings::GameAction, ProductionRunMode};
+    [
+        (GameAction::Speed1x, ProductionRunMode::OneX),
+        (GameAction::Speed2x, ProductionRunMode::TwoX),
+        (GameAction::Speed4x, ProductionRunMode::FourX),
+        (GameAction::SpeedMax, ProductionRunMode::MaxSpeed),
+    ]
+    .into_iter()
+    .find_map(|(action, mode)| {
+        super::settings_runtime::is_action_just_pressed(settings, keyboard, action).then_some(mode)
+    })
 }
 
 #[cfg(feature = "gpu-runtime")]
@@ -281,13 +274,11 @@ pub(super) fn handle_fvr05_production_ux_input(
         ux.last_error = None;
         ux.last_action = "Food move cancelled".to_string();
     }
-    if ux.debug_mode
-        && super::settings_runtime::is_action_just_pressed(
-            settings.as_deref(),
-            &keyboard,
-            crate::player_settings::GameAction::ToggleHelp,
-        )
-    {
+    if super::settings_runtime::is_action_just_pressed(
+        settings.as_deref(),
+        &keyboard,
+        crate::player_settings::GameAction::ToggleHelp,
+    ) {
         ux.show_help = !ux.show_help;
     }
     if frontend.summary.developer_overlay && keyboard.just_pressed(KeyCode::F3) {
@@ -351,15 +342,15 @@ pub(super) fn handle_fvr05_production_ux_input(
         ux.settings.show_overlays = !ux.settings.show_overlays;
         ux.last_action = format!("Overlays visible: {}", ux.settings.show_overlays);
     }
-    let player_speed = if ux.debug_mode {
-        requested_speed_with_settings(&keyboard, settings.as_deref())
-    } else if let Some(status_hud::Control::Speed(mode)) = hud_action {
+    let player_speed = if let Some(status_hud::Control::Speed(mode)) = hud_action {
         Some(mode)
-    } else if !fvr05_overlay_modifier_pressed(&keyboard) {
-        requested_speed_with_settings(&keyboard, settings.as_deref())
-            .filter(|mode| !matches!(mode, crate::ProductionRunMode::MaxSpeed))
+    } else if ux.debug_mode
+        && !fvr05_overlay_modifier_pressed(&keyboard)
+        && keyboard.just_pressed(KeyCode::Digit3)
+    {
+        Some(crate::ProductionRunMode::HeadlessMaxSpeed)
     } else {
-        None
+        requested_speed_with_settings(&keyboard, settings.as_deref())
     };
     if let Some(mode) = player_speed {
         menu::speed(
@@ -471,15 +462,16 @@ pub(super) fn handle_fvr05_production_ux_input(
         &keyboard,
         crate::player_settings::GameAction::QuickSave,
     ) {
-        menu::save(
+        if menu::save(
             &mut ux,
             #[cfg(feature = "gpu-runtime")]
             gpu_runtime
                 .as_deref_mut()
                 .map(|runtime| &mut runtime.runtime),
-        );
-        if let Some(ref mut queue) = audio {
-            queue.push(super::sanctuary_audio::AudioCue::SaveChime);
+        ) {
+            if let Some(ref mut queue) = audio {
+                queue.push(super::sanctuary_audio::AudioCue::SaveChime);
+            }
         }
     }
     if ux.debug_mode && keyboard.just_pressed(KeyCode::KeyN) {

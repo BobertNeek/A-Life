@@ -179,11 +179,7 @@ fn pointed_bed(world: &mut World) -> Option<VoxelTileCoord> {
     {
         return None;
     }
-    let cursor = world
-        .query_filtered::<&Window, With<PrimaryWindow>>()
-        .single(world)
-        .ok()?
-        .physical_cursor_position()?;
+    let cursor = super::ui_cursor(world)?;
     let (node, pose) = world
         .query_filtered::<(&ComputedNode, &bevy::ui::UiGlobalTransform), With<MapImage>>()
         .single(world)

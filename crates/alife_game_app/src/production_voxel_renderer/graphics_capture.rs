@@ -159,6 +159,7 @@ pub(super) fn install(app: &mut App) {
         }
     }
     app.init_resource::<PrimaryWindowScreenshot>()
+        .init_resource::<ScreenshotWrites>()
         .add_systems(First, reset_screenshot_request)
         .add_systems(
             PostUpdate,
@@ -174,6 +175,49 @@ pub(super) fn install(app: &mut App) {
 
 #[derive(Default, Resource)]
 struct PrimaryWindowScreenshot(Option<Entity>);
+
+// PNG encoding a 1080p screenshot can take hundreds of milliseconds.
+// Bound retained CPU images and finish outstanding writes on normal exit.
+#[derive(Resource, Default)]
+struct ScreenshotWrites(std::collections::VecDeque<bevy::tasks::Task<()>>);
+
+impl Drop for ScreenshotWrites {
+    fn drop(&mut self) {
+        for task in self.0.drain(..) {
+            bevy::tasks::block_on(task);
+        }
+    }
+}
+
+fn write_png(
+    path: PathBuf,
+) -> impl FnMut(
+    bevy::prelude::On<bevy::render::view::screenshot::ScreenshotCaptured>,
+    ResMut<ScreenshotWrites>,
+) {
+    move |shot, mut writes| {
+        writes.0.retain(|job| !job.is_finished());
+        if writes.0.len() >= 3 {
+            if let Some(oldest) = writes.0.pop_front() {
+                bevy::tasks::block_on(oldest);
+            }
+        }
+        let image = shot.image.clone();
+        let path = path.clone();
+        writes
+            .0
+            .push_back(bevy::tasks::AsyncComputeTaskPool::get().spawn(async move {
+                // Strip the brightness channel, as Bevy does for HDR screenshots.
+                let result = image
+                    .try_into_dynamic()
+                    .map_err(|e| e.to_string())
+                    .and_then(|image| image.into_rgb8().save(&path).map_err(|e| e.to_string()));
+                if let Err(error) = result {
+                    eprintln!("Could not save screenshot {}: {error}", path.display());
+                }
+            }));
+    }
+}
 
 fn reset_screenshot_request(mut request: ResMut<PrimaryWindowScreenshot>) {
     // Drop only the frame's cache. Bevy owns in-flight requests and their cleanup.
@@ -553,7 +597,7 @@ pub(super) fn capture_player_view(
     }
     screenshots
         .request()
-        .observe(save_to_disk(directory.join(format!("{name}.png"))));
+        .observe(write_png(directory.join(format!("{name}.png"))));
     if session.motion.is_none() {
         session.count += 1;
         session.next_at = now + session.interval;

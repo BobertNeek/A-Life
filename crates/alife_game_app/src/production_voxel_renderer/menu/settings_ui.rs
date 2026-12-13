@@ -41,7 +41,7 @@ use crate::{
     Fvr05ProductionUxStateResource, ProductionFrontendProfileId,
 };
 
-const MAX_ROWS_POOL: usize = 42;
+const MAX_ROWS_POOL: usize = 9 + GameAction::ALL.len();
 const ROW_STRIDE_PX: f32 = 42.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -448,7 +448,7 @@ pub(crate) fn meta(id: SettingId) -> SettingMeta {
             vram: Low,
         },
 
-        SettingId::PauseOnFocusLoss => m("Pause on Focus Loss", "Automatically pauses world time and opens the Sanctuary menu when window loses focus.", Toggle, LivePreview, Low, Low, Low),
+        SettingId::PauseOnFocusLoss => m("Pause on Focus Loss", "Automatically pauses world time when window loses focus.", Toggle, LivePreview, Low, Low, Low),
         SettingId::DefaultSpeed => m("Default Playback Speed", "Initial world tick speed chosen on future launches (1x Normal vs Max Speed).", Stepper, LivePreview, Low, Medium, Low),
         SettingId::AutoSave => m("Auto-Save Frequency", "Periodically commits a durable habitat save while running unpaused outside menus.", Stepper, LivePreview, Low, Low, Low),
         SettingId::DefaultCameraMode => m("Default Camera Mode", "Camera view restored when launching or pressing Reset Camera View.", Stepper, LivePreview, Low, Low, Low),
@@ -518,7 +518,7 @@ pub(crate) enum FocusZone {
     Footer,
 }
 
-#[derive(Resource, Clone)]
+#[derive(Resource, Clone, PartialEq)]
 pub(crate) struct SettingsUiState {
     pub tab: SettingsTab,
     pub focus_zone: FocusZone,
@@ -526,6 +526,7 @@ pub(crate) struct SettingsUiState {
     pub selected_footer: usize,
     pub sub_slot: usize,
     pub hovered_row: Option<usize>,
+    last_cursor: Option<Vec2>,
     pub scroll_y: f32,
     pub dragging_slider: Option<SettingId>,
     pub active_modal: Option<SettingsModal>,
@@ -547,6 +548,7 @@ impl Default for SettingsUiState {
             selected_footer: 0,
             sub_slot: 0,
             hovered_row: None,
+            last_cursor: None,
             scroll_y: 0.0,
             dragging_slider: None,
             active_modal: None,
@@ -565,6 +567,7 @@ impl Default for SettingsUiState {
 pub(super) struct SettingsInputCursors {
     pub accessible_reader: MessageCursor<ActionRequest>,
     pub nav_key_reader: MessageCursor<KeyboardInput>,
+    wheel_reader: MessageCursor<MouseWheel>,
 }
 
 pub(super) fn on_enter_settings(world: &mut World) {
@@ -587,6 +590,9 @@ pub(super) fn on_enter_settings(world: &mut World) {
         if let Some(msgs) = world.get_resource::<bevy::ecs::message::Messages<ActionRequest>>() {
             let _ = cursors.accessible_reader.read(msgs).count();
         }
+        if let Some(msgs) = world.get_resource::<Messages<MouseWheel>>() {
+            cursors.wheel_reader.clear(msgs);
+        }
     });
 }
 
@@ -598,6 +604,7 @@ impl SettingsUiState {
         self.sub_slot = 0;
         self.scroll_y = 0.0;
         self.dragging_slider = None;
+        self.hovered_row = None;
         self.release_gate = true;
         self.last_conflict_notice = None;
         self.exit_after_display_confirm = false;
@@ -1082,8 +1089,8 @@ pub(super) fn mount(panel: &mut ChildSpawner) {
                     SettingsAccessNode,
                     acc_node(Role::GenericContainer, ""),
                     Text::new("Q/E Tabs | Arrows/WASD Nav & Adjust | Enter Select | Esc Back"),
-                    TextFont::from_font_size(11.0),
-                    TextColor(Color::srgb(0.72, 0.82, 0.80)),
+                    TextFont::from_font_size(12.0),
+                    TextColor(Color::srgb(0.15, 0.22, 0.22)),
                 ));
                 footer
                     .spawn((
@@ -1426,6 +1433,14 @@ fn spawn_setting_row(list: &mut ChildSpawner, idx: usize) {
                     },
                 ))
                 .with_children(|wrap| {
+                    wrap.spawn((
+                        SettingsRowValueText(idx),
+                        SettingsRowMember(idx),
+                        Text::new(""),
+                        TextFont::from_font_size(12.0),
+                        TextColor(ink::PORCELAIN),
+                        Pickable::IGNORE,
+                    ));
                     wrap.spawn((
                         SettingsSliderTrack(idx),
                         SettingsRowMember(idx),
@@ -2661,6 +2676,7 @@ pub(super) fn handle_input(world: &mut World) {
         .next()
         .is_none_or(|w| w.focused);
     if !focused {
+        world.resource_mut::<SettingsUiState>().dragging_slider = None;
         return;
     }
 
@@ -2723,11 +2739,14 @@ pub(super) fn handle_input(world: &mut World) {
                 })
                 .unwrap_or_default()
         });
-    let acc_viewport_id = world
-        .query_filtered::<Entity, With<SettingsRowsViewport>>()
+    let viewport = world
+        .query_filtered::<(Entity, &ComputedNode, &UiGlobalTransform), With<SettingsRowsViewport>>()
         .iter(world)
         .next()
-        .map(|e| e.to_bits());
+        .map(|(e, node, tf)| (e.to_bits(), *node, *tf));
+    let acc_viewport_id = viewport.map(|v| v.0);
+    let measured = viewport.filter(|(_, node, _)| node.size().y > 0.);
+    let units = measured.map_or(1., |(_, node, _)| node.inverse_scale_factor());
     let ui_cam_entity = world
         .query_filtered::<&ComputedUiTargetCamera, With<SettingsRootMarker>>()
         .iter(world)
@@ -2753,50 +2772,63 @@ pub(super) fn handle_input(world: &mut World) {
         || (!enter_pressed_msg
             && keyboard.any_just_pressed([KeyCode::Enter, KeyCode::NumpadEnter]))
         || keyboard.just_pressed(KeyCode::Space);
-    let wheel_lines: f32 = world
-        .get_resource::<bevy::ecs::message::Messages<MouseWheel>>()
-        .map(|m| {
-            let mut total = 0.0;
-            for ev in m.iter_current_update_messages() {
-                total += match ev.unit {
-                    bevy::input::mouse::MouseScrollUnit::Line => ev.y * 36.0,
-                    bevy::input::mouse::MouseScrollUnit::Pixel => ev.y,
-                };
+    // Winit may post before First rotates the message buffers. Read both
+    // buffers exactly once, including events delivered between live ticks.
+    let wheel_lines: f32 = world.resource_scope(|world, mut cursors: Mut<SettingsInputCursors>| {
+        let Some(m) = world.get_resource::<Messages<MouseWheel>>() else {
+            return 0.0;
+        };
+        let mut total = 0.0;
+        for ev in cursors.wheel_reader.read(m) {
+            if !ev.y.is_finite() {
+                continue;
             }
-            total
-        })
-        .unwrap_or(0.0);
+            total += match ev.unit {
+                bevy::input::mouse::MouseScrollUnit::Line => ev.y * 36.0,
+                bevy::input::mouse::MouseScrollUnit::Pixel => ev.y * units,
+            };
+        }
+        total
+    });
 
     // Inspect clicked UI components on this frame
     let tab_click = world
         .query::<(&SettingsTabBtn, Ref<Interaction>)>()
         .iter(world)
-        .find_map(|(t, int)| (int.is_changed() && *int == Interaction::Pressed).then_some(t.0));
+        .find_map(|(t, int)| {
+            (left_pressed && int.is_changed() && *int == Interaction::Pressed).then_some(t.0)
+        });
     let footer_click = world
         .query::<(&SettingsFooterBtn, Ref<Interaction>)>()
         .iter(world)
         .find_map(|(f, int)| {
-            (int.is_changed() && *int == Interaction::Pressed).then_some((f.0, f.1))
+            (left_pressed && int.is_changed() && *int == Interaction::Pressed).then_some((f.0, f.1))
         });
     let modal_click = world
         .query::<(&SettingsModalBtn, Ref<Interaction>)>()
         .iter(world)
-        .find_map(|(b, int)| (int.is_changed() && *int == Interaction::Pressed).then_some(b.0));
+        .find_map(|(b, int)| {
+            (left_pressed && int.is_changed() && *int == Interaction::Pressed).then_some(b.0)
+        });
     let step_click = world
         .query::<(&SettingsRowStepBtn, Ref<Interaction>)>()
         .iter(world)
         .find_map(|(b, int)| {
-            (int.is_changed() && *int == Interaction::Pressed).then_some((b.index, b.dir))
+            (left_pressed && int.is_changed() && *int == Interaction::Pressed)
+                .then_some((b.index, b.dir))
         });
     let mute_click = world
         .query::<(&SettingsRowMuteBtn, Ref<Interaction>)>()
         .iter(world)
-        .find_map(|(b, int)| (int.is_changed() && *int == Interaction::Pressed).then_some(b.0));
+        .find_map(|(b, int)| {
+            (left_pressed && int.is_changed() && *int == Interaction::Pressed).then_some(b.0)
+        });
     let bind_click = world
         .query::<(&SettingsRowBindBtn, Ref<Interaction>)>()
         .iter(world)
         .find_map(|(b, int)| {
-            (int.is_changed() && *int == Interaction::Pressed).then_some((b.index, b.slot))
+            (left_pressed && int.is_changed() && *int == Interaction::Pressed)
+                .then_some((b.index, b.slot))
         });
     let row_hovered = world
         .query::<(&SettingsRow, &Interaction)>()
@@ -2805,7 +2837,9 @@ pub(super) fn handle_input(world: &mut World) {
     let slider_pressed_row = world
         .query::<(&SettingsSliderTrack, Ref<Interaction>)>()
         .iter(world)
-        .find_map(|(s, int)| (int.is_changed() && *int == Interaction::Pressed).then_some(s.0));
+        .find_map(|(s, int)| {
+            (left_pressed && int.is_changed() && *int == Interaction::Pressed).then_some(s.0)
+        });
     let slider_tracks: Vec<(usize, ComputedNode, UiGlobalTransform)> = world
         .query::<(&SettingsSliderTrack, &ComputedNode, &UiGlobalTransform)>()
         .iter(world)
@@ -2875,8 +2909,7 @@ pub(super) fn handle_input(world: &mut World) {
                     .draft
                     .controller
                     .button_for(GamepadAction::Confirm)
-                    .map(bindable_to_gamepad_button)
-                    .unwrap_or(GamepadButton::South),
+                    .map(bindable_to_gamepad_button),
                 settings
                     .draft
                     .controller
@@ -2884,14 +2917,15 @@ pub(super) fn handle_input(world: &mut World) {
                     .map(bindable_to_gamepad_button),
             )
         } else {
-            (GamepadButton::South, Some(GamepadButton::East))
+            (Some(GamepadButton::South), Some(GamepadButton::East))
         };
-        gp_confirm |= pad.just_pressed(confirm_btn);
+        gp_confirm |= confirm_btn.is_some_and(|btn| pad.just_pressed(btn));
         if let Some(b) = back_btn {
             gp_back |= pad.just_pressed(b);
             gp_back_held |= pad.pressed(b);
         }
-        let is_confirm_or_back = |btn: GamepadButton| btn == confirm_btn || back_btn == Some(btn);
+        let is_confirm_or_back =
+            |btn: GamepadButton| Some(btn) == confirm_btn || back_btn == Some(btn);
         if !is_confirm_or_back(GamepadButton::RightTrigger) {
             gp_tab_next |= pad.just_pressed(GamepadButton::RightTrigger);
         }
@@ -2905,14 +2939,15 @@ pub(super) fn handle_input(world: &mut World) {
             gp_reset_tab |= pad.just_pressed(GamepadButton::North);
         }
 
-        if pad.just_pressed(GamepadButton::DPadUp) {
+        let nav = |btn| !is_confirm_or_back(btn) && pad.just_pressed(btn);
+        if nav(GamepadButton::DPadUp) {
             gp_dpad_y = -1;
-        } else if pad.just_pressed(GamepadButton::DPadDown) {
+        } else if nav(GamepadButton::DPadDown) {
             gp_dpad_y = 1;
         }
-        if pad.just_pressed(GamepadButton::DPadLeft) {
+        if nav(GamepadButton::DPadLeft) {
             gp_dpad_x = -1;
-        } else if pad.just_pressed(GamepadButton::DPadRight) {
+        } else if nav(GamepadButton::DPadRight) {
             gp_dpad_x = 1;
         }
         if gp_dpad_x == 0 && gp_dpad_y == 0 {
@@ -2966,9 +3001,21 @@ pub(super) fn handle_input(world: &mut World) {
     }
 
     if let Some(mut settings) = settings_opt.take() {
-        if let Some(hr) = row_hovered {
-            ui.hovered_row = Some(hr);
+        let previous_focus = (ui.tab, ui.focus_zone, ui.selected_row);
+        let keyboard_nav = keyboard.get_just_pressed().next().is_some()
+            || gp_dpad_x != 0
+            || gp_dpad_y != 0
+            || gp_confirm;
+        if keyboard_nav {
+            ui.hovered_row = None;
+        } else if cursor != ui.last_cursor
+            || row_hovered.is_none()
+            || wheel_lines.abs() > 0.1
+            || left_pressed
+        {
+            ui.hovered_row = row_hovered;
         }
+        ui.last_cursor = cursor;
 
         // Release gate ensures keys held on entry don't confirm immediately
         if ui.release_gate {
@@ -2988,6 +3035,12 @@ pub(super) fn handle_input(world: &mut World) {
         }
 
         let current_rows = rows_for_tab(ui.tab);
+        let max_scroll = measured.map_or_else(
+            || (current_rows.len() as f32 * ROW_STRIDE_PX - 220.).max(0.),
+            |(_, node, _)| ((node.content_size().y - node.size().y) * units).max(0.),
+        );
+        let original_scroll = ui.scroll_y.clamp(0., max_scroll);
+        ui.scroll_y = original_scroll;
 
         // Active modal takes exclusive priority over normal Settings controls
         if let Some(modal) = ui.active_modal {
@@ -3037,6 +3090,11 @@ pub(super) fn handle_input(world: &mut World) {
                         close_modal = true;
                     } else {
                         for code in keyboard.get_just_pressed() {
+                            if matches!(code, KeyCode::F2 | KeyCode::F12) {
+                                ui.last_conflict_notice = Some("F2 renames a creature and F12 takes a screenshot. Choose another key.".into());
+                                close_modal = true;
+                                break;
+                            }
                             if let Some(bind_key) = keycode_to_bindable(*code) {
                                 ui.last_conflict_notice =
                                     settings.draft.kbm.rebind_key(action, slot, bind_key);
@@ -3269,8 +3327,7 @@ pub(super) fn handle_input(world: &mut World) {
             }
 
             // Apply scroll wheel
-            if wheel_lines.abs() > 0.1 {
-                let max_scroll = ((current_rows.len() as f32) * ROW_STRIDE_PX - 220.0).max(0.0);
+            if wheel_lines.abs() > 0.1 && ui.dragging_slider.is_none() {
                 ui.scroll_y = (ui.scroll_y - wheel_lines).clamp(0.0, max_scroll);
             }
 
@@ -3282,7 +3339,6 @@ pub(super) fn handle_input(world: &mut World) {
                         AccessibleAction::ScrollUp | AccessibleAction::ScrollDown
                     )
                 {
-                    let max_scroll = ((current_rows.len() as f32) * ROW_STRIDE_PX - 220.0).max(0.0);
                     let delta = if req_action == AccessibleAction::ScrollUp {
                         -ROW_STRIDE_PX * 3.0
                     } else {
@@ -3514,8 +3570,6 @@ pub(super) fn handle_input(world: &mut World) {
 
                 match ui.focus_zone {
                     FocusZone::Rows => {
-                        let prev_row = ui.selected_row;
-                        let prev_zone = ui.focus_zone;
                         if down {
                             if ui.selected_row + 1 >= row_count {
                                 ui.focus_zone = FocusZone::Footer;
@@ -3609,18 +3663,6 @@ pub(super) fn handle_input(world: &mut World) {
                                 }
                             }
                         }
-                        // Auto-keep focused row scrolled into visible viewport only when selection changes
-                        if ui.focus_zone == FocusZone::Rows
-                            && (ui.selected_row != prev_row || prev_zone != FocusZone::Rows)
-                        {
-                            let row_top = ui.selected_row as f32 * ROW_STRIDE_PX;
-                            let view_h = (ui.last_panel_size.y - 170.0).max(80.0);
-                            if row_top < ui.scroll_y {
-                                ui.scroll_y = row_top;
-                            } else if row_top + ROW_STRIDE_PX > ui.scroll_y + view_h {
-                                ui.scroll_y = (row_top + ROW_STRIDE_PX - view_h).max(0.0);
-                            }
-                        }
                     }
                     FocusZone::Footer => {
                         if up {
@@ -3648,6 +3690,25 @@ pub(super) fn handle_input(world: &mut World) {
                                 &mut exit_to_main,
                             );
                         }
+                    }
+                }
+            }
+            // Use actual layout bounds, including wrapped rows, viewport padding
+            // and DPI scaling. A wheel scroll alone must not refocus the old row.
+            if ui.tab == previous_focus.0
+                && ui.focus_zone == FocusZone::Rows
+                && (previous_focus != (ui.tab, ui.focus_zone, ui.selected_row) || keyboard_nav)
+            {
+                if let Some((_, view, transform)) = measured {
+                    if let Some((_, row, pos)) = world
+                        .query::<(&SettingsRow, &ComputedNode, &UiGlobalTransform)>()
+                        .iter(world)
+                        .find(|(r, _, _)| r.0 == ui.selected_row)
+                    {
+                        let center = (pos.translation.y - transform.translation.y) * units;
+                        let room = ((view.size().y - row.size().y) * units * 0.5 - 6.).max(0.);
+                        ui.scroll_y = (original_scroll + center - center.clamp(-room, room))
+                            .clamp(0., max_scroll);
                     }
                 }
             }
@@ -3817,6 +3878,26 @@ fn modal_view(
     }
 }
 
+// Rewriting every hidden row dirties the Bevy layout and accessibility trees.
+// Cache only what can change the presentation. Timer text updates once per second.
+#[derive(Resource, PartialEq)]
+struct SettingsPresentation {
+    viewport: Vec2,
+    ui: SettingsUiState,
+    draft: PlayerSettings,
+    dirty: bool,
+    input: ActiveInputKind,
+    prompts: ControllerPromptStyle,
+    restart: bool,
+    notices: [Option<String>; 3],
+    seconds: Option<u32>,
+    monitors: Vec<(Entity, UVec2, String, Option<u32>)>,
+    hovered_button: Option<Entity>,
+}
+
+#[derive(Resource)]
+struct SettingsHidden;
+
 pub(super) fn sync_and_adapt(world: &mut World, viewport: Vec2) {
     let menu_open_settings = world
         .get_resource::<MenuState>()
@@ -3825,6 +3906,56 @@ pub(super) fn sync_and_adapt(world: &mut World, viewport: Vec2) {
     world.init_resource::<SettingsUiState>();
     world.init_resource::<SettingsInputCursors>();
     let ui = world.resource::<SettingsUiState>().clone();
+    if !menu_open_settings {
+        if world.contains_resource::<SettingsHidden>() {
+            return;
+        }
+        world.remove_resource::<SettingsPresentation>();
+        world.insert_resource(SettingsHidden);
+    } else {
+        world.remove_resource::<SettingsHidden>();
+        let hovered_button = world
+            .query_filtered::<(Entity, &Interaction), Or<(With<SettingsTabBtn>, With<SettingsFooterBtn>)>>()
+            .iter(world)
+            .find_map(|(e, interaction)| (*interaction == Interaction::Hovered).then_some(e));
+        if let Some(ps) = world.get_resource::<PlayerSettingsState>() {
+            let next = SettingsPresentation {
+                viewport,
+                ui: ui.clone(),
+                draft: ps.draft.clone(),
+                dirty: ps.is_dirty(),
+                input: ps.active_input,
+                prompts: ps.effective_prompt_style(),
+                restart: ps.restart_required_pending,
+                notices: [
+                    ps.save_error_notice.clone(),
+                    ps.recovery_notice.clone(),
+                    ps.status_notice.clone(),
+                ],
+                seconds: ps
+                    .pending_display_revert
+                    .as_ref()
+                    .map(|r| r.remaining_secs.ceil() as u32),
+                monitors: ps
+                    .monitors
+                    .iter()
+                    .map(|m| {
+                        (
+                            m.entity,
+                            m.physical_size,
+                            m.name.clone(),
+                            m.native_refresh_hz,
+                        )
+                    })
+                    .collect(),
+                hovered_button,
+            };
+            if world.get_resource::<SettingsPresentation>() == Some(&next) {
+                return;
+            }
+            world.insert_resource(next);
+        }
+    }
     let settings_opt = world.get_resource::<PlayerSettingsState>().cloned();
     let default_settings = PlayerSettings::default();
     let active_settings = settings_opt
@@ -4078,7 +4209,7 @@ pub(super) fn sync_and_adapt(world: &mut World, viewport: Vec2) {
         );
         let active = btn.0 == ui.tab;
         bg.0 = if active {
-            ink::JADE.with_alpha(0.35)
+            Color::srgb(0.10, 0.34, 0.31)
         } else if *int == Interaction::Hovered {
             Color::srgb(0.16, 0.28, 0.30)
         } else {
@@ -4133,9 +4264,9 @@ pub(super) fn sync_and_adapt(world: &mut World, viewport: Vec2) {
                 txt.0 = msg.clone();
             }
             color.0 = if is_save_err {
-                Color::srgb(0.96, 0.45, 0.40)
+                Color::srgb(0.55, 0.09, 0.06)
             } else {
-                Color::srgb(0.96, 0.80, 0.42)
+                Color::srgb(0.24, 0.18, 0.08)
             };
         } else {
             node.display = Display::None;
@@ -4560,17 +4691,11 @@ pub(super) fn sync_and_adapt(world: &mut World, viewport: Vec2) {
             let confirm = active_settings
                 .controller
                 .button_for(GamepadAction::Confirm)
-                .map_or_else(
-                    || crate::player_settings::BindableGamepadButton::South.label_for(prompt_style),
-                    |b| b.label_for(prompt_style),
-                );
+                .map_or("Unbound", |b| b.label_for(prompt_style));
             let back = active_settings
                 .controller
                 .button_for(GamepadAction::Back)
-                .map_or_else(
-                    || crate::player_settings::BindableGamepadButton::East.label_for(prompt_style),
-                    |b| b.label_for(prompt_style),
-                );
+                .map_or("Unbound", |b| b.label_for(prompt_style));
             let x = crate::player_settings::BindableGamepadButton::West.label_for(prompt_style);
             let y = crate::player_settings::BindableGamepadButton::North.label_for(prompt_style);
             let lb =
@@ -4896,6 +5021,177 @@ mod tests {
         world.run_system_cached(adapt_layout).unwrap();
         assert!(controls.iter(world).any(|a| !a.is_hidden()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_setting_routes_to_a_value_binding_or_test_and_discards_cleanly() {
+        let dir = temp_dir("settings-matrix");
+        let mut ps = test_settings_state(&dir);
+        for tab in SettingsTab::ALL {
+            for id in rows_for_tab(tab) {
+                let mut ui = SettingsUiState { tab, ..default() };
+                let mut audio = Some(AudioEventQueue::default());
+                let before = value_label(&ps, id);
+                adjust_setting(&mut ps, &mut ui, id, 1, &mut audio);
+                match id {
+                    SettingId::TestAudio => assert!(matches!(
+                        audio.as_ref().unwrap().pending.last(),
+                        Some(AudioCue::TestTone)
+                    )),
+                    SettingId::PadTestVibration => {
+                        assert!(std::mem::take(&mut ps.test_rumble_requested))
+                    }
+                    SettingId::Keybind(a) => assert_eq!(
+                        ui.active_modal,
+                        Some(SettingsModal::CaptureKey {
+                            action: a,
+                            slot: BindingSlotIndex::Primary
+                        })
+                    ),
+                    SettingId::PadBind(a) => assert_eq!(
+                        ui.active_modal,
+                        Some(SettingsModal::CaptureGamepad { action: a })
+                    ),
+                    _ => {
+                        if before == value_label(&ps, id) {
+                            adjust_setting(&mut ps, &mut ui, id, -1, &mut audio);
+                        }
+                        assert_ne!(before, value_label(&ps, id), "{id:?}");
+                        assert!(ps.is_dirty(), "{id:?}");
+                        if matches!(meta(id).kind, ControlKind::Slider | ControlKind::AudioBus) {
+                            for end in [0., 1.] {
+                                apply_slider_fraction(&mut ps.draft, id, end);
+                                assert_eq!(slider_fraction(&ps.draft, id), Some(end), "{id:?}");
+                            }
+                        }
+                    }
+                }
+                ps.discard_draft();
+                assert_eq!(before, value_label(&ps, id), "{id:?}");
+                assert!(!ps.is_dirty());
+            }
+        }
+    }
+
+    #[test]
+    fn mouse_reaches_every_tab_and_drags_audio_from_real_layout_coordinates() {
+        let mut app = super::super::load_tests::accessible_input::cpu_ui_app();
+        app.insert_resource(test_settings_state(&temp_dir("mouse-layout")));
+        app.world_mut()
+            .resource_mut::<MenuState>()
+            .open_for_settings_test();
+        app.update();
+        app.update();
+        let release_left = |app: &mut App| {
+            // The CPU fixture has no InputPlugin. Supply the release edge that
+            // ui_focus_system uses to clear a button's pressed state.
+            let mut mouse = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+            mouse.clear();
+            mouse.release(MouseButton::Left);
+            app.update();
+            app.world_mut()
+                .resource_mut::<ButtonInput<MouseButton>>()
+                .clear();
+        };
+        let point_at = |app: &mut App, entity: Entity, fraction: f32| {
+            let world = app.world_mut();
+            let center = world.get::<UiGlobalTransform>(entity).unwrap().translation;
+            let width = world.get::<ComputedNode>(entity).unwrap().size().x;
+            assert!(width > 0.);
+            let position = center + Vec2::X * width * (fraction - 0.5);
+            world
+                .query_filtered::<&mut Window, With<PrimaryWindow>>()
+                .single_mut(world)
+                .unwrap()
+                .set_cursor_position(Some(position));
+            app.update();
+        };
+        for tab in SettingsTab::ALL.into_iter().chain([SettingsTab::Audio]) {
+            let world = app.world_mut();
+            let entity = world
+                .query::<(Entity, &SettingsTabBtn)>()
+                .iter(world)
+                .find(|(_, b)| b.0 == tab)
+                .unwrap()
+                .0;
+            point_at(&mut app, entity, 0.5);
+            assert_eq!(
+                app.world().get::<Interaction>(entity),
+                Some(&Interaction::Hovered),
+                "{tab:?}"
+            );
+            app.world_mut()
+                .resource_mut::<ButtonInput<MouseButton>>()
+                .press(MouseButton::Left);
+            app.update();
+            assert_eq!(app.world().resource::<SettingsUiState>().tab, tab);
+            release_left(&mut app);
+        }
+        let world = app.world_mut();
+        let track = world
+            .query::<(Entity, &SettingsSliderTrack)>()
+            .iter(world)
+            .find(|(_, t)| t.0 == 0)
+            .unwrap()
+            .0;
+        point_at(&mut app, track, 0.25);
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        app.update();
+        let volume = |app: &App| {
+            app.world()
+                .resource::<PlayerSettingsState>()
+                .draft
+                .audio
+                .master_volume
+        };
+        assert!(volume(&app).abs_diff(25) <= 1);
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .clear();
+        point_at(&mut app, track, 0.75);
+        assert!(volume(&app).abs_diff(75) <= 1);
+        release_left(&mut app);
+        point_at(&mut app, track, 0.5);
+        assert!(volume(&app).abs_diff(75) <= 1);
+    }
+
+    #[test]
+    fn held_pointer_cannot_activate_another_tab_or_button() {
+        let dir = temp_dir("settings-pointer");
+        let mut app = settings_test_app(&dir);
+        step_settings_ui(&mut app);
+        let world = app.world_mut();
+        let graphics = world
+            .query::<(Entity, &SettingsTabBtn)>()
+            .iter(world)
+            .find(|(_, b)| b.0 == SettingsTab::Graphics)
+            .unwrap()
+            .0;
+        world
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        world
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .clear_just_pressed(MouseButton::Left);
+        world.entity_mut(graphics).insert(Interaction::Pressed);
+        step_settings_ui(&mut app);
+        assert_eq!(
+            app.world().resource::<SettingsUiState>().tab,
+            SettingsTab::Display
+        );
+        let world = app.world_mut();
+        world.resource_mut::<ButtonInput<MouseButton>>().reset_all();
+        world
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        world.entity_mut(graphics).insert(Interaction::Pressed);
+        step_settings_ui(&mut app);
+        assert_eq!(
+            app.world().resource::<SettingsUiState>().tab,
+            SettingsTab::Graphics
+        );
     }
 
     #[test]
@@ -6188,6 +6484,9 @@ mod tests {
                 y: -3.0,
                 window: Entity::PLACEHOLDER,
             });
+        app.world_mut()
+            .resource_mut::<Messages<MouseWheel>>()
+            .update();
         step_settings_ui(&mut app);
         let scrolled = app.world().resource::<SettingsUiState>().scroll_y;
         assert!(scrolled > 0.0);

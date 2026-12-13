@@ -376,6 +376,7 @@ struct MenuShortcuts {
     quick_load: bool,
     map_cursor: bool,
     editing_seed: bool,
+    map: bool,
     gp_map: bool,
     gp_open: bool,
     gp_up: bool,
@@ -397,6 +398,7 @@ impl MenuShortcuts {
             quick_load: keyboard.just_pressed(KeyCode::KeyL),
             map_cursor: false,
             editing_seed: false,
+            map: keyboard.just_pressed(KeyCode::KeyM),
             gp_map: false,
             gp_open: false,
             gp_up: false,
@@ -520,7 +522,7 @@ impl MenuState {
         }
         if self.screen == Screen::Map
             && (keyboard.just_pressed(KeyCode::Escape)
-                || keyboard.just_pressed(KeyCode::KeyM)
+                || shortcuts.map
                 || shortcuts.gp_back
                 || shortcuts.gp_map)
         {
@@ -548,7 +550,7 @@ impl MenuState {
                 action = Some(Action::Garden);
             } else if shortcuts.expose {
                 action = Some(Action::Expose);
-            } else if keyboard.just_pressed(KeyCode::KeyM) || shortcuts.gp_map {
+            } else if shortcuts.map || shortcuts.gp_map {
                 action = Some(Action::Map);
             } else if shortcuts.quick_load {
                 action = Some(Action::Load);
@@ -1184,7 +1186,7 @@ fn handle_input_with_availability(world: &mut World, availability: LoadAvailabil
         .query::<(&MenuButton, Ref<Interaction>)>()
         .iter(world)
         .filter(|(_, interaction)| {
-            interaction.is_changed() && **interaction == Interaction::Pressed
+            left_pressed && interaction.is_changed() && **interaction == Interaction::Pressed
         })
         .map(|(button, _)| (button.screen, button.action))
         .collect::<Vec<_>>();
@@ -1210,6 +1212,10 @@ fn handle_input_with_availability(world: &mut World, availability: LoadAvailabil
         .iter(world)
         .next()
         .is_none_or(|window| window.focused);
+    if !focused {
+        keyboard.clear();
+        clicks.clear();
+    }
     world.resource_scope(|world, mut state: Mut<MenuState>| {
         let mut action = None;
         let mut focus_index = None;
@@ -1288,12 +1294,8 @@ fn handle_input_with_availability(world: &mut World, availability: LoadAvailabil
                 .is_some_and(|ux| ux.settings.paused)
         }
     };
-    let cursor = world
-        .query_filtered::<&Window, With<PrimaryWindow>>()
-        .iter(world)
-        .next()
-        .and_then(Window::physical_cursor_position);
     let active_screen = world.resource::<MenuState>().screen;
+    let cursor = ui_cursor(world);
     let confirm_hit = cursor.is_some_and(|cursor| {
         world
             .query::<(&MenuButton, &ComputedNode, &bevy::ui::UiGlobalTransform)>()
@@ -1317,7 +1319,16 @@ fn handle_input_with_availability(world: &mut World, availability: LoadAvailabil
                 ps,
                 &keyboard,
                 crate::player_settings::GameAction::OpenSpeech,
-            ) || keyboard.just_pressed(KeyCode::KeyY),
+            ) || super::settings_runtime::is_action_just_pressed(
+                ps,
+                &keyboard,
+                crate::player_settings::GameAction::OpenFamily,
+            ),
+            map: super::settings_runtime::is_action_just_pressed(
+                ps,
+                &keyboard,
+                crate::player_settings::GameAction::OpenMap,
+            ),
             garden: super::settings_runtime::is_action_just_pressed(
                 ps,
                 &keyboard,
@@ -1367,12 +1378,19 @@ fn handle_input_with_availability(world: &mut World, availability: LoadAvailabil
             bevy::input::gamepad::GamepadButton::Select,
         );
         for pad in world.query::<&Gamepad>().iter(world) {
+            if !focused {
+                continue;
+            }
             s.gp_open |= open_btn.is_some_and(|b| pad.just_pressed(b));
             s.gp_confirm |= confirm_btn.is_some_and(|b| pad.just_pressed(b));
             s.gp_back |= back_btn.is_some_and(|b| pad.just_pressed(b));
             s.gp_map |= map_btn.is_some_and(|b| pad.just_pressed(b));
-            s.gp_up |= pad.just_pressed(bevy::input::gamepad::GamepadButton::DPadUp);
-            s.gp_down |= pad.just_pressed(bevy::input::gamepad::GamepadButton::DPadDown);
+            let nav = |button| {
+                ![confirm_btn, back_btn, open_btn, map_btn].contains(&Some(button))
+                    && pad.just_pressed(button)
+            };
+            s.gp_up |= nav(bevy::input::gamepad::GamepadButton::DPadUp);
+            s.gp_down |= nav(bevy::input::gamepad::GamepadButton::DPadDown);
         }
         s
     };
@@ -1522,6 +1540,24 @@ fn handle_input_with_availability(world: &mut World, availability: LoadAvailabil
             wheel.clear();
         }
     }
+}
+
+// Bevy's UI transforms are relative to the viewport, including when the
+// display uses letterboxing. Match the coordinates used by ui_focus_system.
+fn ui_cursor(world: &mut World) -> Option<Vec2> {
+    let cursor = world
+        .query_filtered::<&Window, With<PrimaryWindow>>()
+        .iter(world)
+        .next()?
+        .physical_cursor_position()?;
+    let offset = world
+        .query_filtered::<&bevy::ui::ComputedUiTargetCamera, With<MenuRoot>>()
+        .iter(world)
+        .find_map(|target| target.get())
+        .and_then(|entity| world.get::<Camera>(entity))
+        .and_then(|camera| camera.viewport.as_ref())
+        .map_or(Vec2::ZERO, |vp| vp.physical_position.as_vec2());
+    Some(cursor - offset)
 }
 
 pub(super) fn save(

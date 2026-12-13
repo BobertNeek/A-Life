@@ -42,33 +42,185 @@ pub(super) fn zoom_camera(world: &mut World) {
 }
 
 #[cfg(feature = "gpu-runtime")]
-pub(crate) fn try_scroll_between_ticks(world: &mut World) -> bool {
+pub(crate) fn camera_navigation_only_between_ticks(world: &mut World) -> bool {
     use bevy::prelude::{Interaction, Query};
 
     fn camera_only(
         menu_state: Option<Res<menu::MenuState>>,
         dock: Option<Res<care_dock::State>>,
+        ux: Option<Res<Fvr05ProductionUxStateResource>>,
         conversation: Option<Res<ProductionConversationLineageUiState>>,
         pad: Option<Res<settings_runtime::GamepadWorldInput>>,
         interactions: Query<&Interaction>,
     ) -> bool {
         // UI capture is ordinarily refreshed in Update. Check this frame's
-        // hover as well, before allowing the camera to take the wheel.
+        // hover/press and modal states before letting camera-only controls
+        // bypass waiting for the live tick worker.
         menu::world_input_allowed(menu_state)
-            && !dock
-                .as_ref()
-                .is_some_and(|s| s.hand_focus.is_some() || s.framing.is_some())
+            && !dock.as_ref().is_some_and(|s| {
+                s.hand_focus.is_some()
+                    || s.framing.is_some()
+                    || s.garden_armed
+                    || s.garden_ground_click
+            })
             && care_dock::world_input_allowed(dock)
+            && !ux.as_ref().is_some_and(|s| s.debug_mode)
             && !conversation.is_some_and(|s| s.blocks_world_shortcuts())
-            && !pad.is_some_and(|s| s.zoom_delta != 0.)
+            && !pad.is_some_and(|s| s.zoom_delta != 0. || !s.just_pressed.is_empty())
             && interactions.iter().all(|i| *i == Interaction::None)
     }
 
-    if !world.run_system_cached(camera_only).unwrap_or(false) {
+    world.run_system_cached(camera_only).unwrap_or(false)
+}
+
+#[cfg(feature = "gpu-runtime")]
+pub(crate) fn is_camera_only_key(world: &World, key: KeyCode) -> bool {
+    use crate::player_settings::GameAction;
+
+    if let Some(keyboard) = world.get_resource::<ButtonInput<KeyCode>>() {
+        if keyboard.any_pressed([
+            KeyCode::ControlLeft,
+            KeyCode::ControlRight,
+            KeyCode::AltLeft,
+            KeyCode::AltRight,
+            KeyCode::SuperLeft,
+            KeyCode::SuperRight,
+        ]) {
+            return false;
+        }
+    }
+    if matches!(
+        key,
+        KeyCode::Escape
+            | KeyCode::Enter
+            | KeyCode::NumpadEnter
+            | KeyCode::Tab
+            | KeyCode::Backspace
+            | KeyCode::Space
+            | KeyCode::KeyM
+            | KeyCode::KeyN
+            | KeyCode::KeyQ
+            | KeyCode::Digit1
+            | KeyCode::Digit2
+            | KeyCode::Digit3
+            | KeyCode::F1
+            | KeyCode::F2
+            | KeyCode::F3
+            | KeyCode::F4
+            | KeyCode::F5
+            | KeyCode::F6
+            | KeyCode::F7
+            | KeyCode::F8
+            | KeyCode::F9
+            | KeyCode::F10
+            | KeyCode::F11
+            | KeyCode::F12
+    ) {
+        return false;
+    }
+    const CAMERA_ONLY_ACTIONS: [GameAction; 6] = [
+        GameAction::PanUp,
+        GameAction::PanDown,
+        GameAction::PanLeft,
+        GameAction::PanRight,
+        GameAction::CameraOrbit,
+        GameAction::CameraIsometric,
+    ];
+    let settings = world.get_resource::<settings_runtime::PlayerSettingsState>();
+    let action_uses_key = |action: GameAction| {
+        let slot = settings.map_or_else(
+            || action.default_slot(),
+            |s| s.live_preview().kbm.slot_for(action),
+        );
+        [slot.primary, slot.secondary]
+            .into_iter()
+            .flatten()
+            .any(|bound| settings_runtime::bindable_to_keycode(bound) == key)
+    };
+    CAMERA_ONLY_ACTIONS.into_iter().any(action_uses_key)
+        && !GameAction::ALL
+            .into_iter()
+            .any(|action| !CAMERA_ONLY_ACTIONS.contains(&action) && action_uses_key(action))
+}
+
+#[cfg(feature = "gpu-runtime")]
+fn apply_camera_mode_between_ticks(
+    keyboard: Res<ButtonInput<KeyCode>>,
+    settings: Option<Res<settings_runtime::PlayerSettingsState>>,
+    mut cameras: bevy::prelude::Query<(
+        &mut Transform,
+        &mut Projection,
+        &mut Fvr03ProductionVoxelCamera,
+    )>,
+    scene: Res<Fvr03ProductionVoxelSceneResource>,
+    terrain: Option<Res<creature_grounding::SelectedTerrain>>,
+) {
+    let s_ref = settings.as_deref();
+    let next_mode = if settings_runtime::is_action_just_pressed(
+        s_ref,
+        &keyboard,
+        crate::player_settings::GameAction::CameraOrbit,
+    ) {
+        Some(Fvr03ProductionVoxelCameraMode::Orbit)
+    } else if settings_runtime::is_action_just_pressed(
+        s_ref,
+        &keyboard,
+        crate::player_settings::GameAction::CameraIsometric,
+    ) {
+        Some(Fvr03ProductionVoxelCameraMode::OrthographicIsometric)
+    } else {
+        None
+    };
+    let Some(next_mode) = next_mode else {
+        return;
+    };
+    let extent = production_camera_extent(scene.profile_id);
+    let dist_scale = s_ref.map_or(1.0, |s| {
+        s.live_preview()
+            .gameplay
+            .default_camera_distance
+            .scale_factor()
+    });
+    let v2_terrain = terrain
+        .as_deref()
+        .filter(|terrain| island::is_v2(&terrain.0))
+        .map(|terrain| &terrain.0);
+    for (mut transform, mut projection, mut camera) in &mut cameras {
+        configure_camera_view_and_distance(
+            &mut transform,
+            &mut projection,
+            &mut camera,
+            next_mode,
+            dist_scale,
+            false,
+            extent,
+            v2_terrain,
+        );
+    }
+}
+
+#[cfg(all(test, feature = "gpu-runtime"))]
+fn try_scroll_between_ticks(world: &mut World) -> bool {
+    if !camera_navigation_only_between_ticks(world) {
         return false;
     }
     zoom_camera(world);
     true
+}
+
+#[cfg(feature = "gpu-runtime")]
+pub(crate) fn drive_camera_between_ticks(world: &mut World) {
+    if world
+        .get_resource::<bevy::ecs::message::Messages<MouseWheel>>()
+        .is_some_and(|events| !events.is_empty())
+    {
+        zoom_camera(world);
+    }
+    if world.contains_resource::<Fvr03ProductionVoxelSceneResource>()
+        && world.contains_resource::<ButtonInput<KeyCode>>()
+    {
+        let _ = world.run_system_cached(apply_camera_mode_between_ticks);
+    }
 }
 
 fn apply_zoom(
@@ -191,6 +343,19 @@ fn drag_pan_world_delta(
     }
 }
 
+// Project screen motion onto the ground around the field camera's focus.
+// Bound the depth and slope so a near-horizontal view can't fling the island away.
+fn field_drag_delta(pose: &Transform, fov: f32, depth: f32, pixels: Vec2, height: f32) -> Vec3 {
+    let extent = 2.0 * depth.clamp(1., 80.) * (fov * 0.5).tan();
+    let right = (pose.rotation * Vec3::X).with_y(0.).normalize_or_zero();
+    let forward = (pose.rotation * Vec3::NEG_Z).with_y(0.).normalize_or_zero();
+    let slope = pose.forward().y.abs().max(0.15);
+    if !pixels.is_finite() || !extent.is_finite() || !height.is_finite() || height <= 1.0 {
+        return Vec3::ZERO;
+    }
+    (forward * (pixels.y / slope) - right * pixels.x) * (extent / height)
+}
+
 fn sample_drag_delta(
     anchor: &mut Option<Vec2>,
     cursor: Option<Vec2>,
@@ -227,8 +392,9 @@ pub(super) fn pan_camera(
     windows: bevy::prelude::Query<&bevy::window::Window, With<bevy::window::PrimaryWindow>>,
     scene: Res<Fvr03ProductionVoxelSceneResource>,
     mut follow: ResMut<Fvr04ProductionCreatureFollowResource>,
+    terrain: Option<Res<creature_grounding::SelectedTerrain>>,
     mut cameras: bevy::prelude::Query<
-        (&mut Transform, &Projection),
+        (&mut Transform, &Projection, Option<&Camera>),
         With<Fvr03ProductionVoxelCamera>,
     >,
     ux: Option<Res<Fvr05ProductionUxStateResource>>,
@@ -296,7 +462,6 @@ pub(super) fn pan_camera(
         if drag_delta == Vec2::ZERO {
             return;
         }
-        follow.enabled = false;
         let scaled_drag = settings_ref.map_or(drag_delta, |s| {
             let k = &s.live_preview().kbm;
             let sx =
@@ -306,8 +471,23 @@ pub(super) fn pan_camera(
             Vec2::new(drag_delta.x * sx, drag_delta.y * sy)
         });
         let extent = production_camera_extent(scene.profile_id);
-        let window_height = window.height();
-        for (mut camera, projection) in &mut cameras {
+        for (mut camera, projection, view) in &mut cameras {
+            let window_height = view
+                .and_then(Camera::logical_viewport_size)
+                .map_or(window.height(), |v| v.y);
+            if let Projection::Perspective(p) = projection {
+                let depth = terrain.as_ref().map_or(24., |t| {
+                    camera
+                        .translation
+                        .distance(island::focus_on_surface(&camera, t.0.surface()))
+                });
+                let delta = field_drag_delta(&camera, p.fov, depth, scaled_drag, window_height);
+                if delta != Vec3::ZERO {
+                    follow.enabled = false;
+                    camera.translation += delta;
+                }
+                continue;
+            }
             let Projection::Orthographic(p) = projection else {
                 continue;
             };
@@ -317,8 +497,12 @@ pub(super) fn pan_camera(
             };
             let right = camera.rotation * Vec3::X;
             let up = camera.rotation * Vec3::Y;
-            camera.translation +=
+            let delta =
                 drag_pan_world_delta(scaled_drag, window_height, extent, p.scale, right, up);
+            if delta != Vec3::ZERO {
+                follow.enabled = false;
+                camera.translation += delta;
+            }
         }
         return;
     }
@@ -364,7 +548,7 @@ pub(super) fn pan_camera(
     let pan_mult = settings_ref.map_or(1.0, |s| {
         f32::from(s.live_preview().kbm.pan_sensitivity) / 100.0
     });
-    for (mut camera, projection) in &mut cameras {
+    for (mut camera, projection, _) in &mut cameras {
         let scale = match projection {
             Projection::Orthographic(p) => p.scale,
             _ => 1.0,
@@ -516,6 +700,19 @@ mod tests {
             zoom_scale(close, -10000.0, None),
             PRODUCTION_CAMERA_MAX_ZOOM
         );
+    }
+
+    #[test]
+    fn field_drag_tracks_zoom_inversion_and_viewport_scale() {
+        let pose = Transform::from_xyz(0., 5., 24.).looking_at(Vec3::ZERO, Vec3::Y);
+        let drag = |fov, pixels, h| field_drag_delta(&pose, fov, 24., pixels, h);
+        let p = Vec2::new(120., 40.);
+        let d = drag(0.8, p, 900.);
+        assert!(d.x < 0. && d.z < 0. && d.y == 0.);
+        assert_eq!(-d, drag(0.8, -p, 900.));
+        assert_eq!(d, drag(0.8, p * 2., 1800.));
+        assert!(drag(0.6, p, 900.).length() < d.length());
+        assert_eq!(drag(0.8, p, 0.), Vec3::ZERO);
     }
 
     #[test]

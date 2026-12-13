@@ -981,7 +981,11 @@ pub enum GameAction {
     Fieldglass,
     PlayPause,
     Speed1x,
+    Speed2x,
+    Speed4x,
     SpeedMax,
+    OpenMap,
+    OpenFamily,
     QuickSave,
     QuickLoad,
     PhotoShutter,
@@ -992,7 +996,7 @@ pub enum GameAction {
 }
 
 impl GameAction {
-    pub const ALL: [Self; 32] = [
+    pub const ALL: [Self; 36] = [
         Self::PanUp,
         Self::PanDown,
         Self::PanLeft,
@@ -1017,7 +1021,11 @@ impl GameAction {
         Self::Fieldglass,
         Self::PlayPause,
         Self::Speed1x,
+        Self::Speed2x,
+        Self::Speed4x,
         Self::SpeedMax,
+        Self::OpenMap,
+        Self::OpenFamily,
         Self::QuickSave,
         Self::QuickLoad,
         Self::PhotoShutter,
@@ -1053,10 +1061,14 @@ impl GameAction {
             | Self::Fieldglass => GameActionCategory::Care,
             Self::PlayPause
             | Self::Speed1x
+            | Self::Speed2x
+            | Self::Speed4x
             | Self::SpeedMax
             | Self::QuickSave
             | Self::QuickLoad => GameActionCategory::Simulation,
-            Self::PhotoShutter
+            Self::OpenMap
+            | Self::OpenFamily
+            | Self::PhotoShutter
             | Self::GardenSurvey
             | Self::ToggleHelp
             | Self::SpeechNarration
@@ -1090,7 +1102,11 @@ impl GameAction {
             Self::Fieldglass => "Fieldglass",
             Self::PlayPause => "Play / Pause",
             Self::Speed1x => "Speed 1x",
+            Self::Speed2x => "Speed 2x",
+            Self::Speed4x => "Speed 4x",
             Self::SpeedMax => "Speed Max",
+            Self::OpenMap => "Island Map",
+            Self::OpenFamily => "Family Tree",
             Self::QuickSave => "Quick Save",
             Self::QuickLoad => "Quick Load",
             Self::PhotoShutter => "Take Photograph",
@@ -1127,7 +1143,11 @@ impl GameAction {
             Self::Fieldglass => (Some(BindableKey::KeyZ), None),
             Self::PlayPause => (Some(BindableKey::Space), Some(BindableKey::KeyP)),
             Self::Speed1x => (Some(BindableKey::Digit1), Some(BindableKey::BracketLeft)),
-            Self::SpeedMax => (Some(BindableKey::Digit2), Some(BindableKey::BracketRight)),
+            Self::Speed2x => (Some(BindableKey::Digit2), None),
+            Self::Speed4x => (Some(BindableKey::Digit4), None),
+            Self::SpeedMax => (Some(BindableKey::BracketRight), None),
+            Self::OpenMap => (Some(BindableKey::KeyM), None),
+            Self::OpenFamily => (Some(BindableKey::KeyY), None),
             Self::QuickSave => (Some(BindableKey::KeyS), None),
             Self::QuickLoad => (Some(BindableKey::KeyL), None),
             Self::PhotoShutter => (Some(BindableKey::F5), None),
@@ -1216,10 +1236,32 @@ impl KeyboardMouseSettings {
             self.drag_sensitivity_y = self.drag_sensitivity_x;
         }
         self.zoom_sensitivity = self.zoom_sensitivity.clamp(20, 300);
-        for action in GameAction::ALL {
+        // Only migrate the old, untouched Max shortcut. New defaults must
+        // never take a key that a player already assigned to another action.
+        if !self.keybindings.contains_key(&GameAction::Speed2x)
+            && self.keybindings.get(&GameAction::SpeedMax)
+                == Some(&KeyBindingSlot {
+                    primary: Some(BindableKey::Digit2),
+                    secondary: Some(BindableKey::BracketRight),
+                })
+        {
             self.keybindings
-                .entry(action)
-                .or_insert_with(|| action.default_slot());
+                .insert(GameAction::SpeedMax, GameAction::SpeedMax.default_slot());
+        }
+        for action in GameAction::ALL {
+            if self.keybindings.contains_key(&action) {
+                continue;
+            }
+            let free = |key: &BindableKey| {
+                !self
+                    .keybindings
+                    .values()
+                    .any(|s| s.primary == Some(*key) || s.secondary == Some(*key))
+            };
+            let mut slot = action.default_slot();
+            slot.primary = slot.primary.filter(free);
+            slot.secondary = slot.secondary.filter(free);
+            self.keybindings.insert(action, slot);
         }
     }
 
@@ -2636,6 +2678,31 @@ impl PlayerSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_shortcuts_migrate_old_defaults_without_stealing_custom_keys() {
+        use GameAction::*;
+        let mut kbm = KeyboardMouseSettings::default();
+        for action in [Speed2x, Speed4x, OpenMap, OpenFamily] {
+            kbm.keybindings.remove(&action);
+        }
+        kbm.keybindings.insert(
+            SpeedMax,
+            KeyBindingSlot {
+                primary: Some(BindableKey::Digit2),
+                secondary: Some(BindableKey::BracketRight),
+            },
+        );
+        kbm.rebind_key(Pet, BindingSlotIndex::Secondary, BindableKey::Digit4);
+        kbm.sanitize();
+        assert_eq!(kbm.slot_for(Speed2x), Speed2x.default_slot());
+        assert_eq!(kbm.slot_for(SpeedMax), SpeedMax.default_slot());
+        assert_eq!(kbm.slot_for(Speed4x), KeyBindingSlot::default());
+        assert_eq!(kbm.slot_for(Pet).secondary, Some(BindableKey::Digit4));
+        let previous = kbm.clone();
+        kbm.sanitize();
+        assert_eq!(previous, kbm);
+    }
 
     struct TempDirGuard(std::path::PathBuf);
     impl TempDirGuard {

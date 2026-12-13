@@ -203,7 +203,7 @@ pub(super) fn sync_tool(world: &mut World, selected: Option<StableVoxelObjectRef
             a.set_label(label);
             a.clear_disabled();
         } else {
-            a.set_label("Plant. U.");
+            a.set_label("Plant.");
             a.set_disabled();
         }
         border.set_if_neq(BorderColor::all(if armed {
