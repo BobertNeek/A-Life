@@ -18,6 +18,81 @@ struct Stone {
 }
 
 impl Stone {
+    // Water rounds off loose blocks, leaving broad faces where the rock
+    // split. Share the rings and both poles so the wet highlights can
+    // travel over the shoulders without a seam or a flat bottom cap.
+    fn river_stone(&mut self, center: Vec3, radius: f32, seed: u32) {
+        let (sides, rings) = if radius > 0.67 { (18, 9) } else { (10, 5) };
+        let start = self.positions.len() as u32;
+        let angle = scatter(seed) * std::f32::consts::TAU;
+        let turn = Quat::from_rotation_y(angle);
+        let stretch = radius
+            * Vec3::new(
+                0.91 + 0.31 * scatter(seed + 1),
+                0.72 + 0.23 * scatter(seed + 2),
+                0.68 + 0.25 * scatter(seed + 3),
+            );
+        let tint =
+            Vec3::new(0.083, 0.11, 0.133).lerp(Vec3::new(0.236, 0.199, 0.143), scatter(seed + 4));
+        let planes = [
+            (Vec3::new(0.82, 0.51, -0.24).normalize(), 0.82),
+            (Vec3::new(-0.26, 0.94, 0.19).normalize(), 0.89),
+            (Vec3::new(-0.93, 0.13, 0.42).normalize(), 0.86),
+        ];
+        let mut vertex = |dir: Vec3| {
+            let squared = dir * dir;
+            let block = squared.length().sqrt().recip();
+            let eroded = planes
+                .iter()
+                .fold(block, |r, (axis, cut)| r.min(cut / dir.dot(*axis).max(0.1)));
+            let ripple = 0.036 * (dir.x * 5.1 + dir.z * 3.3 + angle).sin()
+                + 0.029 * (dir.y * 6.2 - dir.z * 4.4 + angle).cos();
+            let mut p = dir * (0.33 + 0.67 * eroded + ripple);
+            p.x += p.y * 0.16;
+            p.y += p.z * 0.13;
+            self.positions
+                .push((center + turn * (p * stretch)).to_array());
+            self.colors
+                .push((tint * (0.8 + 0.24 * dir.y)).extend(1.).to_array());
+            self.normals.push([0.; 3]);
+        };
+        vertex(Vec3::NEG_Y);
+        for j in 1..=rings {
+            let latitude = std::f32::consts::PI * (j as f32 / (rings + 1) as f32 - 0.5);
+            let (height, width) = latitude.sin_cos();
+            for i in 0..sides {
+                let theta = std::f32::consts::TAU * i as f32 / sides as f32;
+                vertex(Vec3::new(width * theta.cos(), height, width * theta.sin()));
+            }
+        }
+        vertex(Vec3::Y);
+        let end = start + 1 + rings * sides;
+        let mut triangle = |a: u32, b: u32, c: u32| {
+            let at = |i: u32| Vec3::from_array(self.positions[i as usize]);
+            let face = (at(b) - at(a)).cross(at(c) - at(a));
+            for i in [a, b, c] {
+                let n = &mut self.normals[i as usize];
+                *n = (Vec3::from_array(*n) + face).to_array();
+                self.indices.push(i);
+            }
+        };
+        for i in 0..sides {
+            let mut a = start + 1 + i;
+            let mut b = start + 1 + (i + 1) % sides;
+            triangle(start, a, b);
+            for _ in 1..rings {
+                triangle(a, a + sides, b);
+                triangle(b, a + sides, b + sides);
+                a += sides;
+                b += sides;
+            }
+            triangle(end, b, a);
+        }
+        for n in &mut self.normals[start as usize..=end as usize] {
+            *n = Vec3::from_array(*n).normalize().to_array();
+        }
+    }
+
     fn face(&mut self, mut points: [Vec3; 4], mut corners: [Vec3; 4], tint: Vec3, wet: f32) {
         let [a, b, c, d] = points;
         let mut normal = (b - a).cross(c - a).normalize_or_zero();
@@ -409,15 +484,17 @@ fn gorge() -> Stone {
                 let s = seed + 2470 + j * 108;
                 let scale = 0.34 + 1.31 * scatter(s);
                 let x = sign * (fall.width * 0.33 + scatter(s + 1) * 3.8);
-                let p = fall.impact + Vec3::new(x, 0.04 - scale * 0.38, scatter(s + 2) * 4.5 - 2.2);
-                stone.slab(
-                    p,
-                    front,
-                    Vec3::new(scale, scale * 0.95, scale * 0.83),
-                    s + 10,
-                    1.,
-                    None,
-                );
+                let p = fall.impact + Vec3::new(x, -scale * 0.26, scatter(s + 2) * 4.5 - 2.2);
+                stone.river_stone(p, scale, s + 10);
+                if scale > 0.85 {
+                    let small = scale * (0.17 + 0.22 * scatter(s + 3));
+                    let toe = Vec3::new(
+                        x - sign * scale * 0.57,
+                        -small * 0.26,
+                        p.z - fall.impact.z + scale * 0.83,
+                    );
+                    stone.river_stone(fall.impact + toe, small, s + 20);
+                }
             }
         }
     }
@@ -470,9 +547,32 @@ fn cliff_ribs_stay_on_steep_ground_and_fit_the_geometry_budget() {
 }
 
 #[test]
+fn pool_stones_have_watertight_seams_and_outward_normals() {
+    for radius in [0.15, 0.66, 0.68, 1.65] {
+        let mut stone = Stone::default();
+        let center = CHUTES[0].impact;
+        stone.river_stone(center, radius, 827);
+        let mut edges = BTreeMap::new();
+        for face in stone.indices.chunks_exact(3) {
+            let at = |i: usize| Vec3::from_array(stone.positions[face[i] as usize]) - center;
+            assert!(at(0).dot(at(1).cross(at(2))) > 0.);
+            for i in 0..3 {
+                let a = face[i];
+                let b = face[(i + 1) % 3];
+                let normal = Vec3::from_array(stone.normals[a as usize]);
+                assert!(normal.is_normalized() && normal.dot(at(i)) > 0.);
+                *edges.entry((a.min(b), a.max(b))).or_insert(0) += 1;
+            }
+        }
+        assert!(!edges.is_empty() && edges.values().all(|&count| count == 2));
+    }
+}
+
+#[test]
 fn ledges_have_closed_caps_and_finite_facets() {
     let stone = gorge();
-    assert_eq!(stone.positions.len(), 3 * 2 * (18 + 11) * 144);
+    assert!(stone.positions.len() > 3 * 2 * 18 * 144);
+    assert!(stone.indices.len() / 3 < 32_000);
     assert!(stone
         .normals
         .iter()
