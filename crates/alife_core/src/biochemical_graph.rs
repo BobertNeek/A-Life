@@ -1260,6 +1260,9 @@ impl BiochemicalPhenotype {
         // Keep acute damage, contact, food and praise as discrete events.
         for row in &mut self.emitters {
             match (row.source, row.target) {
+                // A hatchling can already feel hunger. Its first meal must
+                // relieve that need and produce the paired reward pulse.
+                (Source::Nutrition, HUNGER | DOPAMINE) => row.developmental_expression_floor = 1.0,
                 (Source::EnergyDeficit, HUNGER) => {
                     // Reserve depletion adds up to one extra low-tissue secretion.
                     row.threshold = 0.20;

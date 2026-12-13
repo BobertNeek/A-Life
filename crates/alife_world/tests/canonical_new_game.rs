@@ -693,6 +693,24 @@ fn food_and_toy_variants_have_physical_gene_controlled_and_persistent_effects() 
 }
 
 #[test]
+fn first_meal_relieves_hunger_and_rewards_a_hatchling() {
+    use alife_core::{BodyEventDelta, OrganismId};
+    let game = phase3_game(2);
+    let founder = game.world.organism_registry().get(OrganismId(1)).unwrap();
+    let newborn = founder.biochemistry();
+    let meal = BodyEventDelta {
+        nutrition: 0.35,
+        ..BodyEventDelta::zero()
+    };
+    let fed = newborn.advance(Tick(1), meal, founder.phenotype()).unwrap();
+    let before = newborn.homeostasis;
+    let after = fed.homeostasis;
+    assert!(after.drives.hunger < before.drives.hunger);
+    assert!(after.hormones.dopamine > before.hormones.dopamine);
+    assert_eq!(after.drives.reproductive_drive, 0.0);
+}
+
+#[test]
 fn founder_chemistry_retains_needs_and_separates_reward_pain_and_stress() {
     use alife_core::{BiochemistryState, BodyEventDelta, OrganismId};
     let game = phase3_game(2);
