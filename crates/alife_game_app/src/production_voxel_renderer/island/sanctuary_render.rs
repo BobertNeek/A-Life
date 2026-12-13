@@ -79,6 +79,21 @@ struct Dressing {
     active: BTreeMap<usize, (Entity, usize)>,
     models: BTreeMap<String, [Handle<Scene>; 3]>,
     next_update: f32,
+    focus: Vec2,
+    pending: Vec<DressingRequest>,
+}
+
+// A scene adds a hierarchy of meshes, materials and observers. Budget
+// replacements too, since a change of detail rebuilds the same hierarchy.
+const SCENES_PER_FRAME: usize = 12;
+
+struct DressingRequest {
+    index: usize,
+    lod: usize,
+    distance: f32,
+    small: bool,
+    tree: bool,
+    scene: Handle<Scene>,
 }
 
 #[derive(Component)]
@@ -127,6 +142,8 @@ pub(super) fn start(world: &mut World, terrain: &alife_world::WorldTerrain) {
             active: BTreeMap::new(),
             models: BTreeMap::new(),
             next_update: 0.,
+            focus: Vec2::ZERO,
+            pending: Vec::new(),
         });
     } else {
         world.remove_resource::<Dressing>();
@@ -460,7 +477,7 @@ pub(in crate::production_voxel_renderer) fn update(world: &mut World) {
         .get_resource::<IslandAssets>()
         .map(|terrain| terrain.detail_focus(&camera))
         .unwrap_or(camera.translation);
-    update_dressing(world, focus);
+    update_dressing(world, focus, camera.translation);
     for (pose, mut scene, mut lod) in world
         .query::<(&Transform, &mut SceneRoot, &mut SanctuaryLod)>()
         .iter_mut(world)
@@ -679,18 +696,31 @@ fn canopy_blocks_view(
     })
 }
 
-fn update_dressing(world: &mut World, focus: Vec3) {
+fn update_dressing(world: &mut World, focus: Vec3, eye: Vec3) {
     let elapsed = world.resource::<Time>().elapsed_secs();
     let Some(dressing) = world.get_resource::<Dressing>() else {
         return;
     };
-    if elapsed < dressing.next_update {
+    // A jump to another resident invalidates the old queue immediately.
+    let refresh =
+        elapsed >= dressing.next_update || focus.xz().distance_squared(dressing.focus) > 12. * 12.;
+    if !refresh && dressing.pending.is_empty() {
         return;
     }
-    let server = world.resource::<AssetServer>().clone();
     world.resource_scope(|world, mut dressing: Mut<Dressing>| {
-        dressing.next_update = elapsed + 0.22;
-        let mut added = 0;
+        if refresh {
+            dressing.next_update = elapsed + 0.22;
+            dressing.refresh(world, focus, eye);
+        }
+        dressing.attach_ready(world);
+    });
+}
+
+impl Dressing {
+    fn refresh(&mut self, world: &mut World, focus: Vec3, eye: Vec3) {
+        self.focus = focus.xz();
+        self.pending.clear();
+        let server = world.resource::<AssetServer>().clone();
         for (index, row) in island_dressing().iter().enumerate() {
             if row.care().is_some() || row.food().is_some() || row.garden() {
                 continue;
@@ -719,7 +749,7 @@ fn update_dressing(world: &mut World, focus: Vec3) {
             // The mother tree has no batched canopy. Keep its own third
             // scene beyond the forest handoff, with the usual shadow cutoff.
             if distance > limit && row.kind != SanctuaryModel::MotherTree.asset() {
-                if let Some(&(entity, _)) = dressing.active.get(&index) {
+                if let Some(&(entity, _)) = self.active.get(&index) {
                     // Keep the parent alive while Bevy may still be attaching
                     // asynchronous glTF children. The hidden instance can be reused.
                     if let Some(mut range) = world.get_mut::<DressingRange>(entity) {
@@ -736,52 +766,36 @@ fn update_dressing(world: &mut World, focus: Vec3) {
             } else {
                 2
             };
-            if let Some(&(entity, active)) = dressing.active.get(&index) {
+            if let Some(&(entity, active)) = self.active.get(&index) {
                 if let Some(mut range) = world.get_mut::<DressingRange>(entity) {
                     range.0 = true;
                 }
-                if active != lod {
-                    let scenes = &dressing.models[&row.asset];
-                    world
-                        .entity_mut(entity)
-                        .insert(SceneRoot(scenes[lod].clone()));
-                    dressing.active.insert(index, (entity, lod));
+                if active == lod {
+                    continue;
                 }
-            } else if added < 128 {
-                let scenes = dressing.models.entry(row.asset.clone()).or_insert_with(|| {
-                    std::array::from_fn(|level| {
-                        let level = if has_lods { level } else { 0 };
-                        server.load(GltfAssetLabel::Scene(level).from_asset(row.asset.clone()))
-                    })
-                });
-                let mut pose = Transform::from_translation(position)
-                    .with_rotation(Quat::from_rotation_y(row.yaw))
-                    .with_scale(Vec3::splat(row.scale));
-                if let Some(island) = world.get_resource::<IslandAssets>() {
-                    align_landmark(&mut pose, &row.kind, &island.surface);
-                }
-                let mut root = world.spawn((
-                    Name::new(row.kind.clone()),
-                    SceneRoot(scenes[lod].clone()),
-                    pose,
-                    Fvr04ProductionRuntimeSceneRoot,
-                    DressingRange(true),
-                    bevy::picking::Pickable::IGNORE,
-                ));
-                if small {
-                    root.insert(SmallDressing);
-                }
-                root.observe(configure_scene);
-                if tree && row.kind != SanctuaryModel::MotherTree.asset() {
-                    root.observe(roots::fit);
-                }
-                if matches!(row.kind.as_str(), "lineage_shrine" | "stepping_stones") {
-                    root.observe(shrine::dress);
-                }
-                dressing.active.insert(index, (root.id(), lod));
-                added += 1;
             }
+            let scenes = self.models.entry(row.asset.clone()).or_insert_with(|| {
+                std::array::from_fn(|level| {
+                    let level = if has_lods { level } else { 0 };
+                    server.load(GltfAssetLabel::Scene(level).from_asset(row.asset.clone()))
+                })
+            });
+            self.pending.push(DressingRequest {
+                index,
+                lod,
+                // A low camera can be close to plants well in front of
+                // the ground point under the centre of the screen.
+                distance: distance.min(position.distance(eye)),
+                small,
+                tree,
+                scene: scenes[lod].clone(),
+            });
         }
+        self.pending.sort_unstable_by(|a, b| {
+            a.distance
+                .total_cmp(&b.distance)
+                .then(a.index.cmp(&b.index))
+        });
         let changes: Vec<_> = world
             .query::<(Entity, &DressingShadow, Has<NotShadowCaster>)>()
             .iter(world)
@@ -799,5 +813,115 @@ fn update_dressing(world: &mut World, focus: Vec3) {
                 entity.remove::<NotShadowCaster>();
             }
         }
-    });
+    }
+
+    fn attach_ready(&mut self, world: &mut World) {
+        let mut remaining = SCENES_PER_FRAME;
+        // Never queue a whole grove in Bevy's asynchronous scene spawner.
+        // It would instantiate every copy in one frame when the GLB arrives.
+        // Keep old detail visible until its replacement is actually available.
+        self.pending.retain(|request| {
+            if remaining == 0 || !world.resource::<Assets<Scene>>().contains(&request.scene) {
+                return true;
+            }
+            remaining -= 1;
+            let index = request.index;
+            let scene = SceneRoot(request.scene.clone());
+            let entity = if let Some(&(entity, _)) = self.active.get(&index) {
+                world.entity_mut(entity).insert(scene);
+                entity
+            } else {
+                let row = &island_dressing()[index];
+                let position = Vec3::from_array(row.position);
+                let mut pose = Transform::from_translation(position)
+                    .with_rotation(Quat::from_rotation_y(row.yaw))
+                    .with_scale(Vec3::splat(row.scale));
+                if let Some(island) = world.get_resource::<IslandAssets>() {
+                    align_landmark(&mut pose, &row.kind, &island.surface);
+                }
+                let mut root = world.spawn((
+                    Name::new(row.kind.clone()),
+                    scene,
+                    pose,
+                    Fvr04ProductionRuntimeSceneRoot,
+                    DressingRange(true),
+                    bevy::picking::Pickable::IGNORE,
+                ));
+                if request.small {
+                    root.insert(SmallDressing);
+                }
+                root.observe(configure_scene);
+                if request.tree && row.kind != SanctuaryModel::MotherTree.asset() {
+                    root.observe(roots::fit);
+                }
+                if matches!(row.kind.as_str(), "lineage_shrine" | "stepping_stones") {
+                    root.observe(shrine::dress);
+                }
+                root.id()
+            };
+            self.active.insert(index, (entity, request.lod));
+            false
+        });
+    }
+}
+
+#[test]
+fn scene_budget_covers_detail_swaps_and_never_blanks_a_waiting_model() {
+    let mut world = World::new();
+    let mut assets = Assets::<Scene>::default();
+    let original = assets.add(Scene::new(World::new()));
+    let delayed = assets.reserve_handle();
+    let ready = assets.add(Scene::new(World::new()));
+    world.insert_resource(assets);
+
+    let mut dressing = Dressing {
+        active: BTreeMap::new(),
+        models: BTreeMap::new(),
+        next_update: 0.,
+        focus: Vec2::ZERO,
+        pending: Vec::new(),
+    };
+    // A missing near asset must not stop ready neighbours. Mix detail
+    // changes on existing roots with new scenery on the same frame.
+    for index in 0..SCENES_PER_FRAME + 2 {
+        if index % 2 == 0 {
+            let entity = world.spawn(SceneRoot(original.clone())).id();
+            dressing.active.insert(index, (entity, 2));
+        }
+        dressing.pending.push(DressingRequest {
+            index,
+            lod: 0,
+            distance: index as f32,
+            small: false,
+            tree: false,
+            scene: if index == 0 {
+                delayed.clone()
+            } else {
+                ready.clone()
+            },
+        });
+    }
+    let first = dressing.active[&0].0;
+    dressing.attach_ready(&mut world);
+    assert_eq!(dressing.pending.len(), 2);
+    assert_eq!(dressing.pending[0].index, 0);
+    assert_eq!(dressing.pending[1].index, SCENES_PER_FRAME + 1);
+    assert_eq!(world.get::<SceneRoot>(first).unwrap().0, original);
+    for index in 1..=SCENES_PER_FRAME {
+        let (entity, level) = dressing.active[&index];
+        assert_eq!(level, 0);
+        assert_eq!(world.get::<SceneRoot>(entity).unwrap().0, ready);
+    }
+    world
+        .resource_mut::<Assets<Scene>>()
+        .insert(delayed.id(), Scene::new(World::new()))
+        .unwrap();
+    dressing.attach_ready(&mut world);
+    assert!(dressing.pending.is_empty());
+    assert_eq!(dressing.active[&0], (first, 0));
+    assert_eq!(world.get::<SceneRoot>(first).unwrap().0, delayed);
+    assert_eq!(
+        world.query::<&SceneRoot>().iter(&world).count(),
+        SCENES_PER_FRAME + 2
+    );
 }

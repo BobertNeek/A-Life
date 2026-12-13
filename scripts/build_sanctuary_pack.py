@@ -91,6 +91,8 @@ def tile(name):
             buf, format="JPEG", quality=90
         )
         return buf.getvalue(), "image/jpeg"
+    if name == "Heartwood":
+        return (OUT / "source/heartwood.png").read_bytes(), "image/png"
     if name == "HearthFlame":
         return (OUT / "source/hearth-flame.png").read_bytes(), "image/png"
     if name in ("MagmaCrust", "Cinder"):
@@ -490,6 +492,7 @@ def material(asset, name):
         or name in SURFACES
         or name
         in (
+            "Heartwood",
             "LichenGranite",
             "LichenBasalt",
             "RiverShingle",
