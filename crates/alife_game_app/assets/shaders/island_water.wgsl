@@ -43,17 +43,47 @@ fn sea_horizon(dir: vec3<f32>) -> vec3<f32> {
     return mix(color, fog.base_color.rgb, murk * fog.base_color.a);
 }
 
-// Test the reflected ray against the same height field as the grass and
-// shore. A soft horizon avoids stepping as the camera crosses a narrow bank.
-fn bank_hit(at: vec3<f32>, ray: vec3<f32>, travel: f32) -> f32 {
-    let p = at + ray * travel;
-    let bank_uv = (p.xz - bounds.xy) / bounds.zw;
-    let bed = textureSampleLevel(heights, heights_sampler, bank_uv, 0.0);
-    let y = dot(bed.rg * 255.0, vec2(256.0, 1.0)) / 128.0 - 128.0;
-    // A marks the canopy footprint baked into the terrain. Include a soft
-    // silhouette above the bank without forcing a second scene render.
-    let canopy = (1.0 - bed.a) * 5.5;
-    return smoothstep(-0.078 * travel, 0.046 * travel, y + canopy - p.y);
+// Each footprint returns premultiplied radiance and partial coverage.
+// At long range the soft horizon represents a whole hillside.
+fn bank_sample(at: vec3<f32>, ray: vec3<f32>, travel: f32) -> vec4<f32> {
+    let uv = (at.xz + ray.xz*travel - bounds.xy) / bounds.zw;
+    let bed = textureSampleLevel(heights,heights_sampler,uv,0.0);
+    let terrain = dot(bed.rg,vec2(256.0,1.0)) * (255.0/128.0) - 128.0;
+    let crown = (1.0-bed.a) * smoothstep(-0.75,0.56,terrain-at.y);
+    // A downward ripple must not turn a submerged bed into a hill.
+    let top = terrain + 7.8*crown - at.y;
+    let height = top - max(ray.y,0.0)*travel;
+    let spread = 0.12 + 0.037*travel;
+    let hit = smoothstep(-spread,spread,height) * smoothstep(0.0,0.54,top);
+    // B is the dry, shallow slope mask the meadow uses. Fade the baked
+    // tree footprint before a single sample is wider than an entire crown.
+    let stone = mix(vec3(0.091,0.103,0.123),vec3(0.29,0.265,0.225),
+        smoothstep(22.0,118.0,terrain));
+    let slope = mix(stone,vec3(0.129,0.194,0.115),bed.b);
+    let grove = smoothstep(0.01,0.58,crown) * (1.0 - 0.76*smoothstep(21.0,70.0,travel));
+    let land = mix(slope,vec3(0.026,0.079,0.034),grove);
+    let ink = mix(land,vec3(0.25,0.35,0.49),0.74*smoothstep(5.0,162.0,travel));
+    return vec4(ink,1.0) * select(0.0,hit,all(abs(uv - 0.5) <= vec2(0.5)));
+}
+
+fn over_bank(front: vec4<f32>, back: vec4<f32>) -> vec4<f32> {
+    return front + (1.0 - front.a)*back;
+}
+
+fn reflected_bank(at: vec3<f32>, ray: vec3<f32>, day: f32, far: bool) -> vec4<f32> {
+    // Fixed distances fold the haze and footprint weights into constants.
+    // Keep neighbouring taps inside a willow's diameter near the bank.
+    let near = over_bank(
+        over_bank(bank_sample(at,ray,3.5),bank_sample(at,ray,7.5)),
+        over_bank(bank_sample(at,ray,12.0),bank_sample(at,ray,18.0)));
+    var result = near;
+    if far && near.a < 0.99 && ray.y < 0.67 {
+        let ridge = over_bank(
+            over_bank(bank_sample(at,ray,28.0),bank_sample(at,ray,49.0)),
+            over_bank(bank_sample(at,ray,89.0),bank_sample(at,ray,168.0)));
+        result = over_bank(near,ridge);
+    }
+    return vec4(result.rgb * (day + 0.11),result.a);
 }
 
 // Match the sanctuary deck profile used by the walkable surface. A single
@@ -292,18 +322,23 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     }
     let whitewater = mix(vec3(0.12,0.19,0.31),vec3(1.06,1.31,1.26),day);
     let star_gain = select(0.0, select(0.38, 0.52, quality >= 3u), quality >= 2u);
-    let star_reflection = sky_stars(light, reflected) * ripple_range * star_gain;
+    var star_reflection = vec3(0.0);
+    if day < 1.0 && star_gain > 0.0 && ripple_range > 0.0 {
+        star_reflection = sky_stars(light, reflected) * ripple_range * star_gain;
+    }
     let foam_scale = select(1.0, 0.65, quality == 0u);
-    var bank = 0.0;
+    var bank = vec4(0.0);
     var timber = 0.0;
     var shadow = 1.0;
+    if quality >= 1u && kind == 1u && facing < 0.81 && detail_distance < 180.0 {
+        let fade = (1.0 - smoothstep(104.0,180.0,detail_distance)) *
+            (1.0 - smoothstep(0.62,0.81,facing));
+        bank = reflected_bank(at,reflected,day,quality >= 2u)
+            * fade * (0.94 - 0.19*smoothstep(0.02,0.18,wet_pixel));
+        timber = timber_hit(at,reflected,bridge) * fade;
+    }
     if quality >= 1u && detail_distance < 110.0 {
         let near = 1.0 - smoothstep(65.0,110.0,detail_distance);
-        if !ocean && !waterfall && facing < 0.81 {
-            bank = max(bank_hit(at, reflected, 4.0),
-                max(bank_hit(at, reflected, 9.0), bank_hit(at, reflected, 19.0))) * near * (1.0 - smoothstep(0.62,0.81,facing));
-            timber = timber_hit(at,reflected,bridge) * near * (1.0 - smoothstep(0.62,0.81,facing));
-        }
         if lights.n_directional_lights > 0u {
             if (lights.directional_lights[0].flags & DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u {
                 let view_z = (view.view_from_world * in.world_position).z;
@@ -321,11 +356,11 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
         sky += vec3(0.34,0.31,0.23) * cloud * sun * smoothstep(0.0,0.16,reflected.y)
             * (1.0 - smoothstep(0.28,0.56,facing));
     }
-    let grove = mix(sky,vec3(0.022,0.067,0.026)*(day+0.14),bank);
+    let grove = sky * (1.0-bank.a) + bank.rgb;
     let mirror = mix(grove,vec3(0.045,0.024,0.011)*(day+0.14),timber);
     let water = mix(deep,bottom * (0.88 + 0.17 * broken_front + caustic*shadow),transmission);
     var color = mix(water, mirror, fresnel)
-        + light.key_color.rgb * glints * shadow * (1.0 - max(bank,timber)) * select(1.0, 0.5, quality == 0u);
+        + light.key_color.rgb * glints * shadow * (1.0 - max(bank.a,timber)) * select(1.0, 0.5, quality == 0u);
     if ocean && depth < 0.56 {
         // Match the film on the shingle. Expose the actual wet beach as
         // the wash pulls back. At grazing angles keep the sea closed.

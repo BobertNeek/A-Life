@@ -1,6 +1,7 @@
 """Prune hidden leaf sprays at export time using the actual leaf transparency."""
 
 import io
+from itertools import pairwise
 from math import pi
 
 import numpy as np
@@ -49,6 +50,38 @@ def spray_exposure(points, weights):
     return scores
 
 
+def spray_outline(uv, faces, alpha):
+    """Clip the six folded triangles once, retaining their interpolation."""
+    mask = np.asarray(alpha)
+    y, x = np.nonzero(mask >= 0.30 * 255)
+    texels = (np.column_stack((x, y)) + 0.5) / alpha.size
+    # Supporting planes around all the leaves, including the fine stem.
+    # Leave space for the bilinear footprint and the shadow mip chain.
+    angles = np.arange(12) * (pi / 6)
+    axes = np.column_stack((np.cos(angles), np.sin(angles)))
+    limits = np.max(texels @ axes.T, axis=0) + 0.016
+    planes = uv @ axes.T - limits
+    # Keep weights on the source vertices. Two triangles meeting at a
+    # clipped fold must generate exactly the same point on that fold.
+    basis = np.eye(len(uv))
+    vertices = {}
+    triangles = []
+    for face in faces:
+        polygon = list(basis[face])
+        for plane in planes.T:
+            clipped = []
+            for a, b in zip(polygon, polygon[1:] + polygon[:1]):
+                da, db = a @ plane, b @ plane
+                if da <= 0:
+                    clipped.append(a)
+                if (da < 0 < db) or (db < 0 < da):
+                    clipped.append((da * b - db * a) / (da - db))
+            polygon = clipped
+        ids = [vertices.setdefault(tuple(w.round(10)), len(vertices)) for w in polygon]
+        triangles.extend((ids[0], a, b) for a, b in pairwise(ids[1:]))
+    return np.array(list(vertices)), np.array(triangles)
+
+
 def thin_oak(m, texture, sprays_per_twig):
     """Prune only the dense close model. Coarse crowns already use fewer sprays."""
     key = ("Canopy", "hearth_oak")
@@ -68,8 +101,17 @@ def thin_oak(m, texture, sprays_per_twig):
     # least one spray on each terminal twig even in deep shade.
     keep = scores >= 96
     keep[np.arange(len(scores)), scores.argmax(axis=1)] = True
-    remapped = local[0] + vertex_count * np.arange(keep.sum())[:, None, None]
-    m.parts[key] = (
-        *[np.asarray(a)[keep.repeat(vertex_count)] for a in attrs],
-        remapped.reshape(-1, 3),
-    )
+    # The shadow maps rasterize every overlapping card, even where the
+    # fragment will fail the alpha test. Remove those empty margins at bake
+    # time and submit the upper boughs first for early depth rejection.
+    outline, faces = spray_outline(uv[0], local[0], alpha)
+    order = np.argsort(-points[:, :, 2].mean(axis=1), kind="stable")
+    order = order[keep.ravel()[order]]
+    clipped = []
+    for attr in attrs:
+        source = np.asarray(attr).reshape(m.sprays, vertex_count, -1)[order]
+        values = outline @ source
+        clipped.append(values.reshape(-1, values.shape[-1]))
+    clipped[1] /= np.linalg.norm(clipped[1], axis=1, keepdims=True)
+    remapped = faces + len(outline) * np.arange(len(order))[:, None, None]
+    m.parts[key] = (*clipped, remapped.reshape(-1, 3))

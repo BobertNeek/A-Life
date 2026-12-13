@@ -1,6 +1,6 @@
 #import bevy_pbr::{
     forward_io::{VertexOutput, FragmentOutput},
-    mesh_view_bindings::view,
+    mesh_view_bindings::{view, lights},
     pbr_fragment::pbr_input_from_standard_material,
     pbr_functions::{apply_pbr_lighting, main_pass_post_lighting_processing},
 }
@@ -227,6 +227,7 @@ fn pavilion_stone(local: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, pixel: f32) ->
 @fragment
 fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOutput {
     var surface = pbr_input_from_standard_material(in, front);
+    var bounce = vec3(0.0);
 #ifdef VERTEX_UVS_B
     let world_pos = in.world_position.xyz;
     // Height texels represent grid points. Geography spans the centres of
@@ -466,7 +467,14 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
         }
         let ochre = mix(vec3(0.30,0.46,0.43),vec3(0.91,0.74,0.40),straw);
         let forest = mix(land,soil,0.81) * (1.0 - 0.61 * understory);
-        var distant = forest * mix(vec3(1.0),ochre,turf);
+        // The sun reaches the smooth terrain behind the jutting beds even
+        // beyond the last cascade. Carry weathered talus into these gaps
+        // instead of exposing a bright strip of hillside under each ledge.
+        let talus = smoothstep(0.025,0.24,1.0-n.y + 0.085*slip)
+            * smoothstep(19.0,54.0,world_pos.y) * (1.0 - 0.68*leaf);
+        let shale = mix(vec3(0.078,0.086,0.096),vec3(0.176,0.142,0.109),
+            smoothstep(-1.2,1.2,slip+0.47*fold));
+        var distant = mix(forest * mix(vec3(1.0),ochre,turf),shale,0.74 * talus);
         var relief_delta = vec2(0.0);
         let resolved = 1.0 - smoothstep(0.35,1.74,footprint);
         if cliff < 1.0 && resolved > 0.0 {
@@ -653,9 +661,22 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
     let gain = (0.94+0.66*visible) * (1.0-smoothstep(0.12,0.57,pixel));
     let grain = stone.slope*(1.0-0.28*visible) + pits*(0.53 + 0.20*splash);
     surface.N = normalize(n + gain*(grain.x*east + grain.y*south));
+#ifndef VERTEX_UVS_A
+    // Light reflected off the scree reaches the front of exposed rock.
+    // Use the real sun colour and exposure so the shaded faces lose their
+    // warmth in storms and at night. Retain deep joints and wet recesses.
+    if lights.n_directional_lights > 0u {
+        let sun = lights.directional_lights[0];
+        let shade = 1.0 - smoothstep(0.0,0.54,dot(surface.N,sun.direction_to_light));
+        let exposed = smoothstep(-0.66,0.18,n.y) * (1.0-0.74*joint) * (1.0-0.56*spray);
+        let reflected = mix(vec3(0.89,0.94,1.0),vec3(1.0,0.82,0.64),stain);
+        bounce = surface.material.base_color.rgb * reflected * sun.color.rgb * view.exposure
+            * (0.045 * shade * exposed * (0.68 + 0.56*weather));
+    }
+#endif
 #endif
 #endif
     var out: FragmentOutput;
-    out.color = main_pass_post_lighting_processing(surface, apply_pbr_lighting(surface));
+    out.color = main_pass_post_lighting_processing(surface, apply_pbr_lighting(surface) + vec4(bounce,0.0));
     return out;
 }
