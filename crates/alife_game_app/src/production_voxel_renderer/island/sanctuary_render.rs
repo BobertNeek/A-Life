@@ -455,7 +455,7 @@ pub(in crate::production_voxel_renderer) fn update(world: &mut World) {
     };
     let focus = world
         .get_resource::<IslandAssets>()
-        .map(|terrain| focus_on_surface(&camera, &terrain.surface))
+        .map(|terrain| terrain.detail_focus(&camera))
         .unwrap_or(camera.translation);
     update_dressing(world, focus);
     for (pose, mut scene, mut lod) in world

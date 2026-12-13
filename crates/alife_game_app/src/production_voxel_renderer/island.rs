@@ -47,6 +47,7 @@ pub(super) struct IslandAssets {
     surface: std::sync::Arc<alife_world::TerrainSurface>,
     pub(super) spawned: bool,
     bootstrap_ground: Option<Entity>,
+    pub(super) follow_focus: Option<Vec3>,
     next_update: f64,
     terrain_roughness: Vec<(Handle<StandardMaterial>, f32)>,
     terrain_textures: Vec<Handle<Image>>,
@@ -54,6 +55,14 @@ pub(super) struct IslandAssets {
 }
 
 impl IslandAssets {
+    // At eye height the centre ray can graze a ridge, then hit the far bank
+    // a frame later. Keep detail at the displayed creature during follow.
+    // Picking, navigation and the map still use the real terrain intersection.
+    fn detail_focus(&self, camera: &Transform) -> Vec3 {
+        self.follow_focus
+            .unwrap_or_else(|| focus_on_surface(camera, &self.surface))
+    }
+
     pub(super) fn uses_field_shadows(&self, projection: &Projection) -> bool {
         self.v2 && matches!(projection, Projection::Perspective(_))
     }
@@ -329,6 +338,7 @@ pub(super) fn start(world: &mut World) {
         surface: surface.clone(),
         spawned: false,
         bootstrap_ground: Some(bootstrap_ground),
+        follow_focus: None,
         next_update: 0.0,
         terrain_roughness: Vec::new(),
         terrain_textures: Vec::new(),
@@ -603,7 +613,8 @@ pub(super) fn update(
     >,
     mut props: Query<(&mut Mesh3d, &mut Visibility, &mut PropRange), Without<TerrainLod>>,
     cameras: Query<(&Transform, &Projection), With<Fvr03ProductionVoxelCamera>>,
-    creatures: Query<&Transform, With<ProductionCreatureAssemblyRoot>>,
+    creatures: Query<(&Transform, &ProductionCreatureAssemblyRoot)>,
+    follow: Option<Res<Fvr04ProductionCreatureFollowResource>>,
     gfx: Option<Res<super::settings_runtime::GraphicsQualityRuntime>>,
     mut suns: Query<(
         &mut DirectionalLight,
@@ -770,11 +781,22 @@ pub(super) fn update(
             }
         }
     }
+    // Refresh on every rendered frame. Ground cover, props and terrain each
+    // have their own slower refresh intervals and must agree on the target.
+    let target = follow
+        .as_deref()
+        .filter(|state| state.enabled && matches!(projection, Projection::Perspective(_)))
+        .and_then(|state| state.target_stable_id)
+        .and_then(|id| creatures.iter().find(|(_, root)| root.stable_id == id))
+        .map(|(pose, _)| pose.translation);
+    if assets.follow_focus != target {
+        assets.follow_focus = target;
+    }
     if time.elapsed_secs_f64() < assets.next_update {
         return;
     }
     assets.next_update = time.elapsed_secs_f64() + 0.2;
-    let focus = focus_on_surface(camera, &assets.surface);
+    let focus = assets.detail_focus(camera);
     let height = view_height(projection);
     for (mut light, mut cascades, sun) in &mut suns {
         let shadows_enabled = sun.enabled && height < 240.0;
@@ -822,7 +844,7 @@ pub(super) fn update(
                 }
             }
         }
-        let occupied = creatures.iter().any(|c| {
+        let occupied = creatures.iter().any(|(c, _)| {
             (c.translation.x - lod.center.x).abs() < assets.surface.spacing * 16.5
                 && (c.translation.z - lod.center.z).abs() < assets.surface.spacing * 16.5
         });

@@ -212,6 +212,7 @@ pub(super) struct CaptureSession {
 
 #[derive(SystemParam)]
 pub(super) struct CaptureView<'w, 's> {
+    island: Option<Res<'w, island::IslandAssets>>,
     cameras:
         Query<'w, 's, (&'static Transform, &'static Projection), With<Fvr03ProductionVoxelCamera>>,
     hand: Option<Res<'w, god_hand::HandInteraction>>,
@@ -253,6 +254,7 @@ pub(super) fn capture_player_view(
     mut screenshots: PrimaryWindowCapture,
 ) {
     let CaptureView {
+        island,
         cameras,
         hand,
         selection,
@@ -455,6 +457,7 @@ pub(super) fn capture_player_view(
             "position":t.translation.to_array(),"rotation":t.rotation.to_array(),
             "view_height_m":island::view_height(p),
             "focus":highlands.as_ref().map(|s| island::focus_on_surface(t,s.0.surface()).to_array()),
+            "follow_focus":island.as_deref().and_then(|assets| assets.follow_focus).map(|p| p.to_array()),
         })),
         "selected_object": selection.selected.and_then(|s|s.stable_id).map(|id|id.raw()),
         "hearthling_lod_counts": models.iter().fold([0_u32; 3], |mut counts, (_, model)| {

@@ -20,6 +20,15 @@ const PATH: &str = "ALIFE_RENDER_BENCHMARK_PATH";
 const WARMUP: Duration = Duration::from_secs(20);
 const SAMPLE: Duration = Duration::from_secs(25);
 
+// Long walks can reach a landmark after the normal 25-second recording.
+// Preserve the standard warm-up and minimum duration for comparisons.
+fn sample_duration(seconds: Option<&str>) -> Duration {
+    seconds
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|seconds| (SAMPLE.as_secs()..=600).contains(seconds))
+        .map_or(SAMPLE, Duration::from_secs)
+}
+
 pub(crate) fn enabled() -> bool {
     std::env::var_os(PATH).is_some()
 }
@@ -36,6 +45,12 @@ pub(super) fn install(app: &mut App) {
         render_app
             .insert_resource(Recording {
                 path: PathBuf::from(path),
+                duration: sample_duration(
+                    std::env::var("ALIFE_RENDER_BENCHMARK_SECONDS")
+                        .ok()
+                        .as_deref(),
+                ),
+                follow: None,
                 terrain_ready_at: None,
                 start_tick: 0,
                 tick: 0,
@@ -58,6 +73,8 @@ pub(super) fn install(app: &mut App) {
 #[derive(Resource)]
 struct Recording {
     path: PathBuf,
+    duration: Duration,
+    follow: Option<FollowSample>,
     terrain_ready_at: Option<Instant>,
     start_tick: u64,
     tick: u64,
@@ -100,12 +117,21 @@ impl PassSamples {
     }
 }
 
+#[derive(Clone, Copy, serde::Serialize)]
+struct FollowSample {
+    position: [f32; 3],
+    camera_distance: f32,
+}
+
 #[derive(serde::Serialize)]
 struct Frame {
     ms: f64,
     // Track which published pose the renderer received, so stalls on a
     // simulation commit can be distinguished from ordinary display frames.
     world_tick: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    follow: Option<FollowSample>,
+    waiting_pipelines: usize,
     draw_groups: usize,
     instances: usize,
 }
@@ -114,6 +140,7 @@ fn extract_tick(
     diagnostics: Extract<Option<Res<DiagnosticsStore>>>,
     frame: Extract<Option<Res<LiveBrainPresentationFrameResource>>>,
     terrain: Extract<Option<Res<island::IslandAssets>>>,
+    cameras: Extract<bevy::prelude::Query<&Transform, With<Fvr03ProductionVoxelCamera>>>,
     water: Extract<Option<Res<island::water_surface::BakedWater>>>,
     #[cfg(feature = "gpu-runtime")] authority: Extract<
         Option<Res<ProductionGpuBrainAuthorityResource>>,
@@ -123,20 +150,28 @@ fn extract_tick(
     >,
     mut recording: ResMut<Recording>,
 ) {
-    if !recording.finished {
-        let sampling = recording.previous.is_some();
-        if let (Some(passes), Some(store)) = (&mut recording.passes, diagnostics.as_ref()) {
-            for diagnostic in store.iter() {
-                let Some(name) = diagnostic.path().as_str().strip_suffix("/elapsed_gpu") else {
-                    continue;
-                };
-                if let Some(pass) = passes.get_mut(name) {
-                    pass.collect(diagnostic, sampling);
-                } else {
-                    let mut pass = PassSamples::default();
-                    pass.collect(diagnostic, sampling);
-                    passes.insert(name.to_owned(), pass);
-                }
+    if recording.finished {
+        return;
+    }
+    recording.follow = terrain.as_ref().and_then(|assets| {
+        let target = assets.follow_focus?;
+        Some(FollowSample {
+            position: target.to_array(),
+            camera_distance: cameras.iter().next()?.translation.distance(target),
+        })
+    });
+    let sampling = recording.previous.is_some();
+    if let (Some(passes), Some(store)) = (&mut recording.passes, diagnostics.as_ref()) {
+        for diagnostic in store.iter() {
+            let Some(name) = diagnostic.path().as_str().strip_suffix("/elapsed_gpu") else {
+                continue;
+            };
+            if let Some(pass) = passes.get_mut(name) {
+                pass.collect(diagnostic, sampling);
+            } else {
+                let mut pass = PassSamples::default();
+                pass.collect(diagnostic, sampling);
+                passes.insert(name.to_owned(), pass);
             }
         }
     }
@@ -174,6 +209,7 @@ fn extract_tick(
 
 fn sample(
     mut recording: ResMut<Recording>,
+    pipelines: Res<bevy::render::render_resource::PipelineCache>,
     adapter: Res<RenderAdapterInfo>,
     windows: Res<ExtractedWindows>,
     opaque: Res<ViewBinnedRenderPhases<Opaque3d>>,
@@ -212,13 +248,16 @@ fn sample(
         instances += phase.items.len();
     }
     let world_tick = recording.tick;
+    let follow = recording.follow;
     recording.frames.push(Frame {
         ms: (now - previous).as_secs_f64() * 1000.,
         world_tick,
+        follow,
+        waiting_pipelines: pipelines.waiting_pipelines().count(),
         draw_groups: draws,
         instances,
     });
-    if ready_at.elapsed() < WARMUP + SAMPLE {
+    if ready_at.elapsed() < WARMUP + recording.duration {
         return;
     }
     let mut sorted_ms: Vec<f64> = recording.frames.iter().map(|frame| frame.ms).collect();
@@ -230,6 +269,8 @@ fn sample(
         "adapter": adapter.name,
         "graphics_backend": format!("{:?}", adapter.backend),
         "render_extent": [window.physical_width, window.physical_height],
+        "warmup_seconds": WARMUP.as_secs(),
+        "requested_seconds": recording.duration.as_secs(),
         "seconds": seconds,
         "frame_count": count,
         "fps": count as f64 / seconds,
@@ -297,6 +338,14 @@ fn sample(
         eprintln!("Renderer benchmark write failed: {error}");
     }
     recording.finished = true;
+}
+
+#[test]
+fn renderer_benchmark_can_extend_but_never_shorten_the_sample() {
+    for value in [None, Some("0"), Some("24"), Some("bad"), Some("601")] {
+        assert_eq!(sample_duration(value), SAMPLE);
+    }
+    assert_eq!(sample_duration(Some("90")), Duration::from_secs(90));
 }
 
 fn count_binned<B: BinnedPhaseItem>(phase: &BinnedRenderPhase<B>) -> (usize, usize) {

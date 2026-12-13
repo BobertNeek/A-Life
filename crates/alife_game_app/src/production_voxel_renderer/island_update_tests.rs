@@ -60,6 +60,7 @@ fn fixture() -> (App, Entity) {
             surface: std::sync::Arc::new(flat_surface()),
             spawned: true,
             bootstrap_ground: None,
+            follow_focus: None,
             next_update: 0.0,
             terrain_roughness: Vec::new(),
             terrain_textures: Vec::new(),
@@ -90,6 +91,72 @@ fn advance(app: &mut App, millis: u64) {
         .resource_mut::<Time>()
         .advance_by(Duration::from_millis(millis));
     app.update();
+}
+
+#[test]
+fn grazing_follow_keeps_nearby_props_and_releases_focus_when_target_is_lost() {
+    let (mut app, camera) = fixture();
+    let pose = Transform::from_xyz(0.5, 1., 2.5).looking_to(Vec3::new(0., -0.02, -1.), Vec3::Y);
+    app.world_mut()
+        .entity_mut(camera)
+        .insert((pose, Projection::Perspective(default())));
+    let body = Vec3::new(0.5, 0., 0.5);
+    let prop = spawn_prop(&mut app, body, false, 8.);
+    let creature = app
+        .world_mut()
+        .spawn((
+            Transform::from_translation(body),
+            ProductionCreatureAssemblyRoot {
+                stable_id: WorldEntityId(11),
+                organism_id: OrganismId(1),
+                display_only: true,
+            },
+        ))
+        .id();
+    app.insert_resource(Fvr04ProductionCreatureFollowResource {
+        enabled: true,
+        target_stable_id: Some(WorldEntityId(11)),
+    });
+    app.update();
+    let island = app.world().resource::<IslandAssets>();
+    assert!(focus_on_surface(&pose, &island.surface).distance(body) > 40.);
+    assert_eq!(island.detail_focus(&pose), body);
+    assert_eq!(
+        app.world().get::<Visibility>(prop),
+        Some(&Visibility::Inherited)
+    );
+
+    // A display frame between terrain refreshes still feeds the ground cover.
+    let moved = body + Vec3::X * 0.1;
+    app.world_mut()
+        .get_mut::<Transform>(creature)
+        .unwrap()
+        .translation = moved;
+    advance(&mut app, 16);
+    assert_eq!(
+        app.world().resource::<IslandAssets>().detail_focus(&pose),
+        moved
+    );
+    app.world_mut()
+        .resource_mut::<Fvr04ProductionCreatureFollowResource>()
+        .enabled = false;
+    advance(&mut app, 16);
+    assert_eq!(app.world().resource::<IslandAssets>().follow_focus, None);
+    app.world_mut()
+        .resource_mut::<Fvr04ProductionCreatureFollowResource>()
+        .enabled = true;
+    advance(&mut app, 16);
+    assert_eq!(
+        app.world().resource::<IslandAssets>().follow_focus,
+        Some(moved)
+    );
+    app.world_mut().despawn(creature);
+    advance(&mut app, 201);
+    assert_eq!(app.world().resource::<IslandAssets>().follow_focus, None);
+    assert_eq!(
+        app.world().get::<Visibility>(prop),
+        Some(&Visibility::Hidden)
+    );
 }
 
 fn levels(app: &App) -> [Handle<Mesh>; 3] {

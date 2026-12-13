@@ -261,10 +261,10 @@ pub(in crate::production_voxel_renderer) fn sync(world: &mut World) {
     let Some(climate) = world_climate(world) else {
         return;
     };
-    let Some(surface) = world
+    let Some((surface, follow_focus)) = world
         .get_resource::<IslandAssets>()
         .filter(|assets| assets.v2)
-        .map(|assets| assets.surface.clone())
+        .map(|assets| (assets.surface.clone(), assets.follow_focus))
     else {
         return;
     };
@@ -335,7 +335,7 @@ pub(in crate::production_voxel_renderer) fn sync(world: &mut World) {
         ), With<Fvr03ProductionVoxelCamera>>()
         .iter_mut(world)
     {
-        focus = focus_on_surface(pose, &surface);
+        focus = follow_focus.unwrap_or_else(|| focus_on_surface(pose, &surface));
         let height = view_height(projection);
         near_enough_for_shadows = height < 240.;
         camera_rotation = pose.rotation;
