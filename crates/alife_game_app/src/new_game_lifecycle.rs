@@ -257,8 +257,8 @@ fn stage_new_game(
         ));
     }
 
-    // Island placement sets the founders' thirst after the canonical summaries
-    // were created. Persist the actual starting biology in every launch mode.
+    // Keep founder summaries synchronized with Island placement and launch
+    // staging adjustments before persisting the initial save.
     sync_founder_summaries(&mut game);
     let mut runtime_config = request.config;
     runtime_config.brain_class = config.brain_class;

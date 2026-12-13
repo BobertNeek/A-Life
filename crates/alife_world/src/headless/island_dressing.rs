@@ -6,15 +6,7 @@ use crate::island_dressing::{island_dressing, IslandCareKind};
 use crate::VoxelTileCoord;
 use serde::{Deserialize, Serialize};
 
-/// Grounded physical cue profiles for Island water and radiant warmth landmarks.
-/// Freshwater uses negative `chemical[1]` (Band 3: `smell_chemistry[6..8]`),
-/// completely disjoint from every food recipe in `care_objects.rs` (`chemical[1] > 0`).
-pub const ISLAND_DEW_BOWL_COLOR: [f32; 3] = [0.22, 0.62, 0.88];
-pub const ISLAND_DEW_BOWL_MATERIAL: [f32; 3] = [0.20, 0.35, 0.85];
-pub const ISLAND_DEW_BOWL_SHAPE: [f32; 3] = [0.75, 0.30, 0.75];
-pub const ISLAND_DEW_BOWL_CHEMICAL_WET: [f32; 3] = [0.0, -0.85, 0.0];
-pub const ISLAND_DEW_BOWL_TEMPERATURE: f32 = -0.15;
-
+/// Grounded physical cue profiles for Island radiant warmth landmarks.
 pub const ISLAND_HEARTH_COLOR: [f32; 3] = [0.98, 0.56, 0.16];
 pub const ISLAND_HEARTH_MATERIAL: [f32; 3] = [0.75, 0.35, 0.18];
 pub const ISLAND_HEARTH_SHAPE: [f32; 3] = [0.80, 0.45, 0.80];
@@ -36,8 +28,6 @@ pub const ISLAND_NEST_COLOR: [f32; 3] = [0.76, 0.62, 0.36];
 pub const ISLAND_NEST_MATERIAL: [f32; 3] = [0.45, 0.70, 0.25];
 pub const ISLAND_NEST_SHAPE: [f32; 3] = [0.85, 0.25, 0.85];
 pub const ISLAND_NEST_TEMPERATURE: f32 = 0.25;
-
-pub(super) const ISLAND_DEW_BOWL_MIN_DRINK_WATER: f32 = 0.005;
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct IslandCare {
@@ -228,15 +218,14 @@ impl HeadlessWorld {
         if kind == LeafBoat {
             self.objects.get_mut(&id.raw()).unwrap().position = position;
         }
-        let initial_water = if kind == DewBowl { 0.8 } else { 0. };
-        self.apply_island_care_physical_properties(id, kind, initial_water)?;
+        self.apply_island_care_physical_properties(id, kind)?;
         self.dressing_mut().care.insert(
             id.raw(),
             IslandCare {
                 kind,
                 yaw,
                 scale,
-                water: initial_water,
+                water: 0.,
                 pressed: false,
                 note,
                 struck_at: None,
@@ -249,24 +238,12 @@ impl HeadlessWorld {
         &mut self,
         id: WorldEntityId,
         kind: IslandCareKind,
-        water: f32,
     ) -> Result<(), ScaffoldContractError> {
         let mut physical = self
             .entity(id)
             .ok_or(ScaffoldContractError::InvalidId)?
             .grounded_physical;
         match kind {
-            IslandCareKind::DewBowl => {
-                physical.color = ISLAND_DEW_BOWL_COLOR;
-                physical.material = ISLAND_DEW_BOWL_MATERIAL;
-                physical.shape = ISLAND_DEW_BOWL_SHAPE;
-                physical.chemical = if water >= ISLAND_DEW_BOWL_MIN_DRINK_WATER {
-                    ISLAND_DEW_BOWL_CHEMICAL_WET
-                } else {
-                    [0.0; 3]
-                };
-                physical.surface_temperature = ISLAND_DEW_BOWL_TEMPERATURE;
-            }
             IslandCareKind::Lantern => {
                 physical.color = ISLAND_LANTERN_COLOR;
                 physical.material = ISLAND_LANTERN_MATERIAL;
@@ -286,7 +263,8 @@ impl HeadlessWorld {
                 physical.surface_temperature = 0.45;
             }
             _ => {
-                // Keep non-water care props free of Band 2/3 scent collisions and spurious heat/cold.
+                // Keep neutral decorative care props (including DewBowl) free of
+                // Band 2/3 scent collisions and spurious heat/cold.
                 physical.chemical[1] = 0.0;
                 physical.chemical[2] = 0.0;
                 physical.surface_temperature = 0.0;
@@ -339,19 +317,6 @@ impl HeadlessWorld {
         physical.chemical = ISLAND_HEARTH_CHEMICAL;
         physical.surface_temperature = ISLAND_HEARTH_TEMPERATURE;
         self.set_grounded_physical_properties(id, physical)
-    }
-
-    fn sync_dew_bowl_water_scent(&mut self, id: WorldEntityId, water: f32) {
-        let desired = if water >= ISLAND_DEW_BOWL_MIN_DRINK_WATER {
-            ISLAND_DEW_BOWL_CHEMICAL_WET[1]
-        } else {
-            0.0
-        };
-        if let Some(object) = self.objects.get_mut(&id.raw()) {
-            if object.grounded_physical.chemical[1] != desired {
-                object.grounded_physical.chemical[1] = desired;
-            }
-        }
     }
 
     pub(super) fn start_island_dressing(&mut self) -> Result<(), ScaffoldContractError> {
@@ -595,17 +560,15 @@ impl HeadlessWorld {
     }
 
     pub(super) fn advance_island_dressing(&mut self) -> Result<(), ScaffoldContractError> {
-        let Some(climate) = self.island_climate else {
+        if self.island_climate.is_none() {
             return Ok(());
-        };
+        }
         let Some(state) = self.island_dressing_state() else {
             return Ok(());
         };
         let wildlife = state.wildlife.clone();
         let care = state.care.clone();
         let tick = self.tick;
-        let raining = climate.weather == crate::IslandWeather::Rain;
-        let dawn = climate.phase() == crate::DayPhase::Dawn;
         for (id, previous) in care {
             let id = WorldEntityId(id);
             let Some(position) = self.entity(id).map(|object| object.position) else {
@@ -613,17 +576,6 @@ impl HeadlessWorld {
             };
             let mut care = previous;
             match care.kind {
-                IslandCareKind::DewBowl => {
-                    let supply = if raining {
-                        0.004
-                    } else if dawn {
-                        0.0006
-                    } else {
-                        -0.00004
-                    };
-                    care.water = (care.water + supply).clamp(0., 1.);
-                    self.sync_dew_bowl_water_scent(id, care.water);
-                }
                 IslandCareKind::SingingStone
                 | IslandCareKind::Drum
                 | IslandCareKind::WindChimes
@@ -1047,7 +999,7 @@ impl HeadlessWorld {
                 .set_birth_energy(egg.provision)
                 .map_err(map_organism_registry_error)?;
             self.register_organism_record(record)?;
-            self.init_island_organism_vitals(child, position)?;
+            self.init_island_organism_vitals(child, position);
             let mut habitats = self.habitats.clone();
             habitats
                 .register_creature(child, egg.habitat, self.tick)
@@ -1084,19 +1036,6 @@ impl HeadlessWorld {
             self.dressing_mut().memorials.insert(id);
         }
         Ok(())
-    }
-
-    pub(super) fn take_bowl_water(&mut self, id: WorldEntityId) -> bool {
-        let Some(care) = self.dressing_mut().care.get_mut(&id.raw()) else {
-            return false;
-        };
-        if care.water < ISLAND_DEW_BOWL_MIN_DRINK_WATER {
-            return false;
-        }
-        care.water -= ISLAND_DEW_BOWL_MIN_DRINK_WATER;
-        let remaining = care.water;
-        self.sync_dew_bowl_water_scent(id, remaining);
-        true
     }
 
     pub(super) fn wildlife_contact(&self, organism: OrganismId) -> f32 {

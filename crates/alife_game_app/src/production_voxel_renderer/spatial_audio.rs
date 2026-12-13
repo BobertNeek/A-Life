@@ -442,20 +442,6 @@ fn collect(
                         pitch,
                     });
                 }
-                if let Some(organism) = frame.current.organism(object.id) {
-                    if tick.raw() % 7 == 0
-                        && organism
-                            .island_vitals
-                            .as_ref()
-                            .is_some_and(|v| v.drinking.is_some())
-                    {
-                        cues.push(Cue {
-                            sound: Sound::Lap,
-                            place: Some(pos),
-                            pitch: 1.2,
-                        });
-                    }
-                }
             }
             motion
                 .steps

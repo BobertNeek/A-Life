@@ -167,7 +167,6 @@ pub struct GenerationCounts {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CauseOfDeathBreakdown {
     pub starvation: usize,
-    pub dehydration: usize,
     pub injury: usize,
     pub old_age: usize,
     pub unknown: usize,
@@ -176,7 +175,6 @@ pub struct CauseOfDeathBreakdown {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DeathCause {
     Starvation,
-    Dehydration,
     Injury,
     OldAge,
     Unknown,
@@ -197,7 +195,6 @@ pub struct SurvivalPhysiologyMetrics {
     pub eggs_incubating_at_end: usize,
     pub mean_end_energy: Option<f64>,
     pub mean_end_health: Option<f64>,
-    pub mean_end_hydration: Option<f64>,
     pub action_counts: BTreeMap<String, u64>,
 }
 
@@ -349,7 +346,6 @@ struct OrganismTelemetry {
     last_energy: f32,
     last_health: f32,
     last_injury: f32,
-    last_hydration: Option<f32>,
     reference_lifespan_ticks: u64,
     lineage_id: u64,
     mutation_count: usize,
@@ -357,18 +353,12 @@ struct OrganismTelemetry {
 }
 
 impl OrganismTelemetry {
-    fn record_death(
-        &mut self,
-        tick: u64,
-        bio: &alife_core::BiochemistryState,
-        hydration: Option<f32>,
-    ) {
+    fn record_death(&mut self, tick: u64, bio: &alife_core::BiochemistryState) {
         self.death_tick = Some(tick);
         self.cause_of_death = Some(classify_death_cause(
             bio.body.energy.min(self.last_energy),
             bio.body.health.min(self.last_health),
             bio.body.injury.max(self.last_injury),
-            hydration.or(self.last_hydration),
             tick.saturating_sub(self.birth_tick),
             self.reference_lifespan_ticks,
         ));
@@ -434,16 +424,11 @@ fn classify_death_cause(
     energy: f32,
     health: f32,
     injury: f32,
-    hydration: Option<f32>,
     age_ticks: u64,
     reference_lifespan_ticks: u64,
 ) -> DeathCause {
     if energy <= 0.0 {
-        if hydration.is_some_and(|h| h < 0.18) {
-            DeathCause::Dehydration
-        } else {
-            DeathCause::Starvation
-        }
+        DeathCause::Starvation
     } else if health <= 0.0 {
         if injury > 0.35 {
             DeathCause::Injury
@@ -656,9 +641,6 @@ impl CohortTracker {
         for record in records {
             let raw = record.organism_id().raw();
             let bio = record.biochemistry();
-            let hydration = world
-                .island_vitals(record.organism_id())
-                .map(|v| v.hydration);
             let matured = reached_maturity(record, world.tick());
             let puberty = bio.development.puberty_reached;
             let life = self.individuals.entry(raw).or_default();
@@ -675,14 +657,13 @@ impl CohortTracker {
                     entry.last_energy = bio.body.energy;
                     entry.last_health = bio.body.health;
                     entry.last_injury = bio.body.injury;
-                    entry.last_hydration = hydration;
                 } else {
                     let death_tick = record
                         .lifecycle()
                         .death_tick()
                         .map(|t| t.raw())
                         .unwrap_or(world.tick().raw());
-                    entry.record_death(death_tick, bio, hydration);
+                    entry.record_death(death_tick, bio);
                 }
             } else {
                 let gen =
@@ -702,7 +683,6 @@ impl CohortTracker {
                                 bio.body.energy,
                                 bio.body.health,
                                 bio.body.injury,
-                                hydration,
                                 d_age,
                                 ref_life,
                             )),
@@ -726,7 +706,6 @@ impl CohortTracker {
                         last_energy: bio.body.energy,
                         last_health: bio.body.health,
                         last_injury: bio.body.injury,
-                        last_hydration: hydration,
                         reference_lifespan_ticks: ref_life,
                         lineage_id: record.genome().lineage_id.0,
                         mutation_count: record.genome().provenance.mutations.len(),
@@ -746,7 +725,7 @@ impl CohortTracker {
         for (&id, entry) in &mut self.organisms {
             if entry.death_tick.is_none() {
                 if let Some(bio) = terminal(alife_core::OrganismId(id)) {
-                    entry.record_death(bio.tick.raw(), &bio, None);
+                    entry.record_death(bio.tick.raw(), &bio);
                 }
             }
         }
@@ -1056,7 +1035,6 @@ impl CohortTracker {
         for org in self.organisms.values() {
             match org.cause_of_death {
                 Some(DeathCause::Starvation) => cause_of_death.starvation += 1,
-                Some(DeathCause::Dehydration) => cause_of_death.dehydration += 1,
                 Some(DeathCause::Injury) => cause_of_death.injury += 1,
                 Some(DeathCause::OldAge) => cause_of_death.old_age += 1,
                 Some(DeathCause::Unknown) => cause_of_death.unknown += 1,
@@ -1075,12 +1053,6 @@ impl CohortTracker {
         let mean_end_health = (!living.is_empty()).then(|| {
             living.iter().map(|o| f64::from(o.last_health)).sum::<f64>() / living.len() as f64
         });
-        let hydrations: Vec<f64> = living
-            .iter()
-            .filter_map(|o| o.last_hydration.map(f64::from))
-            .collect();
-        let mean_end_hydration = (!hydrations.is_empty())
-            .then(|| hydrations.iter().sum::<f64>() / hydrations.len() as f64);
 
         let final_edible_foods = count_edible_foods(world);
         let ecology_collapsed = final_edible_foods == 0;
@@ -1176,7 +1148,6 @@ impl CohortTracker {
                 eggs_incubating_at_end: world.island_dressing_state().map_or(0, |d| d.eggs.len()),
                 mean_end_energy,
                 mean_end_health,
-                mean_end_hydration,
                 action_counts: self.action_counts.clone(),
             },
             ecology,
@@ -2257,23 +2228,15 @@ mod tests {
     #[test]
     fn death_cause_classification_distinguishes_physiology() {
         assert_eq!(
-            classify_death_cause(0.0, 0.5, 0.0, Some(0.10), 500, 30_000),
-            DeathCause::Dehydration
-        );
-        assert_eq!(
-            classify_death_cause(0.0, 0.5, 0.0, Some(0.80), 500, 30_000),
+            classify_death_cause(0.0, 0.5, 0.0, 500, 30_000),
             DeathCause::Starvation
         );
         assert_eq!(
-            classify_death_cause(0.0, 0.5, 0.0, None, 500, 30_000),
-            DeathCause::Starvation
-        );
-        assert_eq!(
-            classify_death_cause(0.6, 0.0, 0.7, Some(0.9), 500, 30_000),
+            classify_death_cause(0.6, 0.0, 0.7, 500, 30_000),
             DeathCause::Injury
         );
         assert_eq!(
-            classify_death_cause(0.6, 0.0, 0.1, Some(0.9), 20_000, 30_000),
+            classify_death_cause(0.6, 0.0, 0.1, 20_000, 30_000),
             DeathCause::OldAge
         );
     }

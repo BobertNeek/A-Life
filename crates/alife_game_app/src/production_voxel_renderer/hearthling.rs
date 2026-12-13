@@ -306,9 +306,6 @@ pub(super) struct HearthlingVisual {
     familiarity: Option<f32>,
     hungry_ears: HungryEars,
     hungry_ears_eligible: bool,
-    water_pose: Vec2,
-    drinking_fresh: bool,
-    salt_recoiling: bool,
     stage: &'static str,
     clip_phase: Option<(usize, f32)>,
 }
@@ -323,9 +320,6 @@ impl HearthlingVisual {
             familiarity: None,
             hungry_ears: HungryEars::default(),
             hungry_ears_eligible: false,
-            water_pose: Vec2::ZERO,
-            drinking_fresh: false,
-            salt_recoiling: false,
             stage: "Adult",
             clip_phase: None,
         }
@@ -813,15 +807,7 @@ pub(super) fn apply_head_direction(
                 visual.familiarity,
                 marker.animation,
             );
-            transform.rotation = if matches!(bone.part, ExpressionBone::Head)
-                && marker.animation != CreatureAnimationState::Sleeping
-            {
-                expression
-                    * Quat::from_rotation_x(visual.water_pose.x)
-                    * Quat::from_rotation_z(visual.water_pose.y)
-            } else {
-                expression
-            };
+            transform.rotation = expression;
         }
     }
 }
@@ -1225,9 +1211,6 @@ pub(super) fn animate(
             .advance(time.delta_secs(), ux.settings.paused);
         if new_frame {
             visual.carrying = carriers.contains(&marker.organism_id.raw());
-            visual.water_pose = Vec2::ZERO;
-            visual.drinking_fresh = false;
-            visual.salt_recoiling = false;
             if let Some(frame) = frame.as_ref().filter(|frame| {
                 frame.current.organism(marker.stable_id).is_some_and(|row| {
                     row.world_entity_id == marker.stable_id
@@ -1246,24 +1229,6 @@ pub(super) fn animate(
                     .and_then(|row| stage_name(row, frame.current.authoritative_world_tick))
                 {
                     visual.stage = stage;
-                }
-                if let Some(vitals) = frame
-                    .current
-                    .organism(marker.stable_id)
-                    .and_then(|row| row.island_vitals)
-                {
-                    if let Some(taste) = vitals.salt_tasted_at.filter(|_| vitals.salt_recoil) {
-                        let progress =
-                            (tick.saturating_sub(taste.raw()) as f32 / 12.).clamp(0., 1.);
-                        visual.salt_recoiling = progress < 1.0;
-                        visual.water_pose = Vec2::new(
-                            -0.29 * (progress * std::f32::consts::PI).sin(),
-                            0.30 * (progress * std::f32::consts::TAU * 2.).sin() * (1. - progress),
-                        );
-                    } else if vitals.drinking == Some(alife_world::IslandWater::Fresh) {
-                        visual.drinking_fresh = true;
-                        visual.water_pose.x = 0.28 + 0.055 * (tick as f32 * 0.49).sin();
-                    }
                 }
                 let ingestion = frame
                     .current
@@ -1339,10 +1304,6 @@ pub(super) fn animate(
             // A blocked Move is not a walking pose, and inter-tick frames must
             // not restart idle while the displayed creature is still moving.
             0
-        } else if visual.salt_recoiling {
-            9
-        } else if visual.drinking_fresh {
-            8
         } else if visual.feedback.ingestion_remaining > 0.0 {
             7
         } else if visual.feedback.care_remaining > 0.0 {

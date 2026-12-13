@@ -1296,7 +1296,7 @@ impl BiochemistryState {
             ),
             (
                 crate::biochemical_graph::DriveChannel::Extension1,
-                overrides.thirst,
+                overrides.drive_ext1,
             ),
         ];
         for (channel, value) in drive_targets {
@@ -1378,7 +1378,7 @@ impl BiochemistryState {
         if let Some(v) = overrides.boredom {
             next.homeostasis.drives.extension[0] = v;
         }
-        if let Some(v) = overrides.thirst {
+        if let Some(v) = overrides.drive_ext1 {
             next.homeostasis.drives.extension[1] = v;
         }
         if let Some(v) = overrides.adrenaline {
@@ -1421,79 +1421,6 @@ impl BiochemistryState {
         *self = next;
         Ok(())
     }
-
-    /// Synchronizes an organism's measured hydration deficit (`dehydration` in `[0, 1]`)
-    /// into `DriveChannel::Extension1` (thirst) and applies an optional acute cortisol
-    /// stress pulse (e.g., aversive saltwater taste recoil) into circulating `Cortisol`,
-    /// preserving full `graph_state` and `homeostasis` contract validity without
-    /// altering genetic phenotype recipes.
-    pub fn apply_hydration_stress_sync(
-        &mut self,
-        phenotype: &CreaturePhenotype,
-        sync: HydrationStressSync,
-    ) -> Result<(), ScaffoldContractError> {
-        sync.validate_contract()?;
-        self.validate_against(phenotype)?;
-        if sync.is_empty() {
-            return Ok(());
-        }
-        let mut next = *self;
-        let graph = &phenotype.chemistry.biochemical;
-        let mut graph_updated = false;
-        if sync.cortisol_pulse > 0.0 {
-            graph_updated |= next.graph_state.pulse_target_concentration(
-                graph,
-                crate::BiochemicalTargetLocus::Endocrine(crate::EndocrineChannel::Cortisol),
-                sync.cortisol_pulse,
-            )?;
-        }
-        if let Some(dehydration) = sync.dehydration {
-            graph_updated |= next.graph_state.set_target_concentration(
-                graph,
-                crate::BiochemicalTargetLocus::Drive(
-                    crate::biochemical_graph::DriveChannel::Extension1,
-                ),
-                dehydration,
-            )?;
-        }
-        if graph_updated {
-            next.homeostasis = next
-                .graph_state
-                .developmental_homeostasis(graph, next.development.puberty_reached)?;
-        }
-        if let Some(dehydration) = sync.dehydration {
-            next.homeostasis.drives.extension[1] = dehydration;
-        }
-        next.validate_against(phenotype)?;
-        *self = next;
-        Ok(())
-    }
-}
-
-/// Optional external hydration deficit and acute cortisol pulse synced at a
-/// biological interval without modifying legacy wire formats or genetic recipes.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct HydrationStressSync {
-    /// Measured hydration deficit `(1.0 - hydration)` in `[0.0, 1.0]` for `DriveChannel::Extension1`.
-    pub dehydration: Option<f32>,
-    /// Brief acute cortisol pulse in `[0.0, 1.0]` applied to circulating `Cortisol`.
-    pub cortisol_pulse: f32,
-}
-
-impl HydrationStressSync {
-    pub const fn is_empty(self) -> bool {
-        self.dehydration.is_none() && self.cortisol_pulse == 0.0
-    }
-}
-
-impl Validate for HydrationStressSync {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        validate_unit_values(&[self.cortisol_pulse])?;
-        if let Some(dehydration) = self.dehydration {
-            validate_unit_values(&[dehydration])?;
-        }
-        Ok(())
-    }
 }
 
 /// Optional per-channel `[0.0, 1.0]` chemical overrides for harness dose-response
@@ -1521,8 +1448,8 @@ pub struct ChemicalOverrides {
     pub reproductive_drive: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boredom: Option<f32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thirst: Option<f32>,
+    #[serde(default, alias = "thirst", skip_serializing_if = "Option::is_none")]
+    pub drive_ext1: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adrenaline: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1562,7 +1489,7 @@ impl ChemicalOverrides {
             self.temperature_stress,
             self.reproductive_drive,
             self.boredom,
-            self.thirst,
+            self.drive_ext1,
             self.adrenaline,
             self.cortisol,
             self.dopamine,
@@ -1599,7 +1526,7 @@ impl ChemicalOverrides {
             temperature_stress,
             reproductive_drive,
             boredom,
-            thirst,
+            drive_ext1,
             adrenaline,
             cortisol,
             dopamine,
@@ -1830,7 +1757,7 @@ mod tests {
             hunger: Some(0.85),
             pain: Some(0.10),
             temperature_stress: Some(0.75),
-            thirst: Some(0.80),
+            drive_ext1: Some(0.80),
             adrenaline: Some(0.90),
             cortisol: Some(0.60),
             energy: Some(0.45),
@@ -1854,6 +1781,10 @@ mod tests {
             receptors.activation_for(crate::NeuralReceptorClass::RegionalExcitability) >= 0.85,
             "adrenaline override should update underlying species concentration and neural receptors"
         );
+
+        let legacy: ChemicalOverrides =
+            serde_json::from_str(r#"{"thirst":0.65}"#).expect("legacy thirst alias");
+        assert_eq!(legacy.drive_ext1, Some(0.65));
 
         let bad = ChemicalOverrides {
             hunger: Some(1.2),

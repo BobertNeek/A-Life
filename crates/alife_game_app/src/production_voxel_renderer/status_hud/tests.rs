@@ -146,7 +146,7 @@ fn values_use_measured_world_fields_and_leave_missing_channels_unknown() {
     row.body.temperature_stress = 0.93;
     assert_eq!(
         QUANTITIES.map(|quantity| quantity.value(&row)),
-        [Some(1. - 0.11), None, Some(0.22), None, Some(0.47), None]
+        [Some(1. - 0.11), Some(0.22), None, Some(0.47), None]
     );
     row.body.energy = f32::NAN;
     assert_eq!(Quantity::Energy.value(&row), None);
@@ -199,6 +199,7 @@ fn gameplay_hud_reserves_less_than_twelve_percent_at_1080p() {
     assert_eq!(w.get::<Visibility>(card), Some(&Visibility::Hidden));
     let alert = w.query_filtered::<Entity, With<Alert>>().single(w).unwrap();
     assert_eq!(w.get::<Visibility>(alert), Some(&Visibility::Hidden));
+    assert_eq!(w.query::<&Meter>().iter(w).count(), 5);
     w.resource_mut::<Fvr03ProductionVoxelSelectionResource>()
         .selected = Some(StableVoxelObjectRef {
         kind: StableVoxelRefKind::Creature,

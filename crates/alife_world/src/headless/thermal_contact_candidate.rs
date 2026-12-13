@@ -145,9 +145,8 @@ impl HeadlessWorld {
         event: BodyEventDelta,
         neural: Option<&NeuralEmissionFrame>,
         relief: ThermalBalanceCandidate,
-        hydration_stress_sync: alife_core::HydrationStressSync,
     ) -> Result<(), ScaffoldContractError> {
-        if self.disable_age_death || !hydration_stress_sync.is_empty() {
+        if self.disable_age_death {
             self.organism_registry.advance_biology_body_research_v1(
                 organism,
                 tick,
@@ -156,7 +155,6 @@ impl HeadlessWorld {
                 relief,
                 alife_core::AwakeRestEventV1::NONE,
                 !self.disable_age_death,
-                hydration_stress_sync,
             )
         } else if self.thermal_contact_candidate.is_some()
             || relief.passive_relief > 0.0

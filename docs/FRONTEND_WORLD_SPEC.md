@@ -71,18 +71,18 @@ Inspired by the tactile magic of ***Black & White*** + ***Creatures 3***:
    - **Speak & Teach (`Enter`):** Open the clean floating speech bar right above the bottom dock. Type words (or click quick-word chips) while pointing at or holding an object—the Hand emits a visible **expanding ground sound-ring** showing the exact audible radius so the player intuitively sees who can hear them!
    - **Name Creature (`F2`):** Click the creature's name tag or press `F2` to name/rename any Hearthling.
    - **Garden & Place (`U` or Hand Pouch):** Sow garden plots, water them with the Hand watering can, harvest ripe crops, and place cozy shelters/lanterns/toys anywhere on valid ground.
-3. **Watch Autonomous Life Unfold:** The player is a **gardener and gentle guide**, never a puppetmaster. Step back, adjust time speed (`Space` Pause, `1x`, `2x`, `4x`), and watch Hearthlings forage, drink, play with toys, chase critters, explore valleys, teach or mimic peers, curl up in nests at dusk, and build a living community.
+3. **Watch Autonomous Life Unfold:** The player is a **gardener and gentle guide**, never a puppetmaster. Step back, adjust time speed (`Space` Pause, `1x`, `2x`, `4x`), and watch Hearthlings forage, play with toys, chase critters, explore valleys, teach or mimic peers, curl up in nests at dusk, and build a living community.
 
 ### 1.3 Diurnal (Day / Night) & Weather Loop
 One full island day = **16 real-time minutes at `1×` speed** (`19,200` ticks at `20 Hz`, configurable):
-- **Dawn (`05:30–08:30`):** Soft warm peach-gold sun rising over the eastern sea; morning mist lifts from the river valley; dew refreshes grass and tops up Dew-Bowls; birdsong swells; fireflies fade.
+- **Dawn (`05:30–08:30`):** Soft warm peach-gold sun rising over the eastern sea; morning mist lifts from the river valley; dew refreshes grass; birdsong swells; fireflies fade.
 - **Day (`08:30–16:30`):** Bright warm golden sunlight, clear turquoise water, butterflies/dragonflies/critters active, cool shade under broadleaf trees, warm basking rocks.
 - **Golden Hour / Dusk (`16:30–19:30`):** Rich amber sunlight stretching long shadows; **Stone Hearth & Camp Lanterns** flicker warmly to life; ripe **Glow-Pears** emit soft golden halo; river frogs start singing; creatures naturally gravitate toward shelter and peers.
 - **Night (`19:30–05:30`):** Luminous silver-indigo moonlight (always cleanly readable—never pitch black!), fireflies drift through meadows and riverbanks, stars reflect in the central lake, ambient air cools across highlands—making cozy nests and warm hearthlight genuinely inviting.
 - **Deterministic, Save-Persisted Weather (4 States, Telegraphed Naturally):**
   - **Sunny / Clear (~55%):** Warm, drying, bright visibility.
   - **Breezy / Windy (~20%):** Visible swaying grass/trees, drifting blossoms/leaves, gulls riding gusts; chills exposed ridges unless behind windbreaks/pines.
-  - **Gentle Rain (~18%):** Clouds darken and gulls swoop lower 60 seconds prior; visible soft rain streaks, puddle shimmer, water ripples; **automatically waters all garden plots**, refills Dew-Bowls, wets exposed coats (encouraging shelter under trees, hollow logs, or nursery roofs), and causes fresh mushrooms to sprout in the woods afterward!
+  - **Gentle Rain (~18%):** Clouds darken and gulls swoop lower 60 seconds prior; visible soft rain streaks, puddle shimmer, water ripples; **automatically waters all garden plots**, wets exposed coats (encouraging shelter under trees, hollow logs, or nursery roofs), and causes fresh mushrooms to sprout in the woods afterward!
   - **Valley Mist (~7%):** Soft drifting morning fog in river/lagoon valleys that burns off with the rising sun.
 
 ### 1.4 Organic Island Exploration & Sanctuary Building Loop
@@ -91,7 +91,7 @@ One full island day = **16 real-time minutes at `1×` speed** (`19,200` ticks at
   - **Heartland Sanctuary (Nursery Clearing, Orchard Terrace, Emerald Lake, Silver-Run Shallows):** Safe, warm, abundant varied foods, shallow freshwater, zero dangerous animals.
   - **Mid-Island Wilds (Whispering Woods, Sunlit Meadow, Fern & Mushroom Ravine, South Sandy Bay, East Reed Marsh):** Richer food variety, natural obstacle/detour terrain (brambles, river bridges, boulders), playful toys/puzzles, mobile prey critters, and honest toxic mushrooms.
   - **Outer Highlands (Amber Fruit Terraces, Pine Ridge, Steaming Hot Springs, Volcanic Ember Basin, Eagle Crest Summit & Sea Cliffs):** Dramatic verticality, cold alpine gusts, glowing volcanic hazards, high-calorie nuts/figs/alpine berries, healing thermal pools, and territorial highland boars/wasps.
-- **Outpost Stewardship:** Players can turn any scenic clearing on the island into a lived-in mini-sanctuary by placing a **Cozy Nest Bed**, a **Hearth Lantern**, a **Dew-Bowl**, a **Toy / Chime**, and planting **Garden Beds**—naturally drawing Hearthling families outward across generations.
+- **Outpost Stewardship:** Players can turn any scenic clearing on the island into a lived-in mini-sanctuary by placing a **Cozy Nest Bed**, a **Hearth Lantern**, a **Toy / Chime**, and planting **Garden Beds**—naturally drawing Hearthling families outward across generations.
 
 ### 1.5 Generational Lifecycle & Legacy Loop
 1. **Courtship & Physical Egg:** Adult Hearthlings who meet within physical reach can produce a warm, speckled **Hearthling Egg** on the ground. Players or parents can gently carry it to a **Woven Nest** or the warm **Nursery Incubator Hearth**. Gentle wobbling, warm pulse, and hairline shell cracks telegraph hatching.
@@ -112,15 +112,14 @@ One full island day = **16 real-time minutes at `1×` speed** (`19,200` ticks at
 | Bodily Need | Physical World Supplies & Remedies | Environmental Stressors | Visible Body Language & Clear Feedback |
 | :--- | :--- | :--- | :--- |
 | **1. Hunger (Nutrition)** | 14 physical foods (fruits, roots, seeds/nuts, melons, mushrooms, live prey critters); genuine 2-step pickup-then-eat animation with bite crumbs & crunch sound. | Time, climbing, carrying heavy items, shivering in cold. | Drooping ears, slightly hunched walk, ground-sniffing head dips, soft tummy/hunger chirp; perked ears & happy munching chew when fed. |
-| **2. Thirst (Hydration)** | Freshwater rivers, Emerald Lake, Gorge pools, rain puddles, Dew-Bowls, juicy fruits (Lantern Pear, Honey-Melon, Lotus Bulb). **Ocean saltwater causes clear head-shake recoil** (non-hydrating). | Warm sun-baked slopes, prolonged running, dry ridges. | Panting/lip-licking, lingering at water's edge; kneeling lap animation with water ripples when drinking. |
-| **3. Sleep & Rest (Fatigue)** | Dry flat ground (basic rest), **Woven Nest Beds / Moss Cushions / Hollow-Tree Den / Nursery Roofed Alcove** (deep, warm, sheltered rest). | Long treks, steep climbs, rain/noise waking them prematurely. | Wide yawn, heavy half-closed eyes, slow blinking, curling into a fluffy sleeping ball with gentle breathing & tiny soft Zzz/dream wisps; startled jump-up if poked or hurt. |
-| **4. Warmth & Cooling (Thermal)** | **Warmth:** Sunlit basking slabs, Hearth & Camp Lanterns, Geothermal Hot Springs, cozy nests, Alpine Star-Berries. **Cooling:** Broadleaf tree shade, river/lake wading, waterfall mist. | Night chill, highland wind, rain soak, standing too close to glowing volcanic coals. | **Cold:** Tucked shoulders, visible shiver tremors, puffed fur. **Hot:** Open-mouth pant, sprawled flop in tree shade. **Burn:** Crisp recoil hop + tiny ember spark. |
-| **5. Safety & Healing (Health)** | Rest in clean warm nest, eating **Salve-Moss**, soaking in shallow **Geothermal Hot Springs**, gentle Hand petting (comfort). *No instant magic heal buttons.* | Glowing volcanic coals, thorny brambles, toxic puff-shrooms, rotten food, steep scree tumbles, Bristle-Boar bumps, Wasp stings. | Slight favoring limp, cautious flinch near recent hazard, muted dull coat sheen, curled recovery rest; gradually regains lively bounce as healed. |
-| **6. Cleanliness & Coat Comfort** | Drying by fire/sun, rinsing in clean freshwater shallows, cute self-grooming paw-wipe animation, gentle Hand brushing/petting (`C`). | Rain soak, mud/marsh wading. | Darker glossy wet fur + vigorous full-body dog-shake sending water droplets flying; brown mud specks on paws/belly after marsh play. |
-| **7. Play & Enrichment** | Stitched Ball, Wooden Bell-Wheel, Woven Doll, Toy Drum, Wind-Chimes, Balance Logs, Rope Swing, Floating Leaf-Boat, Stepping-Stone Music Plates, chasing critters. | Bare empty terrain with nothing to interact with. | Playful pounce-bow, hopping chase, tail flicks, joyful trills, resonant chimes/bounces on contact. |
-| **8. Social Affection & Companionship** | Hand petting/praise, talking (`Enter`), peer nuzzling/huddling/mutual grooming, playing together, staying near family. | Prolonged isolation, harsh scolds/slaps. | Leaning warmly into the Hand, soft contented purr/trill, cozy curled huddle with peers, warm hearth-tint aura when resting near trusted caregiver; ears pinned back & step away on scold/slap. |
-| **9. Physical Carrying & Handling** | Picking up and carrying foods, toys, sticks, nesting reeds, salve-moss, eggs (single-item physical hold + clean compound swap). | Attempting to grab fixed rocks, out-of-reach targets, or player-held items. | Clear mouth/two-paw carry pose, visible weight lean on melons/eggs, gentle set-down animation. |
-| **10. Growth & Aging Dignity** | Continuous visual growth (`Egg → Baby → Child → Adolescent → Adult → Elder → Memorial`). | Passage of simulated life & environmental wear. | Distinct size/ear/face proportions per stage, silvering coat tips in elderhood, peaceful passing into a Memorial Blossom Stone. |
+| **2. Sleep & Rest (Fatigue)** | Dry flat ground (basic rest), **Woven Nest Beds / Moss Cushions / Hollow-Tree Den / Nursery Roofed Alcove** (deep, warm, sheltered rest). | Long treks, steep climbs, rain/noise waking them prematurely. | Wide yawn, heavy half-closed eyes, slow blinking, curling into a fluffy sleeping ball with gentle breathing & tiny soft Zzz/dream wisps; startled jump-up if poked or hurt. |
+| **3. Warmth & Cooling (Thermal)** | **Warmth:** Sunlit basking slabs, Hearth & Camp Lanterns, Geothermal Hot Springs, cozy nests, Alpine Star-Berries. **Cooling:** Broadleaf tree shade, river/lake wading, waterfall mist. | Night chill, highland wind, rain soak, standing too close to glowing volcanic coals. | **Cold:** Tucked shoulders, visible shiver tremors, puffed fur. **Hot:** Open-mouth pant, sprawled flop in tree shade. **Burn:** Crisp recoil hop + tiny ember spark. |
+| **4. Safety & Healing (Health)** | Rest in clean warm nest, eating **Salve-Moss**, soaking in shallow **Geothermal Hot Springs**, gentle Hand petting (comfort). *No instant magic heal buttons.* | Glowing volcanic coals, thorny brambles, toxic puff-shrooms, rotten food, steep scree tumbles, Bristle-Boar bumps, Wasp stings. | Slight favoring limp, cautious flinch near recent hazard, muted dull coat sheen, curled recovery rest; gradually regains lively bounce as healed. |
+| **5. Cleanliness & Coat Comfort** | Drying by fire/sun, rinsing in clean freshwater shallows, cute self-grooming paw-wipe animation, gentle Hand brushing/petting (`C`). | Rain soak, mud/marsh wading. | Darker glossy wet fur + vigorous full-body dog-shake sending water droplets flying; brown mud specks on paws/belly after marsh play. |
+| **6. Play & Enrichment** | Stitched Ball, Wooden Bell-Wheel, Woven Doll, Toy Drum, Wind-Chimes, Balance Logs, Rope Swing, Floating Leaf-Boat, Stepping-Stone Music Plates, chasing critters. | Bare empty terrain with nothing to interact with. | Playful pounce-bow, hopping chase, tail flicks, joyful trills, resonant chimes/bounces on contact. |
+| **7. Social Affection & Companionship** | Hand petting/praise, talking (`Enter`), peer nuzzling/huddling/mutual grooming, playing together, staying near family. | Prolonged isolation, harsh scolds/slaps. | Leaning warmly into the Hand, soft contented purr/trill, cozy curled huddle with peers, warm hearth-tint aura when resting near trusted caregiver; ears pinned back & step away on scold/slap. |
+| **8. Physical Carrying & Handling** | Picking up and carrying foods, toys, sticks, nesting reeds, salve-moss, eggs (single-item physical hold + clean compound swap). | Attempting to grab fixed rocks, out-of-reach targets, or player-held items. | Clear mouth/two-paw carry pose, visible weight lean on melons/eggs, gentle set-down animation. |
+| **9. Growth & Aging Dignity** | Continuous visual growth (`Egg → Baby → Child → Adolescent → Adult → Elder → Memorial`). | Passage of simulated life & environmental wear. | Distinct size/ear/face proportions per stage, silvering coat tips in elderhood, peaceful passing into a Memorial Blossom Stone. |
 
 ---
 
@@ -178,7 +177,7 @@ One full island day = **16 real-time minutes at `1×` speed** (`19,200` ticks at
   - **The Hearth Pavilion** (open-sided timber-and-thatch rain shelter with a softly crackling **Warm Stone Hearth**, 2 cozy **Woven Nest Beds**, and the glowing **Egg Incubator Cradle**).
   - **The Nursery Toy Ring** (smooth flat play patch with a **Stitched Ball**, **Wooden Bell-Wheel**, and **Toy Drum**).
   - **The Lineage Shrine** (mossy carved stone arch serving as the physical world anchor for the **Kinship Family Tree** & **Breed Promotion**).
-  - **Shallow Pebble Brook** branching from the Silver-Run River right along the west edge of the clearing (safe drinking & splashing!).
+  - **Shallow Pebble Brook** branching from the Silver-Run River right along the west edge of the clearing (safe wading & splashing!).
 - **Flora, Food & Fauna:** 3 shade **Hearth-Oaks**, 2 **Berry Bushes**, a **Nursery Fruit Basket / starter Lantern Pear tree**, slow beginner **Dew-Beetles**, **Butterflies**, dusk **Fireflies**. **Strictly zero hazards and zero hostile fauna.**
 
 #### 2. Sunbeam Orchard Terrace
@@ -192,8 +191,8 @@ One full island day = **16 real-time minutes at `1×` speed** (`19,200` ticks at
 - **Coords / Elev:** `(90, 310)`, `Y ≈ 0–4 m` (wide sheltered sandy crescent bay south of the Nursery).
 - **Look & Feel:** Warm pale-gold dry sand sloping into glossy wet tidal sand and crystal turquoise gentle surf; bleached driftwood logs; palm/coastal cypress framing the headlands.
 - **Signature Landmarks:** **Driftwood Balance Log**, **Wooden Pier / Toy Boat Launch** where Silver-Run River meets the bay, sun-warmed flat beach rocks, swaying **Shell Wind-Chimes**.
-- **Flora, Food & Fauna:** **Coastal Wind-Cypress**, beach grass, washed-up **Kelp Pods**, scuttling **Tide-Crabs**, gliding **Coastal Gulls**. Deep ocean (`depth > 0.6 m`) has clear foam wave line and salty non-drinkable water.
-- **Purpose:** Wide open beach playground, ball rolling, first saltwater vs. freshwater contrast, crab chasing, and postcard views.
+- **Flora, Food & Fauna:** **Coastal Wind-Cypress**, beach grass, washed-up **Kelp Pods**, scuttling **Tide-Crabs**, gliding **Coastal Gulls**. Deep ocean (`depth > 0.6 m`) has clear foam wave line and impassable coastal surf.
+- **Purpose:** Wide open beach playground, ball rolling, crab chasing, and postcard views.
 
 #### 4. Emerald Lake (`4a`) & Silver-Run River / Wooden Bridge (`4b`)
 - **Coords / Elev:**
@@ -202,7 +201,7 @@ One full island day = **16 real-time minutes at `1×` speed** (`19,200` ticks at
 - **Look & Feel:** Sparkling animated clear freshwater flowing over colorful smooth pebbles; mossy grass banks; weeping willows dipping fronds into the surface.
 - **Signature Landmarks:** A charming low **Arched Timber Footbridge** at `(15, 130)` AND a shallow **Mossy Stepping-Stone Ford** near `(25, 220)` (giving creatures two distinct, unmistakable ways to cross east↔west without swimming!), plus tethered **Floating Leaf-Boats**.
 - **Flora, Food & Fauna:** **Weeping River-Willows**, **Silver-Bark Birches**, **Marsh Reeds**, **Pond-Frogs**, **Dragonflies**, shy **River-Otters**, dusk **Fireflies**.
-- **Purpose:** Island's freshwater artery, east–west bridge crossing, drinking & rinsing hub, and lush scenic spine.
+- **Purpose:** Island's freshwater artery, east–west bridge crossing, wading & rinsing hub, and lush scenic spine.
 
 #### 5. Southwest Tidepool Cove & Sea-Stacks
 - **Coords / Elev:** `(-180, 275)`, `Y ≈ 0–12 m`.
@@ -235,8 +234,8 @@ One full island day = **16 real-time minutes at `1×` speed** (`19,200` ticks at
 - **Coords / Elev:** `(260, 75)`, `Y ≈ 4 m` (calm emerald freshwater backwater & wetland flat on the east coast).
 - **Look & Feel:** Mirror-still shallow pools dotted with giant blooming pink/ivory lotus pads, tall swaying cattails/reeds, glossy mud flats, overhanging willows.
 - **Signature Landmarks:** Low weathered **Stepping-Log Causeway** crossing the marsh pools, dense **Reed-Harvest Spit** (carryable nesting stalks).
-- **Flora, Food & Fauna:** **Weeping River-Willows**, **Cattails & Reeds**, crisp hydrating **Lotus Bulbs**, **Salve-Moss**, **Pond-Frogs**, **Dragonflies**, **River-Otters**, dusk **Fireflies**. Mud slows walking slightly and muddies paws (prompting cute rinsing/grooming!).
-- **Purpose:** Hydration oasis, mud/grooming playground, nesting-reed source, and serene eastern wetland.
+- **Flora, Food & Fauna:** **Weeping River-Willows**, **Cattails & Reeds**, crisp **Lotus Bulbs**, **Salve-Moss**, **Pond-Frogs**, **Dragonflies**, **River-Otters**, dusk **Fireflies**. Mud slows walking slightly and muddies paws (prompting cute rinsing/grooming!).
+- **Purpose:** Lush marsh oasis, mud/grooming playground, nesting-reed source, and serene eastern wetland.
 
 #### 10. Mist Falls & Singing Gorge
 - **Coords / Elev:** `(0, -135)`, `Y ≈ 25–65 m` (dramatic terraced stone gorge pouring cold mountain snowmelt into Emerald Lake).
@@ -300,7 +299,7 @@ Each surface carries distinct **albedo/normal**, **footstep audio**, **footprint
 13. **Loose Mountain Scree** (pale angular stones on steep ridges, gravel slide, extra climb effort)
 14. **Mineral Travertine** (pale turquoise-cream terraced rock around Hot Springs, warm wet sheen)
 15. **Alpine Lichen & Frost Dusting** (granite + mint lichen + light snow patches above `115 m`, crunchy cold)
-16. **Freshwater vs. Saltwater** (sparkling flowing clear-teal river/lake/springs—safe to drink/wade `depth ≤ 0.55 m`; deeper sapphire ocean with animated white surf foam—salty, impassable past `depth > 0.6 m`).
+16. **Freshwater vs. Saltwater** (sparkling flowing clear-teal river/lake/springs—safe to wade `depth ≤ 0.55 m`; deeper sapphire ocean with animated white surf foam—impassable past `depth > 0.6 m`).
 
 ---
 
@@ -335,17 +334,17 @@ Each surface carries distinct **albedo/normal**, **footstep audio**, **footprint
 
 ## 6. Complete Food Catalog (14 Distinct Physical Foods)
 
-Every food is a genuine `alife_world` entity with grounded physical appearance, smell, taste, nutrition, hydration, effect, and spoilage→compost→regrowth lifecycle (**no hidden desirability scores**):
+Every food is a genuine `alife_world` entity with grounded physical appearance, smell, taste, nutrition, effect, and spoilage→compost→regrowth lifecycle (**no hidden desirability scores**):
 
 | # | Food | Category | Source / Biomes | Recognizable Silhouette & Scent | Nutritional & Physical Effect | Shelf Life & Carry |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| 1 | **Lantern Pear** | Fruit | Garden Beds & Nursery Tree | Plump glowing golden pear; sweet floral scent. | Nutrition `0.55`, **+Hydration**, mild cozy warmth. | Fresh 2 days → spoils; carryable. |
-| 2 | **Sunberry Cluster** | Fruit | Berry Bushes (Nursery, Woods, Foothills) | Bright ruby berry bunch; sweet tart scent. | Nutrition `0.35`, **+Hydration**, light quick snack. | Regrows on bush; spoils 1.5 days; carryable. |
-| 3 | **Sun-Fig** | Fruit | Sun-Fig Trees (Amber Terraces) | Plump plum-gold teardrop; rich honey scent. | Nutrition `0.70`, **+Hydration**, rich energy. | Drops naturally; spoils 1.5 days; carryable. |
-| 4 | **Golden Peach** | Fruit | Citrus/Peach Trees (Amber Terraces) | Fuzzy rosy-gold round fruit; bright juicy scent. | Nutrition `0.60`, **High Hydration** + refreshing cool. | Spoils 1.5 days; rolls slightly; carryable. |
-| 5 | **Honey-Melon** | Fruit | Meadow & Garden Vines | Large striped golden melon (2–3 bites / shareable!). | Nutrition `0.85` (multi-bite!), **High Hydration**. | Heavy carry pose; spoils 2.5 days. |
+| 1 | **Lantern Pear** | Fruit | Garden Beds & Nursery Tree | Plump glowing golden pear; sweet floral scent. | Nutrition `0.55`, mild cozy warmth. | Fresh 2 days → spoils; carryable. |
+| 2 | **Sunberry Cluster** | Fruit | Berry Bushes (Nursery, Woods, Foothills) | Bright ruby berry bunch; sweet tart scent. | Nutrition `0.35`, light quick snack. | Regrows on bush; spoils 1.5 days; carryable. |
+| 3 | **Sun-Fig** | Fruit | Sun-Fig Trees (Amber Terraces) | Plump plum-gold teardrop; rich honey scent. | Nutrition `0.70`, rich energy. | Drops naturally; spoils 1.5 days; carryable. |
+| 4 | **Golden Peach** | Fruit | Citrus/Peach Trees (Amber Terraces) | Fuzzy rosy-gold round fruit; bright juicy scent. | Nutrition `0.60`, refreshing cool. | Spoils 1.5 days; rolls slightly; carryable. |
+| 5 | **Honey-Melon** | Fruit | Meadow & Garden Vines | Large striped golden melon (2–3 bites / shareable!). | Nutrition `0.85` (multi-bite!). | Heavy carry pose; spoils 2.5 days. |
 | 6 | **Sweet-Root** | Root | Woodland, Riverbanks, Garden | Tapered orange carrot-like tuber with green tuft; earthy sweet scent. | Nutrition `0.65`, hearty filling meal. | Long shelf life (4 days); carryable. |
-| 7 | **Lotus Bulb** | Root | East Reed Marsh & Lagoon | Crisp ivory segmented aquatic bulb; fresh watery scent. | Nutrition `0.50`, **High Hydration**. | Fresh 2.5 days; carryable. |
+| 7 | **Lotus Bulb** | Root | East Reed Marsh & Lagoon | Crisp ivory segmented aquatic bulb; fresh watery scent. | Nutrition `0.50`, crisp marsh root. | Fresh 2.5 days; carryable. |
 | 8 | **Meadow Seed-Pod** | Seed | Sunlit Meadow Seed-Grass | Compact golden-brown cluster; nutty scent. | Nutrition `0.85` (very dense calories), dry. | Lasts 8+ days (ideal to stash/carry!). |
 | 9 | **Hearth-Acorn / Pine-Nut** | Nut | Hearth-Oaks & Highland Pines | Glossy chestnut acorn / striped pine-nut; rich nutty scent. | Nutrition `0.80`, dense cold-weather fuel. | Lasts 8+ days; carryable. |
 | 10 | **Golden Chantrelle** | Fungus | Whispering Woods & Bramble Ravine | Warm golden fluted trumpet cap; savory woodland scent. | Nutrition `0.50`, safe savory food (blooms after rain!). | Fresh 2 days; carryable. |
@@ -402,7 +401,7 @@ Every item below looks **natural, warm, and tactile** (zero plastic sci-fi rings
 ### Care, Shelter, Gardening & World Tools
 9. **Woven Nest Bed** *(Placeable Soft Bed, up to 10)* — Thick cozy woven-reed and moss cushion; visibly compresses when a Hearthling curls inside; boosts sleep restfulness and warmth.
 10. **Hearth & Camp Lantern** *(Placeable Warmth Beacon, up to 10)* — Warm forged-iron & amber-glass lantern on a low timber post; lights automatically at dusk and creates a `6 m` warm dry microclimate.
-11. **Carved Stone Dew-Bowl** *(Placeable Water Basin, up to 10)* — Shallow mossy basin that fills automatically during rain or via the Hand watering can; brings freshwater to dry foothills/highlands.
+11. **Carved Stone Dew-Bowl** *(Decorative Stone Basin)* — Shallow mossy carved stone basin decorating the sanctuary (ordinary decorative prop; thirst/drinking mechanics have been removed).
 12. **Egg Incubator Hearth** *(Nursery Pavilion Anchor)* — Warm lined stone cradle keeping Hearthling eggs cozy, dry, and safe until hatching.
 13. **Garden Bed & Hand Watering Can / Seed Pouch** *(Up to 16 beds island-wide)* — Plant **Lantern Pears**, **Sweet-Roots**, or **Honey-Melons** on valid soil (`U`), water once to accelerate growth, and physically pick ripe produce straight into the world or Hand.
 14. **Glowing Volcanic Emberstone** *(Thermal Hazard — Outer Biomes)* — Dark volcanic basalt cracked with pulsing orange-red embers, rising heat shimmer, and faint smoke. Small loose ones can be lifted by the Hand to clear walkways (brief sizzling-finger recoil!).
@@ -425,7 +424,7 @@ Every item below looks **natural, warm, and tactile** (zero plastic sci-fi rings
   - Clicking `Feed` lets you pick from Nursery Basket staples (`Pear`, `Root`, `Seed`) or grab directly from trees/beds in the world!
 - **Bottom Left — Compact Selected Creature Card (ONLY visible when a creature is selected):**
   - Live portrait medallion + **Name** (click or `F2` to edit) + **Life Stage** (`Baby` / `Child` / `Adult` / `Elder`) & **Age**.
-  - **6 clean, colorblind-safe labeled mini-bars** (icon + clear bar + 1-word tooltip): **Hunger, Thirst, Energy, Warmth, Health, Mood**. Unmeasured values honestly display `—`.
+  - **5 clean, colorblind-safe labeled mini-bars** (icon + clear bar + 1-word tooltip): **Hunger, Energy, Warmth, Health, Mood**. Unmeasured values honestly display `—`.
   - Quick icons: `Follow (F)`, `Talk (Enter)`, `Family Tree (Y)`, `Prev/Next Creature (Tab)`.
 - **Top Right — Minimal Sanctuary Strip:**
   - Time & Weather pill (`Day 3`, Sun/Moon dial, Weather icon, Pause `Space`, `1x`, `2x`, `4x`)
@@ -470,7 +469,7 @@ Build in order. Every phase must pass `scripts/check.ps1`, `scripts/check_core_b
 
 ### Phase 2 — Full Food Catalog, Bodily-Need World Interface & Tactile Props
 - [ ] Implement all **14 physical foods** with natural recognizable meshes, grounded sensory properties, spoilage→compost→regrowth cycles, and multi-bite Honey-Melon support.
-- [ ] Wire freshwater drinking spots (river, lake, rain puddles, Dew-Bowls) vs. saltwater recoil, Hot Springs warmth/healing pools, and shelter/shade/windbreak microclimates.
+- [ ] Wire Hot Springs warmth/healing pools, wading/rain coat wetting & drying, and shelter/shade/windbreak microclimates.
 - [ ] Build all **16 persisted interactive objects** (Stitched Ball, Bell-Wheel, Woven Doll, Toy Drum, Wind-Chime Arch, Rope Swing, Floating Leaf-Boat, Singing Stepping-Stones, Woven Nest Bed, Hearth/Camp Lantern, Dew-Bowl, Egg Incubator Hearth, Garden Beds, Glowing Volcanic Emberstones, Trail Cairns, Lineage Shrine / Memorial Stones).
 
 ### Phase 3 — Diurnal Cycle, Weather & 12-Species Living Ecosystem
@@ -478,10 +477,10 @@ Build in order. Every phase must pass `scripts/check.ps1`, `scripts/check_core_b
 - [ ] Implement all **12 deterministic wildlife species** (`Dew-Beetle`, `Meadow-Hopper`, `Tide-Crab`, `Butterflies/Moths`, `Pond-Frog`, `Dragonfly`, `Songbirds/Gulls`, `Fireflies`, `Moss-Tortoise`, `River-Otter`, `Meadow Bunny`, and outer-biome-only telegraphed `Bristle-Boar` & `Wild Wasp Hive`) with zone caps and save/load continuity.
 
 ### Phase 4 — Warm Human-Readable UI, Direct Hand, Illustrated Map & Lifecycle Polish
-- [ ] Replace the cryptic dark-teal wordless HUD with the **warm parchment/wood UI** (slim bottom Care/Tool bar with hover tooltips, compact collapsible Selected Creature Card with 6 clear labeled meters, subtle Top-Left Urgent Pill, Top-Right Time/Weather/Instruments strip, and upgraded World Slot Shelf & New World setup).
+- [ ] Replace the cryptic dark-teal wordless HUD with the **warm parchment/wood UI** (slim bottom Care/Tool bar with hover tooltips, compact collapsible Selected Creature Card with 5 clear labeled meters, subtle Top-Left Urgent Pill, Top-Right Time/Weather/Instruments strip, and upgraded World Slot Shelf & New World setup).
 - [ ] Polish **Direct Tactile Hand** (click-hold-carry/roll loose objects, pick ripe fruit straight from trees/beds, gentle creature scooping, stroke-to-pet, clear green/red ground placement ring, spatial speech audible radius ring).
 - [ ] Build the **Illustrated Island Map (`M`)** with all 14 zones, live creature/egg/garden/shelter pins, filters, and click-to-glide navigation.
-- [ ] Polish Hearthling bodily-state animations & life-stage visuals (hunger/thirst/sleep/shiver/pant/wet-shake/mud-paws/limp, Egg rocking/hatching, Baby→Elder proportions & silvering, Memorial Blossom Stones, and in-world **Breed Promotion** via Kinship Family Tree `Y`).
+- [ ] Polish Hearthling bodily-state animations & life-stage visuals (hunger/sleep/shiver/pant/wet-shake/mud-paws/limp, Egg rocking/hatching, Baby→Elder proportions & silvering, Memorial Blossom Stones, and in-world **Breed Promotion** via Kinship Family Tree `Y`).
 
 ### Phase 5 — Cozy Spatial Audio, `50 @ 20 FPS` Performance & Accessibility Hardening
 - [ ] Add layered spatial biome ambience, procedural age-pitched creature vocalizations, and surface-matched foley across all 16 ground materials.
