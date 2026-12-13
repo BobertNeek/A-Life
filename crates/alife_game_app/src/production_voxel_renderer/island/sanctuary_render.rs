@@ -3,6 +3,7 @@ use super::*;
 mod craft;
 mod playthings;
 mod roof;
+mod roots;
 mod shrine;
 use alife_world::island_dressing::island_dressing;
 use alife_world::sanctuary::{sanctuary_placements, SanctuaryModel};
@@ -462,23 +463,36 @@ pub(in crate::production_voxel_renderer) fn update(world: &mut World) {
             lod.active = level;
         }
     }
+    // A wanderer behind a tree (even one outside the frame) used to erase
+    // the entire tree. Clear the sightline for the followed creature, or for
+    // a creature directly under the focus of the overhead care camera.
+    let following = world
+        .get_resource::<Fvr04ProductionCreatureFollowResource>()
+        .filter(|follow| follow.enabled)
+        .and_then(|follow| follow.target_stable_id);
+    let overhead = camera.forward().y < -0.5;
     let creatures: Vec<_> = world
-        .query_filtered::<&Transform, With<ProductionCreatureAssemblyRoot>>()
+        .query::<(&Transform, &ProductionCreatureAssemblyRoot)>()
         .iter(world)
-        .map(|pose| pose.translation + Vec3::Y * 0.8)
-        .filter(|at| at.distance_squared(focus) < 40.0_f32.powi(2))
+        .filter(|(pose, root)| match following {
+            Some(id) => root.stable_id == id,
+            None => overhead && pose.translation.xz().distance_squared(focus.xz()) < 2.5 * 2.5,
+        })
+        .map(|(pose, _)| pose.translation + Vec3::Y * 0.8)
         .collect();
     let mut blocked = std::collections::HashSet::new();
-    for (pose, bounds, canopy) in world
-        .query::<(&GlobalTransform, &Aabb, &CanopyLeaf)>()
-        .iter(world)
-    {
-        let center = pose.transform_point(bounds.center.into());
-        if center.distance_squared(focus) < 65.0_f32.powi(2)
-            && !blocked.contains(&canopy.0)
-            && canopy_blocks_view(pose, bounds, camera.translation, &creatures)
+    if !creatures.is_empty() {
+        for (pose, bounds, canopy) in world
+            .query::<(&GlobalTransform, &Aabb, &CanopyLeaf)>()
+            .iter(world)
         {
-            blocked.insert(canopy.0);
+            let center = pose.transform_point(bounds.center.into());
+            if center.distance_squared(focus) < 65.0_f32.powi(2)
+                && !blocked.contains(&canopy.0)
+                && canopy_blocks_view(pose, bounds, camera.translation, &creatures)
+            {
+                blocked.insert(canopy.0);
+            }
         }
     }
     for (entity, range, mut visibility) in world
@@ -683,6 +697,9 @@ fn update_dressing(world: &mut World, focus: Vec3) {
                     root.insert(SmallDressing);
                 }
                 root.observe(configure_scene);
+                if tree && row.kind != SanctuaryModel::MotherTree.asset() {
+                    root.observe(roots::fit);
+                }
                 if matches!(row.kind.as_str(), "lineage_shrine" | "stepping_stones") {
                     root.observe(shrine::dress);
                 }
