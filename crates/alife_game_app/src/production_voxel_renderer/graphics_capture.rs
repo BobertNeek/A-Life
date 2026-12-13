@@ -216,6 +216,8 @@ pub(super) struct CaptureView<'w, 's> {
     cameras:
         Query<'w, 's, (&'static Transform, &'static Projection), With<Fvr03ProductionVoxelCamera>>,
     hand: Option<Res<'w, god_hand::HandInteraction>>,
+    hand_pose: Query<'w, 's, (&'static Transform, &'static Visibility), With<god_hand::GodHand>>,
+    hand_player: Query<'w, 's, &'static god_hand::HandPlayer>,
     selection: Res<'w, Fvr03ProductionVoxelSelectionResource>,
     #[cfg(feature = "gpu-runtime")]
     view_climate: Option<Res<'w, crate::bevy_shell::LastCommittedIslandClimate>>,
@@ -257,6 +259,8 @@ pub(super) fn capture_player_view(
         island,
         cameras,
         hand,
+        hand_pose,
+        hand_player,
         selection,
         models,
         #[cfg(feature = "gpu-runtime")]
@@ -450,12 +454,19 @@ pub(super) fn capture_player_view(
             unavailable += 1;
         }
     }
+    let hand_anchor = hand_pose.single().ok().and_then(|(pose, visible)| {
+        if *visible == Visibility::Hidden {
+            return None;
+        }
+        Some(hand_player.single().ok()?.anchor(pose).to_array())
+    });
     let receipt = serde_json::json!({
         "terrain_binding": highlands.as_ref().map(|t| t.0.binding()),
         "island_climate": climate,
         "camera": cameras.iter().next().map(|(t,p)| serde_json::json!({
             "position":t.translation.to_array(),"rotation":t.rotation.to_array(),
             "view_height_m":island::view_height(p),
+            "vertical_fov": match p { Projection::Perspective(lens) => Some(lens.fov), _ => None },
             "focus":highlands.as_ref().map(|s| island::focus_on_surface(t,s.0.surface()).to_array()),
             "follow_focus":island.as_deref().and_then(|assets| assets.follow_focus).map(|p| p.to_array()),
         })),
@@ -464,7 +475,10 @@ pub(super) fn capture_player_view(
             counts[model.lod()] += 1;
             counts
         }),
-        "hand": hand.as_ref().map(|h|serde_json::json!({"held":h.held.map(|id|id.raw()),"contact":h.position.map(|p|p.to_array())})),
+        "hand": hand.as_ref().map(|h|serde_json::json!({
+            "held":h.held.map(|id|id.raw()), "contact":h.position.map(|p|p.to_array()),
+            "display_anchor": hand_anchor,
+        })),
         "visible_mesh_primitives": visible_meshes.iter().filter(|(_,v)| v.get()).count(),
         "visible_mesh_triangles_before_batching": triangles,
         "visible_meshes_without_cpu_buffers": unavailable,

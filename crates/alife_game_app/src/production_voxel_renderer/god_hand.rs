@@ -13,8 +13,16 @@ const POSE_CONTACTS: [Vec3; 5] = [
 ];
 
 fn pose_transform(camera_rotation: Quat, contact: Vec3, extent: f32, state: usize) -> Transform {
-    let carrying = state == 3;
-    let scale = pointer_scale(extent, carrying);
+    let scale = pointer_scale(extent, state == 3);
+    let lift = if matches!(state, 2 | 3) {
+        0.0
+    } else {
+        extent * 0.012
+    };
+    anchored_pose(camera_rotation, contact + Vec3::Y * lift, scale, state)
+}
+
+fn anchored_pose(camera_rotation: Quat, anchor: Vec3, scale: f32, state: usize) -> Transform {
     // Right-hand asset: fingers +Y, dorsal surface -Z, thumb +X. Only the
     // camera heading follows the player. The palm stays over the ground
     // even when looking straight down. Reach from the lower right.
@@ -28,13 +36,8 @@ fn pose_transform(camera_rotation: Quat, contact: Vec3, extent: f32, state: usiz
     let rotation = Quat::from_rotation_y(heading + 37_f32.to_radians())
         * Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2 - dip.to_radians())
         * Quat::from_rotation_y(std::f32::consts::PI);
-    let lift = if matches!(state, 2 | 3) {
-        0.0
-    } else {
-        extent * 0.012
-    };
     Transform {
-        translation: contact + Vec3::Y * lift - rotation * (POSE_CONTACTS[state] * scale),
+        translation: anchor - rotation * (POSE_CONTACTS[state] * scale),
         rotation,
         scale: Vec3::splat(scale),
     }
@@ -46,6 +49,43 @@ fn pointer_scale(extent: f32, carrying: bool) -> f32 {
     } else {
         (extent / 24.0).clamp(0.1, 70.0)
     }
+}
+
+/// The live simulation can keep its last pick for several display frames.
+/// Project the pointer through the current lens and camera after follow motion.
+/// Only the visual hover moves here. Input owns the pick, stroke and grip.
+fn hover_ray(camera: &Transform, fov: f32, size: Vec2, uv: Vec2) -> Vec3 {
+    let screen = (uv - Vec2::splat(0.5)) * Vec2::new(size.x / size.y, -1.);
+    camera.rotation * (screen * (2. * (0.5 * fov).tan())).extend(-1.)
+}
+
+fn body_hover_pose(
+    camera: &Transform,
+    lens: &bevy::camera::PerspectiveProjection,
+    ray: Vec3,
+    contact: Vec3,
+    creature: bool,
+) -> Transform {
+    // The grip sits behind the head and can be entirely above a portrait.
+    // Use its depth, keeping the fingertip on the viewer's side of the fur.
+    // The ray has unit *forward* depth, even at the edges of the screen.
+    let depth = (contact - camera.translation).dot(*camera.forward());
+    let clearance: f32 = if creature { 0.82 } else { 0.45 };
+    let depth = (depth - clearance.min(depth * 0.5)).max(2. * lens.near);
+    let tip = camera.translation + ray * depth;
+    let extent = 2. * depth * (lens.fov * 0.5).tan();
+    // At portrait distances a world-space minimum can cover half the face.
+    anchored_pose(camera.rotation, tip, (extent / 19.).min(70.), 1)
+}
+
+fn ground_under_pointer(eye: Vec3, ray: Vec3, terrain: &alife_world::WorldTerrain) -> Option<Vec3> {
+    let direction = ray.normalize();
+    let hit = terrain.surface().ray_hit(
+        Vec3f::new(eye.x, eye.y, eye.z),
+        Vec3f::new(direction.x, direction.y, direction.z),
+        10000.,
+    )?;
+    Some(Vec3::new(hit.x, hit.y, hit.z))
 }
 
 /// Raise only the visible hand. Keep the ray hit and the pose's X/Z anchor fixed.
@@ -384,6 +424,12 @@ pub(super) fn clear_chime_hand_on_load(world: &mut World) {
 pub(super) struct HandPlayer {
     clips: Vec<AnimationNodeIndex>,
     state: usize,
+}
+
+impl HandPlayer {
+    pub(super) fn anchor(&self, pose: &Transform) -> Vec3 {
+        pose.transform_point(POSE_CONTACTS[self.state])
+    }
 }
 #[derive(Component)]
 pub(super) struct SelectedTint {
@@ -1074,6 +1120,7 @@ pub(super) fn animate(
     menu: Option<Res<menu::MenuState>>,
     dock: Option<Res<care_dock::State>>,
     hand: Res<HandInteraction>,
+    terrain: Option<Res<creature_grounding::SelectedTerrain>>,
     surface: Res<creature_grounding::RenderedTerrainSurface>,
     selection: Res<Fvr03ProductionVoxelSelectionResource>,
     cameras: Query<(&Transform, &Projection), HandCameraFilter>,
@@ -1111,6 +1158,35 @@ pub(super) fn animate(
             pose.state = state;
         }
     }
+    let mut contact = hand.position;
+    let mut hover = None;
+    if visible && hand.stroke.is_none() && matches!(state, 0 | 1) {
+        if let (Projection::Perspective(lens), Ok((window, _)), Some(point)) =
+            (projection, windows.single(), contact)
+        {
+            let size = window.size();
+            let uv = review
+                .as_ref()
+                .map(|p| p.0)
+                .or_else(|| window.cursor_position().map(|pos| pos / size));
+            if let Some(uv) = uv.filter(|uv| size.min_element() > 0. && uv.is_finite()) {
+                let ray = hover_ray(camera, lens.fov, size, uv);
+                if state == 1 {
+                    let creature = selection
+                        .hovered
+                        .is_some_and(|s| s.kind == StableVoxelRefKind::Creature);
+                    hover = Some(body_hover_pose(camera, lens, ray, point, creature));
+                } else if let Some(terrain) = terrain.as_deref().filter(|_| hand.ground_hover) {
+                    let offset = point - camera.translation;
+                    let depth = offset.dot(*camera.forward());
+                    if depth <= 0. || (ray * depth - offset).length_squared() > 1e-5 {
+                        contact =
+                            ground_under_pointer(camera.translation, ray, &terrain.0).or(contact);
+                    }
+                }
+            }
+        }
+    }
     let extent = match projection {
         Projection::Orthographic(p) => match p.scaling_mode {
             bevy::camera::ScalingMode::FixedVertical { viewport_height } => {
@@ -1120,7 +1196,7 @@ pub(super) fn animate(
         },
         Projection::Perspective(p) => {
             // Bound apparent size when the camera comes close to the target.
-            let depth = hand.position.map_or(5., |position| {
+            let depth = contact.map_or(5., |position| {
                 (position - camera.translation).dot(*camera.forward())
             });
             (2. * depth * (p.fov * 0.5).tan()).max(0.1)
@@ -1133,7 +1209,9 @@ pub(super) fn animate(
         } else {
             Visibility::Hidden
         };
-        if let Some(contact) = hand.position {
+        if let Some(hover) = hover {
+            *transform = hover;
+        } else if let Some(contact) = contact {
             let stroke = hand.stroke.map_or(Vec3::ZERO, |(_, start)| {
                 stroke_offset(start, time.elapsed_secs_f64(), camera.rotation, extent)
             });
@@ -1311,6 +1389,74 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn portrait_hover_tracks_the_screen_between_picks_and_preserves_grip() {
+        use bevy::camera::{CameraProjection, PerspectiveProjection};
+        let mut world = World::new();
+        let id = WorldEntityId(11);
+        let body = target(StableVoxelRefKind::Creature, Some(id));
+        let grip = Vec3::new(88.98, 11.47, 178.47);
+        world.init_resource::<Time<bevy::time::Real>>();
+        world.insert_resource(HandInteraction {
+            position: Some(grip),
+            ..default()
+        });
+        world.insert_resource(Fvr03ProductionVoxelSelectionResource {
+            selected: None,
+            hovered: Some(body),
+        });
+        world.insert_resource(creature_grounding::RenderedTerrainSurface::from_meshes(
+            [],
+            1.,
+        ));
+        let mut window = Window::default();
+        window.resolution.set(1920., 1080.);
+        let size = window.size();
+        world.spawn((window, PrimaryWindow, CursorOptions::default()));
+        let camera = Transform::from_xyz(88.08, 10.84, 176.64)
+            .looking_at(Vec3::new(88.93, 10.63, 178.28), Vec3::Y);
+        let lens = PerspectiveProjection {
+            fov: 0.55,
+            aspect_ratio: size.x / size.y,
+            near: 0.12,
+            ..default()
+        };
+        let clip = lens.get_clip_from_view() * camera.to_matrix().inverse();
+        assert!(clip.project_point3(grip).y > 1.);
+        world.spawn((
+            Fvr03ProductionVoxelCamera {
+                mode: Fvr03ProductionVoxelCameraMode::Orbit,
+            },
+            camera,
+            Projection::Perspective(lens),
+        ));
+        let root = world
+            .spawn((GodHand, Transform::default(), Visibility::Hidden))
+            .id();
+        for uv in [Vec2::new(0.67, 0.68), Vec2::new(0.32, 0.28)] {
+            world.insert_resource(graphics_capture::ReviewPointer(uv));
+            world.run_system_cached(animate).unwrap();
+            assert_eq!(world.get::<Visibility>(root), Some(&Visibility::Visible));
+            let pose = world.get::<Transform>(root).unwrap();
+            let tip = clip.project_point3(pose.transform_point(POSE_CONTACTS[1]));
+            let actual = tip.truncate() * Vec2::new(0.5, -0.5) + Vec2::splat(0.5);
+            assert!(((actual - uv) * size).length() < 0.1);
+            assert!((0.0..1.0).contains(&tip.z));
+            assert_eq!(world.resource::<HandInteraction>().position, Some(grip));
+            assert_eq!(
+                world
+                    .resource::<Fvr03ProductionVoxelSelectionResource>()
+                    .hovered,
+                Some(body)
+            );
+        }
+        world.resource_mut::<HandInteraction>().held = Some(id);
+        world.run_system_cached(animate).unwrap();
+        let pose = world.get::<Transform>(root).unwrap();
+        assert!(pose.transform_point(POSE_CONTACTS[3]).distance(grip) < 1e-4);
+        assert_eq!(pose.scale, Vec3::ONE);
     }
 
     #[test]
