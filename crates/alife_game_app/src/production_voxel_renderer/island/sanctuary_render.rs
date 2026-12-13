@@ -75,12 +75,18 @@ struct DressingRange(bool);
 struct DressingShadow(Entity);
 
 #[derive(Resource)]
-struct Dressing {
+pub(super) struct Dressing {
     active: BTreeMap<usize, (Entity, usize)>,
     models: BTreeMap<String, [Handle<Scene>; 3]>,
     next_update: f32,
     focus: Vec2,
     pending: Vec<DressingRequest>,
+}
+
+impl Dressing {
+    pub(super) fn initial_scenes_attached(&self) -> bool {
+        self.next_update > 0. && self.pending.is_empty()
+    }
 }
 
 // A scene adds a hierarchy of meshes, materials and observers. Budget

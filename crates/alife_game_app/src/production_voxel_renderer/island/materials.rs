@@ -53,6 +53,7 @@ pub(in crate::production_voxel_renderer) fn install(app: &mut App) {
     terrain_layers::install(app);
     illumination::install(app);
     sanctuary_render::install(app);
+    super::opening::install(app);
     shoreline::install(app);
     app.add_systems(Last, refresh_range_indices);
     hearthling::install_fur(app);
