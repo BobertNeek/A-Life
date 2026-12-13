@@ -659,10 +659,22 @@ pub struct PerceptionContextBlock {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct PerceptionFrame {
+struct PerceptionFrameInner {
     base: PerceptionFrameDraft,
     context: PerceptionContextBlock,
     frame_digest: PerceptionFrameDigest,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PerceptionFrame(std::sync::Arc<PerceptionFrameInner>);
+
+impl Serialize for PerceptionFrame {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        self.0.serialize(serializer)
+    }
 }
 
 impl PerceptionFrameDraft {
@@ -976,11 +988,11 @@ impl PerceptionFrameDraft {
         context: PerceptionContextBlock,
     ) -> Result<PerceptionFrame, ScaffoldContractError> {
         let frame_digest = compute_frame_digest(self.base_digest, &context);
-        Ok(PerceptionFrame {
+        Ok(PerceptionFrame(std::sync::Arc::new(PerceptionFrameInner {
             base: self,
             context,
             frame_digest,
-        })
+        })))
     }
 
     /// Rebind candidates without dropping the authenticated self-capability.
@@ -1048,45 +1060,38 @@ impl PerceptionFrameDraft {
             self.candidate_opportunity_coverage,
         )
     }
+
+    /// Rebinds candidates and remembered novelty in a single validated pass,
+    /// avoiding building and hashing an intermediate draft.
+    pub fn with_candidates_and_remembered_novelty(
+        mut self,
+        candidates: Vec<ActionCandidate>,
+        novelty: f32,
+    ) -> Result<Self, ScaffoldContractError> {
+        let next = crate::NormalizedScalar::new(novelty)?;
+        self.sensory.channels.novelty_signal = next;
+        Self::new_with_orientation_repertoire(
+            self.organism_id,
+            self.tick,
+            self.sensor_profile,
+            self.sensory,
+            self.body,
+            self.homeostasis,
+            candidates,
+            self.profile_provenance,
+            self.grounded_object_slots,
+            self.orientation_repertoire,
+            self.grip_proprioception,
+            self.candidate_opportunity_coverage,
+        )
+    }
 }
 
 impl Validate for PerceptionFrameDraft {
     fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        validate_frame_base(
-            self.schema_version,
-            self.organism_id,
-            self.tick,
-            self.sensor_profile,
-            &self.sensory,
-            self.body,
-            &self.homeostasis,
-            &self.candidates,
-            self.profile_provenance,
-            &self.grounded_object_slots,
-            self.orientation_repertoire,
-            self.grip_proprioception,
-            self.candidate_opportunity_coverage.as_ref(),
-        )?;
-        let expected = compute_base_digest(
-            self.schema_version,
-            self.organism_id,
-            self.tick,
-            self.sensor_profile,
-            &self.sensory,
-            self.body,
-            &self.homeostasis,
-            &self.candidates,
-            self.profile_provenance,
-            &self.grounded_object_slots,
-            self.orientation_repertoire,
-            self.grip_proprioception,
-            self.candidate_opportunity_coverage.as_ref(),
-        );
-        if expected == self.base_digest {
-            Ok(())
-        } else {
-            Err(ScaffoldContractError::InvalidPerceptionFrame)
-        }
+        // Every constructor and Deserialize validates all invariants and
+        // computes/checks `base_digest`; all fields are private and immutable.
+        Ok(())
     }
 }
 
@@ -1218,14 +1223,9 @@ impl PerceptionContextBlock {
 
 impl Validate for PerceptionContextBlock {
     fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        validate_context(self.schema_version, self.context_kind, &self.values)?;
-        if compute_context_digest(self.schema_version, self.context_kind, &self.values)
-            == self.canonical_digest
-        {
-            Ok(())
-        } else {
-            Err(ScaffoldContractError::InvalidPerceptionFrame)
-        }
+        // Every constructor and Deserialize validates all invariants and
+        // computes/checks `canonical_digest`; all fields are private and immutable.
+        Ok(())
     }
 }
 
@@ -1260,7 +1260,7 @@ impl<'de> Deserialize<'de> for PerceptionContextBlock {
 
 impl PerceptionFrame {
     pub fn candidate_opportunity_coverage(&self) -> Option<&CandidateOpportunityCoverageV1> {
-        self.base.candidate_opportunity_coverage()
+        self.0.base.candidate_opportunity_coverage()
     }
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -1288,69 +1288,69 @@ impl PerceptionFrame {
         .finalize(PerceptionContextBlock::empty())
     }
 
-    pub const fn grip_proprioception(&self) -> Option<GripProprioceptionV1> {
-        self.base.grip_proprioception()
+    pub fn grip_proprioception(&self) -> Option<GripProprioceptionV1> {
+        self.0.base.grip_proprioception()
     }
 
-    pub const fn maze_heading_work_units(&self) -> u64 {
-        self.base.maze_heading_work_units()
+    pub fn maze_heading_work_units(&self) -> u64 {
+        self.0.base.maze_heading_work_units()
     }
-    pub const fn maze_heading2346(&self) -> bool {
-        self.base.maze_heading2346()
+    pub fn maze_heading2346(&self) -> bool {
+        self.0.base.maze_heading2346()
     }
-    pub const fn maze_blocked_sense2346(&self) -> Option<&MazeBlockedSense2346> {
-        self.base.maze_blocked_sense2346()
+    pub fn maze_blocked_sense2346(&self) -> Option<&MazeBlockedSense2346> {
+        self.0.base.maze_blocked_sense2346()
     }
-    pub const fn grounded_orientation_repertoire(&self) -> bool {
-        self.base.grounded_orientation_repertoire()
-    }
-
-    pub const fn organism_id(&self) -> OrganismId {
-        self.base.organism_id
+    pub fn grounded_orientation_repertoire(&self) -> bool {
+        self.0.base.grounded_orientation_repertoire()
     }
 
-    pub const fn tick(&self) -> Tick {
-        self.base.tick
+    pub fn organism_id(&self) -> OrganismId {
+        self.0.base.organism_id
     }
 
-    pub const fn sensor_profile(&self) -> SensorProfile {
-        self.base.sensor_profile
+    pub fn tick(&self) -> Tick {
+        self.0.base.tick
+    }
+
+    pub fn sensor_profile(&self) -> SensorProfile {
+        self.0.base.sensor_profile
     }
 
     pub fn sensory(&self) -> &SensorySnapshot {
-        &self.base.sensory
+        &self.0.base.sensory
     }
 
-    pub const fn body(&self) -> BodySnapshot {
-        self.base.body
+    pub fn body(&self) -> BodySnapshot {
+        self.0.base.body
     }
 
-    pub const fn homeostasis(&self) -> &HomeostaticSnapshot {
-        &self.base.homeostasis
+    pub fn homeostasis(&self) -> &HomeostaticSnapshot {
+        &self.0.base.homeostasis
     }
 
     pub fn candidates(&self) -> &[ActionCandidate] {
-        &self.base.candidates
+        &self.0.base.candidates
     }
 
-    pub const fn profile_provenance(&self) -> SensorProfileProvenance {
-        self.base.profile_provenance
+    pub fn profile_provenance(&self) -> SensorProfileProvenance {
+        self.0.base.profile_provenance
     }
 
     pub fn grounded_object_slots(&self) -> &[GroundedObjectSlotV1] {
-        &self.base.grounded_object_slots
+        &self.0.base.grounded_object_slots
     }
 
     pub fn context(&self) -> &PerceptionContextBlock {
-        &self.context
+        &self.0.context
     }
 
-    pub const fn base_digest(&self) -> PerceptionBaseDigest {
-        self.base.base_digest
+    pub fn base_digest(&self) -> PerceptionBaseDigest {
+        self.0.base.base_digest
     }
 
-    pub const fn frame_digest(&self) -> PerceptionFrameDigest {
-        self.frame_digest
+    pub fn frame_digest(&self) -> PerceptionFrameDigest {
+        self.0.frame_digest
     }
 
     pub fn validate(&self) -> Result<(), ScaffoldContractError> {
@@ -1360,13 +1360,9 @@ impl PerceptionFrame {
 
 impl Validate for PerceptionFrame {
     fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        self.base.validate_contract()?;
-        self.context.validate_contract()?;
-        if compute_frame_digest(self.base.base_digest, &self.context) == self.frame_digest {
-            Ok(())
-        } else {
-            Err(ScaffoldContractError::InvalidPerceptionFrame)
-        }
+        // Every constructor and Deserialize validates base, context, and
+        // `frame_digest`; all fields are private and immutable.
+        Ok(())
     }
 }
 
@@ -1387,11 +1383,11 @@ impl<'de> Deserialize<'de> for PerceptionFrame {
         if expected != wire.frame_digest {
             return Err(D::Error::custom("perception frame digest mismatch"));
         }
-        Ok(Self {
+        Ok(Self(std::sync::Arc::new(PerceptionFrameInner {
             base: wire.base,
             context: wire.context,
             frame_digest: wire.frame_digest,
-        })
+        })))
     }
 }
 

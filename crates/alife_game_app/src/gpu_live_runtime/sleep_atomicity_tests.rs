@@ -6,7 +6,7 @@ pub(super) struct HostSleepSnapshot {
     world: String,
     residents: String,
     memories: BTreeMap<u64, MemorySidecarState>,
-    topologies: BTreeMap<u64, TopologySidecar>,
+    topologies: BTreeMap<u64, std::sync::Arc<TopologySidecar>>,
     restored_replay: Vec<ExperiencePatch>,
     sealed: Vec<ExperiencePatch>,
     last_sealed: Vec<ExperiencePatch>,

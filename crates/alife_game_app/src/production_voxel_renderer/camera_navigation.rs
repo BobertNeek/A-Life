@@ -42,33 +42,185 @@ pub(super) fn zoom_camera(world: &mut World) {
 }
 
 #[cfg(feature = "gpu-runtime")]
-pub(crate) fn try_scroll_between_ticks(world: &mut World) -> bool {
+pub(crate) fn camera_navigation_only_between_ticks(world: &mut World) -> bool {
     use bevy::prelude::{Interaction, Query};
 
     fn camera_only(
         menu_state: Option<Res<menu::MenuState>>,
         dock: Option<Res<care_dock::State>>,
+        ux: Option<Res<Fvr05ProductionUxStateResource>>,
         conversation: Option<Res<ProductionConversationLineageUiState>>,
         pad: Option<Res<settings_runtime::GamepadWorldInput>>,
         interactions: Query<&Interaction>,
     ) -> bool {
         // UI capture is ordinarily refreshed in Update. Check this frame's
-        // hover as well, before allowing the camera to take the wheel.
+        // hover/press and modal states before letting camera-only controls
+        // bypass waiting for the live tick worker.
         menu::world_input_allowed(menu_state)
-            && !dock
-                .as_ref()
-                .is_some_and(|s| s.hand_focus.is_some() || s.framing.is_some())
+            && !dock.as_ref().is_some_and(|s| {
+                s.hand_focus.is_some()
+                    || s.framing.is_some()
+                    || s.garden_armed
+                    || s.garden_ground_click
+            })
             && care_dock::world_input_allowed(dock)
+            && !ux.as_ref().is_some_and(|s| s.debug_mode)
             && !conversation.is_some_and(|s| s.blocks_world_shortcuts())
-            && !pad.is_some_and(|s| s.zoom_delta != 0.)
+            && !pad.is_some_and(|s| s.zoom_delta != 0. || !s.just_pressed.is_empty())
             && interactions.iter().all(|i| *i == Interaction::None)
     }
 
-    if !world.run_system_cached(camera_only).unwrap_or(false) {
+    world.run_system_cached(camera_only).unwrap_or(false)
+}
+
+#[cfg(feature = "gpu-runtime")]
+pub(crate) fn is_camera_only_key(world: &World, key: KeyCode) -> bool {
+    use crate::player_settings::GameAction;
+
+    if let Some(keyboard) = world.get_resource::<ButtonInput<KeyCode>>() {
+        if keyboard.any_pressed([
+            KeyCode::ControlLeft,
+            KeyCode::ControlRight,
+            KeyCode::AltLeft,
+            KeyCode::AltRight,
+            KeyCode::SuperLeft,
+            KeyCode::SuperRight,
+        ]) {
+            return false;
+        }
+    }
+    if matches!(
+        key,
+        KeyCode::Escape
+            | KeyCode::Enter
+            | KeyCode::NumpadEnter
+            | KeyCode::Tab
+            | KeyCode::Backspace
+            | KeyCode::Space
+            | KeyCode::KeyM
+            | KeyCode::KeyN
+            | KeyCode::KeyQ
+            | KeyCode::Digit1
+            | KeyCode::Digit2
+            | KeyCode::Digit3
+            | KeyCode::F1
+            | KeyCode::F2
+            | KeyCode::F3
+            | KeyCode::F4
+            | KeyCode::F5
+            | KeyCode::F6
+            | KeyCode::F7
+            | KeyCode::F8
+            | KeyCode::F9
+            | KeyCode::F10
+            | KeyCode::F11
+            | KeyCode::F12
+    ) {
+        return false;
+    }
+    const CAMERA_ONLY_ACTIONS: [GameAction; 6] = [
+        GameAction::PanUp,
+        GameAction::PanDown,
+        GameAction::PanLeft,
+        GameAction::PanRight,
+        GameAction::CameraOrbit,
+        GameAction::CameraIsometric,
+    ];
+    let settings = world.get_resource::<settings_runtime::PlayerSettingsState>();
+    let action_uses_key = |action: GameAction| {
+        let slot = settings.map_or_else(
+            || action.default_slot(),
+            |s| s.live_preview().kbm.slot_for(action),
+        );
+        [slot.primary, slot.secondary]
+            .into_iter()
+            .flatten()
+            .any(|bound| settings_runtime::bindable_to_keycode(bound) == key)
+    };
+    CAMERA_ONLY_ACTIONS.into_iter().any(action_uses_key)
+        && !GameAction::ALL
+            .into_iter()
+            .any(|action| !CAMERA_ONLY_ACTIONS.contains(&action) && action_uses_key(action))
+}
+
+#[cfg(feature = "gpu-runtime")]
+fn apply_camera_mode_between_ticks(
+    keyboard: Res<ButtonInput<KeyCode>>,
+    settings: Option<Res<settings_runtime::PlayerSettingsState>>,
+    mut cameras: bevy::prelude::Query<(
+        &mut Transform,
+        &mut Projection,
+        &mut Fvr03ProductionVoxelCamera,
+    )>,
+    scene: Res<Fvr03ProductionVoxelSceneResource>,
+    terrain: Option<Res<creature_grounding::SelectedTerrain>>,
+) {
+    let s_ref = settings.as_deref();
+    let next_mode = if settings_runtime::is_action_just_pressed(
+        s_ref,
+        &keyboard,
+        crate::player_settings::GameAction::CameraOrbit,
+    ) {
+        Some(Fvr03ProductionVoxelCameraMode::Orbit)
+    } else if settings_runtime::is_action_just_pressed(
+        s_ref,
+        &keyboard,
+        crate::player_settings::GameAction::CameraIsometric,
+    ) {
+        Some(Fvr03ProductionVoxelCameraMode::OrthographicIsometric)
+    } else {
+        None
+    };
+    let Some(next_mode) = next_mode else {
+        return;
+    };
+    let extent = production_camera_extent(scene.profile_id);
+    let dist_scale = s_ref.map_or(1.0, |s| {
+        s.live_preview()
+            .gameplay
+            .default_camera_distance
+            .scale_factor()
+    });
+    let v2_terrain = terrain
+        .as_deref()
+        .filter(|terrain| island::is_v2(&terrain.0))
+        .map(|terrain| &terrain.0);
+    for (mut transform, mut projection, mut camera) in &mut cameras {
+        configure_camera_view_and_distance(
+            &mut transform,
+            &mut projection,
+            &mut camera,
+            next_mode,
+            dist_scale,
+            false,
+            extent,
+            v2_terrain,
+        );
+    }
+}
+
+#[cfg(all(test, feature = "gpu-runtime"))]
+fn try_scroll_between_ticks(world: &mut World) -> bool {
+    if !camera_navigation_only_between_ticks(world) {
         return false;
     }
     zoom_camera(world);
     true
+}
+
+#[cfg(feature = "gpu-runtime")]
+pub(crate) fn drive_camera_between_ticks(world: &mut World) {
+    if world
+        .get_resource::<bevy::ecs::message::Messages<MouseWheel>>()
+        .is_some_and(|events| !events.is_empty())
+    {
+        zoom_camera(world);
+    }
+    if world.contains_resource::<Fvr03ProductionVoxelSceneResource>()
+        && world.contains_resource::<ButtonInput<KeyCode>>()
+    {
+        let _ = world.run_system_cached(apply_camera_mode_between_ticks);
+    }
 }
 
 fn apply_zoom(

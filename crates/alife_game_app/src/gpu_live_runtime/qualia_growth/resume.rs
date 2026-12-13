@@ -288,7 +288,9 @@ impl GpuLiveBrainRuntime {
         resident.language_grounding = input.language;
         resident.life_statistics = input.life_statistics;
         resident.attention_hysteresis = input.cognitive.cognitive_context.attention.hysteresis;
-        resident.last_cognitive_context = Some(input.cognitive.cognitive_context);
+        resident.last_cognitive_context = Some(StoredCognitiveContext::Materialized(
+            input.cognitive.cognitive_context,
+        ));
         resident.predictor = input.cognitive.predictor;
         resident.last_selected_motor_bundle = input.cognitive.selected_motor_bundle;
         resident.last_cognitive_work = input.cognitive.cognitive_work;

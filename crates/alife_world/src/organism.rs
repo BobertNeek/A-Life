@@ -41,18 +41,39 @@ fn default_sleep_phase_tick() -> Tick {
     Tick::ZERO
 }
 
+#[doc(hidden)]
+pub fn body_biochemistry_digest_for_runtime(
+    state: &BiochemistryState,
+) -> Result<[u64; 4], ScaffoldContractError> {
+    body_biochemistry_digest(state)
+}
+
 fn body_biochemistry_digest(state: &BiochemistryState) -> Result<[u64; 4], ScaffoldContractError> {
-    let mut digest = CanonicalDigestBuilder::new(b"alife.organism.body-biochemistry.v3");
-    let bytes = serde_json::to_vec(state).map_err(|_| ScaffoldContractError::InvalidId)?;
-    digest.write_bytes(&bytes);
-    Ok(digest.finish256())
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(Vec::with_capacity(8192));
+    }
+    SCRATCH.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        buf.clear();
+        serde_json::to_writer(&mut *buf, state).map_err(|_| ScaffoldContractError::InvalidId)?;
+        let mut digest = CanonicalDigestBuilder::new(b"alife.organism.body-biochemistry.v3");
+        digest.write_bytes(&buf);
+        Ok(digest.finish256())
+    })
 }
 
 fn embodiment_digest(state: &EmbodimentState) -> Result<[u64; 4], ScaffoldContractError> {
-    let mut digest = CanonicalDigestBuilder::new(b"alife.organism.embodiment.v3");
-    let bytes = serde_json::to_vec(state).map_err(|_| ScaffoldContractError::InvalidId)?;
-    digest.write_bytes(&bytes);
-    Ok(digest.finish256())
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(Vec::with_capacity(2048));
+    }
+    SCRATCH.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        buf.clear();
+        serde_json::to_writer(&mut *buf, state).map_err(|_| ScaffoldContractError::InvalidId)?;
+        let mut digest = CanonicalDigestBuilder::new(b"alife.organism.embodiment.v3");
+        digest.write_bytes(&buf);
+        Ok(digest.finish256())
+    })
 }
 
 fn genetics_development_digest(
@@ -873,6 +894,200 @@ impl WorldOrganismRecord {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn advance_biology_body_research_v1_deferred_digest(
+        &mut self,
+        next_tick: Tick,
+        event: BodyEventDelta,
+        neural: Option<&NeuralEmissionFrame>,
+        thermal_balance: alife_core::ThermalBalanceCandidate,
+        awake_rest: alife_core::AwakeRestEventV1,
+        age_organs: bool,
+        hydration_stress_sync: alife_core::HydrationStressSync,
+    ) -> Result<(), OrganismRegistryError> {
+        if !self.lifecycle.is_alive() {
+            return Err(OrganismRegistryError::DeadOrganism(self.organism_id));
+        }
+        let original_biochemistry = self.biochemistry;
+        let original_state_graph = self.state_graph.clone();
+        let next_age = self.age_at(next_tick)?;
+        let result = (|| -> Result<(), ScaffoldContractError> {
+            let mut next = self.biochemistry.advance_with_organ_aging(
+                next_tick,
+                next_age,
+                event,
+                neural,
+                &self.phenotype,
+                thermal_balance,
+                awake_rest,
+                age_organs,
+            )?;
+            next.apply_hydration_stress_sync(&self.phenotype, hydration_stress_sync)?;
+            next.validate_against(&self.phenotype)?;
+            self.biochemistry = next;
+            self.state_graph.transaction_revision = self
+                .state_graph
+                .transaction_revision
+                .checked_add(1)
+                .ok_or(ScaffoldContractError::InvalidId)?;
+            let state = &mut self.state_graph.body_biochemistry;
+            state.revision = state
+                .revision
+                .checked_add(1)
+                .ok_or(ScaffoldContractError::InvalidId)?;
+            state.causal_tick = self.biochemistry.tick;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            self.biochemistry = original_biochemistry;
+            self.genetic_validation.biochemistry = OnceLock::new();
+            self.state_graph = original_state_graph;
+            return Err(error.into());
+        }
+        Ok(())
+    }
+
+    /// Commits both `account_cognitive_work` and `stage_prediction_residual_pulse`
+    /// in place, advancing revisions by +2 and computing the canonical body
+    /// biochemistry digest exactly once for the sealed end-of-tick state.
+    pub(crate) fn commit_cognitive_work_and_prediction_pulse(
+        &mut self,
+        receipt: CognitiveWorkReceipt,
+        policy: CognitiveWorkCostPolicy,
+        source_sequence_id: alife_core::ExperienceSequenceId,
+        graph_epoch: u64,
+        activity: f32,
+        confidence: f32,
+    ) -> Result<f32, OrganismRegistryError> {
+        if !self.lifecycle.is_alive() {
+            return Err(OrganismRegistryError::DeadOrganism(self.organism_id));
+        }
+        receipt.validate_contract()?;
+        let requested_debit = policy.energy_debit(&receipt)?
+            * self.phenotype.body.metabolic_turnover
+            * (alife_core::ContinuousLocus::midpoint_value(0.52, 0.60)
+                - self.phenotype.chemistry.brain_atp_efficiency)
+                .exp2();
+        let original_biochemistry = self.biochemistry;
+        let original_state_graph = self.state_graph.clone();
+        let original_work = self.cognitive_work;
+        let original_debit = self.cognitive_energy_debit;
+
+        let result = (|| -> Result<f32, ScaffoldContractError> {
+            let applied_debit = self
+                .biochemistry
+                .body
+                .debit_energy_pro_rata(requested_debit)?;
+            self.biochemistry = self.biochemistry.with_prediction_residual_pulse(
+                source_sequence_id,
+                graph_epoch,
+                activity,
+                confidence,
+            )?;
+            self.cognitive_work = receipt;
+            self.cognitive_energy_debit = applied_debit;
+            let content_digest = body_biochemistry_digest(&self.biochemistry)?;
+            self.state_graph.transaction_revision = self
+                .state_graph
+                .transaction_revision
+                .checked_add(2)
+                .ok_or(ScaffoldContractError::InvalidId)?;
+            let state = &mut self.state_graph.body_biochemistry;
+            state.revision = state
+                .revision
+                .checked_add(2)
+                .ok_or(ScaffoldContractError::InvalidId)?;
+            state.causal_tick = self.biochemistry.tick;
+            state.content_digest = content_digest;
+            self.biochemistry.validate_against(&self.phenotype)?;
+            self.genetic_validation.biochemistry =
+                OnceLock::from((self.biochemistry, content_digest));
+            self.validate_contract()?;
+            Ok(applied_debit)
+        })();
+        match result {
+            Ok(applied_debit) => Ok(applied_debit),
+            Err(error) => {
+                self.biochemistry = original_biochemistry;
+                self.genetic_validation.biochemistry = OnceLock::new();
+                self.state_graph = original_state_graph;
+                self.cognitive_work = original_work;
+                self.cognitive_energy_debit = original_debit;
+                Err(error.into())
+            }
+        }
+    }
+
+    /// Commits a precomputed `account_cognitive_work` + `stage_prediction_residual_pulse`
+    /// transition whose biochemistry state and canonical digest were computed
+    /// off-thread for this organism's post-motor snapshot.
+    pub(crate) fn commit_precomputed_cognitive_work_and_prediction_pulse(
+        &mut self,
+        receipt: CognitiveWorkReceipt,
+        applied_debit: f32,
+        biochemistry: BiochemistryState,
+        content_digest: [u64; 4],
+    ) -> Result<(), OrganismRegistryError> {
+        if !self.lifecycle.is_alive() {
+            return Err(OrganismRegistryError::DeadOrganism(self.organism_id));
+        }
+        receipt.validate_contract()?;
+        if !applied_debit.is_finite() || applied_debit < 0.0 {
+            return Err(OrganismRegistryError::InvalidRecord(
+                ScaffoldContractError::ScalarOutOfRange,
+            ));
+        }
+        if biochemistry.tick != self.biochemistry.tick
+            || biochemistry.source_genome_id != self.biochemistry.source_genome_id
+        {
+            return Err(OrganismRegistryError::InvalidRecord(
+                ScaffoldContractError::InvalidDecisionEvidence,
+            ));
+        }
+        #[cfg(debug_assertions)]
+        if body_biochemistry_digest(&biochemistry)? != content_digest {
+            return Err(OrganismRegistryError::InvalidRecord(
+                ScaffoldContractError::BrainOwnershipMismatch,
+            ));
+        }
+        let original_biochemistry = self.biochemistry;
+        let original_state_graph = self.state_graph.clone();
+        let original_work = self.cognitive_work;
+        let original_debit = self.cognitive_energy_debit;
+
+        let result = (|| -> Result<(), ScaffoldContractError> {
+            biochemistry.validate_against(&self.phenotype)?;
+            self.biochemistry = biochemistry;
+            self.cognitive_work = receipt;
+            self.cognitive_energy_debit = applied_debit;
+            self.state_graph.transaction_revision = self
+                .state_graph
+                .transaction_revision
+                .checked_add(2)
+                .ok_or(ScaffoldContractError::InvalidId)?;
+            let state = &mut self.state_graph.body_biochemistry;
+            state.revision = state
+                .revision
+                .checked_add(2)
+                .ok_or(ScaffoldContractError::InvalidId)?;
+            state.causal_tick = self.biochemistry.tick;
+            state.content_digest = content_digest;
+            self.genetic_validation.biochemistry =
+                OnceLock::from((self.biochemistry, content_digest));
+            self.validate_contract()?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            self.biochemistry = original_biochemistry;
+            self.genetic_validation.biochemistry = OnceLock::new();
+            self.state_graph = original_state_graph;
+            self.cognitive_work = original_work;
+            self.cognitive_energy_debit = original_debit;
+            return Err(error.into());
+        }
+        Ok(())
+    }
+
     /// Preserve a staged, measured prediction pulse with organism-owned biology.
     /// This updates its exact state reference without advancing biological time.
     pub fn stage_prediction_residual_pulse(
@@ -1493,6 +1708,76 @@ impl WorldOrganismRegistry {
                 awake_rest,
                 age_organs,
                 hydration_stress_sync,
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn advance_biology_body_research_v1_deferred_digest(
+        &mut self,
+        organism_id: OrganismId,
+        next_tick: Tick,
+        event: BodyEventDelta,
+        neural: Option<&NeuralEmissionFrame>,
+        thermal_balance: alife_core::ThermalBalanceCandidate,
+        awake_rest: alife_core::AwakeRestEventV1,
+        age_organs: bool,
+        hydration_stress_sync: alife_core::HydrationStressSync,
+    ) -> Result<(), OrganismRegistryError> {
+        self.records_by_organism
+            .get_mut(&organism_id.raw())
+            .ok_or(OrganismRegistryError::UnknownOrganism(organism_id))?
+            .advance_biology_body_research_v1_deferred_digest(
+                next_tick,
+                event,
+                neural,
+                thermal_balance,
+                awake_rest,
+                age_organs,
+                hydration_stress_sync,
+            )
+    }
+
+    pub(crate) fn commit_cognitive_work_and_prediction_pulse(
+        &mut self,
+        organism_id: OrganismId,
+        receipt: CognitiveWorkReceipt,
+        policy: CognitiveWorkCostPolicy,
+        source_sequence_id: alife_core::ExperienceSequenceId,
+        graph_epoch: u64,
+        activity: f32,
+        confidence: f32,
+    ) -> Result<f32, OrganismRegistryError> {
+        let entry = self
+            .records_by_organism
+            .get_mut(&organism_id.raw())
+            .ok_or(OrganismRegistryError::UnknownOrganism(organism_id))?;
+        let applied = entry.commit_cognitive_work_and_prediction_pulse(
+            receipt,
+            policy,
+            source_sequence_id,
+            graph_epoch,
+            activity,
+            confidence,
+        )?;
+        Ok(applied)
+    }
+
+    pub(crate) fn commit_precomputed_cognitive_work_and_prediction_pulse(
+        &mut self,
+        organism_id: OrganismId,
+        receipt: CognitiveWorkReceipt,
+        applied_debit: f32,
+        biochemistry: BiochemistryState,
+        content_digest: [u64; 4],
+    ) -> Result<(), OrganismRegistryError> {
+        self.records_by_organism
+            .get_mut(&organism_id.raw())
+            .ok_or(OrganismRegistryError::UnknownOrganism(organism_id))?
+            .commit_precomputed_cognitive_work_and_prediction_pulse(
+                receipt,
+                applied_debit,
+                biochemistry,
+                content_digest,
             )
     }
 

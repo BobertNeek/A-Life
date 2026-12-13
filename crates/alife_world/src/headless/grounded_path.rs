@@ -2,11 +2,12 @@
 use super::*;
 
 impl HeadlessWorld {
-    pub(super) fn grounded_hazard_contacts(
+    pub(super) fn grounded_hazard_contacts_cached(
         &self,
         organism: OrganismId,
         start: Vec3f,
         end: Vec3f,
+        motor_cache: Option<&HeadlessMotorCache>,
     ) -> Result<Option<Vec<WorldEntityId>>, ScaffoldContractError> {
         let Some(terrain) = &self.terrain else {
             return Ok(None);
@@ -22,31 +23,41 @@ impl HeadlessWorld {
         }) {
             return Ok(None); // Flat route is the exact legacy chord.
         }
-        let contacts = self
-            .objects
-            .values()
-            .filter(|object| {
-                if object.consumed || object.kind != WorldObjectKind::Hazard {
-                    return false;
-                }
-                if object.carried_by == Some(organism) {
-                    // A self-carried source translates with the body, not along an
-                    // invented static-world sweep. It is never a reflex escape source.
-                    return distance(object.position, start) <= object.radius;
-                }
-                distance(object.position, end) <= object.radius
-                    || segments.iter().any(|segment| {
-                        grounded_segment_sphere_entry(
-                            segment.start,
-                            segment.end,
-                            object.position,
-                            object.radius,
-                        )
-                        .is_some()
-                    })
-            })
-            .map(|object| object.id)
-            .collect();
+        let is_hit = |object: &WorldObject| -> bool {
+            if object.consumed || object.kind != WorldObjectKind::Hazard {
+                return false;
+            }
+            if object.carried_by == Some(organism) {
+                // A self-carried source translates with the body, not along an
+                // invented static-world sweep. It is never a reflex escape source.
+                return distance(object.position, start) <= object.radius;
+            }
+            distance(object.position, end) <= object.radius
+                || segments.iter().any(|segment| {
+                    grounded_segment_sphere_entry(
+                        segment.start,
+                        segment.end,
+                        object.position,
+                        object.radius,
+                    )
+                    .is_some()
+                })
+        };
+        let contacts = if let Some(cache) = motor_cache {
+            cache
+                .hazards
+                .iter()
+                .filter_map(|id| self.objects.get(id))
+                .filter(|object| is_hit(object))
+                .map(|object| object.id)
+                .collect()
+        } else {
+            self.objects
+                .values()
+                .filter(|object| is_hit(object))
+                .map(|object| object.id)
+                .collect()
+        };
         Ok(Some(contacts))
     }
 }

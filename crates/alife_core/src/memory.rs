@@ -288,6 +288,7 @@ impl PreparedMemoryRecall {
             candidate_keys,
             receipt: self.receipt,
             cognitive_context: self.cognitive_context,
+            cached_cognitive_context_digest: None,
             social_recognition: self.social_recognition,
         };
         // Draft, context, receipt and every key are checked above. Revalidating
@@ -316,12 +317,18 @@ impl PreparedMemoryRecall {
         if context_block.canonical_digest() != context_digest {
             return Err(ScaffoldContractError::InvalidMemoryQuery);
         }
+        let cached_cognitive_context_digest = match &self.cognitive_context {
+            Some(context) => Some(context.canonical_digest_validated()?),
+            None => None,
+        };
         let frame = draft.finalize(context_block)?;
         let final_frame_digest = frame.frame_digest();
         let candidate_keys = self
             .candidate_queries
             .into_iter()
-            .map(|query| EpisodicDecisionKeyV2::try_new(query, context_digest, final_frame_digest))
+            .map(|query| {
+                EpisodicDecisionKeyV2::try_new_validated(query, context_digest, final_frame_digest)
+            })
             .collect::<Result<Vec<_>, _>>()?;
         let finalized = FinalizedMemoryRecall {
             blockage_support: self.blockage_support,
@@ -334,6 +341,7 @@ impl PreparedMemoryRecall {
             candidate_keys,
             receipt: self.receipt,
             cognitive_context: self.cognitive_context,
+            cached_cognitive_context_digest,
             social_recognition: self.social_recognition,
         };
         #[cfg(debug_assertions)]
@@ -454,9 +462,24 @@ impl PreparedMemoryRecall {
     ) -> Result<Self, ScaffoldContractError> {
         cognitive_context.validate_contract()?;
         self.cognitive_context = Some(cognitive_context);
-        self.context.validate_contract()?;
-        self.receipt.context_digest = self.encoded_context.canonical_digest();
-        self.receipt.validate_contract()?;
+        if !self.receipt.runtime_approximate {
+            self.context.validate_contract()?;
+            self.receipt.context_digest = self.encoded_context.canonical_digest();
+            self.receipt.validate_contract()?;
+        }
+        Ok(self)
+    }
+
+    /// Bind an already-validated `CognitiveContextFrame` in runtime approximate mode
+    /// without re-running full projection/candidate validation a second time.
+    pub fn with_validated_cognitive_context_runtime(
+        mut self,
+        cognitive_context: CognitiveContextFrame,
+    ) -> Result<Self, ScaffoldContractError> {
+        if !self.receipt.runtime_approximate {
+            return self.with_cognitive_context(cognitive_context);
+        }
+        self.cognitive_context = Some(cognitive_context);
         Ok(self)
     }
 
@@ -471,9 +494,15 @@ impl PreparedMemoryRecall {
     pub const fn receipt(&self) -> &MemoryRecallReceipt {
         &self.receipt
     }
+
+    pub fn candidate_feature_digest(&self, index: usize) -> Option<crate::CandidateFeatureDigest> {
+        self.candidate_queries
+            .get(index)
+            .map(CandidateMemoryQueryV2::candidate_feature_digest)
+    }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct FinalizedMemoryRecall {
     blockage_support: Option<Vec<f32>>,
     executed_actions: Vec<Option<ExecutedActionRecallV1>>,
@@ -485,7 +514,24 @@ pub struct FinalizedMemoryRecall {
     candidate_keys: Vec<EpisodicDecisionKeyV2>,
     receipt: MemoryRecallReceipt,
     cognitive_context: Option<CognitiveContextFrame>,
+    cached_cognitive_context_digest: Option<[u64; 4]>,
     social_recognition: std::collections::BTreeMap<crate::TrackedObjectId, crate::NeuralEmission>,
+}
+
+impl PartialEq for FinalizedMemoryRecall {
+    fn eq(&self, other: &Self) -> bool {
+        self.blockage_support == other.blockage_support
+            && self.executed_actions == other.executed_actions
+            && self.family_sources == other.family_sources
+            && self.context == other.context
+            && self.base_frame_digest == other.base_frame_digest
+            && self.context_digest == other.context_digest
+            && self.final_frame_digest == other.final_frame_digest
+            && self.candidate_keys == other.candidate_keys
+            && self.receipt == other.receipt
+            && self.cognitive_context == other.cognitive_context
+            && self.social_recognition == other.social_recognition
+    }
 }
 
 impl FinalizedMemoryRecall {
@@ -619,6 +665,9 @@ impl FinalizedMemoryRecall {
     }
 
     pub fn cognitive_context_digest(&self) -> Result<[u64; 4], ScaffoldContractError> {
+        if let Some(digest) = self.cached_cognitive_context_digest {
+            return Ok(digest);
+        }
         self.cognitive_context
             .as_ref()
             .ok_or(ScaffoldContractError::MissingPhaseData)?
@@ -627,6 +676,10 @@ impl FinalizedMemoryRecall {
 
     pub const fn cognitive_context(&self) -> Option<&CognitiveContextFrame> {
         self.cognitive_context.as_ref()
+    }
+
+    pub fn take_cognitive_context(&mut self) -> Option<CognitiveContextFrame> {
+        self.cognitive_context.take()
     }
 
     pub fn candidate_keys(&self) -> &[EpisodicDecisionKeyV2] {
@@ -642,9 +695,9 @@ mod sidecar;
 
 pub use sidecar::{
     MemoryCompactionCheckpoint, MemoryCompactionIdentity, MemoryCompactionPhase,
-    MemoryCompactionReceipt, MemorySidecarState, MemoryUpdateKind, MemoryUpdateReceipt,
-    PortableMemoryBankAssetV2, PortableMemoryRecordV2, PreparedMemoryCompaction,
-    PORTABLE_MEMORY_BANK_ASSET_SCHEMA_VERSION,
+    MemoryCompactionReceipt, MemorySidecarObservationUndo, MemorySidecarState, MemoryUpdateKind,
+    MemoryUpdateReceipt, PortableMemoryBankAssetV2, PortableMemoryRecordV2,
+    PreparedMemoryCompaction, PORTABLE_MEMORY_BANK_ASSET_SCHEMA_VERSION,
 };
 
 mod candidate_index;
@@ -656,6 +709,33 @@ use candidate_index::{
     keys_for_query, CandidateMemoryRecordV2, CandidateMemoryStoreV2, MemoryBucketKey,
     TargetMemoryBucketKey,
 };
+
+#[derive(Debug)]
+enum MemoryBankUndoChange {
+    Ignore,
+    Merge {
+        memory_id: MemoryId,
+        old: CandidateMemoryRecordV2,
+    },
+    Insert {
+        inserted_id: MemoryId,
+    },
+    EvictAndInsert {
+        removed: CandidateMemoryRecordV2,
+        inserted_id: MemoryId,
+    },
+}
+
+#[derive(Debug)]
+pub(in crate::memory) struct MemoryBankObservationUndo {
+    organism_id_raw: u64,
+    previous_generation: u64,
+    previous_next_memory_id: u64,
+    previous_merge_count: u64,
+    previous_eviction_count: u64,
+    previous_last_sequence: Option<u64>,
+    change: MemoryBankUndoChange,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct MemoryOutcomeSummary {
@@ -1553,12 +1633,71 @@ impl MemoryBank {
         self.observe_sealed_patch_impl(patch, true, false)
     }
 
+    pub(in crate::memory) fn observe_sealed_patch_with_undo(
+        &mut self,
+        patch: &ExperiencePatch,
+        runtime: bool,
+    ) -> Result<(MemoryUpdateReceipt, MemoryBankObservationUndo), ScaffoldContractError> {
+        self.observe_sealed_patch_inner(patch, runtime, false)
+    }
+
+    pub(in crate::memory) fn restore_observation_undo(&mut self, undo: MemoryBankObservationUndo) {
+        self.candidate_store.generation = undo.previous_generation;
+        self.candidate_store.next_memory_id = undo.previous_next_memory_id;
+        self.candidate_store.merge_count = undo.previous_merge_count;
+        self.candidate_store.eviction_count = undo.previous_eviction_count;
+        match undo.previous_last_sequence {
+            Some(sequence) => {
+                self.candidate_store
+                    .last_sequence_by_organism
+                    .insert(undo.organism_id_raw, sequence);
+            }
+            None => {
+                self.candidate_store
+                    .last_sequence_by_organism
+                    .remove(&undo.organism_id_raw);
+            }
+        }
+        match undo.change {
+            MemoryBankUndoChange::Ignore => {}
+            MemoryBankUndoChange::Merge { memory_id, old } => {
+                self.candidate_store.records.insert(memory_id.raw(), old);
+                self.candidate_store.rebuild_indices();
+            }
+            MemoryBankUndoChange::Insert { inserted_id } => {
+                self.candidate_store.records.remove(&inserted_id.raw());
+                self.candidate_store.rebuild_indices();
+            }
+            MemoryBankUndoChange::EvictAndInsert {
+                removed,
+                inserted_id,
+            } => {
+                self.candidate_store.records.remove(&inserted_id.raw());
+                self.candidate_store
+                    .records
+                    .insert(removed.memory_id.raw(), removed);
+                self.candidate_store.rebuild_indices();
+            }
+        }
+        self.candidate_store.invalidate_digest_cache();
+    }
+
     fn observe_sealed_patch_impl(
         &mut self,
         patch: &ExperiencePatch,
         runtime: bool,
         joint_membership: bool,
     ) -> Result<MemoryUpdateReceipt, ScaffoldContractError> {
+        self.observe_sealed_patch_inner(patch, runtime, joint_membership)
+            .map(|(receipt, _)| receipt)
+    }
+
+    fn observe_sealed_patch_inner(
+        &mut self,
+        patch: &ExperiencePatch,
+        runtime: bool,
+        joint_membership: bool,
+    ) -> Result<(MemoryUpdateReceipt, MemoryBankObservationUndo), ScaffoldContractError> {
         if !runtime {
             patch.validate_contract()?;
         }
@@ -1924,23 +2063,51 @@ impl MemoryBank {
             }
         };
 
-        Ok(MemoryUpdateReceipt {
-            runtime_approximate: runtime,
-            joint_membership_admission_work,
-            sealed_sequence_id: patch.header().sequence_id,
+        let change = match plan {
+            MutationPlan::Ignore => MemoryBankUndoChange::Ignore,
+            MutationPlan::Merge { memory_id, old, .. } => {
+                MemoryBankUndoChange::Merge { memory_id, old }
+            }
+            MutationPlan::Insert { record, .. } => MemoryBankUndoChange::Insert {
+                inserted_id: record.memory_id,
+            },
+            MutationPlan::EvictAndInsert {
+                removed, record, ..
+            } => MemoryBankUndoChange::EvictAndInsert {
+                removed,
+                inserted_id: record.memory_id,
+            },
+        };
+        let undo = MemoryBankObservationUndo {
             organism_id_raw,
-            bucket: family_key.receipt(),
-            target_bucket: target_key.receipt(),
-            input_generation,
-            output_generation,
-            kind,
-            record_count,
-            capacity,
-            merge_count: self.candidate_store.merge_count,
-            eviction_count: self.candidate_store.eviction_count,
-            before_digest,
-            after_digest,
-        })
+            previous_generation: input_generation,
+            previous_next_memory_id,
+            previous_merge_count,
+            previous_eviction_count,
+            previous_last_sequence,
+            change,
+        };
+
+        Ok((
+            MemoryUpdateReceipt {
+                runtime_approximate: runtime,
+                joint_membership_admission_work,
+                sealed_sequence_id: patch.header().sequence_id,
+                organism_id_raw,
+                bucket: family_key.receipt(),
+                target_bucket: target_key.receipt(),
+                input_generation,
+                output_generation,
+                kind,
+                record_count,
+                capacity,
+                merge_count: self.candidate_store.merge_count,
+                eviction_count: self.candidate_store.eviction_count,
+                before_digest,
+                after_digest,
+            },
+            undo,
+        ))
     }
 
     fn compact_candidate_records(

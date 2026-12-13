@@ -30,10 +30,20 @@ impl LocalSteeringState {
 impl HeadlessWorld {
     /// Rebuild only the immutable canonical visual admission, without a second
     /// tracked-object observation or a remembered/world-pose fallback.
+    #[cfg(test)]
     pub(super) fn visible_motion_target(
         &self,
         organism: OrganismId,
         target: WorldEntityId,
+    ) -> Result<Option<Vec3f>, ScaffoldContractError> {
+        self.visible_motion_target_cached(organism, target, None)
+    }
+
+    pub(super) fn visible_motion_target_cached(
+        &self,
+        organism: OrganismId,
+        target: WorldEntityId,
+        motor_cache: Option<&HeadlessMotorCache>,
     ) -> Result<Option<Vec3f>, ScaffoldContractError> {
         let observer = self.agent_for(organism)?;
         let record = self.organism_registry.get(organism);
@@ -48,43 +58,159 @@ impl HeadlessWorld {
         if !gain.is_finite() || gain <= 0.0 {
             return Ok(None);
         }
-        let snapshot = self.physical_observation_snapshot_from_objects(
-            organism,
-            self.tick,
-            observer,
-            self.objects.values(),
-            true,
-        )?;
-        Ok(snapshot
-            .visible
-            .iter()
-            .find(|object| object.transport_entity == target)
-            .filter(|object| (object.confidence.raw() * gain).clamp(0.0, 1.0) > 0.0)
-            .map(|object| subtract(object.position, snapshot.observer_pose.translation)))
+        let Some(target_obj) = self.objects.get(&target.raw()) else {
+            return Ok(None);
+        };
+        if target_obj.id == observer.id || target_obj.consumed {
+            return Ok(None);
+        }
+        let target_distance = distance(observer.position, target_obj.position);
+        let opaque_ids = motor_cache.map(|cache| cache.opaque.as_slice());
+        if target_distance > HEADLESS_VISION_RADIUS
+            || !self.object_in_sight_with_opaque(observer, target_obj, None, opaque_ids)
+        {
+            return Ok(None);
+        }
+        let confidence =
+            Confidence::new(proximity_salience(target_distance, HEADLESS_VISION_RADIUS).max(0.1))?;
+        if (confidence.raw() * gain).clamp(0.0, 1.0) <= 0.0 {
+            return Ok(None);
+        }
+        // Check exact `MAX_VISIBLE_ENTITIES` truncation rank (matching
+        // `physical_observation_snapshot_from_objects` sort + carried swap).
+        let target_carried = target_obj.carried_by == Some(organism);
+        let mut closer_visible = 0usize;
+        let mut earlier_carried = false;
+        let mut later_carried = false;
+        let obs_pos = observer.position;
+        for object in self.objects.values() {
+            if object.id == observer.id || object.id == target_obj.id || object.consumed {
+                continue;
+            }
+            if (object.position.x - obs_pos.x).abs() > HEADLESS_VISION_RADIUS
+                || (object.position.z - obs_pos.z).abs() > HEADLESS_VISION_RADIUS
+                || (object.position.y - obs_pos.y).abs() > HEADLESS_VISION_RADIUS
+            {
+                continue;
+            }
+            let dist = distance(obs_pos, object.position);
+            if dist > HEADLESS_VISION_RADIUS {
+                continue;
+            }
+            let ord = dist
+                .total_cmp(&target_distance)
+                .then_with(|| object.tracking_key.cmp(&target_obj.tracking_key));
+            if ord.is_lt() {
+                if !self.object_in_sight_with_opaque(observer, object, None, opaque_ids) {
+                    continue;
+                }
+                closer_visible += 1;
+                if object.carried_by == Some(organism) {
+                    earlier_carried = true;
+                }
+                if !target_carried && closer_visible >= MAX_VISIBLE_ENTITIES {
+                    return Ok(None);
+                }
+            } else if !target_carried && !later_carried && object.carried_by == Some(organism) {
+                if self.object_in_sight_with_opaque(observer, object, None, opaque_ids) {
+                    later_carried = true;
+                }
+            }
+        }
+        if target_carried {
+            if closer_visible >= MAX_VISIBLE_ENTITIES && earlier_carried {
+                return Ok(None);
+            }
+        } else if closer_visible == MAX_VISIBLE_ENTITIES - 1 && !earlier_carried && later_carried {
+            return Ok(None);
+        }
+        Ok(Some(subtract(target_obj.position, observer.position)))
     }
 
     /// Only nearest physical clearance ranges leave this bounded sensor query.
     /// Optical transparency does not turn a solid surface into free space.
-    fn local_clearance_ranges(
+    fn local_clearance_ranges_cached(
         &self,
         observer: &WorldObject,
         bearing: f32,
         candidates: &[Vec3f; 9],
+        motor_cache: Option<&HeadlessMotorCache>,
     ) -> [f32; 9] {
         let body_radius = self.locomotion_body_radius();
         // Conservative swept envelope while carrying. Ordinary grip-arc and
         // terrain checks still validate the one selected step before mutation.
-        let radius = self
-            .objects
-            .values()
-            .filter(|object| !object.consumed && object.carried_by == observer.organism_id)
-            .fold(body_radius, |radius, object| {
-                radius.max(CARRY_GRIP_DISTANCE + object.radius)
-            });
+        let mut radius = body_radius;
+        let mut obstacles = Vec::new();
+        if let Some(cache) = motor_cache {
+            if let Some(carrier) = observer.organism_id {
+                for id in cache.carried_ids_for(carrier) {
+                    if let Some(object) = self.objects.get(&id) {
+                        if !object.consumed && object.carried_by == Some(carrier) {
+                            radius = radius.max(CARRY_GRIP_DISTANCE + object.radius);
+                        }
+                    }
+                }
+            }
+            for &id in &cache.obstacles {
+                if let Some(object) = self.objects.get(&id) {
+                    if !object.consumed && object.kind == WorldObjectKind::Obstacle {
+                        let reach = LOCAL_HORIZON + object.radius + radius + 1e-3;
+                        if (object.position.x - observer.position.x).abs() <= reach
+                            && (object.position.z - observer.position.z).abs() <= reach
+                        {
+                            obstacles.push(object);
+                        }
+                    }
+                }
+            }
+        } else {
+            for object in self.objects.values() {
+                if object.consumed {
+                    continue;
+                }
+                if object.carried_by == observer.organism_id {
+                    radius = radius.max(CARRY_GRIP_DISTANCE + object.radius);
+                }
+                if object.kind == WorldObjectKind::Obstacle {
+                    obstacles.push(object);
+                }
+            }
+        }
         let mut ranges = [0.0; 9];
         if !radius.is_finite() {
             return ranges;
         }
+        let terrain_boxes: Vec<[f32; 6]> = match &self.terrain {
+            Some(terrain) => {
+                let reach = LOCAL_HORIZON + radius + 1e-3;
+                let min_x = observer.position.x - reach;
+                let max_x = observer.position.x + reach;
+                let min_z = observer.position.z - reach;
+                let max_z = observer.position.z + reach;
+                terrain
+                    .surface()
+                    .obstacles
+                    .iter()
+                    .filter(|bounds| {
+                        bounds[2] >= min_x
+                            && bounds[0] <= max_x
+                            && bounds[3] >= min_z
+                            && bounds[1] <= max_z
+                    })
+                    .map(|bounds| {
+                        [
+                            bounds[0] - radius,
+                            bounds[1] - radius,
+                            bounds[2] + radius,
+                            bounds[3] + radius,
+                            bounds[4],
+                            bounds[5],
+                        ]
+                    })
+                    .collect()
+            }
+            None => Vec::new(),
+        };
         for (index, degrees) in STEERING_ANGLES.iter().enumerate() {
             let yaw = bearing + degrees.to_radians();
             let gaze_delta = (yaw - observer.body_yaw - observer.head_yaw + std::f32::consts::PI)
@@ -95,11 +221,7 @@ impl HeadlessWorld {
             }
             let direction = Vec3f::new(yaw.cos(), 0.0, yaw.sin());
             let mut nearest = LOCAL_HORIZON;
-            for object in self
-                .objects
-                .values()
-                .filter(|object| object.kind == WorldObjectKind::Obstacle && !object.consumed)
-            {
+            for object in &obstacles {
                 match sphere_start_escape(
                     observer.position,
                     [
@@ -127,21 +249,11 @@ impl HeadlessWorld {
                     nearest = nearest.min(hit);
                 }
             }
-            if let Some(terrain) = &self.terrain {
-                for bounds in &terrain.surface().obstacles {
-                    let expanded = [
-                        bounds[0] - radius,
-                        bounds[1] - radius,
-                        bounds[2] + radius,
-                        bounds[3] + radius,
-                        bounds[4],
-                        bounds[5],
-                    ];
-                    if let Some(hit) =
-                        sight_box_hit(observer.position, direction, expanded, nearest)
-                    {
-                        nearest = nearest.min(hit);
-                    }
+            for expanded in &terrain_boxes {
+                if let Some(hit) =
+                    sight_box_hit(observer.position, direction, *expanded, nearest)
+                {
+                    nearest = nearest.min(hit);
                 }
             }
             ranges[index] = nearest;
@@ -149,7 +261,7 @@ impl HeadlessWorld {
         ranges
     }
 
-    pub(super) fn steer_visible_step(
+    pub(super) fn steer_visible_step_cached(
         &self,
         organism: OrganismId,
         target: WorldEntityId,
@@ -157,6 +269,7 @@ impl HeadlessWorld {
         original: Vec3f,
         speed: f32,
         duration: f32,
+        motor_cache: Option<&HeadlessMotorCache>,
     ) -> Result<Option<(Vec3f, bool)>, ScaffoldContractError> {
         let observer = self.agent_for(organism)?;
         let step = (original.x - observer.position.x).hypot(original.z - observer.position.z);
@@ -183,7 +296,8 @@ impl HeadlessWorld {
                 None => valid[index] = false,
             }
         }
-        let mut ranges = self.local_clearance_ranges(observer, bearing, &candidates);
+        let mut ranges =
+            self.local_clearance_ranges_cached(observer, bearing, &candidates, motor_cache);
         for (index, range) in ranges.iter_mut().enumerate() {
             if !valid[index] {
                 *range = 0.0;

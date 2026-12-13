@@ -64,7 +64,9 @@ use crate::{creature_root_pose, grounded_root_height, CreatureVisualBounds};
 
 mod camera_navigation;
 #[cfg(feature = "gpu-runtime")]
-pub(crate) use camera_navigation::try_scroll_between_ticks;
+pub(crate) use camera_navigation::{
+    camera_navigation_only_between_ticks, drive_camera_between_ticks, is_camera_only_key,
+};
 pub(crate) mod care_dock;
 mod creature_grounding;
 #[cfg(feature = "gpu-runtime")]

@@ -129,16 +129,33 @@ pub(super) fn install(app: &mut App) {
     .add_systems(Last, dispatch_pending_work);
 }
 
-fn input_waiting(world: &World) -> bool {
-    fn has_edge<T: Copy + Eq + std::hash::Hash + Send + Sync + 'static>(
-        input: Option<&ButtonInput<T>>,
-    ) -> bool {
-        input.is_some_and(|input| {
-            input.get_just_pressed().next().is_some() || input.get_just_released().next().is_some()
-        })
-    }
-    has_edge(world.get_resource::<ButtonInput<KeyCode>>())
-        || has_edge(world.get_resource::<ButtonInput<MouseButton>>())
+fn input_waiting(world: &World, camera_only: bool) -> bool {
+    let key_waiting = world
+        .get_resource::<ButtonInput<KeyCode>>()
+        .is_some_and(|input| {
+            input
+                .get_just_pressed()
+                .chain(input.get_just_released())
+                .any(|&key| {
+                    !(camera_only
+                        && crate::production_voxel_renderer::is_camera_only_key(world, key))
+                })
+        });
+    let mouse_waiting = world
+        .get_resource::<ButtonInput<MouseButton>>()
+        .is_some_and(|input| {
+            input
+                .get_just_pressed()
+                .chain(input.get_just_released())
+                .any(|&button| !(camera_only && button == MouseButton::Middle))
+        });
+    let wheel_waiting = !camera_only
+        && world
+            .get_resource::<Messages<MouseWheel>>()
+            .is_some_and(|events| !events.is_empty());
+    key_waiting
+        || mouse_waiting
+        || wheel_waiting
         || world
             .get_resource::<Messages<WindowFocused>>()
             .is_some_and(|events| !events.is_empty())
@@ -148,15 +165,15 @@ fn input_waiting(world: &World) -> bool {
 }
 
 fn drive_desktop_update(world: &mut World) {
-    // A live tick can outlast many display frames. Only the camera projection
-    // changes on a plain scroll, so don't wait for ownership of the world.
-    // Preserve normal Update ordering for resets, clicks and UI input.
-    let wait = input_waiting(world)
-        || (world.non_send_resource::<LiveTickWorker>().busy
-            && world
-                .get_resource::<Messages<MouseWheel>>()
-                .is_some_and(|events| !events.is_empty())
-            && !crate::production_voxel_renderer::try_scroll_between_ticks(world));
+    // A live tick can outlast many display frames. Camera-only navigation
+    // (scroll zoom, pan keys, middle-drag pan, orbit/isometric toggles) has no
+    // dependency on the live simulation runtime, so do not stall on the worker.
+    // Preserve normal Update ordering for resets, clicks, care commands, menus,
+    // overlays, and UI input.
+    let worker_busy = world.non_send_resource::<LiveTickWorker>().busy;
+    let camera_only = worker_busy
+        && crate::production_voxel_renderer::camera_navigation_only_between_ticks(world);
+    let wait = worker_busy && input_waiting(world, camera_only);
     let dt = world.resource::<Time>().delta_secs();
     let completed = {
         let mut worker = world.non_send_resource_mut::<LiveTickWorker>();
@@ -177,8 +194,15 @@ fn drive_desktop_update(world: &mut World) {
                     worker.published = matches!(completed.job.work, PendingWork::Tick(_));
                     Some(completed)
                 }
-                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Empty) => {
+                    drop(worker);
+                    if camera_only {
+                        crate::production_voxel_renderer::drive_camera_between_ticks(world);
+                    }
+                    return;
+                }
                 Err(TryRecvError::Disconnected) => {
+                    drop(worker);
                     fail_disconnected(world);
                     return;
                 }
@@ -358,4 +382,120 @@ fn publish_outcome(
         profile.worker_ticks = profile.worker_ticks.saturating_add(1);
     }
     profile.runtime = runtime.runtime.performance_metrics();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy::input::mouse::MouseScrollUnit;
+
+    fn test_world() -> World {
+        let mut world = World::new();
+        world.init_resource::<ButtonInput<KeyCode>>();
+        world.init_resource::<ButtonInput<MouseButton>>();
+        world.init_resource::<Messages<MouseWheel>>();
+        world.init_resource::<Messages<WindowFocused>>();
+        world.init_resource::<Messages<WindowCloseRequested>>();
+        world
+    }
+
+    #[test]
+    fn camera_only_inputs_do_not_stall_live_tick_worker() {
+        for key in [
+            KeyCode::ArrowUp,
+            KeyCode::ArrowDown,
+            KeyCode::ArrowLeft,
+            KeyCode::ArrowRight,
+            KeyCode::KeyO,
+            KeyCode::KeyI,
+        ] {
+            let mut world = test_world();
+            world.resource_mut::<ButtonInput<KeyCode>>().press(key);
+            assert!(
+                !input_waiting(&world, true),
+                "camera-only key {key:?} should not stall when camera_only is true"
+            );
+            assert!(
+                input_waiting(&world, false),
+                "key {key:?} must still wait when camera_only is false (menu/UI active)"
+            );
+        }
+
+        let mut world = test_world();
+        world
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Middle);
+        assert!(!input_waiting(&world, true));
+        assert!(input_waiting(&world, false));
+
+        let mut world = test_world();
+        world.resource_mut::<Messages<MouseWheel>>().write(MouseWheel {
+            unit: MouseScrollUnit::Line,
+            x: 0.0,
+            y: 1.0,
+            window: Entity::PLACEHOLDER,
+        });
+        assert!(!input_waiting(&world, true));
+        assert!(input_waiting(&world, false));
+    }
+
+    #[test]
+    fn world_care_reset_modifier_and_window_inputs_still_wait_for_live_tick() {
+        for key in [
+            KeyCode::KeyR,
+            KeyCode::KeyS,
+            KeyCode::KeyE,
+            KeyCode::KeyF,
+            KeyCode::Escape,
+            KeyCode::Space,
+            KeyCode::Enter,
+            KeyCode::KeyM,
+            KeyCode::F5,
+        ] {
+            let mut world = test_world();
+            world.resource_mut::<ButtonInput<KeyCode>>().press(key);
+            assert!(
+                input_waiting(&world, true),
+                "non-camera key {key:?} must wait for worker ownership"
+            );
+        }
+
+        // Ctrl+S chord must wait even though plain S is PanDown.
+        let mut world = test_world();
+        {
+            let mut keys = world.resource_mut::<ButtonInput<KeyCode>>();
+            keys.press(KeyCode::ControlLeft);
+            keys.clear_just_pressed(KeyCode::ControlLeft);
+            keys.press(KeyCode::KeyS);
+        }
+        assert!(input_waiting(&world, true));
+
+        for button in [MouseButton::Left, MouseButton::Right] {
+            let mut world = test_world();
+            world
+                .resource_mut::<ButtonInput<MouseButton>>()
+                .press(button);
+            assert!(
+                input_waiting(&world, true),
+                "mouse button {button:?} must wait for worker ownership"
+            );
+        }
+
+        let mut world = test_world();
+        world
+            .resource_mut::<Messages<WindowFocused>>()
+            .write(WindowFocused {
+                window: Entity::PLACEHOLDER,
+                focused: false,
+            });
+        assert!(input_waiting(&world, true));
+
+        let mut world = test_world();
+        world
+            .resource_mut::<Messages<WindowCloseRequested>>()
+            .write(WindowCloseRequested {
+                window: Entity::PLACEHOLDER,
+            });
+        assert!(input_waiting(&world, true));
+    }
 }

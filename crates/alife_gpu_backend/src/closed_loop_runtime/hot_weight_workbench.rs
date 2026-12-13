@@ -1257,6 +1257,10 @@ impl GpuClosedLoopBackend {
                 ..handle
             };
             resident.ownership.phenotype_hash = next.phenotype_hash;
+            resident.cached_factorized_motor_channels = phenotype
+                .candidate_decoder()
+                .factorized_motor_channels(&phenotype)
+                .ok();
             resident.phenotype = phenotype;
             resident.brain_slot = after.brain_slot().clone();
             resident.ranges = after.ranges().clone();

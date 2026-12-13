@@ -254,7 +254,7 @@ pub use memory::{
     MemoryCompactionReceipt, MemoryConsolidationBatch, MemoryConsolidator, MemoryExpectancy,
     MemoryFamilySourceV1, MemoryFamilySourcesV1, MemoryMatch, MemoryOutcomeSummary, MemoryQuery,
     MemoryRecallChannel, MemoryRecallDegradation, MemoryRecallReceipt, MemoryRecord,
-    MemorySidecarState, MemoryUpdateKind, MemoryUpdateReceipt, OrdinaryIngestOutcomeBasis2286,
+    MemorySidecarObservationUndo, MemorySidecarState, MemoryUpdateKind, MemoryUpdateReceipt, OrdinaryIngestOutcomeBasis2286,
     OrdinaryIngestOutcomeEvidence2286, OrdinaryIngestOutcomeRow2286, PortableMemoryBankAssetV2,
     PortableMemoryRecordV2, PreparedMemoryCompaction, PreparedMemoryRecall,
     RuntimeMemoryRecallCache, TargetMemoryBucketReceiptKey, MEMORY_BANK_MAX_CAPACITY,
@@ -335,7 +335,7 @@ pub use phenotype::{
     MAX_REPLAY_CAPTURE_SYNAPSES, REQUIRED_GPU_FEATURE_MASK,
 };
 pub use predictive::{
-    GroundedSuccessorPredictor, JointMotorCondition, MotorChannelFactor,
+    GroundedSuccessorPredictor, JointMotorCondition, MotorChannelFactor, PreparedSuccessorSource,
     PredictionCategoryCoverage, PredictionTargetFamily, PredictionTargetReceipt,
     SemanticStateVector, GROUNDED_PREDICTOR_ABI_VERSION, JOINT_MOTOR_CONDITION_ABI_V1,
     JOINT_MOTOR_CONDITION_ABI_V2, JOINT_MOTOR_CONDITION_SCHEMA_VERSION, MAX_PREDICTOR_CATEGORIES,

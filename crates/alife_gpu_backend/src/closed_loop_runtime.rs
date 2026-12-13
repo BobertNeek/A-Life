@@ -1594,6 +1594,7 @@ pub(crate) struct ResidentBrainSlot {
     pub(crate) developmental_plasticity: crate::GpuDevelopmentalPlasticity,
     ownership: GpuBrainSlotOwnership,
     pub(crate) phenotype: BrainPhenotype,
+    pub(crate) cached_factorized_motor_channels: Option<Vec<alife_core::MotorChannel>>,
     #[cfg(feature = "training-rollout")]
     training_phenotype: Option<TrainingPhenotypeCache>,
     pub(crate) brain_slot: GpuBrainSlot,
@@ -4030,6 +4031,30 @@ impl GpuClosedLoopBackend {
         learning: Option<&GpuLearningReceipt>,
         patch: &ExperiencePatch,
     ) -> Result<GpuAuthorityReceiptV1, ScaffoldContractError> {
+        self.authority_receipt_for_sealed_outcome_inner(handle, pending, learning, patch, false)
+    }
+
+    /// Emits compact authority for a sealed outcome freshly validated by the
+    /// live runtime in the current tick, skipping redundant recursive patch
+    /// re-validation while preserving every handle, residency, and digest check.
+    pub fn authority_receipt_for_sealed_outcome_runtime(
+        &self,
+        handle: GpuBrainHandle,
+        pending: &PendingEligibilityReceipt,
+        learning: Option<&GpuLearningReceipt>,
+        patch: &ExperiencePatch,
+    ) -> Result<GpuAuthorityReceiptV1, ScaffoldContractError> {
+        self.authority_receipt_for_sealed_outcome_inner(handle, pending, learning, patch, true)
+    }
+
+    fn authority_receipt_for_sealed_outcome_inner(
+        &self,
+        handle: GpuBrainHandle,
+        pending: &PendingEligibilityReceipt,
+        learning: Option<&GpuLearningReceipt>,
+        patch: &ExperiencePatch,
+        trusted_validated: bool,
+    ) -> Result<GpuAuthorityReceiptV1, ScaffoldContractError> {
         self.require_production()?;
         if patch.has_workbench_row_seal() {
             return Err(ScaffoldContractError::LearningEvidenceMismatch);
@@ -4039,7 +4064,9 @@ impl GpuClosedLoopBackend {
             return Err(ScaffoldContractError::NeuralBackendUnavailable);
         }
         self.validate_handle_backend(handle)?;
-        patch.validate_contract()?;
+        if !trusted_validated {
+            patch.validate_contract()?;
+        }
         let identity = pending.identity();
         if handle.generation() != identity.handle_generation()
             || handle.phenotype_hash() != identity.phenotype_hash()
@@ -4072,6 +4099,11 @@ impl GpuClosedLoopBackend {
                 && resident.pending_eligibility_record.is_some() => {}
             _ => return Err(ScaffoldContractError::LearningEvidenceMismatch),
         }
+        let causal_digest = if trusted_validated {
+            patch.causal_digest_runtime()?
+        } else {
+            patch.causal_digest()?
+        };
         GpuAuthorityReceiptV1::from_backend_validated(
             handle,
             pending,
@@ -4080,7 +4112,7 @@ impl GpuClosedLoopBackend {
             self.hardware.generation,
             patch.header().sequence_id,
             patch.outcome().outcome_tick,
-            patch.causal_digest()?,
+            causal_digest,
         )
     }
 
@@ -4559,106 +4591,412 @@ impl GpuClosedLoopBackend {
         }
         let mut ordered_gpu_records = vec![None; prepared.len()];
         let mut plasticity_timestamp_ticks = 0_u64;
-        for (chunk_index, indices) in grouped_indices {
-            let submitted_entry = indices
-                .first()
-                .copied()
-                .ok_or(ScaffoldContractError::LearningEvidenceMismatch)?;
-            let gpu_entries = indices
-                .iter()
-                .map(|index| {
-                    let entry = &prepared[*index];
-                    GpuFastPlasticityBatchEntry {
-                        developmental_plasticity: &entry.developmental_plasticity,
-                        slot: &entry.brain_slot,
-                        pending: &entry.pending_record,
-                        outcome: entry.outcome,
-                        active_weight_generation: entry.active_weight_generation,
-                        replay_generation: entry.replay_journal_generation,
-                        transaction_generation: entry.transaction_generation,
+        if grouped_indices.len() == 1 {
+            for (chunk_index, indices) in grouped_indices {
+                let submitted_entry = indices
+                    .first()
+                    .copied()
+                    .ok_or(ScaffoldContractError::LearningEvidenceMismatch)?;
+                let gpu_entries = indices
+                    .iter()
+                    .map(|index| {
+                        let entry = &prepared[*index];
+                        GpuFastPlasticityBatchEntry {
+                            developmental_plasticity: &entry.developmental_plasticity,
+                            slot: &entry.brain_slot,
+                            pending: &entry.pending_record,
+                            outcome: entry.outcome,
+                            active_weight_generation: entry.active_weight_generation,
+                            replay_generation: entry.replay_journal_generation,
+                            transaction_generation: entry.transaction_generation,
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                let (gpu_result, malformed_receipt, submission_started) = {
+                    let bucket = self
+                        .class_buckets
+                        .get_mut(&class_id)
+                        .and_then(|pool| pool.chunks.get_mut(chunk_index))
+                        .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
+                    let mut submission_started = false;
+                    let result = bucket.pipelines.apply_fast_plasticity(
+                        &self.device,
+                        &self.queue,
+                        &bucket.buffers,
+                        &gpu_entries,
+                        GpuTimestampQueryResources::new(
+                            &self.plasticity_timestamp_resources.query_set,
+                            &self.plasticity_timestamp_resources.resolve_buffer,
+                            &self.plasticity_timestamp_resources.readback_buffer,
+                        ),
+                        &mut submission_started,
+                    );
+                    let malformed_receipt = bucket.pipelines.take_fast_plasticity_malformed_receipt();
+                    (result, malformed_receipt, submission_started)
+                };
+                #[cfg(feature = "hot-weight-workbench")]
+                if submission_started {
+                    if let Some(state) = self.workbench.as_mut() {
+                        state.telemetry.learning_queue_submits += 1;
                     }
-                })
-                .collect::<Vec<_>>();
-            let (gpu_result, malformed_receipt, submission_started) = {
-                let bucket = self
-                    .class_buckets
-                    .get_mut(&class_id)
-                    .and_then(|pool| pool.chunks.get_mut(chunk_index))
-                    .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
-                let mut submission_started = false;
-                let result = bucket.pipelines.apply_fast_plasticity(
-                    &self.device,
-                    &self.queue,
-                    &bucket.buffers,
-                    &gpu_entries,
-                    GpuTimestampQueryResources::new(
-                        &self.plasticity_timestamp_resources.query_set,
-                        &self.plasticity_timestamp_resources.resolve_buffer,
-                        &self.plasticity_timestamp_resources.readback_buffer,
-                    ),
-                    &mut submission_started,
-                );
-                let malformed_receipt = bucket.pipelines.take_fast_plasticity_malformed_receipt();
-                (result, malformed_receipt, submission_started)
-            };
-            #[cfg(feature = "hot-weight-workbench")]
-            if submission_started {
-                if let Some(state) = self.workbench.as_mut() {
-                    state.telemetry.learning_queue_submits += 1;
                 }
-            }
-            let gpu_timed_result = match gpu_result {
-                Ok(result) => result,
-                Err(
-                    error @ (GpuClosedLoopError::MalformedUpload
-                    | GpuClosedLoopError::StaleOrForeignHandle),
-                ) => {
-                    let class = match error {
-                        GpuClosedLoopError::MalformedUpload => {
-                            GpuRuntimeApplyFastPlasticityFailureClass::MalformedUpload
+                let gpu_timed_result = match gpu_result {
+                    Ok(result) => result,
+                    Err(
+                        error @ (GpuClosedLoopError::MalformedUpload
+                        | GpuClosedLoopError::StaleOrForeignHandle),
+                    ) => {
+                        let class = match error {
+                            GpuClosedLoopError::MalformedUpload => {
+                                GpuRuntimeApplyFastPlasticityFailureClass::MalformedUpload
+                            }
+                            GpuClosedLoopError::StaleOrForeignHandle => {
+                                GpuRuntimeApplyFastPlasticityFailureClass::StaleOrForeignHandle
+                            }
+                            _ => unreachable!("matched bounded fast-plasticity failure class"),
+                        };
+                        self.last_apply_fast_plasticity_failure =
+                            Some(GpuRuntimeApplyFastPlasticityFailureReceipt {
+                                class,
+                                class_id,
+                                chunk_index,
+                                submitted_entry,
+                                malformed_field: malformed_receipt.map(|receipt| receipt.field),
+                                expected: malformed_receipt.map(|receipt| receipt.expected),
+                                actual: malformed_receipt.map(|receipt| receipt.actual),
+                            });
+                        let rejected_single_row = indices.len() == 1
+                            && malformed_receipt.is_some_and(|receipt| {
+                                receipt.field
+                                    == GpuRuntimeApplyFastPlasticityMalformedField::CommitGuardRejected
+                            });
+                        if *published || (submission_started && !rejected_single_row) {
+                            self.mark_device_lost();
+                            return Err(ScaffoldContractError::NeuralBackendUnavailable);
                         }
-                        GpuClosedLoopError::StaleOrForeignHandle => {
-                            GpuRuntimeApplyFastPlasticityFailureClass::StaleOrForeignHandle
-                        }
-                        _ => unreachable!("matched bounded fast-plasticity failure class"),
-                    };
-                    self.last_apply_fast_plasticity_failure =
-                        Some(GpuRuntimeApplyFastPlasticityFailureReceipt {
-                            class,
-                            class_id,
-                            chunk_index,
-                            submitted_entry,
-                            malformed_field: malformed_receipt.map(|receipt| receipt.field),
-                            expected: malformed_receipt.map(|receipt| receipt.expected),
-                            actual: malformed_receipt.map(|receipt| receipt.actual),
-                        });
-                    // Another row or an earlier arena may already have published its
-                    // weight bank. Host metadata cannot safely retry the whole batch.
-                    let rejected_single_row = indices.len() == 1
-                        && malformed_receipt.is_some_and(|receipt| {
-                            receipt.field == GpuRuntimeApplyFastPlasticityMalformedField::CommitGuardRejected
-                        });
-                    if *published || (submission_started && !rejected_single_row) {
+                        return Err(ScaffoldContractError::LearningEvidenceMismatch);
+                    }
+                    Err(_) => {
                         self.mark_device_lost();
                         return Err(ScaffoldContractError::NeuralBackendUnavailable);
                     }
-                    return Err(ScaffoldContractError::LearningEvidenceMismatch);
-                }
-                Err(_) => {
+                };
+                *published = true;
+                if gpu_timed_result.records.len() != indices.len() {
                     self.mark_device_lost();
                     return Err(ScaffoldContractError::NeuralBackendUnavailable);
                 }
-            };
-            *published = true;
-            if gpu_timed_result.records.len() != indices.len() {
+                plasticity_timestamp_ticks = plasticity_timestamp_ticks
+                    .checked_add(gpu_timed_result.timestamp_delta_ticks)
+                    .ok_or(ScaffoldContractError::GpuTimestampQueryUnavailable)?;
+                for (index, record) in indices.into_iter().zip(gpu_timed_result.records) {
+                    ordered_gpu_records[index] = Some(record);
+                }
+            }
+        } else {
+            // Batch all chunks for this class into a single command buffer,
+            // one queue submit, and one device poll wait.
+            let mut chunk_plans = Vec::with_capacity(grouped_indices.len());
+            for (chunk_index, indices) in grouped_indices {
+                let submitted_entry = indices
+                    .first()
+                    .copied()
+                    .ok_or(ScaffoldContractError::LearningEvidenceMismatch)?;
+                let gpu_entries = indices
+                    .iter()
+                    .map(|index| {
+                        let entry = &prepared[*index];
+                        GpuFastPlasticityBatchEntry {
+                            developmental_plasticity: &entry.developmental_plasticity,
+                            slot: &entry.brain_slot,
+                            pending: &entry.pending_record,
+                            outcome: entry.outcome,
+                            active_weight_generation: entry.active_weight_generation,
+                            replay_generation: entry.replay_journal_generation,
+                            transaction_generation: entry.transaction_generation,
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                let (plan_result, malformed_receipt) = {
+                    let bucket = self
+                        .class_buckets
+                        .get_mut(&class_id)
+                        .and_then(|pool| pool.chunks.get_mut(chunk_index))
+                        .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
+                    let res = bucket
+                        .pipelines
+                        .prepare_fast_plasticity_chunk(&bucket.buffers, &gpu_entries);
+                    let receipt = bucket.pipelines.take_fast_plasticity_malformed_receipt();
+                    (res, receipt)
+                };
+                let chunk_prepared = match plan_result {
+                    Ok(chunk_prepared) => chunk_prepared,
+                    Err(
+                        error @ (GpuClosedLoopError::MalformedUpload
+                        | GpuClosedLoopError::StaleOrForeignHandle),
+                    ) => {
+                        let class = match error {
+                            GpuClosedLoopError::MalformedUpload => {
+                                GpuRuntimeApplyFastPlasticityFailureClass::MalformedUpload
+                            }
+                            GpuClosedLoopError::StaleOrForeignHandle => {
+                                GpuRuntimeApplyFastPlasticityFailureClass::StaleOrForeignHandle
+                            }
+                            _ => unreachable!("matched bounded fast-plasticity failure class"),
+                        };
+                        self.last_apply_fast_plasticity_failure =
+                            Some(GpuRuntimeApplyFastPlasticityFailureReceipt {
+                                class,
+                                class_id,
+                                chunk_index,
+                                submitted_entry,
+                                malformed_field: malformed_receipt.map(|receipt| receipt.field),
+                                expected: malformed_receipt.map(|receipt| receipt.expected),
+                                actual: malformed_receipt.map(|receipt| receipt.actual),
+                            });
+                        return Err(ScaffoldContractError::LearningEvidenceMismatch);
+                    }
+                    Err(_) => {
+                        self.mark_device_lost();
+                        return Err(ScaffoldContractError::NeuralBackendUnavailable);
+                    }
+                };
+                chunk_plans.push((chunk_index, indices, submitted_entry, gpu_entries, chunk_prepared));
+            }
+            let mut encoder =
+                self.device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("closed-loop-fast-plasticity-multichunk-batch"),
+                    });
+            {
+                let _timestamp_start = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("closed-loop-fast-plasticity-timestamp-start"),
+                    timestamp_writes: Some(wgpu::ComputePassTimestampWrites {
+                        query_set: &self.plasticity_timestamp_resources.query_set,
+                        beginning_of_pass_write_index: Some(0),
+                        end_of_pass_write_index: None,
+                    }),
+                });
+            }
+            for (chunk_index, _, submitted_entry, gpu_entries, chunk_prepared) in &chunk_plans {
+                let bucket = self
+                    .class_buckets
+                    .get(&class_id)
+                    .and_then(|pool| pool.chunks.get(*chunk_index))
+                    .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
+                if let Err(error) = bucket.pipelines.encode_fast_plasticity_chunk(
+                    &self.device,
+                    &self.queue,
+                    &mut encoder,
+                    &bucket.buffers,
+                    gpu_entries,
+                    chunk_prepared,
+                ) {
+                    if matches!(
+                        error,
+                        GpuClosedLoopError::MalformedUpload
+                            | GpuClosedLoopError::StaleOrForeignHandle
+                    ) {
+                        self.last_apply_fast_plasticity_failure =
+                            Some(GpuRuntimeApplyFastPlasticityFailureReceipt {
+                                class: if matches!(error, GpuClosedLoopError::MalformedUpload) {
+                                    GpuRuntimeApplyFastPlasticityFailureClass::MalformedUpload
+                                } else {
+                                    GpuRuntimeApplyFastPlasticityFailureClass::StaleOrForeignHandle
+                                },
+                                class_id,
+                                chunk_index: *chunk_index,
+                                submitted_entry: *submitted_entry,
+                                malformed_field: None,
+                                expected: None,
+                                actual: None,
+                            });
+                        return Err(ScaffoldContractError::LearningEvidenceMismatch);
+                    }
+                    self.mark_device_lost();
+                    return Err(ScaffoldContractError::NeuralBackendUnavailable);
+                }
+            }
+            {
+                let _timestamp_end = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("closed-loop-fast-plasticity-timestamp-end"),
+                    timestamp_writes: Some(wgpu::ComputePassTimestampWrites {
+                        query_set: &self.plasticity_timestamp_resources.query_set,
+                        beginning_of_pass_write_index: None,
+                        end_of_pass_write_index: Some(1),
+                    }),
+                });
+            }
+            encoder.resolve_query_set(
+                &self.plasticity_timestamp_resources.query_set,
+                0..2,
+                &self.plasticity_timestamp_resources.resolve_buffer,
+                0,
+            );
+            encoder.copy_buffer_to_buffer(
+                &self.plasticity_timestamp_resources.resolve_buffer,
+                0,
+                &self.plasticity_timestamp_resources.readback_buffer,
+                0,
+                16,
+            );
+            let command_buffer = encoder.finish();
+            let mut chunk_receivers = Vec::with_capacity(chunk_plans.len());
+            for (chunk_index, _, _, _, chunk_prepared) in &chunk_plans {
+                let bucket = self
+                    .class_buckets
+                    .get(&class_id)
+                    .and_then(|pool| pool.chunks.get(*chunk_index))
+                    .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
+                let (sender, receiver) = std::sync::mpsc::channel();
+                command_buffer.map_buffer_on_submit(
+                    bucket.buffers.compact_readback(),
+                    wgpu::MapMode::Read,
+                    0..chunk_prepared.readback_bytes as u64,
+                    move |result| {
+                        let _ = sender.send(result);
+                    },
+                );
+                chunk_receivers.push(receiver);
+            }
+            let (ts_sender, ts_receiver) = std::sync::mpsc::channel();
+            command_buffer.map_buffer_on_submit(
+                &self.plasticity_timestamp_resources.readback_buffer,
+                wgpu::MapMode::Read,
+                0..16,
+                move |result| {
+                    let _ = ts_sender.send(result);
+                },
+            );
+            let submission = self.queue.submit(Some(command_buffer));
+            #[cfg(feature = "hot-weight-workbench")]
+            if let Some(state) = self.workbench.as_mut() {
+                state.telemetry.learning_queue_submits += 1;
+            }
+            let poll_ok = self
+                .device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: Some(submission),
+                    timeout: None,
+                })
+                .is_ok();
+            let maps_ok = chunk_receivers
+                .into_iter()
+                .all(|receiver| receiver.recv().ok().and_then(Result::ok).is_some());
+            let ts_ok = ts_receiver.recv().ok().and_then(Result::ok).is_some();
+            if !poll_ok || !maps_ok || !ts_ok || self.device_lost.load(Ordering::Acquire) {
+                for (chunk_index, _, _, _, _) in &chunk_plans {
+                    if let Some(bucket) = self
+                        .class_buckets
+                        .get(&class_id)
+                        .and_then(|pool| pool.chunks.get(*chunk_index))
+                    {
+                        bucket.buffers.compact_readback().unmap();
+                    }
+                }
+                self.plasticity_timestamp_resources.readback_buffer.unmap();
                 self.mark_device_lost();
                 return Err(ScaffoldContractError::NeuralBackendUnavailable);
             }
+            let timestamp_delta = {
+                let mapped = self
+                    .plasticity_timestamp_resources
+                    .readback_buffer
+                    .slice(..16)
+                    .get_mapped_range();
+                let begin = mapped[0..8].try_into().ok().map(u64::from_le_bytes);
+                let end = mapped[8..16].try_into().ok().map(u64::from_le_bytes);
+                drop(mapped);
+                self.plasticity_timestamp_resources.readback_buffer.unmap();
+                begin
+                    .zip(end)
+                    .and_then(|(b, e)| e.checked_sub(b))
+                    .filter(|ticks| *ticks != 0)
+            };
+            let Some(timestamp_delta_ticks) = timestamp_delta else {
+                for (chunk_index, _, _, _, _) in &chunk_plans {
+                    if let Some(bucket) = self
+                        .class_buckets
+                        .get(&class_id)
+                        .and_then(|pool| pool.chunks.get(*chunk_index))
+                    {
+                        bucket.buffers.compact_readback().unmap();
+                    }
+                }
+                self.mark_device_lost();
+                return Err(ScaffoldContractError::NeuralBackendUnavailable);
+            };
             plasticity_timestamp_ticks = plasticity_timestamp_ticks
-                .checked_add(gpu_timed_result.timestamp_delta_ticks)
+                .checked_add(timestamp_delta_ticks)
                 .ok_or(ScaffoldContractError::GpuTimestampQueryUnavailable)?;
-            for (index, record) in indices.into_iter().zip(gpu_timed_result.records) {
-                ordered_gpu_records[index] = Some(record);
+            *published = true;
+            for (plan_pos, (chunk_index, indices, submitted_entry, gpu_entries, chunk_prepared)) in
+                chunk_plans.iter().enumerate()
+            {
+                let (decode_result, malformed_receipt) = {
+                    let bucket = self
+                        .class_buckets
+                        .get_mut(&class_id)
+                        .and_then(|pool| pool.chunks.get_mut(*chunk_index))
+                        .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
+                    let res = bucket.pipelines.decode_mapped_fast_plasticity_chunk(
+                        &bucket.buffers,
+                        gpu_entries,
+                        chunk_prepared.readback_bytes,
+                    );
+                    let receipt = bucket.pipelines.take_fast_plasticity_malformed_receipt();
+                    (res, receipt)
+                };
+                match decode_result {
+                    Ok(records) if records.len() == indices.len() => {
+                        for (&index, record) in indices.iter().zip(records) {
+                            ordered_gpu_records[index] = Some(record);
+                        }
+                    }
+                    Err(
+                        error @ (GpuClosedLoopError::MalformedUpload
+                        | GpuClosedLoopError::StaleOrForeignHandle),
+                    ) => {
+                        for (rem_chunk, _, _, _, _) in &chunk_plans[plan_pos + 1..] {
+                            if let Some(bucket) = self
+                                .class_buckets
+                                .get(&class_id)
+                                .and_then(|pool| pool.chunks.get(*rem_chunk))
+                            {
+                                bucket.buffers.compact_readback().unmap();
+                            }
+                        }
+                        self.last_apply_fast_plasticity_failure =
+                            Some(GpuRuntimeApplyFastPlasticityFailureReceipt {
+                                class: if matches!(error, GpuClosedLoopError::MalformedUpload) {
+                                    GpuRuntimeApplyFastPlasticityFailureClass::MalformedUpload
+                                } else {
+                                    GpuRuntimeApplyFastPlasticityFailureClass::StaleOrForeignHandle
+                                },
+                                class_id,
+                                chunk_index: *chunk_index,
+                                submitted_entry: *submitted_entry,
+                                malformed_field: malformed_receipt.map(|receipt| receipt.field),
+                                expected: malformed_receipt.map(|receipt| receipt.expected),
+                                actual: malformed_receipt.map(|receipt| receipt.actual),
+                            });
+                        self.mark_device_lost();
+                        return Err(ScaffoldContractError::NeuralBackendUnavailable);
+                    }
+                    _ => {
+                        for (rem_chunk, _, _, _, _) in &chunk_plans[plan_pos + 1..] {
+                            if let Some(bucket) = self
+                                .class_buckets
+                                .get(&class_id)
+                                .and_then(|pool| pool.chunks.get(*rem_chunk))
+                            {
+                                bucket.buffers.compact_readback().unmap();
+                            }
+                        }
+                        self.mark_device_lost();
+                        return Err(ScaffoldContractError::NeuralBackendUnavailable);
+                    }
+                }
             }
         }
         let gpu_records = ordered_gpu_records
@@ -5472,6 +5810,10 @@ impl GpuClosedLoopBackend {
         let popped = bucket.free_slots.pop();
         debug_assert_eq!(popped, Some(slot));
         bucket.generations[slot as usize] = generation;
+        let cached_factorized_motor_channels = phenotype
+            .candidate_decoder()
+            .factorized_motor_channels(&phenotype)
+            .ok();
         bucket.slots[slot as usize] = Some(ResidentBrainSlot {
             developmental_plasticity: Default::default(),
             ownership: GpuBrainSlotOwnership {
@@ -5480,6 +5822,7 @@ impl GpuClosedLoopBackend {
                 sensor_profile: phenotype.sensor_profile(),
             },
             phenotype: phenotype.clone(),
+            cached_factorized_motor_channels,
             #[cfg(feature = "training-rollout")]
             training_phenotype: None,
             brain_slot: upload.brain_slot().clone(),
@@ -6290,6 +6633,11 @@ impl CuratedResidencyTransactionPort for GpuCuratedResidencyBackendPort<'_> {
             organism_id: entry.organism_id,
             phenotype_hash: entry.exact_phenotype_hash,
         };
+        let cached_factorized_motor_channels = entry
+            .phenotype
+            .candidate_decoder()
+            .factorized_motor_channels(&entry.phenotype)
+            .ok();
         let resident = ResidentBrainSlot {
             developmental_plasticity: Default::default(),
             ownership: GpuBrainSlotOwnership {
@@ -6298,6 +6646,7 @@ impl CuratedResidencyTransactionPort for GpuCuratedResidencyBackendPort<'_> {
                 sensor_profile: entry.phenotype.sensor_profile(),
             },
             phenotype: entry.phenotype.clone(),
+            cached_factorized_motor_channels,
             #[cfg(feature = "training-rollout")]
             training_phenotype: None,
             brain_slot: upload.brain_slot().clone(),

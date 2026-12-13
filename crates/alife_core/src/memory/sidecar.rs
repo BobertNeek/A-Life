@@ -238,6 +238,14 @@ pub struct PreparedMemoryCompaction {
     receipt: MemoryCompactionReceipt,
 }
 
+#[derive(Debug)]
+pub struct MemorySidecarObservationUndo {
+    bank_undo: super::MemoryBankObservationUndo,
+    previous_runtime_checks_deferred: bool,
+    previous_compaction: MemoryCompactionCheckpoint,
+    previous_staged_bank: Option<MemoryBank>,
+}
+
 #[derive(Debug, Clone)]
 pub struct MemorySidecarState {
     runtime_checks_deferred: bool,
@@ -679,6 +687,63 @@ impl MemorySidecarState {
         patch: &ExperiencePatch,
     ) -> Result<MemoryUpdateReceipt, ScaffoldContractError> {
         self.observe_sealed_patch_impl(patch, true, false)
+    }
+
+    /// Observes a sealed patch and returns a lightweight exact undo token so
+    /// callers can roll back a staged tick without cloning the entire memory bank.
+    pub fn observe_sealed_patch_with_undo(
+        &mut self,
+        patch: &ExperiencePatch,
+        runtime: bool,
+    ) -> Result<(MemoryUpdateReceipt, MemorySidecarObservationUndo), ScaffoldContractError> {
+        if matches!(
+            self.compaction.phase,
+            MemoryCompactionPhase::Pending { .. } | MemoryCompactionPhase::Staged { .. }
+        ) {
+            return Err(ScaffoldContractError::MemoryCompactionConflict);
+        }
+        if patch.pre_action().organism_id != self.organism_id {
+            return Err(ScaffoldContractError::InvalidMemoryQuery);
+        }
+        if patch.header().sensor_profile.identity() != self.profile {
+            return Err(ScaffoldContractError::SensorProfileMismatch);
+        }
+        let previous_runtime_checks_deferred = self.runtime_checks_deferred;
+        let previous_compaction = self.compaction;
+        let (receipt, bank_undo) = self.bank.observe_sealed_patch_with_undo(patch, runtime)?;
+        let previous_staged_bank = self.staged_bank.take();
+        self.canonical_checkpoint.take();
+        self.runtime_checks_deferred = runtime;
+        self.compaction.active_generation = receipt.output_generation;
+        self.compaction.active_digest = receipt.after_digest;
+        self.compaction.phase = MemoryCompactionPhase::Idle;
+        if let Err(error) = self.compaction.validate_contract() {
+            let undo = MemorySidecarObservationUndo {
+                bank_undo,
+                previous_runtime_checks_deferred,
+                previous_compaction,
+                previous_staged_bank,
+            };
+            self.restore_observation_undo(undo);
+            return Err(error);
+        }
+        Ok((
+            receipt,
+            MemorySidecarObservationUndo {
+                bank_undo,
+                previous_runtime_checks_deferred,
+                previous_compaction,
+                previous_staged_bank,
+            },
+        ))
+    }
+
+    pub fn restore_observation_undo(&mut self, undo: MemorySidecarObservationUndo) {
+        self.bank.restore_observation_undo(undo.bank_undo);
+        self.canonical_checkpoint.take();
+        self.runtime_checks_deferred = undo.previous_runtime_checks_deferred;
+        self.compaction = undo.previous_compaction;
+        self.staged_bank = undo.previous_staged_bank;
     }
 
     fn observe_sealed_patch_impl(

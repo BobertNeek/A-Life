@@ -653,8 +653,11 @@ impl LanguageGroundingLedger {
                     self.utterance_receipts_v2.remove(0);
                 }
                 self.observe_grounding_v2(receipt)?;
+                self.validate_contract()?;
+                return Ok(());
             }
         }
+        #[cfg(debug_assertions)]
         self.validate_contract()?;
         Ok(())
     }

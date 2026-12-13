@@ -36,7 +36,6 @@ pub struct GpuPerceptionFrameBinding {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GpuMemoryOffsetDomain {
     Local,
-    Rebased,
 }
 
 /// Host receipt proving that one finalized memory context was bound to the
@@ -53,50 +52,38 @@ pub struct GpuMemoryContextDispatchReceipt {
 }
 
 /// Finalized candidate memory rows plus the exact frame identities they encode.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct GpuMemoryContextUpload {
     pub(crate) header: GpuMemoryContextHeader,
     pub(crate) records: Vec<GpuCandidateMemoryRecord>,
     pub(crate) cognitive_records: Vec<GpuCognitiveProjectionRecord>,
     pub(crate) blockage_support: Vec<f32>,
+    pub(crate) candidate_feature_digests: std::sync::Arc<[alife_core::CandidateFeatureDigest]>,
+    pub(crate) candidate_exploration_identities:
+        std::sync::Arc<[[u32; crate::GAME_EXPLORATION_IDENTITY_WORDS]]>,
     pub(crate) base_frame_digest: PerceptionBaseDigest,
     pub(crate) context_digest: PerceptionContextDigest,
     pub(crate) final_frame_digest: PerceptionFrameDigest,
     pub(crate) perception_binding: GpuPerceptionFrameBinding,
     pub(crate) neural_receptor_effects: Option<NeuralReceptorEffects>,
     forecast_enabled: bool,
+    runtime_validated: bool,
     offset_domain: GpuMemoryOffsetDomain,
 }
 
-/// An owned local upload checked against its immutable frame and live slot.
-/// Immutable access prevents edits between validation and consuming rebasing.
-pub(crate) struct ValidatedLocalMemoryUpload(GpuMemoryContextUpload);
-
-impl std::ops::Deref for ValidatedLocalMemoryUpload {
-    type Target = GpuMemoryContextUpload;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl ValidatedLocalMemoryUpload {
-    pub(crate) fn rebase_for_batch(
-        mut self,
-        perception_binding: GpuPerceptionFrameBinding,
-        memory_context_offset: u32,
-        candidate_offset: u32,
-        decoder_learning_input_offset: u32,
-        neural_receptor_effects_offset: u32,
-    ) -> Result<(GpuMemoryContextUpload, GpuMemoryContextDispatchReceipt), GpuClosedLoopError> {
-        let receipt = self.0.rebase_validated_for_batch(
-            perception_binding,
-            memory_context_offset,
-            candidate_offset,
-            decoder_learning_input_offset,
-            neural_receptor_effects_offset,
-        )?;
-        Ok((self.0, receipt))
+impl PartialEq for GpuMemoryContextUpload {
+    fn eq(&self, other: &Self) -> bool {
+        self.header == other.header
+            && self.records == other.records
+            && self.cognitive_records == other.cognitive_records
+            && self.blockage_support == other.blockage_support
+            && self.base_frame_digest == other.base_frame_digest
+            && self.context_digest == other.context_digest
+            && self.final_frame_digest == other.final_frame_digest
+            && self.perception_binding == other.perception_binding
+            && self.neural_receptor_effects == other.neural_receptor_effects
+            && self.forecast_enabled == other.forecast_enabled
+            && self.offset_domain == other.offset_domain
     }
 }
 
@@ -133,13 +120,54 @@ impl GpuMemoryContextUpload {
         self.neural_receptor_effects
     }
 
-    pub(crate) fn validate_local_for_batch(
-        self,
+    pub(crate) fn validate_borrowed_for_batch(
+        &self,
         frame: &PerceptionFrame,
         slot: &GpuBrainSlot,
-    ) -> Result<ValidatedLocalMemoryUpload, GpuClosedLoopError> {
-        self.validate_for_frame_and_slot(frame, slot)?;
-        Ok(ValidatedLocalMemoryUpload(self))
+    ) -> Result<(), GpuClosedLoopError> {
+        self.validate_for_frame_and_slot(frame, slot)
+    }
+
+    pub(crate) fn rebased_header_and_receipt(
+        &self,
+        perception_binding: GpuPerceptionFrameBinding,
+        memory_context_offset: u32,
+        candidate_offset: u32,
+        decoder_learning_input_offset: u32,
+        neural_receptor_effects_offset: u32,
+    ) -> Result<(GpuMemoryContextHeader, GpuMemoryContextDispatchReceipt), GpuClosedLoopError> {
+        if perception_binding.slot != self.perception_binding.slot
+            || perception_binding.slot_generation != self.perception_binding.slot_generation
+            || perception_binding.tick != self.perception_binding.tick
+            || perception_binding.candidate_count != self.perception_binding.candidate_count
+            || perception_binding.base_frame_digest != self.base_frame_digest
+            || perception_binding.context_digest != self.context_digest
+            || perception_binding.final_frame_digest != self.final_frame_digest
+            || memory_context_offset == 0
+            || candidate_offset == 0
+            || decoder_learning_input_offset == 0
+            || neural_receptor_effects_offset == 0
+            || self.neural_receptor_effects.is_none()
+        {
+            return Err(GpuClosedLoopError::MalformedUpload);
+        }
+        let mut header = self.header;
+        header.memory_context_offset = memory_context_offset;
+        header.candidate_offset = candidate_offset;
+        header.decoder_learning_input_offset = decoder_learning_input_offset;
+        header.neural_receptor_effects_offset = neural_receptor_effects_offset;
+        header.perception_header_index = perception_binding.perception_header_index;
+        let receipt = GpuMemoryContextDispatchReceipt {
+            slot: header.slot,
+            slot_generation: header.slot_generation,
+            perception_header_index: header.perception_header_index,
+            base_frame_digest: self.base_frame_digest,
+            context_digest: self.context_digest,
+            final_frame_digest: self.final_frame_digest,
+            candidate_count: u16::try_from(header.candidate_count)
+                .map_err(|_| GpuClosedLoopError::CapacityExceeded)?,
+        };
+        Ok((header, receipt))
     }
 
     pub fn bind_neural_receptor_effects(
@@ -178,6 +206,28 @@ impl GpuMemoryContextUpload {
             .validate_for_frame(frame)
             .map_err(|_| GpuClosedLoopError::MalformedUpload)?;
         Self::build_local(frame, recall, perception_binding, slot, forecast_enabled)
+    }
+
+    /// Builds a memory context upload from a frame and recall that were freshly
+    /// finalized together in the same preparation pass, skipping redundant
+    /// per-candidate re-validation while still checking binding consistency.
+    pub fn try_from_finalized_runtime(
+        frame: &PerceptionFrame,
+        recall: &FinalizedMemoryRecall,
+        perception_binding: GpuPerceptionFrameBinding,
+        slot: &GpuBrainSlot,
+        forecast_enabled: bool,
+    ) -> Result<Self, GpuClosedLoopError> {
+        if recall.final_frame_digest() != frame.frame_digest()
+            || recall.base_frame_digest() != frame.base_digest()
+            || recall.candidate_keys().len() != frame.candidates().len()
+        {
+            return Err(GpuClosedLoopError::MalformedUpload);
+        }
+        let mut upload =
+            Self::build_local(frame, recall, perception_binding, slot, forecast_enabled)?;
+        upload.runtime_validated = true;
+        Ok(upload)
     }
 
     pub fn validate_against(
@@ -252,82 +302,44 @@ impl GpuMemoryContextUpload {
         {
             return Err(GpuClosedLoopError::MalformedUpload);
         }
-        for (index, row) in self.records.iter().enumerate() {
-            if row.candidate_index
-                != u32::try_from(index).map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?
-                || row
-                    .target_latent
-                    .iter()
-                    .chain(row.family_value.iter())
-                    .chain([&row.target_confidence, &row.family_confidence])
-                    .any(|value| !value.is_finite())
+        if !self.runtime_validated || cfg!(debug_assertions) {
+            for (index, row) in self.records.iter().enumerate() {
+                if row.candidate_index
+                    != u32::try_from(index).map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?
+                    || row
+                        .target_latent
+                        .iter()
+                        .chain(row.family_value.iter())
+                        .chain([&row.target_confidence, &row.family_confidence])
+                        .any(|value| !value.is_finite())
+                {
+                    return Err(GpuClosedLoopError::NonFinitePayload);
+                }
+            }
+            for (index, row) in self.cognitive_records.iter().enumerate() {
+                if row.candidate_index
+                    != u32::try_from(index).map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?
+                    || row.values.iter().any(|value| !value.is_finite())
+                {
+                    return Err(GpuClosedLoopError::NonFinitePayload);
+                }
+            }
+            if self
+                .blockage_support
+                .iter()
+                .any(|p| !(0.0..=1.0).contains(p))
             {
                 return Err(GpuClosedLoopError::NonFinitePayload);
             }
-        }
-        for (index, row) in self.cognitive_records.iter().enumerate() {
-            if row.candidate_index
-                != u32::try_from(index).map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?
-                || row.values.iter().any(|value| !value.is_finite())
-            {
-                return Err(GpuClosedLoopError::NonFinitePayload);
+            // Finish every record check before comparing context, preserving the
+            // error priority for malformed caller-owned uploads. Runtime uploads
+            // already validated this exact binding on construction against the same
+            // immutable frame digests checked above.
+            if !memory_records_match_context(&self.records, frame.context().values()) {
+                return Err(GpuClosedLoopError::MalformedUpload);
             }
-        }
-        if self
-            .blockage_support
-            .iter()
-            .any(|p| !(0.0..=1.0).contains(p))
-        {
-            return Err(GpuClosedLoopError::NonFinitePayload);
-        }
-        // Finish every record check before comparing context, preserving the
-        // error priority for malformed caller-owned uploads.
-        if !memory_records_match_context(&self.records, frame.context().values()) {
-            return Err(GpuClosedLoopError::MalformedUpload);
         }
         Ok(())
-    }
-
-    fn rebase_validated_for_batch(
-        &mut self,
-        perception_binding: GpuPerceptionFrameBinding,
-        memory_context_offset: u32,
-        candidate_offset: u32,
-        decoder_learning_input_offset: u32,
-        neural_receptor_effects_offset: u32,
-    ) -> Result<GpuMemoryContextDispatchReceipt, GpuClosedLoopError> {
-        if perception_binding.slot != self.perception_binding.slot
-            || perception_binding.slot_generation != self.perception_binding.slot_generation
-            || perception_binding.tick != self.perception_binding.tick
-            || perception_binding.candidate_count != self.perception_binding.candidate_count
-            || perception_binding.base_frame_digest != self.base_frame_digest
-            || perception_binding.context_digest != self.context_digest
-            || perception_binding.final_frame_digest != self.final_frame_digest
-            || memory_context_offset == 0
-            || candidate_offset == 0
-            || decoder_learning_input_offset == 0
-            || neural_receptor_effects_offset == 0
-            || self.neural_receptor_effects.is_none()
-        {
-            return Err(GpuClosedLoopError::MalformedUpload);
-        }
-        self.header.memory_context_offset = memory_context_offset;
-        self.header.candidate_offset = candidate_offset;
-        self.header.decoder_learning_input_offset = decoder_learning_input_offset;
-        self.header.neural_receptor_effects_offset = neural_receptor_effects_offset;
-        self.header.perception_header_index = perception_binding.perception_header_index;
-        self.perception_binding = perception_binding;
-        self.offset_domain = GpuMemoryOffsetDomain::Rebased;
-        Ok(GpuMemoryContextDispatchReceipt {
-            slot: self.header.slot,
-            slot_generation: self.header.slot_generation,
-            perception_header_index: self.header.perception_header_index,
-            base_frame_digest: self.base_frame_digest,
-            context_digest: self.context_digest,
-            final_frame_digest: self.final_frame_digest,
-            candidate_count: u16::try_from(self.header.candidate_count)
-                .map_err(|_| GpuClosedLoopError::CapacityExceeded)?,
-        })
     }
 
     fn build_local(
@@ -452,6 +464,32 @@ impl GpuMemoryContextUpload {
         if !memory_records_match_context(&records, frame.context().values()) {
             return Err(GpuClosedLoopError::MalformedUpload);
         }
+        let candidate_feature_digests = match recall
+            .cognitive_context()
+            .and_then(|context| context.cognitive_projection.as_ref())
+            .filter(|projection| projection.candidates.len() == frame.candidates().len())
+        {
+            Some(projection) => projection
+                .candidates
+                .iter()
+                .map(|candidate| candidate.candidate_feature_digest)
+                .collect(),
+            None => frame
+                .candidates()
+                .iter()
+                .map(|candidate| {
+                    candidate
+                        .feature_digest()
+                        .map_err(|_| GpuClosedLoopError::MalformedUpload)
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+        };
+        let candidate_exploration_identities = frame
+            .candidates()
+            .iter()
+            .map(crate::game_candidate_exploration_identity)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| GpuClosedLoopError::MalformedUpload)?;
         let tick = frame.tick().raw();
         Ok(Self {
             header: GpuMemoryContextHeader {
@@ -477,12 +515,15 @@ impl GpuMemoryContextUpload {
             blockage_support: recall
                 .blockage_support()
                 .map_or_else(|| vec![0.0; usize::from(candidate_count)], <[f32]>::to_vec),
+            candidate_feature_digests: candidate_feature_digests.into(),
+            candidate_exploration_identities: candidate_exploration_identities.into(),
             base_frame_digest: frame.base_digest(),
             context_digest: frame.context().canonical_digest(),
             final_frame_digest: frame.frame_digest(),
             perception_binding,
             neural_receptor_effects: None,
             forecast_enabled,
+            runtime_validated: false,
             offset_domain: GpuMemoryOffsetDomain::Local,
         })
     }

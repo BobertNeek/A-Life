@@ -630,6 +630,38 @@ impl<'a> GpuActiveBatchEntry<'a> {
     }
 }
 
+#[derive(Debug, Default)]
+struct DispatchValidationCache(std::sync::atomic::AtomicU32);
+
+impl Clone for DispatchValidationCache {
+    fn clone(&self) -> Self {
+        Self(std::sync::atomic::AtomicU32::new(0))
+    }
+}
+
+impl PartialEq for DispatchValidationCache {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for DispatchValidationCache {}
+
+impl DispatchValidationCache {
+    fn is_validated(&self, max_neurons: u32) -> bool {
+        max_neurons != 0 && self.0.load(std::sync::atomic::Ordering::Relaxed) == max_neurons
+    }
+
+    fn mark_validated(&self, max_neurons: u32) {
+        self.0
+            .store(max_neurons, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn invalidate(&self) {
+        self.0.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GpuActiveBatchUpload {
     joint_motor_modes: Vec<u32>,
@@ -652,6 +684,7 @@ pub struct GpuActiveBatchUpload {
     selector_diagnostic_family_synapse_counts: Vec<Vec<u32>>,
     memory_context_bindings: Vec<Option<GpuMemoryContextDispatchReceipt>>,
     object_input_counts: Vec<u32>,
+    validated_dispatch_max_neurons: DispatchValidationCache,
 }
 
 impl GpuActiveBatchUpload {
@@ -712,6 +745,7 @@ impl GpuActiveBatchUpload {
             self.dispatch_header_words[row * GPU_ACTIVE_DISPATCH_ROW_WORDS + 15] =
                 self.headers[row].reserved;
         }
+        self.validated_dispatch_max_neurons.invalidate();
         Ok(())
     }
     #[allow(clippy::too_many_arguments)]
@@ -740,7 +774,12 @@ impl GpuActiveBatchUpload {
             return Err(GpuClosedLoopError::CapacityExceeded);
         }
         let mut dispatch_header_words = vec![0_u32; dispatch_words];
-        let mut frame_payload_words = vec![0_u32; frame_base_words as usize];
+        let mut frame_payload_words = Vec::with_capacity(
+            (frame_base_words as usize)
+                .saturating_add(entries.len().saturating_mul(2560))
+                .min(frame_payload_capacity_words),
+        );
+        frame_payload_words.resize(frame_base_words as usize, 0);
         let mut frame_payload_row_ends = Vec::with_capacity(entries.len());
         let mut headers = Vec::with_capacity(entries.len());
         let mut learning_headers = Vec::with_capacity(entries.len());
@@ -781,13 +820,12 @@ impl GpuActiveBatchUpload {
                 .map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?;
             upload.rebase(row_base_u32, payload_base)?;
             // Keep caller-input rejection at its original boundary (before
-            // payload capacity errors). Ownership prevents edits before the
-            // checked local upload is consumed by rebasing below.
-            let memory_upload = entry
-                .memory_upload
-                .cloned()
-                .map(|memory| memory.validate_local_for_batch(entry.frame, entry.slot))
-                .transpose()?;
+            // payload capacity errors). Validate the borrowed memory upload in
+            // place instead of cloning its candidate/cognitive record buffers.
+            if let Some(memory) = entry.memory_upload {
+                memory.validate_borrowed_for_batch(entry.frame, entry.slot)?;
+            }
+            let memory_upload = entry.memory_upload;
 
             let candidate_words = upload
                 .candidates
@@ -900,11 +938,21 @@ impl GpuActiveBatchUpload {
             {
                 return Err(GpuClosedLoopError::MalformedUpload);
             }
-            for candidate in entry.frame.candidates() {
-                let digest = candidate
-                    .feature_digest()
-                    .map_err(|_| GpuClosedLoopError::MalformedUpload)?;
-                frame_payload_words.extend_from_slice(&split_u64x2(digest.0));
+            if let Some(digests) = memory_upload
+                .as_ref()
+                .map(|memory| &*memory.candidate_feature_digests)
+                .filter(|digests| digests.len() == entry.frame.candidates().len())
+            {
+                for digest in digests {
+                    frame_payload_words.extend_from_slice(&split_u64x2(digest.0));
+                }
+            } else {
+                for candidate in entry.frame.candidates() {
+                    let digest = candidate
+                        .feature_digest()
+                        .map_err(|_| GpuClosedLoopError::MalformedUpload)?;
+                    frame_payload_words.extend_from_slice(&split_u64x2(digest.0));
+                }
             }
             frame_payload_words.extend_from_slice(&upload.frame_payload_words[context_start..]);
             upload.header.microstep_count = u32::from(entry.activity.microsteps);
@@ -934,18 +982,26 @@ impl GpuActiveBatchUpload {
             frame_payload_words.extend_from_slice(pending_template.words());
             // Stable primitive/target identity is unscored metadata. It is
             // independent of candidate enumeration, observation slots and GPU packing.
-            let identities = entry
-                .frame
-                .candidates()
-                .iter()
-                .map(crate::game_candidate_exploration_identity)
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|_| GpuClosedLoopError::MalformedUpload)?;
+            let identities = if let Some(precomputed) = memory_upload
+                .as_ref()
+                .map(|memory| &*memory.candidate_exploration_identities)
+                .filter(|ids| ids.len() == entry.frame.candidates().len())
+            {
+                precomputed.to_vec()
+            } else {
+                entry
+                    .frame
+                    .candidates()
+                    .iter()
+                    .map(crate::game_candidate_exploration_identity)
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|_| GpuClosedLoopError::MalformedUpload)?
+            };
             for identity in &identities {
                 frame_payload_words.extend_from_slice(identity);
             }
             candidate_exploration_identities.push(identities);
-            let (memory_upload, memory_binding) = if let Some(memory) = memory_upload {
+            let (memory_header, memory_binding) = if let Some(memory) = memory_upload {
                 let memory_context_offset = u32::try_from(frame_payload_words.len())
                     .map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?;
                 let cognitive_projection_offset = memory_context_offset
@@ -960,7 +1016,7 @@ impl GpuActiveBatchUpload {
                             .map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?,
                     )
                     .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-                let (memory, receipt) = memory.rebase_for_batch(
+                let (header, receipt) = memory.rebased_header_and_receipt(
                     upload.frame_binding,
                     memory_context_offset,
                     upload.header.candidate_offset,
@@ -980,7 +1036,7 @@ impl GpuActiveBatchUpload {
                 )?;
                 frame_payload_words.extend_from_slice(receptor_record.words());
                 frame_payload_words.extend(memory.blockage_support.iter().map(|p| p.to_bits()));
-                (Some(memory), Some(receipt))
+                (Some(header), Some(receipt))
             } else {
                 (None, None)
             };
@@ -1020,9 +1076,9 @@ impl GpuActiveBatchUpload {
                 entry.activity.microsteps,
                 &entry.activity.enabled_route_ids,
                 upload.header.candidate_count,
-                memory_upload
+                memory_header
                     .as_ref()
-                    .map_or(0, |memory| memory.header.candidate_count),
+                    .map_or(0, |header| header.candidate_count),
             )
             .map_err(|_| GpuClosedLoopError::MalformedUpload)?;
             let scheduled_tile_visits = u32::try_from(scheduled_work.tile_visits)
@@ -1059,11 +1115,11 @@ impl GpuActiveBatchUpload {
             let learning_start = row_base + GPU_PERCEPTION_DISPATCH_ROW_WORDS;
             dispatch_header_words[learning_start..learning_start + GPU_LEARNING_HEADER_WORDS]
                 .copy_from_slice(learning_header.words());
-            if let Some(memory) = &memory_upload {
+            if let Some(header) = &memory_header {
                 let memory_start = learning_start + GPU_LEARNING_HEADER_WORDS;
                 dispatch_header_words
                     [memory_start..memory_start + crate::GPU_MEMORY_CONTEXT_HEADER_WORDS]
-                    .copy_from_slice(memory.header.words());
+                    .copy_from_slice(header.words());
             }
             let activity_start =
                 learning_start + GPU_LEARNING_HEADER_WORDS + crate::GPU_MEMORY_CONTEXT_HEADER_WORDS;
@@ -1143,6 +1199,7 @@ impl GpuActiveBatchUpload {
                     }
                 })
                 .collect(),
+            validated_dispatch_max_neurons: DispatchValidationCache::default(),
         })
     }
 
@@ -1244,6 +1301,7 @@ impl GpuActiveBatchUpload {
                 })?;
             self.selector_diagnostic_requests[row] = requested_candidate_indices.to_vec();
         }
+        self.validated_dispatch_max_neurons.invalidate();
         Ok(())
     }
     #[cfg(feature = "gpu-tests")]
@@ -1251,6 +1309,7 @@ impl GpuActiveBatchUpload {
         &mut self,
         row: usize,
     ) -> Result<(), GpuClosedLoopError> {
+        self.validated_dispatch_max_neurons.invalidate();
         let header = self
             .activity_headers
             .get_mut(row)
@@ -1286,6 +1345,7 @@ impl GpuActiveBatchUpload {
     }
     #[cfg(any(test, feature = "gpu-tests"))]
     pub fn zero_frame_payload_for_hardware_diagnostic(&mut self) {
+        self.validated_dispatch_max_neurons.invalidate();
         self.frame_payload_words.fill(0);
     }
 }
@@ -2357,7 +2417,627 @@ impl GpuClosedLoopPipelines {
     ) -> Option<GpuFastPlasticityMalformedReceipt> {
         self.last_fast_plasticity_malformed.take()
     }
+}
 
+pub(crate) struct PreparedFastPlasticityChunk {
+    rows: u32,
+    dispatch_words: Vec<u32>,
+    frame_words: Vec<u32>,
+    synapse_groups: u32,
+    replay_groups: u32,
+    pub(crate) readback_bytes: usize,
+    #[cfg(feature = "gpu-tests")]
+    faults: Option<FastPlasticityFaultsForTest>,
+}
+
+impl GpuClosedLoopPipelines {
+    pub(crate) fn prepare_fast_plasticity_chunk(
+        &mut self,
+        buffers: &GpuFixedClassArenaBuffers,
+        entries: &[GpuFastPlasticityBatchEntry<'_>],
+    ) -> Result<PreparedFastPlasticityChunk, GpuClosedLoopError> {
+        #[cfg(feature = "gpu-tests")]
+        let faults = self.fast_plasticity_faults_for_test.take();
+        self.last_fast_plasticity_malformed = None;
+        self.authority.ensure_healthy()?;
+        if self.authority.pending.is_some()
+            || entries.is_empty()
+            || buffers.ownership_token() != self.bucket_ownership_token
+            || buffers.buffer_set_token() != self.buffer_set_token
+        {
+            return Err(GpuClosedLoopError::StaleOrForeignHandle);
+        }
+        let rows =
+            u32::try_from(entries.len()).map_err(|_| GpuClosedLoopError::CapacityExceeded)?;
+        if rows == 0 || rows > self.max_compute_workgroups_per_dimension {
+            return Err(GpuClosedLoopError::CapacityExceeded);
+        }
+        let mut seen = BTreeSet::new();
+        let mut dispatch_words = vec![0_u32; entries.len() * GPU_ACTIVE_DISPATCH_ROW_WORDS];
+        let mut frame_words = Vec::with_capacity(entries.len() * GPU_OUTCOME_CREDIT_WORDS);
+        let mut max_synapse_count = 0_u32;
+        let mut max_replay_span_count = 0_u32;
+        macro_rules! malformed {
+            ($receipt:expr) => {{
+                self.last_fast_plasticity_malformed = Some($receipt);
+                return Err(GpuClosedLoopError::MalformedUpload);
+            }};
+        }
+        for (row, entry) in entries.iter().enumerate() {
+            let record = entry.slot.record();
+            let pending = entry.pending;
+            let outcome = entry.outcome;
+            let scalar = GpuFastPlasticityMalformedReceipt::scalar;
+            let words = GpuFastPlasticityMalformedReceipt::words;
+            if entry.slot.brain_slot_index() != record.slot {
+                malformed!(scalar(
+                    GpuFastPlasticityMalformedField::BrainSlotIndex,
+                    u64::from(record.slot),
+                    u64::from(entry.slot.brain_slot_index()),
+                ));
+            }
+            if !seen.insert((record.slot, record.slot_generation)) {
+                malformed!(GpuFastPlasticityMalformedReceipt {
+                    field: GpuFastPlasticityMalformedField::DuplicateSlotGeneration,
+                    expected: [0; 4],
+                    actual: [
+                        u64::from(record.slot) | (u64::from(record.slot_generation) << 32),
+                        0,
+                        0,
+                        0,
+                    ],
+                });
+            }
+            for (field, expected, actual) in [
+                (
+                    GpuFastPlasticityMalformedField::PendingSlot,
+                    record.slot,
+                    pending.slot,
+                ),
+                (
+                    GpuFastPlasticityMalformedField::PendingSlotGeneration,
+                    record.slot_generation,
+                    pending.slot_generation,
+                ),
+                (
+                    GpuFastPlasticityMalformedField::RecordSchemaVersion,
+                    crate::GPU_CLOSED_LOOP_LAYOUT_VERSION,
+                    record.schema_version,
+                ),
+                (
+                    GpuFastPlasticityMalformedField::SelectionOffset,
+                    record
+                        .diagnostic_offset
+                        .checked_add(4)
+                        .ok_or(GpuClosedLoopError::ArithmeticOverflow)?,
+                    record.selection_offset,
+                ),
+            ] {
+                if actual != expected {
+                    malformed!(scalar(field, u64::from(expected), u64::from(actual)));
+                }
+            }
+            for (field, actual) in [
+                (
+                    GpuFastPlasticityMalformedField::SynapseCountNonZero,
+                    record.synapse_count,
+                ),
+                (
+                    GpuFastPlasticityMalformedField::RecurrentSynapseCountNonZero,
+                    record.recurrent_synapse_count,
+                ),
+            ] {
+                if actual == 0 {
+                    malformed!(scalar(field, 1, 0));
+                }
+            }
+            if record.recurrent_synapse_count >= record.synapse_count {
+                malformed!(scalar(
+                    GpuFastPlasticityMalformedField::RecurrentSynapseCountLessThanTotal,
+                    u64::from(record.synapse_count.saturating_sub(1)),
+                    u64::from(record.recurrent_synapse_count),
+                ));
+            }
+            let current_learning_schema = u32::from(SchemaVersions::CURRENT.learning.raw());
+            if outcome.schema_version != current_learning_schema {
+                malformed!(scalar(
+                    GpuFastPlasticityMalformedField::OutcomeSchemaVersion,
+                    u64::from(current_learning_schema),
+                    u64::from(outcome.schema_version),
+                ));
+            }
+            if outcome.active_activation_side > 1 {
+                malformed!(scalar(
+                    GpuFastPlasticityMalformedField::OutcomeActiveActivationSideRange,
+                    1,
+                    u64::from(outcome.active_activation_side),
+                ));
+            }
+            if outcome.active_activation_side != pending.active_activation_side {
+                malformed!(scalar(
+                    GpuFastPlasticityMalformedField::OutcomeActiveActivationSide,
+                    u64::from(pending.active_activation_side),
+                    u64::from(outcome.active_activation_side),
+                ));
+            }
+            for (field, expected, actual) in [
+                (
+                    GpuFastPlasticityMalformedField::OutcomeOrganismId,
+                    pending.organism_id.as_slice(),
+                    outcome.organism_id.as_slice(),
+                ),
+                (
+                    GpuFastPlasticityMalformedField::OutcomePhenotypeHash,
+                    pending.phenotype_hash.as_slice(),
+                    outcome.phenotype_hash.as_slice(),
+                ),
+                (
+                    GpuFastPlasticityMalformedField::OutcomeDispatchGeneration,
+                    pending.dispatch_generation.as_slice(),
+                    outcome.dispatch_generation.as_slice(),
+                ),
+                (
+                    GpuFastPlasticityMalformedField::OutcomeOriginatingTick,
+                    pending.originating_tick.as_slice(),
+                    outcome.originating_tick.as_slice(),
+                ),
+                (
+                    GpuFastPlasticityMalformedField::OutcomeFrameDigest,
+                    pending.frame_digest.as_slice(),
+                    outcome.frame_digest.as_slice(),
+                ),
+                (
+                    GpuFastPlasticityMalformedField::OutcomeCandidateFeatureDigest,
+                    pending.candidate_feature_digest.as_slice(),
+                    outcome.candidate_feature_digest.as_slice(),
+                ),
+            ] {
+                if actual != expected {
+                    malformed!(words(field, expected, actual));
+                }
+            }
+            for (field, expected, actual) in [
+                (
+                    GpuFastPlasticityMalformedField::OutcomeCandidateAndFamily,
+                    pending.candidate_index_and_family,
+                    outcome.selected_candidate_and_family,
+                ),
+                (
+                    GpuFastPlasticityMalformedField::OutcomeActionId,
+                    pending.action_id,
+                    outcome.selected_action,
+                ),
+                (
+                    GpuFastPlasticityMalformedField::PendingSchemaVersion,
+                    current_learning_schema,
+                    pending.schema_version,
+                ),
+            ] {
+                if actual != expected {
+                    malformed!(scalar(field, u64::from(expected), u64::from(actual)));
+                }
+            }
+            let active_eligibility_generation = u64::from(pending.active_eligibility_generation[0])
+                | (u64::from(pending.active_eligibility_generation[1]) << 32);
+            let staging_eligibility_generation =
+                u64::from(pending.staging_eligibility_generation[0])
+                    | (u64::from(pending.staging_eligibility_generation[1]) << 32);
+            let expected_staging = active_eligibility_generation
+                .checked_add(1)
+                .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
+            if staging_eligibility_generation != expected_staging {
+                malformed!(scalar(
+                    GpuFastPlasticityMalformedField::StagingEligibilityGeneration,
+                    expected_staging,
+                    staging_eligibility_generation,
+                ));
+            }
+            for (field, actual) in [
+                (
+                    GpuFastPlasticityMalformedField::ActiveWeightGenerationNonZero,
+                    entry.active_weight_generation,
+                ),
+                (
+                    GpuFastPlasticityMalformedField::ReplayGenerationNonZero,
+                    entry.replay_generation,
+                ),
+                (
+                    GpuFastPlasticityMalformedField::TransactionGenerationNonZero,
+                    entry.transaction_generation,
+                ),
+            ] {
+                if actual == 0 {
+                    malformed!(scalar(field, 1, 0));
+                }
+            }
+            let replay_range = &entry.slot.word_ranges().replay_span_words;
+            if replay_range.end < replay_range.start {
+                malformed!(scalar(
+                    GpuFastPlasticityMalformedField::ReplaySpanEndAtLeastStart,
+                    u64::from(replay_range.start),
+                    u64::from(replay_range.end),
+                ));
+            }
+            let replay_span_words = replay_range.end - replay_range.start;
+            if replay_span_words == 0 {
+                malformed!(scalar(
+                    GpuFastPlasticityMalformedField::ReplaySpanNonZero,
+                    1,
+                    0,
+                ));
+            }
+            if replay_span_words % 4 != 0 {
+                malformed!(scalar(
+                    GpuFastPlasticityMalformedField::ReplaySpanMultipleOfFour,
+                    0,
+                    u64::from(replay_span_words % 4),
+                ));
+            }
+            let decoder_synapse_count = record.synapse_count - record.recurrent_synapse_count;
+            let replay_span_count = replay_span_words / 4;
+            max_synapse_count = max_synapse_count.max(record.synapse_count);
+            max_replay_span_count = max_replay_span_count.max(replay_span_count);
+            let outcome_offset = crate::closed_loop_development::append_developmental_outcome(
+                &mut frame_words,
+                &outcome,
+                entry.developmental_plasticity,
+            )?;
+            let header = GpuLearningHeader {
+                schema_version: u32::from(SchemaVersions::CURRENT.learning.raw()),
+                class_id: record.class_id,
+                slot: record.slot,
+                slot_generation: record.slot_generation,
+                brain_slot_index: entry.slot.brain_slot_index(),
+                active_activation_side: outcome.active_activation_side,
+                dispatch_generation_lo: outcome.dispatch_generation[0],
+                dispatch_generation_hi: outcome.dispatch_generation[1],
+                candidate_count: 0,
+                candidate_offset: 0,
+                decoder_learning_input_offset: 0,
+                selection_offset: record.diagnostic_offset,
+                outcome_offset,
+                recurrent_synapse_count: record.recurrent_synapse_count,
+                decoder_synapse_count,
+                decoder_input_stride: 0,
+                pending_eligibility_offset: entry
+                    .slot
+                    .word_ranges()
+                    .pending_eligibility_words
+                    .start,
+                scheduled_tile_visits: 0,
+                scheduled_synapse_ops: 0,
+                scheduled_work_checksum: 0,
+            };
+            let dispatch_base =
+                row * GPU_ACTIVE_DISPATCH_ROW_WORDS + GPU_PERCEPTION_DISPATCH_ROW_WORDS;
+            dispatch_words[dispatch_base..dispatch_base + GPU_LEARNING_HEADER_WORDS]
+                .copy_from_slice(header.words());
+        }
+        let readback_bytes = entries
+            .len()
+            .checked_mul(GPU_FAST_PLASTICITY_COMMIT_BYTES)
+            .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
+        if dispatch_words.len() > buffers.dispatch_capacity_words()
+            || frame_words.len() > buffers.frame_payload_capacity_words()
+            || readback_bytes as u64 > buffers.compact_readback_capacity_bytes()
+        {
+            return Err(GpuClosedLoopError::CapacityExceeded);
+        }
+        let synapse_groups = max_synapse_count.div_ceil(WORKGROUP_SIZE);
+        let replay_groups = max_replay_span_count.div_ceil(WORKGROUP_SIZE);
+        if synapse_groups == 0
+            || replay_groups == 0
+            || synapse_groups > self.max_compute_workgroups_per_dimension
+            || replay_groups > self.max_compute_workgroups_per_dimension
+        {
+            return Err(GpuClosedLoopError::CapacityExceeded);
+        }
+        Ok(PreparedFastPlasticityChunk {
+            rows,
+            dispatch_words,
+            frame_words,
+            synapse_groups,
+            replay_groups,
+            readback_bytes,
+            #[cfg(feature = "gpu-tests")]
+            faults,
+        })
+    }
+
+    pub(crate) fn encode_fast_plasticity_chunk(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        buffers: &GpuFixedClassArenaBuffers,
+        entries: &[GpuFastPlasticityBatchEntry<'_>],
+        prepared: &PreparedFastPlasticityChunk,
+    ) -> Result<(), GpuClosedLoopError> {
+        #[cfg(feature = "gpu-tests")]
+        let fault_buffer = if let Some(faults) = &prepared.faults {
+            let entry = entries
+                .iter()
+                .find(|entry| {
+                    entry.slot.record().slot == faults.slot
+                        && entry.slot.record().slot_generation == faults.generation
+                })
+                .ok_or(GpuClosedLoopError::StaleOrForeignHandle)?;
+            let ranges = entry.slot.word_ranges();
+            for (offset, _) in faults.before_apply.iter().chain(&faults.before_replay) {
+                let end = offset
+                    .checked_add(1)
+                    .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
+                if ![
+                    &ranges.recurrent_eligibility_words,
+                    &ranges.recurrent_eligibility_bank_1_words,
+                    &ranges.decoder_eligibility_words,
+                    &ranges.decoder_eligibility_bank_1_words,
+                    &ranges.replay_span_words,
+                ]
+                .iter()
+                .any(|range| *offset >= range.start && end <= range.end)
+                {
+                    return Err(GpuClosedLoopError::MalformedUpload);
+                }
+            }
+            let values = faults
+                .before_apply
+                .iter()
+                .chain(&faults.before_replay)
+                .map(|(_, value)| *value)
+                .collect::<Vec<_>>();
+            use wgpu::util::DeviceExt;
+            Some(
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("closed-loop-test-plasticity-faults"),
+                    contents: bytemuck::cast_slice(&values),
+                    usage: wgpu::BufferUsages::COPY_SRC,
+                }),
+            )
+        } else {
+            None
+        };
+        #[cfg(not(feature = "gpu-tests"))]
+        let _ = device;
+        let neural = buffers.neural_buffers();
+        queue.write_buffer(neural[4], 0, bytemuck::cast_slice(&prepared.dispatch_words));
+        queue.write_buffer(neural[5], 0, bytemuck::cast_slice(&prepared.frame_words));
+        let stages = [
+            (
+                "closed-loop-initialize-fast-plasticity-pass",
+                &self.kernels.initialize_fast_plasticity_pipeline,
+                1,
+            ),
+            (
+                "closed-loop-apply-fast-plasticity-pass",
+                &self.kernels.apply_fast_plasticity_pipeline,
+                prepared.synapse_groups,
+            ),
+            (
+                "closed-loop-capture-fast-plasticity-replay-pass",
+                &self.kernels.capture_fast_plasticity_replay_pipeline,
+                prepared.replay_groups,
+            ),
+            (
+                "closed-loop-finalize-fast-plasticity-pass",
+                &self.kernels.finalize_fast_plasticity_pipeline,
+                1,
+            ),
+        ];
+        #[cfg(feature = "gpu-tests")]
+        let has_faults = prepared.faults.is_some() && fault_buffer.is_some();
+        #[cfg(not(feature = "gpu-tests"))]
+        let has_faults = false;
+        if !has_faults {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("closed-loop-fast-plasticity-fused-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_bind_group(0, &self.bind_group, &[]);
+            for (_, pipeline, groups) in stages {
+                pass.set_pipeline(pipeline);
+                pass.dispatch_workgroups(groups, prepared.rows, 1);
+            }
+        } else {
+            for (label, pipeline, groups) in stages {
+                #[cfg(feature = "gpu-tests")]
+                if let (Some(faults), Some(source)) = (&prepared.faults, &fault_buffer) {
+                    let writes = match label {
+                        "closed-loop-apply-fast-plasticity-pass" => Some((0, &faults.before_apply)),
+                        "closed-loop-capture-fast-plasticity-replay-pass" => {
+                            Some((faults.before_apply.len(), &faults.before_replay))
+                        }
+                        _ => None,
+                    };
+                    if let Some((base, writes)) = writes {
+                        for (index, (offset, _)) in writes.iter().enumerate() {
+                            encoder.copy_buffer_to_buffer(
+                                source,
+                                ((base + index) as u64) * 4,
+                                neural[6],
+                                u64::from(*offset) * 4,
+                                4,
+                            );
+                        }
+                    }
+                }
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some(label),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, &self.bind_group, &[]);
+                pass.dispatch_workgroups(groups, prepared.rows, 1);
+            }
+        }
+        for (row, entry) in entries.iter().enumerate() {
+            encoder.copy_buffer_to_buffer(
+                neural[6],
+                u64::from(entry.slot.record().diagnostic_offset) * 4,
+                buffers.compact_readback(),
+                (row * GPU_FAST_PLASTICITY_COMMIT_BYTES) as u64,
+                GPU_FAST_PLASTICITY_COMMIT_BYTES as u64,
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn decode_mapped_fast_plasticity_chunk(
+        &mut self,
+        buffers: &GpuFixedClassArenaBuffers,
+        entries: &[GpuFastPlasticityBatchEntry<'_>],
+        readback_bytes: usize,
+    ) -> Result<Vec<GpuFastPlasticityCommitRecord>, GpuClosedLoopError> {
+        macro_rules! malformed {
+            ($receipt:expr) => {{
+                self.last_fast_plasticity_malformed = Some($receipt);
+                return Err(GpuClosedLoopError::MalformedUpload);
+            }};
+        }
+        let mapped = buffers
+            .compact_readback()
+            .slice(..readback_bytes as u64)
+            .get_mapped_range();
+        let words = bytemuck::cast_slice::<u8, u32>(&mapped).to_vec();
+        drop(mapped);
+        buffers.compact_readback().unmap();
+        if words.len() != entries.len() * GPU_FAST_PLASTICITY_COMMIT_WORDS {
+            return Err(GpuClosedLoopError::SubmissionFailed);
+        }
+        let mut records = Vec::with_capacity(entries.len());
+        for (row, entry) in words
+            .as_chunks::<GPU_FAST_PLASTICITY_COMMIT_WORDS>()
+            .0
+            .iter()
+            .zip(entries)
+        {
+            let record = match GpuFastPlasticityCommitRecord::from_words(row) {
+                Ok(record) => record,
+                Err(GpuClosedLoopError::MalformedUpload) => {
+                    malformed!(GpuFastPlasticityMalformedReceipt::scalar(
+                        GpuFastPlasticityMalformedField::CommitRecordWordCount,
+                        GPU_FAST_PLASTICITY_COMMIT_WORDS as u64,
+                        row.len() as u64,
+                    ))
+                }
+                Err(error) => return Err(error),
+            };
+            if let Some(actual) = record.guard_rejection_payload() {
+                malformed!(GpuFastPlasticityMalformedReceipt {
+                    field: GpuFastPlasticityMalformedField::CommitGuardRejected,
+                    expected: [0; 4],
+                    actual,
+                });
+            }
+            let expected_fast = entry
+                .active_weight_generation
+                .checked_add(1)
+                .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
+            let expected_replay = entry
+                .replay_generation
+                .checked_add(1)
+                .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
+            let expected_transaction = entry
+                .transaction_generation
+                .checked_add(1)
+                .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
+            let expected_eligibility = u64::from(entry.pending.staging_eligibility_generation[0])
+                | (u64::from(entry.pending.staging_eligibility_generation[1]) << 32);
+            let max_abs_delta = record.max_abs_delta();
+            let scalar = GpuFastPlasticityMalformedReceipt::scalar;
+            for (field, expected, actual) in [
+                (
+                    GpuFastPlasticityMalformedField::CommitSchemaVersion,
+                    u64::from(SchemaVersions::CURRENT.learning.raw()),
+                    u64::from(record.schema_version),
+                ),
+                (
+                    GpuFastPlasticityMalformedField::CommitSlot,
+                    u64::from(entry.slot.record().slot),
+                    u64::from(record.slot),
+                ),
+                (
+                    GpuFastPlasticityMalformedField::CommitSlotGeneration,
+                    u64::from(entry.slot.record().slot_generation),
+                    u64::from(record.slot_generation),
+                ),
+                (
+                    GpuFastPlasticityMalformedField::CommitStatus,
+                    1,
+                    u64::from(record.status),
+                ),
+                (
+                    GpuFastPlasticityMalformedField::CommitInputFastGeneration,
+                    entry.active_weight_generation,
+                    record.input_fast_generation(),
+                ),
+                (
+                    GpuFastPlasticityMalformedField::CommitOutputFastGeneration,
+                    expected_fast,
+                    record.output_fast_generation(),
+                ),
+                (
+                    GpuFastPlasticityMalformedField::CommitOutputEligibilityGeneration,
+                    expected_eligibility,
+                    record.output_eligibility_generation(),
+                ),
+                (
+                    GpuFastPlasticityMalformedField::CommitReplayGeneration,
+                    expected_replay,
+                    record.replay_generation(),
+                ),
+                (
+                    GpuFastPlasticityMalformedField::CommitTransactionGeneration,
+                    expected_transaction,
+                    record.transaction_generation(),
+                ),
+            ] {
+                if actual != expected {
+                    malformed!(scalar(field, expected, actual));
+                }
+            }
+            if record.fast_weights_changed > entry.slot.record().synapse_count {
+                malformed!(scalar(
+                    GpuFastPlasticityMalformedField::CommitFastWeightsChangedRange,
+                    u64::from(entry.slot.record().synapse_count),
+                    u64::from(record.fast_weights_changed),
+                ));
+            }
+            if !max_abs_delta.is_finite() {
+                malformed!(scalar(
+                    GpuFastPlasticityMalformedField::CommitMaxAbsDeltaFinite,
+                    1,
+                    0,
+                ));
+            }
+            if max_abs_delta < 0.0 {
+                malformed!(scalar(
+                    GpuFastPlasticityMalformedField::CommitMaxAbsDeltaNonNegative,
+                    0_f32.to_bits().into(),
+                    max_abs_delta.to_bits().into(),
+                ));
+            }
+            if record.fast_weights_changed == 0 && max_abs_delta != 0.0 {
+                malformed!(scalar(
+                    GpuFastPlasticityMalformedField::CommitZeroChangeDelta,
+                    0_f32.to_bits().into(),
+                    max_abs_delta.to_bits().into(),
+                ));
+            }
+            if record.fast_weights_changed > 0 && max_abs_delta <= 0.0 {
+                malformed!(scalar(
+                    GpuFastPlasticityMalformedField::CommitPositiveChangeDelta,
+                    0_f32.to_bits().into(),
+                    max_abs_delta.to_bits().into(),
+                ));
+            }
+            records.push(record);
+        }
+        Ok(records)
+    }
+}
+
+impl GpuClosedLoopPipelines {
     pub(crate) fn apply_fast_plasticity(
         &mut self,
         device: &wgpu::Device,
@@ -2724,7 +3404,7 @@ impl GpuClosedLoopPipelines {
                 }),
             });
         }
-        for (label, pipeline, groups) in [
+        let stages = [
             (
                 "closed-loop-initialize-fast-plasticity-pass",
                 &self.kernels.initialize_fast_plasticity_pipeline,
@@ -2745,35 +3425,52 @@ impl GpuClosedLoopPipelines {
                 &self.kernels.finalize_fast_plasticity_pipeline,
                 1,
             ),
-        ] {
-            #[cfg(feature = "gpu-tests")]
-            if let (Some(faults), Some(source)) = (&faults, &fault_buffer) {
-                let writes = match label {
-                    "closed-loop-apply-fast-plasticity-pass" => Some((0, &faults.before_apply)),
-                    "closed-loop-capture-fast-plasticity-replay-pass" => {
-                        Some((faults.before_apply.len(), &faults.before_replay))
-                    }
-                    _ => None,
-                };
-                if let Some((base, writes)) = writes {
-                    for (index, (offset, _)) in writes.iter().enumerate() {
-                        encoder.copy_buffer_to_buffer(
-                            source,
-                            ((base + index) as u64) * 4,
-                            neural[6],
-                            u64::from(*offset) * 4,
-                            4,
-                        );
-                    }
-                }
-            }
+        ];
+        #[cfg(feature = "gpu-tests")]
+        let has_faults = faults.is_some() && fault_buffer.is_some();
+        #[cfg(not(feature = "gpu-tests"))]
+        let has_faults = false;
+        if !has_faults {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some(label),
+                label: Some("closed-loop-fast-plasticity-fused-pass"),
                 timestamp_writes: None,
             });
-            pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &self.bind_group, &[]);
-            pass.dispatch_workgroups(groups, rows, 1);
+            for (_, pipeline, groups) in stages {
+                pass.set_pipeline(pipeline);
+                pass.dispatch_workgroups(groups, rows, 1);
+            }
+        } else {
+            for (label, pipeline, groups) in stages {
+                #[cfg(feature = "gpu-tests")]
+                if let (Some(faults), Some(source)) = (&faults, &fault_buffer) {
+                    let writes = match label {
+                        "closed-loop-apply-fast-plasticity-pass" => Some((0, &faults.before_apply)),
+                        "closed-loop-capture-fast-plasticity-replay-pass" => {
+                            Some((faults.before_apply.len(), &faults.before_replay))
+                        }
+                        _ => None,
+                    };
+                    if let Some((base, writes)) = writes {
+                        for (index, (offset, _)) in writes.iter().enumerate() {
+                            encoder.copy_buffer_to_buffer(
+                                source,
+                                ((base + index) as u64) * 4,
+                                neural[6],
+                                u64::from(*offset) * 4,
+                                4,
+                            );
+                        }
+                    }
+                }
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some(label),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, &self.bind_group, &[]);
+                pass.dispatch_workgroups(groups, rows, 1);
+            }
         }
         {
             let _timestamp_end = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -4364,7 +5061,17 @@ impl GpuClosedLoopPipelines {
             batch.row_count(),
             self.max_compute_workgroups_per_dimension,
         )?;
-        validate_dispatch(self.max_neurons, batch)
+        if batch
+            .validated_dispatch_max_neurons
+            .is_validated(self.max_neurons)
+        {
+            return Ok(());
+        }
+        validate_dispatch(self.max_neurons, batch)?;
+        batch
+            .validated_dispatch_max_neurons
+            .mark_validated(self.max_neurons);
+        Ok(())
     }
 
     #[cfg(feature = "gpu-tests")]

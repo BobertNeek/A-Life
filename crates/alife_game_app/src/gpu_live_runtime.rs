@@ -164,6 +164,59 @@ mod resident_arc_serde {
     {
         value.as_ref().serialize(serializer)
     }
+
+    pub fn serialize_option<S, T>(
+        value: &Option<Arc<T>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+        T: Serialize,
+    {
+        value.as_deref().serialize(serializer)
+    }
+}
+
+#[derive(Debug, Clone)]
+enum StoredCognitiveContext {
+    Materialized(std::sync::Arc<CognitiveContextFrame>),
+    FromSealedPatch {
+        patch: ExperiencePatch,
+        prediction: alife_core::cognitive_context::CognitivePredictionView,
+    },
+}
+
+impl StoredCognitiveContext {
+    fn materialize(&self) -> Option<CognitiveContextFrame> {
+        match self {
+            Self::Materialized(context) => Some((**context).clone()),
+            Self::FromSealedPatch { patch, prediction } => {
+                let mut context = patch.pre_action().cognitive_context.clone()?;
+                context.prediction = prediction.clone();
+                Some(context)
+            }
+        }
+    }
+
+    #[cfg(feature = "hot-weight-workbench")]
+    fn as_projection_context(&self) -> Option<&CognitiveContextFrame> {
+        match self {
+            Self::Materialized(context) => Some(context),
+            Self::FromSealedPatch { patch, .. } => patch.pre_action().cognitive_context.as_ref(),
+        }
+    }
+}
+
+impl serde::Serialize for StoredCognitiveContext {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self {
+            Self::Materialized(context) => context.serialize(serializer),
+            Self::FromSealedPatch { .. } => self.materialize().serialize(serializer),
+        }
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -175,10 +228,13 @@ struct ResidentCognition {
     // Derived from this immutable phenotype at admission/restore, never saved.
     #[serde(skip)]
     neural_receptors: ResidentNeuralReceptors,
+    #[serde(skip)]
+    factorized_motor_channels: std::sync::Arc<[alife_core::MotorChannel]>,
     #[serde(serialize_with = "resident_arc_serde::serialize")]
     compiler_inputs: std::sync::Arc<PhenotypeCompilerInputs>,
     legacy_nano512_compatibility_receipt: Option<LegacyNano512CompatibilityReceipt>,
-    genome: BrainGenome,
+    #[serde(serialize_with = "resident_arc_serde::serialize")]
+    genome: std::sync::Arc<BrainGenome>,
     development: DevelopmentState,
     homeostasis: HomeostaticSnapshot,
     sleep_scheduler: GpuSleepScheduler,
@@ -187,8 +243,9 @@ struct ResidentCognition {
     life_statistics: PassiveLifeStatistics,
     attention_hysteresis: alife_core::HysteresisState,
     predictor: GroundedSuccessorPredictor,
-    last_cognitive_context: Option<CognitiveContextFrame>,
-    last_selected_motor_bundle: Option<MotorCommandBundle>,
+    last_cognitive_context: Option<StoredCognitiveContext>,
+    #[serde(serialize_with = "resident_arc_serde::serialize_option")]
+    last_selected_motor_bundle: Option<std::sync::Arc<MotorCommandBundle>>,
     last_cognitive_work: CognitiveWorkReceipt,
     last_sleep_work: Option<SleepWorkReceipt>,
     last_structural_edit_receipts: Vec<alife_core::StructuralEditBatch>,
@@ -211,7 +268,131 @@ enum StagedSealedPatchesRollback {
         original_len: usize,
         evicted_patch: Box<ExperiencePatch>,
     },
+    Evicted {
+        original_len: usize,
+        evicted: Vec<(usize, ExperiencePatch)>,
+    },
     FullSnapshot(Vec<ExperiencePatch>),
+}
+
+#[derive(Debug)]
+enum MemoryRollbackEntry {
+    ObservationUndo(u64, alife_core::MemorySidecarObservationUndo),
+    Replaced(u64, Option<MemorySidecarState>),
+}
+
+#[derive(Debug, Default)]
+struct StagedMemoriesRollback {
+    active: bool,
+    entries: Vec<MemoryRollbackEntry>,
+}
+
+impl StagedMemoriesRollback {
+    fn begin(&mut self) {
+        self.active = true;
+        self.entries.clear();
+    }
+
+    fn commit(&mut self) {
+        self.active = false;
+        self.entries.clear();
+    }
+
+    fn record_observation_undo(
+        &mut self,
+        raw: u64,
+        undo: alife_core::MemorySidecarObservationUndo,
+    ) {
+        if self.active {
+            self.entries
+                .push(MemoryRollbackEntry::ObservationUndo(raw, undo));
+        }
+    }
+
+    fn record_replaced(&mut self, raw: u64, previous: Option<MemorySidecarState>) {
+        if self.active {
+            self.entries
+                .push(MemoryRollbackEntry::Replaced(raw, previous));
+        }
+    }
+
+    fn restore(&mut self, memories: &mut BTreeMap<u64, MemorySidecarState>) {
+        for entry in self.entries.drain(..).rev() {
+            match entry {
+                MemoryRollbackEntry::ObservationUndo(raw, undo) => {
+                    if let Some(memory) = memories.get_mut(&raw) {
+                        memory.restore_observation_undo(undo);
+                    }
+                }
+                MemoryRollbackEntry::Replaced(raw, Some(previous)) => {
+                    memories.insert(raw, previous);
+                }
+                MemoryRollbackEntry::Replaced(raw, None) => {
+                    memories.remove(&raw);
+                }
+            }
+        }
+        self.active = false;
+    }
+}
+
+#[derive(Debug, Default)]
+enum StagedLastSealedPatchesRollback {
+    #[default]
+    Inactive,
+    Clean {
+        original_len: usize,
+        replaced: Vec<(usize, ExperiencePatch)>,
+    },
+    FullSnapshot(Vec<ExperiencePatch>),
+}
+
+fn materialize_staged_last_sealed_patches_rollback(
+    rollback: &mut StagedLastSealedPatchesRollback,
+    patches: &[ExperiencePatch],
+) {
+    match std::mem::take(rollback) {
+        StagedLastSealedPatchesRollback::Inactive => {}
+        StagedLastSealedPatchesRollback::Clean {
+            original_len,
+            replaced,
+        } => {
+            let end = original_len.min(patches.len());
+            let mut snapshot = patches[..end].to_vec();
+            for (idx, prev) in replaced.into_iter().rev() {
+                if idx < snapshot.len() {
+                    snapshot[idx] = prev;
+                }
+            }
+            *rollback = StagedLastSealedPatchesRollback::FullSnapshot(snapshot);
+        }
+        StagedLastSealedPatchesRollback::FullSnapshot(snapshot) => {
+            *rollback = StagedLastSealedPatchesRollback::FullSnapshot(snapshot);
+        }
+    }
+}
+
+fn restore_staged_last_sealed_patches(
+    rollback: &mut StagedLastSealedPatchesRollback,
+    patches: &mut Vec<ExperiencePatch>,
+) {
+    match std::mem::take(rollback) {
+        StagedLastSealedPatchesRollback::Inactive => {}
+        StagedLastSealedPatchesRollback::Clean {
+            original_len,
+            replaced,
+        } => {
+            patches.truncate(original_len);
+            for (idx, prev) in replaced.into_iter().rev() {
+                if idx < patches.len() {
+                    patches[idx] = prev;
+                }
+            }
+        }
+        StagedLastSealedPatchesRollback::FullSnapshot(snapshot) => {
+            *patches = snapshot;
+        }
+    }
 }
 
 fn materialize_staged_sealed_patches_rollback(
@@ -232,6 +413,25 @@ fn materialize_staged_sealed_patches_rollback(
             let mut snapshot = Vec::with_capacity(retained_original.saturating_add(1));
             snapshot.push(*evicted_patch);
             snapshot.extend(patches[..retained_original].iter().cloned());
+            *rollback = StagedSealedPatchesRollback::FullSnapshot(snapshot);
+        }
+        StagedSealedPatchesRollback::Evicted {
+            original_len,
+            evicted,
+        } => {
+            let retained_original = original_len
+                .saturating_sub(evicted.len())
+                .min(patches.len());
+            let mut snapshot = Vec::with_capacity(original_len);
+            let mut retained_iter = patches[..retained_original].iter();
+            let mut evicted_iter = evicted.into_iter().peekable();
+            for idx in 0..original_len {
+                if evicted_iter.peek().is_some_and(|(e_idx, _)| *e_idx == idx) {
+                    snapshot.push(evicted_iter.next().expect("peeked evicted patch").1);
+                } else if let Some(patch) = retained_iter.next() {
+                    snapshot.push(patch.clone());
+                }
+            }
             *rollback = StagedSealedPatchesRollback::FullSnapshot(snapshot);
         }
         StagedSealedPatchesRollback::FullSnapshot(snapshot) => {
@@ -318,12 +518,9 @@ fn retain_bounded_replay_patches(
             return;
         }
     }
-    materialize_staged_sealed_patches_rollback(rollback, patches);
-    let mut candidates = std::mem::take(patches);
-    candidates.extend(additions.iter().cloned());
     let mut retained_count_by_organism = BTreeMap::<u64, usize>::new();
-    let mut retained = Vec::with_capacity(candidates.len());
-    for patch in candidates.into_iter().rev() {
+    let mut keep_additions = vec![false; additions.len()];
+    for (idx, patch) in additions.iter().enumerate().rev() {
         let raw = patch.header().organism_id.raw();
         let Some(resident) = residents.get(&raw) else {
             continue;
@@ -332,11 +529,84 @@ fn retain_bounded_replay_patches(
         let count = retained_count_by_organism.entry(raw).or_default();
         if *count < capacity {
             *count += 1;
-            retained.push(patch);
+            keep_additions[idx] = true;
         }
     }
-    retained.reverse();
-    *patches = retained;
+    let mut keep_patches = vec![false; patches.len()];
+    let mut any_evicted = false;
+    for (idx, patch) in patches.iter().enumerate().rev() {
+        let raw = patch.header().organism_id.raw();
+        let Some(resident) = residents.get(&raw) else {
+            any_evicted = true;
+            continue;
+        };
+        let capacity = resident.phenotype.replay_capture_plan().event_capacity() as usize;
+        let count = retained_count_by_organism.entry(raw).or_default();
+        if *count < capacity {
+            *count += 1;
+            keep_patches[idx] = true;
+        } else {
+            any_evicted = true;
+        }
+    }
+    if !any_evicted {
+        for (idx, patch) in additions.iter().enumerate() {
+            if keep_additions[idx] {
+                patches.push(patch.clone());
+            }
+        }
+        return;
+    }
+    if matches!(
+        *rollback,
+        StagedSealedPatchesRollback::Inactive | StagedSealedPatchesRollback::Clean { .. }
+    ) {
+        let original_len_opt = match *rollback {
+            StagedSealedPatchesRollback::Clean { original_len } => Some(original_len),
+            _ => None,
+        };
+        let old_patches = std::mem::take(patches);
+        let mut next_patches = Vec::with_capacity(old_patches.len().saturating_add(additions.len()));
+        let mut evicted = Vec::new();
+        for (idx, patch) in old_patches.into_iter().enumerate() {
+            if keep_patches[idx] {
+                next_patches.push(patch);
+            } else if let Some(original_len) = original_len_opt {
+                if idx < original_len {
+                    evicted.push((idx, patch));
+                }
+            }
+        }
+        for (idx, patch) in additions.iter().enumerate() {
+            if keep_additions[idx] {
+                next_patches.push(patch.clone());
+            }
+        }
+        *patches = next_patches;
+        if let Some(original_len) = original_len_opt {
+            if !evicted.is_empty() {
+                *rollback = StagedSealedPatchesRollback::Evicted {
+                    original_len,
+                    evicted,
+                };
+            }
+        }
+        return;
+    }
+    materialize_staged_sealed_patches_rollback(rollback, patches);
+    let old_patches = std::mem::take(patches);
+    let mut next_patches = Vec::with_capacity(old_patches.len().saturating_add(additions.len()));
+    for (idx, patch) in old_patches.into_iter().enumerate() {
+        if keep_patches[idx] {
+            next_patches.push(patch);
+        }
+    }
+    for (idx, patch) in additions.iter().enumerate() {
+        if keep_additions[idx] {
+            next_patches.push(patch.clone());
+        }
+    }
+    *patches = next_patches;
 }
 
 fn restore_staged_sealed_patches(
@@ -355,6 +625,27 @@ fn restore_staged_sealed_patches(
             patches.truncate(original_len.saturating_sub(1));
             patches.insert(0, *evicted_patch);
         }
+        StagedSealedPatchesRollback::Evicted {
+            original_len,
+            evicted,
+        } => {
+            let retained_original = original_len
+                .saturating_sub(evicted.len())
+                .min(patches.len());
+            patches.truncate(retained_original);
+            let retained = std::mem::take(patches);
+            let mut restored = Vec::with_capacity(original_len);
+            let mut retained_iter = retained.into_iter();
+            let mut evicted_iter = evicted.into_iter().peekable();
+            for idx in 0..original_len {
+                if evicted_iter.peek().is_some_and(|(e_idx, _)| *e_idx == idx) {
+                    restored.push(evicted_iter.next().expect("peeked evicted patch").1);
+                } else if let Some(patch) = retained_iter.next() {
+                    restored.push(patch);
+                }
+            }
+            *patches = restored;
+        }
         StagedSealedPatchesRollback::FullSnapshot(sealed_patches) => {
             *patches = sealed_patches;
         }
@@ -364,11 +655,9 @@ fn restore_staged_sealed_patches(
 // Cognitive sidecars share the enclosing world/resident transaction. Persistence
 // workers cannot be rolled back: after acceptance their queues retain ownership.
 struct StagedSleepAuthority {
-    memories: BTreeMap<u64, MemorySidecarState>,
-    topologies: BTreeMap<u64, TopologySidecar>,
+    topologies: BTreeMap<u64, std::sync::Arc<TopologySidecar>>,
     restored_replay_patches: Vec<ExperiencePatch>,
     sealed_patches_len: usize,
-    last_sealed_patches: Vec<ExperiencePatch>,
     sealed_patch_count: usize,
     retained_learning: BTreeMap<u64, RetainedLearningRecovery>,
     sleep_journal_neural_authorities: BTreeMap<u64, SleepJournalNeuralAuthority>,
@@ -388,12 +677,15 @@ impl StagedSleepAuthority {
         runtime.staged_sealed_patches_rollback = StagedSealedPatchesRollback::Clean {
             original_len: sealed_patches_len,
         };
+        runtime.staged_memories_rollback.begin();
+        runtime.staged_last_sealed_patches_rollback = StagedLastSealedPatchesRollback::Clean {
+            original_len: runtime.last_sealed_patches.len(),
+            replaced: Vec::new(),
+        };
         Self {
-            memories: runtime.memories.clone(),
             topologies: runtime.topologies.clone(),
             restored_replay_patches: runtime.restored_replay_patches.clone(),
             sealed_patches_len,
-            last_sealed_patches: runtime.last_sealed_patches.clone(),
             sealed_patch_count: runtime.sealed_patch_count,
             retained_learning: runtime.retained_learning.clone(),
             sleep_journal_neural_authorities: runtime.sleep_journal_neural_authorities.clone(),
@@ -409,7 +701,7 @@ impl StagedSleepAuthority {
     }
 
     fn restore(self, runtime: &mut GpuLiveBrainRuntime) {
-        runtime.memories = self.memories;
+        runtime.staged_memories_rollback.restore(&mut runtime.memories);
         runtime.topologies = self.topologies;
         runtime.restored_replay_patches = self.restored_replay_patches;
         restore_staged_sealed_patches(
@@ -417,7 +709,10 @@ impl StagedSleepAuthority {
             &mut runtime.sealed_patches,
             self.sealed_patches_len,
         );
-        runtime.last_sealed_patches = self.last_sealed_patches;
+        restore_staged_last_sealed_patches(
+            &mut runtime.staged_last_sealed_patches_rollback,
+            &mut runtime.last_sealed_patches,
+        );
         runtime.sealed_patch_count = self.sealed_patch_count;
         runtime.retained_learning = self.retained_learning;
         if !runtime.post_irreversible_gpu_commit_fail_stop_armed {
@@ -827,7 +1122,7 @@ fn synchronize_resident_from_record(
         return Err(ScaffoldContractError::NonMonotonicTick);
     }
     let age = record.age_at(world_tick)?;
-    if resident.genome != record.phenotype().brain_genome {
+    if *resident.genome != record.phenotype().brain_genome {
         return Err(ScaffoldContractError::BrainOwnershipMismatch);
     }
     resident.homeostasis = record.biochemistry().homeostasis;
@@ -1006,12 +1301,18 @@ impl ResidentAuthorityPlan {
         let sleep_config = sleep_consolidation_config_for(&self.phenotype)?;
         let predictor = predictor_for_phenotype(&self.phenotype)?;
         let neural_receptors = ResidentNeuralReceptors::compile(&self.phenotype)?;
+        let factorized_motor_channels = self
+            .phenotype
+            .candidate_decoder()
+            .factorized_motor_channels(&self.phenotype)?
+            .into();
         Ok(ResidentCognition {
             neural_receptors,
+            factorized_motor_channels,
             phenotype: std::sync::Arc::new(self.phenotype),
             compiler_inputs: std::sync::Arc::new(self.compiler_inputs),
             legacy_nano512_compatibility_receipt: self.legacy_nano512_compatibility_receipt,
-            genome: self.genome,
+            genome: std::sync::Arc::new(self.genome),
             development: self.development,
             homeostasis: self.biochemistry.homeostasis,
             sleep_scheduler: GpuSleepScheduler::new(sleep_config)?,
@@ -2261,11 +2562,13 @@ struct AuthoritativeGpuSleepDriver<'a> {
 }
 
 struct AuthoritativeSleepContext<'a> {
+    organism_id_raw: u64,
     structural_edits_enabled: bool,
     reserve_structural_edits: bool,
     memory: &'a mut MemorySidecarState,
+    staged_memories_rollback: &'a mut StagedMemoriesRollback,
     predictor: &'a mut GroundedSuccessorPredictor,
-    topology: &'a mut TopologySidecar,
+    topology: &'a mut std::sync::Arc<TopologySidecar>,
     restored_replay_patches: &'a [ExperiencePatch],
     sealed_patches: &'a [ExperiencePatch],
     last_sealed_patches: &'a [ExperiencePatch],
@@ -2376,13 +2679,16 @@ fn run_authoritative_sleep_transaction_with_evidence(
     evidence: &SleepReplayEvidence,
 ) -> Result<SleepWorkReceipt, ScaffoldContractError> {
     let consolidator = SleepConsolidator::new(sleep_config)?;
+    context
+        .staged_memories_rollback
+        .record_replaced(context.organism_id_raw, Some(context.memory.clone()));
     context.memory.run_bounded_sleep_transaction(
         &consolidator,
         homeostasis,
         tick,
         evidence,
         context.predictor,
-        context.topology,
+        std::sync::Arc::make_mut(context.topology),
     )
 }
 
@@ -2685,6 +2991,7 @@ struct PreparedSealInput {
     sequence_id: ExperienceSequenceId,
     outcome_tick: Tick,
     cognitive_context: CognitiveContextFrame,
+    cognitive_context_digest: Option<[u64; 4]>,
     work: BrainWorkReceipt,
     v11_work: GpuV11WorkReceipt,
     pre_action: PreActionSnapshot,
@@ -3779,7 +4086,8 @@ pub struct GpuLiveBrainRuntime {
     residents: BTreeMap<u64, ResidentCognition>,
     appearances: CreatureAppearanceCache,
     memories: BTreeMap<u64, MemorySidecarState>,
-    topologies: BTreeMap<u64, TopologySidecar>,
+    staged_memories_rollback: StagedMemoriesRollback,
+    topologies: BTreeMap<u64, std::sync::Arc<TopologySidecar>>,
     sleep_journal_neural_authorities: BTreeMap<u64, SleepJournalNeuralAuthority>,
     live_policy_exact_base_required: bool,
     // Process-local transitions made before the staged tick observes the scheduler.
@@ -3810,6 +4118,7 @@ pub struct GpuLiveBrainRuntime {
     sealed_patch_count: usize,
     restored_replay_patches: Vec<ExperiencePatch>,
     last_sealed_patches: Vec<ExperiencePatch>,
+    staged_last_sealed_patches_rollback: StagedLastSealedPatchesRollback,
     observe_sidecars: bool,
     retain_sealed_patch_history: bool,
     last_learning_receipts: Vec<GpuLearningReceipt>,
@@ -4295,7 +4604,7 @@ fn archive_birth_into_library(
         let archived_genome = lineage_library.load_brain_genome(&manifest)?;
         if manifest.life.is_some()
             || manifest.previous_manifest_digest.is_some()
-            || archived_genome != resident.genome
+            || archived_genome != *resident.genome
             || genetic.source_run_id != source_run_id
             || genetic.organism_id != organism_id
             || genetic.genome_id != resident.genome.id
@@ -4551,18 +4860,6 @@ impl std::ops::Deref for MotorSealWorld<'_> {
     }
 }
 
-impl MotorSealWorld<'_> {
-    fn replace_record(
-        &mut self,
-        replacement: WorldOrganismRecord,
-    ) -> Result<(), ScaffoldContractError> {
-        match self {
-            Self::Single(world) => world.replace_organism_record_exact(replacement),
-            Self::Batch(world) => world.replace_organism_record_exact(replacement),
-        }
-    }
-}
-
 #[cfg(feature = "hot-weight-workbench")]
 fn seal_prepared_selection_core(
     world: &mut HeadlessWorld,
@@ -4601,7 +4898,8 @@ fn seal_selection_in_world(
         social_recognition,
         sequence_id,
         outcome_tick,
-        mut cognitive_context,
+        cognitive_context,
+        cognitive_context_digest,
         work,
         v11_work,
         pre_action,
@@ -4616,8 +4914,7 @@ fn seal_selection_in_world(
         return Err(ScaffoldContractError::LearningEvidenceMismatch.into());
     }
     let source_state = grounded_semantic_state_from_frame(&frame)?;
-    let pre_action_context = cognitive_context.clone();
-    let motor_condition = JointMotorCondition::from_bundle(&motor_bundle)?;
+    let motor_condition = JointMotorCondition::from_validated_bundle(&motor_bundle)?;
     let neural_evidence = decision.neural_evidence()?;
     // Regional arousal requires a regional activity sample. A winning action
     // can have an arbitrarily large logit even during routine movement.
@@ -4648,7 +4945,7 @@ fn seal_selection_in_world(
                 .tracked_objects()
                 .records_for(organism_id)?
                 .find(|r| r.tracking_key == key)?;
-            pre_action_context
+            cognitive_context
                 .peripheral
                 .summaries
                 .iter()
@@ -4683,7 +4980,7 @@ fn seal_selection_in_world(
                 frame.sensory().channels.novelty_signal.raw(),
                 &object_novelty,
             ),
-        (MotorSealWorld::Batch(world), _) => world.apply_with_perceived_novelty(
+        (MotorSealWorld::Batch(world), _) => world.apply_with_perceived_novelty_deferred_digest(
             &motor_bundle,
             world_entity_id,
             &neural_emission,
@@ -4729,12 +5026,13 @@ fn seal_selection_in_world(
             .observe_frozen(&prediction_target, &forecast)?,
         None => resident.predictor.observe(&prediction_target)?,
     };
-    let grounded_prediction_error = apply_prediction_evidence(
-        &mut cognitive_context,
-        &prediction_target,
-        &prediction_update.error,
-        prediction_update.prediction.category_coverage,
-    )?;
+    let (prediction_view, grounded_prediction_error) =
+        alife_runtime::canonical_preparation::build_prediction_evidence(
+            &cognitive_context.prediction,
+            &prediction_target,
+            &prediction_update.error,
+            prediction_update.prediction.category_coverage,
+        )?;
     let continuation_work =
         cognitive_context
             .cognitive_projection
@@ -4755,31 +5053,48 @@ fn seal_selection_in_world(
         (prediction_update.error.len() as u64).saturating_add(continuation_work),
         frame.grip_proprioception().map_or(0, |r| r.work_units()),
     )?;
-    resident.last_cognitive_context = Some(cognitive_context.clone());
-    resident.last_selected_motor_bundle = Some(motor_bundle.clone());
+    resident.last_selected_motor_bundle = Some(std::sync::Arc::new(motor_bundle.clone()));
     resident.last_cognitive_work = cognitive_work;
     let combined_prediction_error = grounded_prediction_error;
-    let mut record = record_with_cognitive_work_cost(
-        world,
-        organism_id,
-        cognitive_work,
-        cognitive_work_cost_policy,
-    )?;
-    world.replace_record(record.clone())?;
-    // The outcome error becomes chemistry on the next biology transition.
-    // Stage it before the measured receipt so its exact post-state remains
-    // world-authoritative. The enclosing tick also rolls back this pulse.
-    record
-        .stage_prediction_residual_pulse(
-            sequence_id,
-            neural_evidence.dispatch_generation,
-            combined_prediction_error,
-            1.0,
-        )
-        .map_err(|error| GameAppShellError::InvalidProductionFrontend {
-            message: error.to_string(),
-        })?;
-    world.replace_record(record)?;
+    match &mut *world {
+        MotorSealWorld::Batch(batch) => {
+            batch
+                .commit_cognitive_work_and_prediction_pulse(
+                    organism_id,
+                    cognitive_work,
+                    cognitive_work_cost_policy,
+                    sequence_id,
+                    neural_evidence.dispatch_generation,
+                    combined_prediction_error,
+                    1.0,
+                )
+                .map_err(|error| GameAppShellError::InvalidProductionFrontend {
+                    message: error.to_string(),
+                })?;
+        }
+        MotorSealWorld::Single(single) => {
+            let mut record = record_with_cognitive_work_cost(
+                single,
+                organism_id,
+                cognitive_work,
+                cognitive_work_cost_policy,
+            )?;
+            // The outcome error becomes chemistry on the next biology transition.
+            // Stage it before the measured receipt so its exact post-state remains
+            // world-authoritative. The enclosing tick also rolls back this pulse.
+            record
+                .stage_prediction_residual_pulse(
+                    sequence_id,
+                    neural_evidence.dispatch_generation,
+                    combined_prediction_error,
+                    1.0,
+                )
+                .map_err(|error| GameAppShellError::InvalidProductionFrontend {
+                    message: error.to_string(),
+                })?;
+            single.replace_organism_record_exact(record)?;
+        }
+    }
     let biology_after = *world
         .organism_registry()
         .get(organism_id)
@@ -4806,15 +5121,20 @@ fn seal_selection_in_world(
     let selected_action_kind = decision.selected_action.kind;
     let selected_action_id = decision.selected_action.action_id;
     let target_entity = decision.selected_action.target_entity;
-    let patch = ExperiencePatch::new_v12_with_decision(
+    let patch = ExperiencePatch::new_v12_with_decision_validated(
         pre_action,
         decision,
         motor_bundle,
         outcome,
         prediction_target,
         cognitive_work,
-        pre_action_context,
+        cognitive_context,
+        cognitive_context_digest,
     )?;
+    resident.last_cognitive_context = Some(StoredCognitiveContext::FromSealedPatch {
+        patch: patch.clone(),
+        prediction: prediction_view,
+    });
     resident.language_grounding.observe_sealed_runtime(&patch)?;
     resident.next_sequence = resident
         .next_sequence
@@ -5447,8 +5767,15 @@ impl GpuLiveBrainRuntime {
                 neural_receptors: ResidentNeuralReceptors::compile(&phenotype).map_err(
                     |error| CuratedFounderResetRuntimeError::GpuResidencyPreSubmit { error },
                 )?,
+                factorized_motor_channels: phenotype
+                    .candidate_decoder()
+                    .factorized_motor_channels(&phenotype)
+                    .map_err(|error| {
+                        CuratedFounderResetRuntimeError::GpuResidencyPreSubmit { error }
+                    })?
+                    .into(),
                 phenotype: std::sync::Arc::new(phenotype.clone()),
-                genome: entry.projection.source_brain_genome().clone(),
+                genome: std::sync::Arc::new(entry.projection.source_brain_genome().clone()),
                 development: entry.projection.runtime_development_state().clone(),
                 compiler_inputs: std::sync::Arc::new(compiler_inputs),
                 legacy_nano512_compatibility_receipt: None,
@@ -5498,14 +5825,16 @@ impl GpuLiveBrainRuntime {
             );
             candidate_topologies.insert(
                 raw,
-                TopologySidecar::new_profiled(
-                    entry.organism_id,
-                    profile_identity,
-                    TopologicalMapConfig::default(),
-                )
-                .map_err(|error| {
-                    CuratedFounderResetRuntimeError::GpuResidencyPreSubmit { error }
-                })?,
+                std::sync::Arc::new(
+                    TopologySidecar::new_profiled(
+                        entry.organism_id,
+                        profile_identity,
+                        TopologicalMapConfig::default(),
+                    )
+                    .map_err(|error| {
+                        CuratedFounderResetRuntimeError::GpuResidencyPreSubmit { error }
+                    })?,
+                ),
             );
             ordered_entries.push(GpuCuratedResidencyEntry {
                 organism_id: entry.organism_id,
@@ -6218,6 +6547,7 @@ impl GpuLiveBrainRuntime {
             residents: BTreeMap::new(),
             appearances: CreatureAppearanceCache::default(),
             memories: BTreeMap::new(),
+            staged_memories_rollback: StagedMemoriesRollback::default(),
             topologies: BTreeMap::new(),
             sleep_journal_neural_authorities: BTreeMap::new(),
             live_policy_exact_base_required: false,
@@ -6248,6 +6578,7 @@ impl GpuLiveBrainRuntime {
             sealed_patch_count: 0,
             restored_replay_patches: Vec::new(),
             last_sealed_patches: Vec::new(),
+            staged_last_sealed_patches_rollback: StagedLastSealedPatchesRollback::Inactive,
             observe_sidecars: options.observe_sidecars,
             retain_sealed_patch_history: options.retain_sealed_patch_history,
             last_learning_receipts: Vec::new(),
@@ -6617,8 +6948,12 @@ impl GpuLiveBrainRuntime {
                         ..
                     } = exact_cognitive_state;
                     let attention_hysteresis = cognitive_context.attention.hysteresis;
-                    let last_cognitive_context = Some(cognitive_context);
-                    let last_selected_motor_bundle = selected_motor_bundle;
+                    let last_cognitive_context =
+                        Some(StoredCognitiveContext::Materialized(std::sync::Arc::new(
+                            cognitive_context,
+                        )));
+                    let last_selected_motor_bundle =
+                        selected_motor_bundle.map(std::sync::Arc::new);
                     let last_cognitive_work = cognitive_work;
                     let last_structural_edit_receipts = structural_edit_receipts;
                     let life_statistics = restored
@@ -6644,9 +6979,14 @@ impl GpuLiveBrainRuntime {
                     };
                     let resident = ResidentCognition {
                         neural_receptors: ResidentNeuralReceptors::compile(&authority.phenotype)?,
+                        factorized_motor_channels: authority
+                            .phenotype
+                            .candidate_decoder()
+                            .factorized_motor_channels(&authority.phenotype)?
+                            .into(),
                         approximate_cache: Default::default(),
                         phenotype: std::sync::Arc::new(authority.phenotype.clone()),
-                        genome: authority.genome.clone(),
+                        genome: std::sync::Arc::new(authority.genome.clone()),
                         development: authority.development.clone(),
                         compiler_inputs: std::sync::Arc::new(authority.compiler_inputs.clone()),
                         legacy_nano512_compatibility_receipt: authority
@@ -6705,7 +7045,7 @@ impl GpuLiveBrainRuntime {
                 runtime.handles.insert(raw, handle);
                 runtime.residents.insert(raw, resident);
                 runtime.memories.insert(raw, memory);
-                runtime.topologies.insert(raw, topology);
+                runtime.topologies.insert(raw, std::sync::Arc::new(topology));
                 runtime.restored_replay_patches.extend(replay_patches);
                 tracked_object_states.push(tracked_objects);
                 if let Some(discard) = discarded_eligibility {
@@ -6729,7 +7069,7 @@ impl GpuLiveBrainRuntime {
                 runtime.handles.insert(raw, handle);
                 runtime.residents.insert(raw, resident);
                 runtime.memories.insert(raw, memory);
-                runtime.topologies.insert(raw, topology);
+                runtime.topologies.insert(raw, std::sync::Arc::new(topology));
             }
         }
         if let Err(error) = runtime
@@ -6910,20 +7250,20 @@ impl GpuLiveBrainRuntime {
         resident: &ResidentCognition,
         checkpoint_tick: Tick,
     ) -> Result<ExactCognitiveHostSnapshotV1, GameAppShellError> {
-        let mut cognitive_context =
-            resident
-                .last_cognitive_context
-                .clone()
-                .unwrap_or(CognitiveContextFrame::empty(
-                    organism_id,
-                    ExperienceSequenceId(resident.next_sequence.max(1)),
-                    checkpoint_tick,
-                )?);
+        let mut cognitive_context = resident
+            .last_cognitive_context
+            .as_ref()
+            .and_then(StoredCognitiveContext::materialize)
+            .unwrap_or(CognitiveContextFrame::empty(
+                organism_id,
+                ExperienceSequenceId(resident.next_sequence.max(1)),
+                checkpoint_tick,
+            )?);
         cognitive_context.world_tick = checkpoint_tick;
         cognitive_context.attention.world_tick = checkpoint_tick;
         cognitive_context.validate_contract()?;
 
-        let mut selected_motor_bundle = resident.last_selected_motor_bundle.clone();
+        let mut selected_motor_bundle = resident.last_selected_motor_bundle.as_deref().cloned();
         if let Some(bundle) = &mut selected_motor_bundle {
             bundle.tick = checkpoint_tick;
             bundle.validate_contract()?;
@@ -7091,7 +7431,7 @@ impl GpuLiveBrainRuntime {
                 .handles
                 .get(&organism_id.raw())
                 .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
-            if resident.genome != admission.phenotype.brain_genome
+            if *resident.genome != admission.phenotype.brain_genome
                 || handle.organism_id() != organism_id
                 || handle.phenotype_hash() != resident.phenotype.phenotype_hash()
             {
@@ -7223,7 +7563,9 @@ impl GpuLiveBrainRuntime {
             self.backend.remove_brain(handle)?;
             self.handles.remove(&raw);
             self.residents.remove(&raw);
-            self.memories.remove(&raw);
+            let previous_memory = self.memories.remove(&raw);
+            self.staged_memories_rollback
+                .record_replaced(raw, previous_memory);
             self.topologies.remove(&raw);
         }
 
@@ -7285,14 +7627,15 @@ impl GpuLiveBrainRuntime {
             }
             self.handles.insert(raw, handle);
             self.residents.insert(raw, resident);
-            self.memories.insert(raw, memory);
-            self.topologies.insert(raw, topology);
+            let previous_memory = self.memories.insert(raw, memory);
+            self.staged_memories_rollback
+                .record_replaced(raw, previous_memory);
+            self.topologies.insert(raw, std::sync::Arc::new(topology));
         }
         if !self.retain_sealed_patch_history {
             self.retain_bounded_replay_patches(&[]);
         }
-        self.last_sealed_patches
-            .retain(|patch| self.handles.contains_key(&patch.header().organism_id.raw()));
+        self.retain_live_last_sealed_patches();
         let resident_set_after = self.handles.keys().copied().collect::<BTreeSet<_>>();
         // Every resident was admitted above. Retirements can precede this call,
         // so compare cache size rather than only the before/after resident sets.
@@ -7463,7 +7806,9 @@ impl GpuLiveBrainRuntime {
             self.handles.remove(&raw);
         }
         self.residents.remove(&raw);
-        self.memories.remove(&raw);
+        let previous_memory = self.memories.remove(&raw);
+        self.staged_memories_rollback
+            .record_replaced(raw, previous_memory);
         self.training_sampling_resume.remove(&raw);
         self.topologies.remove(&raw);
         self.retained_learning.remove(&raw);
@@ -7484,8 +7829,7 @@ impl GpuLiveBrainRuntime {
         if !self.retain_sealed_patch_history {
             self.retain_bounded_replay_patches(&[]);
         }
-        self.last_sealed_patches
-            .retain(|patch| self.handles.contains_key(&patch.header().organism_id.raw()));
+        self.retain_live_last_sealed_patches();
         Ok(receipt)
     }
 
@@ -8023,6 +8367,8 @@ impl GpuLiveBrainRuntime {
             staged_sleep.restore(self);
         } else {
             self.staged_sealed_patches_rollback = StagedSealedPatchesRollback::Inactive;
+            self.staged_memories_rollback.commit();
+            self.staged_last_sealed_patches_rollback = StagedLastSealedPatchesRollback::Inactive;
         }
         self.performance_metrics.rollback_clone_calls = self
             .performance_metrics
@@ -8198,6 +8544,22 @@ impl GpuLiveBrainRuntime {
             &mut self.staged_sealed_patches_rollback,
             additions,
         );
+    }
+
+    pub(super) fn retain_live_last_sealed_patches(&mut self) {
+        if self
+            .last_sealed_patches
+            .iter()
+            .all(|patch| self.handles.contains_key(&patch.header().organism_id.raw()))
+        {
+            return;
+        }
+        materialize_staged_last_sealed_patches_rollback(
+            &mut self.staged_last_sealed_patches_rollback,
+            &self.last_sealed_patches,
+        );
+        self.last_sealed_patches
+            .retain(|patch| self.handles.contains_key(&patch.header().organism_id.raw()));
     }
 
     /// Returns the canonical latest sealed patch for one live organism.
@@ -8700,7 +9062,8 @@ impl GpuLiveBrainRuntime {
         self.residents
             .get(&organism.raw())?
             .last_cognitive_context
-            .as_ref()
+            .as_ref()?
+            .as_projection_context()
             .filter(|context| context.sequence_id == sequence)
     }
 
@@ -9380,6 +9743,419 @@ impl GpuLiveBrainRuntime {
         let seal_started = Instant::now();
         let mut sealed = Vec::with_capacity(prepared.len());
         let seal_result = (|| -> Result<(), GameAppShellError> {
+            if prepared.len() >= 8 && rollback == WorldMutationRollback::EnclosingStagedTick {
+                let mut batch = self.world.begin_registered_motor_batch()?;
+                let sealed_patch_count = self.sealed_patch_count;
+                let cognitive_work_cost_policy = self.cognitive_work_cost_policy;
+                let schedule_sleep = self.schedule_sleep;
+                struct PostMotorSealWorkItem {
+                    handle: GpuBrainHandle,
+                    pending_eligibility: Option<PendingEligibilityReceipt>,
+                    cognitive_context_digest: [u64; 4],
+                    neural_receptors: Option<NeuralReceptorFrame>,
+                    resident: ResidentCognition,
+                    frame: PerceptionFrame,
+                    memory: MemoryRecallReceipt,
+                    sequence_id: ExperienceSequenceId,
+                    outcome_tick: Tick,
+                    cognitive_context: Option<CognitiveContextFrame>,
+                    work: BrainWorkReceipt,
+                    v11_work: GpuV11WorkReceipt,
+                    pre_action: Option<PreActionSnapshot>,
+                    decision: Option<DecisionSnapshot>,
+                    motor_bundle: Option<MotorCommandBundle>,
+                    frozen_prediction: Option<SuccessorPrediction>,
+                    motor_receipt: Option<alife_world::HeadlessMotorTransactionReceipt>,
+                    target_state: Option<alife_core::predictive::SemanticStateVector>,
+                    dispatch_generation: u64,
+                    metabolic_turnover: f32,
+                    brain_atp_efficiency: f32,
+                    output: Option<
+                        Result<
+                            (
+                                SealedLiveSelection,
+                                CognitiveWorkReceipt,
+                                f32,
+                                alife_core::BiochemistryState,
+                                [u64; 4],
+                            ),
+                            GameAppShellError,
+                        >,
+                    >,
+                }
+                // Phase 1 (strictly sequential in roster order): apply world
+                // physical motor actions and biological interval advance.
+                let mut work_items = Vec::with_capacity(prepared.len());
+                for selection in prepared {
+                    let PreparedLiveSelection {
+                        handle,
+                        world_entity_id,
+                        pending_eligibility,
+                        frame,
+                        mut memory_recall,
+                        work,
+                        v11_work,
+                        cognitive_context_digest,
+                        sequence_id,
+                        outcome_tick,
+                        pre_action,
+                        decision,
+                        motor_bundle,
+                        frozen_prediction,
+                        neural_receptors,
+                    } = selection;
+                    let organism_id = handle.organism_id();
+                    let social_recognition = memory_recall.recognized_social_emission();
+                    let cognitive_context = memory_recall
+                        .take_cognitive_context()
+                        .ok_or(ScaffoldContractError::MissingPhaseData)?;
+                    let resident = self
+                        .residents
+                        .remove(&organism_id.raw())
+                        .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
+                    if resident.next_sequence != sequence_id.raw() {
+                        self.residents.insert(organism_id.raw(), resident);
+                        return Err(ScaffoldContractError::LearningEvidenceMismatch.into());
+                    }
+                    let dispatch_generation = decision.neural_evidence()?.dispatch_generation;
+                    let mut emissions = vec![
+                        NeuralEmission::new(
+                            NeuralEmissionClass::MotorCommitment,
+                            decision.confidence.raw(),
+                            decision.confidence.raw(),
+                        )?,
+                        NeuralEmission::new(
+                            NeuralEmissionClass::ExecutiveSustain,
+                            decision.confidence.raw(),
+                            1.0,
+                        )?,
+                    ];
+                    emissions.extend(social_recognition);
+                    let neural_emission =
+                        NeuralEmissionFrame::new(frame.tick(), dispatch_generation, emissions)?;
+                    let object_novelty = motor_bundle
+                        .channels
+                        .iter()
+                        .filter_map(|c| c.target.and_then(|t| t.entity))
+                        .filter_map(|entity| {
+                            let key = batch.entity(entity)?.tracking_provenance.canonical_key();
+                            let tracked = batch
+                                .tracked_objects()
+                                .records_for(organism_id)?
+                                .find(|r| r.tracking_key == key)?;
+                            cognitive_context
+                                .peripheral
+                                .summaries
+                                .iter()
+                                .find(|r| {
+                                    r.identity
+                                        == alife_core::StableFocusIdentity::TrackedObject(
+                                            tracked.tracked_object_id,
+                                        )
+                                })
+                                .map(|r| (entity, r.salience.novelty.raw()))
+                        })
+                        .collect::<Vec<_>>();
+                    let motor_receipt = batch
+                        .apply_with_perceived_novelty_deferred_digest(
+                            &motor_bundle,
+                            world_entity_id,
+                            &neural_emission,
+                            frame.sensory().channels.novelty_signal.raw(),
+                            &object_novelty,
+                        )
+                        .map_err(|error| match error {
+                            alife_world::HeadlessMotorTransactionError::Contract(error) => {
+                                GameAppShellError::Core(error)
+                            }
+                            alife_world::HeadlessMotorTransactionError::UnsupportedChannel(_) => {
+                                GameAppShellError::Core(
+                                    ScaffoldContractError::InvalidActionDecision,
+                                )
+                            }
+                        })?;
+                    let target_state = grounded_successor_state(
+                        &batch,
+                        world_entity_id,
+                        &motor_receipt.biology_after,
+                        frame.sensor_profile(),
+                    )?;
+                    let record = batch
+                        .organism_registry()
+                        .get(organism_id)
+                        .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
+                    let metabolic_turnover = record.phenotype().body.metabolic_turnover;
+                    let brain_atp_efficiency = record.phenotype().chemistry.brain_atp_efficiency;
+                    work_items.push(PostMotorSealWorkItem {
+                        handle,
+                        pending_eligibility: Some(pending_eligibility),
+                        cognitive_context_digest,
+                        neural_receptors: Some(neural_receptors),
+                        resident,
+                        frame,
+                        memory: memory_recall.receipt().clone(),
+                        sequence_id,
+                        outcome_tick,
+                        cognitive_context: Some(cognitive_context),
+                        work,
+                        v11_work,
+                        pre_action: Some(pre_action),
+                        decision: Some(decision),
+                        motor_bundle: Some(motor_bundle),
+                        frozen_prediction,
+                        motor_receipt: Some(motor_receipt),
+                        target_state: Some(target_state),
+                        dispatch_generation,
+                        metabolic_turnover,
+                        brain_atp_efficiency,
+                        output: None,
+                    });
+                }
+                // Phase 2 (parallel per-organism): predictor learning, biochemistry
+                // JSON digest, outcome/patch sealing, and language grounding.
+                let available = thread::available_parallelism().map_or(1, usize::from);
+                let workers = preparation_worker_count(work_items.len(), available);
+                cpu_preparation::run_parallel_mut(&mut work_items, workers, |item| {
+                    let organism_id = item.handle.organism_id();
+                    item.output = Some((|| -> Result<_, GameAppShellError> {
+                        let cognitive_context = item
+                            .cognitive_context
+                            .take()
+                            .ok_or(ScaffoldContractError::MissingPhaseData)?;
+                        let pre_action = item
+                            .pre_action
+                            .take()
+                            .ok_or(ScaffoldContractError::MissingPhaseData)?;
+                        let decision = item
+                            .decision
+                            .take()
+                            .ok_or(ScaffoldContractError::MissingPhaseData)?;
+                        let motor_bundle = item
+                            .motor_bundle
+                            .take()
+                            .ok_or(ScaffoldContractError::MissingPhaseData)?;
+                        let motor_receipt = item
+                            .motor_receipt
+                            .take()
+                            .ok_or(ScaffoldContractError::MissingPhaseData)?;
+                        let target_state = item
+                            .target_state
+                            .take()
+                            .ok_or(ScaffoldContractError::MissingPhaseData)?;
+                        let pending_eligibility = item
+                            .pending_eligibility
+                            .take()
+                            .ok_or(ScaffoldContractError::MissingPhaseData)?;
+                        let neural_receptors = item
+                            .neural_receptors
+                            .take()
+                            .ok_or(ScaffoldContractError::MissingPhaseData)?;
+                        let source_state = grounded_semantic_state_from_frame(&item.frame)?;
+                        let motor_condition =
+                            JointMotorCondition::from_validated_bundle(&motor_bundle)?;
+                        let physical = motor_receipt.joint.execution;
+                        let succeeded = motor_receipt.succeeded;
+                        let motor_execution = crate::LiveMotorExecutionTrace {
+                            requested_channels: motor_receipt.bundle.channels,
+                            channel_receipts: motor_receipt.channel_receipts,
+                        };
+                        let prediction_target = PredictionTargetReceipt::for_successor(
+                            organism_id,
+                            item.sequence_id,
+                            decision.selected_action.action_id,
+                            item.frame.tick(),
+                            item.frame.frame_digest().0,
+                            source_state,
+                            motor_condition,
+                            target_state,
+                        )?;
+                        let prediction_update = match item.frozen_prediction.take() {
+                            Some(forecast) => item
+                                .resident
+                                .predictor
+                                .observe_frozen(&prediction_target, &forecast)?,
+                            None => item.resident.predictor.observe(&prediction_target)?,
+                        };
+                        let (prediction_view, grounded_prediction_error) =
+                            alife_runtime::canonical_preparation::build_prediction_evidence(
+                                &cognitive_context.prediction,
+                                &prediction_target,
+                                &prediction_update.error,
+                                prediction_update.prediction.category_coverage,
+                            )?;
+                        let continuation_work = cognitive_context
+                            .cognitive_projection
+                            .as_ref()
+                            .map_or(0, |projection| {
+                                projection
+                                    .candidates
+                                    .iter()
+                                    .filter_map(|candidate| candidate.continuation.as_ref())
+                                    .map(|next| next.prediction.predicted_successor.len() as u64)
+                                    .sum::<u64>()
+                            });
+                        let cognitive_work = cognitive_work_receipt(
+                            &cognitive_context,
+                            &item.memory,
+                            &item.work.counters,
+                            &item.v11_work,
+                            (prediction_update.error.len() as u64)
+                                .saturating_add(continuation_work),
+                            item.frame
+                                .grip_proprioception()
+                                .map_or(0, |r| r.work_units()),
+                        )?;
+                        let requested_debit =
+                            cognitive_work_cost_policy.energy_debit(&cognitive_work)?
+                                * item.metabolic_turnover
+                                * (alife_core::ContinuousLocus::midpoint_value(0.52, 0.60)
+                                    - item.brain_atp_efficiency)
+                                    .exp2();
+                        let mut biology_after = motor_receipt.biology_after;
+                        let applied_debit = biology_after
+                            .body
+                            .debit_energy_pro_rata(requested_debit)?;
+                        biology_after = biology_after.with_prediction_residual_pulse(
+                            item.sequence_id,
+                            item.dispatch_generation,
+                            grounded_prediction_error,
+                            1.0,
+                        )?;
+                        let body_digest =
+                            alife_world::body_biochemistry_digest_for_runtime(&biology_after)?;
+                        let physiology = alife_core::MeasuredPhysiologyTransition::new(
+                            motor_receipt.biology_before,
+                            biology_after,
+                        )?;
+                        let mut outcome = PostActionOutcome::new(
+                            organism_id,
+                            item.sequence_id,
+                            item.outcome_tick,
+                            succeeded,
+                            physical,
+                            physiology.homeostatic_delta,
+                            SignedValence::ZERO,
+                            NormalizedScalar::new(if succeeded { 0.0 } else { 1.0 })?,
+                            NormalizedScalar::new(physiology.aversive_harm())?,
+                            physiology.energy_delta,
+                            NormalizedScalar::new(grounded_prediction_error)?,
+                        )?
+                        .with_measured_physiology(physiology)?;
+                        outcome.contradiction_observed = !succeeded;
+                        outcome = outcome.with_v12_joint(motor_receipt.joint, cognitive_work)?;
+                        let selected_action_kind = decision.selected_action.kind;
+                        let selected_action_id = decision.selected_action.action_id;
+                        let target_entity = decision.selected_action.target_entity;
+                        item.resident.last_selected_motor_bundle =
+                            Some(std::sync::Arc::new(motor_bundle.clone()));
+                        item.resident.last_cognitive_work = cognitive_work;
+                        let patch = ExperiencePatch::new_v12_with_decision_validated(
+                            pre_action,
+                            decision,
+                            motor_bundle,
+                            outcome,
+                            prediction_target,
+                            cognitive_work,
+                            cognitive_context,
+                            Some(item.cognitive_context_digest),
+                        )?;
+                        item.resident.last_cognitive_context =
+                            Some(StoredCognitiveContext::FromSealedPatch {
+                                patch: patch.clone(),
+                                prediction: prediction_view,
+                            });
+                        item.resident
+                            .language_grounding
+                            .observe_sealed_runtime(&patch)?;
+                        item.resident.next_sequence = item
+                            .resident
+                            .next_sequence
+                            .checked_add(1)
+                            .ok_or(ScaffoldContractError::InvalidId)?;
+                        let mut causal_stages = Vec::with_capacity(8);
+                        if schedule_sleep {
+                            causal_stages.extend([
+                                LiveBrainCausalStage::EvaluateSleep,
+                                LiveBrainCausalStage::AdvanceSleep,
+                            ]);
+                        }
+                        causal_stages.extend([
+                            LiveBrainCausalStage::GatherSensory,
+                            LiveBrainCausalStage::RecallMemory,
+                            LiveBrainCausalStage::GpuBrainTick,
+                            LiveBrainCausalStage::ExecuteAction,
+                            LiveBrainCausalStage::MeasureOutcome,
+                            LiveBrainCausalStage::SealPatch,
+                        ]);
+                        let summary = LiveBrainTickSummary {
+                            schema: G03_LIVE_BRAIN_LOOP_SCHEMA,
+                            schema_version: G03_LIVE_BRAIN_LOOP_SCHEMA_VERSION,
+                            organism_id,
+                            tick_before: item.frame.tick(),
+                            tick_after: item.outcome_tick,
+                            world_tick_before: item.frame.tick(),
+                            world_tick_after: item.outcome_tick,
+                            status: BrainTickStatus::Normal,
+                            selected_action_kind: Some(selected_action_kind),
+                            selected_action_id: Some(selected_action_id),
+                            target_entity,
+                            patch_sealed: true,
+                            patch_sequence_id: Some(item.sequence_id.raw()),
+                            patch_success: Some(patch.outcome().success),
+                            physical_contact: Some(patch.outcome().physical.contact),
+                            action_failure: None,
+                            motor_execution: Some(motor_execution),
+                            sealed_patch_count: sealed_patch_count.saturating_add(1),
+                            packed_record_count: 0,
+                            memory_updates: 0,
+                            topology_updates: 0,
+                            learning_updates: 0,
+                            invalid_or_rejected_action_count: u32::from(!succeeded),
+                            last_diagnostic: None,
+                            causal_stages,
+                        };
+                        Ok((
+                            SealedLiveSelection {
+                                handle: item.handle,
+                                pending_eligibility,
+                                cognitive_context_digest: item.cognitive_context_digest,
+                                summary,
+                                patch,
+                                neural_receptors,
+                            },
+                            cognitive_work,
+                            applied_debit,
+                            biology_after,
+                            body_digest,
+                        ))
+                    })());
+                });
+                // Phase 3 (strictly sequential in roster order): restore resident
+                // ownership and seal the precomputed biochemistry state into world.
+                let mut outputs = Vec::with_capacity(work_items.len());
+                for item in work_items {
+                    let organism_id = item.handle.organism_id();
+                    self.residents.insert(organism_id.raw(), item.resident);
+                    outputs.push((organism_id, item.output.expect("post-motor seal completed")));
+                }
+                for (organism_id, output) in outputs {
+                    let (selection, cognitive_work, applied_debit, biology_after, body_digest) =
+                        output?;
+                    batch
+                        .commit_precomputed_cognitive_work_and_prediction_pulse(
+                            organism_id,
+                            cognitive_work,
+                            applied_debit,
+                            biology_after,
+                            body_digest,
+                        )
+                        .map_err(|error| GameAppShellError::InvalidProductionFrontend {
+                            message: error.to_string(),
+                        })?;
+                    sealed.push(selection);
+                }
+                return Ok(());
+            }
             let mut world =
                 if prepared.len() > 1 && rollback == WorldMutationRollback::EnclosingStagedTick {
                     MotorSealWorld::Batch(self.world.begin_registered_motor_batch()?)
@@ -9512,17 +10288,13 @@ impl GpuLiveBrainRuntime {
             .iter()
             .flatten()
             .any(|token| token.source_kind == UtteranceSourceKind::Player);
-        let factorized_channels = resident
-            .phenotype
-            .candidate_decoder()
-            .factorized_motor_channels(&resident.phenotype)?;
         let motor_bundle = factorized_motor_bundle_for_candidates(
             organism_id,
             sequence_id,
             frame.tick(),
             &frame,
             gpu_tick.factorized_motor_candidates,
-            &factorized_channels,
+            &resident.factorized_motor_channels,
             &command,
             gpu_tick.selection.candidate_index,
             gpu_tick.speech_payload.as_ref(),
@@ -9558,7 +10330,7 @@ impl GpuLiveBrainRuntime {
             gpu_tick.selection.candidate_index,
         )?;
         let source_state = grounded_semantic_state_from_frame(&frame)?;
-        let motor_condition = JointMotorCondition::from_bundle(&motor_bundle)?;
+        let motor_condition = JointMotorCondition::from_validated_bundle(&motor_bundle)?;
         let resident = residents
             .get(&organism_id.raw())
             .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
@@ -9601,7 +10373,7 @@ impl GpuLiveBrainRuntime {
             world_entity_id,
             pending_eligibility,
             frame,
-            memory_recall,
+            mut memory_recall,
             work,
             v11_work,
             cognitive_context_digest,
@@ -9614,11 +10386,10 @@ impl GpuLiveBrainRuntime {
             neural_receptors,
         } = prepared;
         let organism_id = handle.organism_id();
-        let cognitive_context = memory_recall
-            .cognitive_context()
-            .cloned()
-            .ok_or(ScaffoldContractError::MissingPhaseData)?;
         let social_recognition = memory_recall.recognized_social_emission();
+        let cognitive_context = memory_recall
+            .take_cognitive_context()
+            .ok_or(ScaffoldContractError::MissingPhaseData)?;
         let sealed = seal_selection_in_world(
             world,
             residents,
@@ -9635,6 +10406,7 @@ impl GpuLiveBrainRuntime {
                 sequence_id,
                 outcome_tick,
                 cognitive_context,
+                cognitive_context_digest: Some(cognitive_context_digest),
                 work,
                 v11_work,
                 pre_action,
@@ -9808,16 +10580,26 @@ impl GpuLiveBrainRuntime {
         };
 
         let cognitive_authority_seal_started = Instant::now();
+        let audited_cognition = self.uses_audited_cognition();
         let mut authority_receipts = Vec::with_capacity(sealed.len());
         for (index, selection) in sealed.iter().enumerate() {
             let organism_id = selection.handle.organism_id();
             let hash_started = Instant::now();
-            let authority_receipt = self.backend.authority_receipt_for_sealed_outcome(
-                selection.handle,
-                &selection.pending_eligibility,
-                learning.as_ref().and_then(|receipts| receipts.get(index)),
-                &selection.patch,
-            )?;
+            let authority_receipt = if audited_cognition {
+                self.backend.authority_receipt_for_sealed_outcome(
+                    selection.handle,
+                    &selection.pending_eligibility,
+                    learning.as_ref().and_then(|receipts| receipts.get(index)),
+                    &selection.patch,
+                )?
+            } else {
+                self.backend.authority_receipt_for_sealed_outcome_runtime(
+                    selection.handle,
+                    &selection.pending_eligibility,
+                    learning.as_ref().and_then(|receipts| receipts.get(index)),
+                    &selection.patch,
+                )?
+            };
             authority_receipt.validate()?;
             let topology_digest = self
                 .topologies
@@ -9937,7 +10719,16 @@ impl GpuLiveBrainRuntime {
                 .get(&organism_id.raw())
                 .copied()
             {
-                self.last_sealed_patches[index] = patch;
+                let previous = std::mem::replace(&mut self.last_sealed_patches[index], patch);
+                if let StagedLastSealedPatchesRollback::Clean {
+                    original_len,
+                    replaced,
+                } = &mut self.staged_last_sealed_patches_rollback
+                {
+                    if index < *original_len {
+                        replaced.push((index, previous));
+                    }
+                }
             } else {
                 last_patch_index_by_organism
                     .insert(organism_id.raw(), self.last_sealed_patches.len());
@@ -9953,6 +10744,65 @@ impl GpuLiveBrainRuntime {
     fn observe_sealed_memory(&mut self, sealed: &[SealedLiveSelection]) -> Vec<bool> {
         let audited = self.uses_audited_cognition();
         let mut memory_updates = Vec::with_capacity(sealed.len());
+        if sealed.len() >= 8 {
+            struct MemoryWorkItem<'a> {
+                organism_id: OrganismId,
+                memory: Option<MemorySidecarState>,
+                patch: &'a ExperiencePatch,
+                result: Option<
+                    Result<
+                        (
+                            alife_core::memory::MemoryUpdateReceipt,
+                            alife_core::memory::MemorySidecarObservationUndo,
+                        ),
+                        ScaffoldContractError,
+                    >,
+                >,
+            }
+            let mut work = Vec::with_capacity(sealed.len());
+            for selection in sealed {
+                let organism_id = selection.handle.organism_id();
+                if !audited && approximate_cognition::important_outcome(selection.patch.outcome()) {
+                    if let Some(resident) = self.residents.get_mut(&organism_id.raw()) {
+                        std::sync::Arc::make_mut(&mut resident.approximate_cache).force_refresh =
+                            true;
+                    }
+                }
+                work.push(MemoryWorkItem {
+                    organism_id,
+                    memory: self.memories.remove(&organism_id.raw()),
+                    patch: &selection.patch,
+                    result: None,
+                });
+            }
+            let available = thread::available_parallelism().map_or(1, usize::from);
+            let workers = preparation_worker_count(work.len(), available);
+            cpu_preparation::run_parallel_mut(&mut work, workers, |item| {
+                item.result = Some(match item.memory.as_mut() {
+                    Some(memory) => memory.observe_sealed_patch_with_undo(item.patch, !audited),
+                    None => Err(ScaffoldContractError::BrainOwnershipMismatch),
+                });
+            });
+            for item in work {
+                if let Some(memory) = item.memory {
+                    self.memories.insert(item.organism_id.raw(), memory);
+                }
+                match item.result.expect("memory observation completed") {
+                    Ok((receipt, undo)) => {
+                        self.staged_memories_rollback
+                            .record_observation_undo(item.organism_id.raw(), undo);
+                        self.last_memory_update_receipts.push(receipt);
+                        memory_updates.push(true);
+                    }
+                    Err(error) => {
+                        self.last_memory_observation_errors
+                            .push((item.organism_id, error));
+                        memory_updates.push(false);
+                    }
+                }
+            }
+            return memory_updates;
+        }
         for selection in sealed {
             let organism_id = selection.handle.organism_id();
             if !audited && approximate_cognition::important_outcome(selection.patch.outcome()) {
@@ -9961,17 +10811,13 @@ impl GpuLiveBrainRuntime {
                 }
             }
             let observation = match self.memories.get_mut(&organism_id.raw()) {
-                Some(memory) => {
-                    if audited {
-                        memory.observe_sealed_patch(&selection.patch)
-                    } else {
-                        memory.observe_sealed_patch_runtime(&selection.patch)
-                    }
-                }
+                Some(memory) => memory.observe_sealed_patch_with_undo(&selection.patch, !audited),
                 None => Err(ScaffoldContractError::BrainOwnershipMismatch),
             };
             match observation {
-                Ok(receipt) => {
+                Ok((receipt, undo)) => {
+                    self.staged_memories_rollback
+                        .record_observation_undo(organism_id.raw(), undo);
                     self.last_memory_update_receipts.push(receipt);
                     memory_updates.push(true);
                 }
@@ -9987,6 +10833,107 @@ impl GpuLiveBrainRuntime {
 
     fn observe_sealed_topology(&mut self, sealed: &[SealedLiveSelection]) -> Vec<bool> {
         let audited = self.uses_audited_cognition();
+        if !audited && sealed.len() >= 8 {
+            enum TopologyWorkSlot<'a> {
+                Deferred(TopologyObservationDisposition),
+                Missing(OrganismId),
+                Observe {
+                    organism_id: OrganismId,
+                    sidecar: std::sync::Arc<TopologySidecar>,
+                    patch: &'a ExperiencePatch,
+                    tick: Tick,
+                    disposition: Option<TopologyObservationDisposition>,
+                },
+            }
+            let mut work = Vec::with_capacity(sealed.len());
+            let mut active_count = 0usize;
+            for selection in sealed {
+                let organism_id = selection.handle.organism_id();
+                let cache = &mut self
+                    .residents
+                    .get_mut(&organism_id.raw())
+                    .expect("sealed resident remains owned")
+                    .approximate_cache;
+                if !approximate_cognition::should_observe_topology(cache, selection.patch.outcome())
+                {
+                    work.push(TopologyWorkSlot::Deferred(
+                        TopologyObservationDisposition::DeferredRuntimeCadence {
+                            organism_id,
+                            tick: selection.patch.outcome().outcome_tick,
+                        },
+                    ));
+                    continue;
+                }
+                std::sync::Arc::make_mut(cache).last_topology_tick =
+                    Some(selection.patch.outcome().outcome_tick);
+                match self.topologies.remove(&organism_id.raw()) {
+                    Some(sidecar) if sidecar.organism_id() == organism_id => {
+                        active_count += 1;
+                        work.push(TopologyWorkSlot::Observe {
+                            organism_id,
+                            sidecar,
+                            patch: &selection.patch,
+                            tick: selection.patch.outcome().outcome_tick,
+                            disposition: None,
+                        });
+                    }
+                    Some(other) => {
+                        self.topologies.insert(organism_id.raw(), other);
+                        work.push(TopologyWorkSlot::Missing(organism_id));
+                    }
+                    None => work.push(TopologyWorkSlot::Missing(organism_id)),
+                }
+            }
+            let observe_started = self.performance_measurement_enabled.then(Instant::now);
+            let available = thread::available_parallelism().map_or(1, usize::from);
+            let workers = if active_count >= 4 {
+                preparation_worker_count(work.len(), available)
+            } else {
+                1
+            };
+            cpu_preparation::run_parallel_mut(&mut work, workers, |slot| {
+                if let TopologyWorkSlot::Observe {
+                    sidecar,
+                    patch,
+                    tick,
+                    disposition,
+                    ..
+                } = slot
+                {
+                    let inner = std::sync::Arc::make_mut(sidecar);
+                    let receipt =
+                        inner.observe_sealed_patch_and_advance_lifecycle_receipt(patch, *tick);
+                    *disposition = Some(TopologyObservationDisposition::Observed(Box::new(receipt)));
+                }
+            });
+            if let Some(started) = observe_started {
+                self.performance_metrics.sidecar_topology_observe_wall_ns = self
+                    .performance_metrics
+                    .sidecar_topology_observe_wall_ns
+                    .saturating_add(elapsed_ns(started));
+            }
+            let mut topology_updates = Vec::with_capacity(sealed.len());
+            for slot in work {
+                let disposition = match slot {
+                    TopologyWorkSlot::Deferred(d) => d,
+                    TopologyWorkSlot::Missing(organism_id) => {
+                        TopologyObservationDisposition::RejectedMissingOwner { organism_id }
+                    }
+                    TopologyWorkSlot::Observe {
+                        organism_id,
+                        sidecar,
+                        disposition,
+                        ..
+                    } => {
+                        self.topologies.insert(organism_id.raw(), sidecar);
+                        disposition.expect("topology observation completed")
+                    }
+                };
+                topology_updates.push(disposition.was_observed());
+                self.last_topology_observations.push(disposition);
+            }
+            return topology_updates;
+        }
         let mut topology_updates = Vec::with_capacity(sealed.len());
         for selection in sealed {
             let organism_id = selection.handle.organism_id();
@@ -10012,23 +10959,40 @@ impl GpuLiveBrainRuntime {
             }
             let disposition = match self.topologies.get_mut(&organism_id.raw()) {
                 Some(sidecar) if sidecar.organism_id() == organism_id => {
+                    let sidecar = std::sync::Arc::make_mut(sidecar);
                     let observe_started = self.performance_measurement_enabled.then(Instant::now);
-                    let receipt = sidecar.observe_sealed_patch(&selection.patch);
-                    if let Some(started) = observe_started {
-                        self.performance_metrics.sidecar_topology_observe_wall_ns = self
-                            .performance_metrics
-                            .sidecar_topology_observe_wall_ns
-                            .saturating_add(elapsed_ns(started));
-                    }
-                    let lifecycle_started = self.performance_measurement_enabled.then(Instant::now);
-                    let _lifecycle_result =
-                        sidecar.advance_lifecycle(selection.patch.outcome().outcome_tick);
-                    if let Some(started) = lifecycle_started {
-                        self.performance_metrics.sidecar_topology_lifecycle_wall_ns = self
-                            .performance_metrics
-                            .sidecar_topology_lifecycle_wall_ns
-                            .saturating_add(elapsed_ns(started));
-                    }
+                    let receipt = if audited {
+                        let receipt = sidecar.observe_sealed_patch(&selection.patch);
+                        if let Some(started) = observe_started {
+                            self.performance_metrics.sidecar_topology_observe_wall_ns = self
+                                .performance_metrics
+                                .sidecar_topology_observe_wall_ns
+                                .saturating_add(elapsed_ns(started));
+                        }
+                        let lifecycle_started =
+                            self.performance_measurement_enabled.then(Instant::now);
+                        let _lifecycle_result =
+                            sidecar.advance_lifecycle(selection.patch.outcome().outcome_tick);
+                        if let Some(started) = lifecycle_started {
+                            self.performance_metrics.sidecar_topology_lifecycle_wall_ns = self
+                                .performance_metrics
+                                .sidecar_topology_lifecycle_wall_ns
+                                .saturating_add(elapsed_ns(started));
+                        }
+                        receipt
+                    } else {
+                        let receipt = sidecar.observe_sealed_patch_and_advance_lifecycle_receipt(
+                            &selection.patch,
+                            selection.patch.outcome().outcome_tick,
+                        );
+                        if let Some(started) = observe_started {
+                            self.performance_metrics.sidecar_topology_observe_wall_ns = self
+                                .performance_metrics
+                                .sidecar_topology_observe_wall_ns
+                                .saturating_add(elapsed_ns(started));
+                        }
+                        receipt
+                    };
                     TopologyObservationDisposition::Observed(Box::new(receipt))
                 }
                 _ => TopologyObservationDisposition::RejectedMissingOwner { organism_id },
@@ -10130,7 +11094,9 @@ impl GpuLiveBrainRuntime {
         &self,
         organism_id: OrganismId,
     ) -> Option<&TopologySidecar> {
-        self.topologies.get(&organism_id.raw())
+        self.topologies
+            .get(&organism_id.raw())
+            .map(std::sync::Arc::as_ref)
     }
 
     #[cfg(feature = "gpu-tests")]
@@ -11178,7 +12144,7 @@ mod tests {
             .clone();
         let birth_resident = runtime.residents.get(&organism_id.raw()).unwrap();
         assert_eq!(
-            birth_resident.genome,
+            *birth_resident.genome,
             birth_record.phenotype().brain_genome.clone()
         );
         assert_ne!(
@@ -11260,7 +12226,7 @@ mod tests {
             organism_id
         );
         assert_eq!(
-            restored_resident.genome,
+            *restored_resident.genome,
             restored_record.phenotype().brain_genome.clone()
         );
         assert_eq!(restored_resident.phenotype, source_phenotype);
