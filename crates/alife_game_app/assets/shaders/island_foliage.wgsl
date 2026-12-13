@@ -1,6 +1,7 @@
 #import bevy_pbr::{
     forward_io::{Vertex, VertexOutput, FragmentOutput},
     mesh_functions,
+    pbr_bindings,
     mesh_view_bindings::{globals, view},
     pbr_fragment::pbr_input_from_standard_material,
     pbr_functions::{alpha_discard, apply_pbr_lighting, main_pass_post_lighting_processing},
@@ -296,13 +297,13 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         painted.color.a = 1.0;
     }
 #endif
-    var surface = pbr_input_from_standard_material(painted, is_front || wind.settings.x > 0.5 || distant);
     // Authored cover comes in a single mesh without plant roots. Clip it
     // at the paving after wind displacement. Keep leaves and trees intact.
     if wind.settings.x == 1.0 && pavilion_verge(in.world_position.xz) < 0.16 {
         discard;
     }
     var transmission = wind.settings.z;
+    var cutoff = 0.40;
 #ifdef VERTEX_UVS_A
 #ifdef VERTEX_COLORS
     if paired {
@@ -313,7 +314,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         let local = in.uv * 2.0 - 1.0;
         let edge = smoothstep(0.61,1.21,dot(local,local));
         let fine = smoothstep(0.09,0.56,footprint);
-        let cutoff = mix(0.40, 0.15 + 0.39*edge, fine);
+        cutoff = mix(0.40, 0.15 + 0.39*edge, fine);
         // The same screen sample belongs to exactly one crown. No time
         // component, so a stationary camera never crawls through the blend.
         let dither = fract(52.982 * fract(dot(floor(in.position.xy), vec2(0.06711056,0.00583715))));
@@ -328,11 +329,41 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             if dither < max(in.color.a, intrusion) {
                 discard;
             }
+        } else {
+#ifdef VERTEX_UVS_B
+            if dither >= in.uv_b.x {
+                discard;
+            }
+#endif
+        }
+    }
+#endif
+    // Reject holes in the painted branch before fetching its normal, AO
+    // and roughness. Use the same UV transform and mip bias as StandardMaterial.
+#ifdef MAY_DISCARD
+#ifndef BINDLESS
+    if leaves {
+        let mat = pbr_bindings::material;
+        let uv = (mat.uv_transform * vec3(in.uv, 1.0)).xy;
+        let coverage = textureSampleBias(pbr_bindings::base_color_texture,
+            pbr_bindings::base_color_sampler,uv,view.mip_bias).a;
+        if coverage * mat.base_color.a < select(mat.alpha_cutoff, cutoff, paired) {
+            discard;
+        }
+    }
+#endif
+#endif
+#endif
+    var surface = pbr_input_from_standard_material(painted, is_front || wind.settings.x > 0.5 || distant);
+#ifdef VERTEX_UVS_A
+#ifdef VERTEX_COLORS
+    if paired {
+        if !distant {
             surface.material.alpha_cutoff = cutoff;
         } else {
 #ifdef VERTEX_UVS_B
             let crown = in.color.a > 0.5;
-            if dither >= in.uv_b.x || (crown && surface.material.base_color.a < cutoff) {
+            if crown && surface.material.base_color.a < cutoff {
                 discard;
             }
             let dye = select(in.color.rgb, surface.material.base_color.rgb, crown);

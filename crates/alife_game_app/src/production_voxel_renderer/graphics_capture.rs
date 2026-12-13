@@ -1,5 +1,6 @@
 //! In-engine screenshots, also usable when Windows desktop capture is unavailable.
 use super::*;
+mod motion;
 
 /// Reproducible footing and sightline for native review captures.
 pub(super) fn frame_review_camera(world: &mut World) {
@@ -208,6 +209,7 @@ pub(super) struct CaptureSession {
     traced_frames: u32,
     interval: f64,
     maximum: u32,
+    motion: Option<motion::Motion>,
 }
 
 #[derive(SystemParam)]
@@ -293,6 +295,18 @@ pub(super) fn capture_player_view(
             .and_then(|s| s.parse::<f64>().ok())
             .filter(|v| v.is_finite() && *v >= 1.0 / 30.0)
             .unwrap_or(0.125);
+        if let (Some(dir), Ok(rate)) = (
+            session.directory.as_deref(),
+            std::env::var("ALIFE_GRAPHICS_CAPTURE_VIDEO_FPS"),
+        ) {
+            match motion::Motion::open(dir, rate.parse().unwrap_or(0), session.maximum) {
+                Ok(recorder) => session.motion = Some(recorder),
+                Err(error) => {
+                    eprintln!("Could not start motion capture: {error}");
+                    session.maximum = 0;
+                }
+            }
+        }
         session.initialized = true;
     }
     // Fetch existing world speech only when writing evidence, without GPU readback.
@@ -385,9 +399,18 @@ pub(super) fn capture_player_view(
             }
         }
     }
-    let automatic = session.directory.is_some()
+    let now = time.elapsed_secs_f64();
+    if now >= session.next_at && !players.is_empty() {
+        if let Some(recorder) = &mut session.motion {
+            if let Some(observe) = recorder.sample(now) {
+                screenshots.request().observe(observe);
+            }
+        }
+    }
+    let automatic = session.motion.is_none()
+        && session.directory.is_some()
         && session.count < session.maximum
-        && time.elapsed_secs_f64() >= session.next_at
+        && now >= session.next_at
         && !players.is_empty();
     if !keyboard.just_pressed(KeyCode::F12) && !automatic {
         return;
@@ -531,6 +554,8 @@ pub(super) fn capture_player_view(
     screenshots
         .request()
         .observe(save_to_disk(directory.join(format!("{name}.png"))));
-    session.count += 1;
-    session.next_at = time.elapsed_secs_f64() + session.interval;
+    if session.motion.is_none() {
+        session.count += 1;
+        session.next_at = now + session.interval;
+    }
 }
