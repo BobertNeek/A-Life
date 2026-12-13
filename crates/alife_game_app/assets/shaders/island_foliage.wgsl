@@ -256,7 +256,14 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         // component, so a stationary camera never crawls through the blend.
         let dither = fract(52.982 * fract(dot(floor(in.position.xy), vec2(0.06711056,0.00583715))));
         if !distant {
-            if dither < in.color.a {
+            // A camera flying through a crown can see a single leaf card
+            // across the entire frame. Clear only the near part of the
+            // card, preserving the canopy in overhead views and shadows.
+            let eye = view.world_position - in.world_position.xyz;
+            let depth = dot(eye, view.world_from_view[2].xyz);
+            let intrusion = select(1.0 - smoothstep(2.5, 4.0, depth), 0.0,
+                                   view.clip_from_view[3].w == 1.0);
+            if dither < max(in.color.a, intrusion) {
                 discard;
             }
             surface.material.alpha_cutoff = cutoff;
