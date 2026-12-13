@@ -1116,6 +1116,7 @@ fn pace_frame_rate(
 )]
 fn apply_graphics_settings(
     mut commands: Commands,
+    island: Option<Res<super::island::IslandAssets>>,
     mut settings: ResMut<PlayerSettingsState>,
     mut gfx_runtime: ResMut<GraphicsQualityRuntime>,
     mut ux: Option<ResMut<Fvr05ProductionUxStateResource>>,
@@ -1129,6 +1130,7 @@ fn apply_graphics_settings(
             &mut Tonemapping,
             &mut DistanceFog,
             &mut ShadowFilteringMethod,
+            Option<&Projection>,
             &mut ContrastAdaptiveSharpening,
             Option<&Msaa>,
             Option<&Smaa>,
@@ -1176,23 +1178,34 @@ fn apply_graphics_settings(
         QualityLevelWithOff::Medium => (0.56, 85.0, 235.0),
         QualityLevelWithOff::High => (0.76, 65.0, 200.0),
     };
-    let desired_filter = match applied_gfx.shadow_quality {
-        ShadowQuality::Off | ShadowQuality::Low => ShadowFilteringMethod::Hardware2x2,
-        ShadowQuality::Medium | ShadowQuality::High => ShadowFilteringMethod::Gaussian,
-        ShadowQuality::Ultra => ShadowFilteringMethod::Temporal,
-    };
-
     for (
         entity,
         mut fxaa,
         mut tonemapping,
         mut fog,
         mut shadow_filter,
+        projection,
         mut cas,
         cur_msaa,
         cur_smaa,
     ) in &mut cameras
     {
+        // The field camera concentrates the High preset's three maps near
+        // the eye. One bilinear depth comparison covers four texels there.
+        // A projection switch can occur without an edit to player settings.
+        let field = island
+            .as_deref()
+            .zip(projection)
+            .is_some_and(|(assets, lens)| assets.uses_field_shadows(lens));
+        let desired_filter = match applied_gfx.shadow_quality {
+            ShadowQuality::Off | ShadowQuality::Low => ShadowFilteringMethod::Hardware2x2,
+            ShadowQuality::High if field => ShadowFilteringMethod::Hardware2x2,
+            ShadowQuality::Medium | ShadowQuality::High => ShadowFilteringMethod::Gaussian,
+            ShadowQuality::Ultra => ShadowFilteringMethod::Temporal,
+        };
+        if *shadow_filter != desired_filter {
+            *shadow_filter = desired_filter;
+        }
         if (cas.enabled != cas_enabled) || (cas.sharpening_strength - cas_strength).abs() > 1e-4 {
             cas.enabled = cas_enabled;
             cas.sharpening_strength = cas_strength;
@@ -1203,9 +1216,6 @@ fn apply_graphics_settings(
             }
             if *tonemapping != desired_tonemapping {
                 *tonemapping = desired_tonemapping;
-            }
-            if *shadow_filter != desired_filter {
-                *shadow_filter = desired_filter;
             }
             if fog.color.alpha() != fog_alpha {
                 fog.color = fog.color.with_alpha(fog_alpha);

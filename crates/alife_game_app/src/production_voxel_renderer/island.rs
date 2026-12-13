@@ -52,6 +52,12 @@ pub(super) struct IslandAssets {
     terrain_textures: Vec<Handle<Image>>,
     wet: bool,
 }
+
+impl IslandAssets {
+    pub(super) fn uses_field_shadows(&self, projection: &Projection) -> bool {
+        self.v2 && matches!(projection, Projection::Perspective(_))
+    }
+}
 #[derive(Component)]
 pub(super) struct TerrainLod {
     materials: [Handle<StandardMaterial>; 3],
@@ -96,6 +102,30 @@ struct ShadowCascadeInputs {
     count: usize,
     near: f32,
     far: f32,
+    field: bool,
+}
+
+impl ShadowCascadeInputs {
+    fn config(self) -> bevy::light::CascadeShadowConfig {
+        // A perspective frustum grows with distance. Keep the near cascades
+        // fixed in camera space as the focus crosses slopes and river banks.
+        // With three maps, cover the creature, clearing, then distant hills.
+        if self.field && self.count == 3 {
+            return bevy::light::CascadeShadowConfig {
+                minimum_distance: self.near,
+                bounds: vec![14., 40., self.far],
+                overlap_proportion: 0.12,
+            };
+        }
+        bevy::light::CascadeShadowConfigBuilder {
+            num_cascades: self.count,
+            minimum_distance: self.near,
+            maximum_distance: self.far,
+            first_cascade_far_bound: self.near + (self.far - self.near) * 0.55,
+            overlap_proportion: 0.18,
+        }
+        .build()
+    }
 }
 
 struct CachedShadowConfig {
@@ -115,14 +145,7 @@ impl ShadowConfigCache {
         if self.current.as_ref().is_none_or(|c| c.inputs != inputs) {
             self.current = Some(CachedShadowConfig {
                 inputs,
-                config: bevy::light::CascadeShadowConfigBuilder {
-                    num_cascades: inputs.count,
-                    minimum_distance: inputs.near,
-                    maximum_distance: inputs.far,
-                    first_cascade_far_bound: inputs.near + (inputs.far - inputs.near) * 0.55,
-                    overlap_proportion: 0.18,
-                }
-                .build(),
+                config: inputs.config(),
             });
         }
         &self
@@ -769,10 +792,12 @@ pub(super) fn update(
             };
             let near = (distance - height * 0.5 - near_padding).max(0.1);
             let far = distance + height * 0.5 + far_padding;
+            let field = sun.cascades == 3 && assets.uses_field_shadows(projection);
             let desired = shadow_configs.desired(ShadowCascadeInputs {
                 count: sun.cascades,
-                near,
-                far,
+                near: if field { 0.1 } else { near },
+                far: if field { far.max(104.) } else { far },
+                field,
             });
             if !cascade_configs_equal(&cascades, desired) {
                 let actual = &mut *cascades;

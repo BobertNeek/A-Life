@@ -3,7 +3,7 @@ use super::*;
 use alife_world::ISLAND_DAY_TICKS;
 use bevy::{
     asset::RenderAssetUsages,
-    camera::visibility::NoFrustumCulling,
+    camera::visibility::{NoFrustumCulling, VisibilityRange},
     image::ImageSampler,
     pbr::{Material, MaterialPlugin},
     render::{
@@ -54,6 +54,7 @@ pub(in crate::production_voxel_renderer) fn install(app: &mut App) {
     illumination::install(app);
     sanctuary_render::install(app);
     shoreline::install(app);
+    app.add_systems(Last, refresh_range_indices);
     hearthling::install_fur(app);
     app.add_systems(
         bevy::prelude::PostUpdate,
@@ -64,6 +65,23 @@ pub(in crate::production_voxel_renderer) fn install(app: &mut App) {
         .resource::<AssetServer>()
         .load("shaders/island_sky_light.wgsl");
     app.insert_resource(SkyLibrary { _shader: shader });
+}
+
+// Bevy 0.18 rebuilds the GPU visibility range table in query order but
+// extracts only changed meshes. Loading a garden can move the pavilion or
+// shoreline to a different slot without changing those meshes. Refresh the
+// affected instance data once, after all scene attachment for this frame.
+fn refresh_range_indices(
+    changed: Query<(), Changed<VisibilityRange>>,
+    mut removed: RemovedComponents<VisibilityRange>,
+    mut ranged: Query<&mut Mesh3d, With<VisibilityRange>>,
+) {
+    if removed.read().count() == 0 && changed.is_empty() {
+        return;
+    }
+    for mut mesh in &mut ranged {
+        mesh.set_changed();
+    }
 }
 
 #[derive(Resource)]

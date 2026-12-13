@@ -1,3 +1,6 @@
+// Keep soft penumbrae on fur where a single shadow texel can cover a
+// visible strip of an ear or cheek in a close portrait.
+#define SHADOW_FILTER_METHOD_GAUSSIAN
 #import bevy_pbr::{
     clustered_forward as clustering,
     forward_io::{VertexOutput, FragmentOutput},
