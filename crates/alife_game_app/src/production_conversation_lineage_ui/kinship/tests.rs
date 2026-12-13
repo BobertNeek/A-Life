@@ -9,6 +9,8 @@ fn member(id: u64, genome: u64, born: u64, parents: &[u64]) -> Member {
         founder: parents.is_empty(),
         alive: true,
         name: format!("Individual {id}"),
+        brain_tier: "N512",
+        promotion: pedigree::PromotionEligibility::Eligible,
     }
 }
 pub(super) fn family() -> Album {
@@ -73,4 +75,40 @@ fn missing_future_and_shared_genomes_never_identify_a_parent() {
     assert!(a.children().is_empty());
     assert!(Album::new([member(1, 42, 0, &[])], Some(99)).is_none());
     assert!(Album::new([], None).is_none());
+}
+
+#[test]
+fn promotion_eligibility_and_tier_badges_distinguish_n512_n2048_and_ineligible_states() {
+    use pedigree::PromotionEligibility;
+
+    let mut n2048_adult = member(10, 210, 0, &[]);
+    n2048_adult.brain_tier = "N2048";
+    n2048_adult.promotion = PromotionEligibility::Eligible;
+
+    let mut n2048_juvenile = member(11, 211, 5, &[210]);
+    n2048_juvenile.brain_tier = "N2048";
+    n2048_juvenile.promotion = PromotionEligibility::Immature;
+
+    let mut archived_no_ckpt = member(12, 212, 0, &[]);
+    archived_no_ckpt.alive = false;
+    archived_no_ckpt.brain_tier = "N512";
+    archived_no_ckpt.promotion = PromotionEligibility::NoRetainedCheckpoint;
+
+    let album = Album::new([n2048_adult, n2048_juvenile, archived_no_ckpt], Some(10)).unwrap();
+    assert_eq!(album.members[&10].brain_tier, "N2048");
+    assert_eq!(album.members[&10].promotion.label(), "Eligible to promote");
+    assert_eq!(album.members[&11].brain_tier, "N2048");
+    assert_eq!(
+        album.members[&11].promotion.label(),
+        "Juvenile · adult required"
+    );
+    assert_eq!(album.members[&12].brain_tier, "N512");
+    assert_eq!(
+        album.members[&12].promotion.label(),
+        "No retained checkpoint"
+    );
+    assert_eq!(
+        PromotionEligibility::UnsupportedTier.label(),
+        "Unsupported tier"
+    );
 }

@@ -131,6 +131,7 @@ pub fn create_canonical_new_game_with_awake_rest_research_v1(
         1,
         FreshRecoveryResearch::AwakeRestV1,
         None,
+        false,
     )
 }
 
@@ -149,6 +150,32 @@ pub fn create_canonical_new_game_with_recovery_timescale_research_v1(
         1,
         FreshRecoveryResearch::TimescaleV1,
         None,
+        false,
+    )
+}
+
+/// First-class fresh `Standard2048` sanctuary using the promoted built-in
+/// `N2048` foundation asset without attaching an external candidate blob to
+/// genomes. Founders and offspring compile natively from `builtin_n2048_v1`.
+pub fn create_canonical_new_game_builtin_n2048(
+    config: &CanonicalNewGameConfig,
+    foundation: &FoundationWeightAsset,
+) -> Result<CanonicalNewGame, ScaffoldContractError> {
+    validate_n2048_inputs(config, foundation)?;
+    if foundation.is_n2048_experimental_graph()
+        || foundation != &FoundationWeightAsset::builtin_n2048_v1(config.sensor_profile)?
+    {
+        return Err(ScaffoldContractError::PhenotypeCompile);
+    }
+    create_new_game_with_identity_and_research(
+        config,
+        foundation,
+        None,
+        false,
+        1,
+        FreshRecoveryResearch::None,
+        None,
+        false,
     )
 }
 
@@ -202,6 +229,7 @@ pub fn create_canonical_new_game_with_n2048_checkpoint(
         1,
         FreshRecoveryResearch::None,
         Some(inputs.genome().seeds.sensor_layout_seed),
+        true,
     )
 }
 
@@ -337,9 +365,11 @@ fn create_new_game_with_identity(
         first_organism_id,
         FreshRecoveryResearch::None,
         None,
+        config.brain_class == BrainScaleTier::Standard2048,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_new_game_with_identity_and_research(
     config: &CanonicalNewGameConfig,
     foundation: &FoundationWeightAsset,
@@ -348,6 +378,7 @@ fn create_new_game_with_identity_and_research(
     first_organism_id: u64,
     recovery_research: FreshRecoveryResearch,
     sensor_layout_seed: Option<u64>,
+    attach_n2048_candidate: bool,
 ) -> Result<CanonicalNewGame, ScaffoldContractError> {
     let manifest = foundation.manifest();
     let foundation_identity = FoundationGeneticIdentity::new(
@@ -423,7 +454,7 @@ fn create_new_game_with_identity_and_research(
         if let Some(candidate) = candidate {
             genome = genome.with_nano512_action_credit_candidate(candidate.clone())?;
         }
-        if config.brain_class == BrainScaleTier::Standard2048 {
+        if config.brain_class == BrainScaleTier::Standard2048 && attach_n2048_candidate {
             genome = genome.with_n2048_foundation_candidate(foundation.clone())?;
             genome.n2048_sensor_layout_seed = sensor_layout_seed;
         }

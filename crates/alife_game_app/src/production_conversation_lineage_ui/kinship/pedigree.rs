@@ -1,8 +1,27 @@
 //! Scalar identity snapshot. Never clone an organism’s genome or touch its biology.
-use super::{Control, HeadlessWorld};
+use super::Control;
 use std::collections::BTreeMap;
 
 pub(super) const PAGE: usize = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PromotionEligibility {
+    Eligible,
+    Immature,
+    UnsupportedTier,
+    NoRetainedCheckpoint,
+}
+
+impl PromotionEligibility {
+    pub(super) const fn label(self) -> &'static str {
+        match self {
+            Self::Eligible => "Eligible to promote",
+            Self::Immature => "Juvenile · adult required",
+            Self::UnsupportedTier => "Unsupported tier",
+            Self::NoRetainedCheckpoint => "No retained checkpoint",
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub(super) struct Member {
@@ -13,6 +32,8 @@ pub(super) struct Member {
     pub(super) born: u64,
     pub(super) alive: bool,
     pub(super) name: String,
+    pub(super) brain_tier: &'static str,
+    pub(super) promotion: PromotionEligibility,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Relative {
@@ -28,13 +49,30 @@ pub(super) struct Album {
     pub(super) page: usize,
 }
 impl Album {
-    pub(super) fn living_members(world: &HeadlessWorld) -> Vec<Member> {
+    pub(super) fn living_members(runtime: &crate::GpuLiveBrainRuntime) -> Vec<Member> {
+        let world = runtime.world();
         world
             .organism_registry()
             .iter()
             .map(|r| {
                 let genome = r.genome();
                 let id = r.world_entity_id();
+                let class_id = genome.foundation.brain_class_id;
+                let brain_tier = crate::founder_promotion::tier_badge(class_id);
+                let promotion = if !crate::founder_promotion::supported_capacity_class_id(class_id)
+                {
+                    PromotionEligibility::UnsupportedTier
+                } else if !crate::founder_promotion::adult(r) {
+                    PromotionEligibility::Immature
+                } else if r.lifecycle().is_alive()
+                    || runtime
+                        .archive_retirement_receipt(r.organism_id())
+                        .is_some_and(|receipt| receipt.learned_checkpoint_digest.is_some())
+                {
+                    PromotionEligibility::Eligible
+                } else {
+                    PromotionEligibility::NoRetainedCheckpoint
+                };
                 Member {
                     id: id.raw(),
                     genome: genome.id.raw(),
@@ -46,6 +84,8 @@ impl Album {
                     name: world
                         .entity(id)
                         .map_or_else(|| format!("Individual {}", id.raw()), |o| o.label.clone()),
+                    brain_tier,
+                    promotion,
                 }
             })
             .collect()

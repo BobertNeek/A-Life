@@ -66,14 +66,15 @@ fn person(world: &mut World, parent: Entity, member: &Member, portrait_height: O
     let focal = portrait_height.is_some();
     let crest = ink::Crest::new(member.id);
     let label = format!(
-        "{}: {}. {}",
+        "{}: {}. {} ({})",
         if focal {
             "Selected individual"
         } else {
             "Explore individual"
         },
         member.name,
-        if member.alive { "Living" } else { "Deceased" }
+        if member.alive { "Living" } else { "Deceased" },
+        member.brain_tier,
     );
     let size = portrait_height.unwrap_or(34.);
     let mut entity = world.spawn((
@@ -302,6 +303,9 @@ pub(super) fn draw(world: &mut World) {
         branches(w, panel, me.parents.len().max(1), 79., true);
         let center = row(w, panel, portrait_height + 2., 0.);
         person(w, center, me, Some(portrait_height));
+        let tier_status = format!("{} · {}", me.brain_tier, me.promotion.label());
+        let badge_row = row(w, panel, 20., 6.);
+        w.spawn((paper::text(tier_status, 13.), ChildOf(badge_row)));
         let children = album.children();
         let visible_children = children.len().saturating_sub(album.page * PAGE).min(PAGE);
         branches(w, panel, visible_children, 61., false);

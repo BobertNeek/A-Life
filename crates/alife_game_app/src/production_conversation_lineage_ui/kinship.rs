@@ -338,7 +338,7 @@ fn open_album(world: &mut World, selected: Option<u64>) -> bool {
     let snapshot = world
         .get_non_send_resource::<ProductionGpuBrainRuntimeResource>()
         .and_then(|r| {
-            let mut members = Album::living_members(r.runtime.world());
+            let mut members = Album::living_members(&r.runtime);
             let mut archived = std::collections::BTreeMap::new();
             let mut key = u64::MAX;
             for member in crate::founder_promotion::archived(&r.runtime) {
@@ -359,6 +359,10 @@ fn open_album(world: &mut World, selected: Option<u64>) -> bool {
                     born: member.born.raw(),
                     alive: false,
                     name: format!("Archived {}", member.organism.raw()),
+                    brain_tier: crate::founder_promotion::tier_badge(
+                        member.genome.foundation.brain_class_id,
+                    ),
+                    promotion: pedigree::PromotionEligibility::Eligible,
                 });
                 key -= 1;
             }

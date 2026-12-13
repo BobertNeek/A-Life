@@ -1102,10 +1102,15 @@ pub fn run_production_voxel_frontend_preflight(
             (config, production_save, gpu_runtime_state)
         }
         ProductionWorldSource::NewGame { seed } => {
-            let founder_class = match launch.new_game_founder {
-                crate::NewGameFounderSelection::N2048Candidate { .. }
+            let founder_class = match &launch.new_game_founder {
+                crate::NewGameFounderSelection::BuiltinStandard2048
+                | crate::NewGameFounderSelection::N2048Candidate { .. }
                 | crate::NewGameFounderSelection::N2048ExperimentalCandidate { .. } => {
                     alife_core::BrainScaleTier::Standard2048
+                }
+                #[cfg(feature = "gpu-runtime")]
+                crate::NewGameFounderSelection::DurableLearnedFounder { manifest_path } => {
+                    crate::founder_promotion::read(manifest_path)?.brain_scale_tier()?
                 }
                 _ => alife_core::BrainScaleTier::Nano512,
             };

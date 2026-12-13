@@ -33,7 +33,12 @@ pub struct CanonicalNewGameLaunchRequest {
 
 #[cfg(all(feature = "gpu-runtime", feature = "bevy-app"))]
 pub(crate) fn gpu_new_game_config(seed: u64) -> RuntimeConfig {
-    let mut config = RuntimeConfig::deterministic_default(seed, BrainScaleTier::Nano512);
+    gpu_new_game_config_for_tier(seed, BrainScaleTier::Nano512)
+}
+
+#[cfg(all(feature = "gpu-runtime", feature = "bevy-app"))]
+pub(crate) fn gpu_new_game_config_for_tier(seed: u64, tier: BrainScaleTier) -> RuntimeConfig {
+    let mut config = RuntimeConfig::deterministic_default(seed, tier);
     config.features.gpu_backend_enabled = true;
     config
 }
@@ -44,6 +49,7 @@ pub(crate) fn gpu_new_game_config(seed: u64) -> RuntimeConfig {
 pub enum NewGameFounderSelection {
     #[default]
     BuiltinNano512,
+    BuiltinStandard2048,
     RenderBenchmarkNano512,
     ScaledChoiceNociceptiveV1,
     #[cfg(feature = "gpu-runtime")]
@@ -62,6 +68,7 @@ impl NewGameFounderSelection {
     pub fn parse(value: &str) -> Result<Self, GameAppShellError> {
         match value {
             "builtin-nano512" => Ok(Self::BuiltinNano512),
+            "builtin-standard2048" | "builtin-n2048" => Ok(Self::BuiltinStandard2048),
             "render-benchmark-nano512" => Ok(Self::RenderBenchmarkNano512),
             "scaled-choice-nociceptive-v1" => Ok(Self::ScaledChoiceNociceptiveV1),
             _ if value.starts_with("n2048-experimental:")
@@ -179,9 +186,33 @@ fn stage_new_game(
                 create_canonical_new_game(&config, &nano512(config.sensor_profile)?)?
             }
         }
+        NewGameFounderSelection::BuiltinStandard2048 => {
+            config.brain_class = BrainScaleTier::Standard2048;
+            let foundation = FoundationWeightAsset::builtin_n2048_v1(config.sensor_profile)?;
+            if rendered_cohort {
+                alife_world::create_canonical_rendered_performance_cohort(&config, &foundation, None)?
+            } else {
+                alife_world::create_canonical_new_game_builtin_n2048(&config, &foundation)?
+            }
+        }
         #[cfg(feature = "gpu-runtime")]
         NewGameFounderSelection::DurableLearnedFounder { .. } => {
-            create_canonical_new_game(&config, &nano512(config.sensor_profile)?)?
+            let tier = promoted
+                .as_ref()
+                .expect("durable founder breed loaded")
+                .brain_scale_tier()?;
+            config.brain_class = tier;
+            match tier {
+                BrainScaleTier::Nano512 => {
+                    create_canonical_new_game(&config, &nano512(config.sensor_profile)?)?
+                }
+                BrainScaleTier::Standard2048 => {
+                    let foundation =
+                        FoundationWeightAsset::builtin_n2048_v1(config.sensor_profile)?;
+                    alife_world::create_canonical_new_game_builtin_n2048(&config, &foundation)?
+                }
+                _ => return Err(invalid_launch("unsupported durable founder brain class")),
+            }
         }
         NewGameFounderSelection::RenderBenchmarkNano512 => {
             alife_world::create_canonical_render_benchmark(request.world_seed)?
@@ -436,19 +467,25 @@ fn create_canonical_new_game_runtime_using_backend(
     rendered_cohort: bool,
     create_backend: impl FnOnce() -> Result<GpuClosedLoopBackend, alife_core::ScaffoldContractError>,
 ) -> Result<CanonicalNewGameLaunchResult, GameAppShellError> {
-    let brain_class = match &founder {
-        NewGameFounderSelection::N2048Candidate { .. }
-        | NewGameFounderSelection::N2048ExperimentalCandidate { .. } => {
-            BrainScaleTier::Standard2048
-        }
-        _ => BrainScaleTier::Nano512,
-    };
     let promotion = match &founder {
         NewGameFounderSelection::DurableLearnedFounder { manifest_path } => Some((
             manifest_path.clone(),
             crate::founder_promotion::read(manifest_path)?,
         )),
         _ => None,
+    };
+    let brain_class = match &founder {
+        NewGameFounderSelection::BuiltinStandard2048
+        | NewGameFounderSelection::N2048Candidate { .. }
+        | NewGameFounderSelection::N2048ExperimentalCandidate { .. } => {
+            BrainScaleTier::Standard2048
+        }
+        NewGameFounderSelection::DurableLearnedFounder { .. } => promotion
+            .as_ref()
+            .expect("durable founder breed loaded")
+            .1
+            .brain_scale_tier()?,
+        _ => BrainScaleTier::Nano512,
     };
     let staged = stage_new_game(request, founder, rendered_cohort)?;
     let sensor_profile = staged
@@ -636,14 +673,17 @@ fn validate_stage_request(
         ));
     }
     if request.config.deterministic_seed != request.world_seed
-        || request.config.brain_class != BrainScaleTier::Nano512
+        || !matches!(
+            request.config.brain_class,
+            BrainScaleTier::Nano512 | BrainScaleTier::Standard2048
+        )
         || request.config.brain_policy.policy != PolicyBackend::NeuralClosedLoopGpu
         || !request.config.features.gpu_backend_enabled
         || request.config.features.school_enabled
         || request.config.school.teacher_enabled
     {
         return Err(invalid_launch(
-            "canonical New Game requires matching Nano512 GPU-only runtime configuration",
+            "canonical New Game requires matching Nano512 or Standard2048 GPU-only runtime configuration",
         ));
     }
     Ok(())
@@ -937,6 +977,64 @@ mod tests {
                 .map(|weight| weight.to_bits())
                 .collect::<Vec<_>>()
         );
+        fs::remove_file(&staged.save_path).unwrap();
+        fs::remove_dir(&root).unwrap();
+    }
+
+    #[test]
+    fn builtin_standard2048_new_game_stages_saves_and_reloads_cleanly() {
+        assert_eq!(
+            NewGameFounderSelection::parse("builtin-standard2048").unwrap(),
+            NewGameFounderSelection::BuiltinStandard2048
+        );
+        assert_eq!(
+            NewGameFounderSelection::parse("builtin-n2048").unwrap(),
+            NewGameFounderSelection::BuiltinStandard2048
+        );
+        let seed = 240_926;
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "alife-builtin-n2048-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir(&root).unwrap();
+        let mut config = RuntimeConfig::deterministic_default(seed, BrainScaleTier::Standard2048);
+        config.features.gpu_backend_enabled = true;
+        let staged = stage_phase3_new_game_with_founder(
+            CanonicalNewGameLaunchRequest {
+                world_seed: seed,
+                population: 2,
+                disable_age_death: false,
+                save_path: root.join("world.json"),
+                asset_root: root.clone(),
+                config,
+                assets: AssetManifest::empty(),
+            },
+            NewGameFounderSelection::BuiltinStandard2048,
+        )
+        .unwrap();
+        assert_eq!(staged.save.config.brain_class, BrainScaleTier::Standard2048);
+        assert_eq!(staged.save.creatures.len(), 2);
+        assert!(staged
+            .save
+            .creatures
+            .iter()
+            .all(|creature| creature.brain_class == BrainScaleTier::Standard2048));
+        staged.save.to_json_file(&staged.save_path).unwrap();
+        let loaded = PortableSaveFile::from_json_file(&staged.save_path).unwrap();
+        loaded.validate_with_asset_root(&root).unwrap();
+        assert_eq!(loaded.config.brain_class, BrainScaleTier::Standard2048);
+        let world = loaded.restore_headless_world().unwrap();
+        for record in world.organism_registry().iter() {
+            assert_eq!(
+                record.genome().foundation.brain_class_id,
+                BrainCapacityClass::N2048_ID
+            );
+            assert!(record.genome().n2048_foundation_candidate.is_none());
+        }
         fs::remove_file(&staged.save_path).unwrap();
         fs::remove_dir(&root).unwrap();
     }
