@@ -140,10 +140,13 @@ def sculpt_locks(doc, data, arr):
     bones = [doc["nodes"][j]["name"] for j in doc["skins"][0]["joints"]]
     parts = {k: [] for k in [*a, "indices"]}
     for kind, radius, points in locks():
-        if not hero and radius < 33:
+        # Spend the same 616 mid-distance triangles on the silhouette of
+        # 22 curls instead of 11 rounder ones. A global width cutoff threw
+        # away both cheek ruffs and half the crown at the transition.
+        if not hero and radius < {"crest": 31, "mane": 32, "cheek": 20}[kind]:
             continue
         p, n, tangent, uv, faces = sweep(
-            points, radius, 12 if hero else 5, 9 if hero else 5
+            points, radius, 12 if hero else 3, 9 if hero else 4
         )
         across, t = uv.T
         joint, w = skin_weights(bones, points, p, kind)

@@ -86,7 +86,15 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
     var surface = pbr_input_from_standard_material(in, front || guard_hair);
     let card_alpha = surface.material.base_color.a;
     surface.material.base_color = alpha_discard(surface.material, surface.material.base_color);
-    if coat.z > 0.5 {
+    var zones = vec2(0.0);
+#ifdef VERTEX_UVS_B
+    zones = in.uv_b;
+#endif
+    // The two reduced meshes keep their eye islands in the same opaque
+    // primitive as the face. Recover local iris coordinates on those
+    // triangles only, so changing distance doesn't turn the eyes into fur.
+    let embedded_eye = coat.x < 0.5 && !guard_hair && zones.y < -3.0;
+    if coat.z > 0.5 || embedded_eye {
         // A broad strip of sky and a narrow catchlight reflect across the
         // convex cornea. Both fade with daylight and move with the gaze.
         let reflection = reflect(-surface.V, unit(surface.world_normal));
@@ -101,7 +109,10 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
         // Coordinates are centred on each cornea, +Y toward the upper lid.
         // Carry a soft lid shadow over the sclera and let the lower iris
         // catch light. Subpixel radial fibres average out in wider shots.
-        let iris = in.uv_b;
+        let iris = zones + vec2(0.0,select(0.0,5.0,embedded_eye));
+        if embedded_eye {
+            surface.material.perceptual_roughness = 0.25;
+        }
         let radius = length(iris);
         let lid = 1.0 - 0.68*smoothstep(-0.12,0.64,iris.y+0.32*iris.x*iris.x);
         let aa = min(0.14, fwidth(radius) * 0.60);
@@ -160,10 +171,6 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
     if !guard_hair {
         groom = textureSample(flow_map, flow_sampler, in.uv).rgb;
     }
-    var zones = vec2(0.0);
-#ifdef VERTEX_UVS_B
-    zones = in.uv_b;
-#endif
     let lock = !guard_hair && zones.y > 3.5;
     if lock {
         groom = vec3(0.5,1.0,1.0);
@@ -214,7 +221,9 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
 #endif
     let hero_coat = coat.x > 0.5 && !guard_hair;
     var thin = 0.0;
-    if hero_coat {
+    // All three skins share this UV layout. Preserve the ear pigment
+    // at distance, even when the lens no longer resolves individual hairs.
+    if !guard_hair {
         thin = textureSample(ear_map, ear_sampler, in.uv).r;
     }
     // A warm, thin inner ear shows through even on cool-coloured coats.

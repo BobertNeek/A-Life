@@ -285,6 +285,17 @@ def fit(doc, data, donor, base):
             # Expand the amber iris over the ellipsoid, preserving the authored
             # texture islands. Taper the displacement to zero behind the globe.
             eyes = (np.char.startswith(names, "Eye.") * weight).sum(1)
+            # Reduced rigs bind both corneas directly to Head. Their two
+            # isolated texture islands survive simplification in the single
+            # opaque primitive. Apply the same optical fit as the moving eyes.
+            reduced = q["material"] == 0 and "TANGENT" not in a
+            if reduced:
+                u, v = arr(doc, data, a["TEXCOORD_0"]).T
+                cornea = (u >= 0.5) & (u <= 0.75) & (v >= 0.75)
+                triangles = arr(doc, data, q["indices"]).reshape(-1, 3)
+                marked = cornea[triangles]
+                assert marked.any() and (marked.all(1) == marked.any(1)).all()
+                eyes = cornea.astype(float)
             if eyes.any():
                 center = np.array([0.085, 0.725, 0.129])
                 sign = np.sign(old[:, 0])
@@ -304,13 +315,15 @@ def fit(doc, data, donor, base):
                 warped_eye = (v @ R) * radius[:, None] * axes + center
                 warped_eye[:, 0] *= sign
                 old += (warped_eye - old) * eyes[:, None]
-                if q["material"] == 1:
+                if q["material"] == 1 or reduced:
                     # Local corneal coordinates stay attached through gaze
                     # animation and permit a filtered reflection at small LODs.
                     iris = old[:, :2] - np.column_stack(
                         (sign * 0.080, np.full(len(old), 0.725))
                     )
-                    extra.append((a, (iris / 0.036).astype("<f4")))
+                    iris /= 0.036
+                    if not reduced:
+                        extra.append((a, iris.astype("<f4")))
             # Soft contact at rest. Keep the lip corners lifted and preserve
             # jaw weights so opening animations can still clear the muzzle.
             jaw = (weight * (names == "Jaw")).sum(1)
@@ -422,9 +435,13 @@ def fit(doc, data, donor, base):
                 shadow = patch(0.083, 0.721, 0.067, 0.048)
                 streak = patch(0.085 - 0.46 * (y - 0.7), 0.683, 0.018, 0.046)
                 mask = np.maximum(shadow, 0.66 * streak) * front
-                extra.append(
-                    (a, np.stack((t * tw - ivory, bib - mask), axis=1).astype("<f4"))
-                )
+                zones = np.stack((t * tw - ivory, bib - mask), axis=1).astype("<f4")
+                if reduced:
+                    # Reserve y below -3 in the opaque skin for corneal
+                    # coordinates. No extra draw, joint or vertex stream.
+                    zones[cornea] = iris[cornea] - [0, 5]
+                    assert (zones[cornea, 1] < -3).all()
+                extra.append((a, zones))
     for a, uv in extra:
         a["TEXCOORD_1"] = len(doc["accessors"])
         doc["accessors"].append(

@@ -116,7 +116,7 @@ fn shipping_hearthling() -> serde_json::Value {
         assert!(clips.contains(required), "missing authored clip {required}");
     }
     let joints = doc["skins"][0]["joints"].as_array().unwrap();
-    assert_eq!(joints.len(), 103);
+    assert_eq!(joints.len(), 106);
     let names = joints
         .iter()
         .map(|i| {
@@ -136,6 +136,9 @@ fn shipping_hearthling() -> serde_json::Value {
         "Tail.01",
         "Jaw",
         "Fur.Ruff.L.01",
+        "Locks.L",
+        "Locks.R",
+        "Mantle",
     ] {
         assert!(names.contains(name), "missing authored joint {name}");
     }
@@ -169,7 +172,7 @@ fn shipping_hearthling() -> serde_json::Value {
         }
     }
     assert_eq!(primitive_count, 7);
-    assert_eq!(triangles, 41_062);
+    assert_eq!(triangles, 63_856);
     doc
 }
 
@@ -177,9 +180,9 @@ fn shipping_hearthling() -> serde_json::Value {
 fn hearthling_hero_and_distance_models_preserve_the_approved_skin() {
     shipping_hearthling();
     for (file, expected_tris, expected_joints) in [
-        ("hearthling_elder.glb", 41_062, 103),
-        ("hearthling_lod1.glb", 2_969, 23),
-        ("hearthling_lod2.glb", 1_057, 23),
+        ("hearthling_elder.glb", 63_856, 106),
+        ("hearthling_lod1.glb", 3_585, 26),
+        ("hearthling_lod2.glb", 1_057, 26),
     ] {
         let doc = shipping_glb(&format!("creatures/hearthling/{file}"));
         assert_eq!(
@@ -188,6 +191,29 @@ fn hearthling_hero_and_distance_models_preserve_the_approved_skin() {
             "{file}"
         );
         assert_eq!(doc["animations"].as_array().unwrap().len(), 24, "{file}");
+        let joints = doc["skins"][0]["joints"].as_array().unwrap();
+        for name in ["Locks.L", "Locks.R", "Mantle"] {
+            assert!(
+                joints
+                    .iter()
+                    .any(|bone| doc["nodes"][bone.as_u64().unwrap() as usize]["name"] == name),
+                "{file} missing groom control {name}"
+            );
+        }
+        if file.contains("_lod") {
+            let meshes = doc["meshes"].as_array().unwrap();
+            assert_eq!(meshes.len(), 1);
+            let parts = meshes[0]["primitives"].as_array().unwrap();
+            assert_eq!(parts.len(), 1, "{file} must batch the eyes with the coat");
+            let attrs = &parts[0]["attributes"];
+            let coord = attrs["TEXCOORD_1"].as_u64().unwrap() as usize;
+            let pos = attrs["POSITION"].as_u64().unwrap() as usize;
+            assert_eq!(doc["accessors"][coord]["type"], "VEC2");
+            assert_eq!(
+                doc["accessors"][coord]["count"], doc["accessors"][pos]["count"],
+                "{file} needs one marking or iris coordinate per vertex"
+            );
+        }
         let triangles = doc["meshes"]
             .as_array()
             .unwrap()

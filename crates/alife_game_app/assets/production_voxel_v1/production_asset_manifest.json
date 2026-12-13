@@ -3018,7 +3018,7 @@
     {
       "asset_id": "approved-hearthling-lod1",
       "author": "A-Life approved Blender art",
-      "digest": "fnv1a64:bc7645dbd3bc2761",
+      "digest": "fnv1a64:8200dafaefbc8cc2",
       "external": false,
       "final_art": false,
       "generated": true,
@@ -3033,14 +3033,14 @@
       "local_path": "crates/alife_game_app/assets/creatures/hearthling/hearthling_lod1.glb",
       "placeholder": false,
       "replacement_policy": "regenerate-from-authored-creature-source",
-      "size_bytes": 540920,
+      "size_bytes": 543560,
       "source": "generated:hearthling-fur-sculpt",
       "usage_category": "creatures"
     },
     {
       "asset_id": "approved-hearthling-lod2",
       "author": "A-Life approved Blender art",
-      "digest": "fnv1a64:3e1af33d138262d9",
+      "digest": "fnv1a64:26a31bfecfdf231e",
       "external": false,
       "final_art": false,
       "generated": true,
