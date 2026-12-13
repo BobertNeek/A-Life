@@ -736,79 +736,96 @@ def emberstone(m):
         m.rock((p[0], p[1] * 0.72, -0.006), (0.24, 0.16, 0.18), "Basalt", sides=6)
 
 
+def prickle(m, center, tangent, out, width, length):
+    """A flared, backward-curving hook. Bury its base inside the cane."""
+    across = np.cross(tangent, out)
+    verts, colors, faces = [], [], []
+    for rise, back, radius, tint in (
+        (0, 0, 0.21, (0.072, 0.012, 0.009)),
+        (0.25, 0.015, 0.113, (0.22, 0.053, 0.018)),
+        (0.56, 0.087, 0.070, (0.61, 0.21, 0.04)),
+        (0.82, 0.28, 0.037, (0.86, 0.45, 0.11)),
+    ):
+        p = center + out * (0.61 * width + rise * length) - tangent * back * length
+        for k in range(3):
+            a = k * tau / 3
+            verts.append(p + length * radius * (cos(a) * tangent - sin(a) * across))
+            colors.append(tint)
+            if rise:
+                i = len(verts) - 1
+                j = i - k + (k + 1) % 3
+                faces.extend(((i - 3, j - 3, i), (i, j - 3, j)))
+    last = len(verts)
+    verts.append(center + out * (0.61 * width + length) - tangent * 0.57 * length)
+    colors.append((1.0, 0.81, 0.38))
+    faces.extend((last - 3 + k, last - 3 + (k + 1) % 3, last) for k in range(3))
+    m.geom("Thorn", verts, faces, color=colors)
+
+
 def bramble(m):
+    # Keep each arch and its leaf buds in the same place across all three
+    # levels. Only tessellation, small hooks and leaf density change.
     rng = m.rng
-    for k in range(35):
-        x, y = rng.uniform(-1.6, 1.6), rng.uniform(-0.77, 0.77)
-        a = rng.uniform(0, tau)
-        v = direction(a)
-        p = np.array([x, y, 0.01])
-        height = rng.uniform(0.83, 1.85)
-        reach = rng.uniform(0.91, 2.1)
-        pts = [
-            p,
-            p + 0.18 * v + UP * height * 0.41,
-            p + v * reach * 0.39 + UP * height,
-            p + v * reach * 0.72 + UP * height * 0.88,
-            p + v * reach + UP * height * 0.40,
-        ]
-        m.tube(
-            pts, [0.077, 0.064, 0.045, 0.035, 0.017], "Bramble", 6, (0.17, 0.055, 0.092)
+    for i in range(29):
+        a = i * 2.39996 + rng.uniform(-0.31, 0.31)
+        radial, side = direction(a), direction(a + pi / 2)
+        foot = np.array([rng.uniform(-0.76, 0.76), rng.uniform(-0.46, 0.46), -0.075])
+        high = i % 4 == 0
+        height = rng.uniform(1.58, 1.92) if high else rng.uniform(0.77, 1.41)
+        reach = rng.uniform(0.92, 1.74)
+        bend = rng.uniform(-0.37, 0.37)
+        phase = rng.uniform(0, tau)
+        samples = (27 if high else 11, 8, 5)[m.detail]
+        pts = []
+        for t in np.linspace(0, 1, samples):
+            # Spring up through the bush then trail back toward the soil.
+            sweep = 0.5 - 0.5 * cos(pi * t)
+            lift = sin(t * 2.91) * (1.0 + 0.043 * cos(7 * t + phase))
+            curl = bend * sin(4 * t) + 0.066 * sin(9 * t + phase)
+            pts.append(foot + radial * reach * sweep + side * curl + UP * height * lift)
+        widths = np.interp(
+            np.linspace(0, 1, samples), [0, 0.16, 0.6, 1], [0.071, 0.043, 0.028, 0.006]
         )
-        for j in range(8):
-            segment = 1 + j // 3
-            f = (j % 3 + 0.28) / 3
-            pos = pts[segment] * (1 - f) + pts[segment + 1] * f
-            dr = direction(a + rng.uniform(-2.1, 2.1))
-            m.tube(
-                [pos, pos + 0.078 * dr + UP * 0.045, pos + 0.19 * dr + UP * 0.14],
-                [0.055, 0.033, 0.0025],
-                "Thorn",
-                5,
-                (0.83, 0.68, 0.43),
-            )
-            if j % 2 == 0:
+        m.role = "Body"
+        dye = (0.32, 0.082, 0.14) if high else (0.33, 0.19, 0.093)
+        m.tube(pts, widths, "Bramble", 6, dye, 0.048, limb=True)
+        for j in range(10):
+            # Attach to the actual polygonal stem. This keeps hooks and
+            # leaflets connected even on the low-poly arch.
+            t = (0.105 + j * 0.091 + rng.uniform(-0.019, 0.019)) * (samples - 1)
+            k = int(t)
+            axis = unit(pts[k + 1] - pts[k])
+            pos = pts[k] + (t - k) * (pts[k + 1] - pts[k])
+            n = unit(np.cross(axis, side))
+            angle = j * 2.4 + phase
+            out = n * cos(angle) + np.cross(axis, n) * sin(angle)
+            size = rng.uniform(0.09, 0.165) * (1.0 if high else 0.83)
+            if m.detail == 0 and (high or j in (2, 6)):
+                m.role = "Body"
+                width = widths[k] + (t - k) * (widths[k + 1] - widths[k])
+                prickle(m, pos, axis, out, width, size)
+            # Leave the high loops exposed above a skirt of broad foliage.
+            if high and 2 <= j <= 6:
+                continue
+            m.role = "Leaves"
+            for hand in ((-1, 1) if i % 2 else (1, -1)):
+                turn = a + hand * rng.uniform(0.35, 1.75) + j * 1.8
+                forward = direction(turn)
+                length = rng.uniform(0.30, 0.57)
+                shoot = forward * length + UP * rng.uniform(-0.21, 0.31)
+                right = direction(turn + pi / 2)
+                tint = np.array([0.57, 0.83, 0.52]) * rng.uniform(0.62, 1.0)
+                if j >= 6 and i % 3 == 0:
+                    tint = (1.0, 0.36, 0.19)
                 m.spray(
                     "sun_fig_tree",
-                    pos,
-                    dr * 0.33 + UP * 0.16,
-                    direction(a + 1.4),
-                    0.30,
-                    (0.32, 0.27, 0.29),
-                    0.025,
+                    pos + 0.22 * length * right,
+                    shoot,
+                    right,
+                    length,
+                    tint,
+                    0.072,
                 )
-    m.role = "Thicket_roots"
-    for j in range(12):
-        y = rng.uniform(-0.90, 0.80)
-        z = rng.uniform(0.48, 1.18)
-        pts = [
-            np.array(
-                [
-                    -1.65 + k * 0.46,
-                    y + 0.31 * sin(k * 1.34 + j),
-                    z + 0.26 * sin(k * 1.66 - j),
-                ]
-            )
-            for k in range(8)
-        ]
-        pts[0][2] = 0.012
-        pts[-1][2] = 0.07
-        m.tube(
-            pts,
-            [0.046, 0.057, 0.06, 0.055, 0.043, 0.033, 0.024, 0.013],
-            "Bramble",
-            5,
-            (0.23, 0.12, 0.19),
-        )
-    for i in range(7):
-        p = np.r_[rng.uniform(-1.4, 1.4), rng.uniform(-0.73, 0.73), 0.01]
-        m.tube(
-            [p, p + [0.32, 0.18, 0.16], p + [0.88, -0.25, 0.04]],
-            [0.09, 0.065, 0.022],
-            "Bramble",
-            6,
-            (0.17, 0.063, 0.098),
-        )
 
 
 def landmark(m, name):

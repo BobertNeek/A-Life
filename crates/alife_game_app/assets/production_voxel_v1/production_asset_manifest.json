@@ -1654,7 +1654,7 @@
     {
       "asset_id": "approved-sanctuary-bramble-thicket",
       "author": "A-Life sanctuary art",
-      "digest": "fnv1a64:3690be8df18f1b6e",
+      "digest": "fnv1a64:d7cf72f003fb0e4c",
       "external": false,
       "final_art": false,
       "generated": true,
@@ -1669,7 +1669,7 @@
       "local_path": "crates/alife_game_app/assets/landscape/island-v2/sanctuary/bramble_thicket.glb",
       "placeholder": false,
       "replacement_policy": "regenerate-from-authored-sanctuary-source",
-      "size_bytes": 491072,
+      "size_bytes": 512292,
       "source": "generated:sanctuary-mesh-and-imagegen-textures",
       "usage_category": "environment-dressing"
     },
