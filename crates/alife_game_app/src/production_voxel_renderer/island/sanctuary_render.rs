@@ -335,6 +335,12 @@ fn configure_scene(
     let pavilion = names
         .get(ready.entity)
         .is_ok_and(|name| name.as_str() == SanctuaryModel::Pavilion.asset());
+    let brush = names.get(ready.entity).is_ok_and(|name| {
+        matches!(
+            name.as_str(),
+            "sunberry_bush" | "coastal_shrub" | "bramble_thicket" | "woodland_fern" | "marsh_reeds"
+        )
+    });
     let boulder = names.get(ready.entity).is_ok_and(|name| {
         matches!(
             name.as_str(),
@@ -353,13 +359,13 @@ fn configure_scene(
                 entity.insert(portrait::Boulder);
             }
         }
+        let part = |prefix: &str| {
+            std::iter::once(child)
+                .chain(parents.get(child).ok().map(ChildOf::parent))
+                .any(|id| names.get(id).is_ok_and(|n| n.as_str().starts_with(prefix)))
+        };
         if pavilion {
             if let Ok((mesh, Some(material))) = meshes.get(child) {
-                let part = |prefix: &str| {
-                    std::iter::once(child)
-                        .chain(parents.get(child).ok().map(ChildOf::parent))
-                        .any(|id| names.get(id).is_ok_and(|n| n.as_str().starts_with(prefix)))
-                };
                 if part("Thatched_roof_Thatch_") {
                     craft::dress(&mut entity, mesh, material, &mut shapes, &mut materials);
                     entity.queue(roof::finish_reeds);
@@ -377,15 +383,7 @@ fn configure_scene(
             // The animated light replaces the embedded glTF preview light.
             entity.remove::<PointLight>();
         }
-        if meshes.contains(child)
-            && std::iter::once(child)
-                .chain(parents.get(child).ok().map(ChildOf::parent))
-                .any(|id| {
-                    names
-                        .get(id)
-                        .is_ok_and(|name| name.as_str().starts_with("Hearth_HearthFlame_"))
-                })
-        {
+        if meshes.contains(child) && part("Hearth_HearthFlame_") {
             entity
                 .remove::<MeshMaterial3d<StandardMaterial>>()
                 .insert((MeshMaterial3d(fire.0.clone()), NotShadowCaster));
@@ -423,7 +421,12 @@ fn configure_scene(
                     .iter()
                     .any(|part| name.contains(part))
                 });
-            if is_foliage {
+            // The shrine's climbing vines share a scene with solid stone.
+            if brush || part("Carved_gate_hearth_oak_") || part("Carved_gate_Orchard_") {
+                // Include the supporting twigs so that they don't hang in
+                // mid-air when the lens passes through a spray of leaves.
+                entity.insert(foliage::WindSurface::Brush { sway: is_foliage });
+            } else if is_foliage {
                 entity.insert(foliage::WindSurface::Leaves);
             }
         }

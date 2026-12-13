@@ -170,7 +170,7 @@ fn vertex(in: Vertex) -> VertexOutput {
     if grass {
         let sway = (gust * 0.75 + flutter * 0.25) * anchor * wind.settings.y * 0.32;
         position += vec4(sway, 0.0, sway * 0.54, 0.0);
-    } else {
+    } else if wind.settings.z > 0.0 {
 #ifdef VERTEX_COLORS
         if distant {
             // Bark has zero weight. Keep the silhouette stable at subpixel sizes.
@@ -255,11 +255,41 @@ fn vertex(in: Vertex) -> VertexOutput {
     return out;
 }
 
+// Clear only the spray between the lens and the subject. Taper toward
+// the eye so adjacent plants can still frame a shot. Use the same screen
+// sample for every layer of a dense bush, including the woody stems.
+fn brush_clearance(point: vec3<f32>) -> f32 {
+    let size = -wind.focus.w;
+    let to_chest = wind.focus.xyz - view.world_position;
+    let span = length(to_chest);
+    let axis = to_chest / max(span, 0.001);
+    let ray = point - view.world_position;
+    let along = dot(ray, axis);
+    let lateral = length(ray - axis * along);
+    let radius = size * mix(0.27, 1.0, clamp(along / max(span, 0.001), 0.0, 1.0));
+    let aperture = 1.0 - smoothstep(0.78 * radius, 1.16 * radius, lateral);
+    let foreground = smoothstep(0.0, 0.13 * size, span - along);
+    let close = 1.0 - smoothstep(5.0 * size, 7.0 * size, span);
+    // Ease out before the free camera stops considering this creature.
+    let forward = -view.world_from_view[2].xyz;
+    let depth = dot(to_chest, forward);
+    let offset = length(to_chest - depth * forward);
+    let limit = 0.42 * size + 0.32 * depth / abs(view.clip_from_view[1].y);
+    let centered = 1.0 - smoothstep(0.68 * limit, limit, offset);
+    return aperture * foreground * close * centered;
+}
+
 @fragment
 fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> FragmentOutput {
     let distant = wind.settings.x < -0.5;
-    let leaves = !distant && wind.settings.x < 0.5;
+    let leaves = !distant && wind.settings.x < 0.5 && wind.settings.z > 0.0;
     let paired = wind.focus.w > 0.0;
+    if wind.focus.w < 0.0 && view.clip_from_view[3].w != 1.0 {
+        let threshold = fract(52.982 * fract(dot(floor(in.position.xy), vec2(0.06711056,0.00583715))));
+        if threshold < brush_clearance(in.world_position.xyz) {
+            discard;
+        }
+    }
     var painted = in;
 #ifdef VERTEX_COLORS
     if paired && !distant {
