@@ -335,11 +335,23 @@ fn configure_scene(
     let pavilion = names
         .get(ready.entity)
         .is_ok_and(|name| name.as_str() == SanctuaryModel::Pavilion.asset());
+    let boulder = names.get(ready.entity).is_ok_and(|name| {
+        matches!(
+            name.as_str(),
+            "mossy_boulder_a"
+                | "mossy_boulder_b"
+                | "Mist Falls cliff mossy_boulder_a"
+                | "Mist Falls cliff mossy_boulder_b"
+        )
+    });
     for child in children.iter_descendants(ready.entity) {
         let mut entity = commands.entity(child);
         entity.insert(bevy::picking::Pickable::IGNORE);
         if meshes.contains(child) {
             entity.insert(PortraitObstacle);
+            if boulder {
+                entity.insert(portrait::Boulder);
+            }
         }
         if pavilion {
             if let Ok((mesh, Some(material))) = meshes.get(child) {

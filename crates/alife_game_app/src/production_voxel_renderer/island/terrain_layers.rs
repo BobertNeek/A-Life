@@ -67,7 +67,13 @@ fn bind_layers(
     mut meshes: ResMut<Assets<Mesh>>,
     mut cached: Local<Option<(AssetId<Image>, Handle<TerrainMaterial>)>>,
     mut commands: Commands,
-    chunks: Query<Entity, (With<TerrainLod>, With<MeshMaterial3d<StandardMaterial>>)>,
+    chunks: Query<
+        Entity,
+        (
+            bevy::prelude::Or<(With<TerrainLod>, With<portrait::Boulder>)>,
+            With<MeshMaterial3d<StandardMaterial>>,
+        ),
+    >,
 ) {
     let ao_strength = gfx.as_deref().map_or(1.0, |g| g.ao_strength);
     let Some(island) = island.filter(|island| island.v2) else {
