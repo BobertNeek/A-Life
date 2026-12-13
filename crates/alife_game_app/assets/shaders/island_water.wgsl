@@ -213,6 +213,34 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     }
 #endif
     let cascade = select(0.0, smoothstep(0.025, 0.38, 1.0 - normal.y), waterfall);
+    var churn = 0.0;
+    if waterfall {
+        // Impact line of each free jet in island/falls.rs. Disturb the
+        // pool normal before evaluating the sky reflection and glints.
+        let chute_end = select(vec2(-17.7,-107.8),
+            select(vec2(-9.2,-143.85),vec2(-7.1,-181.55),at.z < -166.0),at.z < -128.0);
+        let offset = at.xz - chute_end;
+        let pool = offset / vec2(7.6,6.8);
+        let plume = 1.0 - smoothstep(0.23,1.16,length(pool)+0.27*broken_front);
+        if plume > 0.0 {
+            let outward = offset - vec2(clamp(offset.x,-2.7,2.7),0.0);
+            let radial = length(outward);
+            let turbulence = sky_noise((offset - vec2(0.0,1.62*t))*1.84 + ripple_range*slope);
+            let front = radial*5.42 - t*5.04 + 4.0*broken_front + 1.73*turbulence;
+            let foam_uv = offset*0.71 - vec2(0.05,0.97)*t + slope*0.075;
+            let cells = textureSampleLevel(waves,wave_sampler,foam_uv,
+                max(0.0,log2(max(wet_pixel*182.0,0.01))));
+            let wake = outward/max(0.32,radial)*cos(front)*0.19 + (cells.rg-0.5)*0.72;
+            normal = normalize(normal + vec3(wake.x,0.0,wake.y)*plume*ripple_range*(1.0-cascade));
+            // Foam collects along the expanding wave fronts and breaks
+            // into narrow, lacy patches between the rocks downstream.
+            let crest = sin(front);
+            let froth = 0.43*turbulence + 0.34*cross_wave.a + 0.23*cells.a;
+            let foam_line = 1.0 - smoothstep(0.03,0.18,abs(froth+0.12*crest-0.58));
+            let boil = smoothstep(0.27,0.63,froth+0.24*cells.b+0.14*crest-0.084*radial);
+            churn = plume * max(boil,foam_line*(0.21+0.54*cells.b+0.24*turbulence));
+        }
+    }
     normal = normalize(normal + vec3(ripples.x, 0.0, ripples.y) * (1.0 - cascade * 0.72));
     let facing = clamp(dot(normal, eye), 0.0, 1.0);
     let reflected = reflect(-eye, normal);
@@ -257,19 +285,6 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
         let chute = vec2(at.x*0.59,at.z*0.047-at.y*0.104-t*0.71);
         let ribbons = sky_noise(chute) * 0.45 + sky_noise(chute*vec2(3.81,2.49)) * 0.55;
         let aeration = smoothstep(0.21,0.84,ribbons+0.37*broken_front+0.19*(cross_wave.a-0.5));
-        // The three chutes in Mist_Falls widen into pools below the
-        // vertical faces. Carry short-lived trails of froth into each pool.
-        let chute_end = select(vec2(-17.7,-107.8),
-            select(vec2(-9.2,-143.85),vec2(-7.1,-181.55),at.z < -166.0),at.z < -128.0);
-        let offset = at.xz - chute_end;
-        let pool = offset / vec2(7.6,6.8);
-        let turbulence = sky_noise((offset - vec2(0.0,1.62*t))*1.84 + ripple_range*slope);
-        let radial = length(vec2(max(abs(offset.x)-2.7,0.0),offset.y));
-        let plume = 1.0 - smoothstep(0.23,1.16,length(pool)+0.27*broken_front);
-        let crest = sin(radial*5.42 - t*5.04 + 4.0*broken_front + 1.73*turbulence);
-        let bubbles_at_base = smoothstep(0.16,0.75,bubbles+0.34*turbulence-0.12*radial);
-        let fringe = smoothstep(0.43,0.81,turbulence*0.56+0.49*bubbles+0.16*crest);
-        let churn = plume * max(bubbles_at_base,fringe);
         // The old shell is the darker turbulent water behind free jets.
         // Keep its white silhouette as the individual ribbons recede.
         let veil = mix(0.29,1.0,smoothstep(48.0,146.0,detail_distance));

@@ -62,6 +62,11 @@ fn vertex(in: Vertex) -> Flow {
         p.z += 0.108*free*jitter;
         p.y += 0.045*smoothstep(0.0,0.18,uv.y)*sin(17.21*clock + uv.x*4.0 + 9.0*r.x);
         if kind > 0.5 {
+            // The flow pinches into packets as it gathers speed. Keep the
+            // centre of a packet coherent across the strip's five vertices.
+            let pulse = sin(clock*13.7 + r.x*28.4) + 0.48*sin(clock*22.8 + r.x*65.1);
+            p.x += free * (0.09*pulse + uv.x*r.y*(0.12*pulse - 0.05));
+            p.z += free * (0.12*pulse + 0.18*(1.0-uv.x*uv.x));
             out.alpha = 1.0 - smoothstep(73.0,178.0,range);
         }
     } else {
@@ -74,7 +79,11 @@ fn vertex(in: Vertex) -> Flow {
             return out;
         }
         let splash_life = 0.39+0.84*r.y*r.y;
-        let life = select(select(splash_life,1.37+1.98*seed,mist),0.24+0.25*seed,airborne);
+        // Reuse part of the mist budget as short bursts of whitewater
+        // just above the plunge pool. The finer mist drifts away slowly.
+        let burst = mist && seed < 0.58;
+        let mist_life = select(1.37+1.98*seed,0.57+0.53*r.y,burst);
+        let life = select(select(splash_life,mist_life,mist),0.24+0.25*seed,airborne);
         // Decouple birth phase from lifetime to avoid synchronized pulses.
         let age = fract(time/life + fract(13.71*seed));
         let right = view.world_from_view[0].xyz;
@@ -82,7 +91,12 @@ fn vertex(in: Vertex) -> Flow {
         out.alpha = near * smoothstep(0.0,0.13,age) * (1.0-smoothstep(0.48,1.0,age));
         let angle = 6.2831853*r.z;
         let dir = vec3(cos(angle),0.0,sin(angle));
-        if mist {
+        if burst {
+            let arc = age * (1.0-age);
+            p += dir*age*0.93 + vec3(0.0,4.905*life*life*arc,age*1.41);
+            p += (right*uv.x + up*uv.y*(1.48-0.84*age))*(0.26+0.32*r.y+0.54*age);
+            out.data.y = age;
+        } else if mist {
             p += dir*age*2.47 + vec3(age*0.87,age*(1.6+2.25*r.y),0.47+age*1.6);
             p += (right*uv.x*1.22 + up*uv.y)*(0.38+1.07*r.y+1.24*age);
             out.data.y = age;
@@ -98,7 +112,7 @@ fn vertex(in: Vertex) -> Flow {
             let speed = length(local);
             let axis = select(vec2(0.0,1.0),local/max(0.0001,speed),speed>0.0001);
             let size = fract(37.71*seed);
-            let radius = (0.008+0.016*size*size)*select(1.0,0.68,airborne);
+            let radius = (0.01+0.019*size*size)*select(1.0,0.79,airborne);
             let exposure = select(0.004,0.0022,airborne);
             p += uv.x*radius*(axis.y*right-axis.x*up)
                 + uv.y*(radius + speed*exposure)*(axis.x*right+axis.y*up);
@@ -129,13 +143,12 @@ fn fragment(in: Flow) -> @location(0) vec4<f32> {
     let side = uv.x*in.data.y;
     let fly = uv.y*in.data.z - t;
     // Take derivatives before branching so spray needs no wave texture reads.
-    let wet = vec2(side*0.34 + 5.7*in.data.x,fly*0.54);
+    let wet = vec2(side*0.34 + 5.7*in.data.x,fly*1.33);
     let dx = dpdx(wet);
     let dy = dpdy(wet);
     let river = vec2(in.world.x,in.world.z-0.83*in.world.y-3.82*t)*0.105;
     let river_dx = dpdx(river);
     let river_dy = dpdy(river);
-    let width = fwidth(side);
     if kind < 1.5 {
         let ribbon = kind > 0.5;
         let roll = smoothstep(0.035,0.43,uv.y);
@@ -146,34 +159,33 @@ fn fragment(in: Flow) -> @location(0) vec4<f32> {
             let swell = textureSampleGrad(waves,wave_sampler,river,river_dx,river_dy);
             ripple = mix(swell,ripple,smoothstep(0.0,0.22,uv.y));
         }
-        let detail = vec2(3.7,2.1);
-        let froth = textureSampleGrad(waves,wave_sampler,wet*detail,dx*detail,dy*detail);
-        let churn = smoothstep(0.0,0.74,uv.y);
-        let curl = (ripple.r + 0.28*froth.g - 0.64) * (0.14 + 0.66*churn);
-        let channels = vec2(side*1.83 + 71.0*in.data.x + curl,fly*3.28);
-        let band = sky_noise(channels);
-        let fine = sky_noise(channels*vec2(4.7,3.4)+vec2(ripple.b*0.51,band));
-        // Larger coherent tongues of water survive between the finer foam.
-        let plume = sky_noise(channels * vec2(0.68,0.47) + vec2(17.3,3.81));
-        let grit = sky_noise(channels * vec2(12.0,6.8)+vec2(fine,band));
-        let bubbles = mix(grit,0.5,smoothstep(0.016,0.081,width));
-        let separation = mix(fine,0.5,smoothstep(0.07,0.29,width));
-        let noise = 0.20*band + 0.16*separation + 0.24*plume + 0.16*bubbles
-            + 0.14*ripple.a + 0.10*froth.a;
+        // Warp the two smaller scales of the shared, mipmapped wave
+        // field in flight space. All three accelerate with the same jet.
+        let detail = vec2(3.67,3.19);
+        let curl = (ripple.rg-0.5)*(0.025+0.12*roll);
+        let froth = textureSampleGrad(waves,wave_sampler,wet*detail+curl,dx*detail,dy*detail);
+        let grain = vec2(8.9,8.3);
+        let spray = textureSampleGrad(waves,wave_sampler,wet*grain+curl+0.07*froth.rg,dx*grain,dy*grain);
+        let plume = ripple.a;
+        let bubbles = spray.g;
+        let separation = froth.r;
+        let noise = 0.19*ripple.g + 0.18*separation + 0.25*plume + 0.21*bubbles
+            + 0.09*spray.a + 0.08*froth.a;
         let beaten = smoothstep(0.32,0.94,uv.y);
         let shear = smoothstep(0.42,0.94,abs(uv.x)) * (1.0-roll);
-        let air = smoothstep(0.365,0.67,noise + 0.115*roll + 0.04*beaten
-            + 0.06*kind + 0.087*shear - 0.136);
+        let air = smoothstep(0.40,0.72,noise + 0.103*roll + 0.057*beaten
+            + 0.027*kind + 0.087*shear - 0.119);
         let edge = 1.0-abs(uv.x);
         // Keep even bright foam transparent at the cut edge of each strip.
         // The fine current breaks up the fringe as the jets fan out.
-        let fray = kind*roll*(0.18+0.28*beaten)*(0.5-separation);
+        let fray = kind*roll*((0.35+0.52*beaten)*(0.5-separation) + 0.37*(0.5-bubbles));
         let tear = max(0.0,(0.60-noise)*(0.67+1.35*kind+0.41*beaten)+fray);
         alpha *= smoothstep(0.0,0.23+0.16*kind,edge-tear);
         if ribbon {
-            alpha *= smoothstep(0.045,0.24,uv.y) * smoothstep(0.394,0.605,noise) * 0.76;
+            let scatter = noise + roll*(0.13*(bubbles-0.5) + 0.09*(separation-0.5));
+            alpha *= smoothstep(0.045,0.24,uv.y) * smoothstep(0.40,0.66,scatter) * 0.70;
         } else {
-            alpha *= smoothstep(-0.08,0.015,uv.y) * mix(mix(0.76,0.31,roll),0.89,air)
+            alpha *= smoothstep(-0.08,0.015,uv.y) * mix(mix(0.72,0.47,roll),0.86,air)
                 * (1.0 - beaten*smoothstep(0.0,0.19,0.51-noise));
         }
         // Fade through the pool surface in metres, independent of drop height.
@@ -188,16 +200,24 @@ fn fragment(in: Flow) -> @location(0) vec4<f32> {
         let reflection = sky_gradient(light, reflect(-eye,normal));
         let grazing = pow(1.0-min(abs(dot(eye,normal)),1.0),3.0);
         let glint = pow(max(0.0,dot(normal,normalize(eye+light.key_direction.xyz))),48.0);
-        let core = mix(vec3(0.002,0.019,0.033),vec3(0.005,0.142,0.147),day);
+        let core = mix(vec3(0.002,0.019,0.033),vec3(0.006,0.185,0.204),day);
         let clear = mix(core*(0.72+0.56*ripple.a),reflection,0.055+0.56*grazing);
-        color = mix(clear,white * (0.19+0.47*separation+0.28*plume+0.32*bubbles),air);
-        color += white * sun * (glint*1.44 + (0.09+0.38*air)*smoothstep(0.54,0.74,noise+0.20*(bubbles-0.5)));
+        // Light penetrates the thin lip. Recessed folds and the deep
+        // column below it receive progressively more cool skylight.
+        let lit = clamp(0.46 + 0.46*dot(normal,light.key_direction.xyz)
+            + 0.31*(plume-0.5) - 0.23*beaten,0.0,1.0);
+        let tint = mix(vec3(0.31,0.52,0.62),vec3(1.07,1.0,0.94),lit);
+        color = mix(clear,white * tint * (0.11+0.54*separation+0.23*plume+0.44*bubbles),air);
+        let sparkle = smoothstep(0.59,0.79,noise+0.34*(bubbles-0.5));
+        color += white * sun * (glint*1.44 + (0.05+0.36*air)*sparkle);
     } else if kind < 2.5 {
         let puff = uv*1.36 + vec2(in.data.x*34.0,in.data.y*1.32);
         let billow = 0.64*sky_noise(puff)+0.36*sky_noise(puff*3.12);
-        alpha *= (1.0-smoothstep(0.13,0.98,length(uv)+0.45*(0.49-billow)))
-            * (0.025+0.14*billow);
-        color = white*(0.78+0.22*billow);
+        let burst = in.data.x < 0.58;
+        let rim = length(uv) + select(0.45,0.96,burst)*(0.49-billow);
+        let density = select(0.023+0.093*billow,0.04+0.55*billow,burst);
+        alpha *= (1.0-smoothstep(0.11,0.97,rim))*density*(1.0-smoothstep(0.67,1.0,length(uv)));
+        color = white*(0.47+0.55*billow+0.13*uv.y);
     } else {
         alpha *= (1.0-smoothstep(0.17,1.0,dot(uv,uv))) * 0.88;
         color = white*(0.88+0.92*sun*in.data.z);
