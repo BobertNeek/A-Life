@@ -18,15 +18,13 @@ const CARD_HEIGHT: f32 = 158.;
 #[derive(Clone, Copy, Debug, Component, PartialEq, Eq)]
 enum Quantity {
     Hunger,
-    Thirst,
     Energy,
     Warmth,
     Health,
     Mood,
 }
-const QUANTITIES: [Quantity; 6] = [
+const QUANTITIES: [Quantity; 5] = [
     Quantity::Hunger,
-    Quantity::Thirst,
     Quantity::Energy,
     Quantity::Warmth,
     Quantity::Health,
@@ -37,7 +35,6 @@ impl Quantity {
     fn label(self) -> &'static str {
         match self {
             Self::Hunger => "Hunger",
-            Self::Thirst => "Thirst",
             Self::Energy => "Energy",
             Self::Warmth => "Warmth",
             Self::Health => "Health",
@@ -50,7 +47,6 @@ impl Quantity {
             Self::Hunger => row.biochemistry.homeostasis.drives.hunger,
             Self::Energy => row.body.energy,
             Self::Health => row.body.health,
-            Self::Thirst => row.island_vitals?.hydration,
             Self::Warmth => row.island_vitals?.warmth,
             Self::Mood => row.island_vitals?.mood,
         })?;
@@ -79,12 +75,7 @@ pub(super) fn urgent_need(row: &WorldOrganismPresentationRow) -> Option<(&'stati
         return None;
     }
     let pain = normalized(row.biochemistry.homeostasis.drives.pain).unwrap_or(0.);
-    [
-        Quantity::Hunger,
-        Quantity::Thirst,
-        Quantity::Warmth,
-        Quantity::Health,
-    ]
+    [Quantity::Hunger, Quantity::Warmth, Quantity::Health]
     .into_iter()
     .filter_map(|need| {
         let deficit = need.value(row).map_or(0., |fullness| 1. - fullness);
@@ -575,7 +566,7 @@ pub(super) fn spawn(world: &mut World) {
         ChildOf(header),
     ));
 
-    for pair in QUANTITIES.chunks_exact(2) {
+    for pair in QUANTITIES.chunks(2) {
         let row = world
             .spawn((
                 paper::label(Role::Group, "Creature needs"),

@@ -53,7 +53,7 @@ Initial energy stays equal across the chemical comparisons. A meal while full ca
 | Caregiver | 1 | With neutral drives, hear “get food” or “get toy” and acquire the correct item first. |
 | Grounded speech | 1 | In two unprompted encounters, the first spoken object noun must match the visible food or toy. Voluntary narration is allowed. |
 
-The standalone probes exclude drinking, complex conversation, tool chains, abstract planning and higher-tier memory. The Island still applies the ordinary consequences of its simulated biology.
+The standalone probes exclude complex conversation, tool chains, abstract planning and higher-tier memory (thirst/drinking has been removed from the game). The Island still applies the ordinary consequences of its simulated biology.
 
 | Autonomous Island life | Points | Required behavior |
 | --- | ---: | --- |

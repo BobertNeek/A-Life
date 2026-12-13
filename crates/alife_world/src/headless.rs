@@ -1473,13 +1473,12 @@ mod island_dressing;
 mod island_life;
 pub use island_dressing::{
     IslandCare, IslandDressingState, IslandEgg, Wildlife, WildlifeKind, WildlifeMode,
-    ISLAND_DEW_BOWL_CHEMICAL_WET, ISLAND_DEW_BOWL_COLOR, ISLAND_DEW_BOWL_MATERIAL,
-    ISLAND_DEW_BOWL_SHAPE, ISLAND_DEW_BOWL_TEMPERATURE, ISLAND_EMBERSTONE_CHEMICAL,
-    ISLAND_EMBERSTONE_COLOR, ISLAND_EMBERSTONE_MATERIAL, ISLAND_EMBERSTONE_SHAPE,
-    ISLAND_EMBERSTONE_TEMPERATURE, ISLAND_HEARTH_CHEMICAL, ISLAND_HEARTH_COLOR,
-    ISLAND_HEARTH_MATERIAL, ISLAND_HEARTH_SHAPE, ISLAND_HEARTH_TEMPERATURE, ISLAND_LANTERN_COLOR,
-    ISLAND_LANTERN_MATERIAL, ISLAND_LANTERN_SHAPE, ISLAND_LANTERN_TEMPERATURE, ISLAND_NEST_COLOR,
-    ISLAND_NEST_MATERIAL, ISLAND_NEST_SHAPE, ISLAND_NEST_TEMPERATURE,
+    ISLAND_EMBERSTONE_CHEMICAL, ISLAND_EMBERSTONE_COLOR, ISLAND_EMBERSTONE_MATERIAL,
+    ISLAND_EMBERSTONE_SHAPE, ISLAND_EMBERSTONE_TEMPERATURE, ISLAND_HEARTH_CHEMICAL,
+    ISLAND_HEARTH_COLOR, ISLAND_HEARTH_MATERIAL, ISLAND_HEARTH_SHAPE, ISLAND_HEARTH_TEMPERATURE,
+    ISLAND_LANTERN_COLOR, ISLAND_LANTERN_MATERIAL, ISLAND_LANTERN_SHAPE,
+    ISLAND_LANTERN_TEMPERATURE, ISLAND_NEST_COLOR, ISLAND_NEST_MATERIAL, ISLAND_NEST_SHAPE,
+    ISLAND_NEST_TEMPERATURE,
 };
 pub use island_life::{
     island_shelter_at, FoodStage, IslandFood, IslandLife, IslandShelter, IslandVitals,
@@ -1900,17 +1899,8 @@ impl HeadlessWorld {
         for record in records {
             let phenotype = record.phenotype().clone();
             let age = u64::from(phenotype.development.maturation_duration_ticks);
-            let mut biology =
+            let biology =
                 alife_core::BiochemistryState::new_with_age(&phenotype, Tick(now), Tick(age))?;
-            if let Some(vitals) = self.island_vitals(record.organism_id()) {
-                biology.apply_hydration_stress_sync(
-                    &phenotype,
-                    alife_core::HydrationStressSync {
-                        dehydration: Some(1.0 - vitals.hydration),
-                        ..Default::default()
-                    },
-                )?;
-            }
             let appearance = record.birth_appearance;
             *record = WorldOrganismRecord::new(
                 record.organism_id(),
@@ -2687,7 +2677,6 @@ impl HeadlessWorld {
                         body_event,
                         None,
                         relief,
-                        island.hydration_stress_sync,
                         false,
                     )?;
                     let care_biology_after = *candidate
@@ -5737,18 +5726,6 @@ impl HeadlessWorld {
             }
         }
         if self.island_climate.is_some() {
-            // Freshwater shorelines emit bilateral Band 3 (chemical[1] < 0 -> smell_chemistry[6, 7]),
-            // matching DewBowl water cues without colliding with food chemical[1] > 0.
-            if let Some(water_point) =
-                self.nearest_island_freshwater(observer.position, HEADLESS_VISION_RADIUS)
-            {
-                for (side, sample) in samples.iter().enumerate() {
-                    let attenuation =
-                        proximity_salience(distance(*sample, water_point), HEADLESS_VISION_RADIUS);
-                    sensory.channels.smell_chemistry[6 + side] +=
-                        island_life::FRESH_WATER_SCENT_STRENGTH * attenuation;
-                }
-            }
             // Fallback radiant warmth for pre-hook Island saves lacking the hearth landmark.
             if let Some(terrain) = &self.terrain {
                 if self.entity_id("island-landmark-pavilion_hearth").is_none() {
@@ -5851,25 +5828,6 @@ impl HeadlessWorld {
             sensory.channels.tactile_contact[5] = taste.max(0.0);
             sensory.channels.tactile_contact[6] = (-taste).max(0.0);
         }
-        if observer
-            .organism_id
-            .and_then(|id| self.island_vitals(id))
-            .is_some_and(|vitals| {
-                vitals.salt_recoil
-                    && vitals.salt_tasted_at.is_some_and(|tasted| {
-                        sensory
-                            .tick
-                            .raw()
-                            .checked_sub(tasted.raw())
-                            .is_some_and(|age| age < island_life::SALT_RECOIL_WINDOW_TICKS)
-                    })
-            })
-            && record.is_none_or(|record| record.lifecycle().is_alive())
-        {
-            let bitter = (island_life::SALT_RECOIL_BITTER_TASTE * gain(SensorCapability::Chemical))
-                .clamp(0.0, 1.0);
-            sensory.channels.tactile_contact[6] = sensory.channels.tactile_contact[6].max(bitter);
-        }
         for value in &mut sensory.channels.smell_chemistry {
             *value = (*value * gain(SensorCapability::Chemical)).clamp(0.0, 1.0);
         }
@@ -5877,59 +5835,6 @@ impl HeadlessWorld {
             *value = (*value * gain(SensorCapability::Touch)).clamp(0.0, 1.0);
         }
         Ok(())
-    }
-
-    /// World-aligned deterministic search for the nearest freshwater terrain point
-    /// within `max_radius` meters, yielding a yaw-stable bilateral smell gradient.
-    fn nearest_island_freshwater(&self, center: Vec3f, max_radius: f32) -> Option<Vec3f> {
-        self.island_climate?;
-        let terrain = self.terrain.as_ref()?;
-        if self.island_water_at(center.x, center.z) == Some(crate::IslandWater::Fresh) {
-            let bed_y = terrain
-                .surface()
-                .bed_height(center.x, center.z)
-                .unwrap_or(center.y);
-            let point = Vec3f::new(center.x, bed_y, center.z);
-            if distance(center, point) <= max_radius {
-                return Some(point);
-            }
-        }
-        let radius_cells = max_radius.ceil() as i32;
-        let radius_sq = max_radius * max_radius;
-        let base_x = center.x.round() as i32;
-        let base_z = center.z.round() as i32;
-        let mut best: Option<(f32, i32, i32, Vec3f)> = None;
-        for dx in -radius_cells..=radius_cells {
-            for dz in -radius_cells..=radius_cells {
-                let ix = base_x + dx;
-                let iz = base_z + dz;
-                let wx = ix as f32;
-                let wz = iz as f32;
-                let planar_sq = (wx - center.x).powi(2) + (wz - center.z).powi(2);
-                if planar_sq > radius_sq {
-                    continue;
-                }
-                if self.island_water_at(wx, wz) != Some(crate::IslandWater::Fresh) {
-                    continue;
-                }
-                let wy = terrain.surface().bed_height(wx, wz).unwrap_or(center.y);
-                let point = Vec3f::new(wx, wy, wz);
-                let dist = distance(center, point);
-                if dist > max_radius {
-                    continue;
-                }
-                let better = match best {
-                    None => true,
-                    Some((best_dist, best_x, best_z, _)) => {
-                        dist < best_dist || (dist == best_dist && (ix, iz) < (best_x, best_z))
-                    }
-                };
-                if better {
-                    best = Some((dist, ix, iz, point));
-                }
-            }
-        }
-        best.map(|(_, _, _, point)| point)
     }
 
     fn object_in_sight_indexed(
@@ -7041,7 +6946,6 @@ impl HeadlessWorld {
                     relief,
                     *recovery,
                     !self.disable_age_death,
-                    island.hydration_stress_sync,
                 )
                 .map_err(map_organism_registry_error)?;
         } else {
@@ -7051,7 +6955,6 @@ impl HeadlessWorld {
                 body_event,
                 neural,
                 relief,
-                island.hydration_stress_sync,
                 defer_biochemistry_digest,
             )?;
         }
@@ -7334,7 +7237,6 @@ impl HeadlessWorld {
             body_event,
             None,
             relief,
-            island.hydration_stress_sync,
             false,
         )?;
         self.validate_organism_bindings()?;

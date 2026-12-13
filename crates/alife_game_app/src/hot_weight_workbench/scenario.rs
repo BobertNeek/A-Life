@@ -2061,7 +2061,7 @@ mod surface_chemical_tests {
     #[test]
     fn spawn_prop_surface_chemical_is_backward_compatible_and_validated() {
         let legacy: ScenarioSpawnPropSpec = serde_json::from_value(serde_json::json!({
-            "label": "legacy_bowl",
+            "label": "legacy_prop",
             "kind": "token",
             "position": { "x": 1.0, "y": 0.0, "z": 0.0 },
             "nutrition": 0.0,
@@ -2072,8 +2072,8 @@ mod surface_chemical_tests {
         .unwrap();
         assert_eq!(legacy.surface_chemical, None);
 
-        let dew_bowl: ScenarioSpawnPropSpec = serde_json::from_value(serde_json::json!({
-            "label": "crucible_dew_bowl",
+        let scented_prop: ScenarioSpawnPropSpec = serde_json::from_value(serde_json::json!({
+            "label": "crucible_scented_prop",
             "kind": "token",
             "position": { "x": 2.0, "y": 0.0, "z": 0.0 },
             "nutrition": 0.0,
@@ -2086,34 +2086,34 @@ mod surface_chemical_tests {
             "surface_chemical": [0.0, -0.85, 0.0]
         }))
         .unwrap();
-        assert_eq!(dew_bowl.surface_chemical, Some([0.0, -0.85, 0.0]));
+        assert_eq!(scented_prop.surface_chemical, Some([0.0, -0.85, 0.0]));
 
         let mut world = alife_world::HeadlessWorld::new(77);
         let id = world
             .editor_spawn_object(WorldEditorSpawnSpec {
-                label: dew_bowl.label.clone(),
-                kind: WorldObjectKind::from(dew_bowl.kind),
+                label: scented_prop.label.clone(),
+                kind: WorldObjectKind::from(scented_prop.kind),
                 organism_id: None,
-                position: dew_bowl.position,
-                nutrition: dew_bowl.nutrition,
-                hazard_pain: dew_bowl.hazard_pain,
-                radius: dew_bowl.radius,
-                token_id: dew_bowl.token_id,
+                position: scented_prop.position,
+                nutrition: scented_prop.nutrition,
+                hazard_pain: scented_prop.hazard_pain,
+                radius: scented_prop.radius,
+                token_id: scented_prop.token_id,
             })
             .unwrap();
-        dew_bowl.apply_surface_properties(&mut world, id).unwrap();
+        scented_prop.apply_surface_properties(&mut world, id).unwrap();
         assert_eq!(
             world.entity(id).unwrap().grounded_physical.chemical,
             [0.0, -0.85, 0.0]
         );
 
-        let mut out_of_range = dew_bowl.clone();
+        let mut out_of_range = scented_prop.clone();
         out_of_range.surface_chemical = Some([0.0, -1.5, 0.0]);
         assert!(out_of_range
             .apply_surface_properties(&mut world, id)
             .is_err());
 
-        let mut non_finite = dew_bowl;
+        let mut non_finite = scented_prop;
         non_finite.surface_chemical = Some([f32::NAN, 0.0, 0.0]);
         assert!(non_finite.apply_surface_properties(&mut world, id).is_err());
     }
