@@ -403,7 +403,17 @@ mod plants {
     );
 
     #[derive(Component)]
-    pub(in crate::production_voxel_renderer) struct CropScene;
+    pub(in crate::production_voxel_renderer) struct CropScene(OrchardStage);
+
+    impl CropScene {
+        fn visibility(&self, current: OrchardStage) -> Visibility {
+            if self.0 == current {
+                Visibility::Inherited
+            } else {
+                Visibility::Hidden
+            }
+        }
+    }
 
     #[derive(Default)]
     pub(in crate::production_voxel_renderer) struct AssetsCache(
@@ -427,7 +437,7 @@ mod plants {
         live_seat: court::PreviewInput,
         mut pots: Query<(Entity, &wick_pot::WickPiece, &mut Transform), Without<Plant>>,
         gardens: Query<(Entity, &mut GardenScene, &Children)>,
-        mut crops: Query<&mut SceneRoot, With<CropScene>>,
+        mut crops: Query<(&CropScene, &mut Visibility)>,
         mut rims: court::Rims<'_, '_>,
         mut query: Query<
             (Entity, &mut Plant, &mut Mesh3d, &mut Transform),
@@ -546,21 +556,13 @@ mod plants {
         server: &AssetServer,
         surface: &creature_grounding::RenderedTerrainSurface,
         mut gardens: Query<(Entity, &mut GardenScene, &Children)>,
-        crops: &mut Query<&mut SceneRoot, With<CropScene>>,
+        crops: &mut Query<(&CropScene, &mut Visibility)>,
     ) {
         let scene = |asset: &str| {
             server.load(
                 bevy::gltf::GltfAssetLabel::Scene(0)
                     .from_asset(format!("landscape/island-v2/props/{asset}.glb")),
             )
-        };
-        let crop = |stage| {
-            scene(match stage {
-                OrchardStage::Seed => "crop_seed",
-                OrchardStage::Bud => "crop_sprout",
-                OrchardStage::Bloom => "crop_bloom",
-                OrchardStage::Ripe => "crop_ripe",
-            })
         };
         let mut beds: BTreeMap<_, _> = world
             .ecology()
@@ -575,17 +577,26 @@ mod plants {
             };
             if garden.1 != stage {
                 garden.1 = stage;
-                let handle = crop(stage);
                 for child in children {
-                    if let Ok(mut root) = crops.get_mut(*child) {
-                        root.0 = handle.clone();
+                    if let Ok((crop, mut visibility)) = crops.get_mut(*child) {
+                        visibility.set_if_neq(crop.visibility(stage));
                     }
                 }
             }
         }
-        if !beds.is_empty() {
-            commands.init_resource::<planter::Frame>();
+        if beds.is_empty() {
+            return;
         }
+        commands.init_resource::<planter::Frame>();
+        // The island starts with 39 plants on the same growth clock. Prepare
+        // their shared art when planting so bloom and harvest never tear down
+        // and instantiate the entire orchard in one simulation tick.
+        let stages = [
+            (OrchardStage::Seed, scene("crop_seed")),
+            (OrchardStage::Bud, scene("crop_sprout")),
+            (OrchardStage::Bloom, scene("crop_bloom")),
+            (OrchardStage::Ripe, scene("crop_ripe")),
+        ];
         for (tile, stage) in beds {
             let authored = alife_world::island_dressing::island_dressing()
                 .iter()
@@ -626,13 +637,18 @@ mod plants {
                         (0.0, 0.125 - bias * 0.035, 3.18 - bias * 0.15, 0.75, 0.90),
                         (0.58, -0.10 - bias * 0.04, 0.55 + bias * 0.16, 0.65, 0.77),
                     ] {
-                        parent.spawn((
-                            CropScene,
-                            SceneRoot(crop(stage)),
-                            Transform::from_xyz(x, 0.19, z)
-                                .with_rotation(Quat::from_rotation_y(yaw))
-                                .with_scale(Vec3::new(spread, height, spread)),
-                        ));
+                        let pose = Transform::from_xyz(x, 0.19, z)
+                            .with_rotation(Quat::from_rotation_y(yaw))
+                            .with_scale(Vec3::new(spread, height, spread));
+                        for (kind, handle) in &stages {
+                            let crop = CropScene(*kind);
+                            parent.spawn((
+                                crop.visibility(stage),
+                                crop,
+                                SceneRoot(handle.clone()),
+                                pose,
+                            ));
+                        }
                     }
                 });
         }

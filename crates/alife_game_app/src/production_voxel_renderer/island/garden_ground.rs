@@ -58,7 +58,7 @@ fn blank() -> Image {
 
 pub(super) fn start(world: &mut World) -> Handle<Image> {
     // A new island replaces the map and mesh cache. Keep one observer for
-    // the world, including the replacement crop scenes on each growth step.
+    // the world, including all four growth stages of each plant.
     if !world.contains_resource::<Cover>() {
         world.add_observer(dress_garden);
     }
@@ -82,7 +82,7 @@ pub(super) fn start(world: &mut World) -> Handle<Image> {
 fn dress_garden(
     ready: On<bevy::scene::SceneInstanceReady>,
     beds: Query<&Transform, With<RaisedBed>>,
-    crops: Query<(&ChildOf, &Transform), With<SceneRoot>>,
+    crops: Query<(&ChildOf, &Transform, &Visibility), With<SceneRoot>>,
     children: Query<&Children>,
     parts: Query<(
         &GltfMaterialName,
@@ -98,12 +98,16 @@ fn dress_garden(
     let root = ready.entity;
     if let Ok(bed) = beds.get(root) {
         // Take the actual local pivots from the bed. The world can rotate
-        // the frame and stagger the three runners independently.
+        // the frame and stagger the three runners independently. Each pivot
+        // has four stages, but must cut just one pocket in the soil.
         let roots: Vec<_> = children
             .get(root)
             .into_iter()
             .flatten()
-            .filter_map(|&id| crops.get(id).ok().map(|(_, t)| t.translation))
+            .filter_map(|&id| {
+                let (_, pose, visibility) = crops.get(id).ok()?;
+                (*visibility != Visibility::Hidden).then_some(pose.translation)
+            })
             .collect();
         for id in children.iter_descendants(root) {
             let Ok((name, mesh, _)) = parts.get(id) else {
@@ -144,7 +148,7 @@ fn dress_garden(
             }
             break;
         }
-    } else if let Ok((parent, crop)) = crops.get(root) {
+    } else if let Ok((parent, crop, _)) = crops.get(root) {
         let Ok(bed) = beds.get(parent.parent()) else {
             return;
         };
