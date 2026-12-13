@@ -711,6 +711,46 @@ fn first_meal_relieves_hunger_and_rewards_a_hatchling() {
 }
 
 #[test]
+fn successful_mating_relief_outlasts_contact_and_wears_off() {
+    use alife_core::{BiochemistryState, BodyEventDelta, OrganismId};
+    let game = phase3_game(2);
+    let founder = game.world.organism_registry().get(OrganismId(1)).unwrap();
+    let p = founder.phenotype();
+    let mut child = *founder.biochemistry();
+    assert!(child.provision_offspring(p).is_err());
+    assert_eq!(child, *founder.biochemistry());
+
+    let age = u64::from(p.development.maturation_duration_ticks);
+    let mut adult = BiochemistryState::new(p, Tick(age)).unwrap();
+    let contact = BodyEventDelta {
+        mating_opportunity: 0.75,
+        ..BodyEventDelta::zero()
+    };
+    for t in 1..=120 {
+        adult = adult.advance(Tick(age + t), contact, p).unwrap();
+        if t == 5 {
+            assert!(
+                adult.homeostasis.drives.reproductive_drive > p.chemistry.reproductive_threshold
+            );
+        }
+    }
+    let before = adult;
+    assert!(before.reproduction.ready);
+    let provision = adult.provision_offspring(p).unwrap();
+    assert!((before.body.energy - adult.body.energy - provision).abs() < 1e-5);
+    assert!(!adult.reproduction.ready);
+    assert!(adult.homeostasis.drives.fatigue > before.homeostasis.drives.fatigue);
+    assert!(adult.homeostasis.drives.loneliness < before.homeostasis.drives.loneliness);
+    for t in 121..=360 {
+        adult = adult.advance(Tick(age + t), contact, p).unwrap();
+        if t == 145 {
+            assert!(adult.homeostasis.drives.reproductive_drive < 0.1);
+        }
+    }
+    assert!(adult.homeostasis.drives.reproductive_drive > p.chemistry.reproductive_threshold);
+}
+
+#[test]
 fn founder_chemistry_retains_needs_and_separates_reward_pain_and_stress() {
     use alife_core::{BiochemistryState, BodyEventDelta, OrganismId};
     let game = phase3_game(2);

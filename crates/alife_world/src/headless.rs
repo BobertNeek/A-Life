@@ -2785,23 +2785,24 @@ impl HeadlessWorld {
                     crate::CreatureAppearanceGenome::offspring_from_parents(a, b, conception_seed)
                         .with_body_phenotype(&child_phenotype.body)
                 });
+                let mut provision = 0.0;
+                for parent_id in [maternal_id, paternal_id] {
+                    let phenotype = candidate
+                        .organism_registry
+                        .get(parent_id)
+                        .ok_or(ScaffoldContractError::InvalidId)?
+                        .phenotype()
+                        .clone();
+                    provision += candidate
+                        .organism_registry
+                        .with_biology_mut(parent_id, |biology| {
+                            biology
+                                .provision_offspring(&phenotype)
+                                .map_err(OrganismRegistryError::InvalidRecord)
+                        })
+                        .map_err(map_organism_registry_error)?;
+                }
                 if candidate.island_dressing_state().is_some() {
-                    let mut provision = 0.;
-                    for parent_id in [maternal_id, paternal_id] {
-                        let parent = candidate.organism_registry.get(parent_id).unwrap();
-                        let requested = (0.20
-                            + 0.30 * parent.phenotype().reproduction.parental_investment)
-                            .min((parent.biochemistry().body.energy - 0.20).max(0.0));
-                        provision += candidate
-                            .organism_registry
-                            .with_biology_mut(parent_id, |biology| {
-                                biology
-                                    .body
-                                    .debit_energy_pro_rata(requested)
-                                    .map_err(OrganismRegistryError::InvalidRecord)
-                            })
-                            .map_err(map_organism_registry_error)?;
-                    }
                     candidate.lay_island_egg(
                         child_position,
                         habitat_id,
@@ -2832,27 +2833,6 @@ impl HeadlessWorld {
                     )
                     .map_err(map_organism_registry_error)?;
                     child_record.birth_appearance = appearance;
-                    // Investment transfers actual reserves from parents into the newborn.
-                    // It does not instruct either brain to perform parental care.
-                    let mut provision = 0.0;
-                    for parent_id in [maternal_id, paternal_id] {
-                        let parent = candidate
-                            .organism_registry
-                            .get(parent_id)
-                            .ok_or(ScaffoldContractError::InvalidId)?;
-                        let requested = (0.20
-                            + 0.30 * parent.phenotype().reproduction.parental_investment)
-                            .min((parent.biochemistry().body.energy - 0.20).max(0.0));
-                        provision += candidate
-                            .organism_registry
-                            .with_biology_mut(parent_id, |biology| {
-                                biology
-                                    .body
-                                    .debit_energy_pro_rata(requested)
-                                    .map_err(OrganismRegistryError::InvalidRecord)
-                            })
-                            .map_err(map_organism_registry_error)?;
-                    }
                     // Newborn chemistry is initialized from its genes, not parent's state.
                     child_record
                         .set_birth_energy(provision.min(1.0))
