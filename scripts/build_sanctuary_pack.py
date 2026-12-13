@@ -190,7 +190,9 @@ class Model:
         tex.extend(uv)
         tint.extend(np.broadcast_to(color, (len(points), 3)).clip(0, 1))
 
-    def tube(self, points, radii, mat, sides=8, tint=(1, 1, 1), rugged=0.075):
+    def tube(
+        self, points, radii, mat, sides=8, tint=(1, 1, 1), rugged=0.075, *, limb=False
+    ):
         path = np.asarray(points, dtype=float)
         distances = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(path, axis=0), axis=1))]
         phase = self.rng.uniform(0, tau)
@@ -203,6 +205,15 @@ class Model:
             if max(radii) < minimum:
                 return
             sides = max(4, sides // (2 if self.detail == 1 else 3))
+        repeats = max(1, round(tau * max(radii) * 0.65))
+        v_coords = distances / 2.4
+        if limb:
+            # Keep bark grain in proportion as the girth shrinks. Cap the
+            # density at the tip, where the grain is smaller than a pixel.
+            girth = tau * (np.asarray(radii[:-1]) + radii[1:]) * 0.5
+            period = np.clip(1.35 * girth / repeats, 0.35, 2.4)
+            v_coords = np.r_[0.0, np.cumsum(np.diff(distances) / period)]
+            slope = np.gradient(radii, distances)
         radial = np.array(
             [
                 1
@@ -230,13 +241,8 @@ class Model:
                 a = tau * k / sides + phase + 0.065 * sin(j * 0.8)
                 n = ortho * cos(a) + b * sin(a)
                 verts.append(p + r * radial[k % sides] * n)
-                norms.append(n)
-                uv.append(
-                    (
-                        k / sides * max(1, round(tau * max(radii) * 0.65)),
-                        -distances[j] / 2.4,
-                    )
-                )
+                norms.append(unit(n - slope[j] * t) if limb else n)
+                uv.append((k / sides * repeats, -v_coords[j]))
                 if j and k:
                     v = len(verts) - 1
                     u = v - sides - 1

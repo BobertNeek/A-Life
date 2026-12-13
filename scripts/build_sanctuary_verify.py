@@ -100,6 +100,17 @@ def verify():
                     )
                     idx = g.attr(p["indices"]).reshape(-1, 3)
                     assert idx.min() >= 0 and idx.max() < len(positions) and len(idx)
+                    material = g.doc["materials"][p["material"]]["name"]
+                    if material in ("Oak", "Birch", "Orchard"):
+                        # A tight elbow can fold a face back through the
+                        # branch even with unit normals and nonzero area.
+                        # Caps share the ring's radial normals and V coordinate.
+                        side = np.ptp(uv[idx, 1], axis=1) > 0
+                        a, b, c = positions[idx[side]].transpose(1, 0, 2)
+                        outward = normal[idx[side]].mean(axis=1)
+                        assert np.all(
+                            (np.cross(b - a, c - a) * outward).sum(axis=1) > 0
+                        ), node["name"]
                     # Back to the z-up authoring coordinates.
                     tri = positions[idx][:, :, [0, 2, 1]].astype(float)
                     tri[:, :, 1] *= -1

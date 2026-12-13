@@ -1280,7 +1280,7 @@
     {
       "asset_id": "approved-sanctuary-lantern-pear-tree",
       "author": "A-Life sanctuary art",
-      "digest": "fnv1a64:db5dc966f6d55432",
+      "digest": "fnv1a64:ea1086af044c959f",
       "external": false,
       "final_art": false,
       "generated": true,
@@ -1295,14 +1295,14 @@
       "local_path": "crates/alife_game_app/assets/landscape/island-v2/sanctuary/lantern_pear_tree.glb",
       "placeholder": false,
       "replacement_policy": "regenerate-from-authored-sanctuary-source",
-      "size_bytes": 665336,
+      "size_bytes": 687536,
       "source": "generated:sanctuary-mesh-and-imagegen-textures",
       "usage_category": "environment-dressing"
     },
     {
       "asset_id": "approved-sanctuary-hearth-oak",
       "author": "A-Life sanctuary art",
-      "digest": "fnv1a64:c36cb6f230288e79",
+      "digest": "fnv1a64:e1474d5873f19e42",
       "external": false,
       "final_art": false,
       "generated": true,
@@ -1317,14 +1317,14 @@
       "local_path": "crates/alife_game_app/assets/landscape/island-v2/sanctuary/hearth_oak.glb",
       "placeholder": false,
       "replacement_policy": "regenerate-from-authored-sanctuary-source",
-      "size_bytes": 781432,
+      "size_bytes": 823632,
       "source": "generated:sanctuary-mesh-and-imagegen-textures",
       "usage_category": "environment-dressing"
     },
     {
       "asset_id": "approved-sanctuary-autumn-maple",
       "author": "A-Life sanctuary art",
-      "digest": "fnv1a64:f4952c508fb2c31d",
+      "digest": "fnv1a64:d9e04213eb143aa7",
       "external": false,
       "final_art": false,
       "generated": true,
@@ -1339,14 +1339,14 @@
       "local_path": "crates/alife_game_app/assets/landscape/island-v2/sanctuary/autumn_maple.glb",
       "placeholder": false,
       "replacement_policy": "regenerate-from-authored-sanctuary-source",
-      "size_bytes": 626924,
+      "size_bytes": 658816,
       "source": "generated:sanctuary-mesh-and-imagegen-textures",
       "usage_category": "environment-dressing"
     },
     {
       "asset_id": "approved-sanctuary-silver-birch",
       "author": "A-Life sanctuary art",
-      "digest": "fnv1a64:7dc44334600f6ed3",
+      "digest": "fnv1a64:bf5f122b58565acd",
       "external": false,
       "final_art": false,
       "generated": true,
@@ -1361,7 +1361,7 @@
       "local_path": "crates/alife_game_app/assets/landscape/island-v2/sanctuary/silver_birch.glb",
       "placeholder": false,
       "replacement_policy": "regenerate-from-authored-sanctuary-source",
-      "size_bytes": 918856,
+      "size_bytes": 962920,
       "source": "generated:sanctuary-mesh-and-imagegen-textures",
       "usage_category": "environment-dressing"
     },
@@ -1390,7 +1390,7 @@
     {
       "asset_id": "approved-sanctuary-sun-fig-tree",
       "author": "A-Life sanctuary art",
-      "digest": "fnv1a64:169775422a1e1054",
+      "digest": "fnv1a64:5dd2eb70e0dcd152",
       "external": false,
       "final_art": false,
       "generated": true,
@@ -1405,14 +1405,14 @@
       "local_path": "crates/alife_game_app/assets/landscape/island-v2/sanctuary/sun_fig_tree.glb",
       "placeholder": false,
       "replacement_policy": "regenerate-from-authored-sanctuary-source",
-      "size_bytes": 1278736,
+      "size_bytes": 1325536,
       "source": "generated:sanctuary-mesh-and-imagegen-textures",
       "usage_category": "environment-dressing"
     },
     {
       "asset_id": "approved-sanctuary-golden-peach-tree",
       "author": "A-Life sanctuary art",
-      "digest": "fnv1a64:8a41405317ab9c32",
+      "digest": "fnv1a64:769bfd257a13e406",
       "external": false,
       "final_art": false,
       "generated": true,
@@ -1427,7 +1427,7 @@
       "local_path": "crates/alife_game_app/assets/landscape/island-v2/sanctuary/golden_peach_tree.glb",
       "placeholder": false,
       "replacement_policy": "regenerate-from-authored-sanctuary-source",
-      "size_bytes": 765352,
+      "size_bytes": 794728,
       "source": "generated:sanctuary-mesh-and-imagegen-textures",
       "usage_category": "environment-dressing"
     },
@@ -1456,7 +1456,7 @@
     {
       "asset_id": "approved-sanctuary-coastal-cypress",
       "author": "A-Life sanctuary art",
-      "digest": "fnv1a64:c02381f8cd4e3736",
+      "digest": "fnv1a64:247f453258118591",
       "external": false,
       "final_art": false,
       "generated": true,
@@ -1471,7 +1471,7 @@
       "local_path": "crates/alife_game_app/assets/landscape/island-v2/sanctuary/coastal_cypress.glb",
       "placeholder": false,
       "replacement_policy": "regenerate-from-authored-sanctuary-source",
-      "size_bytes": 637988,
+      "size_bytes": 617440,
       "source": "generated:sanctuary-mesh-and-imagegen-textures",
       "usage_category": "environment-dressing"
     },

@@ -57,6 +57,30 @@ def spray_mass(m, center, r, species, stretch=(1.0, 1.0, 0.72), density=1):
     m.role = "Wood"
 
 
+BEND_CUT = 0.26
+THICK_LIMB = 0.20
+
+
+def bough(m, points, radii, bark, sides):
+    """Round the bends of the near mesh, keeping both attachment points."""
+    if m.detail == 0:
+        # Cut each corner in position and radius together. The central
+        # sample follows a quadratic arc through the two cut points.
+        knots = np.column_stack((points, radii))
+        center = knots[1:-1]
+        start = center + BEND_CUT * (knots[:-2] - center)
+        end = center + BEND_CUT * (knots[2:] - center)
+        if radii[0] >= THICK_LIMB:
+            middle = (start + end) * 0.25 + center * 0.5
+            bends = (start, middle, end)
+        else:
+            bends = (start, end)
+        curve = np.stack(bends, axis=1).reshape(-1, 4)
+        path = np.vstack((knots[0], curve, knots[-1]))
+        points, radii = path[:, :3], path[:, 3]
+    m.tube(points, radii, bark, sides, limb=True)
+
+
 def broadleaf(
     m,
     species,
@@ -149,17 +173,9 @@ def broadleaf(
                 origin3 + v * reach + UP * gain,
             ]
             limb_radius = br * (0.68 - 0.32 * q)
-            m.tube(
-                pts,
-                [
-                    limb_radius,
-                    limb_radius * 0.74,
-                    limb_radius * 0.44,
-                    limb_radius * 0.10,
-                ],
-                bark,
-                8,
-            )
+            # The last shoot continues the main bough. Reserve the former
+            # tube's random phase so foliage and fruit stay put at every LOD.
+            rng.uniform(0, tau)
             n = 4 if style in ("oak", "fig") else 3
             mass = spread * {
                 "maple": 0.206,
@@ -183,16 +199,37 @@ def broadleaf(
                     + tip * 0.42
                     + UP * (0.18 if style != "birch" else 0.32)
                 )
-                m.tube(
-                    [source, elbow, tip],
-                    [
-                        limb_radius * 0.37,
-                        limb_radius * 0.23,
-                        0.021,
-                    ],
-                    bark,
-                    6,
-                )
+                end_radius = min(0.014, limb_radius * 0.10)
+                if j == n - 1:
+                    path = pts + [elbow, tip]
+                    widths = [limb_radius * s for s in (1, 0.74, 0.51, 0.32, 0.19)]
+                    widths.append(end_radius)
+                    if m.detail == 1:
+                        # Bridge straight to the tip. Four-sided rings can
+                        # fold over one another at the tightest elbows.
+                        del path[-2], widths[-2]
+                    elif m.detail == 2:
+                        # The last two knots are buried in the distant crown.
+                        path, widths = pts, widths[:4]
+                    bough(m, path, widths, bark, 8)
+                else:
+                    root = source
+                    if m.detail == 0 and f < BEND_CUT:
+                        # Follow the rounded inner bend without moving the
+                        # endpoint used by the seeded foliage generator.
+                        # At the knot the chord midpoint is half a cut
+                        # from the corner, the quadratic sample half that.
+                        factor = 0.25 if limb_radius >= THICK_LIMB else 0.5
+                        root = source + (pts[0] - 2 * pts[1] + pts[2]) * (
+                            factor * (BEND_CUT - f)
+                        )
+                    bough(
+                        m,
+                        [root, elbow, tip],
+                        [limb_radius * 0.36, limb_radius * 0.19, end_radius],
+                        bark,
+                        6,
+                    )
                 spray_mass(
                     m,
                     tip,
@@ -416,7 +453,8 @@ def cypress(m):
         dx = rng.uniform(1.9, 4.6) if k % 4 else -rng.uniform(0.75, 2.4)
         end = p + np.array([dx, rng.uniform(-2.25, 2.25), 1.05 + 1.60 * f])
         joint = p * 0.56 + end * 0.44 - UP * 0.30
-        m.tube([p, joint, end], [0.27 * (1 - 0.45 * f), 0.17, 0.048], bark, 8)
+        radius = 0.27 * (1 - 0.45 * f)
+        bough(m, [p, joint, end], [radius, radius * 0.72, 0.085], bark, 8)
         for j in range(4):
             t = end + np.array(
                 [
@@ -425,7 +463,9 @@ def cypress(m):
                     rng.uniform(0.12, 0.65),
                 ]
             )
-            m.tube([joint, end, t], [0.10, 0.067, 0.021], bark, 6)
+            # The shared limb reaches the fork once. Starting each shoot
+            # back at the elbow laid four tubes on top of the same wood.
+            m.tube([end, t], [0.061, 0.012], bark, 6, limb=True)
             spray_mass(
                 m,
                 t,
