@@ -157,11 +157,13 @@ impl Stone {
         let bedding = (center.x * 0.104 - center.z * 0.083 + center.y * 0.029).sin();
         let tilt = bedding * 0.105 + (scatter(seed + 1) - 0.5) * 0.23;
         let lean = (scatter(seed + 2) - 0.5) * 0.38;
-        // Exposed bedding dips down the slope. Erode one shoulder more
-        // than the other, leaving wedges instead of level, square ledges.
-        let dip = 0.12 + scatter(seed + 5) * 0.41;
-        let shoulder = 0.38 + scatter(seed + 64) * 0.44;
-        let crown = 0.09 + scatter(seed + 65) * 0.29;
+        // Broad beds split along a plane. Carry the dip across the whole
+        // cap, then knock a wedge off one end instead of raising a peak.
+        let dip = 0.09 + scatter(seed + 5) * 0.28;
+        let shoulder = 0.72 + scatter(seed + 64) * 0.17;
+        let break_side = if scatter(seed + 65) < 0.5 { -1. } else { 1. };
+        let break_depth = 0.08 + 0.22 * scatter(seed + 66);
+        let thickness = 0.80 + 0.22 * scatter(seed + 67);
         let hue = 0.25 + 0.22 * bedding + 0.49 * scatter(seed + 3);
         let pigment = Vec3::new(0.112, 0.129, 0.148).lerp(Vec3::new(0.238, 0.184, 0.139), hue)
             * (0.84 + 0.32 * scatter(seed + 4));
@@ -183,18 +185,19 @@ impl Stone {
             let k = seed + 6 + i as u32 * 7;
             let x = (x + (scatter(k) - 0.5) * 0.31) * ends[usize::from(x > 0.)];
             let z = z + (scatter(k + 1) - 0.5) * 0.28;
-            let top = 0.59 + scatter(k + 2) * 0.55;
-            let bottom = -0.61 - scatter(k + 3) * 0.62;
+            let broken = (break_side * x + 0.3 * z - 0.28).clamp(0., 1.) * break_depth;
+            let top = thickness - broken + 0.10 * (scatter(k + 2) - 0.5);
+            let bottom = -0.79 - scatter(k + 3) * 0.28;
             for (j, (y, r)) in [
-                (bottom, 0.57 + 0.22 * scatter(k + 1)),
-                (bottom + 0.26 + 0.29 * scatter(k + 2), 0.97),
-                (top - 0.25 - 0.31 * scatter(k + 3), 0.94),
-                (top, shoulder),
+                (bottom, 0.61 + 0.17 * scatter(k + 1)),
+                (bottom + 0.18 + 0.23 * scatter(k + 2), 1.02),
+                (top - 0.12 - 0.19 * scatter(k + 3), 0.97),
+                (top, shoulder - 0.45 * broken),
             ]
             .into_iter()
             .enumerate()
             {
-                let width = r + (scatter(k + 4 + j as u32) - 0.5) * 0.23;
+                let width = r + (scatter(k + 4 + j as u32) - 0.5) * 0.14;
                 let pos = center
                     + side * (half.x * (x * width + lean * y))
                     + front * (half.z * (z * width - 0.22 * y))
@@ -232,32 +235,30 @@ impl Stone {
                 );
             }
         }
-        caps[1].y += crown * half.y;
-        // Close the block even when viewed uphill from under an overhang.
+        // Share one centre and eight rim vertices per cap. The averaged
+        // normals keep a continuous highlight across the broken plane.
         for (j, &ring) in [0, 3].iter().enumerate() {
+            let first = self.positions.len() as u32;
+            let color = (pigment * if j == 0 { 0.33 } else { 1.03 }).extend(wet);
+            let mut fan = [Vec3::ZERO; 8];
+            let mut axis = Vec3::ZERO;
             for i in 0..8 {
-                let a = rings[ring][i];
-                let b = rings[ring][(i + 1) % 8];
-                let mut normal = (b - caps[j]).cross(a - caps[j]).normalize();
-                if j == 0 {
-                    normal = -normal;
-                }
-                let first = self.positions.len() as u32;
-                let rim = corners[ring];
-                for (p, corner) in [(caps[j], normal), (b, rim[(i + 1) % 8]), (a, rim[i])] {
-                    self.positions.push(p.to_array());
-                    self.normals.push(worn_edge(normal, corner).to_array());
-                    self.colors.push(
-                        (pigment * if j == 0 { 0.33 } else { 1.03 })
-                            .extend(wet)
-                            .to_array(),
-                    );
-                }
-                if j == 0 {
-                    self.indices.extend([first, first + 2, first + 1]);
-                } else {
-                    self.indices.extend([first, first + 1, first + 2]);
-                }
+                let next = (i + 1) % 8;
+                let (a, b) = if j == 0 { (i, next) } else { (next, i) };
+                let normal = (rings[ring][a] - caps[j]).cross(rings[ring][b] - caps[j]);
+                axis += normal;
+                fan[i] = normal.normalize();
+                self.indices
+                    .extend([first, first + 1 + a as u32, first + 1 + b as u32]);
+            }
+            self.positions.push(caps[j].to_array());
+            self.normals.push(axis.normalize().to_array());
+            self.colors.push(color.to_array());
+            for i in 0..8 {
+                let n = (fan[i] + fan[(i + 7) % 8]).normalize();
+                self.positions.push(rings[ring][i].to_array());
+                self.normals.push(worn_edge(n, corners[ring][i]).to_array());
+                self.colors.push(color.to_array());
             }
         }
     }
@@ -320,7 +321,10 @@ fn ribs(
                 let b = Vec3::new(end.x, other, end.z);
                 let (foot, crown) = if y < other { (a, b) } else { (b, a) };
                 let seed = ((row * surface.width + col) * 2 + axis) as u32 * 512;
-                let count = (rise / 4.9).round().clamp(2., 5.) as u32;
+                // Stagger the joints across adjacent ribs. When every grid
+                // edge has the same number of cuts the wall reads as a fence.
+                let bed = 3.64 + 1.06 * scatter(seed + 490);
+                let count = (rise / bed).round().clamp(2., 5.) as u32;
                 let span = rise / count as f32;
                 for j in 0..count {
                     let k = seed + j * 91;
@@ -328,14 +332,15 @@ fn ribs(
                     let root = foot.lerp(crown, t);
                     // Take the bisector of the incident faces, so a rib
                     // wraps around an exposed corner rather than jutting out.
-                    let delta = Vec3::Y.cross(offset) * (step * 0.035);
+                    let delta = Vec3::Y.cross(offset) * (step * 0.31);
                     let face = |p: Vec3| {
                         surface
                             .sample(p.x, p.z)
                             .map(|(_, [dx, dz])| Vec3::new(-dx, 0., -dz).normalize_or_zero())
                             .unwrap_or_default()
                     };
-                    let front = (face(root - delta) + face(root + delta)).normalize_or_zero();
+                    let front =
+                        (face(root - delta) + face(root + delta) + face(root)).normalize_or_zero();
                     if front == Vec3::ZERO
                         || in_chute(root.x, root.z)
                         || surface.walkable(root.x, root.z)
@@ -343,9 +348,9 @@ fn ribs(
                         continue;
                     }
                     let half = Vec3::new(
-                        step * (0.58 + 0.56 * scatter(k + 1)),
-                        span * (0.54 + 0.31 * scatter(k + 2)),
-                        (0.88 + 0.98 * scatter(k + 3)) * (1.13 - t * 0.34),
+                        step * (0.74 + 0.61 * scatter(k + 1)),
+                        span * (0.52 + 0.21 * scatter(k + 2)),
+                        (0.85 + 1.27 * scatter(k + 3)) * (1.18 - t * 0.37),
                     );
                     place(row, col, root, front, half, k + 4);
                 }
@@ -544,6 +549,34 @@ fn cliff_ribs_stay_on_steep_ground_and_fit_the_geometry_budget() {
     });
     assert!(wall.into_iter().all(|hit| hit));
     assert!(count * 64 < 100_000);
+}
+
+#[test]
+fn dry_cliffs_keep_closed_surfaces_with_shared_caps() {
+    let terrain = alife_world::island_v2_terrain();
+    let mut triangles = 0;
+    let mut vertices = 0;
+    for stone in terraces(terrain.surface()).into_values() {
+        triangles += stone.indices.len() / 3;
+        vertices += stone.positions.len();
+        // Facets split their normals at hard edges. Match the actual
+        // positions to catch a missing or reversed seam across a split.
+        let mut edges = BTreeMap::new();
+        for face in stone.indices.chunks_exact(3) {
+            let p = |i: usize| stone.positions[face[i] as usize];
+            let at = |i| Vec3::from_array(p(i));
+            let area = (at(1) - at(0)).cross(at(2) - at(0));
+            assert!(area.is_finite() && area.length_squared() > 0.);
+            for i in 0..3 {
+                assert!(Vec3::from_array(stone.normals[face[i] as usize]).is_normalized());
+                let a = p(i).map(f32::to_bits);
+                let b = p((i + 1) % 3).map(f32::to_bits);
+                *edges.entry((a.min(b), a.max(b))).or_insert(0) += if a < b { 1 } else { -1 };
+            }
+        }
+        assert!(edges.values().all(|&balance| balance == 0));
+    }
+    assert!(triangles > 0 && triangles < 300_000 && vertices < 540_000);
 }
 
 #[test]

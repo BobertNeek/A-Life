@@ -693,6 +693,62 @@ fn food_and_toy_variants_have_physical_gene_controlled_and_persistent_effects() 
 }
 
 #[test]
+fn founder_chemistry_retains_needs_and_separates_reward_pain_and_stress() {
+    use alife_core::{BiochemistryState, BodyEventDelta, OrganismId};
+    let game = phase3_game(2);
+    let founder = game.world.organism_registry().get(OrganismId(1)).unwrap();
+    let p = founder.phenotype();
+    let age = u64::from(p.development.maturation_duration_ticks);
+    let mut control = BiochemistryState::new(p, Tick(age)).unwrap();
+    let mut exposed = control;
+    let mut first = None;
+    for t in 1..=687 {
+        let event = if t == 1 {
+            BodyEventDelta {
+                damage: 0.1,
+                player_reward: 0.5,
+                nutrition: 0.2,
+                ..BodyEventDelta::zero()
+            }
+        } else {
+            BodyEventDelta::zero()
+        };
+        control = control
+            .advance(Tick(age + t), BodyEventDelta::zero(), p)
+            .unwrap();
+        exposed = exposed.advance(Tick(age + t), event, p).unwrap();
+        let a = exposed.homeostasis;
+        let b = control.homeostasis;
+        let response = [
+            a.hormones.dopamine - b.hormones.dopamine,
+            a.drives.pain - b.drives.pain,
+            a.hormones.cortisol - b.hormones.cortisol,
+        ];
+        let peak = first.get_or_insert(response);
+        if t == 7 {
+            assert!(peak.iter().all(|x| *x > 0.0));
+            assert!((0.48..0.52).contains(&(response[0] / peak[0])));
+        }
+        if t == 121 {
+            assert!(b.drives.hunger - a.drives.hunger > 0.05);
+        }
+        if t == 687 {
+            assert!((0.48..0.52).contains(&(response[1] / peak[1])));
+            assert!(response[2] / peak[2] > 0.90);
+            assert!(b.drives.loneliness < 0.4);
+        }
+    }
+    for t in 688..=4_000 {
+        control = control
+            .advance(Tick(age + t), BodyEventDelta::zero(), p)
+            .unwrap();
+    }
+    let drives = control.homeostasis.drives;
+    assert!((0.5..0.85).contains(&drives.hunger));
+    assert!((0.25..0.5).contains(&drives.loneliness));
+}
+
+#[test]
 fn sustained_activity_leaves_room_for_stronger_signals_and_recovery() {
     use alife_core::{
         BiochemistryState, BodyEventDelta, NeuralEmission, NeuralEmissionClass,

@@ -599,25 +599,8 @@ fn create_new_game_with_identity_and_research(
 fn calibrate_inherited_founder_biochemistry(
     genome: &mut alife_core::CreatureGenome,
 ) -> Result<(), ScaffoldContractError> {
-    use alife_core::{
-        AlleleSide, BiochemicalDriveChannel, BiochemicalSourceLocus, BiochemicalTargetLocus,
-    };
+    use alife_core::{AlleleSide, BiochemicalTargetLocus};
     let graph = genome.chemistry.graph.expressed();
-    let hunger = graph
-        .receptors()
-        .iter()
-        .find(|receptor| {
-            receptor.target == BiochemicalTargetLocus::Drive(BiochemicalDriveChannel::Hunger)
-        })
-        .ok_or(ScaffoldContractError::PhenotypeCompile)?
-        .source;
-    let hunger_emitter = graph
-        .emitters()
-        .iter()
-        .position(|emitter| {
-            emitter.source == BiochemicalSourceLocus::EnergyDeficit && emitter.target == hunger
-        })
-        .ok_or(ScaffoldContractError::PhenotypeCompile)?;
     let repair_receptor = graph
         .receptors()
         .iter()
@@ -628,9 +611,6 @@ fn calibrate_inherited_founder_biochemistry(
             .chemistry
             .graph
             .clone()
-            // At full expression: .25 baseline + .03*(1-energy)/.04 decay.
-            // Starting reserves produce ~.41 hunger, not a saturated signal.
-            .with_emitter_gain(allele, hunger_emitter, 0.03)?
             // Repair remains reserve-paid and damage-limited after acute pain
             // fades (including during Rest); it cannot heal without reserve.
             .with_receptor_nominal(allele, repair_receptor, 0.02)?;

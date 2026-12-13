@@ -115,6 +115,12 @@ impl GroundedPhysicalProperties {
             crate::WorldObjectKind::Token => -0.35 + properties.chemical[0] * 0.1,
             crate::WorldObjectKind::Ball | crate::WorldObjectKind::ActivityToy => 0.0,
         };
+        // The second odor component separates food (+) from freshwater (-).
+        // Keep ordinary scenery and peers neutral so their summed odors cannot mask a meal.
+        properties.chemical[1] = match kind {
+            crate::WorldObjectKind::Food => 0.25 + 0.4 * properties.chemical[1].abs(),
+            _ => 0.0,
+        };
         if matches!(
             kind,
             crate::WorldObjectKind::Ball | crate::WorldObjectKind::ActivityToy

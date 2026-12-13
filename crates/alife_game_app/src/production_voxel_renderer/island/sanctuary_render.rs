@@ -74,11 +74,37 @@ struct DressingRange(bool);
 #[derive(Component)]
 struct DressingShadow(Entity);
 
+fn outside_shadow_range(position: Vec3, focus: Vec2) -> bool {
+    position.xz().distance_squared(focus) > 55.0 * 55.0
+}
+
 #[derive(Resource)]
-struct Dressing {
+pub(super) struct Dressing {
     active: BTreeMap<usize, (Entity, usize)>,
     models: BTreeMap<String, [Handle<Scene>; 3]>,
     next_update: f32,
+    focus: Vec2,
+    pending: Vec<DressingRequest>,
+    settled_rain: Option<bool>,
+}
+
+impl Dressing {
+    pub(super) fn initial_scenes_attached(&self) -> bool {
+        self.next_update > 0. && self.pending.is_empty()
+    }
+}
+
+// A scene adds a hierarchy of meshes, materials and observers. Budget
+// replacements too, since a change of detail rebuilds the same hierarchy.
+const SCENES_PER_FRAME: usize = 12;
+
+struct DressingRequest {
+    index: usize,
+    lod: usize,
+    distance: f32,
+    small: bool,
+    tree: bool,
+    scene: Handle<Scene>,
 }
 
 #[derive(Component)]
@@ -127,6 +153,9 @@ pub(super) fn start(world: &mut World, terrain: &alife_world::WorldTerrain) {
             active: BTreeMap::new(),
             models: BTreeMap::new(),
             next_update: 0.,
+            focus: Vec2::ZERO,
+            pending: Vec::new(),
+            settled_rain: None,
         });
     } else {
         world.remove_resource::<Dressing>();
@@ -329,25 +358,53 @@ fn configure_scene(
     mut shapes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     small: Query<(), With<SmallDressing>>,
+    dressing: Option<Res<Dressing>>,
+    roots: Query<&Transform>,
     fire: Res<HearthMaterial>,
     mut commands: Commands,
 ) {
+    // A scene can finish long after the last camera move. Give its new
+    // meshes the correct shadow range before the first visibility check.
+    let distant = dressing.as_ref().is_some_and(|d| {
+        d.next_update > 0.
+            && roots
+                .get(ready.entity)
+                .is_ok_and(|pose| outside_shadow_range(pose.translation, d.focus))
+    });
     let pavilion = names
         .get(ready.entity)
         .is_ok_and(|name| name.as_str() == SanctuaryModel::Pavilion.asset());
+    let brush = names.get(ready.entity).is_ok_and(|name| {
+        matches!(
+            name.as_str(),
+            "sunberry_bush" | "coastal_shrub" | "bramble_thicket" | "woodland_fern" | "marsh_reeds"
+        )
+    });
+    let boulder = names.get(ready.entity).is_ok_and(|name| {
+        matches!(
+            name.as_str(),
+            "mossy_boulder_a"
+                | "mossy_boulder_b"
+                | "Mist Falls cliff mossy_boulder_a"
+                | "Mist Falls cliff mossy_boulder_b"
+        )
+    });
     for child in children.iter_descendants(ready.entity) {
         let mut entity = commands.entity(child);
         entity.insert(bevy::picking::Pickable::IGNORE);
         if meshes.contains(child) {
             entity.insert(PortraitObstacle);
+            if boulder {
+                entity.insert(portrait::Boulder);
+            }
         }
+        let part = |prefix: &str| {
+            std::iter::once(child)
+                .chain(parents.get(child).ok().map(ChildOf::parent))
+                .any(|id| names.get(id).is_ok_and(|n| n.as_str().starts_with(prefix)))
+        };
         if pavilion {
             if let Ok((mesh, Some(material))) = meshes.get(child) {
-                let part = |prefix: &str| {
-                    std::iter::once(child)
-                        .chain(parents.get(child).ok().map(ChildOf::parent))
-                        .any(|id| names.get(id).is_ok_and(|n| n.as_str().starts_with(prefix)))
-                };
                 if part("Thatched_roof_Thatch_") {
                     craft::dress(&mut entity, mesh, material, &mut shapes, &mut materials);
                     entity.queue(roof::finish_reeds);
@@ -365,15 +422,7 @@ fn configure_scene(
             // The animated light replaces the embedded glTF preview light.
             entity.remove::<PointLight>();
         }
-        if meshes.contains(child)
-            && std::iter::once(child)
-                .chain(parents.get(child).ok().map(ChildOf::parent))
-                .any(|id| {
-                    names
-                        .get(id)
-                        .is_ok_and(|name| name.as_str().starts_with("Hearth_HearthFlame_"))
-                })
-        {
+        if meshes.contains(child) && part("Hearth_HearthFlame_") {
             entity
                 .remove::<MeshMaterial3d<StandardMaterial>>()
                 .insert((MeshMaterial3d(fire.0.clone()), NotShadowCaster));
@@ -383,6 +432,9 @@ fn configure_scene(
             entity.insert(NotShadowCaster);
         } else if meshes.contains(child) {
             entity.insert(DressingShadow(ready.entity));
+            if distant {
+                entity.insert(NotShadowCaster);
+            }
         }
         if let Ok(name) = names.get(child) {
             if name.as_str().starts_with("Canopy_") {
@@ -411,18 +463,41 @@ fn configure_scene(
                     .iter()
                     .any(|part| name.contains(part))
                 });
-            if is_foliage {
+            // The shrine's climbing vines share a scene with solid stone.
+            if brush || part("Carved_gate_hearth_oak_") || part("Carved_gate_Orchard_") {
+                // Include the supporting twigs so that they don't hang in
+                // mid-air when the lens passes through a spray of leaves.
+                entity.insert(foliage::WindSurface::Brush { sway: is_foliage });
+            } else if is_foliage {
                 entity.insert(foliage::WindSurface::Leaves);
             }
         }
     }
 }
 
-pub(in crate::production_voxel_renderer) fn update(world: &mut World) {
-    let Some(climate) = atmosphere::world_climate(world) else {
-        return;
-    };
-    let puddles = if climate.weather == alife_world::IslandWeather::Rain {
+pub(super) fn update(world: &mut World, focus: Vec3, camera: Transform, raining: bool) {
+    // A wanderer behind a tree (even one outside the frame) used to erase
+    // the entire tree. Clear the sightline for the followed creature, or for
+    // a creature directly under the focus of the overhead care camera.
+    let following = world
+        .get_resource::<Fvr04ProductionCreatureFollowResource>()
+        .filter(|follow| follow.enabled)
+        .and_then(|follow| follow.target_stable_id);
+    let overhead = camera.forward().y < -0.5;
+    // In a stationary free view there are no moving sight lines to test.
+    // Revisit visibility on a weather change, after a move or while loading.
+    if let Some(mut dressing) = world.get_resource_mut::<Dressing>() {
+        let stable = following.is_none()
+            && !overhead
+            && dressing.pending.is_empty()
+            && dressing.next_update > 0.
+            && dressing.focus == focus.xz();
+        if stable && dressing.settled_rain == Some(raining) {
+            return;
+        }
+        dressing.settled_rain = stable.then_some(raining);
+    }
+    let puddles = if raining {
         Visibility::Inherited
     } else {
         Visibility::Hidden
@@ -433,19 +508,7 @@ pub(in crate::production_voxel_renderer) fn update(world: &mut World) {
     {
         visibility.set_if_neq(puddles);
     }
-    let Some(camera) = world
-        .query_filtered::<&Transform, With<Fvr03ProductionVoxelCamera>>()
-        .iter(world)
-        .next()
-        .copied()
-    else {
-        return;
-    };
-    let focus = world
-        .get_resource::<IslandAssets>()
-        .map(|terrain| focus_on_surface(&camera, &terrain.surface))
-        .unwrap_or(camera.translation);
-    update_dressing(world, focus);
+    update_dressing(world, focus, camera.translation);
     for (pose, mut scene, mut lod) in world
         .query::<(&Transform, &mut SceneRoot, &mut SanctuaryLod)>()
         .iter_mut(world)
@@ -463,14 +526,6 @@ pub(in crate::production_voxel_renderer) fn update(world: &mut World) {
             lod.active = level;
         }
     }
-    // A wanderer behind a tree (even one outside the frame) used to erase
-    // the entire tree. Clear the sightline for the followed creature, or for
-    // a creature directly under the focus of the overhead care camera.
-    let following = world
-        .get_resource::<Fvr04ProductionCreatureFollowResource>()
-        .filter(|follow| follow.enabled)
-        .and_then(|follow| follow.target_stable_id);
-    let overhead = camera.forward().y < -0.5;
     let creatures: Vec<_> = world
         .query::<(&Transform, &ProductionCreatureAssemblyRoot)>()
         .iter(world)
@@ -519,11 +574,22 @@ pub(in crate::production_voxel_renderer) fn update(world: &mut World) {
             });
         }
     }
+}
+
+// The flame shader advances every display frame. Keep its local illumination
+// and sparks on that clock even while the worker owns the simulation.
+pub(super) fn animate_hearth(
+    world: &mut World,
+    climate: alife_world::IslandClimate,
+    focus: Vec3,
+    elapsed: f32,
+    effects: crate::player_settings::QualityLevelWithOff,
+) {
+    use crate::player_settings::QualityLevelWithOff;
     let evening = matches!(
         climate.phase(),
         alife_world::DayPhase::Dusk | alife_world::DayPhase::Night
     );
-    let elapsed = world.resource::<Time>().elapsed_secs();
     for (hearth, mut light) in world
         .query::<(&HearthLight, &mut PointLight)>()
         .iter_mut(world)
@@ -540,14 +606,12 @@ pub(in crate::production_voxel_renderer) fn update(world: &mut World) {
         light.intensity =
             base * (1. + (elapsed * 11.3).sin() * 0.085 + (elapsed * 20.7).sin() * 0.055);
     }
-    let max_motes: u8 = world
-        .get_resource::<super::super::settings_runtime::GraphicsQualityRuntime>()
-        .map_or(u8::MAX, |g| match g.effects_quality {
-            crate::player_settings::QualityLevelWithOff::Off => 0,
-            crate::player_settings::QualityLevelWithOff::Low => 3,
-            crate::player_settings::QualityLevelWithOff::Medium => 6,
-            crate::player_settings::QualityLevelWithOff::High => u8::MAX,
-        });
+    let max_motes = match effects {
+        QualityLevelWithOff::Off => 0,
+        QualityLevelWithOff::Low => 3,
+        QualityLevelWithOff::Medium => 6,
+        QualityLevelWithOff::High => u8::MAX,
+    };
     for (mote, mut pose, mut visibility) in world
         .query::<(&EmberMote, &mut Transform, &mut Visibility)>()
         .iter_mut(world)
@@ -556,31 +620,82 @@ pub(in crate::production_voxel_renderer) fn update(world: &mut World) {
             && (mote.emberstone || evening || mote.index < 4)
             && focus.distance(mote.source) < 85.;
         if active {
-            let index = f32::from(mote.index);
-            let cycle = elapsed * (0.56 + index * 0.031) + index * 0.618;
-            let t = cycle.fract();
-            let angle = 2.399_96 * index + cycle.floor() * 1.73;
-            let sway = angle + 5. * t;
-            let height = if mote.emberstone {
-                1.65
-            } else {
-                0.74 + 0.17 * angle.sin()
-            };
-            pose.translation = mote.source
-                + Vec3::new(
-                    angle.cos() * 0.32 + 0.095 * t * sway.sin(),
-                    height * t * (1.4 - 0.4 * t),
-                    angle.sin() * 0.12 + 0.045 * t * sway.cos(),
-                );
-            let size = (t * (1. - t)).sqrt() * (0.50 + 0.14 * angle.cos());
-            pose.scale = Vec3::new(0.75, 1.75, 0.75) * size;
-            pose.rotation = Quat::from_rotation_z(-0.34 * sway.cos());
+            pose.set_if_neq(spark_pose(mote, elapsed));
         }
         visibility.set_if_neq(if active {
             Visibility::Inherited
         } else {
             Visibility::Hidden
         });
+    }
+}
+
+fn spark_pose(mote: &EmberMote, elapsed: f32) -> Transform {
+    // Separate the emission clock from the launch point. Correlated rates
+    // and angles periodically lined every spark up on the same arc.
+    let id = u32::from(mote.index) + 16 * u32::from(mote.emberstone);
+    let clock = (id + 1).wrapping_mul(0x9e37_79b9).rotate_left(11);
+    let sample = |bits: u32, shift: u32| ((bits >> shift) & 255) as f32 / 255.;
+    let cycle = elapsed * (0.59 + 0.42 * sample(clock, 0)) + sample(clock, 16);
+    let t = cycle.fract();
+    let seed = (cycle as u32).wrapping_mul(32).wrapping_add(id);
+    let hash = seed.wrapping_mul(747_796_405).wrapping_add(2_891_336_453);
+    let word = ((hash >> ((hash >> 28) + 4)) ^ hash).wrapping_mul(277_803_737);
+    let launch = (word >> 22) ^ word;
+    let x = sample(launch, 0) - 0.5;
+    let z = sample(launch, 8) - 0.5;
+    let rise = if mote.emberstone { 1.65 } else { 0.83 };
+    let height = rise * (0.53 + 0.47 * sample(launch, 16));
+    let phase = sample(launch, 24) * std::f32::consts::TAU;
+    let sway = phase + 6. * t;
+    let drift = 0.078 * t;
+    let offset = Vec3::new(
+        x * (0.54 - 0.17 * t) + drift * sway.sin(),
+        height * t * (1.52 - 0.52 * t),
+        z * 0.23 + drift * 0.6 * sway.cos(),
+    );
+    // Follow the updraft, then cool to a pinprick before respawning.
+    // A nonzero scale keeps the normal transform invertible at launch.
+    let size = (t * (1. - t)).sqrt().max(0.001) * (0.27 + 0.22 * sample(word, 12));
+    let tilt =
+        (0.17 * x - 0.078 * sway.sin() - 6. * drift * sway.cos()).atan2(height * (1.52 - 1.04 * t));
+    Transform::from_translation(mote.source + offset)
+        .with_scale(Vec3::new(0.70, 1.74 - 0.72 * t, 0.70) * size)
+        .with_rotation(Quat::from_rotation_z(tilt))
+}
+
+#[test]
+fn hearth_animates_at_a_fixed_world_tick_and_honours_the_effects_budget() {
+    use crate::player_settings::QualityLevelWithOff::{High, Low, Off};
+    let mut world = World::new();
+    let climate = serde_json::from_value(serde_json::json!({
+        "day": 1, "tick_of_day": 8000, "weather": "Clear"
+    }))
+    .unwrap();
+    let spark = world
+        .spawn((
+            EmberMote {
+                source: Vec3::ZERO,
+                index: 3,
+                emberstone: false,
+            },
+            Transform::IDENTITY,
+            Visibility::Hidden,
+        ))
+        .id();
+    let light = world
+        .spawn((HearthLight { emberstone: false }, PointLight::default()))
+        .id();
+    animate_hearth(&mut world, climate, Vec3::ZERO, 0., High);
+    let position = world.get::<Transform>(spark).unwrap().translation;
+    let intensity = world.get::<PointLight>(light).unwrap().intensity;
+    animate_hearth(&mut world, climate, Vec3::ZERO, 1. / 60., High);
+    assert_ne!(position, world.get::<Transform>(spark).unwrap().translation);
+    assert_ne!(intensity, world.get::<PointLight>(light).unwrap().intensity);
+    assert_eq!(world.get::<Visibility>(spark), Some(&Visibility::Inherited));
+    for tier in [Low, Off] {
+        animate_hearth(&mut world, climate, Vec3::ZERO, 0.1, tier);
+        assert_eq!(world.get::<Visibility>(spark), Some(&Visibility::Hidden));
     }
 }
 
@@ -604,18 +719,37 @@ fn canopy_blocks_view(
     })
 }
 
-fn update_dressing(world: &mut World, focus: Vec3) {
+fn update_dressing(world: &mut World, focus: Vec3, eye: Vec3) {
     let elapsed = world.resource::<Time>().elapsed_secs();
     let Some(dressing) = world.get_resource::<Dressing>() else {
         return;
     };
-    if elapsed < dressing.next_update {
+    let refresh = dressing.needs_refresh(elapsed, focus.xz());
+    if !refresh && dressing.pending.is_empty() {
         return;
     }
-    let server = world.resource::<AssetServer>().clone();
     world.resource_scope(|world, mut dressing: Mut<Dressing>| {
-        dressing.next_update = elapsed + 0.22;
-        let mut added = 0;
+        if refresh {
+            dressing.next_update = elapsed + 0.22;
+            dressing.refresh(world, focus, eye);
+        }
+        dressing.attach_ready(world);
+    });
+}
+
+impl Dressing {
+    fn needs_refresh(&self, elapsed: f32, focus: Vec2) -> bool {
+        // Only horizontal focus changes affect range and level of detail.
+        // Keep draining the queue between moves, but discard it on a jump.
+        self.next_update == 0.
+            || focus.distance_squared(self.focus) > VIEW_JUMP_SQUARED
+            || (elapsed >= self.next_update && focus != self.focus)
+    }
+
+    fn refresh(&mut self, world: &mut World, focus: Vec3, eye: Vec3) {
+        self.focus = focus.xz();
+        self.pending.clear();
+        let server = world.resource::<AssetServer>().clone();
         for (index, row) in island_dressing().iter().enumerate() {
             if row.care().is_some() || row.food().is_some() || row.garden() {
                 continue;
@@ -644,7 +778,7 @@ fn update_dressing(world: &mut World, focus: Vec3) {
             // The mother tree has no batched canopy. Keep its own third
             // scene beyond the forest handoff, with the usual shadow cutoff.
             if distance > limit && row.kind != SanctuaryModel::MotherTree.asset() {
-                if let Some(&(entity, _)) = dressing.active.get(&index) {
+                if let Some(&(entity, _)) = self.active.get(&index) {
                     // Keep the parent alive while Bevy may still be attaching
                     // asynchronous glTF children. The hidden instance can be reused.
                     if let Some(mut range) = world.get_mut::<DressingRange>(entity) {
@@ -661,58 +795,42 @@ fn update_dressing(world: &mut World, focus: Vec3) {
             } else {
                 2
             };
-            if let Some(&(entity, active)) = dressing.active.get(&index) {
+            if let Some(&(entity, active)) = self.active.get(&index) {
                 if let Some(mut range) = world.get_mut::<DressingRange>(entity) {
                     range.0 = true;
                 }
-                if active != lod {
-                    let scenes = &dressing.models[&row.asset];
-                    world
-                        .entity_mut(entity)
-                        .insert(SceneRoot(scenes[lod].clone()));
-                    dressing.active.insert(index, (entity, lod));
+                if active == lod {
+                    continue;
                 }
-            } else if added < 128 {
-                let scenes = dressing.models.entry(row.asset.clone()).or_insert_with(|| {
-                    std::array::from_fn(|level| {
-                        let level = if has_lods { level } else { 0 };
-                        server.load(GltfAssetLabel::Scene(level).from_asset(row.asset.clone()))
-                    })
-                });
-                let mut pose = Transform::from_translation(position)
-                    .with_rotation(Quat::from_rotation_y(row.yaw))
-                    .with_scale(Vec3::splat(row.scale));
-                if let Some(island) = world.get_resource::<IslandAssets>() {
-                    align_landmark(&mut pose, &row.kind, &island.surface);
-                }
-                let mut root = world.spawn((
-                    Name::new(row.kind.clone()),
-                    SceneRoot(scenes[lod].clone()),
-                    pose,
-                    Fvr04ProductionRuntimeSceneRoot,
-                    DressingRange(true),
-                    bevy::picking::Pickable::IGNORE,
-                ));
-                if small {
-                    root.insert(SmallDressing);
-                }
-                root.observe(configure_scene);
-                if tree && row.kind != SanctuaryModel::MotherTree.asset() {
-                    root.observe(roots::fit);
-                }
-                if matches!(row.kind.as_str(), "lineage_shrine" | "stepping_stones") {
-                    root.observe(shrine::dress);
-                }
-                dressing.active.insert(index, (root.id(), lod));
-                added += 1;
             }
+            let scenes = self.models.entry(row.asset.clone()).or_insert_with(|| {
+                std::array::from_fn(|level| {
+                    let level = if has_lods { level } else { 0 };
+                    server.load(GltfAssetLabel::Scene(level).from_asset(row.asset.clone()))
+                })
+            });
+            self.pending.push(DressingRequest {
+                index,
+                lod,
+                // A low camera can be close to plants well in front of
+                // the ground point under the centre of the screen.
+                distance: distance.min(position.distance(eye)),
+                small,
+                tree,
+                scene: scenes[lod].clone(),
+            });
         }
+        self.pending.sort_unstable_by(|a, b| {
+            a.distance
+                .total_cmp(&b.distance)
+                .then(a.index.cmp(&b.index))
+        });
         let changes: Vec<_> = world
             .query::<(Entity, &DressingShadow, Has<NotShadowCaster>)>()
             .iter(world)
             .filter_map(|(entity, owner, disabled)| {
                 let pose = world.get::<Transform>(owner.0)?;
-                let hide = pose.translation.xz().distance_squared(focus.xz()) > 55.0 * 55.0;
+                let hide = outside_shadow_range(pose.translation, self.focus);
                 (hide != disabled).then_some((entity, hide))
             })
             .collect();
@@ -724,5 +842,131 @@ fn update_dressing(world: &mut World, focus: Vec3) {
                 entity.remove::<NotShadowCaster>();
             }
         }
-    });
+    }
+
+    fn attach_ready(&mut self, world: &mut World) {
+        let mut remaining = SCENES_PER_FRAME;
+        // Never queue a whole grove in Bevy's asynchronous scene spawner.
+        // It would instantiate every copy in one frame when the GLB arrives.
+        // Keep old detail visible until its replacement is actually available.
+        self.pending.retain(|request| {
+            if remaining == 0 || !world.resource::<Assets<Scene>>().contains(&request.scene) {
+                return true;
+            }
+            remaining -= 1;
+            let index = request.index;
+            let scene = SceneRoot(request.scene.clone());
+            let entity = if let Some(&(entity, _)) = self.active.get(&index) {
+                world.entity_mut(entity).insert(scene);
+                entity
+            } else {
+                let row = &island_dressing()[index];
+                let position = Vec3::from_array(row.position);
+                let mut pose = Transform::from_translation(position)
+                    .with_rotation(Quat::from_rotation_y(row.yaw))
+                    .with_scale(Vec3::splat(row.scale));
+                if let Some(island) = world.get_resource::<IslandAssets>() {
+                    align_landmark(&mut pose, &row.kind, &island.surface);
+                }
+                let mut root = world.spawn((
+                    Name::new(row.kind.clone()),
+                    scene,
+                    pose,
+                    Fvr04ProductionRuntimeSceneRoot,
+                    DressingRange(true),
+                    bevy::picking::Pickable::IGNORE,
+                ));
+                if request.small {
+                    root.insert(SmallDressing);
+                }
+                root.observe(configure_scene);
+                if request.tree && row.kind != SanctuaryModel::MotherTree.asset() {
+                    root.observe(roots::fit);
+                }
+                if matches!(row.kind.as_str(), "lineage_shrine" | "stepping_stones") {
+                    root.observe(shrine::dress);
+                }
+                root.id()
+            };
+            self.active.insert(index, (entity, request.lod));
+            false
+        });
+    }
+}
+
+#[test]
+fn scene_budget_covers_detail_swaps_and_never_blanks_a_waiting_model() {
+    let mut world = World::new();
+    let mut assets = Assets::<Scene>::default();
+    let original = assets.add(Scene::new(World::new()));
+    let delayed = assets.reserve_handle();
+    let ready = assets.add(Scene::new(World::new()));
+    world.insert_resource(assets);
+
+    let mut dressing = Dressing {
+        active: BTreeMap::new(),
+        models: BTreeMap::new(),
+        next_update: 0.,
+        focus: Vec2::ZERO,
+        pending: Vec::new(),
+        settled_rain: None,
+    };
+    // A missing near asset must not stop ready neighbours. Mix detail
+    // changes on existing roots with new scenery on the same frame.
+    for index in 0..SCENES_PER_FRAME + 2 {
+        if index % 2 == 0 {
+            let entity = world.spawn(SceneRoot(original.clone())).id();
+            dressing.active.insert(index, (entity, 2));
+        }
+        dressing.pending.push(DressingRequest {
+            index,
+            lod: 0,
+            distance: index as f32,
+            small: false,
+            tree: false,
+            scene: if index == 0 {
+                delayed.clone()
+            } else {
+                ready.clone()
+            },
+        });
+    }
+    let first = dressing.active[&0].0;
+    // Two display frames at a fixed simulation tick. Only the outstanding
+    // requests should be touched, even if a refresh interval has passed.
+    assert!(dressing.needs_refresh(0., Vec2::ZERO));
+    dressing.next_update = 0.22;
+    assert!(!dressing.needs_refresh(0.1, Vec2::X));
+    assert!(dressing.needs_refresh(0.1, Vec2::X * 13.));
+    assert!(dressing.needs_refresh(0.3, Vec2::X));
+    let mut time = Time::<()>::default();
+    time.advance_by(std::time::Duration::from_secs(1));
+    world.insert_resource(time);
+    world.insert_resource(dressing);
+    update(&mut world, Vec3::ZERO, Transform::IDENTITY, false);
+    let dressing = world.resource::<Dressing>();
+    assert!(!dressing.initial_scenes_attached());
+    assert_eq!(dressing.pending.len(), 2);
+    assert_eq!(dressing.pending[0].index, 0);
+    assert_eq!(dressing.pending[1].index, SCENES_PER_FRAME + 1);
+    assert_eq!(world.get::<SceneRoot>(first).unwrap().0, original);
+    for index in 1..=SCENES_PER_FRAME {
+        let (entity, level) = dressing.active[&index];
+        assert_eq!(level, 0);
+        assert_eq!(world.get::<SceneRoot>(entity).unwrap().0, ready);
+    }
+    world
+        .resource_mut::<Assets<Scene>>()
+        .insert(delayed.id(), Scene::new(World::new()))
+        .unwrap();
+    update(&mut world, Vec3::ZERO, Transform::IDENTITY, false);
+    let dressing = world.resource::<Dressing>();
+    assert!(dressing.initial_scenes_attached());
+    assert!(dressing.pending.is_empty());
+    assert_eq!(dressing.active[&0], (first, 0));
+    assert_eq!(world.get::<SceneRoot>(first).unwrap().0, delayed);
+    assert_eq!(
+        world.query::<&SceneRoot>().iter(&world).count(),
+        SCENES_PER_FRAME + 2
+    );
 }

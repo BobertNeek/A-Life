@@ -21,6 +21,7 @@ struct Flow {
     @location(2) data: vec4<f32>,
     @location(3) alpha: f32,
     @location(4) slope: f32,
+    @location(5) fold: vec2<f32>,
 }
 
 @vertex
@@ -43,6 +44,7 @@ fn vertex(in: Vertex) -> Flow {
     out.uv = uv;
     out.alpha = 1.0;
     out.slope = 0.0;
+    out.fold = vec2(0.0);
     if kind < 1.5 {
         // CHUTES in falls.rs, split at the same reaches as island_water.
         // Each cross section spans X, so only the downstream run and the
@@ -58,6 +60,16 @@ fn vertex(in: Vertex) -> Flow {
         let jitter = sin(clock*10.6 + 19.2*r.x + uv.x*r.y*2.7)
             + 0.38*sin(23.7*clock + 37.3*r.x + 6.4*uv.x*r.y);
         let free = smoothstep(0.0,0.48,uv.y);
+        // Recover the transverse profile built by Jets::stream. The wide
+        // curtain has 16 spans, enough to resolve the main corrugation.
+        // Leave its higher harmonic to the ripples to avoid faceted glints.
+        let span = uv.x*r.y*(1.0 + uv.y*(0.25 + 0.12*sin(15.0*r.x + 8.0*uv.y)));
+        let phase = span*4.1 + 13.0*r.x + 1.6*uv.y;
+        let release = clamp(uv.y/0.18,0.0,1.0);
+        let lateral = (0.21+0.79*uv.y)*out.slope + 0.34*(1.0-uv.y);
+        // X component of the normal to the sloping, fluted surface, and
+        // signed exposure of the ridge. Both vanish at the shared lip.
+        out.fold = vec2(-0.738*cos(phase)*lateral, sin(phase)) * release;
         p.x += free * (0.094*jitter + 0.12*sin(5.11*clock + 21.0*r.x));
         p.z += 0.108*free*jitter;
         p.y += 0.045*smoothstep(0.0,0.18,uv.y)*sin(17.21*clock + uv.x*4.0 + 9.0*r.x);
@@ -173,7 +185,9 @@ fn fragment(in: Flow) -> @location(0) vec4<f32> {
             + 0.09*spray.a + 0.08*froth.a;
         let beaten = smoothstep(0.32,0.94,uv.y);
         let shear = smoothstep(0.42,0.94,abs(uv.x)) * (1.0-roll);
+        let crest = in.fold.y;
         let air = smoothstep(0.40,0.72,noise + 0.103*roll + 0.057*beaten
+            + (0.056-0.029*kind)*crest
             + 0.027*kind + 0.087*shear - 0.119);
         let edge = 1.0-abs(uv.x);
         // Keep even bright foam transparent at the cut edge of each strip.
@@ -194,7 +208,7 @@ fn fragment(in: Flow) -> @location(0) vec4<f32> {
         // Interpolate the ballistic slope before normalizing, so reflections
         // flow across the triangles. Round the narrow jets after release.
         let curl_side = kind*uv.x*roll*(0.38-0.20*beaten);
-        let surface = normalize(vec3(0.0,1.0,in.slope)) + vec3(curl_side,0.0,0.0);
+        let surface = normalize(vec3(in.fold.x,1.0,in.slope)) + vec3(curl_side,0.0,0.0);
         let normal = normalize(surface + vec3(ripple.r-0.5,0.26*(froth.g-0.5),ripple.g-0.5)
             * (0.28+0.72*roll));
         let reflection = sky_gradient(light, reflect(-eye,normal));
@@ -204,8 +218,11 @@ fn fragment(in: Flow) -> @location(0) vec4<f32> {
         let clear = mix(core*(0.72+0.56*ripple.a),reflection,0.055+0.56*grazing);
         // Light penetrates the thin lip. Recessed folds and the deep
         // column below it receive progressively more cool skylight.
+        // Detached jets catch open sky while the sheet behind them sits
+        // in their shade. Break up the ridges as the water aerates.
+        let exposure = (0.16*crest + roll*(0.30*kind-0.13))*(1.0-0.51*beaten);
         let lit = clamp(0.46 + 0.46*dot(normal,light.key_direction.xyz)
-            + 0.31*(plume-0.5) - 0.23*beaten,0.0,1.0);
+            + 0.31*(plume-0.5) - 0.23*beaten + exposure,0.0,1.0);
         let tint = mix(vec3(0.31,0.52,0.62),vec3(1.07,1.0,0.94),lit);
         color = mix(clear,white * tint * (0.11+0.54*separation+0.23*plume+0.44*bubbles),air);
         let sparkle = smoothstep(0.59,0.79,noise+0.34*(bubbles-0.5));

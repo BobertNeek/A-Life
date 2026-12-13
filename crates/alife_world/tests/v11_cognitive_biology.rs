@@ -81,8 +81,7 @@ fn new_game_inherited_turnover_preserves_legacy_identity_and_food_reserves() {
     let child_rate = child.express().unwrap().body.metabolic_turnover;
     assert!((1.0 / 1024.0..=1.0).contains(&child_rate));
     assert!((0.5 * rate..2.0 * rate).contains(&child_rate));
-    assert_eq!(hunger_gain(founder.genome()), 0.03);
-    assert_eq!(hunger_gain(&child), 0.03);
+    assert_eq!(hunger_gain(&child), hunger_gain(founder.genome()));
     let founder_bytes = serde_json::to_vec(&founder).unwrap();
     let restored_founder: WorldOrganismRecord = serde_json::from_slice(&founder_bytes).unwrap();
     assert_eq!(

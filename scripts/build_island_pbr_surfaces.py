@@ -141,6 +141,10 @@ def surfaces(key, img, wild=False):
         or key in ("Thatch", "Timber", "MagmaCrust", "HearthFlame")
         else 256
     )
+    # The hollow fills the screen at ground level. Keep its spiral grain at
+    # close range without lifting the resolution of the entire island atlas.
+    if key == "Heartwood":
+        n = 1024
     rng = np.random.default_rng(zlib.crc32(key.encode()))
     alpha = None
     if img is None:
@@ -187,6 +191,17 @@ def surfaces(key, img, wild=False):
         if key in ("bristle_boar", "river_otter", "meadow_bunny"):
             h += 0.055 * nd.gaussian_filter(noise, (0.55, 2.7), mode="wrap")
         gain = 1.35
+    elif key == "Heartwood":
+        # The lining follows a curved UV chart. Let the painted ridges drive
+        # relief instead of imposing the straight fibres used for cut timber.
+        rough = 0.79
+        gain = 2.6
+    elif key == "Polypore":
+        # The second coordinate follows cap growth from the trunk to the rim.
+        rings = np.sin(2 * np.pi * (13 * y / n + 0.14 * np.sin(12 * np.pi * _x / n)))
+        h += 0.064 * rings + 0.09 * nd.gaussian_filter(noise, (2.3, 0.48), mode="wrap")
+        rough = 0.63 + 0.12 * rings
+        gain = 3.2
     elif key in WOOD:
         h += 0.07 * nd.gaussian_filter(noise, (3, 0.55), mode="wrap")
         rough = 0.85 if key == "Thatch" else 0.75

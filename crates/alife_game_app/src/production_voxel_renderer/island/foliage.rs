@@ -24,7 +24,8 @@ fn meadow_range(density: f32) -> f32 {
 #[derive(Clone, Copy, Default, PartialEq, ShaderType)]
 struct WindUniform {
     bounds: Vec4,
-    // XYZ is the shared focus. W is the handoff distance for paired trees only.
+    // Positive W is tree handoff distance. Negative W marks a portrait
+    // in the brush, with XYZ at the chest and -W the subject's scale.
     focus: Vec4,
     // Mode (foliage, authored grass, instanced grass), wind strength, translucency.
     settings: Vec4,
@@ -67,6 +68,7 @@ pub(super) fn install(app: &mut App) {
 #[derive(Component, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum WindSurface {
     Leaves,
+    Brush { sway: bool },
     AuthoredGroundCover,
     PairedCrown,
 }
@@ -232,6 +234,44 @@ pub(super) fn scatter(seed: u32) -> f32 {
     ((m >> 22) ^ m) as f32 / u32::MAX as f32
 }
 
+// Use the same framing point as field_portrait. A free camera can also
+// frame a creature, but shouldn't clear plants for someone off to one side.
+fn brush_focus(
+    camera: &Transform,
+    projection: &Projection,
+    follow: Option<Vec3>,
+    creatures: impl Iterator<Item = (Vec3, f32)>,
+) -> Vec4 {
+    let Projection::Perspective(lens) = projection else {
+        return Vec4::ZERO;
+    };
+    let forward = *camera.forward();
+    let slope = (lens.fov * 0.5).tan();
+    let mut best = f32::INFINITY;
+    let mut focus = Vec4::ZERO;
+    for (feet, scale) in creatures {
+        if follow.is_some_and(|target| target.distance_squared(feet) > 0.01) {
+            continue;
+        }
+        let chest = feet + Vec3::Y * (0.73 * scale);
+        let delta = chest - camera.translation;
+        let depth = forward.dot(delta);
+        if depth <= 0. || depth > 7. * scale {
+            continue;
+        }
+        let offset = (delta - forward * depth).length();
+        if offset > 0.42 * scale + 0.32 * slope * depth {
+            continue;
+        }
+        let score = (offset + 0.08 * depth) / scale;
+        if score < best {
+            best = score;
+            focus = chest.extend(-scale);
+        }
+    }
+    focus
+}
+
 fn apply_wind(
     mut commands: Commands,
     mut cache: Option<ResMut<WindMaterials>>,
@@ -240,10 +280,42 @@ fn apply_wind(
     leaves: Query<(Entity, &MeshMaterial3d<StandardMaterial>, &WindSurface)>,
     parents: Query<&ChildOf>,
     scenes: Query<&Name, With<SceneRoot>>,
+    cameras: Query<(&Transform, &Projection), With<Fvr03ProductionVoxelCamera>>,
+    creatures: Query<
+        (&Transform, &hearthling::HearthlingVisual),
+        With<ProductionCreatureAssemblyRoot>,
+    >,
+    island: Option<Res<IslandAssets>>,
 ) {
     let (Some(cache), Some(originals)) = (cache.as_mut(), originals) else {
         return;
     };
+    // Camera motion itself is handled in the shader. Only a moving or
+    // changing subject needs a new uniform between wind updates.
+    let subject = cameras
+        .iter()
+        .next()
+        .map_or(Vec4::ZERO, |(pose, projection)| {
+            brush_focus(
+                pose,
+                projection,
+                island.as_deref().and_then(|assets| assets.follow_focus),
+                creatures
+                    .iter()
+                    .map(|(body, visual)| (body.translation, visual.portrait_scale())),
+            )
+        });
+    for ((_, kind), handle) in &cache.cached {
+        if matches!(kind, WindSurface::Brush { .. })
+            && materials.get(handle).is_some_and(|material| {
+                material.extension.tuning.focus.distance_squared(subject) > 0.0001
+            })
+        {
+            if let Some(material) = materials.get_mut(handle) {
+                material.extension.tuning.focus = subject;
+            }
+        }
+    }
     for (entity, handle, mode) in &leaves {
         let Some(base) = originals.get(&handle.0) else {
             continue;
@@ -270,6 +342,12 @@ fn apply_wind(
             }
             extension.tuning.settings.x = f32::from(grass);
             extension.tuning.settings.z = if grass { 0.16 } else { 0.26 };
+            if let WindSurface::Brush { sway } = kind {
+                extension.tuning.focus = subject;
+                if !sway {
+                    extension.tuning.settings.z = 0.;
+                }
+            }
             materials.add(FoliageMaterial {
                 base: base.clone(),
                 extension,
@@ -318,7 +396,9 @@ pub(super) fn sync(
         }
         let settings_changed = (foliage_ratio - cache.last_foliage_ratio).abs() > 0.01
             || reduced_motion != cache.last_reduced_motion;
-        if !settings_changed && now < cache.next_cull {
+        let jumped =
+            cache.shared.tuning.focus.xz().distance_squared(focus.xz()) > super::VIEW_JUMP_SQUARED;
+        if !settings_changed && !jumped && now < cache.next_cull {
             return;
         }
         cache.next_cull = now + 0.18;
@@ -396,6 +476,9 @@ pub(super) fn sync(
             let old = asset.extension.tuning;
             let mut new = tuning;
             new.focus.w = old.focus.w;
+            if old.focus.w <= 0. && handle != &cache.grass {
+                new.focus = old.focus;
+            }
             new.settings.x = old.settings.x;
             new.settings.z = old.settings.z;
             new.settings.w = draw_range;
@@ -419,6 +502,52 @@ pub(super) fn sync(
             }
         }
     });
+}
+
+#[test]
+fn brush_clearance_tracks_the_framed_creature_only() {
+    let lens = Projection::Perspective(PerspectiveProjection::default());
+    let camera = Transform::from_xyz(0., 0.73, 2.);
+    let adult = (Vec3::ZERO, 1.);
+    let baby = (Vec3::new(0.18, 0., 0.25), 0.58);
+    let group = [baby, adult];
+    let focus = brush_focus(&camera, &lens, None, group.into_iter());
+    assert_eq!(focus, Vec4::new(0., 0.73, 0., -1.));
+    let tracked = brush_focus(&camera, &lens, Some(baby.0), group.into_iter());
+    assert_eq!(
+        tracked,
+        (baby.0 + Vec3::Y * (0.73 * baby.1)).extend(-baby.1)
+    );
+    let high = Transform::from_xyz(0., 0.64, -0.72).looking_at(Vec3::Y * 0.60, Vec3::Y);
+    assert_eq!(
+        brush_focus(&high, &lens, None, [(Vec3::ZERO, 0.58)].into_iter()).w,
+        -0.58
+    );
+}
+
+#[test]
+fn brush_stays_solid_in_landscapes_and_away_from_the_subject() {
+    let lens = Projection::Perspective(PerspectiveProjection::default());
+    let camera = Transform::from_xyz(0., 0.73, 2.);
+    let outside = [
+        (Vec3::X * 2., 1.),
+        (Vec3::Z * 3., 1.),
+        (-Vec3::Z * 3., 0.58),
+    ];
+    assert_eq!(
+        brush_focus(&camera, &lens, None, outside.into_iter()),
+        Vec4::ZERO
+    );
+    let ortho = Projection::Orthographic(OrthographicProjection::default_3d());
+    let subject = [(Vec3::ZERO, 1.)];
+    assert_eq!(
+        brush_focus(&camera, &ortho, Some(Vec3::ZERO), subject.into_iter()),
+        Vec4::ZERO
+    );
+    assert_eq!(
+        brush_focus(&camera, &lens, Some(Vec3::X), subject.into_iter()),
+        Vec4::ZERO
+    );
 }
 
 #[test]

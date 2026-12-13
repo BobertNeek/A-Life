@@ -97,6 +97,7 @@ mod performance_receipt;
 mod phase31_performance_health;
 #[cfg(feature = "gpu-runtime")]
 mod phase31_slow_frame_ranking;
+mod portrait;
 pub(crate) mod renderer_benchmark;
 pub(crate) mod sanctuary_audio;
 pub(crate) mod sanctuary_ink;
@@ -2345,7 +2346,6 @@ pub fn spawn_fvr03_production_voxel_scene(
             god_hand::highlight,
             live_sleep_feedback::sync,
             live_care_feedback::sync,
-            island::sanctuary_render::update,
             sync_fvr05_panel_visibility,
             sync_fvr05_overlay_visibility,
             sync_fvr05_top_runtime_bar,
@@ -6318,6 +6318,8 @@ fn encounter_camera(field: Transform, body: Vec3, yaw: f32, amount: f32) -> Tran
 fn sync_fvr04_camera_follow(
     mut rays: bevy::picking::mesh_picking::ray_cast::MeshRayCast,
     obstacles: bevy::prelude::Query<(), With<PortraitObstacle>>,
+    boulders: bevy::prelude::Query<(&GlobalTransform, &Mesh3d), With<portrait::Boulder>>,
+    meshes: Res<Assets<Mesh>>,
     scene: Res<Fvr03ProductionVoxelSceneResource>,
     time: Res<bevy::prelude::Time>,
     ux: Option<Res<Fvr05ProductionUxStateResource>>,
@@ -6341,7 +6343,7 @@ fn sync_fvr04_camera_follow(
         ),
         Without<ProductionCreatureAssemblyRoot>,
     >,
-    mut portrait: Local<Option<(WorldEntityId, f32, f32)>>,
+    mut portrait: Local<Option<portrait::Portrait>>,
     mut glide: Local<Option<(WorldEntityId, Transform, f32)>>,
 ) {
     let Some(id) = follow.target_stable_id.filter(|_| follow.enabled) else {
@@ -6385,7 +6387,7 @@ fn sync_fvr04_camera_follow(
                 )
             }
         };
-        if !allow_portrait || portrait.is_some_and(|(shown, _, _)| shown != id) {
+        if !allow_portrait || portrait.as_ref().is_some_and(|p| p.id != id) {
             *portrait = None;
         }
         if allow_portrait && amount > 0. && portrait.is_none() {
@@ -6420,11 +6422,22 @@ fn sync_fvr04_camera_follow(
                     } else {
                         o.body_yaw
                     };
-                    (id, heading, 0.)
+                    portrait::Portrait {
+                        id,
+                        heading,
+                        shown: 0.,
+                        turn: 0.,
+                    }
                 });
         }
         let mut next = field;
-        if let Some((_, yaw, shown)) = portrait.as_mut() {
+        if let Some(portrait::Portrait {
+            heading: yaw,
+            shown,
+            turn,
+            ..
+        }) = portrait.as_mut()
+        {
             if perspective {
                 // Ease wheel detents in both directions without chasing a
                 // changing heading or creating a new scene on every frame.
@@ -6434,6 +6447,30 @@ fn sync_fvr04_camera_follow(
                     *shown = amount;
                 }
                 next = field_portrait(field, body, *yaw, size, *shown);
+                if *shown > 0.5 {
+                    let nearby = boulders.iter().filter_map(|(pose, mesh)| {
+                        let delta = pose.translation() - body;
+                        let range = 5. * size + 2.5 * pose.affine().matrix3.x_axis.length();
+                        if delta.length_squared() > range * range {
+                            return None;
+                        }
+                        let vertices = meshes
+                            .get(&mesh.0)?
+                            .try_attribute(Mesh::ATTRIBUTE_POSITION)
+                            .ok()?
+                            .as_float3()?;
+                        Some(
+                            vertices
+                                .iter()
+                                .map(move |v| pose.transform_point(Vec3::from(*v))),
+                        )
+                    });
+                    let desired =
+                        portrait::clearance(next.translation - body, body, size, *turn, nearby);
+                    next = portrait::steer(next, body, *shown, turn, desired, time.delta_secs());
+                } else {
+                    *turn = 0.;
+                }
             } else {
                 *shown = amount;
                 next = encounter_camera(field, body, *yaw, amount);

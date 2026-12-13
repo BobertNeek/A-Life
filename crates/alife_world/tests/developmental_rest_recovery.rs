@@ -271,27 +271,20 @@ fn canonical_development_rest_idle_and_moving_controls() {
                 == BiochemicalSourceLocus::SleepRecovery
                 && emitter.target == atp));
             let e = rest.biology_after.development.biochemical_expression;
+            let before = rest.biology_before.homeostasis.drives.fatigue;
+            let after = rest.biology_after.homeostasis.drives.fatigue;
+            // One dose relieves part of a large sleep debt. A small one can clear.
+            assert!((after - (before - e * 0.035).max(0.0)).abs() < 1e-6);
             if age == 0 {
                 assert_eq!(e, 0.0);
-                assert_eq!(
-                    rest.biology_after.homeostasis.drives.fatigue,
-                    idle.biology_after.homeostasis.drives.fatigue
-                );
-                assert_eq!(
-                    rest.biology_after.homeostasis.drives.fatigue,
-                    rest.biology_before.homeostasis.drives.fatigue * 0.99995
-                );
+                assert_eq!(after, idle.biology_after.homeostasis.drives.fatigue);
+                assert_eq!(after, before);
             } else {
                 assert!(e > 0.0);
-                assert!(
-                    rest.biology_after.homeostasis.drives.fatigue
-                        < idle.biology_after.homeostasis.drives.fatigue
-                );
-                if label == "authored-fatigue-0.65" && age < 240 {
-                    let relief = idle.biology_after.homeostasis.drives.fatigue
-                        - rest.biology_after.homeostasis.drives.fatigue;
-                    assert!((relief - e * (0.70 + 0.00007)).abs() < 1e-6);
-                }
+                let awake_gain = (4.0 / 255.0) * (128.0 / 255.0) / (35.0 * 4.0);
+                let awake = idle.biology_after.homeostasis.drives.fatigue;
+                assert!((awake - before - e * awake_gain).abs() < 1e-6);
+                assert!(after < awake);
             }
             if age == 59 {
                 assert_eq!(rest.biology_before.development.biochemical_expression, 0.0);
@@ -299,7 +292,9 @@ fn canonical_development_rest_idle_and_moving_controls() {
             }
             if age == 240 {
                 assert_eq!(e, 1.0);
-                assert_eq!(rest.biology_after.homeostasis.drives.fatigue, 0.0);
+                if label == "canonical" {
+                    assert_eq!(after, 0.0);
+                }
             }
         }
     }

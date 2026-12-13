@@ -1,11 +1,11 @@
 #import bevy_pbr::{
     forward_io::{VertexOutput, FragmentOutput},
-    mesh_view_bindings::view,
+    mesh_view_bindings::{view, lights},
     pbr_fragment::pbr_input_from_standard_material,
     pbr_functions::{apply_pbr_lighting, main_pass_post_lighting_processing},
 }
 
-#import alife::island_sky_light::sky_noise
+#import alife::island_sky_light::{sky_noise, sky_hash}
 
 @group(#{MATERIAL_BIND_GROUP}) @binding(100) var pigment: texture_2d<f32>;
 @group(#{MATERIAL_BIND_GROUP}) @binding(101) var pigment_sampler: sampler;
@@ -79,15 +79,37 @@ struct Contact {
     orm: vec3<f32>,
 }
 
-// Each atlas slot has an authored border. Mirror within the inset interior and
-// supply unwrapped gradients so that folds cannot select a different mip.
+// Pass unwrapped gradients so a cell boundary cannot select a different mip.
 fn atlas_contact(slot: vec2<f32>, p: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, with_orm: bool) -> Contact {
+#ifdef VERTEX_UVS_B
     let fold = fract(p * 0.5) * 2.0 - 1.0;
     let sign = select(vec2(1.0), vec2(-1.0), fold > vec2(0.0));
     let scale = 0.216;
     let uv = slot * 0.25 + 0.017 + (1.0 - abs(fold)) * scale;
     let gx = dx * sign * scale;
     let gy = dy * sign * scale;
+    let orient = sign * smoothstep(vec2(0.0), vec2(0.08), 1.0 - abs(fold))
+        * smoothstep(vec2(0.0), vec2(0.08), abs(fold));
+#else
+    // On exposed stone a reflected fracture looks like a paired ink blot.
+    // The tile carrier in build_island_pbr_terrain.atlas repeats from texel
+    // centre 4 to 251. Wrap there, preserving the direction of the relief.
+    let scale = 247.0 / 1024.0;
+    var tile = slot;
+    var orient = vec2(1.0);
+    if slot.y == 2.0 || slot.x == 3.0 {
+        // Slots 6–8 share the same border, including under a half turn.
+        // Step between cuts on both axes to avoid adjacent duplicate veins.
+        let cell = floor(p);
+        let pick = fract((cell.x-cell.y+slot.x-slot.y+0.5) / 3.0);
+        tile = select(vec2(2.0,1.0),vec2(3.0,1.0),pick > 0.333);
+        tile = select(tile,vec2(0.0,2.0),pick > 0.666);
+        orient = select(vec2(1.0),vec2(-1.0),sky_hash(cell + slot) > 0.5);
+    }
+    let uv = tile * 0.25 + 0.125 + (fract(p) - 0.5) * orient * scale;
+    let gx = dx * orient * scale;
+    let gy = dy * orient * scale;
+#endif
     let bump = textureSampleGrad(contact_normal, contact_normal_sampler, uv, gx, gy);
     // Distant banks need only the normal and its packed luminance. Even the
     // grass/gravel crossfade uses at most two atlas reads for the bank.
@@ -97,9 +119,7 @@ fn atlas_contact(slot: vec2<f32>, p: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, wi
     }
     // Alpha holds the baked linear luminance. The neutral dye is sRGB 199.
     let contrast = clamp(bump.a / 0.571, 0.49, 1.69);
-    let normal_fade = smoothstep(vec2(0.0), vec2(0.08), 1.0 - abs(fold))
-        * smoothstep(vec2(0.0), vec2(0.08), abs(fold));
-    return Contact(contrast, (bump.xy * 2.0 - 1.0) * sign * normal_fade, orm);
+    return Contact(contrast, (bump.xy * 2.0 - 1.0) * orient, orm);
 }
 
 fn contact_tap(slot: vec2<f32>, p: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> Contact {
@@ -165,9 +185,49 @@ fn cliff_normal(uv: vec2<f32>, cells: vec2<f32>, normal: vec3<f32>) -> vec3<f32>
     return normalize(mix(normal,plane,same_side * steep));
 }
 
+#ifdef VERTEX_UVS_B
+struct Paving {
+    color: vec3<f32>,
+    slope: vec2<f32>,
+    mortar: f32,
+    chip: f32,
+}
+
+// The walkable pavilion has an open base. Lay split stone directly on
+// that surface so it follows the bed under the benches at every terrain LOD.
+fn pavilion_stone(local: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, pixel: f32) -> Paving {
+    // Continuous mineral detail chips the edges without changing which
+    // course a pixel belongs to. Keep derivatives independent of the joints.
+    let cut = TURN * local * 0.76;
+    let grain = atlas_contact(vec2(2.0,2.0),cut,TURN*dx*0.76,TURN*dy*0.76,false);
+    let wear = grain.contrast - 1.0;
+    let row = floor(local.y / 0.52);
+    let run = sky_hash(vec2(row, 6.3));
+    let span = vec2(0.66 + 0.49*run,0.52);
+    let course = local / span + vec2(sky_hash(vec2(8.4,row)),0.0);
+    let block = floor(course);
+    let offset = (fract(course) - 0.5) * span;
+    let edge = 0.5*span - abs(offset);
+    // A small uneven chamfer catches firelight on both sides of a joint.
+    let bevel = 0.024 + 0.017*run;
+    let distance_to_joint = min(edge.x,edge.y) + 0.019*wear;
+    let resolved = 1.0 - smoothstep(0.022,0.14,pixel);
+    let gap = resolved * (1.0 - smoothstep(0.003,0.013+0.44*pixel,distance_to_joint));
+    let lip = (1.0 - smoothstep(vec2(0.001),vec2(bevel+pixel),edge + 0.016*wear))
+        * sign(offset) * resolved;
+    let slope = lip * 0.63 + transpose(TURN)*grain.slope * 0.87;
+    let hue = sky_hash(block + vec2(37.4,14.8));
+    let ash = 1.0 - smoothstep(0.56,1.87,length(local+vec2(0.0,2.13))+wear*0.28);
+    let contrast = clamp(1.0+1.32*wear,0.54,1.48) * (1.0-0.71*gap) * (1.0-0.44*ash);
+    let stone = mix(vec3(0.23,0.171,0.119),vec3(0.47,0.348,0.207),hue);
+    return Paving(stone * contrast,slope,gap,wear);
+}
+#endif
+
 @fragment
 fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOutput {
     var surface = pbr_input_from_standard_material(in, front);
+    var bounce = vec3(0.0);
 #ifdef VERTEX_UVS_B
     let world_pos = in.world_position.xyz;
     // Height texels represent grid points. Geography spans the centres of
@@ -344,7 +404,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
             let fine_detail = atlas_contact(vec2(1.0,1.0),grit_uv,TURN * dx * 3.24,TURN * dy * 3.24,false);
             grit = blend_contact(grit,fine_detail,grain);
         }
-        let gravel = clamp(1.0 + 2.7 * (grit.contrast - 1.0),0.48,1.72);
+        let gravel = clamp(1.0 + 1.45 * (grit.contrast - 1.0),0.66,1.40);
         let humus = mix(vec3(0.043,0.021,0.010),vec3(0.139,0.079,0.030),dry);
         // Separate the yellow-green ridges of moss from dark soil below.
         // Modulate pigment independently of the surface's geometric normal.
@@ -355,14 +415,14 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
             smoothstep(0.53,1.46,detail.contrast + 0.11*fold));
         let exposed = mix(geographic, mineral, cliff * (1.0 - 0.28 * stain));
         // Cool the recessed leaves, leaving warmer edges in direct light.
-        let jade = mix(vec3(0.29,0.46,0.55),vec3(0.60,0.56,0.33),dry);
+        let jade = mix(vec3(0.48,0.68,0.62),vec3(0.73,0.69,0.42),dry);
         let foliage = mix(jade,vec3(0.87,0.98,0.57),tips);
         let vegetation = exposed * strata * mix(vec3(1.0),foliage,mat);
-        let litter = mix(vegetation,humus, max(0.78 * roots, smoothstep(0.08,0.87,bed)));
+        let litter = mix(vegetation,humus, max(0.52 * roots, smoothstep(0.08,0.87,bed)));
         let flecks = mix(1.0,gravel,0.53 * mat + 0.42 * roots);
         // Preserve mineral variation on steep walls where the atlas clips easily.
-        let contrast_gain = 1.58 + 0.79 * rock - 0.62 * cliff;
-        let recess = mix(1.0, clamp(1.0 + (detail.contrast - 1.0) * contrast_gain,0.36,1.54),strength);
+        let contrast_gain = 0.86 + 0.68 * rock - 0.29 * cliff;
+        let recess = mix(1.0, clamp(1.0 + (detail.contrast - 1.0) * contrast_gain,0.53,1.43),strength);
         surface.material.base_color = vec4(litter * flecks * recess, 1.0);
         surface.material.perceptual_roughness = weather_roughness * mix(broad_roughness, detail.orm.g, strength);
         if rainfall > 0.0 {
@@ -371,17 +431,22 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
             surface.material.base_color = vec4(surface.material.base_color.rgb *
                 (1.0 - 0.19 * wet - 0.13 * film),1.0);
             surface.material.perceptual_roughness = mix(surface.material.perceptual_roughness,
-                0.34, film);
+                0.43, film);
         }
-        surface.diffuse_occlusion *= mix(1.0, detail.orm.r, strength * 0.65 * ao);
+        // The atlas packs millimetre-scale pits. Once several glints fit in
+        // one pixel, widen the highlight instead of outlining every pit.
+        let unresolved = smoothstep(0.003,0.033,footprint);
+        let rough_floor = mix(0.36,0.56,unresolved) + 0.07 * mat;
+        surface.material.perceptual_roughness = max(surface.material.perceptual_roughness, rough_floor);
+        surface.diffuse_occlusion *= mix(1.0, detail.orm.r, strength * 0.44 * ao);
         if mat > 0.0 && ao > 0.0 && ground_mask.b > 0.65 {
             let grass = smoothstep(0.65,0.98,ground_mask.b) * smoothstep(0.06,0.64,unshaded)
                 * (1.0 - smoothstep(0.04,0.58,bed));
             let shade = root_contact(world_pos.xz,footprint) * grass * mat * ao;
             surface.material.base_color = vec4(surface.material.base_color.rgb * (1.0 - shade),1.0);
         }
-        let slope = (1.21 + 0.29 * cliff + 0.55 * mat) * detail.slope
-            + transpose(TURN) * grit.slope * (0.62 * mat + 0.33 * roots);
+        let slope = (0.86 + 0.28 * cliff + 0.12 * mat) * detail.slope * (1.0 - 0.42 * unresolved)
+            + transpose(TURN) * grit.slope * (0.29 * mat + 0.16 * roots);
         surface.N = normalize(broad_normal + strength * (east * slope.x + south * slope.y));
     }
     surface.material.base_color = vec4(surface.material.base_color.rgb * (1.0 - 0.33 * tide), 1.0);
@@ -407,7 +472,14 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
         }
         let ochre = mix(vec3(0.30,0.46,0.43),vec3(0.91,0.74,0.40),straw);
         let forest = mix(land,soil,0.81) * (1.0 - 0.61 * understory);
-        var distant = forest * mix(vec3(1.0),ochre,turf);
+        // The sun reaches the smooth terrain behind the jutting beds even
+        // beyond the last cascade. Carry weathered talus into these gaps
+        // instead of exposing a bright strip of hillside under each ledge.
+        let talus = smoothstep(0.025,0.24,1.0-n.y + 0.085*slip)
+            * smoothstep(19.0,54.0,world_pos.y) * (1.0 - 0.68*leaf);
+        let shale = mix(vec3(0.078,0.086,0.096),vec3(0.176,0.142,0.109),
+            smoothstep(-1.2,1.2,slip+0.47*fold));
+        var distant = mix(forest * mix(vec3(1.0),ochre,turf),shale,0.74 * talus);
         var relief_delta = vec2(0.0);
         let resolved = 1.0 - smoothstep(0.35,1.74,footprint);
         if cliff < 1.0 && resolved > 0.0 {
@@ -455,11 +527,34 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
     surface.material.base_color = vec4(color,1.0);
     surface.diffuse_occlusion *= (1.0 - 0.37 * understory) * (1.0 - 0.68 * frame * ao);
     surface.diffuse_occlusion *= mix(1.0, mix(0.86, 1.0, clamp(n.y, 0.0, 1.0)), ao * 0.65);
+    // PAVILION_XZ and the post footprint also drive the grass clearing.
+    let yard = world_pos.xz - vec2(95.0,185.0);
+    let outside = abs(yard) - vec2(3.8,3.1);
+    let verge = max(outside.x,outside.y);
+    if verge < 0.30 {
+        let flag = pavilion_stone(yard,world_dx.xz,world_dy.xz,footprint);
+        let floor_weight = 1.0 - smoothstep(-0.14,0.22,verge+0.12*flag.chip);
+        let floor_normal = normalize(n + east*flag.slope.x + south*flag.slope.y);
+        surface.N = normalize(mix(surface.N,floor_normal,floor_weight));
+        surface.material.base_color = vec4(mix(color,flag.color,floor_weight),1.0);
+        surface.material.perceptual_roughness = mix(surface.material.perceptual_roughness,
+            0.71+0.18*flag.mortar,floor_weight);
+        // Contact under the fixed timber trestles and granite shoes of
+        // hearth_pavilion.glb. Keep moveable nests out of this mask.
+        let post = length(abs(yard) - vec2(3.45,2.84));
+        let bench = vec2(abs(yard.x)-3.12,yard.y+0.39);
+        let foot = length(abs(bench)-vec2(0.205,0.97));
+        let seat = length(max(abs(bench)-vec2(0.22,1.08),vec2(0.0)));
+        let contact = max(0.79 * (1.0-smoothstep(0.28,0.79,post)),
+            0.49 * (1.0-smoothstep(0.04,0.24,foot)) + 0.32 * (1.0-smoothstep(0.0,0.65,seat)));
+        let light = (1.0-contact*ao) * (1.0-0.49*flag.mortar*ao);
+        surface.diffuse_occlusion = mix(surface.diffuse_occlusion,vec3(light),floor_weight);
+    }
 #else
 #ifdef VERTEX_COLORS
-    // Freestanding fractured blocks have no geographic UV. Their face,
-    // crown and bevel colours are linear stone reflectance. Alpha records
-    // the proximity of spray, never opacity.
+    // Loose glTF stones carry baked cavity shade and a cylindrical UV.
+    // Fractured cliff blocks instead carry linear reflectance and spray
+    // proximity. Both use the same geological atlas in metres.
     let pos = in.world_position.xyz;
     let n = normalize(surface.world_normal);
     let top = smoothstep(0.34,0.86,abs(n.y));
@@ -467,7 +562,21 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
         pos.z - 0.16*pos.y);
     let weather = sky_noise(p.xz * 0.54 + p.y*vec2(-0.54,0.37));
     let warp = sky_noise(p.xz*1.78 + p.y*vec2(0.48,1.11));
-    let cut = p * 0.214 + vec3(0.07*weather,0.031*warp,0.053*weather);
+#ifdef VERTEX_UVS_A
+    let spray = 0.0;
+    let seam_scale = 0.81;
+    let chip_scale = 3.72;
+    let matrix = mix(vec3(0.055,0.065,0.086),vec3(0.145,0.124,0.102),
+        smoothstep(0.16,0.83,weather*0.77 + warp*0.23));
+    let tint = in.color.rgb * matrix;
+#else
+    let spray = in.color.a;
+    let seam_scale = 0.214;
+    let chip_scale = 1.36;
+    let tint = in.color.rgb;
+#endif
+    // Let bedding drift across adjacent columns without shearing the grain.
+    let cut = p * seam_scale + vec3(0.135*weather,0.042*warp,0.108*weather);
     let dx = dpdx(cut);
     let dy = dpdy(cut);
     let pos_dx = dpdx(pos);
@@ -484,74 +593,95 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
         let wall = wall_contact(cut,dx,dy,n,east,south,true);
         stone = blend_contact(wall,stone,top);
     }
-    // Project the fine chips along an oblique cleavage plane. Suppress
-    // their contribution at grazing incidence and beyond their mip range.
-    let chip_u = vec3(0.7586,0.5674,-0.5813);
-    let chip_v = vec3(-0.368,0.9654,0.4934);
-    let chips = vec2(dot(pos,chip_u),dot(pos,chip_v));
-    let chip_dx = dpdx(chips);
-    let chip_dy = dpdy(chips);
+    // Turn the finer cleavage across the main beds. The second projection
+    // covers the soft tile borders of the first, including on dry pillars.
     let visible = 1.0 - smoothstep(0.012,0.076,pixel);
-    let incidence = abs(dot(n,normalize(cross(chip_u,chip_v))));
     var grit = 0.0;
     var pits = vec2(0.0);
-    if visible > 0.0 && in.color.a > 0.0 {
-        // Spray catches the grain at arm's length. Project the finer
-        // layer onto the walls and crown independently so highlights
-        // can't stretch across a face parallel to the cleavage plane.
-        let scale = 1.36;
-        let q = pos * scale;
-        let qx = pos_dx * scale;
-        let qy = pos_dy * scale;
+    if visible > 0.0 {
+        let q = wall_frame(pos) * chip_scale + vec3(0.37,0.13,0.72);
+        let qx = wall_frame(pos_dx) * chip_scale;
+        let qy = wall_frame(pos_dy) * chip_scale;
+        let e = wall_frame(east);
+        let s = wall_frame(south);
         var flake: Contact;
         if top < 1.0 {
-            flake = wall_contact(q,qx,qy,n,east,south,false);
+            flake = wall_contact(q,qx,qy,wall_frame(n),e,s,false);
         }
         if top > 0.0 {
             var crust = atlas_contact(vec2(3.0,1.0),q.xz,qx.xz,qy.xz,false);
-            crust.slope = vec2(dot(crust.slope,east.xz),dot(crust.slope,south.xz));
+            crust.slope = vec2(dot(crust.slope,e.xz),dot(crust.slope,s.xz));
             flake = blend_contact(flake,crust,top);
         }
         grit = visible * (flake.contrast-1.0);
-        pits = flake.slope * visible * in.color.a;
-    } else if visible > 0.0 && incidence > 0.12 {
-        let chip = atlas_contact(vec2(0.0,3.0),chips,chip_dx,chip_dy,false);
-        grit = visible * smoothstep(0.12,0.46,incidence) * (chip.contrast-1.0);
+        pits = flake.slope * visible;
     }
     let stain = smoothstep(0.21,0.82,weather + 0.29*(warp-0.5));
     let joint = 1.0 - smoothstep(0.52,0.91,stone.contrast+0.061*warp);
     let bedding = pos.y + pos.x*0.17 - pos.z*0.13 + 0.21*weather + 0.057*warp;
     let mineral = (1.0 - smoothstep(0.009,0.041+pixel,abs(fract(bedding*0.68)-0.5)))
         * stain * (1.0-smoothstep(0.014,0.083,pixel));
-    let facet = in.color.rgb * mix(vec3(0.58,0.71,0.83),vec3(1.16,1.04,0.92),stain);
+    let facet = tint * mix(vec3(0.58,0.71,0.83),vec3(1.16,1.04,0.92),stain);
     let specks = smoothstep(0.84,1.05,warp + 0.32*grit + 0.14*stone.contrast);
     let rock = facet + vec3(0.074,0.065,0.05)*mineral + vec3(0.063,0.073,0.041)*specks;
     let rain = 1.0 - smoothstep(0.66,0.99,surface.material.perceptual_roughness);
-    let wet = max(in.color.a * (0.82+0.18*warp),rain*0.77);
+    let wet = max(spray * (0.82+0.18*warp),rain*0.77);
     // Patchy growth follows the fractures onto shoulders, leaving dry crowns
     // bare. Spray sustains a darker moss below the lip of each fall.
     let cap = smoothstep(0.28,0.85,n.y) * (1.0-smoothstep(69.0,119.0,pos.y));
-    let growth = 0.53*weather + 0.37*warp + 0.18*grit + 0.13*joint + 0.12*in.color.a;
+    let growth = 0.53*weather + 0.37*warp + 0.18*grit + 0.13*joint + 0.12*spray;
     // The base of each gorge is scoured clean at its pool elevation
     // (CHUTES in island/falls.rs). Keep a ragged moss line above it.
     let pool_y = select(19.16,select(29.75,47.35,pos.z < -166.0),pos.z < -128.0);
-    let splash = in.color.a * (1.0 - smoothstep(0.18,1.65,
+    let splash = spray * (1.0 - smoothstep(0.18,1.65,
         pos.y-pool_y+0.49*(warp-0.5)+0.38*grit));
+#ifdef VERTEX_UVS_A
+    // Broken cushions on upward faces, with pale lichen at the dry edge.
+    let close = top * (1.0 - smoothstep(0.003,0.016,pixel));
+    var tuft = 0.0;
+    if close > 0.0 {
+        let grain = atlas_contact(vec2(1.0,1.0),TURN * pos.xz * 8.7,
+            TURN * pos_dx.xz * 8.7,TURN * pos_dy.xz * 8.7,false);
+        tuft = (grain.contrast - 1.0) * close;
+        let curl = transpose(TURN) * grain.slope;
+        pits += vec2(dot(curl,east.xz),dot(curl,south.xz)) * close;
+    }
+    let fleece = smoothstep(0.33,0.85,n.y + 0.21*grit + 0.36*(warp-0.5));
+    let mat = fleece * smoothstep(0.32,0.65,growth + 0.11*joint + 0.29*tuft);
+    let lichen = smoothstep(0.79,1.19,warp + 0.43*grit + 0.21*tuft) * (1.0 - mat);
+    let moss = mix(vec3(0.012,0.026,0.009),vec3(0.098,0.136,0.029),
+        smoothstep(0.31,0.91,growth + 0.34*grit + 0.5*tuft)) * in.color.rgb * (1.0 - 0.27*wet);
+    let glaze = mix(vec3(1.0),vec3(1.59,1.74,1.03),lichen);
+#else
     let mat = cap * smoothstep(0.41,0.68,growth) * (1.0-0.95*splash);
     let moss = mix(vec3(0.031,0.061,0.017),vec3(0.162,0.189,0.056),stain) * (1.0 - 0.29*wet);
-    let relief = clamp(1.0 + 1.14*(stone.contrast-1.0) + 0.76*grit,0.34,1.92);
     let glaze = mix(vec3(1.0),vec3(0.46,0.66,0.74),splash);
+#endif
+    let relief = clamp(1.0 + 1.14*(stone.contrast-1.0) + 0.76*grit,0.34,1.92);
     let granite = mix(rock*glaze*(1.0-0.49*wet),moss,0.89*mat);
     surface.material.base_color = vec4(granite*relief*(1.0-0.41*joint),1.0);
     let slick = clamp(0.46 + 0.21*joint + 0.27*grit,0.32,0.64);
     surface.material.perceptual_roughness = mix(0.84,mix(0.29,slick,splash),wet*(1.0-0.84*mat));
     surface.diffuse_occlusion *= mix(1.0,stone.orm.r*(1.0-0.45*joint),terrain_tuning.x);
     let gain = (0.94+0.66*visible) * (1.0-smoothstep(0.12,0.57,pixel));
-    let grain = stone.slope + pits*(0.34 + 0.39*splash);
+    let grain = stone.slope*(1.0-0.28*visible) + pits*(0.53 + 0.20*splash);
     surface.N = normalize(n + gain*(grain.x*east + grain.y*south));
+#ifndef VERTEX_UVS_A
+    // Light reflected off the scree reaches the front of exposed rock.
+    // Use the real sun colour and exposure so the shaded faces lose their
+    // warmth in storms and at night. Retain deep joints and wet recesses.
+    if lights.n_directional_lights > 0u {
+        let sun = lights.directional_lights[0];
+        let shade = 1.0 - smoothstep(0.0,0.54,dot(surface.N,sun.direction_to_light));
+        let exposed = smoothstep(-0.66,0.18,n.y) * (1.0-0.74*joint) * (1.0-0.56*spray);
+        let reflected = mix(vec3(0.89,0.94,1.0),vec3(1.0,0.82,0.64),stain);
+        bounce = surface.material.base_color.rgb * reflected * sun.color.rgb * view.exposure
+            * (0.045 * shade * exposed * (0.68 + 0.56*weather));
+    }
+#endif
 #endif
 #endif
     var out: FragmentOutput;
-    out.color = main_pass_post_lighting_processing(surface, apply_pbr_lighting(surface));
+    out.color = main_pass_post_lighting_processing(surface, apply_pbr_lighting(surface) + vec4(bounce,0.0));
     return out;
 }

@@ -1249,11 +1249,14 @@ pub(super) fn sync(world: &mut World) {
         .query_filtered::<&mut Node, With<FeedPicker>>()
         .iter_mut(world)
     {
-        node.display = if feed_open {
+        let display = if feed_open {
             Display::Flex
         } else {
             Display::None
         };
+        if node.display != display {
+            node.display = display;
+        }
     }
     for (choice, interaction, mut fill, mut border) in world
         .query::<(
@@ -1285,9 +1288,13 @@ pub(super) fn sync(world: &mut World) {
         ), With<DockRoot>>()
         .iter_mut(world)
     {
-        node.width = Val::Px(dock.x);
-        node.left = Val::Px(((size.x - dock.x) / 2.).max(0.));
-        node.bottom = Val::Px(safe_bottom);
+        let left = Val::Px(((size.x - dock.x) / 2.).max(0.));
+        if node.width != Val::Px(dock.x) || node.left != left || node.bottom != Val::Px(safe_bottom)
+        {
+            node.width = Val::Px(dock.x);
+            node.left = left;
+            node.bottom = Val::Px(safe_bottom);
+        }
         bg.set_if_neq(BackgroundColor(
             paper::PAPER.with_alpha(paper::PAPER.alpha() * hud_opacity),
         ));
@@ -1296,10 +1303,12 @@ pub(super) fn sync(world: &mut World) {
         } else {
             BorderColor::all(paper::WALNUT)
         });
-        if hidden {
-            accessible.set_hidden();
-        } else {
-            accessible.clear_hidden();
+        if accessible.is_hidden() != hidden {
+            if hidden {
+                accessible.set_hidden();
+            } else {
+                accessible.clear_hidden();
+            }
         }
         visible.set_if_neq(if hidden {
             Visibility::Hidden
@@ -1312,7 +1321,9 @@ pub(super) fn sync(world: &mut World) {
         .query_filtered::<&mut Node, Or<(With<Action>, With<super::orchard::GardenTool>)>>()
         .iter_mut(world)
     {
-        node.width = Val::Px(width);
+        if node.width != Val::Px(width) {
+            node.width = Val::Px(width);
+        }
     }
     #[cfg(feature = "gpu-runtime")]
     let selected_ball = world
@@ -1403,39 +1414,46 @@ fn apply_feedback(
     evidence: [Evidence; 7],
     error: bool,
 ) {
-    let handles = world.resource::<Icons>().0.clone();
-    for (marker, mut image, mut visible) in world
-        .query::<(&Marker, &mut ImageNode, &mut Visibility)>()
-        .iter_mut(world)
-    {
-        let cue = match evidence[marker.0.index()] {
-            Evidence::Rejected => Some("failed"),
-            Evidence::Unavailable => Some("unavailable"),
-            Evidence::Queued => Some("pending"),
-            Evidence::Placed(_) | Evidence::Rolled(_) => Some("placement"),
-            Evidence::None => None,
-        };
-        if let Some(cue) = cue {
-            image.image = handles[cue].clone();
-            image.color = match cue {
-                "failed" => paper::CORAL,
-                "pending" => paper::AMBER,
-                "placement" => paper::SAGE,
-                _ => paper::STONE,
+    world.resource_scope(|world, icons: Mut<Icons>| {
+        for (marker, mut image, mut visible) in world
+            .query::<(&Marker, &mut ImageNode, &mut Visibility)>()
+            .iter_mut(world)
+        {
+            let cue = match evidence[marker.0.index()] {
+                Evidence::Rejected => Some("failed"),
+                Evidence::Unavailable => Some("unavailable"),
+                Evidence::Queued => Some("pending"),
+                Evidence::Placed(_) | Evidence::Rolled(_) => Some("placement"),
+                Evidence::None => None,
             };
+            if let Some(cue) = cue {
+                let color = match cue {
+                    "failed" => paper::CORAL,
+                    "pending" => paper::AMBER,
+                    "placement" => paper::SAGE,
+                    _ => paper::STONE,
+                };
+                if image.image != icons.0[cue] || image.color != color {
+                    image.image = icons.0[cue].clone();
+                    image.color = color;
+                }
+            }
+            visible.set_if_neq(if cue.is_some() {
+                Visibility::Inherited
+            } else {
+                Visibility::Hidden
+            });
         }
-        *visible = if cue.is_some() {
-            Visibility::Inherited
-        } else {
-            Visibility::Hidden
-        };
-    }
+    });
     for (glyph, mut image) in world.query::<(&Glyph, &mut ImageNode)>().iter_mut(world) {
-        image.color = if availability[glyph.0.index()] {
+        let color = if availability[glyph.0.index()] {
             paper::INK
         } else {
             paper::WALNUT
         };
+        if image.color != color {
+            image.color = color;
+        }
     }
     for (tip, mut text) in world.query::<(&CareTooltip, &mut Text)>().iter_mut(world) {
         let index = tip.0.index();
@@ -1456,10 +1474,13 @@ fn apply_feedback(
         )>()
         .iter_mut(world)
     {
-        if let Some(status) = evidence[action.index()].label() {
-            node.set_value(status);
-        } else {
-            node.clear_value();
+        let status = evidence[action.index()].label();
+        if node.value() != status {
+            if let Some(status) = status {
+                node.set_value(status);
+            } else {
+                node.clear_value();
+            }
         }
         background.set_if_neq(BackgroundColor(paper::button_color(*interaction, false)));
     }
@@ -1467,11 +1488,11 @@ fn apply_feedback(
         .query_filtered::<&mut Visibility, With<ErrorMarker>>()
         .iter_mut(world)
     {
-        *visible = if error {
+        visible.set_if_neq(if error {
             Visibility::Inherited
         } else {
             Visibility::Hidden
-        };
+        });
     }
 }
 

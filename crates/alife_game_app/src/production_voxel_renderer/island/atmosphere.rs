@@ -261,10 +261,10 @@ pub(in crate::production_voxel_renderer) fn sync(world: &mut World) {
     let Some(climate) = world_climate(world) else {
         return;
     };
-    let Some(surface) = world
+    let Some((surface, follow_focus)) = world
         .get_resource::<IslandAssets>()
         .filter(|assets| assets.v2)
-        .map(|assets| assets.surface.clone())
+        .map(|assets| (assets.surface.clone(), assets.follow_focus))
     else {
         return;
     };
@@ -324,7 +324,7 @@ pub(in crate::production_voxel_renderer) fn sync(world: &mut World) {
     let mut focus = Vec3::ZERO;
     let mut span = 38.;
     let mut near_enough_for_shadows = false;
-    let mut camera_rotation = Quat::IDENTITY;
+    let mut view = None;
     for (pose, projection, mut camera, mut ambient, mut fog) in world
         .query_filtered::<(
             &Transform,
@@ -335,10 +335,10 @@ pub(in crate::production_voxel_renderer) fn sync(world: &mut World) {
         ), With<Fvr03ProductionVoxelCamera>>()
         .iter_mut(world)
     {
-        focus = focus_on_surface(pose, &surface);
+        focus = follow_focus.unwrap_or_else(|| island_detail_focus(pose, projection, &surface));
         let height = view_height(projection);
         near_enough_for_shadows = height < 240.;
-        camera_rotation = pose.rotation;
+        view = Some(*pose);
         span = if matches!(projection, Projection::Perspective(_)) {
             18.
         } else {
@@ -394,6 +394,12 @@ pub(in crate::production_voxel_renderer) fn sync(world: &mut World) {
             pose.rotation = rotation;
         }
     }
+    // Use the same camera and terrain intersection for trees and ground cover.
+    // Scene loading can progress even while the worker owns the live world.
+    if let Some(camera) = view {
+        sanctuary_render::update(world, focus, camera, raining);
+    }
+    let camera_rotation = view.map_or(Quat::IDENTITY, |camera| camera.rotation);
     foliage::sync(
         world,
         focus,
@@ -419,6 +425,7 @@ pub(in crate::production_voxel_renderer) fn sync(world: &mut World) {
         }
     });
     let evening = matches!(climate.phase(), DayPhase::Dusk | DayPhase::Night);
+    sanctuary_render::animate_hearth(world, climate, focus, elapsed, effects_tier);
     rain::sync(world, focus, span, raining, effects_tier);
     for (fly, mut pose, mut visibility) in world
         .query::<(&Firefly, &mut Transform, &mut Visibility)>()

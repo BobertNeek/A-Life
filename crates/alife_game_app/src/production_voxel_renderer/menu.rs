@@ -1714,10 +1714,15 @@ fn sync_ui(
             .or_else(|| panel.map(|panel| panel.0))
             .or_else(|| relief.map(|_| Screen::Garden));
         let shown = screen == Some(state.screen) && (screen != Some(Screen::Closed) || show_corner);
-        if shown {
+        if !shown {
+            if !node.is_hidden() {
+                node.set_hidden();
+            }
+            // Refresh the controls when their page actually becomes accessible.
+            continue;
+        }
+        if node.is_hidden() {
             node.clear_hidden();
-        } else {
-            node.set_hidden();
         }
         if let Some(button) = button {
             if state.busy()
@@ -1761,12 +1766,10 @@ fn sync_ui(
         }
     }
     for (button, interaction, mut background, mut border, setting) in &mut buttons {
-        if button.screen == Screen::Map {
+        if button.screen == Screen::Map || button.screen != state.screen {
             continue;
         }
-        let selected = button.screen == state.screen
-            && button.index == state.selected
-            && state.screen != Screen::Closed;
+        let selected = button.index == state.selected && state.screen != Screen::Closed;
         let color = if let Some(setting) = setting {
             *border = BorderColor::all(if selected || high_contrast {
                 paper::INK
@@ -1835,25 +1838,34 @@ fn sync_ui(
         ""
     };
     for (mut glyph, mut visibility) in &mut statuses {
-        *visibility = if status.is_empty() {
+        visibility.set_if_neq(if status.is_empty() {
             Visibility::Hidden
         } else {
             Visibility::Inherited
-        };
-        glyph.image = match status {
+        });
+        let image = match status {
             "Failed" => &glyphs.warning,
             "Saved" | "Loaded" => &glyphs.saved,
             _ => &glyphs.pending,
+        };
+        if &glyph.image != image {
+            glyph.image = image.clone();
         }
-        .clone();
     }
 }
 
 #[derive(Component)]
 struct MenuBaseFont(f32);
 
-fn apply_layout(world: &mut World, size: Vec2) {
-    let bottom = 0.;
+#[derive(PartialEq)]
+struct MenuLayout {
+    size: Vec2,
+    safe_pct: f32,
+    text_scale: f32,
+    high_contrast: bool,
+}
+
+fn menu_layout(world: &World, size: Vec2) -> MenuLayout {
     let (safe_pct, text_scale, high_contrast) = world
         .get_resource::<super::settings_runtime::PlayerSettingsState>()
         .map_or_else(
@@ -1872,6 +1884,22 @@ fn apply_layout(world: &mut World, size: Vec2) {
                 )
             },
         );
+    MenuLayout {
+        size,
+        safe_pct,
+        text_scale,
+        high_contrast,
+    }
+}
+
+fn apply_layout(world: &mut World, size: Vec2) {
+    let bottom = 0.;
+    let MenuLayout {
+        safe_pct,
+        text_scale,
+        high_contrast,
+        ..
+    } = menu_layout(world, size);
     let inset_x = size.x * ((100.0 - safe_pct) * 0.005);
     let inset_y = size.y * ((100.0 - safe_pct) * 0.005);
     for (panel, mut bg, mut border) in world
@@ -2096,7 +2124,7 @@ fn apply_layout(world: &mut World, size: Vec2) {
     settings_ui::sync_and_adapt(world, size);
 }
 
-fn adapt_layout(world: &mut World) {
+fn adapt_layout(world: &mut World, mut closed: Local<Option<MenuLayout>>) {
     let size = world
         .query_filtered::<&Window, With<PrimaryWindow>>()
         .iter(world)
@@ -2104,6 +2132,19 @@ fn adapt_layout(world: &mut World) {
         .map_or(Vec2::new(1280.0, 720.0), |window| {
             Vec2::new(window.width(), window.height())
         });
+    // The closed menu has no dynamic pages. Lay out once on
+    // dismissal so Settings leaves the accessibility tree, then leave the
+    // hidden pages alone until the viewport or layout preferences change.
+    // Open pages have dynamic controls, modal focus and live previews.
+    if world.resource::<MenuState>().screen == Screen::Closed {
+        let key = menu_layout(world, size);
+        if closed.as_ref() == Some(&key) {
+            return;
+        }
+        *closed = Some(key);
+    } else {
+        *closed = None;
+    }
     apply_layout(world, size);
 }
 

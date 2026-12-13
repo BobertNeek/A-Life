@@ -1,9 +1,13 @@
 """Species-specific growth forms and the accessible mother oak root vault."""
 
-from math import cos, pi, sin, tau
+from math import pi, sin, tau
 
 import numpy as np
-from build_sanctuary_pack import SPECIES, UP, direction, unit
+from build_crown_exposure import thin_oak
+from build_mother_vault import mother_vault
+from build_sanctuary_pack import SPECIES, UP, direction, tile, unit
+
+SPRAYS_PER_TWIG = 24
 
 
 def roots(m, origin, r, bark, count=7, reach=1.0):
@@ -32,7 +36,7 @@ def roots(m, origin, r, bark, count=7, reach=1.0):
 def spray_mass(m, center, r, species, stretch=(1.0, 1.0, 0.72), density=1):
     """Layer twigs through a branch-tip volume, with smaller leaves on its rim."""
     m.role = "Canopy"
-    count = round(24 * density)
+    count = round(SPRAYS_PER_TWIG * density)
     for j in range(count):
         az = m.rng.uniform(0, tau)
         ray = direction(az)
@@ -476,136 +480,6 @@ def cypress(m):
             )
 
 
-def mother_vault(m):
-    # Arched parallel inner and outer surfaces. The roots frame a free volume
-    # 3.4 m across, 2.5 m high and 3.6 m deep, measured above the moss floor.
-    m.role = "Root_vault"
-    rng = m.rng
-    steps = 20
-    shells = []
-    for outer in (False, True):
-        rings = []
-        for j, y in enumerate([-2.7, -1.95, -0.65, 0.85, 2.0, 2.75]):
-            ring = []
-            for k in range(steps + 1):
-                a = pi * k / steps
-                rx = 2.95 if not outer else 4.04 + 0.20 * sin(3 * a + 0.6 * j)
-                rz = 3.60 if not outer else 5.40 + 0.36 * sin(2 * a + 0.7 * j)
-                ring.append(
-                    (
-                        rx * cos(a) + 0.065 * sin(j + a),
-                        y + 0.18 * cos(3 * a + 1.2 * j),
-                        rz * sin(a),
-                    )
-                )
-            if j:
-                for k in range(steps):
-                    q = [rings[-1][k], ring[k], ring[k + 1], rings[-1][k + 1]]
-                    m.geom(
-                        "Oak",
-                        q,
-                        [(0, 1, 2), (0, 2, 3)],
-                        [
-                            (k / 6, -j / 3),
-                            (k / 6, (1 - j) / 3),
-                            ((k + 1) / 6, (1 - j) / 3),
-                            ((k + 1) / 6, -j / 3),
-                        ],
-                        (1, 0.94, 0.85) if outer else (0.53, 0.49, 0.42),
-                    )
-            rings.append(ring)
-        shells.append(rings)
-    for j in (0, -1):
-        for k in range(steps):
-            q = [
-                shells[0][j][k],
-                shells[0][j][k + 1],
-                shells[1][j][k + 1],
-                shells[1][j][k],
-            ]
-            m.geom(
-                "Oak",
-                q,
-                [(0, 1, 2), (0, 2, 3)],
-                [(k / 4, 0), ((k + 1) / 4, 0), ((k + 1) / 4, 0.8), (k / 4, 0.8)],
-            )
-    for k in range(steps):
-        q = [(0, 2.81, 0.02), shells[0][-1][k], shells[0][-1][k + 1]]
-        m.geom(
-            "Oak",
-            q,
-            [(0, 1, 2)],
-            [(p[0] * 0.34, -p[2] * 0.44) for p in q],
-            (0.73, 0.68, 0.56),
-        )
-    # Carpet extends continuously into the feet and back of the root shell.
-    rows = []
-    for j, y in enumerate(np.linspace(-3.3, 2.94, 10)):
-        row = []
-        for i, x in enumerate(np.linspace(-3.12, 3.12, 13)):
-            row.append(
-                (
-                    x,
-                    y + 0.33 * cos(x * 1.72) * (1 - j / 9) ** 3,
-                    0.056 + 0.028 * sin(x * 2.6 + y * 1.12),
-                )
-            )
-        if j:
-            for i in range(12):
-                q = [rows[-1][i], rows[-1][i + 1], row[i + 1], row[i]]
-                m.geom(
-                    "Moss" if j > 1 or (i + j) % 4 else "Loam",
-                    q,
-                    [(0, 1, 2), (0, 2, 3)],
-                    np.array(q)[:, :2] * 0.87,
-                    (0.85, 0.88, 0.68),
-                )
-        if j == 0:
-            for i in range(12):
-                p, q = np.array(row[i]), np.array(row[i + 1])
-                m.geom(
-                    "Loam", [p, q, q - UP * 0.12, p - UP * 0.12], [(0, 1, 2), (0, 2, 3)]
-                )
-        rows.append(row)
-    for side in (-1, 1):
-        for j in range(7):
-            y = -2.6 + j * 0.81
-            x = side * (3.35 + rng.uniform(-0.20, 0.18))
-            base = np.array([x, y, 0.10])
-            dirn = unit(np.array([side, rng.uniform(-0.66, 0.68), 0]))
-            toe = base + dirn * rng.uniform(2.0, 3.5)
-            pts = [
-                base - np.array([side * 0.45, 0, -3.45]),
-                base + UP * 0.82,
-                base + dirn * 1.26 + UP * 0.25,
-                toe,
-            ]
-            m.tube(pts, [0.80, 0.72, 0.44, 0.085], "Oak", 10)
-            m.tube(
-                [pts[1] + UP * 0.51, pts[2] + UP * 0.33, toe + UP * 0.035],
-                [0.30, 0.25, 0.046],
-                "Moss",
-                7,
-            )
-    for k in range(5):
-        # Live bark rolls follow the archivolt, tapering naturally into the feet.
-        line = []
-        for a in np.linspace(0.08, pi - 0.08, 16):
-            line.append(
-                (
-                    (3.10 + 0.12 * k) * cos(a),
-                    -2.66 - 0.18 * cos(3 * a + k * 0.45),
-                    (3.8 + 0.25 * k) * sin(a) + 0.08,
-                )
-            )
-        m.tube(
-            line,
-            [0.11 + 0.06 * sin(pi * i / 15) for i in range(16)],
-            "Oak" if k != 3 else "Moss",
-            7,
-        )
-
-
 def mother_crown(m):
     rng = m.rng
     # Three old leaders twist out of the load-bearing arch. The low western
@@ -613,7 +487,7 @@ def mother_crown(m):
     leaders = [
         (
             [
-                (-3.10, -0.5, 1.96),
+                (-3.48, -0.5, 1.96),
                 (-2.48, -0.57, 4.4),
                 (-1.3, -0.18, 5.7),
                 (-2.4, 0.38, 7.7),
@@ -625,7 +499,7 @@ def mother_crown(m):
         ),
         (
             [
-                (3.13, -0.51, 1.95),
+                (3.48, -0.51, 1.95),
                 (2.66, -0.36, 4.70),
                 (1.43, 0.15, 6.1),
                 (2.16, 0.26, 7.36),
@@ -637,7 +511,7 @@ def mother_crown(m):
         ),
         (
             [
-                (-0.95, 1.02, 4.4),
+                (-0.80, 1.02, 5.04),
                 (0.27, 0.83, 5.71),
                 (0.30, 1.12, 7.66),
                 (-0.62, 1.04, 9.23),
@@ -645,7 +519,7 @@ def mother_crown(m):
                 (0.62, 1.05, 12.03),
                 (-0.36, 1.39, 13.43),
             ],
-            [1.45, 1.22, 0.92, 0.72, 0.53, 0.32, 0.15],
+            [0.80, 1.22, 0.92, 0.72, 0.53, 0.32, 0.15],
         ),
     ]
     for idx, (line, diam) in enumerate(leaders):
@@ -691,6 +565,8 @@ def tree(m, name):
     if name == "ancient_mother_tree":
         mother_vault(m)
         mother_crown(m)
+        if m.detail == 0:
+            thin_oak(m, tile("hearth_oak")[0], SPRAYS_PER_TWIG)
     elif name == "river_willow":
         willow(m)
     elif name == "highland_pine":

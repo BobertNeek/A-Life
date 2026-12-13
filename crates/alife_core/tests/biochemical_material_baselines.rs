@@ -39,6 +39,7 @@ fn newborn_material_reserves_follow_genes_while_regulators_remain_gated() {
                 );
             }
             ChemicalSpeciesKind::Regulatory => assert_eq!(concentration, species.minimum),
+            ChemicalSpeciesKind::ConstitutiveSignal => assert_eq!(concentration, species.baseline),
         }
     }
     assert!(

@@ -31,6 +31,11 @@ fn canopy_blend(base: vec2<f32>) -> f32 {
     return smoothstep(wind.focus.w - 28.0, wind.focus.w - 8.0, range);
 }
 
+fn pavilion_verge(p: vec2<f32>) -> f32 {
+    let yard = abs(p - vec2(95.0,185.0)) - vec2(3.8,3.1);
+    return max(yard.x,yard.y);
+}
+
 @vertex
 fn vertex(in: Vertex) -> VertexOutput {
     var out: VertexOutput;
@@ -40,6 +45,16 @@ fn vertex(in: Vertex) -> VertexOutput {
     var fill = 0.0;
     if !distant && wind.focus.w > 0.0 {
         fill = canopy_blend(model[3].xz);
+#ifdef VERTEX_COLORS
+#ifdef VERTEX_UVS_A
+        // All the vertices of this paired crown use the same planted root.
+        // Once fully handed off, every fragment would fail the dither test.
+        if fill >= 1.0 {
+            out.position = vec4(0.0,0.0,-1.0,1.0);
+            return out;
+        }
+#endif
+#endif
     }
 #ifdef VERTEX_UVS_B
     if distant {
@@ -85,12 +100,24 @@ fn vertex(in: Vertex) -> VertexOutput {
         let uv = (root - wind.bounds.xy) / wind.bounds.zw;
         let bed = textureSampleLevel(height_field, height_sampler, uv, 0.0);
         let bed_y = dot(bed.rg * 255.0, vec2(256.0, 1.0)) / 128.0 - 128.0;
+        // A seven-metre patch can straddle the view. Reject whole plants
+        // before the pigment, garden and wind calculations. All vertices
+        // share a root, including the stem and pollen. Allow for full sway.
+        let centre = vec4(root.x,bed_y + 0.32,root.y,1.0);
+        let planes = vec4(dot(centre,view.frustum[0]),dot(centre,view.frustum[1]),
+                          dot(centre,view.frustum[2]),dot(centre,view.frustum[3]));
+        // The shelter floor reaches just past the four post bases. Cull by
+        // root so a flower cannot leave petals behind on the flagstones.
+        let verge = pavilion_verge(root);
+        if bed.b <= 0.65 || bed.a <= 0.06 || any(planes < vec4(-1.10)) || verge <= 0.0 {
+            out.position = vec4(0.0,0.0,-1.0,1.0);
+            return out;
+        }
         soil = textureSampleLevel(pigment, pigment_sampler, uv, 0.0).rgb;
         let growth = smoothstep(-0.009, 0.048, soil.g - soil.r * 0.86);
-        // Hearth footprint at PAVILION_XZ plus the authored COALS offset.
-        // Suppress the entire tuft, including its petals, under the firepit.
+        // Retain the wider clearing around the back of the firebox.
         let hearth = root - vec2(95.0,182.87);
-        openness = bed.a * smoothstep(1.32,2.15,dot(hearth,hearth));
+        openness = bed.a * smoothstep(0.0,0.58,verge) * smoothstep(1.32,2.15,dot(hearth,hearth));
         if wind.garden.z > 0.0 {
             let cover_uv = (root - wind.garden.xy) * wind.garden.z;
             let cover = textureSampleLevel(garden_cover, garden_sampler, cover_uv, 0.0).r;
@@ -143,7 +170,7 @@ fn vertex(in: Vertex) -> VertexOutput {
     if grass {
         let sway = (gust * 0.75 + flutter * 0.25) * anchor * wind.settings.y * 0.32;
         position += vec4(sway, 0.0, sway * 0.54, 0.0);
-    } else {
+    } else if wind.settings.z > 0.0 {
 #ifdef VERTEX_COLORS
         if distant {
             // Bark has zero weight. Keep the silhouette stable at subpixel sizes.
@@ -228,11 +255,41 @@ fn vertex(in: Vertex) -> VertexOutput {
     return out;
 }
 
+// Clear only the spray between the lens and the subject. Taper toward
+// the eye so adjacent plants can still frame a shot. Use the same screen
+// sample for every layer of a dense bush, including the woody stems.
+fn brush_clearance(point: vec3<f32>) -> f32 {
+    let size = -wind.focus.w;
+    let to_chest = wind.focus.xyz - view.world_position;
+    let span = length(to_chest);
+    let axis = to_chest / max(span, 0.001);
+    let ray = point - view.world_position;
+    let along = dot(ray, axis);
+    let lateral = length(ray - axis * along);
+    let radius = size * mix(0.27, 1.0, clamp(along / max(span, 0.001), 0.0, 1.0));
+    let aperture = 1.0 - smoothstep(0.78 * radius, 1.16 * radius, lateral);
+    let foreground = smoothstep(0.0, 0.13 * size, span - along);
+    let close = 1.0 - smoothstep(5.0 * size, 7.0 * size, span);
+    // Ease out before the free camera stops considering this creature.
+    let forward = -view.world_from_view[2].xyz;
+    let depth = dot(to_chest, forward);
+    let offset = length(to_chest - depth * forward);
+    let limit = 0.42 * size + 0.32 * depth / abs(view.clip_from_view[1].y);
+    let centered = 1.0 - smoothstep(0.68 * limit, limit, offset);
+    return aperture * foreground * close * centered;
+}
+
 @fragment
 fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> FragmentOutput {
     let distant = wind.settings.x < -0.5;
-    let leaves = !distant && wind.settings.x < 0.5;
+    let leaves = !distant && wind.settings.x < 0.5 && wind.settings.z > 0.0;
     let paired = wind.focus.w > 0.0;
+    if wind.focus.w < 0.0 && view.clip_from_view[3].w != 1.0 {
+        let threshold = fract(52.982 * fract(dot(floor(in.position.xy), vec2(0.06711056,0.00583715))));
+        if threshold < brush_clearance(in.world_position.xyz) {
+            discard;
+        }
+    }
     var painted = in;
 #ifdef VERTEX_COLORS
     if paired && !distant {
@@ -240,6 +297,11 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     }
 #endif
     var surface = pbr_input_from_standard_material(painted, is_front || wind.settings.x > 0.5 || distant);
+    // Authored cover comes in a single mesh without plant roots. Clip it
+    // at the paving after wind displacement. Keep leaves and trees intact.
+    if wind.settings.x == 1.0 && pavilion_verge(in.world_position.xz) < 0.16 {
+        discard;
+    }
     var transmission = wind.settings.z;
 #ifdef VERTEX_UVS_A
 #ifdef VERTEX_COLORS

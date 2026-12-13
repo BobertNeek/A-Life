@@ -41,15 +41,19 @@ fn fragment(in: VertexOutput) -> FragmentOutput {
     let middle = plume(q,time,0.036,0.148,0.80);
     let left = plume(q,time,-0.195,0.138,0.49);
     let right = plume(q,time,0.242,0.106,0.59);
-    let shape = max(max(middle,left),right) + 0.38*wave + 0.29*curl + 0.19*eddy;
+    let detail = 1.0 - smoothstep(0.012,0.045,fwidth(p.x));
+    // Narrow twisting filaments advect with the rising gases. Leave the
+    // coarse plume intact when the camera backs out of the pavilion.
+    let stream = vec2(q.x*48.0 + curl*2.3, p.y*10.0 - 9.1*time + eddy);
+    let fine = (sky_noise(stream) - 0.5) * detail;
+    let shape = max(max(middle,left),right) + 0.38*wave + 0.29*curl + 0.19*eddy + 0.13*fine;
     let envelope = (1.0-smoothstep(0.39,0.50,abs(p.x))) *
         (1.0-smoothstep(0.80,1.0,p.y)) * smoothstep(0.0,0.12,p.y);
     let aa = clamp(fwidth(shape)*0.69,0.028,0.26);
     let flame = smoothstep(-0.05-aa,0.18+aa,shape);
     let halo = smoothstep(-0.63,0.09,shape);
-    let detail = 1.0 - smoothstep(0.012,0.045,fwidth(p.x));
-    let fold = eddy * detail;
-    let body = 0.12*halo + flame*(0.81 + 0.14*fold - 0.17*p.y);
+    let fold = eddy * detail + 0.56*fine;
+    let body = 0.10*halo + flame*(0.74 + 0.16*fold - 0.20*p.y);
     // A brighter folded sheet catches the eye inside the translucent orange edge.
     let rim = 1.0-smoothstep(0.012,0.105+aa,abs(shape-0.22+0.19*curl+0.16*fold));
     let core = smoothstep(0.16,0.84,shape-0.32*p.y+0.44*fold+0.15*rim);
@@ -63,8 +67,22 @@ fn fragment(in: VertexOutput) -> FragmentOutput {
     let bed = (1.0-smoothstep(0.10,0.32,p.y)) * (0.12+0.56*ember);
     let glow = radiance.rgb * vec3(0.78,0.31,0.10) * (0.32+0.68*ember);
     let coal_weight = bed*(1.0-body);
-    let fire = body + coal_weight;
-    let lit = glow*((1.0+0.25*pulse)*coal_weight) + tongue*((1.0+pulse)*body);
+    // The back of the fire is offset along the view ray. Its thinner,
+    // independently rising folds show through breaks in the front sheet.
+    let eye = view.world_position.xz - in.world_position.xz;
+    let direction = eye * inverseSqrt(max(dot(eye,eye),0.0001));
+    let tangent = vec2(in.world_normal.z,-in.world_normal.x);
+    let offset = dot(direction,tangent) * 0.125;
+    let rear_p = vec2(p.x - offset - 0.061*wave + 0.029*eddy, p.y+0.016);
+    let drift = sky_noise(rear_p*vec2(13.5,5.6)-vec2(0.7,4.2*time)) - 0.5;
+    let rear = max(plume(rear_p,time-0.37,-0.118,0.122,0.69),
+                   plume(rear_p,time-0.37,0.139,0.128,0.57)) + drift*0.56 + 0.19*curl;
+    let ribbon = 1.0 - smoothstep(0.0,0.14+aa,abs(rear-0.14+0.21*fold));
+    let rear_weight = (0.32*smoothstep(-0.12-aa,0.28+aa,rear) + 0.33*ribbon)
+        * (1.0-body-coal_weight);
+    let fire = body + coal_weight + rear_weight;
+    let lit = glow*((1.0+0.25*pulse)*coal_weight) + tongue*((1.0+pulse)*body)
+        + radiance.rgb*vec3(1.07,0.63,0.21)*(0.60+0.43*ribbon+0.25*drift)*rear_weight;
 
     // Thin exhaust drifts more slowly than the burning gases. Only reveal it
     // in the gaps above the fire, leaving the stonework visible through it.
@@ -77,8 +95,7 @@ fn fragment(in: VertexOutput) -> FragmentOutput {
     let color = (lit + haze*smoke) / max(opacity,0.0001);
 
     // Suppress the thin vertical seam where one crossed plane turns edge-on.
-    let eye = view.world_position.xz - in.world_position.xz;
-    let facing = abs(dot(eye,in.world_normal.xz)) * inverseSqrt(max(dot(eye,eye),0.0001));
+    let facing = abs(dot(direction,in.world_normal.xz));
     let alpha = envelope * opacity * smoothstep(0.25,0.60,facing);
     var surface = pbr_input_new();
     surface.world_position = in.world_position;

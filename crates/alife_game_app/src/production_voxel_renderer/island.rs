@@ -7,6 +7,7 @@ mod illumination;
 pub(super) use garden_ground::RaisedBed;
 pub(super) mod materials;
 mod nursery;
+mod opening;
 mod rain;
 pub(super) mod sanctuary_render;
 mod shoreline;
@@ -39,6 +40,10 @@ pub(super) fn is_v2(terrain: &alife_world::WorldTerrain) -> bool {
     terrain.binding() == alife_world::island_v2_terrain().binding()
 }
 
+// A cut to another part of the island cannot reuse the previous
+// terrain, foliage or shadow distances until the next timed refresh.
+const VIEW_JUMP_SQUARED: f32 = 12. * 12.;
+
 #[derive(Resource)]
 pub(super) struct IslandAssets {
     terrain: Handle<Gltf>,
@@ -47,6 +52,8 @@ pub(super) struct IslandAssets {
     surface: std::sync::Arc<alife_world::TerrainSurface>,
     pub(super) spawned: bool,
     bootstrap_ground: Option<Entity>,
+    pub(super) follow_focus: Option<Vec3>,
+    last_eye: Vec2,
     next_update: f64,
     terrain_roughness: Vec<(Handle<StandardMaterial>, f32)>,
     terrain_textures: Vec<Handle<Image>>,
@@ -54,6 +61,19 @@ pub(super) struct IslandAssets {
 }
 
 impl IslandAssets {
+    // At eye height the centre ray can graze a ridge, then hit the far bank
+    // a frame later. Keep detail at the displayed creature during follow.
+    // Picking, navigation and the map still use the real terrain intersection.
+    fn detail_focus(&self, camera: &Transform, projection: &Projection) -> Vec3 {
+        self.follow_focus.unwrap_or_else(|| {
+            if self.v2 {
+                island_detail_focus(camera, projection, &self.surface)
+            } else {
+                focus_on_surface(camera, &self.surface)
+            }
+        })
+    }
+
     pub(super) fn uses_field_shadows(&self, projection: &Projection) -> bool {
         self.v2 && matches!(projection, Projection::Perspective(_))
     }
@@ -329,6 +349,8 @@ pub(super) fn start(world: &mut World) {
         surface: surface.clone(),
         spawned: false,
         bootstrap_ground: Some(bootstrap_ground),
+        follow_focus: None,
+        last_eye: Vec2::ZERO,
         next_update: 0.0,
         terrain_roughness: Vec::new(),
         terrain_textures: Vec::new(),
@@ -562,6 +584,30 @@ pub(super) fn focus_on_surface(camera: &Transform, surface: &alife_world::Terrai
         .unwrap_or_else(|| camera.translation + d * (-camera.translation.y / d.y.min(-0.01)))
 }
 
+// A level or upward ray can miss the island or cross a distant ridge.
+// Keep foreground detail around the viewer in either case. Let the footprint
+// grow with altitude for aerial views. Orthographic cameras have an artificial
+// setback and must keep their original intersection.
+fn island_detail_focus(
+    camera: &Transform,
+    projection: &Projection,
+    surface: &alife_world::TerrainSurface,
+) -> Vec3 {
+    let hit = focus_on_surface(camera, surface);
+    if !matches!(projection, Projection::Perspective(_)) {
+        return hit;
+    }
+    let eye = camera.translation;
+    let floor = surface.height(eye.x, eye.z).unwrap_or(0.);
+    let reach = (2. * (eye.y - floor)).max(18.);
+    let delta = hit.xz() - eye.xz();
+    if delta.length_squared() <= reach * reach && camera.forward().y < 0. {
+        return hit;
+    }
+    let at = eye.xz() + camera.forward().xz().normalize_or_zero() * reach;
+    Vec3::new(at.x, surface.height(at.x, at.y).unwrap_or(floor), at.y)
+}
+
 /// Orthographic eye placement backs far away to keep terrain below its near
 /// plane. The viewing footprint, rather than that synthetic origin, controls LOD.
 pub(super) fn viewing_eye(
@@ -603,7 +649,8 @@ pub(super) fn update(
     >,
     mut props: Query<(&mut Mesh3d, &mut Visibility, &mut PropRange), Without<TerrainLod>>,
     cameras: Query<(&Transform, &Projection), With<Fvr03ProductionVoxelCamera>>,
-    creatures: Query<&Transform, With<ProductionCreatureAssemblyRoot>>,
+    creatures: Query<(&Transform, &ProductionCreatureAssemblyRoot)>,
+    follow: Option<Res<Fvr04ProductionCreatureFollowResource>>,
     gfx: Option<Res<super::settings_runtime::GraphicsQualityRuntime>>,
     mut suns: Query<(
         &mut DirectionalLight,
@@ -770,11 +817,25 @@ pub(super) fn update(
             }
         }
     }
-    if time.elapsed_secs_f64() < assets.next_update {
+    // Refresh on every rendered frame. Ground cover, props and terrain each
+    // have their own slower refresh intervals and must agree on the target.
+    let target = follow
+        .as_deref()
+        .filter(|state| state.enabled && matches!(projection, Projection::Perspective(_)))
+        .and_then(|state| state.target_stable_id)
+        .and_then(|id| creatures.iter().find(|(_, root)| root.stable_id == id))
+        .map(|(pose, _)| pose.translation);
+    if assets.follow_focus != target {
+        assets.follow_focus = target;
+    }
+    let eye = camera.translation.xz();
+    let jumped = assets.v2 && eye.distance_squared(assets.last_eye) > VIEW_JUMP_SQUARED;
+    if !jumped && time.elapsed_secs_f64() < assets.next_update {
         return;
     }
+    assets.last_eye = eye;
     assets.next_update = time.elapsed_secs_f64() + 0.2;
-    let focus = focus_on_surface(camera, &assets.surface);
+    let focus = assets.detail_focus(camera, projection);
     let height = view_height(projection);
     for (mut light, mut cascades, sun) in &mut suns {
         let shadows_enabled = sun.enabled && height < 240.0;
@@ -822,7 +883,7 @@ pub(super) fn update(
                 }
             }
         }
-        let occupied = creatures.iter().any(|c| {
+        let occupied = creatures.iter().any(|(c, _)| {
             (c.translation.x - lod.center.x).abs() < assets.surface.spacing * 16.5
                 && (c.translation.z - lod.center.z).abs() < assets.surface.spacing * 16.5
         });

@@ -2,6 +2,7 @@
 
 import io
 import json
+import tempfile
 from collections import defaultdict
 from functools import lru_cache
 from itertools import pairwise
@@ -91,6 +92,8 @@ def tile(name):
             buf, format="JPEG", quality=90
         )
         return buf.getvalue(), "image/jpeg"
+    if name == "Heartwood":
+        return (OUT / "source/heartwood.png").read_bytes(), "image/png"
     if name == "HearthFlame":
         return (OUT / "source/hearth-flame.png").read_bytes(), "image/png"
     if name in ("MagmaCrust", "Cinder"):
@@ -490,6 +493,7 @@ def material(asset, name):
         or name in SURFACES
         or name
         in (
+            "Heartwood",
             "LichenGranite",
             "LichenBasalt",
             "RiverShingle",
@@ -547,17 +551,24 @@ def material(asset, name):
     return mat
 
 
-def register(files):
+def register(files, surfaces):
     path = (
         ROOT
         / "crates/alife_game_app/assets/production_voxel_v1/production_asset_manifest.json"
     )
     manifest = json.loads(path.read_text())
-    for file in files:
+    entries = {row["local_path"]: row for row in manifest["entries"]}
+    for file in [*files, *sorted(surfaces)]:
+        local = file.relative_to(ROOT).as_posix()
         payload = file.read_bytes()
         digest = 0xCBF29CE484222325
         for byte in payload:
             digest = ((digest ^ byte) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+        if local in entries:
+            entries[local].update(
+                digest=f"fnv1a64:{digest:016x}", size_bytes=len(payload)
+            )
+            continue
         asset_id = "approved-sanctuary-" + file.stem.replace("_", "-")
         entry = {
             "asset_id": asset_id,
@@ -574,17 +585,28 @@ def register(files):
             },
             "license": "A-Life-Generated-Source",
             "license_ref": "README.md",
-            "local_path": file.relative_to(ROOT).as_posix(),
+            "local_path": local,
             "placeholder": False,
             "replacement_policy": "regenerate-from-authored-sanctuary-source",
             "size_bytes": len(payload),
             "source": "generated:sanctuary-mesh-and-imagegen-textures",
             "usage_category": "environment-dressing",
         }
-        manifest["entries"][:] = [
-            e for e in manifest["entries"] if e["asset_id"] != asset_id
-        ]
+        if file in surfaces:
+            entry.update(
+                asset_id="island-v2-pbr-" + file.stem,
+                author="A-Life island art",
+                generator={
+                    "config_path": "scripts/build_island_pbr.py",
+                    "date": "2026-12-13",
+                    "seed": file.stem,
+                    "tool": "paint, tangent normal and material bake",
+                },
+                replacement_policy="regenerate-from-authored-island-source",
+                source="generated:island-v2-pbr",
+            )
         manifest["entries"].append(entry)
+        entries[local] = entry
     path.write_text(
         json.dumps(manifest, indent=2) + "\n", encoding="utf-8", newline="\n"
     )
@@ -593,6 +615,7 @@ def register(files):
 def main():
     import argparse
 
+    from build_island_pbr import finish_model
     from build_sanctuary_props import landmark
     from build_sanctuary_trees import tree
 
@@ -604,6 +627,7 @@ def main():
         *LANDMARKS,
     ]
     files = []
+    surfaces = set()
     for name in selected:
         asset = Asset()
         materials = {}
@@ -643,10 +667,15 @@ def main():
                 }
             )
         file = OUT / (name + ".glb")
-        asset.write(file, scenes)
+        # Never put the unfinished, embedded-texture model in the live pack.
+        # It needs different render pipelines even if the geometry is identical.
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / file.name
+            asset.write(source, scenes)
+            surfaces.update(image.resolve() for image in finish_model(source, file))
         files.append(file)
         print(name, *counts, flush=True)
-    register(files)
+    register(files, surfaces)
 
 
 if __name__ == "__main__":
