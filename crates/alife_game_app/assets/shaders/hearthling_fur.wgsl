@@ -122,15 +122,36 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
         pupil = 1.0 - smoothstep(0.475-aa,0.505+aa,radius);
         let ring = (1.0-pupil) * (1.0-smoothstep(0.74,0.86+aa,radius));
         let angle = atan2(iris.y,iris.x+0.00001);
-        let striae = sin(angle*39.0 + sin(17.0*angle) + 2.5*radius) * 0.19
-            + 0.15*sin(angle*73.0 - 4.0*radius);
-        let detail = 1.0-smoothstep(0.021,0.075,fwidth(radius));
-        // Light gathered below the pupil gives the gaze a warm crescent.
-        // Leave the pupil and the narrow outer iris border dark.
+        // Use the same inherited pigment channels on the separate cornea
+        // and on the eyes embedded in the two smaller meshes. Wetness is
+        // in the low byte and must never change the colour of the iris.
+        let pigment_tag = get_tag(in.instance_index);
+        let shade = f32((pigment_tag >> 12u) & 15u) / 15.0;
+        let streaks = f32((pigment_tag >> 24u) & 15u) / 15.0;
+        let cool = 0.76*shade + 0.24*(1.0-streaks);
+        let hazel = mix(vec3(0.56,0.145,0.041),vec3(0.89,0.45,0.104),smoothstep(0.0,0.38,cool));
+        let jade = mix(hazel,vec3(0.145,0.53,0.34),smoothstep(0.33,0.63,cool));
+        let outer = mix(jade,vec3(0.166,0.44,0.72),smoothstep(0.61,0.96,cool));
+
+        // The warmer collarette has a ragged edge around the pupil.
+        // Filter the two scales separately as the eye shrinks on screen.
+        let pixel = fwidth(radius);
+        let detail = 1.0-smoothstep(0.024,0.084,pixel);
+        let spoke = sin(angle*19.0 + sin(7.0*angle) + 3.6*radius);
+        let filament = sin(angle*67.0 - 6.0*radius + 1.7*spoke);
+        let rays = 0.23*spoke*detail + 0.28*filament*(1.0-smoothstep(0.013,0.038,pixel));
+        let collar = 1.0-smoothstep(0.53-aa,0.64+aa,radius-0.068*rays);
         let lower = smoothstep(-0.34,0.56,-iris.y);
-        let honey = mix(vec3(0.135,0.032,0.009),vec3(0.88,0.366,0.071),lower);
-        let stroma = honey*(1.0+detail*striae);
-        let pigment = mix(surface.material.base_color.rgb,stroma,ring*0.90);
+        let depth = (0.15+0.85*lower) * (1.0-0.68*smoothstep(0.66,0.82,radius));
+        let stroma = mix(outer,hazel,collar*0.64)*depth*(1.0+rays);
+        // The source atlas has a baked copper iris beyond the procedural
+        // border. Retain its shading but neutralise the old hue around the
+        // rim, without bleaching the dark pupil or the outer sclera.
+        let source = surface.material.base_color.rgb;
+        let edge_luma = dot(source,vec3(0.2126,0.7152,0.0722));
+        let limbus = (1.0-pupil) * (1.0-smoothstep(0.88,1.02,radius));
+        let bed = mix(source, edge_luma * (vec3(0.25)+outer*0.49), limbus);
+        let pigment = mix(bed,stroma,ring);
         // Indirect light enters the iris opposite the brightest part of the
         // cornea. Keep the inner pupil and the limbal ring free of gold.
         let crescent = smoothstep(-0.21,0.64,0.24*iris.x-iris.y);
@@ -143,17 +164,17 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
         surface.material.base_color = vec4(pigment*lid*(1.0-0.68*corner),1.0);
         // A soft oval reflection with a small trailing glint. Limit its
         // energy once the reflected patch becomes smaller than a pixel.
-        let lens = iris + vr.xy * 0.18;
+        let lens = iris + vr.xy * 0.24;
         let glint_offset = lens - vec2(-0.29,0.285);
         let spot = length(vec2(glint_offset.x-0.30*glint_offset.y,glint_offset.y*1.23));
         let width = max(fwidth(spot)*0.56,0.038);
         let edge = 1.0 - smoothstep(0.127-width,0.127+width,spot);
         let pin = 1.0 - smoothstep(0.01,0.057+min(width,0.14),length(lens-vec2(0.31,-0.24)));
         let resolved = min(1.0,0.15/width);
-        window_light = (edge*1.24 + pin*0.24)*resolved*resolved + 0.22*window_light;
+        window_light = (edge*1.08 + pin*0.16)*resolved*resolved + 0.28*window_light;
         let sky_band = lens.y + 0.53*lens.x*lens.x + 0.12*lens.x;
         let arc = 1.0 - smoothstep(0.025,0.35+aa,abs(sky_band-0.39));
-        canopy = vec3(0.026,0.047,0.076)*arc*(1.0-corner)
+        canopy = vec3(0.017,0.033,0.061)*arc*(1.0-corner)
             + vec3(0.17,0.124,0.08)*(1.0-smoothstep(0.07,0.235,spot))*resolved;
 #endif
         let fill = clamp(lights.ambient_color.rgb * view.exposure * 12.0, vec3(0.05), vec3(1.0));
@@ -284,6 +305,23 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
             let loft = select(0.0,1.0,lock || zones.x > 0.0);
             dye_base *= max(0.39,1.0 + (0.26 + 0.115*loft)*tuft);
         }
+        let curl_width = fwidth(zones.y);
+        if lock {
+            // The second UV wraps once around a curl. Integer frequencies
+            // close across its seam. Leave broad groups of hairs visible
+            // after the finer fibres become too small to resolve.
+            let shaft = -zones.x - 2.0;
+            let azimuth = zones.y * 6.283185;
+            let drift = 0.115*sin(shaft*4.6 + 2.0*azimuth);
+            let bands = vec3(8.0,23.0,53.0);
+            let cycles = curl_width * bands;
+            let weight = 1.0 - smoothstep(vec3(0.20),vec3(0.47),cycles);
+            let phase = bands*(azimuth+drift) + vec3(1.9,-3.6,4.1)*shaft;
+            let depths = sin(phase + vec3(0.4,1.2,0.8)*sin(azimuth*5.0-shaft*2.7));
+            let grain = dot(depths*weight,vec3(0.126,0.21,0.27)) * detail;
+            dye_base *= 1.0 + grain;
+            tuft += grain * 1.45;
+        }
     }
     if guard_hair {
         surface.N = unit(mix(n, surface.N, 0.27));
@@ -367,7 +405,15 @@ fn coat_pigment(traits: u32, value: f32, zones: vec2<f32>) -> vec3<f32> {
         let root = pelt * (0.21 + 0.25*crest - 0.08*male);
         let tip = mix(highlight,cream,0.53*crest*crest);
         let lift = (0.21+0.79*crest) * smoothstep(0.18,1.0,ends);
-        return mix(root,tip,lift) * (0.56 + 0.44*strand);
+        let curl = mix(root,tip,lift) * (0.56 + 0.44*strand);
+        // The original cap sits beneath the swept locks. Its side panels
+        // share the root coordinate right down to the cheeks. Carry face
+        // pigment across that seam, keeping the crest and beard darker.
+        if zones.y < 1.5 {
+            let temple = pelt * mix(0.84,1.18,smoothstep(0.12,1.45,strand));
+            return mix(temple,curl,smoothstep(0.0,0.23,ends));
+        }
+        return curl;
     }
 
     let white = smoothstep(0.22,0.49,value);
