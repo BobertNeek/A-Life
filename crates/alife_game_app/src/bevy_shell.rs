@@ -657,8 +657,12 @@ fn mark_production_gpu_authority_unavailable(
     authority: &mut ProductionGpuBrainAuthorityResource,
     reason: impl Into<String>,
 ) {
+    let reason = reason.into();
+    if authority.telemetry.authoritative {
+        eprintln!("Live simulation stopped: {reason}");
+    }
     authority.telemetry.authoritative = false;
-    authority.telemetry.unavailable_reason = Some(reason.into());
+    authority.telemetry.unavailable_reason = Some(reason);
 }
 
 #[cfg(feature = "gpu-runtime")]

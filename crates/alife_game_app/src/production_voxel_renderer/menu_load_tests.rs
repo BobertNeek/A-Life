@@ -30,6 +30,58 @@ fn key_frame(state: &mut MenuState, codes: &[KeyCode]) -> InputOutcome {
 fn release(state: &mut MenuState) {
     key_frame(state, &[]);
 }
+
+#[test]
+fn failed_quit_needs_a_new_decision_and_defaults_to_staying() {
+    let mut state = MenuState::default();
+    state.open(true);
+    state.quit_failed("test failure");
+    assert!(!key_frame(&mut state, &[KeyCode::Enter]).discard_and_quit);
+    assert_eq!(state.screen, Screen::QuitFailed);
+    release(&mut state);
+    assert!(!key_frame(&mut state, &[KeyCode::Enter]).discard_and_quit);
+    assert_eq!(state.screen, Screen::Main);
+
+    state.quit_failed("test failure");
+    release(&mut state);
+    key_frame(&mut state, &[KeyCode::ArrowDown]);
+    assert!(!key_frame(&mut state, &[KeyCode::Enter]).discard_and_quit);
+    assert_eq!(state.pending, Some(Action::Quit));
+
+    state.quit_failed("test failure");
+    release(&mut state);
+    key_frame(&mut state, &[KeyCode::ArrowUp]);
+    assert!(key_frame(&mut state, &[KeyCode::Enter]).discard_and_quit);
+}
+
+#[test]
+fn failed_quit_rejects_held_pointer_and_stale_clicks() {
+    let mut state = MenuState::default();
+    state.quit_failed("test failure");
+    let mut frame = |down, pressed, hit| {
+        state
+            .input(
+                &keys(&[]),
+                down,
+                pressed,
+                false,
+                None,
+                hit,
+                &[(Screen::QuitFailed, Action::DiscardAndQuit)],
+                true,
+                false,
+                LoadAvailability::Unavailable,
+            )
+            .discard_and_quit
+    };
+    assert!(!frame(true, true, true));
+    assert!(!frame(false, false, false));
+    assert!(!frame(true, true, true));
+    assert!(!frame(false, false, true));
+    assert!(!frame(true, false, true));
+    assert!(frame(true, true, true));
+}
+
 fn prompt(origin: Screen, paused: bool) -> MenuState {
     let mut state = MenuState::default();
     if origin != Screen::Closed {

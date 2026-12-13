@@ -30,6 +30,7 @@ enum Screen {
     Garden,
     Map,
     ConfirmLoad,
+    QuitFailed,
     Worlds,
     NewWorld,
     ConfirmDelete,
@@ -50,6 +51,7 @@ pub(super) enum Action {
     Speed,
     Settings,
     Quit,
+    DiscardAndQuit,
     Photos,
     Garden,
     Map,
@@ -123,6 +125,13 @@ const CONFIRM_LOAD: [(Action, &str); 2] = [
     (Action::ConfirmLoad, "Load"),
 ];
 const LOAD_WARNING: &str = "Load replaces this world.\nUnsaved changes are lost.";
+const QUIT_WARNING: &str =
+    "Couldn’t save your world.\nQuitting now will lose changes since your last save.";
+const QUIT_FAILED: [(Action, &str); 3] = [
+    (Action::Back, "Stay in game"),
+    (Action::Quit, "Retry save and quit"),
+    (Action::DiscardAndQuit, "Quit without saving"),
+];
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum LoadPhase {
@@ -153,6 +162,7 @@ impl LoadAvailability {
 #[derive(Debug, Default)]
 struct InputOutcome {
     opening: bool,
+    discard_and_quit: bool,
     resume: Option<bool>,
     load_error: Option<&'static str>,
 }
@@ -235,6 +245,18 @@ impl MenuState {
         self.screen = Screen::Main;
         self.selected = 0;
     }
+    fn quit_failed(&mut self, message: &str) {
+        eprintln!("Save on quit failed: {message}");
+        #[cfg(feature = "gpu-runtime")]
+        {
+            self.quit = None;
+        }
+        self.screen = Screen::QuitFailed;
+        self.selected = 0;
+        self.pending = None;
+        self.release_gate = true;
+        self.pointer_confirm_armed = false;
+    }
     #[cfg(test)]
     pub(super) fn open_for_settings_test(&mut self) {
         self.screen = Screen::Settings;
@@ -253,6 +275,7 @@ impl MenuState {
             Screen::Settings => &[],
             Screen::Worlds | Screen::NewWorld | Screen::ConfirmDelete => &self.sanctuary_rows,
             Screen::ConfirmLoad => &CONFIRM_LOAD,
+            Screen::QuitFailed => &QUIT_FAILED,
             Screen::Closed => &[],
         }
     }
@@ -456,8 +479,10 @@ impl MenuState {
             self.initialized = true;
             outcome.opening |= self.screen != Screen::Closed;
         }
-        if self.load_phase == LoadPhase::Confirming {
-            if !confirm_hit || availability != LoadAvailability::Ready {
+        if self.load_phase == LoadPhase::Confirming || self.screen == Screen::QuitFailed {
+            if !confirm_hit
+                || (self.screen == Screen::ConfirmLoad && availability != LoadAvailability::Ready)
+            {
                 self.pointer_confirm_armed = false;
             } else if !gated && !left_down {
                 self.pointer_confirm_armed = true;
@@ -483,7 +508,7 @@ impl MenuState {
         let mut action = accessible_action.or_else(|| {
             clicks.iter().find_map(|&(screen, action)| {
                 (screen == self.screen
-                    && (action != Action::ConfirmLoad
+                    && (!matches!(action, Action::ConfirmLoad | Action::DiscardAndQuit)
                         || (self.pointer_confirm_armed && left_pressed && confirm_hit)))
                     .then_some(action)
             })
@@ -590,6 +615,9 @@ impl MenuState {
             }
         }
         match action {
+            Some(Action::DiscardAndQuit) => {
+                outcome.discard_and_quit = self.screen == Screen::QuitFailed;
+            }
             Some(Action::Open) => {
                 self.open(paused);
                 outcome.opening = true;
@@ -903,6 +931,7 @@ fn spawn_ui(world: &mut World) {
         (Screen::Garden, GARDEN.as_slice()),
         (Screen::Map, MAP.as_slice()),
         (Screen::ConfirmLoad, CONFIRM_LOAD.as_slice()),
+        (Screen::QuitFailed, QUIT_FAILED.as_slice()),
     ] {
         world
             .spawn((
@@ -932,6 +961,7 @@ fn spawn_ui(world: &mut World) {
                             Screen::Garden => "Map of your planted garden",
                             Screen::Map => "Island map",
                             Screen::ConfirmLoad => LOAD_WARNING,
+                            Screen::QuitFailed => QUIT_WARNING,
                             _ => unreachable!(),
                         },
                     ),
@@ -963,6 +993,16 @@ fn spawn_ui(world: &mut World) {
                     }
                     if screen == Screen::Photos {
                         field_camera::paper(panel, &glyphs.shutter);
+                    }
+                    if screen == Screen::QuitFailed {
+                        panel.spawn((
+                            paper::text(QUIT_WARNING, 16.),
+                            Node {
+                                width: Val::Percent(100.),
+                                ..default()
+                            },
+                            TextLayout::new_with_justify(Justify::Center),
+                        ));
                     }
                     if screen == Screen::ConfirmLoad {
                         panel.spawn((
@@ -1253,13 +1293,14 @@ fn handle_input_with_availability(world: &mut World, availability: LoadAvailabil
         .iter(world)
         .next()
         .and_then(Window::physical_cursor_position);
+    let active_screen = world.resource::<MenuState>().screen;
     let confirm_hit = cursor.is_some_and(|cursor| {
         world
             .query::<(&MenuButton, &ComputedNode, &bevy::ui::UiGlobalTransform)>()
             .iter(world)
             .any(|(button, node, transform)| {
-                button.screen == Screen::ConfirmLoad
-                    && button.action == Action::ConfirmLoad
+                button.screen == active_screen
+                    && matches!(button.action, Action::ConfirmLoad | Action::DiscardAndQuit)
                     && node.contains_point(*transform, cursor)
             })
     });
@@ -1436,7 +1477,12 @@ fn handle_input_with_availability(world: &mut World, availability: LoadAvailabil
         opening,
         resume,
         load_error,
+        discard_and_quit,
     } = outcome;
+    if discard_and_quit {
+        world.write_message(AppExit::Success);
+        return;
+    }
     if let Some(error) = load_error {
         let mut ux = world.resource_mut::<Fvr05ProductionUxStateResource>();
         ux.last_error = Some(error.into());
@@ -1562,17 +1608,19 @@ pub(super) fn begin_quit(
     }
     let Some(runtime) = runtime else {
         ux.last_error = Some("GPU runtime unavailable; quit save was not queued".into());
+        state.quit_failed("GPU runtime unavailable");
         return;
     };
     let tick = runtime.world().tick();
     let destination = PathBuf::from(&ux.settings.runtime_save_path);
-    save(ux, Some(runtime));
-    if ux.last_error.is_none() {
+    if save(ux, Some(runtime)) {
         state.quit = Some(QuitCheckpoint {
             destination,
             tick,
             started: std::time::Instant::now(),
         });
+    } else {
+        state.quit_failed(ux.last_error.as_deref().unwrap_or("Unable to queue save"));
     }
 }
 
@@ -1623,7 +1671,7 @@ fn poll_quit(world: &mut World) {
         }
         Ok(false) => {}
         Err(message) => {
-            world.resource_mut::<MenuState>().quit = None;
+            world.resource_mut::<MenuState>().quit_failed(&message);
             let mut ux = world.resource_mut::<Fvr05ProductionUxStateResource>();
             ux.last_error = Some(message);
             ux.last_action = "Quit save failed; window remains open".into();

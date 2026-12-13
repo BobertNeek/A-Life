@@ -1109,6 +1109,42 @@ fn pace_frame_rate(
     *last_frame = Some(Instant::now());
 }
 
+// Assets::iter_mut emits Modified even for images skipped in the loop.
+// Re-uploading a live render target discards the content its camera wrote.
+fn sampler_updates(
+    images: &Assets<Image>,
+    clamp: u16,
+) -> Vec<(AssetId<Image>, ImageSamplerDescriptor)> {
+    images
+        .iter()
+        .filter_map(|(id, image)| {
+            if image.texture_descriptor.dimension != TextureDimension::D2
+                || image.width() <= 1
+                || image.height() <= 1
+                || image
+                    .texture_descriptor
+                    .usage
+                    .contains(TextureUsages::RENDER_ATTACHMENT)
+            {
+                return None;
+            }
+            let mut sampler = match &image.sampler {
+                ImageSampler::Default => ImageSamplerDescriptor::linear(),
+                ImageSampler::Descriptor(d) => d.clone(),
+            };
+            if sampler.anisotropy_clamp == clamp
+                || sampler.mag_filter != ImageFilterMode::Linear
+                || sampler.min_filter != ImageFilterMode::Linear
+                || sampler.mipmap_filter != ImageFilterMode::Linear
+            {
+                return None;
+            }
+            sampler.anisotropy_clamp = clamp;
+            Some((id, sampler))
+        })
+        .collect()
+}
+
 #[allow(
     clippy::too_many_arguments,
     clippy::type_complexity,
@@ -1274,29 +1310,9 @@ fn apply_graphics_settings(
         AnisotropicLevel::X16 => 16,
     };
     if let Some(ref mut imgs) = images {
-        for (_id, image) in imgs.iter_mut() {
-            if image.texture_descriptor.dimension != TextureDimension::D2
-                || image.width() <= 1
-                || image.height() <= 1
-                || image
-                    .texture_descriptor
-                    .usage
-                    .contains(TextureUsages::RENDER_ATTACHMENT)
-            {
-                continue;
-            }
-            let current_desc = match &image.sampler {
-                ImageSampler::Default => ImageSamplerDescriptor::linear(),
-                ImageSampler::Descriptor(d) => d.clone(),
-            };
-            if current_desc.mag_filter == ImageFilterMode::Linear
-                && current_desc.min_filter == ImageFilterMode::Linear
-                && current_desc.mipmap_filter == ImageFilterMode::Linear
-                && current_desc.anisotropy_clamp != target_clamp
-            {
-                let mut next = current_desc;
-                next.anisotropy_clamp = target_clamp;
-                image.sampler = ImageSampler::Descriptor(next);
+        for (id, sampler) in sampler_updates(imgs, target_clamp) {
+            if let Some(image) = imgs.get_mut(id) {
+                image.sampler = ImageSampler::Descriptor(sampler);
             }
         }
     }
@@ -2035,6 +2051,29 @@ fn sync_interface_and_accessibility_overlays(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn filtering_only_updates_changed_linear_textures_and_leaves_live_views_alone() {
+        use bevy::render::render_resource::TextureFormat;
+        let mut images = Assets::<Image>::default();
+        let mut texture = Image::new_target_texture(8, 8, TextureFormat::Rgba8UnormSrgb, None);
+        texture.sampler = ImageSampler::linear();
+        let _portrait = images.add(texture.clone());
+        texture
+            .texture_descriptor
+            .usage
+            .remove(TextureUsages::RENDER_ATTACHMENT);
+        let material = images.add(texture.clone());
+        texture.sampler = ImageSampler::nearest();
+        let _mask = images.add(texture);
+        let updates = sampler_updates(&images, 8);
+        assert_eq!(updates.len(), 1);
+        for (id, sampler) in updates {
+            assert_eq!(id, material.id());
+            images.get_mut(id).unwrap().sampler = ImageSampler::Descriptor(sampler);
+        }
+        assert!(sampler_updates(&images, 8).is_empty());
+    }
     use std::fs;
 
     fn test_state(dir: &std::path::Path) -> PlayerSettingsState {
