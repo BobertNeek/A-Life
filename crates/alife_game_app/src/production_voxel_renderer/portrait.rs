@@ -20,44 +20,60 @@ pub(super) fn clearance(
     body: Vec3,
     size: f32,
     previous: f32,
-    rocks: impl Iterator<Item = impl Iterator<Item = Vec3>>,
+    rocks: impl Iterator<Item = impl Iterator<Item = Vec3> + Clone>,
 ) -> f32 {
     let reach = Vec2::new(eye.x, eye.z).length();
     let along = Vec3::new(eye.x, 0., eye.z) / reach.max(0.001);
-    let across = along.cross(Vec3::Y);
     let mut turn = 0_f32;
     for rock in rocks {
-        let (mut left, mut right) = (f32::INFINITY, f32::NEG_INFINITY);
-        for point in rock {
-            let p = point - body;
-            let depth = p.dot(along);
-            if depth <= 0. || depth > reach + 0.18 {
-                continue;
+        let edges = |forward: Vec3| {
+            let across = forward.cross(Vec3::Y);
+            let (mut left, mut right) = (f32::INFINITY, f32::NEG_INFINITY);
+            for point in rock.clone() {
+                let p = point - body;
+                let depth = p.dot(forward);
+                if depth <= 0. || depth > reach + 0.18 {
+                    continue;
+                }
+                let t = depth / reach;
+                if p.y < eye.y * t - size * 0.08 || p.y > eye.y * t + size * 1.6 {
+                    continue;
+                }
+                // Protect the shoulders near the subject and the near plane at the lens.
+                let width = size * (0.52 - 0.31 * t);
+                let side = p.dot(across);
+                let d = depth.max(size * 0.36);
+                left = left.min((side - width) / d);
+                right = right.max((side + width) / d);
             }
-            let t = depth / reach;
-            if p.y < eye.y * t - size * 0.08 || p.y > eye.y * t + size * 1.6 {
-                continue;
+            (left < 0. && right > 0.).then(|| (left.atan(), right.atan()))
+        };
+        let Some((a, b)) = edges(along) else { continue };
+        let mut avoid = if (a - previous).abs() < (b - previous).abs() {
+            a
+        } else {
+            b
+        };
+        // A large orbit exposes points previously behind the subject or
+        // below the sightline. Reproject only this rock, staying on the
+        // chosen side. Two refinements account for the changing margin
+        // as the shoulder gets closer to the lens axis.
+        let weight = ((avoid.abs() - 0.35) / 0.4).clamp(0., 1.);
+        if weight > 0. {
+            let mut angle = avoid;
+            for _ in 0..2 {
+                let Some((left, right)) = edges(Quat::from_rotation_y(-angle) * along) else {
+                    break;
+                };
+                angle += if angle < 0. { left } else { right };
             }
-            // Protect the shoulders near the subject and the near plane at the lens.
-            let width = size * (0.52 - 0.31 * t);
-            let side = p.dot(across);
-            let d = depth.max(size * 0.36);
-            left = left.min((side - width) / d);
-            right = right.max((side + width) / d);
+            avoid += weight * (angle - avoid);
         }
-        if left < 0. && right > 0. {
-            let (a, b) = (left.atan(), right.atan());
-            let avoid = if (a - previous).abs() < (b - previous).abs() {
-                a
-            } else {
-                b
-            };
-            if avoid.abs() > turn.abs() {
-                turn = avoid;
-            }
+        if avoid.abs() > turn.abs() {
+            turn = avoid;
         }
     }
-    turn.clamp(-1.18, 1.18)
+    turn.clamp(-2., 2.)
 }
 
 pub(super) fn steer(
@@ -109,6 +125,34 @@ mod tests {
             clearance(eye, Vec3::ZERO, 1., 0., [outside.into_iter()].into_iter()),
             0.
         );
+    }
+
+    #[test]
+    fn portrait_clears_the_second_lobe_of_the_nursery_rock_on_a_wide_orbit() {
+        // Camera-relative samples from the nursery crossing, reflected
+        // to exercise both approach directions. The low edge leaves the
+        // sightline as the raised shoulder moves into it.
+        for sign in [-1., 1.] {
+            let eye = Vec3::new(1.845, 0.626, 0.);
+            let rock = [
+                Vec3::new(0.473, 0.130, -0.819 * sign),
+                Vec3::new(0.174, 0.055, 0.839 * sign),
+                Vec3::new(0.202, 0.323, 0.440 * sign),
+            ];
+            let turn = clearance(
+                eye,
+                Vec3::ZERO,
+                0.58,
+                1.18 * sign,
+                [rock.into_iter()].into_iter(),
+            );
+            let orbit = Quat::from_rotation_y(-turn);
+            let direction = orbit * Vec3::X;
+            let shoulder = rock[2];
+            let margin = 0.58 * (0.52 - 0.31 * shoulder.dot(direction) / eye.x);
+            assert!(turn * sign > 0.);
+            assert!(-sign * shoulder.dot(direction.cross(Vec3::Y)) >= margin - 0.01);
+        }
     }
 
     #[test]
