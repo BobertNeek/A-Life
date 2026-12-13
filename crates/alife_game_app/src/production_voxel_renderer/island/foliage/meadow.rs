@@ -357,6 +357,27 @@ fn meadow_tiers_keep_whole_plants_inside_the_patch_bounds() {
 }
 
 #[test]
+fn meadow_view_culling_encloses_plants_at_full_sway() {
+    let mut patch = Patch::default();
+    for tier in 0..3 {
+        patch.grow(tier);
+    }
+    // Bound the displacement in island_foliage.wgsl independently of
+    // view direction, quarter turn, growth, gust phase and flower colour.
+    let max_growth = 1.09 + 0.33;
+    let max_wind = 0.93 * 0.32 * 0.88 * max_growth * 1_f32.hypot(0.54);
+    for (i, &[x, y, z]) in patch.positions.iter().enumerate() {
+        let [rx, rz] = patch.roots[i];
+        let flower = patch.uv[i][1] < -2.5;
+        let spread = if flower { 1.02 + 0.12 + 0.36 } else { 1. };
+        let horizontal = (x - rx).hypot(z - rz) * spread + 0.018 + max_wind;
+        let centre = 0.32 + 0.026;
+        let vertical = ((y + 0.011) * max_growth - centre).max(centre);
+        assert!(horizontal.hypot(vertical) < 1.10);
+    }
+}
+
+#[test]
 fn contact_map_shades_planted_roots_and_leaves_open_ground() {
     let map = root_map();
     let pixels = map.data.as_ref().unwrap();

@@ -40,6 +40,16 @@ fn vertex(in: Vertex) -> VertexOutput {
     var fill = 0.0;
     if !distant && wind.focus.w > 0.0 {
         fill = canopy_blend(model[3].xz);
+#ifdef VERTEX_COLORS
+#ifdef VERTEX_UVS_A
+        // All the vertices of this paired crown use the same planted root.
+        // Once fully handed off, every fragment would fail the dither test.
+        if fill >= 1.0 {
+            out.position = vec4(0.0,0.0,-1.0,1.0);
+            return out;
+        }
+#endif
+#endif
     }
 #ifdef VERTEX_UVS_B
     if distant {
@@ -85,6 +95,16 @@ fn vertex(in: Vertex) -> VertexOutput {
         let uv = (root - wind.bounds.xy) / wind.bounds.zw;
         let bed = textureSampleLevel(height_field, height_sampler, uv, 0.0);
         let bed_y = dot(bed.rg * 255.0, vec2(256.0, 1.0)) / 128.0 - 128.0;
+        // A seven-metre patch can straddle the view. Reject whole plants
+        // before the pigment, garden and wind calculations. All vertices
+        // share a root, including the stem and pollen. Allow for full sway.
+        let centre = vec4(root.x,bed_y + 0.32,root.y,1.0);
+        let planes = vec4(dot(centre,view.frustum[0]),dot(centre,view.frustum[1]),
+                          dot(centre,view.frustum[2]),dot(centre,view.frustum[3]));
+        if bed.b <= 0.65 || bed.a <= 0.06 || any(planes < vec4(-1.10)) {
+            out.position = vec4(0.0,0.0,-1.0,1.0);
+            return out;
+        }
         soil = textureSampleLevel(pigment, pigment_sampler, uv, 0.0).rgb;
         let growth = smoothstep(-0.009, 0.048, soil.g - soil.r * 0.86);
         // Hearth footprint at PAVILION_XZ plus the authored COALS offset.
