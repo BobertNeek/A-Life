@@ -3,6 +3,7 @@
 //! alpha-masked foliage pass, while the player sees the opening artwork.
 use super::*;
 use bevy::{
+    camera::visibility::NoFrustumCulling,
     core_pipeline::core_3d::Opaque3d,
     render::{
         render_phase::ViewBinnedRenderPhases, render_resource::PipelineCache, Render, RenderApp,
@@ -17,6 +18,10 @@ use std::sync::{
 const STREAMING: u8 = 0;
 const CHECK_DRAWS: u8 = 1;
 const FINISHED: u8 = 2;
+const CHECK_HIGH_SHADOWS: u8 = 3;
+const WARM_OTHER: u8 = 4;
+const WARM_OTHER_HIGH: u8 = 5;
+const CHECK_FINAL: u8 = 6;
 const FADE: f32 = 0.45;
 const TIMEOUT: f32 = 45.;
 
@@ -33,6 +38,13 @@ pub(super) fn install(app: &mut App) {
         return;
     };
     let state = Opening::default();
+    render.add_systems(
+        Render,
+        warm_alternate_projection
+            .in_set(RenderSystems::PrepareAssets)
+            .after(bevy::pbr::check_views_need_specialization)
+            .run_if(resource_exists::<Opening>),
+    );
     render.insert_resource(state.clone()).add_systems(
         Render,
         check_draws
@@ -41,6 +53,43 @@ pub(super) fn install(app: &mut App) {
     );
     app.insert_resource(state)
         .add_systems(Update, reveal.run_if(resource_exists::<Opening>));
+}
+
+// Specialize the visible island materials for the other camera while the
+// opening illustration is opaque. Bevy rebuilds the real key on the very
+// next render frame. The gameplay camera and its picking ray never move.
+fn warm_alternate_projection(
+    state: Res<Opening>,
+    mut keys: ResMut<bevy::pbr::ViewKeyCache>,
+    mut changed: ResMut<bevy::pbr::ViewSpecializationTicks>,
+    tick: bevy::ecs::system::SystemChangeTick,
+) {
+    use bevy::pbr::MeshPipelineKey as Key;
+    let stage = state.0.load(Ordering::Acquire);
+    if !matches!(stage, WARM_OTHER | WARM_OTHER_HIGH) {
+        return;
+    }
+    let mask = Key::VIEW_PROJECTION_ORTHOGRAPHIC | Key::VIEW_PROJECTION_PERSPECTIVE;
+    for (view, key) in keys.iter_mut() {
+        let projection = *key & mask;
+        if projection == Key::VIEW_PROJECTION_ORTHOGRAPHIC
+            || projection == Key::VIEW_PROJECTION_PERSPECTIVE
+        {
+            key.toggle(mask);
+            // High uses bilinear filtering in field view and Gaussian in
+            // isometric view. Both flags participate in pipeline selection.
+            if stage == WARM_OTHER_HIGH {
+                key.remove(Key::SHADOW_FILTER_METHOD_RESERVED_BITS);
+                if projection == Key::VIEW_PROJECTION_PERSPECTIVE {
+                    key.insert(Key::SHADOW_FILTER_METHOD_GAUSSIAN);
+                }
+            }
+            changed.insert(*view, tick.this_run());
+        }
+    }
+    let _ = state
+        .0
+        .compare_exchange(stage, CHECK_FINAL, Ordering::AcqRel, Ordering::Acquire);
 }
 
 #[derive(Default)]
@@ -67,14 +116,26 @@ fn check_draws(
     cache: Res<PipelineCache>,
 ) {
     match state.0.load(Ordering::Acquire) {
-        STREAMING => return,
-        CHECK_DRAWS => {
+        STREAMING | WARM_OTHER | WARM_OTHER_HIGH => return,
+        stage @ (CHECK_DRAWS | CHECK_HIGH_SHADOWS | CHECK_FINAL) => {
             let queued = opaque.values().any(|p| {
                 !p.multidrawable_meshes.is_empty()
                     || !p.batchable_meshes.is_empty()
                     || !p.unbatchable_meshes.is_empty()
             });
             if !quiet.ready(queued, cache.waiting_pipelines().next().is_some()) {
+                return;
+            }
+            if stage != CHECK_FINAL {
+                quiet.0 = 0;
+                let next = if stage == CHECK_HIGH_SHADOWS {
+                    WARM_OTHER_HIGH
+                } else {
+                    WARM_OTHER
+                };
+                let _ = state
+                    .0
+                    .compare_exchange(stage, next, Ordering::AcqRel, Ordering::Acquire);
                 return;
             }
             state.0.store(FINISHED, Ordering::Release);
@@ -95,12 +156,14 @@ fn cover(view: Vec2) -> Rect {
 struct Transition {
     start: Option<f32>,
     fade: Option<f32>,
+    warm_chunks: [Option<Entity>; 3],
 }
 
 #[allow(clippy::too_many_arguments)]
 fn reveal(
     mut commands: Commands,
     state: Res<Opening>,
+    settings: Option<Res<crate::production_voxel_renderer::settings_runtime::PlayerSettingsState>>,
     island: Option<Res<IslandAssets>>,
     water: Option<Res<water_surface::BakedWater>>,
     dressing: Option<Res<sanctuary_render::Dressing>>,
@@ -110,6 +173,7 @@ fn reveal(
     window: Query<&Window, With<bevy::window::PrimaryWindow>>,
     mut picture: Query<(Entity, &mut ImageNode, &mut BackgroundColor), With<Illustration>>,
     mut caption: Query<&mut TextColor, With<Caption>>,
+    chunks: Query<(Entity, &TerrainLod), Without<NoFrustumCulling>>,
     mut transition: Local<Transition>,
 ) {
     let now = time.elapsed_secs();
@@ -164,12 +228,34 @@ fn reveal(
         return;
     }
     let elapsed = now - transition.start.unwrap_or(now);
+    // The overhead view can exclude every distant terrain mesh. Those
+    // meshes have a different vertex layout, so merely warming the nearby
+    // terrain leaves holes in the mountains on the first field view.
+    if !skip && island.as_ref().is_some_and(|i| i.spawned) && transition.fade.is_none() {
+        for (entity, lod) in &chunks {
+            let sample = &mut transition.warm_chunks[lod.current];
+            if sample.is_none() {
+                commands.entity(entity).insert(NoFrustumCulling);
+                *sample = Some(entity);
+            }
+        }
+    }
     if state.0.load(Ordering::Acquire) == STREAMING
         && island.is_some_and(|i| i.spawned)
         && water.is_some()
         && dressing.is_none_or(|d| d.initial_scenes_attached())
     {
-        state.0.store(CHECK_DRAWS, Ordering::Release);
+        let high = settings.is_some_and(|s| {
+            s.applied.graphics.shadow_quality == crate::player_settings::ShadowQuality::High
+        });
+        state.0.store(
+            if high {
+                CHECK_HIGH_SHADOWS
+            } else {
+                CHECK_DRAWS
+            },
+            Ordering::Release,
+        );
     }
     let ready = state.0.load(Ordering::Acquire) == FINISHED;
     let alpha = if skip {
@@ -181,6 +267,11 @@ fn reveal(
         1.
     };
     if alpha <= 0. {
+        for entity in transition.warm_chunks.into_iter().flatten() {
+            if let Ok(mut chunk) = commands.get_entity(entity) {
+                chunk.remove::<NoFrustumCulling>();
+            }
+        }
         if let Ok((entity, ..)) = picture.single() {
             commands.entity(entity).despawn();
         }
