@@ -3,8 +3,11 @@
 from math import pi, sin, tau
 
 import numpy as np
+from build_crown_exposure import thin_oak
 from build_mother_vault import mother_vault
-from build_sanctuary_pack import SPECIES, UP, direction, unit
+from build_sanctuary_pack import SPECIES, UP, direction, tile, unit
+
+SPRAYS_PER_TWIG = 24
 
 
 def roots(m, origin, r, bark, count=7, reach=1.0):
@@ -33,7 +36,7 @@ def roots(m, origin, r, bark, count=7, reach=1.0):
 def spray_mass(m, center, r, species, stretch=(1.0, 1.0, 0.72), density=1):
     """Layer twigs through a branch-tip volume, with smaller leaves on its rim."""
     m.role = "Canopy"
-    count = round(24 * density)
+    count = round(SPRAYS_PER_TWIG * density)
     for j in range(count):
         az = m.rng.uniform(0, tau)
         ray = direction(az)
@@ -562,6 +565,8 @@ def tree(m, name):
     if name == "ancient_mother_tree":
         mother_vault(m)
         mother_crown(m)
+        if m.detail == 0:
+            thin_oak(m, tile("hearth_oak")[0], SPRAYS_PER_TWIG)
     elif name == "river_willow":
         willow(m)
     elif name == "highland_pine":

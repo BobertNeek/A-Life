@@ -335,7 +335,7 @@ pub(in crate::production_voxel_renderer) fn sync(world: &mut World) {
         ), With<Fvr03ProductionVoxelCamera>>()
         .iter_mut(world)
     {
-        focus = follow_focus.unwrap_or_else(|| focus_on_surface(pose, &surface));
+        focus = follow_focus.unwrap_or_else(|| island_detail_focus(pose, projection, &surface));
         let height = view_height(projection);
         near_enough_for_shadows = height < 240.;
         camera_rotation = pose.rotation;

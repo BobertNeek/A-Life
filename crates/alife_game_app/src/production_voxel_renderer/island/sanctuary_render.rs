@@ -465,18 +465,18 @@ pub(in crate::production_voxel_renderer) fn update(world: &mut World) {
     {
         visibility.set_if_neq(puddles);
     }
-    let Some(camera) = world
-        .query_filtered::<&Transform, With<Fvr03ProductionVoxelCamera>>()
+    let Some((camera, projection)) = world
+        .query_filtered::<(&Transform, &Projection), With<Fvr03ProductionVoxelCamera>>()
         .iter(world)
         .next()
-        .copied()
     else {
         return;
     };
     let focus = world
         .get_resource::<IslandAssets>()
-        .map(|terrain| terrain.detail_focus(&camera))
+        .map(|terrain| terrain.detail_focus(camera, projection))
         .unwrap_or(camera.translation);
+    let camera = *camera;
     update_dressing(world, focus, camera.translation);
     for (pose, mut scene, mut lod) in world
         .query::<(&Transform, &mut SceneRoot, &mut SanctuaryLod)>()

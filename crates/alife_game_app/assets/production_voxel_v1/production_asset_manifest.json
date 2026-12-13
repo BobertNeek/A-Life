@@ -1676,7 +1676,7 @@
     {
       "asset_id": "approved-sanctuary-ancient-mother-tree",
       "author": "A-Life sanctuary art",
-      "digest": "fnv1a64:d3b3767af43fa4bb",
+      "digest": "fnv1a64:73acd2aefad2a2c3",
       "external": false,
       "final_art": false,
       "generated": true,
@@ -1691,7 +1691,7 @@
       "local_path": "crates/alife_game_app/assets/landscape/island-v2/sanctuary/ancient_mother_tree.glb",
       "placeholder": false,
       "replacement_policy": "regenerate-from-authored-sanctuary-source",
-      "size_bytes": 6576780,
+      "size_bytes": 6411312,
       "source": "generated:sanctuary-mesh-and-imagegen-textures",
       "usage_category": "environment-dressing"
     },

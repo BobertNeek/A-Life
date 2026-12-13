@@ -58,9 +58,14 @@ impl IslandAssets {
     // At eye height the centre ray can graze a ridge, then hit the far bank
     // a frame later. Keep detail at the displayed creature during follow.
     // Picking, navigation and the map still use the real terrain intersection.
-    fn detail_focus(&self, camera: &Transform) -> Vec3 {
-        self.follow_focus
-            .unwrap_or_else(|| focus_on_surface(camera, &self.surface))
+    fn detail_focus(&self, camera: &Transform, projection: &Projection) -> Vec3 {
+        self.follow_focus.unwrap_or_else(|| {
+            if self.v2 {
+                island_detail_focus(camera, projection, &self.surface)
+            } else {
+                focus_on_surface(camera, &self.surface)
+            }
+        })
     }
 
     pub(super) fn uses_field_shadows(&self, projection: &Projection) -> bool {
@@ -572,6 +577,30 @@ pub(super) fn focus_on_surface(camera: &Transform, surface: &alife_world::Terrai
         .unwrap_or_else(|| camera.translation + d * (-camera.translation.y / d.y.min(-0.01)))
 }
 
+// A level or upward ray can miss the island or cross a distant ridge.
+// Keep foreground detail around the viewer in either case. Let the footprint
+// grow with altitude for aerial views. Orthographic cameras have an artificial
+// setback and must keep their original intersection.
+fn island_detail_focus(
+    camera: &Transform,
+    projection: &Projection,
+    surface: &alife_world::TerrainSurface,
+) -> Vec3 {
+    let hit = focus_on_surface(camera, surface);
+    if !matches!(projection, Projection::Perspective(_)) {
+        return hit;
+    }
+    let eye = camera.translation;
+    let floor = surface.height(eye.x, eye.z).unwrap_or(0.);
+    let reach = (2. * (eye.y - floor)).max(18.);
+    let delta = hit.xz() - eye.xz();
+    if delta.length_squared() <= reach * reach && camera.forward().y < 0. {
+        return hit;
+    }
+    let at = eye.xz() + camera.forward().xz().normalize_or_zero() * reach;
+    Vec3::new(at.x, surface.height(at.x, at.y).unwrap_or(floor), at.y)
+}
+
 /// Orthographic eye placement backs far away to keep terrain below its near
 /// plane. The viewing footprint, rather than that synthetic origin, controls LOD.
 pub(super) fn viewing_eye(
@@ -796,7 +825,7 @@ pub(super) fn update(
         return;
     }
     assets.next_update = time.elapsed_secs_f64() + 0.2;
-    let focus = assets.detail_focus(camera);
+    let focus = assets.detail_focus(camera, projection);
     let height = view_height(projection);
     for (mut light, mut cascades, sun) in &mut suns {
         let shadows_enabled = sun.enabled && height < 240.0;

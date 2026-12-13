@@ -94,6 +94,46 @@ fn advance(app: &mut App, millis: u64) {
 }
 
 #[test]
+fn free_field_view_keeps_near_trees_and_shadows_when_looking_past_the_horizon() {
+    let (mut app, camera) = fixture();
+    app.world_mut().resource_mut::<IslandAssets>().v2 = true;
+    let tree = spawn_prop(&mut app, Vec3::new(0.5, 0., 0.5), true, 158.);
+    let sun = spawn_sun(&mut app, true, 3);
+    for pitch in [-0.001, 0., 0.4] {
+        let pose = Transform::from_xyz(0.5, 3., 9.).looking_to(Vec3::new(0., pitch, -1.), Vec3::Y);
+        app.world_mut()
+            .entity_mut(camera)
+            .insert((pose, Projection::Perspective(default())));
+        advance(&mut app, 201);
+        let world = app.world();
+        assert_eq!(world.get::<Visibility>(tree), Some(&Visibility::Inherited));
+        assert_eq!(world.get::<PropRange>(tree).unwrap().current, 0);
+        let shadows = world.get::<bevy::light::CascadeShadowConfig>(sun).unwrap();
+        assert_eq!(shadows.bounds, [14., 40., 104.]);
+    }
+}
+
+#[test]
+fn detail_focus_preserves_near_hits_and_distant_orthographic_origins() {
+    let terrain = flat_surface();
+    let target = Vec3::new(0.5, 0., 0.5);
+    for (eye, projection) in [
+        (Vec3::new(0.5, 2., 6.), Projection::Perspective(default())),
+        (
+            Vec3::new(0.5, 125., 186.),
+            Projection::Perspective(default()),
+        ),
+        (
+            Vec3::new(0.5, 90., 450.),
+            Projection::Orthographic(OrthographicProjection::default_3d()),
+        ),
+    ] {
+        let camera = Transform::from_translation(eye).looking_at(target, Vec3::Y);
+        assert!(island_detail_focus(&camera, &projection, &terrain).distance(target) < 0.01);
+    }
+}
+
+#[test]
 fn grazing_follow_keeps_nearby_props_and_releases_focus_when_target_is_lost() {
     let (mut app, camera) = fixture();
     let pose = Transform::from_xyz(0.5, 1., 2.5).looking_to(Vec3::new(0., -0.02, -1.), Vec3::Y);
@@ -120,7 +160,8 @@ fn grazing_follow_keeps_nearby_props_and_releases_focus_when_target_is_lost() {
     app.update();
     let island = app.world().resource::<IslandAssets>();
     assert!(focus_on_surface(&pose, &island.surface).distance(body) > 40.);
-    assert_eq!(island.detail_focus(&pose), body);
+    let perspective = Projection::Perspective(default());
+    assert_eq!(island.detail_focus(&pose, &perspective), body);
     assert_eq!(
         app.world().get::<Visibility>(prop),
         Some(&Visibility::Inherited)
@@ -134,7 +175,9 @@ fn grazing_follow_keeps_nearby_props_and_releases_focus_when_target_is_lost() {
         .translation = moved;
     advance(&mut app, 16);
     assert_eq!(
-        app.world().resource::<IslandAssets>().detail_focus(&pose),
+        app.world()
+            .resource::<IslandAssets>()
+            .detail_focus(&pose, &perspective),
         moved
     );
     app.world_mut()
