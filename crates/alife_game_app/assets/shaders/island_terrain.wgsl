@@ -5,7 +5,7 @@
     pbr_functions::{apply_pbr_lighting, main_pass_post_lighting_processing},
 }
 
-#import alife::island_sky_light::sky_noise
+#import alife::island_sky_light::{sky_noise, sky_hash}
 
 @group(#{MATERIAL_BIND_GROUP}) @binding(100) var pigment: texture_2d<f32>;
 @group(#{MATERIAL_BIND_GROUP}) @binding(101) var pigment_sampler: sampler;
@@ -79,15 +79,37 @@ struct Contact {
     orm: vec3<f32>,
 }
 
-// Each atlas slot has an authored border. Mirror within the inset interior and
-// supply unwrapped gradients so that folds cannot select a different mip.
+// Pass unwrapped gradients so a cell boundary cannot select a different mip.
 fn atlas_contact(slot: vec2<f32>, p: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, with_orm: bool) -> Contact {
+#ifdef VERTEX_UVS_B
     let fold = fract(p * 0.5) * 2.0 - 1.0;
     let sign = select(vec2(1.0), vec2(-1.0), fold > vec2(0.0));
     let scale = 0.216;
     let uv = slot * 0.25 + 0.017 + (1.0 - abs(fold)) * scale;
     let gx = dx * sign * scale;
     let gy = dy * sign * scale;
+    let orient = sign * smoothstep(vec2(0.0), vec2(0.08), 1.0 - abs(fold))
+        * smoothstep(vec2(0.0), vec2(0.08), abs(fold));
+#else
+    // On exposed stone a reflected fracture looks like a paired ink blot.
+    // The tile carrier in build_island_pbr_terrain.atlas repeats from texel
+    // centre 4 to 251. Wrap there, preserving the direction of the relief.
+    let scale = 247.0 / 1024.0;
+    var tile = slot;
+    var orient = vec2(1.0);
+    if slot.y == 2.0 || slot.x == 3.0 {
+        // Slots 6–8 share the same border, including under a half turn.
+        // Step between cuts on both axes to avoid adjacent duplicate veins.
+        let cell = floor(p);
+        let pick = fract((cell.x-cell.y+slot.x-slot.y+0.5) / 3.0);
+        tile = select(vec2(2.0,1.0),vec2(3.0,1.0),pick > 0.333);
+        tile = select(tile,vec2(0.0,2.0),pick > 0.666);
+        orient = select(vec2(1.0),vec2(-1.0),sky_hash(cell + slot) > 0.5);
+    }
+    let uv = tile * 0.25 + 0.125 + (fract(p) - 0.5) * orient * scale;
+    let gx = dx * orient * scale;
+    let gy = dy * orient * scale;
+#endif
     let bump = textureSampleGrad(contact_normal, contact_normal_sampler, uv, gx, gy);
     // Distant banks need only the normal and its packed luminance. Even the
     // grass/gravel crossfade uses at most two atlas reads for the bank.
@@ -97,9 +119,7 @@ fn atlas_contact(slot: vec2<f32>, p: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, wi
     }
     // Alpha holds the baked linear luminance. The neutral dye is sRGB 199.
     let contrast = clamp(bump.a / 0.571, 0.49, 1.69);
-    let normal_fade = smoothstep(vec2(0.0), vec2(0.08), 1.0 - abs(fold))
-        * smoothstep(vec2(0.0), vec2(0.08), abs(fold));
-    return Contact(contrast, (bump.xy * 2.0 - 1.0) * sign * normal_fade, orm);
+    return Contact(contrast, (bump.xy * 2.0 - 1.0) * orient, orm);
 }
 
 fn contact_tap(slot: vec2<f32>, p: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> Contact {
@@ -474,15 +494,14 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
     let matrix = mix(vec3(0.055,0.065,0.086),vec3(0.145,0.124,0.102),
         smoothstep(0.16,0.83,weather*0.77 + warp*0.23));
     let tint = in.color.rgb * matrix;
-    let fine_weight = 1.0;
 #else
     let spray = in.color.a;
     let seam_scale = 0.214;
     let chip_scale = 1.36;
     let tint = in.color.rgb;
-    let fine_weight = spray;
 #endif
-    let cut = p * seam_scale + vec3(0.07*weather,0.031*warp,0.053*weather);
+    // Let bedding drift across adjacent columns without shearing the grain.
+    let cut = p * seam_scale + vec3(0.135*weather,0.042*warp,0.108*weather);
     let dx = dpdx(cut);
     let dy = dpdy(cut);
     let pos_dx = dpdx(pos);
@@ -499,37 +518,28 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
         let wall = wall_contact(cut,dx,dy,n,east,south,true);
         stone = blend_contact(wall,stone,top);
     }
-    // Project the fine chips along an oblique cleavage plane. Suppress
-    // their contribution at grazing incidence and beyond their mip range.
-    let chip_u = vec3(0.7586,0.5674,-0.5813);
-    let chip_v = vec3(-0.368,0.9654,0.4934);
-    let chips = vec2(dot(pos,chip_u),dot(pos,chip_v));
-    let chip_dx = dpdx(chips);
-    let chip_dy = dpdy(chips);
+    // Turn the finer cleavage across the main beds. The second projection
+    // covers the soft tile borders of the first, including on dry pillars.
     let visible = 1.0 - smoothstep(0.012,0.076,pixel);
-    let incidence = abs(dot(n,normalize(cross(chip_u,chip_v))));
     var grit = 0.0;
     var pits = vec2(0.0);
-    if visible > 0.0 && fine_weight > 0.0 {
-        // Project the fine layer onto walls and crown independently so highlights
-        // can't stretch across a face parallel to the cleavage plane.
-        let q = pos * chip_scale;
-        let qx = pos_dx * chip_scale;
-        let qy = pos_dy * chip_scale;
+    if visible > 0.0 {
+        let q = wall_frame(pos) * chip_scale + vec3(0.37,0.13,0.72);
+        let qx = wall_frame(pos_dx) * chip_scale;
+        let qy = wall_frame(pos_dy) * chip_scale;
+        let e = wall_frame(east);
+        let s = wall_frame(south);
         var flake: Contact;
         if top < 1.0 {
-            flake = wall_contact(q,qx,qy,n,east,south,false);
+            flake = wall_contact(q,qx,qy,wall_frame(n),e,s,false);
         }
         if top > 0.0 {
             var crust = atlas_contact(vec2(3.0,1.0),q.xz,qx.xz,qy.xz,false);
-            crust.slope = vec2(dot(crust.slope,east.xz),dot(crust.slope,south.xz));
+            crust.slope = vec2(dot(crust.slope,e.xz),dot(crust.slope,s.xz));
             flake = blend_contact(flake,crust,top);
         }
         grit = visible * (flake.contrast-1.0);
-        pits = flake.slope * visible * fine_weight;
-    } else if visible > 0.0 && incidence > 0.12 {
-        let chip = atlas_contact(vec2(0.0,3.0),chips,chip_dx,chip_dy,false);
-        grit = visible * smoothstep(0.12,0.46,incidence) * (chip.contrast-1.0);
+        pits = flake.slope * visible;
     }
     let stain = smoothstep(0.21,0.82,weather + 0.29*(warp-0.5));
     let joint = 1.0 - smoothstep(0.52,0.91,stone.contrast+0.061*warp);
@@ -579,7 +589,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
     surface.material.perceptual_roughness = mix(0.84,mix(0.29,slick,splash),wet*(1.0-0.84*mat));
     surface.diffuse_occlusion *= mix(1.0,stone.orm.r*(1.0-0.45*joint),terrain_tuning.x);
     let gain = (0.94+0.66*visible) * (1.0-smoothstep(0.12,0.57,pixel));
-    let grain = stone.slope + pits*(0.34 + 0.39*splash);
+    let grain = stone.slope*(1.0-0.28*visible) + pits*(0.53 + 0.20*splash);
     surface.N = normalize(n + gain*(grain.x*east + grain.y*south));
 #endif
 #endif
