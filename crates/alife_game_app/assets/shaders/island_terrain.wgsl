@@ -185,6 +185,45 @@ fn cliff_normal(uv: vec2<f32>, cells: vec2<f32>, normal: vec3<f32>) -> vec3<f32>
     return normalize(mix(normal,plane,same_side * steep));
 }
 
+#ifdef VERTEX_UVS_B
+struct Paving {
+    color: vec3<f32>,
+    slope: vec2<f32>,
+    mortar: f32,
+    chip: f32,
+}
+
+// The walkable pavilion has an open base. Lay split stone directly on
+// that surface so it follows the bed under the benches at every terrain LOD.
+fn pavilion_stone(local: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, pixel: f32) -> Paving {
+    // Continuous mineral detail chips the edges without changing which
+    // course a pixel belongs to. Keep derivatives independent of the joints.
+    let cut = TURN * local * 0.76;
+    let grain = atlas_contact(vec2(2.0,2.0),cut,TURN*dx*0.76,TURN*dy*0.76,false);
+    let wear = grain.contrast - 1.0;
+    let row = floor(local.y / 0.52);
+    let run = sky_hash(vec2(row, 6.3));
+    let span = vec2(0.66 + 0.49*run,0.52);
+    let course = local / span + vec2(sky_hash(vec2(8.4,row)),0.0);
+    let block = floor(course);
+    let offset = (fract(course) - 0.5) * span;
+    let edge = 0.5*span - abs(offset);
+    // A small uneven chamfer catches firelight on both sides of a joint.
+    let bevel = 0.024 + 0.017*run;
+    let distance_to_joint = min(edge.x,edge.y) + 0.019*wear;
+    let resolved = 1.0 - smoothstep(0.022,0.14,pixel);
+    let gap = resolved * (1.0 - smoothstep(0.003,0.013+0.44*pixel,distance_to_joint));
+    let lip = (1.0 - smoothstep(vec2(0.001),vec2(bevel+pixel),edge + 0.016*wear))
+        * sign(offset) * resolved;
+    let slope = lip * 0.63 + transpose(TURN)*grain.slope * 0.87;
+    let hue = sky_hash(block + vec2(37.4,14.8));
+    let ash = 1.0 - smoothstep(0.56,1.87,length(local+vec2(0.0,2.13))+wear*0.28);
+    let contrast = clamp(1.0+1.32*wear,0.54,1.48) * (1.0-0.71*gap) * (1.0-0.44*ash);
+    let stone = mix(vec3(0.23,0.171,0.119),vec3(0.47,0.348,0.207),hue);
+    return Paving(stone * contrast,slope,gap,wear);
+}
+#endif
+
 @fragment
 fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOutput {
     var surface = pbr_input_from_standard_material(in, front);
@@ -475,6 +514,29 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
     surface.material.base_color = vec4(color,1.0);
     surface.diffuse_occlusion *= (1.0 - 0.37 * understory) * (1.0 - 0.68 * frame * ao);
     surface.diffuse_occlusion *= mix(1.0, mix(0.86, 1.0, clamp(n.y, 0.0, 1.0)), ao * 0.65);
+    // PAVILION_XZ and the post footprint also drive the grass clearing.
+    let yard = world_pos.xz - vec2(95.0,185.0);
+    let outside = abs(yard) - vec2(3.8,3.1);
+    let verge = max(outside.x,outside.y);
+    if verge < 0.30 {
+        let flag = pavilion_stone(yard,world_dx.xz,world_dy.xz,footprint);
+        let floor_weight = 1.0 - smoothstep(-0.14,0.22,verge+0.12*flag.chip);
+        let floor_normal = normalize(n + east*flag.slope.x + south*flag.slope.y);
+        surface.N = normalize(mix(surface.N,floor_normal,floor_weight));
+        surface.material.base_color = vec4(mix(color,flag.color,floor_weight),1.0);
+        surface.material.perceptual_roughness = mix(surface.material.perceptual_roughness,
+            0.71+0.18*flag.mortar,floor_weight);
+        // Contact under the fixed timber trestles and granite shoes of
+        // hearth_pavilion.glb. Keep moveable nests out of this mask.
+        let post = length(abs(yard) - vec2(3.45,2.84));
+        let bench = vec2(abs(yard.x)-3.12,yard.y+0.39);
+        let foot = length(abs(bench)-vec2(0.205,0.97));
+        let seat = length(max(abs(bench)-vec2(0.22,1.08),vec2(0.0)));
+        let contact = max(0.79 * (1.0-smoothstep(0.28,0.79,post)),
+            0.49 * (1.0-smoothstep(0.04,0.24,foot)) + 0.32 * (1.0-smoothstep(0.0,0.65,seat)));
+        let light = (1.0-contact*ao) * (1.0-0.49*flag.mortar*ao);
+        surface.diffuse_occlusion = mix(surface.diffuse_occlusion,vec3(light),floor_weight);
+    }
 #else
 #ifdef VERTEX_COLORS
     // Loose glTF stones carry baked cavity shade and a cylindrical UV.

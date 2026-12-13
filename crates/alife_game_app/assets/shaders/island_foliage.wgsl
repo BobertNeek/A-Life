@@ -31,6 +31,11 @@ fn canopy_blend(base: vec2<f32>) -> f32 {
     return smoothstep(wind.focus.w - 28.0, wind.focus.w - 8.0, range);
 }
 
+fn pavilion_verge(p: vec2<f32>) -> f32 {
+    let yard = abs(p - vec2(95.0,185.0)) - vec2(3.8,3.1);
+    return max(yard.x,yard.y);
+}
+
 @vertex
 fn vertex(in: Vertex) -> VertexOutput {
     var out: VertexOutput;
@@ -101,16 +106,18 @@ fn vertex(in: Vertex) -> VertexOutput {
         let centre = vec4(root.x,bed_y + 0.32,root.y,1.0);
         let planes = vec4(dot(centre,view.frustum[0]),dot(centre,view.frustum[1]),
                           dot(centre,view.frustum[2]),dot(centre,view.frustum[3]));
-        if bed.b <= 0.65 || bed.a <= 0.06 || any(planes < vec4(-1.10)) {
+        // The shelter floor reaches just past the four post bases. Cull by
+        // root so a flower cannot leave petals behind on the flagstones.
+        let verge = pavilion_verge(root);
+        if bed.b <= 0.65 || bed.a <= 0.06 || any(planes < vec4(-1.10)) || verge <= 0.0 {
             out.position = vec4(0.0,0.0,-1.0,1.0);
             return out;
         }
         soil = textureSampleLevel(pigment, pigment_sampler, uv, 0.0).rgb;
         let growth = smoothstep(-0.009, 0.048, soil.g - soil.r * 0.86);
-        // Hearth footprint at PAVILION_XZ plus the authored COALS offset.
-        // Suppress the entire tuft, including its petals, under the firepit.
+        // Retain the wider clearing around the back of the firebox.
         let hearth = root - vec2(95.0,182.87);
-        openness = bed.a * smoothstep(1.32,2.15,dot(hearth,hearth));
+        openness = bed.a * smoothstep(0.0,0.58,verge) * smoothstep(1.32,2.15,dot(hearth,hearth));
         if wind.garden.z > 0.0 {
             let cover_uv = (root - wind.garden.xy) * wind.garden.z;
             let cover = textureSampleLevel(garden_cover, garden_sampler, cover_uv, 0.0).r;
@@ -260,6 +267,11 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     }
 #endif
     var surface = pbr_input_from_standard_material(painted, is_front || wind.settings.x > 0.5 || distant);
+    // Authored cover comes in a single mesh without plant roots. Clip it
+    // at the paving after wind displacement. Keep leaves and trees intact.
+    if wind.settings.x == 1.0 && pavilion_verge(in.world_position.xz) < 0.16 {
+        discard;
+    }
     var transmission = wind.settings.z;
 #ifdef VERTEX_UVS_A
 #ifdef VERTEX_COLORS
