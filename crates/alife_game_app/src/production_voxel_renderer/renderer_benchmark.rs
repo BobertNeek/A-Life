@@ -275,6 +275,10 @@ fn sample(
             .profile
             .publication_ns
             .saturating_sub(recording.baseline.publication_ns));
+        evidence["presentation_preparation_ns"] = serde_json::json!(recording
+            .profile
+            .preparation_ns
+            .saturating_sub(recording.baseline.preparation_ns));
         evidence["worker_committed_ticks"] = serde_json::json!(recording
             .profile
             .worker_ticks

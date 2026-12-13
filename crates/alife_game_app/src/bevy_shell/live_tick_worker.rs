@@ -11,7 +11,7 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 #[derive(ScheduleLabel, Debug, PartialEq, Eq, Hash, Clone)]
 struct DesktopUpdate;
 
-pub(super) type TickOutcome = Result<crate::GpuLiveTickOutcome, GameAppShellError>;
+pub(super) type TickOutcome = Result<PreparedTick, GameAppShellError>;
 
 pub(super) struct TickAttempt {
     pub(super) step: bool,
@@ -39,7 +39,7 @@ enum WorkerMessage {
 
 struct CompletedJob {
     job: WorkerJob,
-    outcome: Result<Option<crate::GpuLiveTickOutcome>, GameAppShellError>,
+    outcome: Result<Option<PreparedTick>, GameAppShellError>,
     tick_elapsed: Duration,
 }
 
@@ -74,7 +74,11 @@ pub(super) fn install(app: &mut App) {
                 let tick_started = Instant::now();
                 let outcome =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match job.work {
-                        PendingWork::Tick(_) => job.runtime.runtime.tick_outcome().map(Some),
+                        PendingWork::Tick(_) => {
+                            let runtime = &mut job.runtime.runtime;
+                            let outcome = runtime.tick_outcome()?;
+                            Ok(Some(PreparedTick::new(outcome, runtime)))
+                        }
                         PendingWork::Persistence => job
                             .runtime
                             .runtime

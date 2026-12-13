@@ -277,6 +277,30 @@ impl LiveBrainPresentationFrameResource {
         world: &HeadlessWorld,
         require_cognitive_snapshots: bool,
     ) -> Result<(), LiveBrainPresentationFrameError> {
+        let next = Self::prepare_tick(
+            tick_summaries,
+            cognitive_snapshots,
+            world,
+            require_cognitive_snapshots,
+        )?;
+        self.publish_prepared(next);
+        Ok(())
+    }
+
+    fn publish_prepared(&mut self, next: Option<LiveBrainPresentationFrame>) {
+        if let Some(next) = next {
+            self.previous = std::mem::replace(&mut self.current, next);
+        }
+    }
+
+    // Build a self-contained frame while the tick worker still owns the
+    // world. None retains both interpolation endpoints for a partial tick.
+    fn prepare_tick(
+        tick_summaries: Vec<LiveBrainTickSummary>,
+        cognitive_snapshots: Vec<LiveCognitivePresentationSnapshot>,
+        world: &HeadlessWorld,
+        require_cognitive_snapshots: bool,
+    ) -> Result<Option<LiveBrainPresentationFrame>, LiveBrainPresentationFrameError> {
         let authoritative_world_tick = world.tick();
         if (tick_summaries.is_empty()
             && world
@@ -292,7 +316,7 @@ impl LiveBrainPresentationFrameResource {
             // Render-only frames with live creatures retain the last frame whose summaries were
             // produced by the same authoritative world tick. Never rotate a
             // moved snapshot with an empty or stale summary batch.
-            return Ok(());
+            return Ok(None);
         }
         let snapshot = world.presentation_snapshot();
         let expected_organism_ids = snapshot
@@ -324,7 +348,7 @@ impl LiveBrainPresentationFrameResource {
             // A partial production tick advances the world but does not prove
             // that absent organisms ticked. Keep the last complete causal
             // frame until the next all-resident batch arrives.
-            return Ok(());
+            return Ok(None);
         }
         let mut next = LiveBrainPresentationFrame::try_new(
             tick_summaries,
@@ -362,8 +386,7 @@ impl LiveBrainPresentationFrameResource {
         }
         next.install_organism_snapshot(snapshot);
         next.cognitive_by_organism_id = cognitive_by_organism_id;
-        self.previous = std::mem::replace(&mut self.current, next);
-        Ok(())
+        Ok(Some(next))
     }
 
     pub fn try_publish(
@@ -393,10 +416,43 @@ pub(crate) struct ProductionGpuBrainRuntimeResource {
 }
 
 #[cfg(feature = "gpu-runtime")]
+enum PreparedTick {
+    Progressed {
+        next: Result<Option<LiveBrainPresentationFrame>, LiveBrainPresentationFrameError>,
+        preparation: Duration,
+    },
+    NoProgress(crate::GpuLiveNoProgressReason),
+}
+
+#[cfg(feature = "gpu-runtime")]
+impl PreparedTick {
+    fn new(outcome: crate::GpuLiveTickOutcome, runtime: &crate::GpuLiveBrainRuntime) -> Self {
+        match outcome {
+            crate::GpuLiveTickOutcome::NoProgress(reason) => Self::NoProgress(reason),
+            crate::GpuLiveTickOutcome::Progressed(summaries) => {
+                let start = Instant::now();
+                let cognitive = runtime.live_cognitive_presentation_snapshots(&summaries);
+                let next = LiveBrainPresentationFrameResource::prepare_tick(
+                    summaries,
+                    cognitive,
+                    runtime.world(),
+                    true,
+                );
+                Self::Progressed {
+                    next,
+                    preparation: start.elapsed(),
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "gpu-runtime")]
 #[derive(Resource, Default, Clone, Copy)]
 pub(crate) struct ProductionTickProfile {
     pub(crate) runtime: crate::gpu_live_runtime::GpuLivePerformanceMetrics,
     pub(crate) publication_ns: u64,
+    pub(crate) preparation_ns: u64,
     pub(crate) worker_ticks: u64,
     pub(crate) gpu_samples: u64,
     pub(crate) gpu_inference_ns: u64,
@@ -859,7 +915,7 @@ fn tick_production_gpu_brain(
         let tick_elapsed = tick_started.elapsed();
         profile.runtime = runtime.runtime.performance_metrics();
         if !finish_gpu_tick(
-            outcome,
+            outcome.map(|tick| PreparedTick::new(tick, &runtime.runtime)),
             tick_elapsed,
             live_tick_worker::TickAttempt {
                 step: consume_step,
@@ -905,9 +961,9 @@ fn finish_gpu_tick(
     map: &mut BevyEntityMap,
     profile: &mut ProductionTickProfile,
 ) -> bool {
-    let tick_summaries = match result {
-        Ok(crate::GpuLiveTickOutcome::Progressed(tick_summaries)) => tick_summaries,
-        Ok(crate::GpuLiveTickOutcome::NoProgress(
+    let (next, preparation) = match result {
+        Ok(PreparedTick::Progressed { next, preparation }) => (next, preparation),
+        Ok(PreparedTick::NoProgress(
             crate::GpuLiveNoProgressReason::CheckpointPublicationPending,
         )) => {
             schedule.checkpoint_publication_waits =
@@ -930,9 +986,7 @@ fn finish_gpu_tick(
             }
             return false;
         }
-        Ok(crate::GpuLiveTickOutcome::NoProgress(
-            crate::GpuLiveNoProgressReason::CheckpointFailed,
-        )) => {
+        Ok(PreparedTick::NoProgress(crate::GpuLiveNoProgressReason::CheckpointFailed)) => {
             schedule.checkpoint_failed_waits = schedule.checkpoint_failed_waits.saturating_add(1);
             schedule.failed = true;
             mark_production_gpu_authority_unavailable(
@@ -971,7 +1025,6 @@ fn finish_gpu_tick(
         }
     }
     let publication_started = Instant::now();
-    let cognitive_snapshots = runtime.live_cognitive_presentation_snapshots(&tick_summaries);
     if let Err(error) = schedule.scheduler.record_executed_ticks(1) {
         schedule.failed = true;
         mark_production_gpu_authority_unavailable(
@@ -984,14 +1037,9 @@ fn finish_gpu_tick(
         1.0 / (crate::CA13_FIXED_SIM_TICK_HZ as f32 * frame_delta.max(f32::EPSILON));
     let retired_ids = runtime.take_presentation_retirements();
     apply_presentation_retirements(commands, map, &retired_ids);
-    let world = runtime.world();
-
-    match presentation.try_publish_successful_tick_with_cognitive(
-        tick_summaries,
-        cognitive_snapshots,
-        world,
-    ) {
-        Ok(()) => {
+    match next {
+        Ok(frame) => {
+            presentation.publish_prepared(frame);
             authority.telemetry = runtime.authority_telemetry();
         }
         Err(error) => {
@@ -1003,9 +1051,14 @@ fn finish_gpu_tick(
             return false;
         }
     }
-    profile.publication_ns = profile.publication_ns.saturating_add(
-        u64::try_from(publication_started.elapsed().as_nanos()).unwrap_or(u64::MAX),
-    );
+    // Keep the original end-to-end counter comparable across both paths.
+    let publication = preparation.saturating_add(publication_started.elapsed());
+    profile.preparation_ns = profile
+        .preparation_ns
+        .saturating_add(u64::try_from(preparation.as_nanos()).unwrap_or(u64::MAX));
+    profile.publication_ns = profile
+        .publication_ns
+        .saturating_add(u64::try_from(publication.as_nanos()).unwrap_or(u64::MAX));
     true
 }
 
@@ -1819,10 +1872,8 @@ mod live_presentation_regression_tests {
         }
     }
 
-    #[test]
-    fn publication_rejects_incomplete_or_foreign_cognition() {
+    fn resident_world() -> (alife_world::HeadlessWorld, OrganismId) {
         let resident = OrganismId::new(1).unwrap();
-        let foreign = OrganismId::new(2).unwrap();
         let mut world = HeadlessScenarioBuilder::new(21)
             .agent("agent", resident, Vec3f::ZERO)
             .build()
@@ -1846,6 +1897,48 @@ mod live_presentation_regression_tests {
                 .unwrap(),
             )
             .unwrap();
+        (world, resident)
+    }
+
+    #[test]
+    fn prepared_frame_rotates_only_on_publication_and_retains_its_tick() {
+        let (mut world, resident) = resident_world();
+        let mut frames =
+            LiveBrainPresentationFrameResource::from_authoritative_world(&world).unwrap();
+        world.advance_tick();
+        let next = LiveBrainPresentationFrameResource::prepare_tick(
+            vec![tick_summary(resident)],
+            vec![cognitive_snapshot(resident)],
+            &world,
+            true,
+        )
+        .unwrap();
+        assert_eq!(frames.current.authoritative_world_tick, Tick::ZERO);
+        frames.publish_prepared(next);
+        assert_eq!(frames.previous.authoritative_world_tick, Tick::ZERO);
+        assert_eq!(frames.current.authoritative_world_tick, Tick::new(1));
+        assert_eq!(
+            frames.current.cognitive_for_organism(resident),
+            Some(&cognitive_snapshot(resident))
+        );
+
+        let published = frames.clone();
+        world.advance_tick();
+        for summaries in [vec![], vec![tick_summary(resident)]] {
+            let stale =
+                LiveBrainPresentationFrameResource::prepare_tick(summaries, vec![], &world, true)
+                    .unwrap();
+            assert!(stale.is_none());
+            frames.publish_prepared(stale);
+            assert_eq!(frames, published);
+        }
+    }
+
+    #[test]
+    fn publication_rejects_incomplete_or_foreign_cognition() {
+        let (mut world, resident) = resident_world();
+        let resident_entity = world.entity_id("agent").unwrap();
+        let foreign = OrganismId::new(2).unwrap();
         let mut frames =
             LiveBrainPresentationFrameResource::from_authoritative_world(&world).unwrap();
         world.advance_tick();
