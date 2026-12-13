@@ -109,6 +109,35 @@ fn assert_packet_matches(world: &HeadlessWorld) -> (PerceptionFrameDraft, usize,
 }
 
 #[test]
+fn default_food_keeps_a_directional_scent_among_walls_and_peers() {
+    let mut builder = HeadlessScenarioBuilder::new(71_016)
+        .agent("observer", OBSERVER, Vec3f::ZERO)
+        .agent("peer", OrganismId(2), Vec3f::new(-1.0, 0.0, -1.0));
+    for i in 0..24 {
+        builder = builder.obstacle(
+            &format!("wall-{i}"),
+            Vec3f::new(i as f32 * 0.5 - 6.0, 0.0, 1.0),
+            0.35,
+        );
+    }
+    let sense = |world: &HeadlessWorld| {
+        assert_packet_matches(world)
+            .0
+            .sensory()
+            .channels
+            .smell_chemistry
+    };
+    assert_eq!(&sense(&builder.world)[4..8], &[0.0; 4]);
+    let world = builder
+        .food("meal", Vec3f::new(0.0, 0.0, 3.0), 0.6)
+        .build()
+        .unwrap();
+    let smell = sense(&world);
+    assert!(smell[4] > smell[5] && smell[5] > 0.0);
+    assert_eq!(&smell[6..8], &[0.0; 2]);
+}
+
+#[test]
 fn indexed_nonvisual_rear_occluded_odor_and_touch_keep_hidden_targets_hidden() {
     let mut world = sparse_world(Vec3f::ZERO, 128);
     insert_food(
