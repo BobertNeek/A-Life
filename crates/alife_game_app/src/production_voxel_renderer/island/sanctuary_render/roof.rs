@@ -61,7 +61,7 @@ pub(super) fn finish_reeds(roof: EntityWorldMut) {
         return;
     };
     // Only the leading 3x3 reed strips use this quad pattern. Stop before
-    // the willow poles, mobiles, textiles and firewood in the same batch.
+    // the willow poles, mobiles and textiles in the same batch.
     let Ok(Indices::U32(indices)) = mesh.try_indices() else {
         return;
     };

@@ -48,6 +48,85 @@ def beam(m, start, end, width, depth, mat="Timber", tint=(1, 1, 1)):
         m.geom(mat, [p + r for r in ring], cap, end_uv, np.asarray(tint) * 0.78)
 
 
+def split_log(m, start, end, radius, phase):
+    """Burnt billet with a split face, furrowed bark and chipped ends."""
+    p, q = np.array(start), np.array(end)
+    axis = unit(q - p)
+    across = unit(np.cross(UP, axis))
+    up = np.cross(axis, across)
+    # Cut the bottom flat and open two checks down the length of the wood.
+    profile = [
+        (0.88, -0.52), (1.0, -0.13), (0.94, 0.27), (0.82, 0.46),
+        (0.55, 0.41), (0.72, 0.60), (0.54, 0.83), (0.14, 0.96),
+        (-0.24, 0.99), (-0.42, 0.84), (-0.36, 0.56), (-0.53, 0.81),
+        (-0.78, 0.60), (-0.97, 0.21), (-0.94, -0.32), (-0.84, -0.52),
+    ]
+    rings = []
+    # The char is the same fissured material as the coal bed. Stretch
+    # the grain along the log, and give the end grain its own projection.
+    for t, scale in [(0., 0.78), (0.048, 1.), (0.38, 1.03), (0.79, 0.9), (0.96, 0.91), (1., 0.69)]:
+        ring = []
+        for k, (x, y) in enumerate(profile):
+            wave = phase + k * 2.47 + t * 5.7
+            split = (0.012 if t in (0., 1.) else 0.005) * sin(wave)
+            local = across * (x + 0.045 * sin(phase + 7 * t)) + up * y
+            ring.append(p + (q - p) * t + axis * split + local * radius * scale * (1 + 0.065 * cos(wave)))
+        rings.append((t, ring))
+    count = len(profile)
+    for (t0, a), (t1, b) in pairwise(rings):
+        for i in range(count):
+            j = (i + 1) % count
+            u = phase + i * 0.13
+            shade = 0.35 if i in (3, 4, 9, 10) else 0.87 + 0.12 * cos(i * 3 + phase)
+            m.geom(
+                "Cinder", [a[i], a[j], b[j], b[i]], [(0, 1, 2), (0, 2, 3)],
+                [(u, t0), (u + 0.13, t0), (u + 0.13, t1), (u, t1)],
+                np.array((0.94, 0.82, 0.73)) * shade,
+            )
+    for t, ring in (rings[0], rings[-1]):
+        center = p + t * (q - p)
+        uv = [(0.27 + 0.23*x, 0.25 + 0.23*y) for x, y in [(0, 0), *profile]]
+        cap = [(0, k + 1, (k + 1) % count + 1) for k in range(count)]
+        m.geom("Cinder", [center, *ring], cap if t else [f[::-1] for f in cap], uv)
+
+
+def firebrick(m, outline, front, back, seed, tint, material="Granite"):
+    """A dressed stone with a chipped arris and a dark mortar joint."""
+    # Points run counterclockwise in the X/Z elevation, facing the room.
+    shape = np.array(outline)
+    center = shape.mean(axis=0)
+    face = []
+    for i, point in enumerate(shape):
+        for neighbour in (shape[i - 1], shape[(i + 1) % 4]):
+            face.append(point + (neighbour - point) * (0.043 + 0.028 * sin(seed + i * 2.9)))
+    shoulder = np.array(face)
+    inset = center + (shoulder - center) * 0.88
+    uv = np.array((0.31, 0.57)) * seed
+    edge = [(x, front + 0.017, z) for x, z in shoulder]
+    top = [(x, front + 0.004 * sin(i + seed), z) for i, (x, z) in enumerate(inset)]
+    bottom = [(x, back, z) for x, z in shoulder]
+    base = np.asarray(tint) * (0.9 + 0.1 * cos(1.2 * seed))
+    m.geom(material, top, [(0, k, k + 1) for k in range(1, 7)], inset * 1.6 + uv, base)
+    m.geom(
+        material, bottom, [(0, k + 1, k) for k in range(1, 7)],
+        shoulder * 1.6 + uv, base * 0.52,
+    )
+    for i in range(8):
+        j = (i + 1) % 8
+        span = np.linalg.norm(shoulder[i] - shoulder[j])
+        for near, far, depth, shade in (
+            (top, edge, 0.025, 1.12),
+            (edge, bottom, back - front, 0.68),
+        ):
+            m.geom(
+                material,
+                [near[j], near[i], far[i], far[j]],
+                [(0, 1, 2), (0, 2, 3)],
+                uv + np.array([(span, 0), (0, 0), (0, depth), (span, depth)]) * 1.6,
+                base * shade,
+            )
+
+
 def hearth(m):
     m.role = "Hearth"
     for side in (-1, 1):
@@ -64,21 +143,35 @@ def hearth(m):
             0.05,
             sides=8,
         )
-    # Fitted firebrick arch around the firebox; the little soot-black flue cap
-    # stays open to the sky and projects above the thatch ridge.
+    # Recess the lining behind the logs. Stagger the joints and grade the
+    # colour from ash at the base to soot beneath the throat of the flue.
+    for row in range(5):
+        z = 0.24 + row * 0.213
+        edges = [-0.79, -0.41, 0.04, 0.38, 0.79] if row % 2 else [-0.79, -0.22, 0.24, 0.79]
+        for index, (left, right) in enumerate(pairwise(edges)):
+            key = 11 + 4 * row + index
+            high = z + 0.204
+            right -= 0.01
+            firebrick(
+                m,
+                [(left, z), (right, z), (right, high), (left, high)],
+                2.373 + 0.014 * sin(key),
+                2.64,
+                key,
+                np.array((0.77, 0.55, 0.42)) * (1 - 0.13 * row),
+                "Basalt",
+            )
+    # Deep, individually seated arch stones surround the opening. The
+    # central keystone projects forward beyond the rest of the arch.
     for j in range(9):
-        a, b = j * pi / 9 + 0.005, (j + 1) * pi / 9 - 0.005
+        a, b = j * pi / 9 + 0.008, (j + 1) * pi / 9 - 0.008
+        inner, outer = (0.60, 1.015) if j == 4 else (0.645, 0.925)
         q = [
-            [r * cos(t), 1.88, 0.62 + r * sin(t)]
-            for t, r in ((a, 0.64), (a, 0.91), (b, 0.91), (b, 0.64))
+            (r * cos(t), 0.62 + r * sin(t))
+            for t, r in ((a, inner), (a, outer), (b, outer), (b, inner))
         ]
-        m.geom(
-            "Granite",
-            q,
-            [(0, 1, 2), (0, 2, 3)],
-            [(p[0], -p[2]) for p in q],
-            (0.55, 0.47, 0.38),
-        )
+        face = 1.696 if j == 4 else 1.762 + 0.018 * cos(3.7 * j)
+        firebrick(m, q, face, 2.32, j, (0.82, 0.71, 0.59))
     for k in range(6):
         a = k * tau / 6
         m.rock(
@@ -95,14 +188,9 @@ def hearth(m):
             "Basalt",
             sides=7,
         )
-    for a in (-0.48, 0.72):
-        p = np.array([0, 2.15, 0.24])
-        m.tube(
-            [p - direction(a) * 0.57, p + direction(a) * 0.58],
-            [0.14, 0.12],
-            "Cinder",
-            8,
-        )
+    split_log(m, (-0.48, 1.83, 0.204), (0.45, 2.44, 0.22), 0.115, 0.39)
+    split_log(m, (-0.53, 2.29, 0.22), (-0.05, 2.52, 0.206), 0.115, 0.61)
+    split_log(m, (0.51, 1.84, 0.285), (-0.46, 2.40, 0.416), 0.096, 0.17)
     for j in range(25):
         x, y = m.rng.normal((0, 2.13), (0.31, 0.16))
         m.rock(

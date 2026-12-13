@@ -531,11 +531,22 @@ pub(in crate::production_voxel_renderer) fn update(world: &mut World) {
             });
         }
     }
+}
+
+// The flame shader advances every display frame. Keep its local illumination
+// and sparks on that clock even while the worker owns the simulation.
+pub(super) fn animate_hearth(
+    world: &mut World,
+    climate: alife_world::IslandClimate,
+    focus: Vec3,
+    elapsed: f32,
+    effects: crate::player_settings::QualityLevelWithOff,
+) {
+    use crate::player_settings::QualityLevelWithOff;
     let evening = matches!(
         climate.phase(),
         alife_world::DayPhase::Dusk | alife_world::DayPhase::Night
     );
-    let elapsed = world.resource::<Time>().elapsed_secs();
     for (hearth, mut light) in world
         .query::<(&HearthLight, &mut PointLight)>()
         .iter_mut(world)
@@ -552,14 +563,12 @@ pub(in crate::production_voxel_renderer) fn update(world: &mut World) {
         light.intensity =
             base * (1. + (elapsed * 11.3).sin() * 0.085 + (elapsed * 20.7).sin() * 0.055);
     }
-    let max_motes: u8 = world
-        .get_resource::<super::super::settings_runtime::GraphicsQualityRuntime>()
-        .map_or(u8::MAX, |g| match g.effects_quality {
-            crate::player_settings::QualityLevelWithOff::Off => 0,
-            crate::player_settings::QualityLevelWithOff::Low => 3,
-            crate::player_settings::QualityLevelWithOff::Medium => 6,
-            crate::player_settings::QualityLevelWithOff::High => u8::MAX,
-        });
+    let max_motes = match effects {
+        QualityLevelWithOff::Off => 0,
+        QualityLevelWithOff::Low => 3,
+        QualityLevelWithOff::Medium => 6,
+        QualityLevelWithOff::High => u8::MAX,
+    };
     for (mote, mut pose, mut visibility) in world
         .query::<(&EmberMote, &mut Transform, &mut Visibility)>()
         .iter_mut(world)
@@ -568,31 +577,82 @@ pub(in crate::production_voxel_renderer) fn update(world: &mut World) {
             && (mote.emberstone || evening || mote.index < 4)
             && focus.distance(mote.source) < 85.;
         if active {
-            let index = f32::from(mote.index);
-            let cycle = elapsed * (0.56 + index * 0.031) + index * 0.618;
-            let t = cycle.fract();
-            let angle = 2.399_96 * index + cycle.floor() * 1.73;
-            let sway = angle + 5. * t;
-            let height = if mote.emberstone {
-                1.65
-            } else {
-                0.74 + 0.17 * angle.sin()
-            };
-            pose.translation = mote.source
-                + Vec3::new(
-                    angle.cos() * 0.32 + 0.095 * t * sway.sin(),
-                    height * t * (1.4 - 0.4 * t),
-                    angle.sin() * 0.12 + 0.045 * t * sway.cos(),
-                );
-            let size = (t * (1. - t)).sqrt() * (0.50 + 0.14 * angle.cos());
-            pose.scale = Vec3::new(0.75, 1.75, 0.75) * size;
-            pose.rotation = Quat::from_rotation_z(-0.34 * sway.cos());
+            pose.set_if_neq(spark_pose(mote, elapsed));
         }
         visibility.set_if_neq(if active {
             Visibility::Inherited
         } else {
             Visibility::Hidden
         });
+    }
+}
+
+fn spark_pose(mote: &EmberMote, elapsed: f32) -> Transform {
+    // Separate the emission clock from the launch point. Correlated rates
+    // and angles periodically lined every spark up on the same arc.
+    let id = u32::from(mote.index) + 16 * u32::from(mote.emberstone);
+    let clock = (id + 1).wrapping_mul(0x9e37_79b9).rotate_left(11);
+    let sample = |bits: u32, shift: u32| ((bits >> shift) & 255) as f32 / 255.;
+    let cycle = elapsed * (0.59 + 0.42 * sample(clock, 0)) + sample(clock, 16);
+    let t = cycle.fract();
+    let seed = (cycle as u32).wrapping_mul(32).wrapping_add(id);
+    let hash = seed.wrapping_mul(747_796_405).wrapping_add(2_891_336_453);
+    let word = ((hash >> ((hash >> 28) + 4)) ^ hash).wrapping_mul(277_803_737);
+    let launch = (word >> 22) ^ word;
+    let x = sample(launch, 0) - 0.5;
+    let z = sample(launch, 8) - 0.5;
+    let rise = if mote.emberstone { 1.65 } else { 0.83 };
+    let height = rise * (0.53 + 0.47 * sample(launch, 16));
+    let phase = sample(launch, 24) * std::f32::consts::TAU;
+    let sway = phase + 6. * t;
+    let drift = 0.078 * t;
+    let offset = Vec3::new(
+        x * (0.54 - 0.17 * t) + drift * sway.sin(),
+        height * t * (1.52 - 0.52 * t),
+        z * 0.23 + drift * 0.6 * sway.cos(),
+    );
+    // Follow the updraft, then cool to a pinprick before respawning.
+    // A nonzero scale keeps the normal transform invertible at launch.
+    let size = (t * (1. - t)).sqrt().max(0.001) * (0.27 + 0.22 * sample(word, 12));
+    let tilt =
+        (0.17 * x - 0.078 * sway.sin() - 6. * drift * sway.cos()).atan2(height * (1.52 - 1.04 * t));
+    Transform::from_translation(mote.source + offset)
+        .with_scale(Vec3::new(0.70, 1.74 - 0.72 * t, 0.70) * size)
+        .with_rotation(Quat::from_rotation_z(tilt))
+}
+
+#[test]
+fn hearth_animates_at_a_fixed_world_tick_and_honours_the_effects_budget() {
+    use crate::player_settings::QualityLevelWithOff::{High, Low, Off};
+    let mut world = World::new();
+    let climate = serde_json::from_value(serde_json::json!({
+        "day": 1, "tick_of_day": 8000, "weather": "Clear"
+    }))
+    .unwrap();
+    let spark = world
+        .spawn((
+            EmberMote {
+                source: Vec3::ZERO,
+                index: 3,
+                emberstone: false,
+            },
+            Transform::IDENTITY,
+            Visibility::Hidden,
+        ))
+        .id();
+    let light = world
+        .spawn((HearthLight { emberstone: false }, PointLight::default()))
+        .id();
+    animate_hearth(&mut world, climate, Vec3::ZERO, 0., High);
+    let position = world.get::<Transform>(spark).unwrap().translation;
+    let intensity = world.get::<PointLight>(light).unwrap().intensity;
+    animate_hearth(&mut world, climate, Vec3::ZERO, 1. / 60., High);
+    assert_ne!(position, world.get::<Transform>(spark).unwrap().translation);
+    assert_ne!(intensity, world.get::<PointLight>(light).unwrap().intensity);
+    assert_eq!(world.get::<Visibility>(spark), Some(&Visibility::Inherited));
+    for tier in [Low, Off] {
+        animate_hearth(&mut world, climate, Vec3::ZERO, 0.1, tier);
+        assert_eq!(world.get::<Visibility>(spark), Some(&Visibility::Hidden));
     }
 }
 

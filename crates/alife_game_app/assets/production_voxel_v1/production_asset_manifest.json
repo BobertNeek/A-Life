@@ -1478,7 +1478,7 @@
     {
       "asset_id": "approved-sanctuary-hearth-pavilion",
       "author": "A-Life sanctuary art",
-      "digest": "fnv1a64:0e2a0cbd6bad6f6d",
+      "digest": "fnv1a64:07530fb37aa10cb9",
       "external": false,
       "final_art": false,
       "generated": true,
@@ -1493,7 +1493,7 @@
       "local_path": "crates/alife_game_app/assets/landscape/island-v2/sanctuary/hearth_pavilion.glb",
       "placeholder": false,
       "replacement_policy": "regenerate-from-authored-sanctuary-source",
-      "size_bytes": 697388,
+      "size_bytes": 817796,
       "source": "generated:sanctuary-mesh-and-imagegen-textures",
       "usage_category": "environment-dressing"
     },

@@ -4864,6 +4864,41 @@ mod tests {
     }
 
     #[test]
+    fn closed_menu_stays_idle_until_resize_or_reopen() {
+        use crate::production_voxel_renderer::menu::adapt_layout;
+        let dir = temp_dir("closed_layout");
+        let mut app = settings_test_app(&dir);
+        let world = app.world_mut();
+        let panel = world
+            .query::<(Entity, &MenuPanel)>()
+            .iter(world)
+            .find(|(_, panel)| panel.0 == Screen::Settings)
+            .unwrap()
+            .0;
+        let mut controls = world.query_filtered::<&AccessibilityNode, With<SettingsAccessNode>>();
+        world.run_system_cached(adapt_layout).unwrap();
+        assert!(controls.iter(world).any(|a| !a.is_hidden()));
+        world.resource_mut::<MenuState>().screen = Screen::Closed;
+        world.run_system_cached(adapt_layout).unwrap();
+        assert!(controls.iter(world).all(|a| a.is_hidden()));
+        world.clear_trackers();
+        world.run_system_cached(adapt_layout).unwrap();
+        assert!(!world.entity(panel).get_ref::<Node>().unwrap().is_changed());
+        world
+            .query::<&mut Window>()
+            .single_mut(world)
+            .unwrap()
+            .resolution
+            .set(680., 420.);
+        world.run_system_cached(adapt_layout).unwrap();
+        assert_eq!(world.get::<Node>(panel).unwrap().width, Val::Px(656.));
+        world.resource_mut::<MenuState>().screen = Screen::Settings;
+        world.run_system_cached(adapt_layout).unwrap();
+        assert!(controls.iter(world).any(|a| !a.is_hidden()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn all_8_tabs_cover_all_settings_and_have_valid_metadata() {
         for tab in SettingsTab::ALL {
             let rows = rows_for_tab(tab);

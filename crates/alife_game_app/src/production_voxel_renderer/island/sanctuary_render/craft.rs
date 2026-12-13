@@ -29,7 +29,7 @@ pub(super) fn dress(
     detail.joinery();
     detail.mobile();
     detail.throw();
-    detail.firewood();
+    // The split logs and their glowing cores are baked together in the hearth mesh.
     let mesh = Mesh::new(
         PrimitiveTopology::TriangleList,
         RenderAssetUsages::RENDER_WORLD,
@@ -80,84 +80,6 @@ impl Detail {
 
     fn quad(&mut self, a: u32, b: u32, c: u32, d: u32) {
         self.indices.extend([a, b, c, a, c, d]);
-    }
-
-    // Fit the two exposed ends of build_sanctuary_props.hearth's Cinder tubes.
-    // The bark burns away toward the crossing, revealing the emissive mesh below.
-    fn firewood(&mut self) {
-        let center = COALS + Vec3::new(0., 0.03, -0.02);
-        for (angle, reach, radius, seed) in
-            [(PI - 0.72, 0.57, 0.14, 387_u32), (0.48, 0.58, 0.12, 912)]
-        {
-            let axis = Vec3::new(angle.cos(), 0., angle.sin());
-            let side = axis.cross(Vec3::Y);
-            let tilt = Vec3::Y * 0.16 + side * (0.21 * axis.x);
-            let face = (axis + tilt).normalize();
-            // The front stones reach almost to the centreline of the GLB logs.
-            // Rest the ends on their shoulders and keep the burned crossing fixed.
-            let rise = if axis.x < 0. { 0.045 } else { 0.055 };
-            let bow = if axis.x < 0. { 0.032 } else { 0. };
-            let end = center + axis * (reach + 0.053) + Vec3::Y * rise;
-            let pith = end + side * 0.009 - Vec3::Y * 0.006;
-            let soot = Vec3::new(0.019, 0.014, 0.012);
-            let bark = Vec3::new(0.115, 0.048, 0.021);
-            let ash = Vec3::new(0.27, 0.233, 0.19);
-            let wood = Vec3::new(0.32, 0.143, 0.055);
-            const SIDES: u32 = 40;
-            // Walk out along the bark, turn over the bevel and work inward
-            // through the growth rings. Shared spokes keep the cut edge closed.
-            for row in 0..=26_u32 {
-                let base = self.positions.len() as u32;
-                for j in 0..SIDES {
-                    let grain = scatter(seed + j);
-                    let chip = scatter(seed + 71 * row + j);
-                    let theta = TAU * (j as f32 + 0.38 * grain) / SIDES as f32;
-                    let (s, c) = theta.sin_cos();
-                    let ray = Vec3::Y * c + side * s;
-                    let tangent = side * c - Vec3::Y * s;
-                    let ridge = 0.042 * (3. * theta + angle).sin() + 0.085 * grain;
-                    if row <= 12 {
-                        let t = row as f32 / 12.;
-                        let burn = (1.35 - 2.3 * t + 0.48 * (chip - 0.5)).clamp(0., 1.);
-                        let r = radius * (1.04 + ridge + 0.06 * chip - 0.29 * burn);
-                        let along = (reach + 0.053 - r * ray.dot(tilt)) * t;
-                        let drift = 0.024 * (chip - 0.5) * (PI * t).sin();
-                        let lift = rise * t + bow * (PI * t).sin();
-                        let p = center + axis * (along + drift) + ray * r + Vec3::Y * lift;
-                        let n = (ray + tangent * (grain - 0.5) + axis * (chip - 0.5) * 0.38)
-                            .normalize();
-                        let flake = (chip - 0.64).max(0.) * c.max(0.) * (1. - t);
-                        let color = bark.lerp(soot, burn).lerp(ash, flake);
-                        self.vertex(p, n, color * (0.28 + grain * 0.72) * (0.7 + chip * 0.5));
-                    } else {
-                        let f = (27 - row) as f32 / 14.;
-                        let rim = ray * radius * (0.95 + ridge);
-                        let edge = end + rim - axis * rim.dot(tilt);
-                        let p = pith.lerp(edge, f) + face * (0.005 + 0.002 * chip);
-                        let split = matches!(j, 3 | 19 | 32) && f > 0.16 + 0.6 * grain;
-                        let ring = if row % 2 == 0 { 0.67 } else { 1. };
-                        let charred = (4. * f - 3. + 0.22 * grain).clamp(0., 1.);
-                        let color = if split {
-                            soot
-                        } else {
-                            wood.lerp(soot, charred) * ring
-                        };
-                        self.vertex(p, face, color * (0.64 + 0.36 * chip));
-                    }
-                    if row > 0 {
-                        let a = base + j;
-                        let b = base + (j + 1) % SIDES;
-                        self.quad(a - SIDES, b - SIDES, b, a);
-                    }
-                }
-            }
-            let tip = self.positions.len() as u32;
-            self.vertex(pith + face * 0.005, face, wood * 0.35);
-            for j in 0..SIDES {
-                let base = tip - SIDES;
-                self.indices.extend([base + j, base + (j + 1) % SIDES, tip]);
-            }
-        }
     }
 
     // In the authored UVs each straw course runs from V=0 at its head to

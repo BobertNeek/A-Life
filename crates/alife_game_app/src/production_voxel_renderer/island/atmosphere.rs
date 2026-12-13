@@ -419,6 +419,7 @@ pub(in crate::production_voxel_renderer) fn sync(world: &mut World) {
         }
     });
     let evening = matches!(climate.phase(), DayPhase::Dusk | DayPhase::Night);
+    sanctuary_render::animate_hearth(world, climate, focus, elapsed, effects_tier);
     rain::sync(world, focus, span, raining, effects_tier);
     for (fly, mut pose, mut visibility) in world
         .query::<(&Firefly, &mut Transform, &mut Visibility)>()
