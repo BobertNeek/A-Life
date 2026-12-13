@@ -2344,7 +2344,6 @@ pub fn spawn_fvr03_production_voxel_scene(
             god_hand::highlight,
             live_sleep_feedback::sync,
             live_care_feedback::sync,
-            island::sanctuary_render::update,
             sync_fvr05_panel_visibility,
             sync_fvr05_overlay_visibility,
             sync_fvr05_top_runtime_bar,

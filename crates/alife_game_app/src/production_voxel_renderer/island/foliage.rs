@@ -396,7 +396,9 @@ pub(super) fn sync(
         }
         let settings_changed = (foliage_ratio - cache.last_foliage_ratio).abs() > 0.01
             || reduced_motion != cache.last_reduced_motion;
-        if !settings_changed && now < cache.next_cull {
+        let jumped =
+            cache.shared.tuning.focus.xz().distance_squared(focus.xz()) > super::VIEW_JUMP_SQUARED;
+        if !settings_changed && !jumped && now < cache.next_cull {
             return;
         }
         cache.next_cull = now + 0.18;

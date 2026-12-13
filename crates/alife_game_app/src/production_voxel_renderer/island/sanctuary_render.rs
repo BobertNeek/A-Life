@@ -74,6 +74,10 @@ struct DressingRange(bool);
 #[derive(Component)]
 struct DressingShadow(Entity);
 
+fn outside_shadow_range(position: Vec3, focus: Vec2) -> bool {
+    position.xz().distance_squared(focus) > 55.0 * 55.0
+}
+
 #[derive(Resource)]
 pub(super) struct Dressing {
     active: BTreeMap<usize, (Entity, usize)>,
@@ -81,6 +85,7 @@ pub(super) struct Dressing {
     next_update: f32,
     focus: Vec2,
     pending: Vec<DressingRequest>,
+    settled_rain: Option<bool>,
 }
 
 impl Dressing {
@@ -150,6 +155,7 @@ pub(super) fn start(world: &mut World, terrain: &alife_world::WorldTerrain) {
             next_update: 0.,
             focus: Vec2::ZERO,
             pending: Vec::new(),
+            settled_rain: None,
         });
     } else {
         world.remove_resource::<Dressing>();
@@ -352,9 +358,19 @@ fn configure_scene(
     mut shapes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     small: Query<(), With<SmallDressing>>,
+    dressing: Option<Res<Dressing>>,
+    roots: Query<&Transform>,
     fire: Res<HearthMaterial>,
     mut commands: Commands,
 ) {
+    // A scene can finish long after the last camera move. Give its new
+    // meshes the correct shadow range before the first visibility check.
+    let distant = dressing.as_ref().is_some_and(|d| {
+        d.next_update > 0.
+            && roots
+                .get(ready.entity)
+                .is_ok_and(|pose| outside_shadow_range(pose.translation, d.focus))
+    });
     let pavilion = names
         .get(ready.entity)
         .is_ok_and(|name| name.as_str() == SanctuaryModel::Pavilion.asset());
@@ -416,6 +432,9 @@ fn configure_scene(
             entity.insert(NotShadowCaster);
         } else if meshes.contains(child) {
             entity.insert(DressingShadow(ready.entity));
+            if distant {
+                entity.insert(NotShadowCaster);
+            }
         }
         if let Ok(name) = names.get(child) {
             if name.as_str().starts_with("Canopy_") {
@@ -456,11 +475,29 @@ fn configure_scene(
     }
 }
 
-pub(in crate::production_voxel_renderer) fn update(world: &mut World) {
-    let Some(climate) = atmosphere::world_climate(world) else {
-        return;
-    };
-    let puddles = if climate.weather == alife_world::IslandWeather::Rain {
+pub(super) fn update(world: &mut World, focus: Vec3, camera: Transform, raining: bool) {
+    // A wanderer behind a tree (even one outside the frame) used to erase
+    // the entire tree. Clear the sightline for the followed creature, or for
+    // a creature directly under the focus of the overhead care camera.
+    let following = world
+        .get_resource::<Fvr04ProductionCreatureFollowResource>()
+        .filter(|follow| follow.enabled)
+        .and_then(|follow| follow.target_stable_id);
+    let overhead = camera.forward().y < -0.5;
+    // In a stationary free view there are no moving sight lines to test.
+    // Revisit visibility on a weather change, after a move or while loading.
+    if let Some(mut dressing) = world.get_resource_mut::<Dressing>() {
+        let stable = following.is_none()
+            && !overhead
+            && dressing.pending.is_empty()
+            && dressing.next_update > 0.
+            && dressing.focus == focus.xz();
+        if stable && dressing.settled_rain == Some(raining) {
+            return;
+        }
+        dressing.settled_rain = stable.then_some(raining);
+    }
+    let puddles = if raining {
         Visibility::Inherited
     } else {
         Visibility::Hidden
@@ -471,18 +508,6 @@ pub(in crate::production_voxel_renderer) fn update(world: &mut World) {
     {
         visibility.set_if_neq(puddles);
     }
-    let Some((camera, projection)) = world
-        .query_filtered::<(&Transform, &Projection), With<Fvr03ProductionVoxelCamera>>()
-        .iter(world)
-        .next()
-    else {
-        return;
-    };
-    let focus = world
-        .get_resource::<IslandAssets>()
-        .map(|terrain| terrain.detail_focus(camera, projection))
-        .unwrap_or(camera.translation);
-    let camera = *camera;
     update_dressing(world, focus, camera.translation);
     for (pose, mut scene, mut lod) in world
         .query::<(&Transform, &mut SceneRoot, &mut SanctuaryLod)>()
@@ -501,14 +526,6 @@ pub(in crate::production_voxel_renderer) fn update(world: &mut World) {
             lod.active = level;
         }
     }
-    // A wanderer behind a tree (even one outside the frame) used to erase
-    // the entire tree. Clear the sightline for the followed creature, or for
-    // a creature directly under the focus of the overhead care camera.
-    let following = world
-        .get_resource::<Fvr04ProductionCreatureFollowResource>()
-        .filter(|follow| follow.enabled)
-        .and_then(|follow| follow.target_stable_id);
-    let overhead = camera.forward().y < -0.5;
     let creatures: Vec<_> = world
         .query::<(&Transform, &ProductionCreatureAssemblyRoot)>()
         .iter(world)
@@ -707,9 +724,7 @@ fn update_dressing(world: &mut World, focus: Vec3, eye: Vec3) {
     let Some(dressing) = world.get_resource::<Dressing>() else {
         return;
     };
-    // A jump to another resident invalidates the old queue immediately.
-    let refresh =
-        elapsed >= dressing.next_update || focus.xz().distance_squared(dressing.focus) > 12. * 12.;
+    let refresh = dressing.needs_refresh(elapsed, focus.xz());
     if !refresh && dressing.pending.is_empty() {
         return;
     }
@@ -723,6 +738,14 @@ fn update_dressing(world: &mut World, focus: Vec3, eye: Vec3) {
 }
 
 impl Dressing {
+    fn needs_refresh(&self, elapsed: f32, focus: Vec2) -> bool {
+        // Only horizontal focus changes affect range and level of detail.
+        // Keep draining the queue between moves, but discard it on a jump.
+        self.next_update == 0.
+            || focus.distance_squared(self.focus) > VIEW_JUMP_SQUARED
+            || (elapsed >= self.next_update && focus != self.focus)
+    }
+
     fn refresh(&mut self, world: &mut World, focus: Vec3, eye: Vec3) {
         self.focus = focus.xz();
         self.pending.clear();
@@ -807,7 +830,7 @@ impl Dressing {
             .iter(world)
             .filter_map(|(entity, owner, disabled)| {
                 let pose = world.get::<Transform>(owner.0)?;
-                let hide = pose.translation.xz().distance_squared(focus.xz()) > 55.0 * 55.0;
+                let hide = outside_shadow_range(pose.translation, self.focus);
                 (hide != disabled).then_some((entity, hide))
             })
             .collect();
@@ -886,6 +909,7 @@ fn scene_budget_covers_detail_swaps_and_never_blanks_a_waiting_model() {
         next_update: 0.,
         focus: Vec2::ZERO,
         pending: Vec::new(),
+        settled_rain: None,
     };
     // A missing near asset must not stop ready neighbours. Mix detail
     // changes on existing roots with new scenery on the same frame.
@@ -908,7 +932,20 @@ fn scene_budget_covers_detail_swaps_and_never_blanks_a_waiting_model() {
         });
     }
     let first = dressing.active[&0].0;
-    dressing.attach_ready(&mut world);
+    // Two display frames at a fixed simulation tick. Only the outstanding
+    // requests should be touched, even if a refresh interval has passed.
+    assert!(dressing.needs_refresh(0., Vec2::ZERO));
+    dressing.next_update = 0.22;
+    assert!(!dressing.needs_refresh(0.1, Vec2::X));
+    assert!(dressing.needs_refresh(0.1, Vec2::X * 13.));
+    assert!(dressing.needs_refresh(0.3, Vec2::X));
+    let mut time = Time::<()>::default();
+    time.advance_by(std::time::Duration::from_secs(1));
+    world.insert_resource(time);
+    world.insert_resource(dressing);
+    update(&mut world, Vec3::ZERO, Transform::IDENTITY, false);
+    let dressing = world.resource::<Dressing>();
+    assert!(!dressing.initial_scenes_attached());
     assert_eq!(dressing.pending.len(), 2);
     assert_eq!(dressing.pending[0].index, 0);
     assert_eq!(dressing.pending[1].index, SCENES_PER_FRAME + 1);
@@ -922,7 +959,9 @@ fn scene_budget_covers_detail_swaps_and_never_blanks_a_waiting_model() {
         .resource_mut::<Assets<Scene>>()
         .insert(delayed.id(), Scene::new(World::new()))
         .unwrap();
-    dressing.attach_ready(&mut world);
+    update(&mut world, Vec3::ZERO, Transform::IDENTITY, false);
+    let dressing = world.resource::<Dressing>();
+    assert!(dressing.initial_scenes_attached());
     assert!(dressing.pending.is_empty());
     assert_eq!(dressing.active[&0], (first, 0));
     assert_eq!(world.get::<SceneRoot>(first).unwrap().0, delayed);

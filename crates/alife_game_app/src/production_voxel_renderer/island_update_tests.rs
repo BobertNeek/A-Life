@@ -61,6 +61,7 @@ fn fixture() -> (App, Entity) {
             spawned: true,
             bootstrap_ground: None,
             follow_focus: None,
+            last_eye: Vec2::ZERO,
             next_update: 0.0,
             terrain_roughness: Vec::new(),
             terrain_textures: Vec::new(),
@@ -91,6 +92,37 @@ fn advance(app: &mut App, millis: u64) {
         .resource_mut::<Time>()
         .advance_by(Duration::from_millis(millis));
     app.update();
+}
+
+#[test]
+fn a_camera_cut_refreshes_the_destination_before_the_next_timed_update() {
+    let (mut app, camera) = fixture();
+    app.world_mut().resource_mut::<IslandAssets>().v2 = true;
+    let here = spawn_prop(&mut app, Vec3::new(0.5, 0., 0.5), false, 45.);
+    let there = spawn_prop(&mut app, Vec3::new(200.5, 0., 0.5), false, 45.);
+    app.update();
+    assert_eq!(
+        app.world().get::<Visibility>(here),
+        Some(&Visibility::Inherited)
+    );
+    assert_eq!(
+        app.world().get::<Visibility>(there),
+        Some(&Visibility::Hidden)
+    );
+    app.world_mut()
+        .get_mut::<Transform>(camera)
+        .unwrap()
+        .translation
+        .x += 200.;
+    advance(&mut app, 16);
+    assert_eq!(
+        app.world().get::<Visibility>(here),
+        Some(&Visibility::Hidden)
+    );
+    assert_eq!(
+        app.world().get::<Visibility>(there),
+        Some(&Visibility::Inherited)
+    );
 }
 
 #[test]

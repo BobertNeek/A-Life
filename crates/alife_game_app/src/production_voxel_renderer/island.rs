@@ -40,6 +40,10 @@ pub(super) fn is_v2(terrain: &alife_world::WorldTerrain) -> bool {
     terrain.binding() == alife_world::island_v2_terrain().binding()
 }
 
+// A cut to another part of the island cannot reuse the previous
+// terrain, foliage or shadow distances until the next timed refresh.
+const VIEW_JUMP_SQUARED: f32 = 12. * 12.;
+
 #[derive(Resource)]
 pub(super) struct IslandAssets {
     terrain: Handle<Gltf>,
@@ -49,6 +53,7 @@ pub(super) struct IslandAssets {
     pub(super) spawned: bool,
     bootstrap_ground: Option<Entity>,
     pub(super) follow_focus: Option<Vec3>,
+    last_eye: Vec2,
     next_update: f64,
     terrain_roughness: Vec<(Handle<StandardMaterial>, f32)>,
     terrain_textures: Vec<Handle<Image>>,
@@ -345,6 +350,7 @@ pub(super) fn start(world: &mut World) {
         spawned: false,
         bootstrap_ground: Some(bootstrap_ground),
         follow_focus: None,
+        last_eye: Vec2::ZERO,
         next_update: 0.0,
         terrain_roughness: Vec::new(),
         terrain_textures: Vec::new(),
@@ -822,9 +828,12 @@ pub(super) fn update(
     if assets.follow_focus != target {
         assets.follow_focus = target;
     }
-    if time.elapsed_secs_f64() < assets.next_update {
+    let eye = camera.translation.xz();
+    let jumped = assets.v2 && eye.distance_squared(assets.last_eye) > VIEW_JUMP_SQUARED;
+    if !jumped && time.elapsed_secs_f64() < assets.next_update {
         return;
     }
+    assets.last_eye = eye;
     assets.next_update = time.elapsed_secs_f64() + 0.2;
     let focus = assets.detail_focus(camera, projection);
     let height = view_height(projection);
