@@ -27,6 +27,14 @@ fn unit(v: vec3<f32>) -> vec3<f32> {
     return v * inverseSqrt(max(dot(v, v), 1e-10));
 }
 
+// A tangent here is a product of two per-pixel differences. In a close
+// portrait its length can fall below 3e-7. A world-space epsilon would
+// shrink valid axes until adjacent triangles switch to the fallback groom.
+fn strand_axis(axis: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    let tangent = axis - n * dot(n, axis);
+    return tangent * inverseSqrt(max(dot(tangent, tangent), 1e-24));
+}
+
 // The groom direction is in UV space. Reconstruct the skinned tangent frame,
 // including mirrored UV islands, from derivatives of the posed surface.
 fn strand_direction(p: vec3<f32>, uv: vec2<f32>, n: vec3<f32>, flow: vec2<f32>) -> vec3<f32> {
@@ -37,7 +45,7 @@ fn strand_direction(p: vec3<f32>, uv: vec2<f32>, n: vec3<f32>, flow: vec2<f32>) 
     let handedness = select(-1.0, 1.0, ux.x * uy.y - uy.x * ux.y >= 0.0);
     let t = handedness * (px * uy.y - py * ux.y);
     let b = handedness * (py * ux.x - px * uy.x);
-    let g = unit(t - n * dot(n, t)) * flow.x + unit(b - n * dot(n, b)) * flow.y;
+    let g = strand_axis(t, n) * flow.x + strand_axis(b, n) * flow.y;
     let default_axis = select(vec3(0.0, 1.0, 0.0), vec3(1.0, 0.0, 0.0), abs(n.y) > 0.98);
     return unit(select(default_axis - n * dot(n, default_axis), g, dot(g, g) > 0.001));
 }
