@@ -37,6 +37,8 @@ impl ChemicalSpeciesId {
 pub enum ChemicalSpeciesKind {
     Material,
     Regulatory,
+    /// A regulatory pool provisioned at birth, before mature secretion starts.
+    ConstitutiveSignal,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,7 +63,9 @@ pub struct ChemicalSpecies {
 impl ChemicalSpecies {
     fn expressed_baseline(self, developmental_expression: f32) -> f32 {
         match self.kind {
-            ChemicalSpeciesKind::Material => self.baseline,
+            ChemicalSpeciesKind::Material | ChemicalSpeciesKind::ConstitutiveSignal => {
+                self.baseline
+            }
             ChemicalSpeciesKind::Regulatory => {
                 self.minimum + (self.baseline - self.minimum) * developmental_expression
             }
@@ -671,7 +675,7 @@ impl BiochemicalPhenotype {
         let mut result = self.clone();
         for chemical in &mut result.species {
             // Metabolic material reserves are not hormone production.
-            if chemical.kind == ChemicalSpeciesKind::Regulatory {
+            if chemical.kind != ChemicalSpeciesKind::Material {
                 let gain = match chemical.id {
                     FEAR | ADRENALINE | CORTISOL => stress,
                     LONELINESS | OXYTOCIN | SEROTONIN => bond,
@@ -1161,7 +1165,7 @@ impl BiochemicalPhenotype {
     /// Inherited boredom circuit, separate from exploratory curiosity. Toy
     /// use can relieve an existing need; it cannot manufacture praise or food.
     pub(crate) fn with_play_stimulation(mut self) -> Result<Self, ScaffoldContractError> {
-        let boredom = ChemicalSpeciesId(22);
+        let boredom = ids::BOREDOM;
         self.species.retain(|row| row.id != boredom);
         self.species.push(regulatory(boredom, 0.0, 1.0));
         self.species.sort_by_key(|row| row.id);
@@ -1207,27 +1211,88 @@ impl BiochemicalPhenotype {
         Ok(self)
     }
 
-    /// Tune sustained inputs in the fresh founder recipe. Acute releases from
-    /// damage, care, contact and food retain their full effect.
+    /// Per-world-tick equivalent of a C3 half-life gene. C3 updates chemistry
+    /// every four 50 ms ticks. Long-lived pools round to unity at f32 precision.
+    fn norn_retention(codon: u8) -> f32 {
+        if codon == 0 {
+            return 0.0;
+        }
+        let seconds = 0.2 * 2.2_f64.powf(32.0 * f64::from(codon) / 255.0);
+        0.5_f64.powf(1.0 / (seconds * f64::from(crate::WORLD_TICKS_PER_SECOND))) as f32
+    }
+
+    /// Founders inherit the dominant C3/CFF drive timescales. Convert periodic
+    /// secretions to mean doses so their effect is independent of tick phase.
     pub(crate) fn calibrate_continuous_signals(&mut self) -> Result<(), ScaffoldContractError> {
-        for row in &mut self.emitters {
-            if row.source == BiochemicalSourceLocus::TemperatureStress {
-                match row.target {
-                    ids::TEMPERATURE => row.gain = 0.06,
-                    ids::CORTISOL => {
-                        // Discomfort is felt before it becomes a stressor. Even
-                        // at maximum exposure, stress alone settles near .84.
-                        row.threshold = 0.15;
-                        row.gain = 0.045;
-                    }
-                    _ => {}
+        use ids::*;
+        use BiochemicalSourceLocus as Source;
+        let tick_rate = crate::WORLD_TICKS_PER_SECOND as f32;
+        let dose = |amount: f32, interval: f32, clock: f32| {
+            (amount / 255.0) * (clock / 255.0) * 5.0 / (interval * tick_rate)
+        };
+        for row in &mut self.species {
+            let codon = match row.id {
+                HUNGER => {
+                    // Pool protein, carbohydrate and fat appetite into the single hunger drive.
+                    row.kind = ChemicalSpeciesKind::ConstitutiveSignal;
+                    row.baseline = (33.0 + 13.0 + 33.0) / 255.0;
+                    255
                 }
+                BOREDOM => {
+                    row.kind = ChemicalSpeciesKind::ConstitutiveSignal;
+                    row.baseline = 90.0 / 255.0;
+                    255
+                }
+                FATIGUE | SLEEP_PRESSURE => 255,
+                PAIN => 52,
+                FEAR => 66,
+                LONELINESS => 64,
+                REPRODUCTIVE => 46,
+                ADRENALINE => 54,
+                CORTISOL => 79,
+                DOPAMINE | LEARNING_SIGNAL | PRAISE => 4,
+                _ => continue,
+            };
+            row.decay_retention = Self::norn_retention(codon);
+        }
+        let loss = |codon| 1.0 - Self::norn_retention(codon);
+        // Sustained input / passive loss sets the equilibrium above baseline.
+        // Keep acute damage, contact, food and praise as discrete events.
+        for row in &mut self.emitters {
+            match (row.source, row.target) {
+                (Source::EnergyDeficit, HUNGER) => {
+                    // Reserve depletion adds up to one extra low-tissue secretion.
+                    row.threshold = 0.20;
+                    row.gain = dose(2.0, 12.0, 255.0) / (1.0 - row.threshold);
+                }
+                (Source::Awake, LONELINESS) => {
+                    row.gain = dose(1.0, 10.0, 255.0) * row.cadence_ticks as f32;
+                }
+                (Source::Awake, FATIGUE | SLEEP_PRESSURE) => row.gain = dose(4.0, 35.0, 128.0),
+                (Source::Awake, BOREDOM) => row.gain = dose(1.0, 8.0, 128.0),
+                (Source::SleepRecovery, FATIGUE | SLEEP_PRESSURE) => row.gain = -0.035,
+                (Source::HealthDeficit, PAIN) => row.gain = 2.5 * loss(52),
+                // The body already accumulates hot and cold exposure and clears it
+                // in shelter. The shared discomfort signal must track that relief.
+                (Source::TemperatureStress, TEMPERATURE) => row.gain = 0.06,
+                (Source::TemperatureStress, CORTISOL) => {
+                    row.threshold = 0.15;
+                    row.gain = 0.75 * loss(79);
+                }
+                _ => {}
             }
         }
+        // Trace hunger persists even at full reserves. Food actively relieves it.
+        self.emitters
+            .retain(|row| !(row.source == Source::Basal && row.target == HUNGER));
+        let trace = 2.0 * dose(2.0, 30.0, 128.0) + dose(2.0, 35.0, 128.0);
+        self.emitters.push(emitter(Source::Basal, HUNGER, trace));
         for row in &mut self.neuroemitters {
             // A sustained motor choice can emit both signals on every tick.
             // Together they add at most .025 / .06 above the .5 baseline.
             match (row.source, row.target) {
+                (NeuralEmissionClass::RegionalArousal, ADRENALINE) => row.gain = 0.25 * loss(54),
+                (NeuralEmissionClass::PredictionResidual, ADRENALINE) => row.gain = 0.40 * loss(54),
                 (NeuralEmissionClass::MotorCommitment, ids::ACETYLCHOLINE) => row.gain = 0.01,
                 (NeuralEmissionClass::ExecutiveSustain, ids::ACETYLCHOLINE) => row.gain = 0.015,
                 // Recalling a familiar peer leaves room for physical contact.
@@ -1258,7 +1323,7 @@ impl BiochemicalPhenotype {
                 row.developmental_expression_floor = 1.0;
             }
         }
-        let praise = ChemicalSpeciesId(21);
+        let praise = ids::PRAISE;
         self.species.retain(|row| row.id != praise);
         self.species.push(regulatory(praise, 0.0, 0.25));
         self.species.sort_by_key(|row| row.id);
@@ -2398,6 +2463,8 @@ mod ids {
     pub const SLEEP_PRESSURE: ChemicalSpeciesId = ChemicalSpeciesId(18);
     pub const NUTRIENT: ChemicalSpeciesId = ChemicalSpeciesId(19);
     pub const SLEEP_STATE: ChemicalSpeciesId = ChemicalSpeciesId(20);
+    pub const PRAISE: ChemicalSpeciesId = ChemicalSpeciesId(21);
+    pub const BOREDOM: ChemicalSpeciesId = ChemicalSpeciesId(22);
 }
 
 #[cfg(test)]
