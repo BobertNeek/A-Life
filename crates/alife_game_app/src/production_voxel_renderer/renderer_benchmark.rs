@@ -103,6 +103,9 @@ impl PassSamples {
 #[derive(serde::Serialize)]
 struct Frame {
     ms: f64,
+    // Track which published pose the renderer received, so stalls on a
+    // simulation commit can be distinguished from ordinary display frames.
+    world_tick: u64,
     draw_groups: usize,
     instances: usize,
 }
@@ -208,8 +211,10 @@ fn sample(
         draws += phase.items.len();
         instances += phase.items.len();
     }
+    let world_tick = recording.tick;
     recording.frames.push(Frame {
         ms: (now - previous).as_secs_f64() * 1000.,
+        world_tick,
         draw_groups: draws,
         instances,
     });

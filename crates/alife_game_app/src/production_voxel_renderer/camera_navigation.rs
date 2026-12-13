@@ -33,7 +33,45 @@ fn zoom_scale(scale: f32, wheel: f32, terrain_viewport_height: Option<f32>) -> f
     (scale * (-wheel * 0.10).exp()).clamp(minimum, maximum)
 }
 
-pub(super) fn zoom_camera(
+// The ordinary Update and a render-only frame must share one MessageReader.
+// Wheel events live for two frames, including across a tick publication.
+pub(super) fn zoom_camera(world: &mut World) {
+    world
+        .run_system_cached(apply_zoom)
+        .expect("camera zoom system");
+}
+
+#[cfg(feature = "gpu-runtime")]
+pub(crate) fn try_scroll_between_ticks(world: &mut World) -> bool {
+    use bevy::prelude::{Interaction, Query};
+
+    fn camera_only(
+        menu_state: Option<Res<menu::MenuState>>,
+        dock: Option<Res<care_dock::State>>,
+        conversation: Option<Res<ProductionConversationLineageUiState>>,
+        pad: Option<Res<settings_runtime::GamepadWorldInput>>,
+        interactions: Query<&Interaction>,
+    ) -> bool {
+        // UI capture is ordinarily refreshed in Update. Check this frame's
+        // hover as well, before allowing the camera to take the wheel.
+        menu::world_input_allowed(menu_state)
+            && !dock
+                .as_ref()
+                .is_some_and(|s| s.hand_focus.is_some() || s.framing.is_some())
+            && care_dock::world_input_allowed(dock)
+            && !conversation.is_some_and(|s| s.blocks_world_shortcuts())
+            && !pad.is_some_and(|s| s.zoom_delta != 0.)
+            && interactions.iter().all(|i| *i == Interaction::None)
+    }
+
+    if !world.run_system_cached(camera_only).unwrap_or(false) {
+        return false;
+    }
+    zoom_camera(world);
+    true
+}
+
+fn apply_zoom(
     mut wheel: bevy::prelude::MessageReader<MouseWheel>,
     windows: bevy::prelude::Query<(Entity, &Window), With<PrimaryWindow>>,
     terrain: Option<Res<creature_grounding::SelectedTerrain>>,
@@ -400,6 +438,37 @@ mod tests {
             Projection::Orthographic(projection) => projection.scale,
             _ => panic!("expected orthographic camera"),
         }
+    }
+
+    #[cfg(feature = "gpu-runtime")]
+    #[test]
+    fn wheel_crossing_a_tick_boundary_zooms_once_and_respects_ui_capture() {
+        use bevy::prelude::Interaction;
+        let (mut app, window, camera) = zoom_app(1.0);
+        let event = || MouseWheel {
+            unit: MouseScrollUnit::Line,
+            x: 0.,
+            y: 1.,
+            window,
+        };
+        app.world_mut().write_message(event());
+        assert!(try_scroll_between_ticks(app.world_mut()));
+        let zoomed = zoom_scale(1., 1., None);
+        assert_eq!(camera_scale(&app, camera), zoomed);
+        app.update();
+        assert_eq!(camera_scale(&app, camera), zoomed);
+
+        // The reverse transition also retains a previous frame's event.
+        scroll(&mut app, window, &[(MouseScrollUnit::Line, -1.)]);
+        let restored = camera_scale(&app, camera);
+        assert!((restored - 1.).abs() < 1e-6);
+        assert!(try_scroll_between_ticks(app.world_mut()));
+        assert_eq!(camera_scale(&app, camera), restored);
+
+        app.world_mut().spawn(Interaction::Hovered);
+        app.world_mut().write_message(event());
+        assert!(!try_scroll_between_ticks(app.world_mut()));
+        assert_eq!(camera_scale(&app, camera), restored);
     }
 
     #[test]

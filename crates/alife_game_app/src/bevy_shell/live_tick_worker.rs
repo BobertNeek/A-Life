@@ -141,13 +141,18 @@ fn input_waiting(world: &World) -> bool {
         || world
             .get_resource::<Messages<WindowCloseRequested>>()
             .is_some_and(|events| !events.is_empty())
-        || world
-            .get_resource::<Messages<MouseWheel>>()
-            .is_some_and(|events| !events.is_empty())
 }
 
 fn drive_desktop_update(world: &mut World) {
-    let wait = input_waiting(world);
+    // A live tick can outlast many display frames. Only the camera projection
+    // changes on a plain scroll, so don't wait for ownership of the world.
+    // Preserve normal Update ordering for resets, clicks and UI input.
+    let wait = input_waiting(world)
+        || (world.non_send_resource::<LiveTickWorker>().busy
+            && world
+                .get_resource::<Messages<MouseWheel>>()
+                .is_some_and(|events| !events.is_empty())
+            && !crate::production_voxel_renderer::try_scroll_between_ticks(world));
     let dt = world.resource::<Time>().delta_secs();
     let completed = {
         let mut worker = world.non_send_resource_mut::<LiveTickWorker>();
