@@ -907,7 +907,7 @@ impl WorldOrganismRecord {
         let original_state_graph = self.state_graph.clone();
         let next_age = self.age_at(next_tick)?;
         let result = (|| -> Result<(), ScaffoldContractError> {
-            let mut next = self.biochemistry.advance_with_organ_aging(
+            let next = self.biochemistry.advance_with_organ_aging(
                 next_tick,
                 next_age,
                 event,
