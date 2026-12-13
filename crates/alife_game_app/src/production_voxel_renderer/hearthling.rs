@@ -377,7 +377,6 @@ pub(super) fn spawn(world: &mut World, root: Entity, appearance: CreatureAppeara
     let Some(server) = world.get_resource::<AssetServer>() else {
         return;
     };
-    let scene = server.load(GltfAssetLabel::Scene(0).from_asset(PATH));
     let gltf: Handle<Gltf> = server.load(PATH);
     world.entity_mut(root).insert((
         HearthlingVisual::new(appearance),
@@ -386,7 +385,6 @@ pub(super) fn spawn(world: &mut World, root: Entity, appearance: CreatureAppeara
     world
         .spawn((
             Name::new("Approved Hearthling skinned scene"),
-            SceneRoot(scene),
             HearthlingModel {
                 gltf,
                 model: 0,
@@ -418,103 +416,163 @@ impl HearthlingModel {
     }
 }
 
+// Convert the vertical span of the view to the equivalent distance in a
+// portrait camera. At 1080p the authored 22/52 m cuts correspond to an
+// adult about 82/35 pixels tall. A zoomed portrait keeps the fine groom
+// even if the camera itself has not moved.
+fn projected_distance(span: f32, viewport_height: f32, size: f32) -> f32 {
+    span * (1080. / viewport_height) / (0.60 * size)
+}
+
+fn model_lod(distance: f32, current: usize, [mid, far]: [f32; 2]) -> usize {
+    // Keep the 3 m band in reference-camera units so breathing and camera
+    // movement near either cut do not continually respawn the armature.
+    let near_cut = mid + if current == 0 { 1.5 } else { -1.5 };
+    let far_cut = far + if current == 2 { -1.5 } else { 1.5 };
+    if distance >= far_cut {
+        2
+    } else if distance >= near_cut {
+        1
+    } else {
+        0
+    }
+}
+
 pub(super) fn update_models(
+    mut commands: Commands,
     server: Option<Res<AssetServer>>,
     spawner: Option<Res<bevy::scene::SceneSpawner>>,
-    mut handles: Local<Option<[(Handle<Gltf>, Handle<Scene>); 4]>>,
+    mut handles: Local<Option<[Handle<Gltf>; 4]>>,
+    mut warmup: Local<Option<(Entity, u8)>>,
+    gltfs: Option<Res<Assets<Gltf>>>,
+    scenes: Option<Res<Assets<Scene>>>,
+    materials: Option<Res<Assets<StandardMaterial>>>,
     cameras: Query<
-        (&Transform, &Projection),
+        (&Transform, &Projection, &Camera),
         (With<Fvr03ProductionVoxelCamera>, Without<HearthlingModel>),
     >,
-    terrain: Option<Res<creature_grounding::SelectedTerrain>>,
     roots: Query<(&Transform, &HearthlingVisual), Without<HearthlingModel>>,
     mut models: Query<(
+        Entity,
         &ChildOf,
         Option<&SceneInstance>,
         &mut HearthlingModel,
-        &mut SceneRoot,
+        Option<&mut SceneRoot>,
         &mut Transform,
     )>,
 ) {
-    let (Some(server), Some(camera)) = (server, cameras.iter().next()) else {
+    let (Some(server), Some(camera), Some(gltfs), Some(scenes), Some(materials)) =
+        (server, cameras.iter().next(), gltfs, scenes, materials)
+    else {
         return;
     };
-    let handles = handles.get_or_insert_with(|| {
-        LOD_PATHS.map(|path| {
-            (
-                server.load(path),
-                server.load(bevy::gltf::GltfAssetLabel::Scene(0).from_asset(path)),
-            )
-        })
+    // Load each file once. Resolve the exact scene owned by that GLTF rather
+    // than racing a second, labelled load against the parent. The scene-ready
+    // observer needs the animation table and source materials immediately.
+    let handles = handles.get_or_insert_with(|| LOD_PATHS.map(|path| server.load(path)));
+    let ready = handles.each_ref().map(|handle| {
+        let gltf = gltfs.get(handle)?;
+        let scene = gltf.scenes.first()?;
+        (scenes.contains(scene) && gltf.materials.iter().all(|m| materials.contains(m)))
+            .then_some(scene)
     });
-    let eye = island::viewing_eye(
-        camera.0,
-        camera.1,
-        terrain.as_ref().map(|terrain| terrain.0.surface().as_ref()),
-    );
-    let [mid, far] = stage_art().lod_switch_distance_m;
-    for (parent, instance, mut model, mut scene, mut pose) in &mut models {
+    let viewport_height = camera.2.physical_viewport_size().map_or(1080, |s| s.y);
+    if viewport_height == 0 {
+        return;
+    }
+    // In map view the projection alone determines size. In perspective
+    // use camera depth, with a radial bound for offscreen actors. Otherwise
+    // turning away would promote an entire distant herd behind the camera.
+    let eye = camera.0.translation;
+    let forward = camera.0.forward();
+    let (slope, fixed) = match camera.1 {
+        Projection::Perspective(p) => (2. * (0.5 * p.fov).tan(), None),
+        Projection::Orthographic(p) => {
+            let height = match p.scaling_mode {
+                bevy::camera::ScalingMode::FixedVertical { viewport_height } => {
+                    viewport_height * p.scale
+                }
+                _ => p.area.height(),
+            };
+            if height <= 0. {
+                return;
+            }
+            (0., Some(height))
+        }
+        Projection::Custom(_) => (0.60, None),
+    };
+    let art = stage_art();
+    // First use of the detailed skin, eyes and morphs queues separate GPU
+    // pipelines. Let one resident near the centre of the opening view draw
+    // them during startup. Otherwise the first dolly can show just wisps
+    // and eyes while the solid skin compiles. Never spawn a spare rig.
+    if warmup.is_none() {
+        *warmup = models
+            .iter()
+            .filter_map(|(entity, parent, ..)| {
+                let (root, _) = roots.get(parent.parent()).ok()?;
+                let offset = root.translation - eye;
+                let depth = offset.dot(*forward);
+                (depth > 0.).then(|| (entity, (offset - *forward * depth).length_squared()))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(entity, _)| (entity, 120));
+    }
+    for (entity, parent, instance, mut model, scene, mut pose) in &mut models {
         let Ok((root, visual)) = roots.get(parent.parent()) else {
             continue;
         };
         let stage = visual.stage;
         let elder = stage == "Elder";
-        let distance = eye.distance(root.translation);
-        // 3.0 m hysteresis band prevents SceneRoot despawn/respawn thrashing as creatures walk past thresholds.
-        let current_lod = model.lod();
-        let target_lod = match current_lod {
-            0 => {
-                if distance >= far + 1.5 {
-                    2
-                } else if distance >= mid + 1.5 {
-                    1
-                } else {
-                    0
+        let size = art.stages[stage].scale;
+        let span = fixed.unwrap_or_else(|| {
+            let offset = root.translation - eye;
+            let depth = offset.dot(*forward).max(0.);
+            // Continuous at the camera plane and at the edge of the view.
+            slope * depth.max(offset.length() - 0.2 * depth)
+        });
+        let distance = projected_distance(span, viewport_height as f32, size);
+        let mut target_lod = model_lod(distance, model.lod(), art.lod_switch_distance_m);
+        if let Some((chosen, remaining)) = warmup.as_mut() {
+            if entity == *chosen && *remaining > 0 && ready[if elder { 3 } else { 0 }].is_some() {
+                target_lod = 0;
+                if model.lod() == 0 && instance.is_some() {
+                    *remaining -= 1;
                 }
             }
-            1 => {
-                if distance >= far + 1.5 {
-                    2
-                } else if distance < mid - 1.5 {
-                    0
-                } else {
-                    1
-                }
-            }
-            _ => {
-                if distance < mid - 1.5 {
-                    0
-                } else if distance < far - 1.5 {
-                    1
-                } else {
-                    2
-                }
-            }
-        };
+        }
         let target = if target_lod == 0 && elder {
             3
         } else {
             target_lod
         };
-        let scale = Vec3::splat(stage_art().stages[stage].scale);
+        let scale = Vec3::splat(size);
         if pose.scale != scale {
             pose.scale = scale;
         }
-        if (model.model, model.elder) != (target, elder) {
+        if scene.is_none() || (model.model, model.elder) != (target, elder) {
+            let Some(next) = ready[target] else {
+                continue;
+            };
             // Bevy queues the spawn before the scene assets are ready. A
             // despawn of a pending instance cannot remove its future children.
             // Finish the current request first, then switch directly to the
             // latest requested age/LOD without leaving a second rig behind.
-            if !spawner
-                .as_ref()
-                .zip(instance)
-                .is_some_and(|(spawner, id)| spawner.instance_is_ready(**id))
-                || !server.is_loaded_with_dependencies(handles[target].0.id())
-            {
-                continue;
+            if let Some(mut scene) = scene {
+                if !spawner
+                    .as_ref()
+                    .zip(instance)
+                    .is_some_and(|(spawner, id)| spawner.instance_is_ready(**id))
+                {
+                    continue;
+                }
+                scene.0 = next.clone();
+            } else {
+                // Spawn directly at the requested detail. A faraway crowd
+                // should never need a full set of close-up rigs at startup.
+                commands.entity(entity).insert(SceneRoot(next.clone()));
             }
-            model.gltf = handles[target].0.clone();
-            scene.0 = handles[target].1.clone();
+            model.gltf = handles[target].clone();
             model.model = target;
             model.elder = elder;
             model.stage = stage;
@@ -1325,6 +1383,22 @@ pub(super) fn animate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coat_detail_tracks_pixel_height_and_retains_each_side_of_the_cut() {
+        let cuts = stage_art().lod_switch_distance_m;
+        let lod = |span, height, size| model_lod(projected_distance(span, height, size), 1, cuts);
+        assert_eq!(lod(10., 1080., 1.), 0);
+        assert_eq!(lod(10., 1080., 0.56), 1);
+        assert_eq!(lod(5., 1080., 0.56), 0);
+        assert_eq!(lod(20., 2160., 1.), 0);
+        assert_eq!(lod(20., 1080., 1.), 1);
+        assert_eq!(lod(40., 1080., 1.), 2);
+        for (i, cut) in cuts.into_iter().enumerate() {
+            assert_eq!(model_lod(cut + 1., i, cuts), i);
+            assert_eq!(model_lod(cut - 1., i + 1, cuts), i + 1);
+        }
+    }
 
     #[test]
     fn mane_grows_only_on_adult_males() {

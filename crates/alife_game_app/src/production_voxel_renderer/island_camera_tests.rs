@@ -146,6 +146,44 @@ fn camera_scene(profile_id: ProductionFrontendProfileId) -> Fvr03ProductionVoxel
 }
 
 #[test]
+fn field_camera_allows_a_low_lens_but_clears_water_and_uphill_corners() {
+    let pose = Transform::from_xyz(0., 0.58, 0.);
+    let lens = PerspectiveProjection {
+        near: 0.12,
+        fov: 1.1,
+        aspect_ratio: 16. / 9.,
+        ..default()
+    };
+    assert!(field_camera_floor(&pose, &lens, |_| 0.) < pose.translation.y);
+    assert!(field_camera_floor(&pose, &lens, |_| 2.) >= 2.42);
+    let bank = |at: Vec2| (at.x * 3. - at.y * 4.).max(0.);
+    let floor = field_camera_floor(&pose, &lens, bank);
+    let drop = lens.near * (0.5 * lens.fov).tan();
+    assert!(floor > bank(Vec2::new(drop * lens.aspect_ratio, -lens.near)) + drop);
+
+    let mut app = fixture(false);
+    let island = alife_world::island_v2_terrain();
+    let bed = island.surface().height(99.25, 188.).unwrap();
+    app.insert_resource(creature_grounding::SelectedTerrain(island));
+    let low = spawn_camera(
+        &mut app,
+        Transform::from_xyz(99.25, bed + 0.81, 188.),
+        Projection::Perspective(lens.clone()),
+    );
+    let buried = spawn_camera(
+        &mut app,
+        Transform::from_xyz(99.25, bed - 0.02, 188.),
+        Projection::Perspective(lens),
+    );
+    app.update();
+    assert_eq!(
+        app.world().get::<Transform>(low).unwrap().translation.y,
+        bed + 0.81
+    );
+    assert!(app.world().get::<Transform>(buried).unwrap().translation.y >= bed + 0.42);
+}
+
+#[test]
 fn reset_view_restores_default_zoom_but_mode_switches_preserve_it() {
     for profile in ProductionFrontendProfileId::all() {
         for terrain_bound in [false, true] {

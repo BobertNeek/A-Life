@@ -337,6 +337,9 @@ fn configure_scene(
     for child in children.iter_descendants(ready.entity) {
         let mut entity = commands.entity(child);
         entity.insert(bevy::picking::Pickable::IGNORE);
+        if meshes.contains(child) {
+            entity.insert(PortraitObstacle);
+        }
         if pavilion {
             if let Ok((mesh, Some(material))) = meshes.get(child) {
                 let part = |prefix: &str| {

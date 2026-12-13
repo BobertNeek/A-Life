@@ -6229,6 +6229,63 @@ fn handle_fvr04_camera_follow_input(
     }
 }
 
+// The field camera has a fixed starting distance. Continuing to zoom a
+// followed creature past the medium view brings the lens to its eye level.
+// The optical zoom alone would still leave a one-metre adult 24 m away.
+fn portrait_zoom(fov: f32) -> f32 {
+    ((0.94 - fov) / (0.94 - 0.55)).clamp(0., 1.)
+}
+
+fn field_portrait(field: Transform, body: Vec3, yaw: f32, size: f32, amount: f32) -> Transform {
+    if amount <= 0. {
+        return field;
+    }
+    let t = amount.clamp(0., 1.);
+    let t = t * t * (3. - 2. * t);
+    let start = field.translation - body - Vec3::Y * 0.70;
+    let radius = start.x.hypot(start.z);
+    let heading = start.z.atan2(start.x);
+    // Interpolate the shortest horizontal arc without rolling the horizon.
+    // Turn near the subject so an about-face doesn't swing through the valley.
+    let delta = yaw - heading;
+    let angle = heading + delta.sin().atan2(delta.cos()) * t * t;
+    let (sin, cos) = angle.sin_cos();
+    // Reserve headroom for the raised ears and inherited crest. They
+    // extend above the reference rig, particularly on hatchlings.
+    let reach = radius * (3.18 * size / radius).powf(t);
+    let slope = (start.y / radius) * (1. - t) + 0.11 * t;
+    let focus = body + Vec3::Y * (0.70 * (1. - t) + 0.73 * size * t);
+    Transform::from_translation(focus + Vec3::new(cos, slope, sin) * reach)
+        .looking_at(focus, Vec3::Y)
+}
+
+#[derive(bevy::prelude::Component)]
+struct PortraitObstacle;
+
+// A lens can be just *inside* a post. Trace outwards from the face and
+// include a little space behind the camera as well as the near plane.
+fn portrait_heading(
+    field: Transform,
+    body: Vec3,
+    yaw: f32,
+    size: f32,
+    mut blocked: impl FnMut(Vec3, Vec3) -> bool,
+) -> f32 {
+    let face = body + Vec3::Y * (0.87 * size);
+    for offset in [0.43, -0.43, 0., 0.86, -0.86, 1.32, -1.32] {
+        let angle = yaw + offset;
+        let lens = field_portrait(field, body, angle, size, 1.);
+        let eye = lens.translation - lens.forward() * 0.18;
+        if [0., -0.28, 0.28]
+            .into_iter()
+            .all(|side| !blocked(face + lens.right() * (side * size), eye))
+        {
+            return angle;
+        }
+    }
+    yaw + 0.43
+}
+
 /// Approaching a followed individual moves from the field camera into an eye-level
 /// three-quarter portrait. The heading is latched on entry so a head turn is an
 /// expression, not a camera cut. Normal field framing is unchanged at all profiles.
@@ -6255,6 +6312,8 @@ fn encounter_camera(field: Transform, body: Vec3, yaw: f32, amount: f32) -> Tran
     reason = "Bevy injects independent ECS queries and camera state."
 )]
 fn sync_fvr04_camera_follow(
+    mut rays: bevy::picking::mesh_picking::ray_cast::MeshRayCast,
+    obstacles: bevy::prelude::Query<(), With<PortraitObstacle>>,
     scene: Res<Fvr03ProductionVoxelSceneResource>,
     time: Res<bevy::prelude::Time>,
     ux: Option<Res<Fvr05ProductionUxStateResource>>,
@@ -6263,7 +6322,11 @@ fn sync_fvr04_camera_follow(
     frame: Option<Res<LiveBrainPresentationFrameResource>>,
     entity_map: Res<BevyEntityMap>,
     roots: bevy::prelude::Query<
-        (&ProductionCreatureAssemblyRoot, &Transform),
+        (
+            &ProductionCreatureAssemblyRoot,
+            &Transform,
+            Option<&hearthling::HearthlingVisual>,
+        ),
         Without<Fvr03ProductionVoxelCamera>,
     >,
     mut cameras: bevy::prelude::Query<
@@ -6274,7 +6337,7 @@ fn sync_fvr04_camera_follow(
         ),
         Without<ProductionCreatureAssemblyRoot>,
     >,
-    mut portrait: Local<Option<(WorldEntityId, f32)>>,
+    mut portrait: Local<Option<(WorldEntityId, f32, f32)>>,
     mut glide: Local<Option<(WorldEntityId, Transform, f32)>>,
 ) {
     let Some(id) = follow.target_stable_id.filter(|_| follow.enabled) else {
@@ -6282,11 +6345,16 @@ fn sync_fvr04_camera_follow(
         *glide = None;
         return;
     };
-    let Some(body) = entity_map
+    let Some((body, size)) = entity_map
         .bevy_entity(id)
         .and_then(|e| roots.get(e).ok())
-        .filter(|(root, _)| root.stable_id == id)
-        .map(|(_, pose)| pose.translation)
+        .filter(|(root, _, _)| root.stable_id == id)
+        .map(|(_, pose, visual)| {
+            (
+                pose.translation,
+                visual.map_or(1., hearthling::HearthlingVisual::portrait_scale),
+            )
+        })
     else {
         *portrait = None;
         *glide = None;
@@ -6298,26 +6366,78 @@ fn sync_fvr04_camera_follow(
     });
     let extent = production_camera_extent(scene.profile_id);
     for (mut transform, camera, projection) in &mut cameras {
-        let height = projection.map_or(extent, island::view_height);
-        let amount = (camera_navigation::FIELD_HEIGHT - height)
-            / (camera_navigation::FIELD_HEIGHT - camera_navigation::ENCOUNTER_HEIGHT);
-        let field = if projection
-            .is_some_and(|projection| matches!(projection, Projection::Perspective(_)))
-        {
-            island::field_view(body)
-        } else {
-            production_follow_camera_transform(camera.mode, extent, body)
+        let (field, amount, perspective) = match projection {
+            Some(Projection::Perspective(p)) => {
+                (island::field_view(body), portrait_zoom(p.fov), true)
+            }
+            _ => {
+                let height = projection.map_or(extent, island::view_height);
+                let amount = (camera_navigation::FIELD_HEIGHT - height)
+                    / (camera_navigation::FIELD_HEIGHT - camera_navigation::ENCOUNTER_HEIGHT);
+                (
+                    production_follow_camera_transform(camera.mode, extent, body),
+                    amount,
+                    false,
+                )
+            }
         };
-        if amount <= 0.0 || !allow_portrait {
+        if !allow_portrait || portrait.is_some_and(|(shown, _, _)| shown != id) {
             *portrait = None;
-        } else if portrait.is_none_or(|(shown, _)| shown != id) {
+        }
+        if allow_portrait && amount > 0. && portrait.is_none() {
             *portrait = frame
                 .as_deref()
                 .and_then(|f| f.current.object(id))
                 .filter(|o| o.kind == WorldObjectKind::Agent && !o.consumed)
-                .map(|o| (id, o.body_yaw));
+                .map(|o| {
+                    use bevy::picking::mesh_picking::ray_cast::{
+                        MeshRayCastSettings, RayCastVisibility,
+                    };
+                    use bevy::prelude::{Dir3, Ray3d};
+                    // Only test on entry. Keep the chosen side when the
+                    // creature glances around, without raycasts per frame.
+                    let heading = if perspective && !obstacles.is_empty() {
+                        let obstacle = |e| obstacles.contains(e);
+                        let settings = MeshRayCastSettings::default()
+                            .with_visibility(RayCastVisibility::Visible)
+                            .with_filter(&obstacle)
+                            .always_early_exit();
+                        portrait_heading(field, body, o.body_yaw, size, |origin, end| {
+                            let delta = end - origin;
+                            let Ok(direction) = Dir3::new(delta) else {
+                                return false;
+                            };
+                            rays.cast_ray(Ray3d::new(origin, direction), &settings)
+                                .first()
+                                .is_some_and(|(_, hit)| hit.distance <= delta.length())
+                        })
+                    } else if perspective {
+                        o.body_yaw + 0.43
+                    } else {
+                        o.body_yaw
+                    };
+                    (id, heading, 0.)
+                });
         }
-        let next = portrait.map_or(field, |(_, yaw)| encounter_camera(field, body, yaw, amount));
+        let mut next = field;
+        if let Some((_, yaw, shown)) = portrait.as_mut() {
+            if perspective {
+                // Ease wheel detents in both directions without chasing a
+                // changing heading or creating a new scene on every frame.
+                let blend = 1. - (-8. * time.delta_secs().min(0.1)).exp();
+                *shown += (amount - *shown) * blend;
+                if (*shown - amount).abs() < 0.001 {
+                    *shown = amount;
+                }
+                next = field_portrait(field, body, *yaw, size, *shown);
+            } else {
+                *shown = amount;
+                next = encounter_camera(field, body, *yaw, amount);
+            }
+            if *shown <= 0. && amount <= 0. {
+                *portrait = None;
+            }
+        }
         if glide.as_ref().is_some_and(|(target, _, _)| *target != id) {
             *glide = None;
         }
@@ -7107,6 +7227,54 @@ mod tests {
     use super::*;
     use alife_core::{OrganismId, Tick, WorldEntityId};
     use alife_world::{HeadlessScenarioBuilder, WorldObjectKind};
+
+    #[test]
+    fn portrait_chooses_the_clear_side_of_a_post() {
+        let body = Vec3::new(99.25, 9.84, 186.4);
+        let field = island::field_view(body);
+        let yaw = std::f32::consts::FRAC_PI_2;
+        let post = body + Vec3::new(-0.8, 0.9, 2.1);
+        let blocked = |start: Vec3, end: Vec3| {
+            let t = (post.z - start.z) / (end.z - start.z);
+            (0.0..=1.0).contains(&t) && (start.lerp(end, t).x - post.x).abs() < 0.25
+        };
+        let angle = portrait_heading(field, body, yaw, 1., blocked);
+        assert!(field_portrait(field, body, angle, 1., 1.).translation.x > body.x);
+        assert_eq!(
+            portrait_heading(field, body, yaw, 1., |_, _| false),
+            yaw + 0.43
+        );
+    }
+
+    #[test]
+    fn perspective_approach_keeps_feet_and_ears_in_view_at_every_age() {
+        let body = Vec3::new(99., 10., 186.);
+        let field = island::field_view(body);
+        assert_eq!(portrait_zoom(island::FIELD_FOV), 0.);
+        assert!((portrait_zoom(0.55) - 1.).abs() < 1e-5);
+        assert_eq!(field_portrait(field, body, 0., 1., 0.), field);
+        for size in [0.56, 0.68, 0.86, 1., 0.99] {
+            for yaw in [0., 1.57, -2.7, 4.7] {
+                let mut previous = f32::INFINITY;
+                for step in 0..=40 {
+                    let pose = field_portrait(field, body, yaw, size, step as f32 / 40.);
+                    let radius = pose.translation.distance(body);
+                    assert!(radius < previous);
+                    previous = radius;
+                    assert!(pose.right().y.abs() < 0.001);
+                    if step == 40 {
+                        assert!(pose.translation.y > body.y + 0.43);
+                        for h in [0., 1.48] {
+                            let offset = body + Vec3::Y * (h * size) - pose.translation;
+                            let depth = offset.dot(*pose.forward());
+                            assert!(depth > 0.);
+                            assert!(offset.dot(*pose.up()).abs() < depth * 0.275_f32.tan());
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[cfg(feature = "gpu-runtime")]
     use crate::bevy_shell::{

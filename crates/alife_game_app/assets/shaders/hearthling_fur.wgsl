@@ -93,6 +93,9 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
         let vr = (view.view_from_world * vec4(reflection, 0.0)).xyz;
         let sky = smoothstep(0.02, 0.87, reflection.y);
         var aperture = 1.0;
+        var pupil = 0.0;
+        var iris_light = vec3(0.0);
+        var canopy = vec3(0.0);
         var window_light = smoothstep(0.96, 0.998, dot(vr, normalize(vec3(-0.39, 0.53, 0.75))));
 #ifdef VERTEX_UVS_B
         // Coordinates are centred on each cornea, +Y toward the upper lid.
@@ -101,7 +104,9 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
         let iris = in.uv_b;
         let radius = length(iris);
         let lid = 1.0 - 0.68*smoothstep(-0.12,0.64,iris.y+0.32*iris.x*iris.x);
-        let ring = smoothstep(0.48,0.60,radius) * (1.0-smoothstep(0.74,0.89,radius));
+        let aa = min(0.14, fwidth(radius) * 0.60);
+        pupil = 1.0 - smoothstep(0.475-aa,0.505+aa,radius);
+        let ring = (1.0-pupil) * (1.0-smoothstep(0.74,0.86+aa,radius));
         let angle = atan2(iris.y,iris.x+0.00001);
         let striae = sin(angle*39.0 + sin(17.0*angle) + 2.5*radius) * 0.19
             + 0.15*sin(angle*73.0 - 4.0*radius);
@@ -109,8 +114,14 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
         // Light gathered below the pupil gives the gaze a warm crescent.
         // Leave the pupil and the narrow outer iris border dark.
         let lower = smoothstep(-0.34,0.56,-iris.y);
-        let honey = mix(vec3(0.24,0.073,0.017),vec3(0.86,0.348,0.063),lower);
-        let pigment = mix(surface.material.base_color.rgb,honey*(1.0+detail*striae),ring*0.86);
+        let honey = mix(vec3(0.135,0.032,0.009),vec3(0.88,0.366,0.071),lower);
+        let stroma = honey*(1.0+detail*striae);
+        let pigment = mix(surface.material.base_color.rgb,stroma,ring*0.90);
+        // Indirect light enters the iris opposite the brightest part of the
+        // cornea. Keep the inner pupil and the limbal ring free of gold.
+        let crescent = smoothstep(-0.21,0.64,0.24*iris.x-iris.y);
+        let inner_ring = 1.0 - smoothstep(0.55,0.76,radius);
+        iris_light = stroma * ring * (0.012+0.22*crescent+0.042*inner_ring) * lid;
         let corner = smoothstep(0.83,1.07,radius);
         // The lids block the environment as well as the direct light.
         // Attenuate the grazing reflection at both corners of the eye.
@@ -118,19 +129,29 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
         surface.material.base_color = vec4(pigment*lid*(1.0-0.68*corner),1.0);
         // A soft oval reflection with a small trailing glint. Limit its
         // energy once the reflected patch becomes smaller than a pixel.
-        let lens = iris + vr.xy * 0.14;
-        let spot = length((lens - vec2(-0.32,0.295)) * vec2(0.87,1.16));
+        let lens = iris + vr.xy * 0.18;
+        let glint_offset = lens - vec2(-0.29,0.285);
+        let spot = length(vec2(glint_offset.x-0.30*glint_offset.y,glint_offset.y*1.23));
         let width = max(fwidth(spot)*0.56,0.038);
         let edge = 1.0 - smoothstep(0.127-width,0.127+width,spot);
-        let pin = 1.0 - smoothstep(0.01,0.065+min(width,0.14),length(lens-vec2(0.26,-0.25)));
+        let pin = 1.0 - smoothstep(0.01,0.057+min(width,0.14),length(lens-vec2(0.31,-0.24)));
         let resolved = min(1.0,0.15/width);
-        window_light = (edge*0.76 + pin*0.095)*resolved*resolved + 0.22*window_light;
+        window_light = (edge*1.24 + pin*0.24)*resolved*resolved + 0.22*window_light;
+        let sky_band = lens.y + 0.53*lens.x*lens.x + 0.12*lens.x;
+        let arc = 1.0 - smoothstep(0.025,0.35+aa,abs(sky_band-0.39));
+        canopy = vec3(0.026,0.047,0.076)*arc*(1.0-corner)
+            + vec3(0.17,0.124,0.08)*(1.0-smoothstep(0.07,0.235,spot))*resolved;
 #endif
         let fill = clamp(lights.ambient_color.rgb * view.exposure * 12.0, vec3(0.05), vec3(1.0));
-        let reflected = fill * (vec3(0.014,0.036,0.064)*sky + vec3(1.87,1.8,1.67)*window_light);
+        let reflected = fill * (vec3(0.008,0.017,0.032)*sky + vec3(1.87,1.8,1.67)*window_light
+            + canopy + iris_light);
         let eye = apply_pbr_lighting(surface);
         var result: FragmentOutput;
-        result.color = main_pass_post_lighting_processing(surface, vec4((eye.rgb + reflected)*aperture, eye.a));
+        // The sky reflected by a clear lens stays visible over a dark pupil.
+        // Suppress the grey ambient floor there while preserving bright glints.
+        let veil = min(eye.rgb, lights.ambient_color.rgb * view.exposure * 0.12);
+        let color = eye.rgb - veil*(0.79*pupil) + reflected;
+        result.color = main_pass_post_lighting_processing(surface, vec4(color*aperture,eye.a));
         return result;
     }
     // Hair cards already carry authored strand pigment. Leave the detailed
@@ -159,18 +180,21 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
     if guard_hair {
         let tile = fract(in.uv * 4.0);
         let end_fade = smoothstep(0.01,0.17,tile.y) * (1.0-smoothstep(0.76,0.98,tile.y));
-        let edge = 1.0-smoothstep(0.32,0.49,abs(tile.x-0.5));
+        let edge = 1.0-smoothstep(0.23,0.49,abs(tile.x-0.5));
         let grazing = 1.0-smoothstep(0.085,0.48,abs(dot(n,v)));
         opacity = card_alpha * end_fade * edge * grazing * mix(0.83,0.58,wet);
 #ifdef VERTEX_UVS_B
         if in.uv_b.y < -2.5 {
-            opacity = card_alpha * end_fade * edge * mix(0.54,0.32,wet);
+            // Unequal lengths and tapered ends keep the tail silhouette
+            // soft when a few broad wisps overlap against bright sky.
+            let taper = smoothstep(0.02,0.34,tile.y - 0.49*abs(tile.x-0.5));
+            opacity = card_alpha * end_fade * edge * taper * mix(0.52,0.32,wet);
         } else if in.uv_b.y > 1.5 {
             // Raised locks are visible head-on. Taper them through the
             // hairline and keep the fine fibres individually translucent.
             let shaft = -in.uv_b.x - 2.0;
             let ends = smoothstep(0.0,0.18,shaft)*(1.0-smoothstep(0.76,1.0,shaft));
-            opacity = card_alpha * ends * edge * mix(0.93,0.67,wet);
+            opacity = card_alpha * ends * edge * mix(0.78,0.60,wet);
         } else if in.uv_b.x < -1.5 {
             opacity *= 0.42;
         }
@@ -201,7 +225,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
     }
     if lock {
         let phase = clamp(-2.0-zones.x,0.0,1.0);
-        let lightness = 0.68 + 0.28*smoothstep(0.05,0.71,phase);
+        let lightness = 0.56 + 0.47*smoothstep(0.05,0.76,phase);
         dye_base = coat_pigment(traits,0.128,zones) * lightness;
         if zones.y > 7.5 {
             dye_base = mix(dye_base,vec3(0.83,0.72,0.56),0.69);
@@ -211,34 +235,43 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
         if zones.y > 13.5 {
             dye_base = mix(dye_base,vec3(0.95,0.80,0.62),0.84);
         }
-        dye_base *= 0.70 + card_alpha*0.20 + 0.15*sin(207.0*in.uv.x);
+        dye_base *= 0.77 + card_alpha*0.19 + 0.17*sin(207.0*in.uv.x);
     }
     let camera_offset = view.world_position - in.world_position.xyz;
-    var distance_sq = dot(camera_offset, camera_offset);
-    if surface.is_orthographic {
-        let height = 2.0 / abs(view.clip_from_view[1].y);
-        distance_sq = height * height;
-    }
-    let detail = select(0.0, 1.0 - smoothstep(144.0, 324.0, distance_sq), hero_coat);
-    let direction = groom.rg * 2.0 - 1.0;
-    let across = vec2(-direction.y, direction.x) * inverseSqrt(max(dot(direction,direction), 0.001));
-    let strand_uv = select(in.uv,vec2(zones.y*0.14,-zones.x*0.09),lock);
-    let footprint = length(vec2(dot(dpdx(strand_uv),across), dot(dpdy(strand_uv),across)));
-    let comb = detail * coverage * (1.0 - smoothstep(0.00084,0.0024,footprint));
+    // Match mesh selection when a long lens magnifies a distant animal.
+    let span = 2.0 / abs(view.clip_from_view[1].y);
+    let distance_sq = select(dot(camera_offset, camera_offset), 1.0, surface.is_orthographic)
+                    * span * span;
+    let detail = select(0.0, 1.0 - smoothstep(81.0, 196.0, distance_sq), hero_coat);
+    var comb = 0.0;
     var tuft = 0.0;
-    if comb > 0.0 {
-        let fine = 1.0 - smoothstep(0.00022,0.00068,footprint);
-        let curl = fibres(strand_uv, across, 42.0);
-        let flick = across + (0.26 * curl) * direction;
-        let locks = fibres(strand_uv, flick, 104.0);
-        // Vary the phase along a lock to break up parallel comb marks.
-        let streak = fibres(strand_uv + across*(0.00044*locks),flick,202.0);
-        var down = 0.0;
-        if fine > 0.0 {
-            down = fibres(strand_uv + across*(0.00032*streak),across - direction*0.13,355.0);
+    var t = vec3(0.0);
+    if hero_coat {
+        // Locks use a constant colour swatch in UV0. Their second UV follows
+        // the sweep, including the bend over the brow and the curled ends.
+        // Reconstruct tangents only for materials with strand lighting.
+        let direction = groom.rg * 2.0 - 1.0;
+        let across = vec2(-direction.y, direction.x) * inverseSqrt(max(dot(direction,direction), 0.001));
+        let strand_uv = select(in.uv,vec2(zones.y*0.14,-zones.x*0.09),lock);
+        t = strand_direction(in.world_position.xyz, strand_uv, n, direction);
+        let footprint = length(vec2(dot(dpdx(strand_uv),across), dot(dpdy(strand_uv),across)));
+        comb = detail * coverage * (1.0 - smoothstep(0.00084,0.0024,footprint));
+        if comb > 0.0 {
+            let fine = 1.0 - smoothstep(0.00022,0.00068,footprint);
+            let curl = fibres(strand_uv, across, 42.0);
+            let flick = across + (0.26 * curl) * direction;
+            let locks = fibres(strand_uv, flick, 104.0);
+            let streak = fibres(strand_uv + across*(0.00044*locks),flick,202.0);
+            var down = 0.0;
+            if fine > 0.0 {
+                down = fibres(strand_uv + across*(0.00032*streak),across - direction*0.13,355.0);
+            }
+            tuft = comb * (0.25*curl + 0.37*locks + 0.67*streak + fine*0.66*down);
+            // Pack darker underfur between overlapping tufts and let the
+            // longest hairs catch the sky. Avoid embossing the short muzzle.
+            let loft = select(0.0,1.0,lock || zones.x > 0.0);
+            dye_base *= max(0.39,1.0 + (0.26 + 0.115*loft)*tuft);
         }
-        tuft = comb * (0.24*curl + 0.31*locks + 0.64*streak + fine*0.66*down);
-        dye_base *= 1.0 + 0.214 * tuft;
     }
     if guard_hair {
         surface.N = unit(mix(n, surface.N, 0.27));
@@ -249,14 +282,15 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
     // Keep the underlying form, with less contrast from the baked ridges
     // when individual fibres can be resolved by the camera.
     surface.N = unit(mix(surface.N, n, max(damp * 0.43,comb * 0.53)));
-    let t = strand_direction(in.world_position.xyz, in.uv, n, direction);
-    surface.N = unit(surface.N + cross(n,t) * (tuft * 0.138));
+    if hero_coat {
+        surface.N = unit(surface.N + cross(n,t) * (tuft * 0.164));
+    }
     let dye = surface.material.base_color.rgb;
     var lit = apply_pbr_lighting(surface);
     // Diffuse sky is cooler and brighter than the reflected light coming
     // up off the soil. Preserve the shape of the muzzle under a canopy.
-    let sky_side = smoothstep(-0.62, 0.83, dot(surface.N, vec3(-0.41,0.86,0.30)));
-    let hemisphere = mix(vec3(0.66,0.56,0.49), vec3(1.12,1.17,1.24), sky_side);
+    let sky_side = smoothstep(-0.49, 0.82, dot(surface.N, vec3(-0.49,0.85,0.20)));
+    let hemisphere = mix(vec3(0.39,0.30,0.28), vec3(1.46,1.49,1.52), sky_side);
     let indirect = lights.ambient_color.rgb * view.exposure;
     // Light scattered through adjacent strands wraps under the forelock
     // and chin. Bound it by the incoming sky and preserve contact shadows.
@@ -264,8 +298,16 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
     let scatter = mix(vec3(0.54,0.39,0.26),vec3(0.34,0.31,0.27),sky_side);
     let wrap = scatter * (1.0 - 0.81*damp);
     lit = vec4(lit.rgb + bounce * (hemisphere - 1.0 + wrap) * coverage, lit.a);
-    var diffuse_rim = mix(dye, vec3(0.7, 0.6, 0.48), 0.30)
-        * lights.ambient_color.rgb * view.exposure * rim * 0.13 * (1.0 - wet * 0.8);
+    // The broad sky lights the guard hairs even in open shade. A narrow
+    // sheen travels across raised locks along the same tangent as the sun.
+    var sheen = rim * (0.11 + 0.32*sky_side);
+    if hero_coat && detail > 0.0 {
+        let half_sky = unit(v + vec3(-0.49,0.85,0.20));
+        let band = strand_lobe(unit(t + n*0.21),half_sky,12.0);
+        sheen += band * sky_side * detail * (0.056+0.19*select(0.0,1.0,lock)) * (1.0+0.33*tuft);
+    }
+    var diffuse_rim = mix(dye, vec3(0.81,0.67,0.53), 0.34)
+        * indirect * sheen * (1.0 - wet * 0.8);
 
     if lights.n_directional_lights > 0u {
         let key = lights.directional_lights[0];
@@ -310,9 +352,10 @@ fn coat_pigment(traits: u32, value: f32, zones: vec2<f32>) -> vec3<f32> {
     // siblings keep dark roots throughout, others have pale sunlit ends.
     if zones.x < -1.5 {
         let ends = smoothstep(0.0,1.0,-zones.x-2.0);
-        let root = pelt * (0.36 + 0.32*crest - 0.12*male);
+        let root = pelt * (0.21 + 0.25*crest - 0.08*male);
         let tip = mix(highlight,cream,0.53*crest*crest);
-        return mix(root,tip,(0.16 + 0.84*crest)*ends*ends) * (0.56 + 0.44*strand);
+        let lift = (0.21+0.79*crest) * smoothstep(0.18,1.0,ends);
+        return mix(root,tip,lift) * (0.56 + 0.44*strand);
     }
 
     let white = smoothstep(0.22,0.49,value);

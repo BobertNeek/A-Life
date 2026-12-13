@@ -846,8 +846,30 @@ pub(super) fn update(
 #[cfg(test)]
 #[path = "island_update_tests.rs"]
 mod update_tests;
+// A hatchling's eyes are well below the old two-metre field-camera floor.
+// Keep the lens above land and water, and check the projected near plane
+// separately so the lower corners cannot cut into an uphill bank.
+fn field_camera_floor(
+    pose: &Transform,
+    lens: &PerspectiveProjection,
+    height: impl Fn(Vec2) -> f32,
+) -> f32 {
+    let eye = pose.translation.xz();
+    let mut floor = height(eye) + 0.42;
+    let half_y = lens.near * (0.5 * lens.fov).tan();
+    let half_x = half_y * lens.aspect_ratio;
+    for x in [-half_x, half_x] {
+        for y in [-half_y, half_y] {
+            let offset = pose.rotation * Vec3::new(x, y, -lens.near);
+            floor = floor.max(height(eye + offset.xz()) - offset.y + 0.06);
+        }
+    }
+    floor
+}
+
 pub(super) fn constrain_camera(
     active: Option<Res<creature_grounding::SelectedTerrain>>,
+    water: Option<Res<water_surface::BakedWater>>,
     mut cameras: Query<(&mut Transform, &mut Projection), With<Fvr03ProductionVoxelCamera>>,
 ) {
     let Some(active) = active else {
@@ -855,12 +877,14 @@ pub(super) fn constrain_camera(
     };
     let field_terrain = is_v2(&active.0);
     for (mut camera, mut projection) in &mut cameras {
-        if field_terrain && matches!(&*projection, Projection::Perspective(_)) {
+        if let (true, Projection::Perspective(lens)) = (field_terrain, &*projection) {
             let surface = active.0.surface();
-            let ground = surface
-                .height(camera.translation.x, camera.translation.z)
-                .unwrap_or(0.);
-            let floor = ground.max(active.0.water_level().unwrap_or(0.)) + 2.;
+            let sea = active.0.water_level().unwrap_or(0.);
+            let floor = field_camera_floor(&camera, lens, |p| {
+                let bed = surface.height(p.x, p.y).unwrap_or(sea);
+                let river = water.as_ref().map_or(sea, |map| map.height(p));
+                bed.max(sea).max(river)
+            });
             if camera.translation.y < floor {
                 camera.translation.y = floor;
             }

@@ -60,6 +60,7 @@ use std::io::Write;
 struct CameraTrack {
     keys: Vec<[f32; 8]>,
     start: Option<f64>,
+    follow: Option<WorldEntityId>,
 }
 
 /// Normalized viewport location for an unattended hover shot. This supplies
@@ -71,6 +72,7 @@ fn review_flight(
     time: Res<Time<bevy::time::Real>>,
     island: Option<Res<island::IslandAssets>>,
     mut track: ResMut<CameraTrack>,
+    follow: Option<ResMut<Fvr04ProductionCreatureFollowResource>>,
     mut cameras: Query<(
         &mut Transform,
         &mut Projection,
@@ -81,6 +83,14 @@ fn review_flight(
         return;
     }
     let now = time.elapsed_secs_f64();
+    // In a follow shot only the lens is scripted. Let the ordinary camera
+    // systems find and follow the actual resident, including age and pose.
+    if let (Some(id), Some(mut state)) = (track.follow, follow) {
+        state.set_if_neq(Fvr04ProductionCreatureFollowResource {
+            enabled: true,
+            target_stable_id: Some(id),
+        });
+    }
     let t = (now - *track.start.get_or_insert(now)) as f32;
     let keys = &track.keys;
     let i = keys
@@ -96,7 +106,9 @@ fn review_flight(
         return;
     }
     for (mut transform, mut projection, mut view) in &mut cameras {
-        transform.set_if_neq(Transform::from_translation(eye).looking_at(aim, Vec3::Y));
+        if track.follow.is_none() {
+            transform.set_if_neq(Transform::from_translation(eye).looking_at(aim, Vec3::Y));
+        }
         *projection = Projection::Perspective(bevy::camera::PerspectiveProjection {
             fov,
             near: 0.12,
@@ -130,8 +142,16 @@ pub(super) fn install(app: &mut App) {
                         })
                         && keys.windows(2).all(|w| w[0][0] < w[1][0]) =>
                 {
-                    app.insert_resource(CameraTrack { keys, start: None })
-                        .add_systems(First, review_flight);
+                    let follow = std::env::var_os("ALIFE_GRAPHICS_CAPTURE_DIR")
+                        .and_then(|_| std::env::var("ALIFE_GRAPHICS_CAPTURE_FOLLOW_ID").ok())
+                        .and_then(|id| id.parse::<u64>().ok())
+                        .map(WorldEntityId);
+                    app.insert_resource(CameraTrack {
+                        keys,
+                        start: None,
+                        follow,
+                    })
+                    .add_systems(First, review_flight);
                 }
                 _ => eprintln!("Invalid ALIFE_GRAPHICS_CAMERA_TRACK, using the player camera"),
             }
