@@ -404,7 +404,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
             let fine_detail = atlas_contact(vec2(1.0,1.0),grit_uv,TURN * dx * 3.24,TURN * dy * 3.24,false);
             grit = blend_contact(grit,fine_detail,grain);
         }
-        let gravel = clamp(1.0 + 2.7 * (grit.contrast - 1.0),0.48,1.72);
+        let gravel = clamp(1.0 + 1.45 * (grit.contrast - 1.0),0.66,1.40);
         let humus = mix(vec3(0.043,0.021,0.010),vec3(0.139,0.079,0.030),dry);
         // Separate the yellow-green ridges of moss from dark soil below.
         // Modulate pigment independently of the surface's geometric normal.
@@ -415,14 +415,14 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
             smoothstep(0.53,1.46,detail.contrast + 0.11*fold));
         let exposed = mix(geographic, mineral, cliff * (1.0 - 0.28 * stain));
         // Cool the recessed leaves, leaving warmer edges in direct light.
-        let jade = mix(vec3(0.29,0.46,0.55),vec3(0.60,0.56,0.33),dry);
+        let jade = mix(vec3(0.48,0.68,0.62),vec3(0.73,0.69,0.42),dry);
         let foliage = mix(jade,vec3(0.87,0.98,0.57),tips);
         let vegetation = exposed * strata * mix(vec3(1.0),foliage,mat);
-        let litter = mix(vegetation,humus, max(0.78 * roots, smoothstep(0.08,0.87,bed)));
+        let litter = mix(vegetation,humus, max(0.52 * roots, smoothstep(0.08,0.87,bed)));
         let flecks = mix(1.0,gravel,0.53 * mat + 0.42 * roots);
         // Preserve mineral variation on steep walls where the atlas clips easily.
-        let contrast_gain = 1.58 + 0.79 * rock - 0.62 * cliff;
-        let recess = mix(1.0, clamp(1.0 + (detail.contrast - 1.0) * contrast_gain,0.36,1.54),strength);
+        let contrast_gain = 0.86 + 0.68 * rock - 0.29 * cliff;
+        let recess = mix(1.0, clamp(1.0 + (detail.contrast - 1.0) * contrast_gain,0.53,1.43),strength);
         surface.material.base_color = vec4(litter * flecks * recess, 1.0);
         surface.material.perceptual_roughness = weather_roughness * mix(broad_roughness, detail.orm.g, strength);
         if rainfall > 0.0 {
@@ -431,17 +431,22 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
             surface.material.base_color = vec4(surface.material.base_color.rgb *
                 (1.0 - 0.19 * wet - 0.13 * film),1.0);
             surface.material.perceptual_roughness = mix(surface.material.perceptual_roughness,
-                0.34, film);
+                0.43, film);
         }
-        surface.diffuse_occlusion *= mix(1.0, detail.orm.r, strength * 0.65 * ao);
+        // The atlas packs millimetre-scale pits. Once several glints fit in
+        // one pixel, widen the highlight instead of outlining every pit.
+        let unresolved = smoothstep(0.003,0.033,footprint);
+        let rough_floor = mix(0.36,0.56,unresolved) + 0.07 * mat;
+        surface.material.perceptual_roughness = max(surface.material.perceptual_roughness, rough_floor);
+        surface.diffuse_occlusion *= mix(1.0, detail.orm.r, strength * 0.44 * ao);
         if mat > 0.0 && ao > 0.0 && ground_mask.b > 0.65 {
             let grass = smoothstep(0.65,0.98,ground_mask.b) * smoothstep(0.06,0.64,unshaded)
                 * (1.0 - smoothstep(0.04,0.58,bed));
             let shade = root_contact(world_pos.xz,footprint) * grass * mat * ao;
             surface.material.base_color = vec4(surface.material.base_color.rgb * (1.0 - shade),1.0);
         }
-        let slope = (1.21 + 0.29 * cliff + 0.55 * mat) * detail.slope
-            + transpose(TURN) * grit.slope * (0.62 * mat + 0.33 * roots);
+        let slope = (0.86 + 0.28 * cliff + 0.12 * mat) * detail.slope * (1.0 - 0.42 * unresolved)
+            + transpose(TURN) * grit.slope * (0.29 * mat + 0.16 * roots);
         surface.N = normalize(broad_normal + strength * (east * slope.x + south * slope.y));
     }
     surface.material.base_color = vec4(surface.material.base_color.rgb * (1.0 - 0.33 * tide), 1.0);

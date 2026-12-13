@@ -617,7 +617,7 @@ impl GraphicsSettings {
                 preset: GraphicsPreset::Medium,
                 world_scale_profile,
                 anti_aliasing: AntiAliasingMode::Fxaa,
-                sharpening_percent: 15,
+                sharpening_percent: 0,
                 anisotropic_filtering: AnisotropicLevel::X4,
                 shadow_quality: ShadowQuality::Medium,
                 soft_contact_shadows: true,
@@ -634,7 +634,7 @@ impl GraphicsSettings {
                 preset: GraphicsPreset::High,
                 world_scale_profile,
                 anti_aliasing: AntiAliasingMode::Fxaa,
-                sharpening_percent: 25,
+                sharpening_percent: 0,
                 anisotropic_filtering: AnisotropicLevel::X16,
                 shadow_quality: ShadowQuality::High,
                 soft_contact_shadows: true,
@@ -651,7 +651,7 @@ impl GraphicsSettings {
                 preset: GraphicsPreset::Ultra,
                 world_scale_profile,
                 anti_aliasing: AntiAliasingMode::SmaaHigh,
-                sharpening_percent: 35,
+                sharpening_percent: 0,
                 anisotropic_filtering: AnisotropicLevel::X16,
                 shadow_quality: ShadowQuality::Ultra,
                 soft_contact_shadows: true,
@@ -2516,6 +2516,22 @@ impl PlayerSettings {
             );
         };
 
+        // The old named presets added contrast after anti-aliasing. Update
+        // exact preset matches on load only, leaving the live slider and
+        // explicitly customized profiles alone.
+        let graphics = &mut parsed.graphics;
+        let mut previous =
+            GraphicsSettings::for_preset(graphics.preset, graphics.world_scale_profile);
+        previous.sharpening_percent = match graphics.preset {
+            GraphicsPreset::Medium => 15,
+            GraphicsPreset::High => 25,
+            GraphicsPreset::Ultra => 35,
+            _ => 0,
+        };
+        if *graphics == previous {
+            graphics.sharpening_percent = 0;
+        }
+
         // Resolve mono_audio if one side was edited externally.
         if parsed.audio.mono_audio != parsed.accessibility.mono_audio {
             let synced = parsed.audio.mono_audio || parsed.accessibility.mono_audio;
@@ -2774,6 +2790,39 @@ mod tests {
         assert_eq!(loaded.display.monitor_name, None);
         assert_eq!(loaded.display.resolution, (1920, 1080));
         assert_eq!(loaded.display.display_mode, DisplayMode::BorderlessWindowed);
+    }
+
+    #[test]
+    fn named_presets_disable_sharpening_and_respect_custom_values_on_load() {
+        let dir = TempDirGuard::new("sharpening");
+        let path = dir.0.join("player_settings.json");
+        let profile = ProductionFrontendProfileId::Balanced1080p;
+        let reload = |settings: &PlayerSettings| {
+            fs::write(&path, serde_json::to_vec(settings).unwrap()).unwrap();
+            let (loaded, notice) =
+                PlayerSettings::load_or_recover(&path, None, None, None, profile);
+            assert_eq!(notice, None);
+            loaded.graphics
+        };
+        for (preset, old) in [
+            (GraphicsPreset::Low, 0),
+            (GraphicsPreset::Medium, 15),
+            (GraphicsPreset::High, 25),
+            (GraphicsPreset::Ultra, 35),
+        ] {
+            let mut settings = PlayerSettings::with_hardware(None, None, None, profile);
+            settings.graphics.apply_preset(preset);
+            assert_eq!(settings.graphics.sharpening_percent, 0);
+            let expected = settings.graphics.clone();
+            settings.graphics.sharpening_percent = old;
+            assert_eq!(reload(&settings), expected);
+            settings.graphics.vignette = !settings.graphics.vignette;
+            assert_eq!(reload(&settings).sharpening_percent, old);
+            settings.graphics = expected;
+            settings.graphics.preset = GraphicsPreset::Custom;
+            settings.graphics.sharpening_percent = old;
+            assert_eq!(reload(&settings).sharpening_percent, old);
+        }
     }
 
     #[test]

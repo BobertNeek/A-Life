@@ -85,13 +85,28 @@ fn obscurance(p: Patch) -> f32 {
     // contact radius both falloffs are already zero, even on a level plane.
     if tuning.y > 0.0 && 2.0 * p.metres < 0.15 {
         let pixels = clamp(0.057/p.metres,1.6,5.0);
-        shade += 0.47*ring(p,pixels,0.15,false)*tuning.y;
+        shade += 0.28*ring(p,pixels,0.15,false)*tuning.y;
     }
     if tuning.x > 0.0 {
         let pixels = clamp(0.22/p.metres,3.0,16.0);
         shade += 0.48*ring(p,pixels,0.47,true)*tuning.x;
     }
-    return min(0.50,shade*nearby);
+    return min(0.38,shade*nearby);
+}
+
+// Thin cutout leaves and grass can alternate between sunlight and shadow
+// even at 4x MSAA. Smooth isolated extremes along each axis while keeping a
+// step between two flat surfaces intact. Work before tone mapping and UI.
+fn resolve_axis(a: vec3<f32>, center: vec3<f32>, b: vec3<f32>) -> vec3<f32> {
+    let luma = vec3(0.2126,0.7152,0.0722);
+    let da = dot(a - center,luma);
+    let db = dot(b - center,luma);
+    let amplitude = abs(da) + abs(db);
+    let extremum = max(0.0,amplitude - abs(da-db)) / (amplitude + 0.008);
+    // Limit how far a hot emissive neighbour can pull the average.
+    let limit = 0.035 + 0.60 * dot(center,luma);
+    let delta = 0.5 * (a+b) - center;
+    return delta * ((0.09 + 0.32*extremum) * min(1.0,limit/(0.5*amplitude+0.0001)));
 }
 
 @fragment
@@ -139,7 +154,15 @@ fn fragment(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     // Shape scene-linear light before bloom and the player's tone mapper.
     // Keep the night floor readable and preserve the existing white point
     // on fire, sunlight and other bright sources.
-    let color = max(scene.rgb,vec3(0.0));
+    var color = max(scene.rgb,vec3(0.0));
+    if z > 0.0000001 && all(pos.xy >= viewport.xy + 1.0)
+        && all(pos.xy < viewport.xy + viewport.zw - 1.0) {
+        let x = vec2<i32>(1,0);
+        let y_axis = vec2<i32>(0,1);
+        let dx = resolve_axis(textureLoad(hdr,pixel-x,0).rgb,color,textureLoad(hdr,pixel+x,0).rgb);
+        let dy = resolve_axis(textureLoad(hdr,pixel-y_axis,0).rgb,color,textureLoad(hdr,pixel+y_axis,0).rgb);
+        color = max(vec3(0.0),color + dx + dy);
+    }
     let y = dot(color,vec3(0.2126,0.7152,0.0722));
     let sun = tuning.z;
     let rain = tuning.w;
@@ -148,7 +171,7 @@ fn fragment(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     // Recover reflected daylight under trees and eaves before contact shading.
     // Ease the warm key on distant ridges without applying distance fog twice.
     let shade_fill = (1.0-daylight)*(1.0-daylight) * mix(0.36,0.18,recession);
-    let gain = mix(0.755,1.36,daylight) * sun + (1.0-sun) * (1.0+0.12*rain)
+    let gain = mix(0.87,1.27,daylight) * sun + (1.0-sun) * (1.0+0.12*rain)
         + sun_on_land * (shade_fill - 0.10*recession*daylight);
     let balance = mix(vec3(0.97,1.0,1.028),vec3(1.055,1.018,0.956),daylight)
         * mix(vec3(1.0),vec3(0.946,0.994,1.085),sun_on_land*recession);
