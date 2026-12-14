@@ -194,9 +194,14 @@ fn input_waiting(world: &World, camera_only: bool, frame: FrameInput) -> bool {
     let pad_waiting = world
         .get_resource::<Messages<bevy::input::gamepad::GamepadButtonStateChangedEvent>>()
         .is_some_and(|events| {
-            events
-                .iter_current_update_messages()
-                .any(|event| !camera_only || event.state == bevy::input::ButtonState::Pressed)
+            events.iter_current_update_messages().any(|event| {
+                !camera_only
+                    || (event.state == bevy::input::ButtonState::Pressed
+                        && !crate::production_voxel_renderer::is_camera_only_button(
+                            world,
+                            event.button,
+                        ))
+            })
         });
     key_waiting || mouse_waiting || (!camera_only && frame.wheel) || frame.window || pad_waiting
 }
@@ -204,9 +209,8 @@ fn input_waiting(world: &World, camera_only: bool, frame: FrameInput) -> bool {
 fn drive_desktop_update(world: &mut World, mut cursors: bevy::prelude::Local<InputCursors>) {
     let frame = cursors.sample(world);
     // A live tick can outlast many display frames. Camera-only navigation
-    // (scroll zoom, pan keys, middle-drag pan, orbit/isometric toggles) has no
-    // dependency on the live simulation runtime, so do not stall on the worker.
-    // Preserve normal Update ordering for resets, clicks, care commands, menus,
+    // uses the last published frame for cycling, following and view resets.
+    // Preserve normal Update ordering for clicks, care commands, menus,
     // overlays, and UI input.
     let worker_busy = world.non_send_resource::<LiveTickWorker>().busy;
     let camera_only = worker_busy
@@ -514,6 +518,47 @@ mod tests {
     }
 
     #[test]
+    fn only_confirmed_camera_buttons_bypass_a_busy_worker() {
+        use crate::player_settings::GamepadAction;
+        use crate::production_voxel_renderer::settings_runtime::GamepadWorldInput;
+        use bevy::input::{
+            gamepad::{GamepadButton, GamepadButtonStateChangedEvent},
+            ButtonState,
+        };
+        for action in [
+            GamepadAction::NextCreature,
+            GamepadAction::PrevCreature,
+            GamepadAction::ResetView,
+            GamepadAction::FollowToggle,
+            GamepadAction::UrgentCreature,
+        ] {
+            let mut world = test_world();
+            world.init_resource::<Messages<GamepadButtonStateChangedEvent>>();
+            let press = |button| {
+                GamepadButtonStateChangedEvent::new(
+                    Entity::PLACEHOLDER,
+                    button,
+                    ButtonState::Pressed,
+                )
+            };
+            world.write_message(press(
+                crate::production_voxel_renderer::settings_runtime::bindable_to_gamepad_button(
+                    action.default_button(),
+                ),
+            ));
+            assert!(waiting(&world, true), "never skip an unmapped edge");
+            world.insert_resource(GamepadWorldInput {
+                just_pressed: vec![action],
+                ..default()
+            });
+            assert!(!waiting(&world, true));
+            assert!(waiting(&world, false));
+            world.write_message(press(GamepadButton::Start));
+            assert!(waiting(&world, true), "the menu must own mixed input");
+        }
+    }
+
+    #[test]
     fn camera_only_inputs_do_not_stall_live_tick_worker() {
         for key in [
             KeyCode::ArrowUp,
@@ -522,6 +567,13 @@ mod tests {
             KeyCode::ArrowRight,
             KeyCode::KeyO,
             KeyCode::KeyI,
+            KeyCode::KeyR,
+            KeyCode::Home,
+            KeyCode::KeyF,
+            KeyCode::PageDown,
+            KeyCode::PageUp,
+            KeyCode::Tab,
+            KeyCode::KeyN,
         ] {
             let mut world = test_world();
             world.resource_mut::<ButtonInput<KeyCode>>().press(key);
@@ -571,12 +623,11 @@ mod tests {
     }
 
     #[test]
-    fn world_care_reset_modifier_and_window_inputs_still_wait_for_live_tick() {
+    fn world_care_modifier_and_window_inputs_still_wait_for_live_tick() {
         for key in [
-            KeyCode::KeyR,
             KeyCode::KeyS,
             KeyCode::KeyE,
-            KeyCode::KeyF,
+            KeyCode::KeyC,
             KeyCode::Escape,
             KeyCode::Space,
             KeyCode::Enter,
@@ -591,13 +642,25 @@ mod tests {
             );
         }
 
-        // Ctrl+S chord must wait even though plain S is PanDown.
+        // Follow alone can use published poses, but a simultaneous pet
+        // must reach the authoritative world in the ordinary input batch.
+        let mut world = test_world();
+        world
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::KeyF);
+        assert!(!waiting(&world, true));
+        world
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::KeyC);
+        assert!(waiting(&world, true));
+
+        // A modifier chord cannot be assumed to be camera-only.
         let mut world = test_world();
         {
             let mut keys = world.resource_mut::<ButtonInput<KeyCode>>();
             keys.press(KeyCode::ControlLeft);
             keys.clear_just_pressed(KeyCode::ControlLeft);
-            keys.press(KeyCode::KeyS);
+            keys.press(KeyCode::KeyF);
         }
         assert!(waiting(&world, true));
 

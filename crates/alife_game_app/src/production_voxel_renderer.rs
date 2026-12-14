@@ -62,7 +62,8 @@ use crate::{creature_root_pose, grounded_root_height, CreatureVisualBounds};
 mod camera_navigation;
 #[cfg(feature = "gpu-runtime")]
 pub(crate) use camera_navigation::{
-    camera_navigation_only_between_ticks, drive_camera_between_ticks, is_camera_only_key,
+    camera_navigation_only_between_ticks, drive_camera_between_ticks, is_camera_only_button,
+    is_camera_only_key,
 };
 #[cfg(feature = "gpu-runtime")]
 pub(crate) use ux_input::try_hud_input_between_ticks;
@@ -5939,6 +5940,7 @@ fn camera_view_input_systems(
     (
         handle_fvr03_camera_mode_input
             .after(menu::handle_input)
+            .after(handle_fvr05_production_ux_input)
             .run_if(menu::world_input_allowed)
             .run_if(care_dock::camera_keys_allowed),
         // Consume scrolling before the reset so R wins without deferring wheel input.
@@ -5955,6 +5957,8 @@ fn handle_fvr03_camera_mode_input(
     keyboard: Res<ButtonInput<KeyCode>>,
     settings: Option<Res<settings_runtime::PlayerSettingsState>>,
     gamepad_world: Option<Res<settings_runtime::GamepadWorldInput>>,
+    follow: Option<ResMut<Fvr04ProductionCreatureFollowResource>>,
+    ux: Option<ResMut<Fvr05ProductionUxStateResource>>,
     mut cameras: bevy::prelude::Query<(
         &mut Transform,
         &mut Projection,
@@ -5971,6 +5975,19 @@ fn handle_fvr03_camera_mode_input(
     ) || gamepad_world
         .as_deref()
         .is_some_and(|g| g.consumed_action(crate::player_settings::GamepadAction::ResetView));
+    if reset {
+        if let Some(mut follow) = follow {
+            follow.enabled = false;
+        }
+        if let Some(mut ux) = ux {
+            ux.debug_mode = false;
+            ux.settings.follow_selection = false;
+            ux.settings.show_menu = false;
+            ux.settings.show_settings = false;
+            ux.settings.show_overlays = false;
+            ux.last_action = "Recovered the player view".to_string();
+        }
+    }
     let next_mode = if settings_runtime::is_action_just_pressed(
         s_ref,
         &keyboard,
@@ -7561,6 +7578,52 @@ mod tests {
             app.world_mut()
                 .resource_mut::<ButtonInput<KeyCode>>()
                 .reset_all();
+        }
+        #[cfg(feature = "gpu-runtime")]
+        {
+            let world = app.world_mut();
+            let target = |w: &World| {
+                w.resource::<Fvr04ProductionCreatureFollowResource>()
+                    .target_stable_id
+            };
+            world
+                .resource_mut::<ButtonInput<KeyCode>>()
+                .press(KeyCode::Tab);
+            assert!(camera_navigation_only_between_ticks(world));
+            drive_camera_between_ticks(world);
+            assert_eq!(target(world), Some(WorldEntityId(1)));
+            world.resource_mut::<ButtonInput<KeyCode>>().clear();
+            world.run_schedule(Update);
+            assert_eq!(
+                target(world),
+                Some(WorldEntityId(1)),
+                "the published tick must not cycle twice"
+            );
+            world.insert_resource(settings_runtime::GamepadWorldInput {
+                just_pressed: vec![crate::player_settings::GamepadAction::PrevCreature],
+                ..default()
+            });
+            assert!(camera_navigation_only_between_ticks(world));
+            drive_camera_between_ticks(world);
+            assert_eq!(target(world), Some(WorldEntityId(2)));
+            world
+                .resource_mut::<settings_runtime::GamepadWorldInput>()
+                .just_pressed
+                .clear();
+            world
+                .resource_mut::<ButtonInput<KeyCode>>()
+                .press(KeyCode::KeyF);
+            drive_camera_between_ticks(world);
+            assert!(
+                !world
+                    .resource::<Fvr04ProductionCreatureFollowResource>()
+                    .enabled
+            );
+            assert_eq!(target(world), Some(WorldEntityId(2)));
+            world.init_resource::<status_hud::HudInput>();
+            world.resource_mut::<status_hud::HudInput>().deferred_panel =
+                Some(status_hud::Control::Map);
+            assert!(!camera_navigation_only_between_ticks(world));
         }
     }
 

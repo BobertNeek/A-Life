@@ -71,6 +71,7 @@ pub(crate) fn camera_navigation_only_between_ticks(world: &mut World) -> bool {
         ux: Option<Res<Fvr05ProductionUxStateResource>>,
         conversation: Option<Res<ProductionConversationLineageUiState>>,
         pad: Option<Res<settings_runtime::GamepadWorldInput>>,
+        hud: Option<Res<status_hud::HudInput>>,
         interactions: Query<&Interaction>,
         windows: Query<&Window, With<PrimaryWindow>>,
     ) -> bool {
@@ -78,7 +79,11 @@ pub(crate) fn camera_navigation_only_between_ticks(world: &mut World) -> bool {
         // hover/press and modal states before letting camera-only controls
         // bypass waiting for the live tick worker.
         windows.iter().all(|w| w.focused)
+            && !menu_state
+                .as_ref()
+                .is_some_and(|s| s.deferred_shortcut.is_some())
             && menu::world_input_allowed(menu_state)
+            && !hud.is_some_and(|s| s.action.is_some() || s.deferred_panel.is_some() || s.held)
             && !dock.as_ref().is_some_and(|s| {
                 s.hand_focus.is_some()
                     || s.framing.is_some()
@@ -88,7 +93,7 @@ pub(crate) fn camera_navigation_only_between_ticks(world: &mut World) -> bool {
             && care_dock::world_input_allowed(dock)
             && !ux.as_ref().is_some_and(|s| s.debug_mode)
             && !conversation.is_some_and(|s| s.blocks_world_shortcuts())
-            && !pad.is_some_and(|s| !s.just_pressed.is_empty())
+            && !pad.is_some_and(|s| s.just_pressed.iter().any(|&a| !camera_button_action(a)))
             && interactions.iter().all(|i| *i == Interaction::None)
     }
 
@@ -116,11 +121,9 @@ pub(crate) fn is_camera_only_key(world: &World, key: KeyCode) -> bool {
         KeyCode::Escape
             | KeyCode::Enter
             | KeyCode::NumpadEnter
-            | KeyCode::Tab
             | KeyCode::Backspace
             | KeyCode::Space
             | KeyCode::KeyM
-            | KeyCode::KeyN
             | KeyCode::KeyQ
             | KeyCode::Digit1
             | KeyCode::Digit2
@@ -140,13 +143,19 @@ pub(crate) fn is_camera_only_key(world: &World, key: KeyCode) -> bool {
     ) {
         return false;
     }
-    const CAMERA_ONLY_ACTIONS: [GameAction; 6] = [
+    const CAMERA_ONLY_ACTIONS: [GameAction; 12] = [
         GameAction::PanUp,
         GameAction::PanDown,
         GameAction::PanLeft,
         GameAction::PanRight,
         GameAction::CameraOrbit,
         GameAction::CameraIsometric,
+        GameAction::CameraReset,
+        GameAction::FindCreature,
+        GameAction::FollowToggle,
+        GameAction::PrevCreature,
+        GameAction::NextCreature,
+        GameAction::UrgentCreature,
     ];
     let settings = world.get_resource::<settings_runtime::PlayerSettingsState>();
     let action_uses_key = |action: GameAction| {
@@ -166,59 +175,38 @@ pub(crate) fn is_camera_only_key(world: &World, key: KeyCode) -> bool {
 }
 
 #[cfg(feature = "gpu-runtime")]
-fn apply_camera_mode_between_ticks(
-    keyboard: Res<ButtonInput<KeyCode>>,
-    settings: Option<Res<settings_runtime::PlayerSettingsState>>,
-    mut cameras: bevy::prelude::Query<(
-        &mut Transform,
-        &mut Projection,
-        &mut Fvr03ProductionVoxelCamera,
-    )>,
-    scene: Res<Fvr03ProductionVoxelSceneResource>,
-    terrain: Option<Res<creature_grounding::SelectedTerrain>>,
-) {
-    let s_ref = settings.as_deref();
-    let next_mode = if settings_runtime::is_action_just_pressed(
-        s_ref,
-        &keyboard,
-        crate::player_settings::GameAction::CameraOrbit,
-    ) {
-        Some(Fvr03ProductionVoxelCameraMode::Orbit)
-    } else if settings_runtime::is_action_just_pressed(
-        s_ref,
-        &keyboard,
-        crate::player_settings::GameAction::CameraIsometric,
-    ) {
-        Some(Fvr03ProductionVoxelCameraMode::OrthographicIsometric)
-    } else {
-        None
+fn camera_button_action(action: crate::player_settings::GamepadAction) -> bool {
+    use crate::player_settings::GamepadAction::*;
+    matches!(
+        action,
+        NextCreature | PrevCreature | UrgentCreature | FollowToggle | ResetView
+    )
+}
+
+#[cfg(feature = "gpu-runtime")]
+pub(crate) fn is_camera_only_button(
+    world: &World,
+    button: bevy::input::gamepad::GamepadButton,
+) -> bool {
+    use crate::player_settings::GamepadAction;
+    let Some(pad) = world.get_resource::<settings_runtime::GamepadWorldInput>() else {
+        return false;
     };
-    let Some(next_mode) = next_mode else {
-        return;
-    };
-    let extent = production_camera_extent(scene.profile_id);
-    let dist_scale = s_ref.map_or(1.0, |s| {
-        s.live_preview()
-            .gameplay
-            .default_camera_distance
-            .scale_factor()
+    let settings = world.get_resource::<settings_runtime::PlayerSettingsState>();
+    let mut matches = GamepadAction::ALL.into_iter().filter(|&action| {
+        settings
+            .map_or_else(
+                || Some(action.default_button()),
+                |s| s.live_preview().controller.button_for(action),
+            )
+            .map(settings_runtime::bindable_to_gamepad_button)
+            == Some(button)
     });
-    let v2_terrain = terrain
-        .as_deref()
-        .filter(|terrain| island::is_v2(&terrain.0))
-        .map(|terrain| &terrain.0);
-    for (mut transform, mut projection, mut camera) in &mut cameras {
-        configure_camera_view_and_distance(
-            &mut transform,
-            &mut projection,
-            &mut camera,
-            next_mode,
-            dist_scale,
-            false,
-            extent,
-            v2_terrain,
-        );
-    }
+    // A press can be a menu binding even if it isn't in GamepadWorldInput.
+    matches
+        .next()
+        .is_some_and(|a| camera_button_action(a) && pad.consumed_action(a))
+        && matches.next().is_none()
 }
 
 #[cfg(all(test, feature = "gpu-runtime"))]
@@ -241,10 +229,29 @@ pub(crate) fn drive_camera_between_ticks(world: &mut World) {
     {
         zoom_camera(world);
     }
-    if world.contains_resource::<Fvr03ProductionVoxelSceneResource>()
-        && world.contains_resource::<ButtonInput<KeyCode>>()
+    let Some(keys) = world.get_resource::<ButtonInput<KeyCode>>() else {
+        return;
+    };
+    if keys.get_just_pressed().next().is_none()
+        && world
+            .get_resource::<settings_runtime::GamepadWorldInput>()
+            .is_none_or(|pad| pad.just_pressed.is_empty())
     {
-        let _ = world.run_system_cached(apply_camera_mode_between_ticks);
+        return;
+    }
+    // Use the same readers and ordering as ordinary Update. Selection uses
+    // published roots and needs only, never the worker's mutable simulation.
+    if world.contains_resource::<Fvr03ProductionVoxelSelectionResource>()
+        && world.contains_resource::<Fvr04ProductionCreatureFollowResource>()
+    {
+        world
+            .run_system_cached(handle_fvr04_camera_follow_input)
+            .expect("camera follow input");
+    }
+    if world.contains_resource::<Fvr03ProductionVoxelSceneResource>() {
+        world
+            .run_system_cached(handle_fvr03_camera_mode_input)
+            .expect("camera mode input");
     }
 }
 

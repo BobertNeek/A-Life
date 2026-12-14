@@ -247,6 +247,66 @@ fn reset_view_restores_default_zoom_but_mode_switches_preserve_it() {
 }
 
 #[test]
+#[cfg(feature = "gpu-runtime")]
+fn camera_reset_during_a_tick_cancels_follow_and_consumes_the_wheel_once() {
+    use crate::production_voxel_renderer::{
+        camera_navigation_only_between_ticks, drive_camera_between_ticks,
+        Fvr04ProductionCreatureFollowResource,
+    };
+    use bevy::{
+        input::mouse::{MouseScrollUnit, MouseWheel},
+        window::PrimaryWindow,
+    };
+    let profile = ProductionFrontendProfileId::MinimumSettings30x30;
+    let mut app = fixture(false);
+    app.init_resource::<ButtonInput<KeyCode>>()
+        .add_message::<MouseWheel>()
+        .insert_resource(camera_scene(profile))
+        .insert_resource(Fvr04ProductionCreatureFollowResource {
+            enabled: true,
+            target_stable_id: None,
+        })
+        .add_systems(Update, camera_view_input_systems().before(constrain_camera));
+    let id = spawn_camera(
+        &mut app,
+        down_camera(Vec3::new(1., 50., 1.)),
+        orthographic(production_camera_extent(profile)),
+    );
+    let w = app.world_mut();
+    let window = w
+        .spawn((
+            bevy::window::Window {
+                focused: true,
+                ..default()
+            },
+            PrimaryWindow,
+        ))
+        .id();
+    w.write_message(MouseWheel {
+        unit: MouseScrollUnit::Line,
+        x: 0.,
+        y: -3.,
+        window,
+    });
+    w.resource_mut::<ButtonInput<KeyCode>>()
+        .press(KeyCode::KeyR);
+    assert!(camera_navigation_only_between_ticks(w));
+    drive_camera_between_ticks(w);
+    assert!(
+        !w.resource::<Fvr04ProductionCreatureFollowResource>()
+            .enabled
+    );
+    let scale = |w: &bevy::prelude::World| match w.get::<Projection>(id).unwrap() {
+        Projection::Orthographic(p) => p.scale,
+        _ => panic!("expected reset to orthographic"),
+    };
+    assert_eq!(scale(w), 1.);
+    w.resource_mut::<ButtonInput<KeyCode>>().clear();
+    w.run_schedule(Update);
+    assert_eq!(scale(w), 1.);
+}
+
+#[test]
 fn production_camera_input_reset_wins_over_wheel_without_deferring_it() {
     use bevy::{
         ecs::schedule::{LogLevel, ScheduleBuildSettings},
