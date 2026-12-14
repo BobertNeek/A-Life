@@ -85,6 +85,42 @@ pub(crate) struct DetectedMonitorInfo {
     pub raw_video_modes: Vec<VideoMode>,
 }
 
+impl DetectedMonitorInfo {
+    // Match the bounds checked by DisplaySettings and startup monitor validation.
+    pub(crate) fn exclusive_modes(&self) -> impl Iterator<Item = (u32, u32, u32)> + '_ {
+        self.video_modes.iter().copied().filter(move |&(w, h, hz)| {
+            (640..=7680).contains(&w)
+                && (360..=4320).contains(&h)
+                && w <= self.physical_size.x
+                && h <= self.physical_size.y
+                && (24..=500).contains(&hz)
+        })
+    }
+
+    pub(crate) fn constrain_exclusive_mode(&self, display: &mut DisplaySettings) {
+        if display.display_mode != DisplayMode::ExclusiveFullscreen {
+            return;
+        }
+        // Keep arbitrary dimensions for windowed mode and for drivers which
+        // do not advertise any usable modes. Otherwise prefer native size.
+        if !self
+            .exclusive_modes()
+            .any(|(w, h, _)| (w, h) == display.resolution)
+        {
+            let Some((w, h, _)) = self.exclusive_modes().max_by_key(|(w, h, _)| w * h) else {
+                return;
+            };
+            display.resolution = (w, h);
+        }
+        if let Some(hz) = display.refresh_rate_hz {
+            let (w, h) = display.resolution;
+            if !self.exclusive_modes().any(|mode| mode == (w, h, hz)) {
+                display.refresh_rate_hz = None;
+            }
+        }
+    }
+}
+
 #[derive(Resource, Default, Clone)]
 pub(crate) struct GamepadWorldInput {
     pub pan: Vec2,
@@ -222,6 +258,7 @@ impl PlayerSettingsState {
             return Ok(true);
         }
         self.draft.sanitize();
+        self.constrain_draft_display();
         let next_applied = self.draft.clone();
         let graphics_changed = next_applied.graphics != self.applied.graphics;
         let display_hw_changed = self.has_pending_display_hardware_change();
@@ -337,6 +374,14 @@ impl PlayerSettingsState {
             .and_then(|name| self.monitors.iter().find(|m| m.name == name))
             .or_else(|| self.monitors.iter().find(|m| m.is_primary))
             .or_else(|| self.monitors.first())
+    }
+
+    fn constrain_draft_display(&mut self) {
+        if let Some(monitor) = self.draft_selected_monitor() {
+            let mut display = self.draft.display.clone();
+            monitor.constrain_exclusive_mode(&mut display);
+            self.draft.display = display;
+        }
     }
 
     pub(crate) fn draft_selected_monitor(&self) -> Option<&DetectedMonitorInfo> {
@@ -895,6 +940,18 @@ fn sync_detected_monitors(
         settings.draft.display.resolution = display.resolution;
         settings.draft.display.refresh_rate_hz = display.refresh_rate_hz;
     }
+    // Saved settings may have come from another mode list, including a
+    // refresh advertised only at a different resolution on the same panel.
+    let settings = &mut *settings;
+    if let Some(monitor) = settings.selected_monitor() {
+        let mut display = settings.applied.display.clone();
+        monitor.constrain_exclusive_mode(&mut display);
+        if display != settings.applied.display {
+            settings.applied.display = display;
+            settings.dirty_display_apply = true;
+        }
+    }
+    settings.constrain_draft_display();
 }
 
 fn tick_display_revert_timer(
@@ -2156,7 +2213,7 @@ fn sync_interface_and_accessibility_overlays(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[test]
@@ -2183,7 +2240,9 @@ mod tests {
     }
     use std::fs;
 
-    fn test_state(dir: &std::path::Path) -> PlayerSettingsState {
+    pub(in crate::production_voxel_renderer) fn test_state(
+        dir: &std::path::Path,
+    ) -> PlayerSettingsState {
         let mut s = PlayerSettingsState {
             path: dir.join("config/player_settings.json"),
             applied: PlayerSettings::default(),
@@ -2265,6 +2324,39 @@ mod tests {
         );
         display.resolution = (800, 600);
         assert!(selected_video_mode(&monitor, &display).is_none());
+    }
+
+    #[test]
+    fn exclusive_refresh_is_validated_for_the_resolution_before_saving() {
+        let dir =
+            std::env::temp_dir().join(format!("alife-settings-exclusive-{}", std::process::id()));
+        let mut state = test_state(&dir);
+        let (mut monitor, mut display) = refresh_fixture();
+        monitor.video_modes.push((1280, 720, 60));
+        display.resolution = (1280, 720);
+        display.refresh_rate_hz = Some(120);
+        state.monitors.push(monitor);
+        state.draft.display = display.clone();
+        assert!(state.apply_draft().unwrap());
+        assert_eq!(state.draft.display.refresh_rate_hz, None);
+        assert_eq!(state.applied.display.refresh_rate_hz, None);
+        state.confirm_display_changes().unwrap();
+        let saved: PlayerSettings =
+            serde_json::from_slice(&fs::read(&state.path).unwrap()).unwrap();
+        assert_eq!(saved.display.resolution, (1280, 720));
+        assert_eq!(saved.display.refresh_rate_hz, None);
+
+        display.resolution = (1600, 900);
+        display.display_mode = DisplayMode::Windowed;
+        state.draft.display = display.clone();
+        state.constrain_draft_display();
+        assert_eq!(state.draft.display, display);
+        state.monitors[0].video_modes.clear();
+        display.display_mode = DisplayMode::ExclusiveFullscreen;
+        state.draft.display = display.clone();
+        state.constrain_draft_display();
+        assert_eq!(state.draft.display, display);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

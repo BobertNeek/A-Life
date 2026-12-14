@@ -93,6 +93,123 @@ fn prompt(origin: Screen, paused: bool) -> MenuState {
 }
 
 #[test]
+fn destructive_rows_need_separate_navigation_and_cannot_override_cancel() {
+    for (screen, cancel, target, direction, origin) in [
+        (
+            Screen::ConfirmLoad,
+            Action::CancelLoad,
+            Action::ConfirmLoad,
+            KeyCode::ArrowDown,
+            Screen::Closed,
+        ),
+        (
+            Screen::QuitFailed,
+            Action::Back,
+            Action::DiscardAndQuit,
+            KeyCode::ArrowUp,
+            Screen::Main,
+        ),
+        (
+            Screen::ConfirmDelete,
+            Action::Back,
+            Action::Sanctuary(sanctuary::Control::Remove),
+            KeyCode::ArrowUp,
+            Screen::Worlds,
+        ),
+    ] {
+        for via_accessibility in [false, true] {
+            let mut state = MenuState::default();
+            match screen {
+                Screen::ConfirmLoad => state = prompt(origin, false),
+                Screen::QuitFailed => state.quit_failed("test"),
+                Screen::ConfirmDelete => {
+                    state.screen = origin;
+                    state.sanctuary_rows = vec![(target, "Delete"), (cancel, "Back")];
+                    state.confirm_delete();
+                }
+                _ => unreachable!(),
+            }
+            release(&mut state);
+            let outcome = key_frame(&mut state, &[direction, KeyCode::Enter]);
+            assert!(!outcome.discard_and_quit);
+            assert_eq!(state.pending, None);
+            assert_eq!(state.rows()[state.selected].0, target);
+            release(&mut state);
+            let clicks = [(screen, cancel)];
+            state.accessible_action = via_accessibility.then_some(cancel);
+            let outcome = state.input_with_shortcuts(
+                &keys(&[KeyCode::Enter]),
+                !via_accessibility,
+                !via_accessibility,
+                true,
+                None,
+                false,
+                if via_accessibility { &[] } else { &clicks },
+                false,
+                false,
+                LoadAvailability::Ready,
+                MenuShortcuts {
+                    gp_confirm: true,
+                    ..default()
+                },
+            );
+            assert!(!outcome.discard_and_quit);
+            assert_eq!(state.pending, None);
+            assert_eq!(state.screen, origin);
+        }
+    }
+}
+
+#[test]
+fn remapped_save_and_load_never_override_menu_navigation_or_activation() {
+    for key in [
+        KeyCode::Enter,
+        KeyCode::NumpadEnter,
+        KeyCode::Tab,
+        KeyCode::ArrowRight,
+        KeyCode::ArrowLeft,
+        KeyCode::ArrowDown,
+        KeyCode::ArrowUp,
+        KeyCode::BracketLeft,
+        KeyCode::BracketRight,
+    ] {
+        for quick_save in [true, false] {
+            let garden = matches!(key, KeyCode::BracketLeft | KeyCode::BracketRight);
+            let mut state = MenuState {
+                screen: if garden { Screen::Garden } else { Screen::Main },
+                selected: MAIN
+                    .iter()
+                    .position(|row| row.0 == Action::Settings)
+                    .unwrap(),
+                ..default()
+            };
+            state.input_with_shortcuts(
+                &keys(&[key]),
+                false,
+                false,
+                true,
+                None,
+                false,
+                &[],
+                true,
+                false,
+                LoadAvailability::Ready,
+                MenuShortcuts {
+                    quick_save,
+                    quick_load: !quick_save,
+                    ..default()
+                },
+            );
+            assert_eq!(state.pending, None);
+            assert_ne!(state.screen, Screen::ConfirmLoad);
+            if matches!(key, KeyCode::Enter | KeyCode::NumpadEnter) {
+                assert_eq!(state.screen, Screen::Settings);
+            }
+        }
+    }
+}
+
+#[test]
 fn closed_l_and_menu_load_open_same_cancel_default_without_queueing() {
     let mut state = MenuState::default();
     let outcome = key_frame(&mut state, &[KeyCode::KeyL, KeyCode::Enter]);
@@ -413,6 +530,15 @@ fn input_app() -> App {
     app
 }
 fn frame(app: &mut App, codes: &[KeyCode], repeat: bool) {
+    let window = app
+        .world_mut()
+        .query_filtered::<Entity, With<PrimaryWindow>>()
+        .iter(app.world())
+        .next()
+        .unwrap_or(Entity::PLACEHOLDER);
+    frame_from_window(app, codes, repeat, window);
+}
+fn frame_from_window(app: &mut App, codes: &[KeyCode], repeat: bool, window: Entity) {
     *app.world_mut().resource_mut::<ButtonInput<KeyCode>>() = keys(codes);
     let mut messages = app.world_mut().resource_mut::<Messages<KeyboardInput>>();
     messages.clear();
@@ -423,10 +549,51 @@ fn frame(app: &mut App, codes: &[KeyCode], repeat: bool) {
             state: ButtonState::Pressed,
             text: None,
             repeat,
-            window: Entity::PLACEHOLDER,
+            window,
         });
     }
     app.update();
+}
+
+#[test]
+fn only_primary_window_can_confirm_a_load() {
+    let mut app = input_app();
+    app.world_mut().spawn((Window::default(), PrimaryWindow));
+    let other = app.world_mut().spawn(Window::default()).id();
+    frame(&mut app, &[KeyCode::KeyL], false);
+    frame(&mut app, &[], false);
+    frame(&mut app, &[KeyCode::ArrowDown], false);
+    frame_from_window(&mut app, &[KeyCode::Enter], false, other);
+    assert_eq!(app.world().resource::<MenuState>().pending, None);
+    frame(&mut app, &[], false);
+    frame(&mut app, &[KeyCode::NumpadEnter], false);
+    assert_eq!(
+        app.world().resource::<MenuState>().pending,
+        Some(Action::ConfirmLoad)
+    );
+}
+
+#[test]
+fn left_stick_navigates_without_dpad_and_rearms_only_after_neutral() {
+    use bevy::input::gamepad::GamepadAxis;
+    let mut app = input_app();
+    let pad = app.world_mut().spawn(Gamepad::default()).id();
+    frame(&mut app, &[KeyCode::Escape], false);
+    let stick = |app: &mut App, y| {
+        app.world_mut()
+            .get_mut::<Gamepad>(pad)
+            .unwrap()
+            .analog_mut()
+            .set(GamepadAxis::LeftStickY, y);
+        frame(app, &[], false);
+        app.world().resource::<MenuState>().selected
+    };
+    assert_eq!(stick(&mut app, 0.), 0);
+    assert_eq!(stick(&mut app, -1.), 1);
+    assert_eq!(stick(&mut app, -0.5), 1);
+    assert_eq!(stick(&mut app, -1.), 1);
+    assert_eq!(stick(&mut app, 0.), 1);
+    assert_eq!(stick(&mut app, 1.), 0);
 }
 
 #[test]
@@ -593,6 +760,31 @@ pub(super) mod accessible_input {
             })
             .unwrap()
     }
+    #[test]
+    fn accessible_cancel_wins_in_both_orders_and_ignores_stale_targets() {
+        for reverse in [false, true] {
+            let mut app = app();
+            frame(&mut app, &[KeyCode::KeyL], false);
+            frame(&mut app, &[], false);
+            let mut targets = [Action::ConfirmLoad, Action::CancelLoad]
+                .map(|action| button(app.world_mut(), Screen::ConfirmLoad, action).to_bits());
+            if reverse {
+                targets.reverse();
+            }
+            for target in [targets[0], u64::MAX, targets[1]] {
+                app.world_mut()
+                    .resource_mut::<Messages<ActionRequest>>()
+                    .write(ActionRequest(accesskit::ActionRequest {
+                        action: accesskit::Action::Click,
+                        target: accesskit::NodeId(target),
+                        data: None,
+                    }));
+            }
+            frame(&mut app, &[], false);
+            assert_eq!(app.world().resource::<MenuState>().screen, Screen::Closed);
+            assert_eq!(app.world().resource::<MenuState>().pending, None);
+        }
+    }
     fn install_cpu_ui(app: &mut App) {
         app.add_plugins((
             bevy::asset::AssetPlugin::default(),
@@ -676,19 +868,32 @@ pub(super) mod accessible_input {
     }
 
     #[test]
-    fn pointer_reaches_each_main_and_speed_button_at_its_rendered_center() {
+    fn pointer_reaches_each_static_menu_button_at_its_rendered_center() {
         let mut app = cpu_ui_app();
         // Isolate navigation from asynchronous catalog availability. Stop
         // at dispatch so Save, Continue and Quit have no external effects.
         app.world_mut().remove_resource::<sanctuary::Shelf>();
+        app.init_resource::<island_map::Atlas>();
         for (screen, rows) in [
             (Screen::Main, MAIN.as_slice()),
             (Screen::Speed, SPEED.as_slice()),
+            (Screen::Photos, PHOTOS.as_slice()),
+            (Screen::Garden, GARDEN.as_slice()),
+            (Screen::Map, MAP.as_slice()),
+            (Screen::ConfirmLoad, CONFIRM_LOAD.as_slice()),
+            (Screen::QuitFailed, QUIT_FAILED.as_slice()),
         ] {
-            for &(action, label) in rows {
+            for (index, &(action, label)) in rows.iter().enumerate() {
                 let mut menu = MenuState::default();
                 menu.open(false);
-                menu.screen = screen;
+                if screen == Screen::ConfirmLoad {
+                    assert!(menu.request_load(true, LoadAvailability::Ready));
+                } else {
+                    menu.screen = screen;
+                }
+                if screen == Screen::Map {
+                    menu.selected = (index + 1) % rows.len();
+                }
                 app.insert_resource(menu);
                 app.world_mut()
                     .resource_mut::<ButtonInput<MouseButton>>()
@@ -716,6 +921,11 @@ pub(super) mod accessible_input {
                     .resource_mut::<ButtonInput<MouseButton>>()
                     .press(MouseButton::Left);
                 frame(&mut app, &[], false);
+                assert_eq!(
+                    app.world().get::<Interaction>(entity),
+                    Some(&Interaction::Pressed),
+                    "{label}"
+                );
                 let menu = app.world().resource::<MenuState>();
                 let target = match action {
                     Action::Play => Screen::Closed,
@@ -726,7 +936,25 @@ pub(super) mod accessible_input {
                     Action::Settings => Screen::Settings,
                     Action::Photos => Screen::Photos,
                     Action::Garden => Screen::Garden,
-                    Action::Back => Screen::Main,
+                    Action::Back if screen == Screen::Map => Screen::Closed,
+                    Action::Back | Action::CancelLoad => Screen::Main,
+                    Action::MapFilter(_) => {
+                        assert_eq!(menu.selected, index, "{label}");
+                        screen
+                    }
+                    Action::Older | Action::Newer | Action::Expose => {
+                        assert_eq!(menu.plate_action, Some(action), "{label}");
+                        screen
+                    }
+                    // No live beds in this fixture. A destination which does
+                    // not exist must leave the player on the garden page.
+                    Action::NextBed | Action::PreviousBed | Action::VisitBed | Action::FindSoil => {
+                        screen
+                    }
+                    Action::DiscardAndQuit => {
+                        assert!(!app.world().resource::<Messages<AppExit>>().is_empty());
+                        screen
+                    }
                     _ => {
                         assert_eq!(menu.pending, Some(action), "{label}");
                         screen

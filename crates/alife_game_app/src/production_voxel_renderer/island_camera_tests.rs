@@ -247,6 +247,128 @@ fn reset_view_restores_default_zoom_but_mode_switches_preserve_it() {
 }
 
 #[test]
+fn map_travel_yields_to_camera_commands_and_never_replays_after_release() {
+    use bevy::{
+        input::mouse::{MouseScrollUnit, MouseWheel},
+        window::PrimaryWindow,
+    };
+    use camera_navigation::{pan_camera, yield_map_to_focus, zoom_camera};
+    use menu::island_map::{glide, Glide};
+    use settings_runtime::GamepadWorldInput;
+
+    #[derive(Clone, Copy, Debug)]
+    enum CameraCommand {
+        Key,
+        Stick,
+        Drag,
+        Wheel,
+        Reset,
+        Orbit,
+        Follow,
+    }
+    use CameraCommand::*;
+    for command in [Key, Stick, Drag, Wheel, Reset, Orbit, Follow] {
+        let mut app = App::new();
+        let mut time = Time::<()>::default();
+        time.advance_by(std::time::Duration::from_millis(50));
+        app.insert_resource(time)
+            .insert_resource(creature_grounding::SelectedTerrain(flat_terrain(0.)))
+            .insert_resource(Glide::test_trip(Vec3::new(0.5, 0., 40.)))
+            .insert_resource(camera_scene(
+                ProductionFrontendProfileId::MinimumSettings30x30,
+            ))
+            .insert_resource(Fvr04ProductionCreatureFollowResource {
+                enabled: false,
+                target_stable_id: None,
+            })
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<GamepadWorldInput>()
+            .add_message::<MouseWheel>()
+            .add_systems(
+                Update,
+                (
+                    zoom_camera,
+                    handle_fvr03_camera_mode_input,
+                    pan_camera,
+                    yield_map_to_focus,
+                    glide,
+                )
+                    .chain(),
+            );
+        let camera = spawn_camera(
+            &mut app,
+            down_camera(Vec3::new(0.5, 40., 0.5)),
+            orthographic(20.),
+        );
+        let mut window = Window {
+            focused: true,
+            ..default()
+        };
+        window.set_cursor_position(Some(Vec2::new(300., 200.)));
+        let window = app.world_mut().spawn((window, PrimaryWindow)).id();
+        if matches!(command, Drag) {
+            app.world_mut()
+                .resource_mut::<ButtonInput<MouseButton>>()
+                .press(MouseButton::Middle);
+        }
+        app.update();
+        let w = app.world_mut();
+        let before = w.get::<Transform>(camera).unwrap().translation;
+        assert!(before.z > 0.5, "the trip must have started");
+        w.resource_mut::<ButtonInput<MouseButton>>().clear();
+        match command {
+            Key => w
+                .resource_mut::<ButtonInput<KeyCode>>()
+                .press(KeyCode::ArrowRight),
+            Stick => w.resource_mut::<GamepadWorldInput>().pan = Vec2::X,
+            Drag => w
+                .get_mut::<Window>(window)
+                .unwrap()
+                .set_cursor_position(Some(Vec2::new(350., 200.))),
+            Wheel => {
+                w.write_message(MouseWheel {
+                    unit: MouseScrollUnit::Line,
+                    x: 0.,
+                    y: 1.,
+                    window,
+                });
+            }
+            Reset => w
+                .resource_mut::<ButtonInput<KeyCode>>()
+                .press(KeyCode::KeyR),
+            Orbit => w
+                .resource_mut::<ButtonInput<KeyCode>>()
+                .press(KeyCode::KeyO),
+            Follow => {
+                w.resource_mut::<Fvr04ProductionCreatureFollowResource>()
+                    .enabled = true
+            }
+        }
+        app.update();
+        let w = app.world_mut();
+        let stopped = w.get::<Transform>(camera).unwrap().translation;
+        if matches!(command, Key | Stick | Drag) {
+            assert_ne!(stopped.x, before.x, "{command:?}");
+        }
+        if matches!(command, Follow | Wheel) {
+            assert_eq!(stopped, before, "{command:?}");
+        }
+        w.resource_mut::<ButtonInput<KeyCode>>().reset_all();
+        w.resource_mut::<ButtonInput<MouseButton>>().reset_all();
+        w.resource_mut::<GamepadWorldInput>().pan = Vec2::ZERO;
+        w.resource_mut::<Fvr04ProductionCreatureFollowResource>()
+            .enabled = false;
+        app.update();
+        assert_eq!(
+            app.world().get::<Transform>(camera).unwrap().translation,
+            stopped,
+            "{command:?}"
+        );
+    }
+}
+
+#[test]
 #[cfg(feature = "gpu-runtime")]
 fn camera_reset_during_a_tick_cancels_follow_and_consumes_the_wheel_once() {
     use crate::production_voxel_renderer::{

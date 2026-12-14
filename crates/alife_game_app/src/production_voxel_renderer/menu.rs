@@ -103,6 +103,21 @@ const GARDEN: [(Action, &str); 5] = [
     (Action::Back, "Back"),
 ];
 impl Screen {
+    fn confirmation(self) -> bool {
+        matches!(
+            self,
+            Self::ConfirmLoad | Self::QuitFailed | Self::ConfirmDelete
+        )
+    }
+
+    fn cancels(self, action: Action) -> bool {
+        matches!(
+            (self, action),
+            (Self::ConfirmLoad, Action::CancelLoad)
+                | (Self::QuitFailed | Self::ConfirmDelete, Action::Back)
+        )
+    }
+
     fn illustrated(self) -> bool {
         matches!(self, Self::Photos | Self::Garden)
     }
@@ -193,6 +208,7 @@ pub(crate) struct MenuState {
     load_origin: Screen,
     delete_origin: Screen,
     pointer_confirm_armed: bool,
+    nav_stick_held: bool,
     key_reader: MessageCursor<KeyboardInput>,
     accessible_reader: MessageCursor<ActionRequest>,
     accessible_action: Option<Action>,
@@ -507,9 +523,7 @@ impl MenuState {
             self.initialized = true;
             outcome.opening |= self.screen != Screen::Closed;
         }
-        if self.load_phase == LoadPhase::Confirming
-            || matches!(self.screen, Screen::QuitFailed | Screen::ConfirmDelete)
-        {
+        if self.screen.confirmation() {
             if !confirm_hit
                 || (self.screen == Screen::ConfirmLoad && availability != LoadAvailability::Ready)
             {
@@ -535,14 +549,17 @@ impl MenuState {
         if self.screen == Screen::Settings {
             return outcome;
         }
-        let mut action = accessible_action.or_else(|| {
-            clicks.iter().find_map(|&(screen, action)| {
-                (screen == self.screen
-                    && (!action.requires_pointer_confirmation()
-                        || (self.pointer_confirm_armed && left_pressed && confirm_hit)))
-                    .then_some(action)
-            })
-        });
+        // Cancellation wins across input devices regardless of event order.
+        let mut action = accessible_action;
+        for &(screen, clicked) in clicks {
+            if screen == self.screen
+                && (action.is_none() || screen.cancels(clicked))
+                && (!clicked.requires_pointer_confirmation()
+                    || (self.pointer_confirm_armed && left_pressed && confirm_hit))
+            {
+                action = Some(clicked);
+            }
+        }
         if let Some(action @ Action::Sanctuary(_)) = action {
             if let Some(index) = self.rows().iter().position(|row| row.0 == action) {
                 self.selected = index;
@@ -583,7 +600,8 @@ impl MenuState {
             } else if shortcuts.quick_load {
                 action = Some(Action::Load);
             }
-        } else {
+        } else if action.is_none() {
+            let previous_row = self.selected;
             let count = self.rows().len()
                 + if self.screen == Screen::Map {
                     self.map_pins.len()
@@ -618,10 +636,18 @@ impl MenuState {
             }
             // Focus loss clears Bevy's held keys, so an OS repeat can look like a
             // new edge. Every row, including Play and Quit, needs a fresh press.
-            if (fresh_enter && keyboard.any_just_pressed([KeyCode::Enter, KeyCode::NumpadEnter]))
-                || shortcuts.gp_confirm
+            let activate = (fresh_enter
+                && keyboard.any_just_pressed([KeyCode::Enter, KeyCode::NumpadEnter]))
+                || shortcuts.gp_confirm;
+            // A new selection must be visible before Enter or the controller
+            // can confirm it. An unarmed pointer press isn't consent either.
+            if activate
+                && (!self.screen.confirmation() || (self.selected == previous_row && !left_pressed))
             {
-                if self.screen == Screen::Map && shortcuts.map_cursor {
+                if self.screen == Screen::Map
+                    && shortcuts.map_cursor
+                    && self.selected == previous_row
+                {
                     action = Some(Action::MapCursor);
                 } else {
                     action = self.rows().get(self.selected).map(|row| row.0).or_else(|| {
@@ -632,15 +658,30 @@ impl MenuState {
                     });
                 }
             }
-            if matches!(
-                self.screen,
-                Screen::Main | Screen::Speed | Screen::Photos | Screen::Garden
-            ) {
-                if shortcuts.quick_save {
-                    action = Some(Action::Save);
-                }
-                if shortcuts.quick_load {
-                    action = Some(Action::Load);
+            // World bindings can overlap fixed menu controls. A navigation
+            // key (including a repeated Enter) must never write a save.
+            let menu_key = keyboard.any_just_pressed([
+                KeyCode::Tab,
+                KeyCode::Enter,
+                KeyCode::NumpadEnter,
+                KeyCode::ArrowUp,
+                KeyCode::ArrowDown,
+                KeyCode::ArrowLeft,
+                KeyCode::ArrowRight,
+            ]) || (self.screen == Screen::Garden
+                && keyboard.any_just_pressed([KeyCode::BracketLeft, KeyCode::BracketRight]));
+            if !menu_key
+                && !shortcuts.gp_confirm
+                && self.selected == previous_row
+                && matches!(
+                    self.screen,
+                    Screen::Main | Screen::Speed | Screen::Photos | Screen::Garden
+                )
+            {
+                match (shortcuts.quick_save, shortcuts.quick_load) {
+                    (true, false) => action = Some(Action::Save),
+                    (false, true) => action = Some(Action::Load),
+                    _ => {}
                 }
             }
         }
@@ -1201,11 +1242,12 @@ fn handle_input_with_availability(world: &mut World, availability: LoadAvailabil
     {
         keyboard.clear_just_pressed(KeyCode::KeyM);
     }
-    let focused = world
-        .query_filtered::<&Window, With<PrimaryWindow>>()
+    let primary = world
+        .query_filtered::<(Entity, &Window), With<PrimaryWindow>>()
         .iter(world)
         .next()
-        .is_none_or(|window| window.focused);
+        .map(|(id, window)| (id, window.focused));
+    let focused = primary.is_none_or(|(_, focused)| focused);
     let mouse = world.resource::<ButtonInput<MouseButton>>();
     let left_down = focused && mouse.pressed(MouseButton::Left);
     let left_pressed = focused && mouse.just_pressed(MouseButton::Left);
@@ -1215,14 +1257,18 @@ fn handle_input_with_availability(world: &mut World, availability: LoadAvailabil
         .is_some_and(|state| state.captures_menu_input());
     #[cfg(not(feature = "gpu-runtime"))]
     let conversation_open = false;
-    let mut clicks = world
-        .query::<(&MenuButton, Ref<Interaction>)>()
-        .iter(world)
-        .filter(|(_, interaction)| {
-            left_pressed && interaction.is_changed() && **interaction == Interaction::Pressed
-        })
-        .map(|(button, _)| (button.screen, button.action))
-        .collect::<Vec<_>>();
+    let mut clicks = if left_pressed {
+        world
+            .query::<(&MenuButton, Ref<Interaction>)>()
+            .iter(world)
+            .filter(|(_, interaction)| {
+                interaction.is_changed() && **interaction == Interaction::Pressed
+            })
+            .map(|(button, _)| (button.screen, button.action))
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
     // Delayed shortcuts are only valid on the unobstructed world where
     // they originated. Never replay them into a dialog or a text field.
     let mut state = world.resource_mut::<MenuState>();
@@ -1243,11 +1289,6 @@ fn handle_input_with_availability(world: &mut World, availability: LoadAvailabil
     {
         clicks.push((Screen::Closed, action));
     }
-    let controls = world
-        .query::<(Entity, &MenuButton)>()
-        .iter(world)
-        .map(|(entity, button)| (entity.to_bits(), button.screen, button.action, button.index))
-        .collect::<Vec<_>>();
     if !focused {
         keyboard.reset_all();
         clicks.clear();
@@ -1262,51 +1303,40 @@ fn handle_input_with_availability(world: &mut World, availability: LoadAvailabil
             // Drain the whole batch even when blocked. Only controls on the
             // page visible before this batch can activate, never the next page.
             for request in state.accessible_reader.read(messages) {
-                if focused
-                    && !conversation_open
-                    && screen_before != Screen::Settings
-                    && screen_before != Screen::Closed
-                    && request.0.action == AccessibleAction::Focus
-                {
-                    focus_index = controls.iter().find_map(|(entity, screen, _, index)| {
-                        (*entity == request.0.target.0 && *screen == screen_before)
-                            .then_some(*index)
-                    });
+                if !focused || conversation_open {
+                    continue;
                 }
-                if focused
-                    && !conversation_open
-                    && screen_before == Screen::Settings
-                    && matches!(
-                        request.0.action,
-                        AccessibleAction::Increment | AccessibleAction::Decrement
-                    )
-                {
-                    volume = controls.iter().find_map(|(entity, screen, action, _)| {
-                        if *entity != request.0.target.0 || *screen != screen_before {
-                            return None;
-                        }
-                        let Action::Sanctuary(sanctuary::Control::Volume(bus)) = *action else {
-                            return None;
-                        };
-                        Some((
-                            bus,
-                            if request.0.action == AccessibleAction::Increment {
+                // Resolve only requested nodes, including the entity generation.
+                let Some(button) = Entity::try_from_bits(request.0.target.0)
+                    .and_then(|id| world.get::<MenuButton>(id))
+                    .filter(|button| button.screen == screen_before)
+                else {
+                    continue;
+                };
+                match request.0.action {
+                    AccessibleAction::Focus
+                        if !matches!(screen_before, Screen::Settings | Screen::Closed) =>
+                    {
+                        focus_index = Some(button.index);
+                    }
+                    AccessibleAction::Increment | AccessibleAction::Decrement
+                        if screen_before == Screen::Settings =>
+                    {
+                        if let Action::Sanctuary(sanctuary::Control::Volume(bus)) = button.action {
+                            let step = if request.0.action == AccessibleAction::Increment {
                                 0.05
                             } else {
                                 -0.05
-                            },
-                        ))
-                    });
-                }
-                if focused
-                    && !conversation_open
-                    && request.0.action == AccessibleAction::Click
-                    && action.is_none()
-                {
-                    action = controls.iter().find_map(|(entity, screen, action, _)| {
-                        (*entity == request.0.target.0 && *screen == screen_before)
-                            .then_some(*action)
-                    });
+                            };
+                            volume = Some((bus, step));
+                        }
+                    }
+                    AccessibleAction::Click
+                        if action.is_none() || screen_before.cancels(button.action) =>
+                    {
+                        action = Some(button.action);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1331,17 +1361,22 @@ fn handle_input_with_availability(world: &mut World, availability: LoadAvailabil
         }
     };
     let active_screen = world.resource::<MenuState>().screen;
-    let cursor = ui_cursor(world);
-    let confirm_hit = cursor.is_some_and(|cursor| {
-        world
-            .query::<(&MenuButton, &ComputedNode, &bevy::ui::UiGlobalTransform)>()
-            .iter(world)
-            .any(|(button, node, transform)| {
-                button.screen == active_screen
-                    && button.action.requires_pointer_confirmation()
-                    && node.contains_point(*transform, cursor)
-            })
-    });
+    let cursor = if focused && (active_screen.confirmation() || active_screen == Screen::Map) {
+        ui_cursor(world)
+    } else {
+        None
+    };
+    let confirm_hit = active_screen.confirmation()
+        && cursor.is_some_and(|cursor| {
+            world
+                .query::<(&MenuButton, &ComputedNode, &bevy::ui::UiGlobalTransform)>()
+                .iter(world)
+                .any(|(button, node, transform)| {
+                    button.screen == active_screen
+                        && button.action.requires_pointer_confirmation()
+                        && node.contains_point(*transform, cursor)
+                })
+        });
     let map_cursor = world
         .get_resource::<island_map::Atlas>()
         .is_some_and(|atlas| atlas.cursor_uv.is_some());
@@ -1413,7 +1448,12 @@ fn handle_input_with_availability(world: &mut World, availability: LoadAvailabil
             crate::player_settings::GamepadAction::OpenMap,
             bevy::input::gamepad::GamepadButton::Select,
         );
+        let mut stick_y = 0.0_f32;
         for pad in world.query::<&Gamepad>().iter(world) {
+            let y = pad.left_stick().y;
+            if y.is_finite() && y.abs() > stick_y.abs() {
+                stick_y = y;
+            }
             if !focused {
                 continue;
             }
@@ -1428,6 +1468,18 @@ fn handle_input_with_availability(world: &mut World, availability: LoadAvailabil
             s.gp_up |= nav(bevy::input::gamepad::GamepadButton::DPadUp);
             s.gp_down |= nav(bevy::input::gamepad::GamepadButton::DPadDown);
         }
+        // The D-pad may be bound to Confirm/Back. Keep one independent
+        // navigation route and never carry held movement into a new page.
+        let mut state = world.resource_mut::<MenuState>();
+        if state.nav_stick_held && stick_y.abs() <= 0.4 {
+            state.nav_stick_held = false;
+        } else if !state.nav_stick_held && stick_y.abs() >= 0.6 {
+            state.nav_stick_held = true;
+            if focused {
+                s.gp_up |= stick_y > 0.;
+                s.gp_down |= stick_y < 0.;
+            }
+        }
         s
     };
     let screen_before_turn = world.resource::<MenuState>().screen;
@@ -1439,6 +1491,7 @@ fn handle_input_with_availability(world: &mut World, availability: LoadAvailabil
         {
             for message in state.key_reader.read(messages) {
                 fresh_enter |= matches!(message.key_code, KeyCode::Enter | KeyCode::NumpadEnter)
+                    && primary.is_none_or(|(id, _)| message.window == id)
                     && keyboard.just_pressed(message.key_code)
                     && message.state == ButtonState::Pressed
                     && !message.repeat;
@@ -1479,7 +1532,7 @@ fn handle_input_with_availability(world: &mut World, availability: LoadAvailabil
         && world.resource::<MenuState>().selected != selected_before_turn
     {
         if let Some(mut atlas) = world.get_resource_mut::<island_map::Atlas>() {
-            atlas.cursor_uv = None;
+            atlas.focus_row();
         }
     }
     if screen_before_turn != Screen::Settings {

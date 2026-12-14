@@ -98,6 +98,24 @@ fn input(world: &mut World) {
     }
 
     use crate::production_voxel_renderer::status_hud::{Control as HudControl, HudInput};
+    let primary = world
+        .query_filtered::<(Entity, &Window), With<PrimaryWindow>>()
+        .iter(world)
+        .next()
+        .map(|(id, w)| (id, w.focused));
+    if primary.is_some_and(|(_, focused)| !focused) {
+        // Alt-Tab suspends the album. Discard background input without
+        // discarding the player's name, selection or navigation history.
+        world.resource_scope(|world, mut state: Mut<State>| {
+            if let Some(messages) = world.get_resource::<Messages<KeyboardInput>>() {
+                state.name_reader.clear(messages);
+            }
+            if let Some(messages) = world.get_resource::<Messages<ActionRequest>>() {
+                state.reader.clear(messages);
+            }
+        });
+        return;
+    }
     let family = world
         .get_resource::<HudInput>()
         .is_some_and(|input| input.action == Some(HudControl::Family));
@@ -109,13 +127,27 @@ fn input(world: &mut World) {
             .and_then(|focus| focus.0)
             .and_then(|entity| world.get::<Control>(entity))
             == Some(&Control::BreedName);
+    let keys = world.resource::<ButtonInput<KeyCode>>();
+    let enter = keys.any_just_pressed([KeyCode::Enter, KeyCode::NumpadEnter]);
+    let space = !editing_name && keys.just_pressed(KeyCode::Space);
+    let mut activate = false;
     world.resource_scope(|world, mut state: Mut<State>| {
         let Some(input) = world.get_resource::<Messages<KeyboardInput>>() else {
             return;
         };
         let mut next = state.promotion_name.clone().unwrap_or_default();
         for key in state.name_reader.read(input) {
-            if !editing_name || key.state != ButtonState::Pressed {
+            if key.state != ButtonState::Pressed || primary.is_some_and(|(id, _)| id != key.window)
+            {
+                continue;
+            }
+            activate |= !key.repeat
+                && match key.key_code {
+                    KeyCode::Enter | KeyCode::NumpadEnter => enter,
+                    KeyCode::Space => space,
+                    _ => false,
+                };
+            if !editing_name {
                 continue;
             }
             if key.key_code == KeyCode::Backspace {
@@ -135,8 +167,6 @@ fn input(world: &mut World) {
     let keys = world.resource::<ButtonInput<KeyCode>>();
     let tab = keys.just_pressed(KeyCode::Tab);
     let reverse = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
-    let activate =
-        keys.just_pressed(KeyCode::Enter) || (!editing_name && keys.just_pressed(KeyCode::Space));
     let up = keys.just_pressed(KeyCode::ArrowUp);
     let down = keys.just_pressed(KeyCode::ArrowDown);
     let mut key = if keys.just_pressed(KeyCode::Escape) {
@@ -217,7 +247,8 @@ fn input(world: &mut World) {
             {
                 if let Some(id) = Entity::try_from_bits(request.0.target.0) {
                     if let Some(c) = w.get::<Control>(id) {
-                        if was_open != (*c == Control::Open) {
+                        if was_open != (*c == Control::Open) && choice != Some(Control::CancelBreed)
+                        {
                             choice = Some(*c);
                         }
                     }
@@ -226,18 +257,12 @@ fn input(world: &mut World) {
         }
         choice
     });
-    let focused = world
-        .query_filtered::<&Window, With<PrimaryWindow>>()
-        .iter(world)
-        .next()
-        .is_none_or(|w| w.focused);
     let blocked = world
         .get_resource::<menu::MenuState>()
         .is_some_and(menu::captures_input_state)
         || world
             .get_resource::<Fvr05ProductionUxStateResource>()
-            .is_some_and(|u| u.debug_mode)
-        || !focused;
+            .is_some_and(|u| u.debug_mode);
     if world.resource::<State>().held {
         if !any_down {
             world.resource_mut::<State>().held = false;
@@ -247,7 +272,11 @@ fn input(world: &mut World) {
         }
         return;
     }
-    let action = key.or(pointer).or(requested);
+    let action = if naming && [key, pointer, requested].contains(&Some(Control::CancelBreed)) {
+        Some(Control::CancelBreed)
+    } else {
+        key.or(pointer).or(requested)
+    };
     if was_open && (blocked || matches!(action, Some(Control::Close | Control::Open))) {
         let mut s = world.resource_mut::<State>();
         s.album = None;

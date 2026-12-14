@@ -74,3 +74,55 @@ fn missing_future_and_shared_genomes_never_identify_a_parent() {
     assert!(Album::new([member(1, 42, 0, &[])], Some(99)).is_none());
     assert!(Album::new([], None).is_none());
 }
+
+#[test]
+fn switching_windows_preserves_name_and_discards_background_requests() {
+    let mut world = World::new();
+    let primary = world.spawn((Window::default(), PrimaryWindow)).id();
+    let other = world.spawn(Window::default()).id();
+    let field = world.spawn(Control::BreedName).id();
+    let cancel = world.spawn(Control::CancelBreed).id();
+    world.init_resource::<InputFocus>();
+    world.resource_mut::<InputFocus>().set(field);
+    world.init_resource::<ButtonInput<KeyCode>>();
+    world.init_resource::<ButtonInput<MouseButton>>();
+    world.init_resource::<Messages<KeyboardInput>>();
+    world.init_resource::<Messages<ActionRequest>>();
+    world.insert_resource(State {
+        album: Some(family()),
+        promotion_name: Some("Birch".into()),
+        ..default()
+    });
+    let type_letter = |world: &mut World, window| {
+        world.write_message(KeyboardInput {
+            key_code: KeyCode::KeyY,
+            logical_key: bevy::input::keyboard::Key::Character("y".into()),
+            text: Some("y".into()),
+            state: ButtonState::Pressed,
+            repeat: false,
+            window,
+        });
+    };
+    world.get_mut::<Window>(primary).unwrap().focused = false;
+    type_letter(&mut world, primary);
+    world.write_message(ActionRequest(accesskit::ActionRequest {
+        action: A11yAction::Click,
+        target: accesskit::NodeId(cancel.to_bits()),
+        data: None,
+    }));
+    input(&mut world);
+    world.get_mut::<Window>(primary).unwrap().focused = true;
+    type_letter(&mut world, other);
+    input(&mut world);
+    assert_eq!(
+        world.resource::<State>().promotion_name.as_deref(),
+        Some("Birch")
+    );
+    assert_eq!(world.resource::<State>().album.as_ref().unwrap().focus, 3);
+    type_letter(&mut world, primary);
+    input(&mut world);
+    assert_eq!(
+        world.resource::<State>().promotion_name.as_deref(),
+        Some("Birchy")
+    );
+}

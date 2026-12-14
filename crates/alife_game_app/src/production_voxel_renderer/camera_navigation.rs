@@ -5,6 +5,44 @@ use crate::terrain_lighting::PRODUCTION_CAMERA_MAX_ZOOM;
 use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
 use bevy::math::Rect;
 
+/// A manual camera command owns the view, including on render-only frames.
+#[derive(bevy::ecs::system::SystemParam)]
+pub(super) struct CameraTravel<'w> {
+    map: Option<ResMut<'w, menu::island_map::Glide>>,
+    #[cfg(feature = "gpu-runtime")]
+    dock: Option<ResMut<'w, care_dock::State>>,
+}
+
+impl CameraTravel<'_> {
+    pub(super) fn interrupt(&mut self) {
+        if let Some(map) = self.map.as_deref_mut() {
+            map.cancel();
+        }
+        #[cfg(feature = "gpu-runtime")]
+        if let Some(dock) = self.dock.as_deref_mut() {
+            dock.hand_focus = None;
+            dock.framing = None;
+        }
+    }
+}
+
+/// Follow can start from the HUD, the hand, keyboard, or a gamepad. Check the
+/// resulting state before a previous map trip can overwrite the camera pose.
+pub(super) fn yield_map_to_focus(
+    follow: Res<Fvr04ProductionCreatureFollowResource>,
+    map: Option<ResMut<menu::island_map::Glide>>,
+    #[cfg(feature = "gpu-runtime")] dock: Option<Res<care_dock::State>>,
+) {
+    let focus = follow.enabled;
+    #[cfg(feature = "gpu-runtime")]
+    let focus = focus || dock.is_some_and(|d| d.hand_focus.is_some());
+    if focus {
+        if let Some(mut map) = map {
+            map.cancel();
+        }
+    }
+}
+
 // The camera can occupy only part of the primary window. Use the current
 // physical viewport even before Bevy refreshes its target after a resize.
 pub(super) fn game_viewport(window: &Window, camera: Option<&Camera>) -> Rect {
@@ -257,6 +295,7 @@ pub(crate) fn drive_camera_between_ticks(world: &mut World) {
 
 fn apply_zoom(
     mut wheel: bevy::prelude::MessageReader<MouseWheel>,
+    mut travel: CameraTravel,
     windows: bevy::prelude::Query<(Entity, &Window), With<PrimaryWindow>>,
     terrain: Option<Res<creature_grounding::SelectedTerrain>>,
     settings: Option<Res<super::settings_runtime::PlayerSettingsState>>,
@@ -313,6 +352,7 @@ fn apply_zoom(
         if delta == 0.0 || !delta.is_finite() {
             continue;
         }
+        travel.interrupt();
         if let Projection::Perspective(camera) = &mut *projection {
             camera.fov = (camera.fov * (-delta * 0.09).exp()).clamp(0.55, 1.36);
         }
@@ -447,8 +487,8 @@ fn sample_drag_delta(
 pub(super) fn pan_camera(
     keyboard: Res<ButtonInput<KeyCode>>,
     mouse: Option<Res<ButtonInput<MouseButton>>>,
-    mut drag_anchor: Local<Option<Vec2>>,
-    mut drag_frame: Local<Option<u32>>,
+    (mut drag_anchor, mut drag_frame): (Local<Option<Vec2>>, Local<Option<u32>>),
+    mut travel: CameraTravel,
     frame: Option<Res<bevy::diagnostic::FrameCount>>,
     time: Res<Time>,
     windows: bevy::prelude::Query<&bevy::window::Window, With<bevy::window::PrimaryWindow>>,
@@ -557,6 +597,7 @@ pub(super) fn pan_camera(
                 });
                 let delta = field_drag_delta(&camera, p.fov, depth, scaled_drag, window_height);
                 if delta != Vec3::ZERO {
+                    travel.interrupt();
                     follow.enabled = false;
                     camera.translation += delta;
                 }
@@ -574,6 +615,7 @@ pub(super) fn pan_camera(
             let delta =
                 drag_pan_world_delta(scaled_drag, window_height, extent, p.scale, right, up);
             if delta != Vec3::ZERO {
+                travel.interrupt();
                 follow.enabled = false;
                 camera.translation += delta;
             }
@@ -622,6 +664,7 @@ pub(super) fn pan_camera(
     if axis == Vec2::ZERO {
         return;
     }
+    travel.interrupt();
     follow.enabled = false;
     for (mut camera, projection, _) in &mut cameras {
         let scale = match projection {

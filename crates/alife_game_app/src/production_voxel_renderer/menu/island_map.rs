@@ -1,5 +1,6 @@
 //! The atlas projects live world geography and navigates the existing camera.
 use super::*;
+use crate::player_settings::ControllerSettings;
 use bevy::tasks::{block_on, poll_once, AsyncComputeTaskPool, Task};
 use bevy::ui::UiGlobalTransform;
 
@@ -31,6 +32,7 @@ pub(super) struct Atlas {
     chart_task: Option<Task<Image>>,
     island_chart: Option<Handle<Image>>,
     pub(super) cursor_uv: Option<Vec2>,
+    wait_for_stick_release: bool,
 }
 
 impl Default for Atlas {
@@ -44,7 +46,15 @@ impl Default for Atlas {
             chart_task: None,
             island_chart: None,
             cursor_uv: None,
+            wait_for_stick_release: false,
         }
+    }
+}
+
+impl Atlas {
+    pub(super) fn focus_row(&mut self) {
+        self.cursor_uv = None;
+        self.wait_for_stick_release = true;
     }
 }
 
@@ -73,6 +83,21 @@ struct Marker {
 
 #[derive(Default, Resource)]
 pub(in crate::production_voxel_renderer) struct Glide(Option<Travel>);
+
+impl Glide {
+    pub(in crate::production_voxel_renderer) fn cancel(&mut self) {
+        self.0 = None;
+    }
+
+    #[cfg(test)]
+    pub(in crate::production_voxel_renderer) fn test_trip(destination: Vec3) -> Self {
+        Self(Some(Travel {
+            destination,
+            from_to: None,
+            elapsed: 0.,
+        }))
+    }
+}
 
 struct Travel {
     destination: Vec3,
@@ -475,6 +500,7 @@ pub(super) fn sync(world: &mut World) {
         if let Some(mut atlas) = world.get_resource_mut::<Atlas>() {
             atlas.refresh = None;
             atlas.cursor_uv = None;
+            atlas.wait_for_stick_release = false;
         }
         return;
     }
@@ -618,23 +644,27 @@ pub(super) fn sync(world: &mut World) {
             _ => paper::WELL,
         };
         background.set_if_neq(BackgroundColor(base));
-        border.set_if_neq(BorderColor::all(if button.index == selected {
-            paper::WALNUT
-        } else if *interaction == Interaction::Hovered {
-            paper::SAGE
-        } else {
-            paper::STONE
-        }));
+        border.set_if_neq(BorderColor::all(
+            if cursor_uv.is_none() && button.index == selected {
+                paper::WALNUT
+            } else if *interaction == Interaction::Hovered {
+                paper::SAGE
+            } else {
+                paper::STONE
+            },
+        ));
     }
     let pulse = (world.resource::<Time>().elapsed_secs() * 2.5).sin() * 0.2 + 0.80;
     for (marker, button, interaction, mut border) in world
         .query::<(&MarkerNode, &MenuButton, &Interaction, &mut BorderColor)>()
         .iter_mut(world)
     {
-        let ink = if marker.urgent {
-            paper::CORAL.with_alpha(pulse)
-        } else if button.index == selected || *interaction == Interaction::Hovered {
+        let ink = if (cursor_uv.is_none() && button.index == selected)
+            || *interaction == Interaction::Hovered
+        {
             paper::AMBER
+        } else if marker.urgent {
+            paper::CORAL.with_alpha(pulse)
         } else {
             paper::WALNUT
         };
@@ -656,6 +686,17 @@ fn point_on_chart(world: &mut World, cursor: Vec2) -> Option<Vec2> {
     )
 }
 
+// The map uses the physical right stick as a pointer. Camera inversion and
+// pan/zoom swapping do not change UI directions.
+fn pointer_stick(raw: Vec2, ctrl: &ControllerSettings) -> Vec2 {
+    let inner = f32::from(ctrl.right_deadzone_inner.min(40)) / 100.;
+    let outer = f32::from(ctrl.right_deadzone_outer.clamp(70, 100)) / 100.;
+    Vec2::new(
+        ctrl.response_curve.shape_axis(raw.x, inner, outer),
+        -ctrl.response_curve.shape_axis(raw.y, inner, outer),
+    )
+}
+
 pub(super) fn handle(
     world: &mut World,
     outcome: &mut InputOutcome,
@@ -674,7 +715,14 @@ pub(super) fn handle(
         return;
     }
     if let Some(Action::MapFilter(filter)) = action {
+        if let Some(index) = MAP
+            .iter()
+            .position(|row| row.0 == Action::MapFilter(filter))
+        {
+            state.selected = index;
+        }
         let mut atlas = world.resource_mut::<Atlas>();
+        atlas.focus_row();
         atlas.filters[filter as usize] = !atlas.filters[filter as usize];
         return;
     }
@@ -689,14 +737,38 @@ pub(super) fn handle(
         steer.y -= f32::from(u8::from(keys.pressed(KeyCode::KeyW)))
             - f32::from(u8::from(keys.pressed(KeyCode::KeyS)));
     }
-    for pad in world.query::<&Gamepad>().iter(world) {
-        let rs = pad.right_stick();
-        if rs.length() > 0.25 {
-            steer.x += rs.x;
-            steer.y -= rs.y;
+    let mut pads = world.query::<&Gamepad>();
+    let mut stick = Vec2::ZERO;
+    if pads.iter(world).next().is_some() {
+        let fallback;
+        let ctrl = if let Some(settings) =
+            world.get_resource::<super::settings_runtime::PlayerSettingsState>()
+        {
+            &settings.draft.controller
+        } else {
+            fallback = ControllerSettings::default();
+            &fallback
+        };
+        for pad in pads.iter(world) {
+            let direction = pointer_stick(pad.right_stick(), ctrl);
+            if direction.length_squared() > stick.length_squared() {
+                stick = direction;
+            }
         }
     }
-    if steer.length_squared() > 0.001 {
+    // Row navigation owns focus until the held stick returns to neutral.
+    // WASD is independent and takes precedence over incidental analog input.
+    let Some(atlas) = world.get_resource::<Atlas>() else {
+        return;
+    };
+    if atlas.wait_for_stick_release {
+        if stick == Vec2::ZERO {
+            world.resource_mut::<Atlas>().wait_for_stick_release = false;
+        }
+    } else if steer == Vec2::ZERO {
+        steer = stick;
+    }
+    if action.is_none() && !pressed && steer != Vec2::ZERO {
         steer = steer.clamp_length_max(1.0);
         let selected = world.resource::<MenuState>().selected;
         let seed_uv = {
@@ -848,6 +920,111 @@ pub(in crate::production_voxel_renderer) fn glide(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn map_stick_respects_custom_inner_outer_and_response_curve() {
+        let mut controller = ControllerSettings {
+            right_deadzone_inner: 40,
+            right_deadzone_outer: 80,
+            response_curve: crate::player_settings::StickResponseCurve::Linear,
+            ..default()
+        };
+        assert_eq!(pointer_stick(Vec2::splat(0.35), &controller), Vec2::ZERO);
+        let tilted = pointer_stick(Vec2::new(0.6, 0.8), &controller);
+        assert!(tilted.distance(Vec2::new(0.5, -1.0)) < 0.00001);
+        controller.right_deadzone_inner = 5;
+        controller.response_curve = crate::player_settings::StickResponseCurve::Standard;
+        let fine = pointer_stick(Vec2::new(0.20, 0.), &controller);
+        assert!((fine.x - 0.04).abs() < 0.00001);
+    }
+
+    #[test]
+    fn filter_confirm_beats_crosshair_and_held_stick_cannot_recapture_focus() {
+        use bevy::input::gamepad::GamepadAxis;
+        let mut world = World::new();
+        world.init_resource::<Atlas>();
+        world.insert_resource(MenuState {
+            screen: Screen::Map,
+            ..default()
+        });
+        let mut pad = Gamepad::default();
+        pad.analog_mut().set(GamepadAxis::RightStickX, 1.);
+        let id = world.spawn(pad).id();
+        let frame =
+            |world: &mut World| handle(world, &mut InputOutcome::default(), true, false, None);
+        frame(&mut world);
+        assert!(world.resource::<Atlas>().cursor_uv.unwrap().x > 0.5);
+
+        // A single frame can contain an arrow and a confirm together.
+        let mut keys = ButtonInput::default();
+        keys.press(KeyCode::ArrowRight);
+        keys.press(KeyCode::Enter);
+        world.resource_mut::<MenuState>().input_with_shortcuts(
+            &keys,
+            false,
+            false,
+            true,
+            None,
+            false,
+            &[],
+            true,
+            false,
+            LoadAvailability::Ready,
+            MenuShortcuts {
+                map_cursor: true,
+                ..default()
+            },
+        );
+        frame(&mut world);
+        assert_eq!(world.resource::<MenuState>().selected, 1);
+        assert!(!world.resource::<Atlas>().filters[Filter::Gardens as usize]);
+        frame(&mut world);
+        assert!(world.resource::<Atlas>().cursor_uv.is_none());
+
+        // WASD remains usable even with a controller physically held to the right.
+        let mut keys = ButtonInput::default();
+        keys.press(KeyCode::KeyW);
+        world.insert_resource(keys);
+        frame(&mut world);
+        let uv = world.resource::<Atlas>().cursor_uv.unwrap();
+        assert_eq!(uv.x, 0.5);
+        assert!(uv.y < 0.5);
+        world.resource_mut::<ButtonInput<KeyCode>>().reset_all();
+        world.resource_mut::<Atlas>().focus_row();
+        world
+            .get_mut::<Gamepad>(id)
+            .unwrap()
+            .analog_mut()
+            .set(GamepadAxis::RightStickX, 0.1);
+        frame(&mut world);
+        assert!(world.resource::<Atlas>().cursor_uv.is_none());
+        world
+            .get_mut::<Gamepad>(id)
+            .unwrap()
+            .analog_mut()
+            .set(GamepadAxis::RightStickX, 1.);
+        frame(&mut world);
+        assert!(world.resource::<Atlas>().cursor_uv.unwrap().x > 0.5);
+    }
+
+    #[test]
+    fn clicking_filter_changes_the_active_row_even_with_a_crosshair() {
+        let mut world = World::new();
+        world.insert_resource(Atlas {
+            cursor_uv: Some(Vec2::splat(0.25)),
+            ..default()
+        });
+        world.insert_resource(MenuState {
+            screen: Screen::Map,
+            map_action: Some(Action::MapFilter(Filter::Places)),
+            ..default()
+        });
+        handle(&mut world, &mut InputOutcome::default(), true, true, None);
+        assert_eq!(world.resource::<MenuState>().selected, 2);
+        let atlas = world.resource::<Atlas>();
+        assert!(atlas.cursor_uv.is_none());
+        assert!(!atlas.filters[Filter::Places as usize]);
+    }
 
     #[test]
     fn island_chart_uses_the_water_snapshot_in_row_major_order() {

@@ -1589,7 +1589,16 @@ fn monitor_choices(monitors: &[DetectedMonitorInfo]) -> Vec<Option<String>> {
 fn resolution_choices(
     selected_monitor: Option<&DetectedMonitorInfo>,
     current: (u32, u32),
+    mode: DisplayMode,
 ) -> Vec<(u32, u32)> {
+    if let Some(mon) = selected_monitor.filter(|_| mode == DisplayMode::ExclusiveFullscreen) {
+        let mut supported: Vec<_> = mon.exclusive_modes().map(|(w, h, _)| (w, h)).collect();
+        if !supported.is_empty() {
+            supported.sort_unstable();
+            supported.dedup();
+            return supported;
+        }
+    }
     let mut res = vec![
         (1280, 720),
         (1600, 900),
@@ -1620,8 +1629,20 @@ fn refresh_choices(
     selected_monitor: Option<&DetectedMonitorInfo>,
     resolution: (u32, u32),
     current: Option<u32>,
+    mode: DisplayMode,
 ) -> Vec<Option<u32>> {
     let mut rates = vec![None];
+    if let Some(mon) = selected_monitor.filter(|_| mode == DisplayMode::ExclusiveFullscreen) {
+        if mon.exclusive_modes().next().is_some() {
+            rates.extend(
+                mon.exclusive_modes()
+                    .filter_map(|(w, h, hz)| ((w, h) == resolution).then_some(Some(hz))),
+            );
+            rates.sort_unstable();
+            rates.dedup();
+            return rates;
+        }
+    }
     if let Some(mon) = selected_monitor {
         let mut detected: Vec<u32> = mon
             .video_modes
@@ -2180,7 +2201,10 @@ pub(crate) fn adjust_setting(
     let d = &mut state.draft;
     match id {
         SettingId::DisplayMode => {
-            d.display.display_mode = cycle_slice(&DisplayMode::ALL, d.display.display_mode, dir)
+            d.display.display_mode = cycle_slice(&DisplayMode::ALL, d.display.display_mode, dir);
+            if let Some(mon) = &sel_mon {
+                mon.constrain_exclusive_mode(&mut d.display);
+            }
         }
         SettingId::Monitor => {
             let choices = monitor_choices(&monitors);
@@ -2203,11 +2227,17 @@ pub(crate) fn adjust_setting(
             };
             if let Some(mon) = next_mon {
                 let native = (mon.physical_size.x.max(640), mon.physical_size.y.max(360));
-                let valid_res = resolution_choices(Some(mon), native);
+                mon.constrain_exclusive_mode(&mut d.display);
+                let valid_res = resolution_choices(Some(mon), native, d.display.display_mode);
                 if !valid_res.contains(&d.display.resolution) {
                     d.display.resolution = native;
                 }
-                let valid_rates = refresh_choices(Some(mon), d.display.resolution, None);
+                let valid_rates = refresh_choices(
+                    Some(mon),
+                    d.display.resolution,
+                    None,
+                    d.display.display_mode,
+                );
                 if d.display
                     .refresh_rate_hz
                     .is_some_and(|hz| !valid_rates.contains(&Some(hz)))
@@ -2217,10 +2247,19 @@ pub(crate) fn adjust_setting(
             }
         }
         SettingId::Resolution => {
-            let choices = resolution_choices(sel_mon.as_ref(), d.display.resolution);
+            let choices = resolution_choices(
+                sel_mon.as_ref(),
+                d.display.resolution,
+                d.display.display_mode,
+            );
             d.display.resolution = cycle_slice(&choices, d.display.resolution, dir);
             if let Some(mon) = sel_mon.as_ref() {
-                let valid_rates = refresh_choices(Some(mon), d.display.resolution, None);
+                let valid_rates = refresh_choices(
+                    Some(mon),
+                    d.display.resolution,
+                    None,
+                    d.display.display_mode,
+                );
                 if d.display
                     .refresh_rate_hz
                     .is_some_and(|hz| !valid_rates.contains(&Some(hz)))
@@ -2237,6 +2276,7 @@ pub(crate) fn adjust_setting(
                 sel_mon.as_ref(),
                 d.display.resolution,
                 d.display.refresh_rate_hz,
+                d.display.display_mode,
             );
             d.display.refresh_rate_hz = cycle_slice(&choices, d.display.refresh_rate_hz, dir);
         }
@@ -3052,18 +3092,38 @@ pub(super) fn handle_input(world: &mut World) {
                     .then(|| requested_control::<SettingsModalBtn>(world, target).map(|b| b.0))
                     .flatten()
             });
-            let modal_acc_hit = acc_reqs.iter().find_map(|&(target, action, _)| {
-                (action == AccessibleAction::Click)
-                    .then(|| requested_control::<SettingsModalBtn>(world, target).map(|b| b.0))
-                    .flatten()
-            });
-            let modal_btn_choice = |selected: usize, cancel_idx: usize| -> Option<usize> {
-                if keyboard.just_pressed(KeyCode::Escape) || gp_back {
+            let (previous_selection, cancel_idx) = match modal {
+                SettingsModal::UnsavedChanges { selected } => (selected, 2),
+                SettingsModal::DisplayRevertConfirm { selected }
+                | SettingsModal::ConfirmResetTab { selected }
+                | SettingsModal::ConfirmResetAll { selected } => (selected, 1),
+                SettingsModal::CaptureKey { .. } | SettingsModal::CaptureGamepad { .. } => (0, 0),
+            };
+            let modal_acc_hit = acc_reqs
+                .iter()
+                .filter_map(|&(target, action, _)| {
+                    (action == AccessibleAction::Click)
+                        .then(|| requested_control::<SettingsModalBtn>(world, target).map(|b| b.0))
+                        .flatten()
+                })
+                .filter(|&idx| idx <= cancel_idx)
+                .min_by_key(|&idx| idx != cancel_idx);
+            let modal_btn_choice = |selected: usize| -> Option<usize> {
+                // All devices get a veto. A new keyboard or stick selection
+                // must be visible for one frame before it can be accepted.
+                if keyboard.just_pressed(KeyCode::Escape)
+                    || gp_back
+                    || modal_click == Some(cancel_idx)
+                    || modal_acc_hit == Some(cancel_idx)
+                {
                     return Some(cancel_idx);
                 }
                 modal_click
                     .or(modal_acc_hit)
-                    .or((enter_fresh || gp_confirm).then_some(selected))
+                    .or(
+                        ((enter_fresh || gp_confirm) && selected == previous_selection)
+                            .then_some(selected),
+                    )
             };
             match modal {
                 SettingsModal::CaptureKey { action, slot } => {
@@ -3168,7 +3228,7 @@ pub(super) fn handle_input(world: &mut World) {
                         selected = (selected + 1) % 3;
                     }
                     ui.active_modal = Some(SettingsModal::UnsavedChanges { selected });
-                    match modal_btn_choice(selected, 2) {
+                    match modal_btn_choice(selected) {
                         Some(0) => match settings.apply_draft() {
                             Ok(true) => {
                                 ui.exit_after_display_confirm = true;
@@ -3208,7 +3268,7 @@ pub(super) fn handle_input(world: &mut World) {
                         selected = 1 - selected;
                     }
                     ui.active_modal = Some(SettingsModal::DisplayRevertConfirm { selected });
-                    match modal_btn_choice(selected, 1) {
+                    match modal_btn_choice(selected) {
                         Some(0) => {
                             if settings.confirm_display_changes().is_ok() {
                                 close_modal = true;
@@ -3242,7 +3302,7 @@ pub(super) fn handle_input(world: &mut World) {
                         selected = 1 - selected;
                     }
                     ui.active_modal = Some(SettingsModal::ConfirmResetTab { selected });
-                    let chosen = modal_btn_choice(selected, 1);
+                    let chosen = modal_btn_choice(selected);
                     if chosen == Some(0) {
                         let preset = settings.hardware_preset;
                         let prof = settings.default_profile;
@@ -3267,7 +3327,7 @@ pub(super) fn handle_input(world: &mut World) {
                         selected = 1 - selected;
                     }
                     ui.active_modal = Some(SettingsModal::ConfirmResetAll { selected });
-                    let chosen = modal_btn_choice(selected, 1);
+                    let chosen = modal_btn_choice(selected);
                     if chosen == Some(0) {
                         let hw = settings.hardware_preset;
                         let prof = settings.default_profile;
@@ -5132,6 +5192,44 @@ mod tests {
     }
 
     #[test]
+    fn exclusive_choices_track_supported_pairs_without_limiting_windowed_or_unknown_displays() {
+        let mut ps = test_settings_state(std::path::Path::new("."));
+        let exclusive = DisplayMode::ExclusiveFullscreen;
+        let mon = ps.draft_selected_monitor();
+        let custom = (1600, 900);
+        assert_eq!(
+            resolution_choices(mon, custom, exclusive),
+            vec![(1280, 720), (1920, 1080)]
+        );
+        assert_eq!(
+            refresh_choices(mon, (1280, 720), Some(144), exclusive),
+            vec![None, Some(60)]
+        );
+        assert_eq!(
+            refresh_choices(mon, custom, Some(144), exclusive),
+            vec![None]
+        );
+        assert!(resolution_choices(mon, custom, DisplayMode::Windowed).contains(&custom));
+        assert!(resolution_choices(None, custom, exclusive).contains(&custom));
+        let mut ui = SettingsUiState::default();
+        ps.draft.display.resolution = custom;
+        ps.draft.display.refresh_rate_hz = Some(60);
+        adjust_setting(&mut ps, &mut ui, SettingId::DisplayMode, -1, &mut None);
+        assert_eq!(ps.draft.display.display_mode, exclusive);
+        assert_eq!(ps.draft.display.resolution, (1920, 1080));
+        assert_eq!(ps.draft.display.refresh_rate_hz, None);
+        adjust_setting(&mut ps, &mut ui, SettingId::RefreshRate, 1, &mut None);
+        assert_eq!(ps.draft.display.refresh_rate_hz, Some(144));
+        adjust_setting(&mut ps, &mut ui, SettingId::Resolution, 1, &mut None);
+        assert_eq!(ps.draft.display.resolution, (1280, 720));
+        assert_eq!(ps.draft.display.refresh_rate_hz, None);
+        ps.monitors[0].video_modes.clear();
+        assert!(
+            resolution_choices(ps.draft_selected_monitor(), custom, exclusive).contains(&custom)
+        );
+    }
+
+    #[test]
     fn every_setting_routes_to_a_value_binding_or_test_and_discards_cleanly() {
         let dir = temp_dir("settings-matrix");
         let mut ps = test_settings_state(&dir);
@@ -5536,6 +5634,85 @@ mod tests {
             app.world().resource::<PlayerSettingsState>().draft.display,
             original
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn changing_modal_selection_cannot_confirm_it_in_the_same_frame() {
+        let dir = temp_dir("selection-before-confirm");
+        for controller in [false, true] {
+            let mut app = settings_test_app(&dir);
+            let w = app.world_mut();
+            let mut settings = w.resource_mut::<PlayerSettingsState>();
+            settings.draft.display.resolution = (1280, 720);
+            assert!(settings.apply_draft().unwrap());
+            w.resource_mut::<SettingsUiState>().active_modal =
+                Some(SettingsModal::DisplayRevertConfirm { selected: 1 });
+            if controller {
+                let mut pad = Gamepad::default();
+                pad.digital_mut().press(GamepadButton::DPadLeft);
+                pad.digital_mut().press(GamepadButton::South);
+                w.spawn(pad);
+            } else {
+                let mut keys = w.resource_mut::<ButtonInput<KeyCode>>();
+                keys.press(KeyCode::ArrowLeft);
+                keys.press(KeyCode::Enter);
+            }
+            step_settings_ui(&mut app);
+            assert_eq!(
+                app.world().resource::<SettingsUiState>().active_modal,
+                Some(SettingsModal::DisplayRevertConfirm { selected: 0 })
+            );
+            assert!(app
+                .world()
+                .resource::<PlayerSettingsState>()
+                .pending_display_revert
+                .is_some());
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn accessible_cancel_beats_pointer_and_accessible_reset_in_any_order() {
+        let dir = temp_dir("cancel-reset-batch");
+        for order in [[0, 1], [1, 0]] {
+            let mut app = settings_test_app(&dir);
+            let w = app.world_mut();
+            w.resource_mut::<PlayerSettingsState>()
+                .draft
+                .audio
+                .master_volume = 17;
+            w.resource_mut::<SettingsUiState>().active_modal =
+                Some(SettingsModal::ConfirmResetAll { selected: 0 });
+            for idx in order {
+                let id = w
+                    .query::<(Entity, &SettingsModalBtn)>()
+                    .iter(w)
+                    .find(|(_, b)| b.0 == idx)
+                    .unwrap()
+                    .0;
+                if idx == 0 {
+                    w.entity_mut(id).insert(Interaction::Pressed);
+                    w.resource_mut::<ButtonInput<MouseButton>>()
+                        .press(MouseButton::Left);
+                }
+                w.write_message(ActionRequest(accesskit::ActionRequest {
+                    action: AccessibleAction::Click,
+                    target: accesskit::NodeId(id.to_bits()),
+                    data: None,
+                }));
+            }
+            step_settings_ui(&mut app);
+            assert_eq!(app.world().resource::<SettingsUiState>().active_modal, None);
+            assert_eq!(
+                app.world()
+                    .resource::<PlayerSettingsState>()
+                    .draft
+                    .audio
+                    .master_volume,
+                17
+            );
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -2259,6 +2259,7 @@ pub fn spawn_fvr03_production_voxel_scene(
                 .run_if(menu::world_input_allowed)
                 .run_if(care_dock::world_input_allowed),
             sync_fvr04_camera_follow,
+            camera_navigation::yield_map_to_focus,
             menu::island_map::glide,
             island::constrain_camera,
             island::update,
@@ -2274,7 +2275,7 @@ pub fn spawn_fvr03_production_voxel_scene(
     app.add_systems(
         bevy::prelude::PostUpdate,
         orchard::fx::frame_hand_focus
-            .after(sync_fvr04_camera_follow)
+            .after(menu::island_map::glide)
             .before(island::constrain_camera),
     );
     #[cfg(feature = "gpu-runtime")]
@@ -5955,6 +5956,7 @@ fn camera_view_input_systems(
 
 fn handle_fvr03_camera_mode_input(
     keyboard: Res<ButtonInput<KeyCode>>,
+    mut travel: camera_navigation::CameraTravel,
     settings: Option<Res<settings_runtime::PlayerSettingsState>>,
     gamepad_world: Option<Res<settings_runtime::GamepadWorldInput>>,
     follow: Option<ResMut<Fvr04ProductionCreatureFollowResource>>,
@@ -6015,6 +6017,7 @@ fn handle_fvr03_camera_mode_input(
     let Some(next_mode) = next_mode else {
         return;
     };
+    travel.interrupt();
     let extent = production_camera_extent(scene.profile_id);
     let dist_scale = s_ref.map_or(1.0, |s| {
         s.live_preview()
@@ -6266,7 +6269,11 @@ fn handle_fvr04_camera_follow_input(
     if let Some(stable_id) = selected_creature {
         follow.enabled = if follow_toggle {
             follow.target_stable_id != Some(stable_id) || !follow.enabled
-        } else if previous || next || urgent || recover {
+        } else if recover {
+            // Find Creature is an explicit request to recover the camera,
+            // even when selecting a creature normally leaves the view alone.
+            true
+        } else if previous || next || urgent {
             auto_follow || follow.enabled
         } else {
             follow.enabled
@@ -7579,6 +7586,28 @@ mod tests {
                 .resource_mut::<ButtonInput<KeyCode>>()
                 .reset_all();
         }
+        // Manual pan disables follow. Home must bring the selected creature
+        // back even when auto-follow on a selection change is turned off.
+        let mut settings = settings_runtime::tests::test_state(std::path::Path::new("."));
+        settings.draft.gameplay.auto_follow_selection = false;
+        app.insert_resource(settings);
+        app.world_mut()
+            .resource_mut::<Fvr04ProductionCreatureFollowResource>()
+            .enabled = false;
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::Home);
+        app.world_mut().run_schedule(Update);
+        let follow = app
+            .world()
+            .resource::<Fvr04ProductionCreatureFollowResource>();
+        assert!(follow.enabled);
+        assert_eq!(follow.target_stable_id, Some(WorldEntityId(2)));
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .reset_all();
+        app.world_mut()
+            .remove_resource::<settings_runtime::PlayerSettingsState>();
         #[cfg(feature = "gpu-runtime")]
         {
             let world = app.world_mut();
