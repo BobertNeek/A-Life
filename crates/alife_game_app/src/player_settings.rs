@@ -2647,32 +2647,38 @@ impl PlayerSettings {
     }
 
     pub fn save_atomic(&self, path: &Path) -> Result<(), GameAppShellError> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
-            }
-        }
-        let json = self.to_json_string_pretty()?;
-        let tmp_name = format!(
-            ".{}.tmp.{}",
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("player_settings.json"),
-            std::process::id()
-        );
-        let tmp_path = path.with_file_name(tmp_name);
-        fs::write(&tmp_path, json)?;
-        if let Err(err) = fs::rename(&tmp_path, path) {
-            if path.exists() {
-                let _ = fs::remove_file(path);
-                fs::rename(&tmp_path, path)?;
-            } else {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(err.into());
-            }
-        }
-        Ok(())
+        write_settings_atomic(path, &self.to_json_string_pretty()?)
     }
+}
+
+pub(crate) fn write_settings_atomic(path: &Path, json: &str) -> Result<(), GameAppShellError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_SAVE: AtomicU64 = AtomicU64::new(0);
+    let tmp_name = format!(
+        ".{}.tmp.{}.{}",
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("player_settings.json"),
+        std::process::id(),
+        NEXT_SAVE.fetch_add(1, Ordering::Relaxed)
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    let mut file = fs::File::create_new(&tmp_path)?;
+    let written = file.write_all(json.as_bytes());
+    drop(file);
+    // Rename replaces a regular file atomically. On failure the old file
+    // may be the only record of a working display mode. Never unlink it.
+    if let Err(err) = written.and_then(|()| fs::rename(&tmp_path, path)) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2721,6 +2727,30 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn locked_settings_survive_failed_replacement_and_can_be_retried() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = TempDirGuard::new("locked");
+        let path = dir.0.join("player_settings.json");
+        let mut settings = PlayerSettings::default();
+        settings.save_atomic(&path).unwrap();
+        let saved = fs::read(&path).unwrap();
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        settings.audio.master_volume = 23;
+        assert!(settings.save_atomic(&path).is_err());
+        drop(lock);
+        assert_eq!(fs::read(&path).unwrap(), saved);
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+        settings.save_atomic(&path).unwrap();
+        let loaded: PlayerSettings = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(loaded.audio.master_volume, 23);
     }
 
     #[test]

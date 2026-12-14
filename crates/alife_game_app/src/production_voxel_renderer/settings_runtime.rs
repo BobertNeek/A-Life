@@ -216,8 +216,14 @@ impl PlayerSettingsState {
     /// monitor, resolution, or refresh rate changed on a live window, starts a 15-second
     /// confirmation timer while keeping the previous display settings on disk until confirmed.
     pub(crate) fn apply_draft(&mut self) -> Result<bool, GameAppShellError> {
+        // Two activation sources can arrive in one frame. Only an explicit
+        // Keep in the display dialog may replace the last safe mode on disk.
+        if self.pending_display_revert.is_some() {
+            return Ok(true);
+        }
         self.draft.sanitize();
         let next_applied = self.draft.clone();
+        let graphics_changed = next_applied.graphics != self.applied.graphics;
         let display_hw_changed = self.has_pending_display_hardware_change();
         let prev_display = self.applied.display.clone();
         let next_restart_pending = next_applied.graphics.world_scale_profile != self.launch_profile;
@@ -233,7 +239,7 @@ impl PlayerSettingsState {
             self.applied = next_applied;
             self.restart_required_pending = next_restart_pending;
             self.dirty_display_apply = true;
-            self.dirty_graphics_apply = true;
+            self.dirty_graphics_apply |= graphics_changed;
             self.pending_display_revert = Some(PendingDisplayRevert {
                 previous: prev_display,
                 remaining_secs: DISPLAY_REVERT_TIMEOUT_SECS,
@@ -248,8 +254,10 @@ impl PlayerSettingsState {
             self.save_error_notice = None;
             self.applied = next_applied;
             self.restart_required_pending = next_restart_pending;
-            self.dirty_display_apply = true;
-            self.dirty_graphics_apply = true;
+            // Leave a manually moved or resized window alone on unrelated
+            // saves. Startup and pending hardware work still take priority.
+            self.dirty_display_apply |= display_hw_changed;
+            self.dirty_graphics_apply |= graphics_changed;
             self.pending_display_revert = None;
             self.status_notice = Some(if self.restart_required_pending {
                 "Settings saved (World Scale Profile takes effect on next launch)".to_string()
@@ -277,7 +285,9 @@ impl PlayerSettingsState {
             self.applied.display = pending.previous.clone();
             self.draft.display = pending.previous;
             self.dirty_display_apply = true;
-            let _ = self.applied.save_atomic(&self.path);
+            self.detected_monitors_validated = false;
+            // apply_draft already persisted this safe mode. Reverting must
+            // work even if the settings file is now locked or read-only.
             self.status_notice = Some("Reverted unconfirmed display changes".to_string());
         }
     }
@@ -285,8 +295,8 @@ impl PlayerSettingsState {
     pub(crate) fn discard_draft(&mut self) {
         self.save_error_notice = None;
         self.draft = self.applied.clone();
-        self.dirty_display_apply = true;
-        self.dirty_graphics_apply = true;
+        // Live previews read the draft each frame. Hardware changes and
+        // applied-only graphics settings never ran for this discarded draft.
         self.status_notice = Some("Discarded unapplied changes".to_string());
     }
 
@@ -598,6 +608,7 @@ pub(crate) fn install(app: &mut App, summary: &ProductionVoxelLaunchSummary) {
                 tick_display_revert_timer,
                 apply_display_settings,
                 apply_graphics_settings,
+                sync_applied_ui_settings,
                 sync_brightness_fallback_and_vignette_overlays,
                 sync_interface_and_accessibility_overlays,
             )
@@ -830,11 +841,24 @@ fn sync_detected_monitors(
     detected.sort_by_key(|m| (!m.is_primary, m.physical_position.x, m.name.clone()));
     disambiguate_monitor_names(&mut detected);
 
-    if settings.monitors != detected {
-        settings.monitors = detected;
+    if settings.monitors == detected && settings.detected_monitors_validated {
+        return;
+    }
+    let old_target = settings.selected_monitor().map(|monitor| monitor.entity);
+    settings.monitors = detected;
+    if settings.monitors.is_empty() {
+        // During a hot swap the replacement can arrive on a later frame.
+        settings.detected_monitors_validated = false;
+        return;
     }
 
-    if !settings.detected_monitors_validated && !settings.monitors.is_empty() {
+    let new_target = settings.selected_monitor().map(|monitor| monitor.entity);
+    if !settings.detected_monitors_validated || old_target != new_target {
+        // A replacement can have the same name but a different Bevy entity.
+        settings.dirty_display_apply = true;
+        if settings.pending_display_revert.is_some() {
+            settings.revert_display_changes();
+        }
         settings.detected_monitors_validated = true;
         let summary: Vec<crate::player_settings::MonitorModeSummary> = settings
             .monitors
@@ -847,16 +871,24 @@ fn sync_detected_monitors(
                 )
             })
             .collect();
-        let previous = settings.applied.display.clone();
         let notice = settings.applied.validate_against_monitors(&summary);
-        settings.draft.hardware = settings.applied.hardware.clone();
-        if settings.applied.display != previous {
-            settings.draft.display = settings.applied.display.clone();
-            settings.dirty_display_apply = true;
-        }
+        settings.draft.validate_against_monitors(&summary);
         if settings.recovery_notice.is_none() {
             settings.recovery_notice = notice;
         }
+    } else if settings
+        .draft
+        .display
+        .monitor_name
+        .as_ref()
+        .is_some_and(|name| !settings.monitors.iter().any(|m| &m.name == name))
+    {
+        // A secondary display disappeared while it was selected only in
+        // the draft. Leave unrelated edits and the live window alone.
+        let display = settings.applied.display.clone();
+        settings.draft.display.monitor_name = display.monitor_name;
+        settings.draft.display.resolution = display.resolution;
+        settings.draft.display.refresh_rate_hz = display.refresh_rate_hz;
     }
 }
 
@@ -1180,7 +1212,6 @@ fn apply_graphics_settings(
     island: Option<Res<super::island::IslandAssets>>,
     mut settings: ResMut<PlayerSettingsState>,
     mut gfx_runtime: ResMut<GraphicsQualityRuntime>,
-    mut ux: Option<ResMut<Fvr05ProductionUxStateResource>>,
     mut shadow_map: Option<ResMut<DirectionalLightShadowMap>>,
     mut suns: Query<&mut TerrainSun>,
     mut images: Option<ResMut<Assets<Image>>>,
@@ -1398,28 +1429,36 @@ fn apply_graphics_settings(
             });
         }
     }
+}
 
-    // Sync legacy UX config resource cleanly
-    if let Some(ref mut ux) = ux {
-        let mut changed = false;
-        if ux.settings.preferred_profile_for_next_launch != applied_gfx.world_scale_profile {
-            ux.settings.preferred_profile_for_next_launch = applied_gfx.world_scale_profile;
-            changed = true;
-        }
-        let wanted_cam = settings
-            .live_preview()
-            .gameplay
-            .default_camera_mode
-            .runtime_label();
-        if ux.settings.camera_mode != wanted_cam {
-            ux.settings.camera_mode = wanted_cam.to_string();
-            changed = true;
-        }
-        if ux.settings.pause_on_focus_loss != settings.live_preview().gameplay.pause_on_focus_loss {
-            ux.settings.pause_on_focus_loss = settings.live_preview().gameplay.pause_on_focus_loss;
-            changed = true;
-        }
-        if changed && !settings.dry_run {
+// These preferences can change without a graphics rebuild. Never write
+// previews to the legacy file, or touch the disk just for closing a menu.
+pub(super) fn sync_applied_ui_settings(
+    settings: Res<PlayerSettingsState>,
+    ux: Option<ResMut<Fvr05ProductionUxStateResource>>,
+    mut previous: Local<Option<(ProductionFrontendProfileId, &'static str, bool)>>,
+) {
+    let Some(mut ux) = ux else {
+        *previous = None;
+        return;
+    };
+    let applied = &settings.applied;
+    let profile = applied.graphics.world_scale_profile;
+    let camera = applied.gameplay.default_camera_mode.runtime_label();
+    let pause = applied.gameplay.pause_on_focus_loss;
+    let current = (profile, camera, pause);
+    if *previous == Some(current) && !ux.is_added() {
+        return;
+    }
+    *previous = Some(current);
+    if ux.settings.preferred_profile_for_next_launch != profile
+        || ux.settings.camera_mode != camera
+        || ux.settings.pause_on_focus_loss != pause
+    {
+        ux.settings.preferred_profile_for_next_launch = profile;
+        ux.settings.camera_mode = camera.to_owned();
+        ux.settings.pause_on_focus_loss = pause;
+        if !settings.dry_run {
             ux.persist_ui_settings();
         }
     }
@@ -2285,6 +2324,59 @@ mod tests {
     }
 
     #[test]
+    fn replacing_the_display_during_confirmation_recovers_without_losing_other_edits() {
+        let mut app = App::new();
+        let mut settings = test_state(std::path::Path::new("."));
+        settings.applied.display.monitor_name = Some("TV".into());
+        settings.draft = settings.applied.clone();
+        app.insert_resource(settings)
+            .add_systems(Update, sync_detected_monitors);
+        let monitor = |name: &str, width: u32, height: u32| Monitor {
+            name: Some(name.into()),
+            physical_width: width,
+            physical_height: height,
+            physical_position: IVec2::ZERO,
+            scale_factor: 1.,
+            refresh_rate_millihertz: Some(60_000),
+            video_modes: vec![],
+        };
+        let old = app
+            .world_mut()
+            .spawn((monitor("TV", 1920, 1080), PrimaryMonitor))
+            .id();
+        app.update();
+        {
+            let mut state = app.world_mut().resource_mut::<PlayerSettingsState>();
+            state.pending_display_revert = Some(PendingDisplayRevert {
+                previous: state.applied.display.clone(),
+                remaining_secs: 8.,
+            });
+            state.applied.display.display_mode = DisplayMode::ExclusiveFullscreen;
+            state.draft.audio.master_volume = 24;
+            state.dirty_display_apply = false;
+        }
+        app.world_mut().despawn(old);
+        app.update();
+        let new = app
+            .world_mut()
+            .spawn((monitor("Desk", 1280, 720), PrimaryMonitor))
+            .id();
+        app.update();
+        let state = app.world().resource::<PlayerSettingsState>();
+        assert_eq!(state.selected_monitor().unwrap().entity, new);
+        assert!(state.pending_display_revert.is_none());
+        assert!(state.dirty_display_apply);
+        assert_eq!(state.applied.display.monitor_name, None);
+        assert_eq!(state.applied.display.resolution, (1280, 720));
+        assert_eq!(
+            state.applied.display.display_mode,
+            DisplayMode::BorderlessWindowed
+        );
+        assert_eq!(state.draft.display, state.applied.display);
+        assert_eq!(state.draft.audio.master_volume, 24);
+    }
+
+    #[test]
     fn autosave_counts_render_frames_and_waits_for_a_free_world_update() {
         use crate::player_settings::AutoSaveFrequency;
         let mut app = App::new();
@@ -2397,13 +2489,30 @@ mod tests {
         state.discard_draft();
         assert!(!state.is_dirty());
         assert_eq!(state.draft.audio.master_volume, 100);
+        assert!(!state.dirty_display_apply && !state.dirty_graphics_apply);
+        state.draft.audio.master_volume = 67;
+        assert!(!state.apply_draft().unwrap());
+        assert!(!state.dirty_display_apply && !state.dirty_graphics_apply);
 
         // Display hardware change initiates 15-second confirmation window and preserves previous resolution on disk.
         state.draft.display.resolution = (2560, 1440);
         assert!(state.has_pending_display_hardware_change());
         let needs_confirm = state.apply_draft().unwrap();
         assert!(needs_confirm);
-        assert!(state.pending_display_revert.is_some());
+        state
+            .pending_display_revert
+            .as_mut()
+            .unwrap()
+            .remaining_secs = 7.;
+        assert!(state.apply_draft().unwrap());
+        assert_eq!(
+            state
+                .pending_display_revert
+                .as_ref()
+                .unwrap()
+                .remaining_secs,
+            7.
+        );
         let (on_disk, _) = PlayerSettings::load_or_recover(
             &state.path,
             None,
@@ -2412,6 +2521,7 @@ mod tests {
             ProductionFrontendProfileId::MinSpecComfort1080p,
         );
         assert_eq!(on_disk.display.resolution, (1920, 1080));
+        assert_eq!(on_disk.audio.master_volume, 67);
 
         // Simulating timeout auto-reverts back to safe previous display settings.
         state.revert_display_changes();

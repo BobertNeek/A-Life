@@ -38,7 +38,7 @@ use crate::{
             ActiveInputKind, DetectedMonitorInfo, PlayerSettingsState,
         },
     },
-    Fvr05ProductionUxStateResource, ProductionFrontendProfileId,
+    ProductionFrontendProfileId,
 };
 
 const MAX_ROWS_POOL: usize = 9 + GameAction::ALL.len();
@@ -2751,6 +2751,11 @@ pub(super) fn handle_input(world: &mut World) {
         {
             ui.active_modal = None;
             ui.exit_after_display_confirm = false;
+            // The timeout ended the dialog. A last-moment click or confirm
+            // was aimed at that dialog, not at the control behind it.
+            ui.release_gate = true;
+            discard_settings_input(world);
+            return;
         }
     }
 
@@ -3023,6 +3028,17 @@ pub(super) fn handle_input(world: &mut World) {
         let original_scroll = ui.scroll_y.clamp(0., max_scroll);
         ui.scroll_y = original_scroll;
 
+        // A footer click can arrive with a keyboard or controller confirm.
+        // Resolve it once, before row navigation can re-activate the button.
+        let footer_request = footer_click.or_else(|| {
+            acc_reqs.iter().find_map(|&(target, action, _)| {
+                if action != AccessibleAction::Click {
+                    return None;
+                }
+                let button = requested_control::<SettingsFooterBtn>(world, target)?;
+                Some((button.0, button.1))
+            })
+        });
         // All row entities and their indices still describe the tab that
         // was rendered. A tab switch consumes this frame's activation.
         let tab_request = tab_click.map(|tab| (tab, true)).or_else(|| {
@@ -3288,6 +3304,25 @@ pub(super) fn handle_input(world: &mut World) {
                 ui.capture_back_hold_secs = 0.0;
                 ui.release_gate = true;
             }
+        } else if keyboard.just_pressed(KeyCode::Escape) || gp_back {
+            trigger_footer(
+                FooterAction::Back,
+                &mut settings,
+                &mut ui,
+                &mut audio,
+                &mut exit_to_main,
+            );
+        } else if let Some((action, index)) = footer_request {
+            ui.selected_footer = index;
+            ui.focus_zone = FocusZone::Footer;
+            ui.dragging_slider = None;
+            trigger_footer(
+                action,
+                &mut settings,
+                &mut ui,
+                &mut audio,
+                &mut exit_to_main,
+            );
         } else if let Some((tab, click)) = tab_request {
             ui.select_tab(tab);
             if click {
@@ -3464,12 +3499,6 @@ pub(super) fn handle_input(world: &mut World) {
                         ui.focus_zone = FocusZone::Rows;
                         adjust_setting(&mut settings, &mut ui, id, 1, &mut audio);
                     }
-                } else if let Some(&SettingsFooterBtn(fact, fidx)) =
-                    requested_control::<SettingsFooterBtn>(world, target)
-                {
-                    ui.selected_footer = fidx;
-                    ui.focus_zone = FocusZone::Footer;
-                    trigger_footer(fact, &mut settings, &mut ui, &mut audio, &mut exit_to_main);
                 }
             }
 
@@ -3504,11 +3533,6 @@ pub(super) fn handle_input(world: &mut World) {
                     adjust_setting(&mut settings, &mut ui, id, 1, &mut audio);
                 }
             }
-            if let Some((fact, fidx)) = footer_click {
-                ui.selected_footer = fidx;
-                ui.focus_zone = FocusZone::Footer;
-                trigger_footer(fact, &mut settings, &mut ui, &mut audio, &mut exit_to_main);
-            }
 
             // 3. Keyboard & Gamepad navigation
             if gp_tab_next || keyboard.just_pressed(KeyCode::KeyE) {
@@ -3540,14 +3564,6 @@ pub(super) fn handle_input(world: &mut World) {
             } else if gp_reset_tab {
                 trigger_footer(
                     FooterAction::ResetTab,
-                    &mut settings,
-                    &mut ui,
-                    &mut audio,
-                    &mut exit_to_main,
-                );
-            } else if keyboard.just_pressed(KeyCode::Escape) || gp_back {
-                trigger_footer(
-                    FooterAction::Back,
                     &mut settings,
                     &mut ui,
                     &mut audio,
@@ -3741,19 +3757,6 @@ pub(super) fn handle_input(world: &mut World) {
     world.insert_resource(ui);
 
     if exit_to_main {
-        let ps_sync = world.get_resource::<PlayerSettingsState>().map(|ps| {
-            (
-                ps.applied.gameplay.pause_on_focus_loss,
-                ps.applied.graphics.world_scale_profile,
-            )
-        });
-        if let Some((focus_loss, next_profile)) = ps_sync {
-            if let Some(mut ux) = world.get_resource_mut::<Fvr05ProductionUxStateResource>() {
-                ux.settings.pause_on_focus_loss = focus_loss;
-                ux.settings.preferred_profile_for_next_launch = next_profile;
-                ux.persist_ui_settings();
-            }
-        }
         let mut menu = world.resource_mut::<MenuState>();
         menu.screen = Screen::Main;
         menu.selected = 0;
@@ -6124,6 +6127,106 @@ mod tests {
             62
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gameplay_preferences_sync_only_after_apply_without_rebuilding_graphics() {
+        use crate::production_voxel_renderer::settings_runtime::sync_applied_ui_settings;
+        use crate::Fvr05ProductionUxStateResource;
+        let dir = temp_dir("legacy-sync");
+        let mut app = App::new();
+        let mut ux = super::super::load_tests::ux();
+        ux.ui_settings_path = dir.join("legacy.json");
+        ux.settings.source_save_path = "source.json".into();
+        ux.settings.runtime_save_path = "runtime.json".into();
+        ux.settings.created_world_save_path = "created.json".into();
+        ux.settings.asset_manifest_path = "manifest.json".into();
+        ux.settings.validation_receipt = "Settings integration test".into();
+        ux.settings.validate().unwrap();
+        let mut ps = test_settings_state(&dir);
+        ux.settings.preferred_profile_for_next_launch = ps.applied.graphics.world_scale_profile;
+        ux.settings.camera_mode = ps
+            .applied
+            .gameplay
+            .default_camera_mode
+            .runtime_label()
+            .into();
+        ux.settings.pause_on_focus_loss = ps.applied.gameplay.pause_on_focus_loss;
+        ps.draft.gameplay.pause_on_focus_loss = !ps.applied.gameplay.pause_on_focus_loss;
+        let expected = ps.draft.gameplay.pause_on_focus_loss;
+        app.insert_resource(ux)
+            .insert_resource(ps)
+            .add_systems(Update, sync_applied_ui_settings);
+        app.update();
+        assert!(!dir.join("legacy.json").exists());
+        app.world_mut()
+            .resource_mut::<PlayerSettingsState>()
+            .apply_draft()
+            .unwrap();
+        app.update();
+        assert!(
+            !app.world()
+                .resource::<PlayerSettingsState>()
+                .dirty_graphics_apply
+        );
+        let ux = app.world().resource::<Fvr05ProductionUxStateResource>();
+        assert_eq!(ux.settings.pause_on_focus_loss, expected);
+        let saved = crate::Fvr05ProductionUxSettings::from_json_file(&ux.ui_settings_path).unwrap();
+        assert_eq!(saved.pause_on_focus_loss, expected);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn simultaneous_apply_inputs_cannot_confirm_a_display_change_or_replay_on_timeout() {
+        let dir = temp_dir("multi-apply");
+        let mut app = settings_test_app(&dir);
+        step_settings_ui(&mut app);
+        let w = app.world_mut();
+        let before = w.resource::<PlayerSettingsState>().applied.display.clone();
+        let apply = w
+            .query::<(Entity, &SettingsFooterBtn)>()
+            .iter(w)
+            .find(|(_, b)| b.0 == FooterAction::Apply)
+            .unwrap()
+            .0;
+        w.resource_mut::<PlayerSettingsState>()
+            .draft
+            .display
+            .resolution = (2560, 1440);
+        w.entity_mut(apply).insert(Interaction::Pressed);
+        w.resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        w.resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::Enter);
+        w.write_message(ActionRequest(accesskit::ActionRequest {
+            action: AccessibleAction::Click,
+            target: accesskit::NodeId(apply.to_bits()),
+            data: None,
+        }));
+        step_settings_ui(&mut app);
+        let mut ps = app.world_mut().resource_mut::<PlayerSettingsState>();
+        assert_eq!(ps.pending_display_revert.as_ref().unwrap().previous, before);
+        let saved: PlayerSettings =
+            serde_json::from_slice(&std::fs::read(&ps.path).unwrap()).unwrap();
+        assert_eq!(saved.display, before);
+        ps.revert_display_changes();
+        let w = app.world_mut();
+        w.resource_mut::<ButtonInput<MouseButton>>().reset_all();
+        w.resource_mut::<ButtonInput<KeyCode>>().reset_all();
+        w.resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::Enter);
+        w.resource_mut::<SettingsUiState>().focus_zone = FocusZone::Rows;
+        step_settings_ui(&mut app);
+        assert_eq!(
+            app.world().resource::<PlayerSettingsState>().draft.display,
+            before
+        );
+        assert!(app
+            .world()
+            .resource::<SettingsUiState>()
+            .active_modal
+            .is_none());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -267,12 +267,7 @@ impl Fvr05ProductionUxSettings {
     }
 
     pub fn to_json_file(&self, path: impl AsRef<Path>) -> Result<(), GameAppShellError> {
-        let path = path.as_ref();
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(path, self.to_json_string_pretty()?)?;
-        Ok(())
+        crate::player_settings::write_settings_atomic(path.as_ref(), &self.to_json_string_pretty()?)
     }
 
     pub fn overlay_labels(&self) -> Vec<&'static str> {
