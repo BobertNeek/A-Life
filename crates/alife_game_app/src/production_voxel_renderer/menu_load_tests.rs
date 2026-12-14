@@ -233,6 +233,64 @@ fn deferred_shortcuts_fire_once_on_publish_and_expire_on_focus_loss() {
 
 #[cfg(feature = "gpu-runtime")]
 #[test]
+fn controller_playback_and_panels_do_not_block_or_steal_mixed_inputs() {
+    use crate::bevy_shell::ProductionGpuBrainTickScheduleResource as Schedule;
+    use crate::production_voxel_renderer::try_hud_input_between_ticks;
+    use bevy::input::gamepad::{Gamepad, GamepadButton};
+    let mut app = input_app();
+    let w = app.world_mut();
+    w.init_resource::<HudInput>();
+    w.insert_resource(Schedule::new(0));
+    let window = w.spawn((Window::default(), PrimaryWindow)).id();
+    let pad = w.spawn(Gamepad::default()).id();
+    let press = |w: &mut World, buttons: &[GamepadButton]| {
+        let mut pad = w.get_mut::<Gamepad>(pad).unwrap();
+        pad.digital_mut().reset_all();
+        for &button in buttons {
+            pad.digital_mut().press(button);
+        }
+        drop(pad);
+        try_hud_input_between_ticks(w)
+    };
+    use GamepadButton::{DPadUp, Select, Start, West};
+    assert!(!press(w, &[West, DPadUp]));
+    assert!(!press(w, &[DPadUp]));
+    assert!(!w.resource::<Schedule>().is_paused());
+    w.resource_mut::<ButtonInput<KeyCode>>()
+        .press(KeyCode::Digit4);
+    assert!(!press(w, &[West]));
+    w.resource_mut::<ButtonInput<KeyCode>>().reset_all();
+    assert!(press(w, &[West]));
+    assert!(w.resource::<Schedule>().is_paused());
+    assert!(press(w, &[West]));
+    assert!(!w.resource::<Schedule>().is_paused());
+    assert!(press(w, &[Select]));
+    assert_eq!(
+        w.resource::<MenuState>().deferred_shortcut,
+        Some(Action::Map)
+    );
+    w.get_mut::<Window>(window).unwrap().focused = false;
+    assert!(!press(w, &[West]));
+    ready_input(w);
+    assert_eq!(w.resource::<MenuState>().screen, Screen::Closed);
+    assert_eq!(w.resource::<MenuState>().deferred_shortcut, None);
+    // The window focus event routes through normal Update before shortcuts
+    // can resume. No stale map or pause request may cross that boundary.
+    w.get_mut::<Window>(window).unwrap().focused = true;
+    w.get_mut::<Gamepad>(pad).unwrap().digital_mut().reset_all();
+    ready_input(w);
+    assert_eq!(w.resource::<MenuState>().screen, Screen::Closed);
+    assert!(!w.resource::<Schedule>().is_paused());
+    assert!(press(w, &[Start]));
+    w.get_mut::<Gamepad>(pad).unwrap().digital_mut().reset_all();
+    ready_input(w);
+    assert_eq!(w.resource::<MenuState>().screen, Screen::Main);
+    assert!(!press(w, &[West]));
+    assert!(w.resource::<Schedule>().is_paused());
+}
+
+#[cfg(feature = "gpu-runtime")]
+#[test]
 fn in_flight_playback_handles_hud_and_keys_without_stealing_world_or_menu_input() {
     use crate::bevy_shell::ProductionGpuBrainTickScheduleResource as Schedule;
     use crate::production_voxel_renderer::try_hud_input_between_ticks;

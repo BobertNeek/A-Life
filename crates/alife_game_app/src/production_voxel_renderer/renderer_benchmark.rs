@@ -33,6 +33,23 @@ pub(crate) fn enabled() -> bool {
     std::env::var_os(PATH).is_some()
 }
 
+// Normal renderer samples measure headroom. A paced sample keeps the
+// player's presentation policy while leaving benchmark audio disabled.
+// The explicit throughput CLI always retains its uncapped semantics.
+fn bypass_limits(throughput: bool, recording: bool, paced: Option<&str>) -> bool {
+    throughput || (recording && paced != Some("1"))
+}
+
+pub(crate) fn uncapped(throughput: bool) -> bool {
+    bypass_limits(
+        throughput,
+        enabled(),
+        std::env::var("ALIFE_RENDER_BENCHMARK_PACED")
+            .ok()
+            .as_deref(),
+    )
+}
+
 pub(super) fn install(app: &mut App) {
     let Some(path) = std::env::var_os(PATH) else {
         return;
@@ -45,6 +62,7 @@ pub(super) fn install(app: &mut App) {
         render_app
             .insert_resource(Recording {
                 path: PathBuf::from(path),
+                bypass_limits: false,
                 duration: sample_duration(
                     std::env::var("ALIFE_RENDER_BENCHMARK_SECONDS")
                         .ok()
@@ -73,6 +91,7 @@ pub(super) fn install(app: &mut App) {
 #[derive(Resource)]
 struct Recording {
     path: PathBuf,
+    bypass_limits: bool,
     duration: Duration,
     follow: Option<FollowSample>,
     terrain_ready_at: Option<Instant>,
@@ -129,6 +148,8 @@ struct Frame {
     // Track which published pose the renderer received, so stalls on a
     // simulation commit can be distinguished from ordinary display frames.
     world_tick: u64,
+    #[cfg(feature = "gpu-runtime")]
+    input_wait_ms: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     follow: Option<FollowSample>,
     waiting_pipelines: usize,
@@ -137,6 +158,7 @@ struct Frame {
 }
 
 fn extract_tick(
+    settings: Extract<Option<Res<settings_runtime::PlayerSettingsState>>>,
     diagnostics: Extract<Option<Res<DiagnosticsStore>>>,
     frame: Extract<Option<Res<LiveBrainPresentationFrameResource>>>,
     terrain: Extract<Option<Res<island::IslandAssets>>>,
@@ -153,6 +175,7 @@ fn extract_tick(
     if recording.finished {
         return;
     }
+    recording.bypass_limits = settings.as_ref().is_some_and(|s| s.record_performance);
     recording.follow = terrain.as_ref().and_then(|assets| {
         let target = assets.follow_focus?;
         Some(FollowSample {
@@ -249,7 +272,16 @@ fn sample(
     }
     let world_tick = recording.tick;
     let follow = recording.follow;
+    #[cfg(feature = "gpu-runtime")]
+    let input_wait_ms = {
+        let waited = recording.profile.input_wait_ns;
+        let delta = waited.saturating_sub(recording.baseline.input_wait_ns);
+        recording.baseline.input_wait_ns = waited;
+        delta as f64 / 1_000_000.
+    };
     recording.frames.push(Frame {
+        #[cfg(feature = "gpu-runtime")]
+        input_wait_ms,
         ms: (now - previous).as_secs_f64() * 1000.,
         world_tick,
         follow,
@@ -274,6 +306,7 @@ fn sample(
         "seconds": seconds,
         "frame_count": count,
         "fps": count as f64 / seconds,
+        "bypassed_display_limits": recording.bypass_limits,
         "p50_ms": sorted_ms[count / 2],
         "p99_ms": sorted_ms[(count as f64 * 0.99).ceil() as usize - 1],
         "frames_within_60hz_budget": sorted_ms.partition_point(|ms| *ms <= 1000. / 60.),
@@ -338,6 +371,15 @@ fn sample(
         eprintln!("Renderer benchmark write failed: {error}");
     }
     recording.finished = true;
+}
+
+#[test]
+fn only_explicit_paced_renderer_samples_keep_the_players_limits() {
+    assert!(!bypass_limits(false, false, None));
+    assert!(bypass_limits(false, true, None));
+    assert!(bypass_limits(false, true, Some("0")));
+    assert!(!bypass_limits(false, true, Some("1")));
+    assert!(bypass_limits(true, true, Some("1")));
 }
 
 #[test]

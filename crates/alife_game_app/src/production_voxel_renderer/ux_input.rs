@@ -110,6 +110,7 @@ fn hud_input_during_tick(
     keyboard: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
     mut events: MessageReader<KeyboardInput>,
+    pads: bevy::prelude::Query<&bevy::input::gamepad::Gamepad>,
     windows: bevy::prelude::Query<(Entity, &Window), With<PrimaryWindow>>,
     controls: bevy::prelude::Query<(
         &status_hud::Control,
@@ -146,8 +147,41 @@ fn hud_input_during_tick(
     {
         return false;
     }
-    let mut key_edge = false;
+    // Single controller shortcuts have the same safe paths as keyboard
+    // shortcuts. Keep mixed batches, ambiguous mappings and world commands
+    // together for the ordinary input readers.
+    let mut pad_edges = pads.iter().flat_map(|pad| pad.get_just_pressed());
     let mut shortcut = None;
+    if let Some(&button) = pad_edges.next() {
+        use crate::player_settings::GamepadAction;
+        if pad_edges.next().is_some()
+            || keyboard.get_just_pressed().next().is_some()
+            || mouse.get_pressed().next().is_some()
+            || mouse.get_just_pressed().next().is_some()
+            || mouse.get_just_released().next().is_some()
+            || hud.deferred_panel.is_some()
+            || menu_state.deferred_shortcut.is_some()
+        {
+            return false;
+        }
+        let mut actions = GamepadAction::ALL.into_iter().filter(|&action| {
+            let binding = settings.as_ref().map_or_else(
+                || Some(action.default_button()),
+                |s| s.live_preview().controller.button_for(action),
+            );
+            binding.map(settings_runtime::bindable_to_gamepad_button) == Some(button)
+        });
+        match (actions.next(), actions.next()) {
+            (Some(GamepadAction::PlayPause), None) => {
+                toggle_simulation(&mut ux, Some(&mut schedule));
+                return true;
+            }
+            (Some(GamepadAction::OpenMenu), None) => shortcut = Some(menu::Action::Open),
+            (Some(GamepadAction::OpenMap), None) => shortcut = Some(menu::Action::Map),
+            _ => return false,
+        }
+    }
+    let mut key_edge = false;
     for &code in keyboard.get_just_pressed() {
         if code == KeyCode::Escape {
             shortcut = Some(menu::Action::Open);
@@ -186,7 +220,7 @@ fn hud_input_during_tick(
         key_edge = true;
     }
     if let Some(action) = shortcut {
-        if keyboard.get_just_pressed().count() != 1
+        if keyboard.get_just_pressed().count() > 1
             || mouse.get_pressed().next().is_some()
             || mouse.get_just_pressed().next().is_some()
             || mouse.get_just_released().next().is_some()

@@ -452,6 +452,7 @@ impl PreparedTick {
 pub(crate) struct ProductionTickProfile {
     pub(crate) runtime: crate::gpu_live_runtime::GpuLivePerformanceMetrics,
     pub(crate) publication_ns: u64,
+    pub(crate) input_wait_ns: u64,
     pub(crate) preparation_ns: u64,
     pub(crate) worker_ticks: u64,
     pub(crate) gpu_samples: u64,
@@ -1326,8 +1327,10 @@ fn build_production_voxel_frontend_app_shell_inner(
         });
         let measuring_performance = launch.record_performance
             || crate::production_voxel_renderer::renderer_benchmark::enabled();
-        let present_mode = if measuring_performance
-            || summary.ui_settings.playback_mode() == crate::ProductionRunMode::MaxSpeed
+        let present_mode = if crate::production_voxel_renderer::renderer_benchmark::uncapped(
+            launch.record_performance,
+        ) || summary.ui_settings.playback_mode()
+            == crate::ProductionRunMode::MaxSpeed
         {
             PresentMode::AutoNoVsync
         } else {
