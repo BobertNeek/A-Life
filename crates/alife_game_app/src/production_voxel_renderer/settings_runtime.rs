@@ -6,13 +6,12 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 mod frame_limiter;
+mod performance_overlay;
 
 use bevy::{
     camera::Viewport,
     core_pipeline::tonemapping::Tonemapping,
-    diagnostic::{
-        DiagnosticsStore, FrameTimeDiagnosticsPlugin, SystemInformationDiagnosticsPlugin,
-    },
+    diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin},
     image::{ImageFilterMode, ImageSampler, ImageSamplerDescriptor},
     input::gamepad::{
         AxisSettings, ButtonSettings, Gamepad, GamepadButton, GamepadRumbleIntensity,
@@ -1787,6 +1786,7 @@ fn sync_brightness_fallback_and_vignette_overlays(
 )]
 fn sync_interface_and_accessibility_overlays(
     settings: Res<PlayerSettingsState>,
+    mut readout: Local<performance_overlay::Readout>,
     windows: Query<&Window, With<PrimaryWindow>>,
     diagnostics: Option<Res<DiagnosticsStore>>,
     frame: Option<Res<LiveBrainPresentationFrameResource>>,
@@ -1873,6 +1873,9 @@ fn sync_interface_and_accessibility_overlays(
         } else {
             Visibility::Hidden
         });
+        if !show_perf {
+            continue;
+        }
         let (left, right, top, bottom) = match live.interface.overlay_position {
             crate::player_settings::OverlayCorner::TopLeft => {
                 (Val::Px(pad_x), Val::Auto, Val::Px(pad_y), Val::Auto)
@@ -1887,12 +1890,11 @@ fn sync_interface_and_accessibility_overlays(
                 (Val::Auto, Val::Px(pad_x), Val::Auto, Val::Px(pad_y))
             }
         };
-        node.left = left;
-        node.right = right;
-        node.top = top;
-        node.bottom = bottom;
+        if (node.left, node.right, node.top, node.bottom) != (left, right, top, bottom) {
+            (node.left, node.right, node.top, node.bottom) = (left, right, top, bottom);
+        }
     }
-    if show_perf {
+    if readout.refresh_due(perf_mode, std::time::Instant::now()) {
         let fps = diagnostics
             .as_deref()
             .and_then(|d| d.get(&FrameTimeDiagnosticsPlugin::FPS))
@@ -1907,23 +1909,12 @@ fn sync_interface_and_accessibility_overlays(
             PerformanceOverlayMode::Off => String::new(),
             PerformanceOverlayMode::FpsOnly => format!("{fps:.0} FPS"),
             PerformanceOverlayMode::Detailed => {
-                let cpu = diagnostics
-                    .as_deref()
-                    .and_then(|d| d.get(&SystemInformationDiagnosticsPlugin::PROCESS_CPU_USAGE))
-                    .and_then(|d| d.smoothed())
-                    .unwrap_or(0.0);
-                let mem = diagnostics
-                    .as_deref()
-                    .and_then(|d| d.get(&SystemInformationDiagnosticsPlugin::PROCESS_MEM_USAGE))
-                    .and_then(|d| d.smoothed())
-                    .unwrap_or(0.0);
+                let usage = readout.process_usage(diagnostics.as_deref());
                 let tick = frame
                     .as_deref()
                     .map_or(0, |f| f.current.authoritative_world_tick.raw());
                 let gpu = settings.adapter_name.as_deref().unwrap_or("GPU");
-                format!(
-                    "{fps:.0} FPS | {frame_ms:.1} ms | CPU {cpu:.0}% | RAM {mem:.1}% | Tick {tick} | {gpu}"
-                )
+                format!("{fps:.0} FPS | {frame_ms:.1} ms | {usage} | Tick {tick} | {gpu}")
             }
         };
         for mut text in &mut perf_text {
@@ -2004,21 +1995,29 @@ fn sync_interface_and_accessibility_overlays(
         } else {
             Visibility::Hidden
         });
-        node.bottom = Val::Px((pad_y + 82.0).max(86.0));
-        bg.0 = sub_bg;
-        *border = if live.accessibility.high_contrast_mode {
+        if subtitle_payload.is_none() {
+            continue;
+        }
+        let bottom = Val::Px((pad_y + 82.0).max(86.0));
+        if node.bottom != bottom {
+            node.bottom = bottom;
+        }
+        bg.set_if_neq(BackgroundColor(sub_bg));
+        border.set_if_neq(if live.accessibility.high_contrast_mode {
             BorderColor::all(Color::WHITE)
         } else {
             BorderColor::all(Color::srgba(0.75, 0.72, 0.62, 0.45))
-        };
+        });
     }
     if let Some(msg) = subtitle_payload {
         for (mut text, mut font, mut color) in &mut subtitle_text {
             if text.0 != msg {
                 text.0 = msg.clone();
             }
-            font.font_size = sub_font_size;
-            color.0 = sub_color;
+            if font.font_size != sub_font_size {
+                font.font_size = sub_font_size;
+            }
+            color.set_if_neq(TextColor(sub_color));
         }
     }
 
@@ -2087,7 +2086,10 @@ fn sync_interface_and_accessibility_overlays(
         } else {
             Visibility::Hidden
         });
-        node.top = Val::Px(pad_y + 46.0);
+        let top = Val::Px(pad_y + 46.0);
+        if urgent_msg.is_some() && node.top != top {
+            node.top = top;
+        }
     }
     if let Some(msg) = urgent_msg {
         for mut text in &mut urgent_text {

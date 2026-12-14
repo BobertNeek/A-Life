@@ -1386,6 +1386,8 @@ fn build_production_voxel_frontend_app_shell_inner(
             bevy_anti_alias::smaa::SmaaPlugin,
             bevy_anti_alias::contrast_adaptive_sharpening::CasPlugin,
             bevy::diagnostic::FrameTimeDiagnosticsPlugin::default(),
+            // Windows samples only this process, on demand in the detailed HUD.
+            #[cfg(not(windows))]
             bevy::diagnostic::SystemInformationDiagnosticsPlugin,
         ));
         let shadow_map_size = match summary.player_settings.graphics.shadow_quality {
