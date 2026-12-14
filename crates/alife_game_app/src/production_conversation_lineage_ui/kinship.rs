@@ -19,14 +19,22 @@ mod art;
 mod pedigree;
 mod view;
 use art::{a11y, button, image, signs, Signs};
-use pedigree::{Album, Member, Relative, PAGE};
+use pedigree::{Album, ColonyChronicle, Member, Relative, TraitBand, PAGE};
 use view::draw;
 type ArchivedSelection = (alife_core::OrganismId, alife_core::Blake3Digest);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum AlbumTab {
+    #[default]
+    Tree,
+    Chronicle,
+}
 
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
 enum Control {
     Open,
     Close,
+    Tab(AlbumTab),
     Back,
     Visit(u64),
     Earlier,
@@ -39,6 +47,8 @@ enum Control {
 #[derive(Resource, Default)]
 struct State {
     album: Option<Album>,
+    chronicle: ColonyChronicle,
+    tab: AlbumTab,
     root: Option<Entity>,
     dirty: bool,
     compact: bool,
@@ -251,6 +261,7 @@ fn input(world: &mut World) {
     if was_open && (blocked || matches!(action, Some(Control::Close | Control::Open))) {
         let mut s = world.resource_mut::<State>();
         s.album = None;
+        s.tab = AlbumTab::Tree;
         s.promotion_name = None;
         s.promotion_status = None;
         s.archived.clear();
@@ -261,6 +272,15 @@ fn input(world: &mut World) {
         ui.family_capture = any_down;
     } else if was_open {
         match action {
+            Some(Control::Tab(tab)) if !naming => {
+                let mut state = world.resource_mut::<State>();
+                if state.tab != tab {
+                    state.tab = tab;
+                    state.dirty = true;
+                    drop(state);
+                    rustle(world);
+                }
+            }
             Some(Control::Promote) => {
                 let mut state = world.resource_mut::<State>();
                 let album = state.album.as_ref().unwrap();
@@ -369,11 +389,16 @@ fn open_album(world: &mut World, selected: Option<u64>) -> bool {
                 });
                 key -= 1;
             }
-            Album::new(members, selected).map(|album| (album, archived))
+            Album::new(members, selected).map(|album| {
+                let chronicle = ColonyChronicle::from_runtime(&r.runtime, &album);
+                (album, chronicle, archived)
+            })
         });
-    if let Some((album, archived)) = snapshot {
+    if let Some((album, chronicle, archived)) = snapshot {
         let mut s = world.resource_mut::<State>();
         s.album = Some(album);
+        s.chronicle = chronicle;
+        s.tab = AlbumTab::Tree;
         s.archived = archived;
         s.dirty = true;
         world
@@ -399,8 +424,9 @@ fn focus_appearance(
 ) {
     let focused = focus.as_deref().and_then(|f| f.0);
     for (entity, control, interaction, mut color) in &mut buttons {
-        let active =
-            (state.album.is_some() && focused == Some(entity)) || *interaction != Interaction::None;
+        let active = (state.album.is_some() && focused == Some(entity))
+            || *interaction != Interaction::None
+            || matches!(*control, Control::Tab(tab) if tab == state.tab);
         if *control == Control::Open && state.album.is_some() {
             continue;
         }

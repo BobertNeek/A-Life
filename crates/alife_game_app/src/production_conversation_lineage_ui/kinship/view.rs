@@ -260,6 +260,42 @@ pub(super) fn draw(world: &mut World) {
             "Close family album",
             31.,
         );
+        let tabs = row(w, panel, 30., 8.);
+        for (tab, label) in [(AlbumTab::Tree, "Tree"), (AlbumTab::Chronicle, "Chronicle")] {
+            let active = state.tab == tab;
+            let mut a11y_node = a11y(Role::Button, label);
+            a11y_node.set_toggled(if active {
+                accesskit::Toggled::True
+            } else {
+                accesskit::Toggled::False
+            });
+            w.spawn((
+                Control::Tab(tab),
+                a11y_node,
+                FocusPolicy::Block,
+                Interaction::None,
+                ChildOf(tabs),
+                Node {
+                    padding: UiRect::axes(Val::Px(12.), Val::Px(4.)),
+                    border: UiRect::all(Val::Px(1.5)),
+                    border_radius: BorderRadius::all(Val::Px(8.)),
+                    ..default()
+                },
+                BackgroundColor(if active { paper::HOVER } else { paper::WELL }),
+                BorderColor::all(if active { paper::WALNUT } else { paper::STONE }),
+            ))
+            .with_child(paper::text(label, 13.));
+        }
+        if state.tab == AlbumTab::Chronicle {
+            draw_chronicle(w, panel, &state.chronicle);
+            state.controls.clear();
+            tab_order(w, panel, &mut state.controls);
+            if let Some(mut focus) = w.get_resource_mut::<InputFocus>() {
+                focus.set(close);
+            }
+            state.root = Some(root);
+            return;
+        }
         let up = row(w, panel, 36., 26.);
         if me.parents.is_empty() {
             quiet_sign(
@@ -413,6 +449,89 @@ fn promotion_control(world: &mut World, parent: Entity, action: Control, text: &
             BorderColor::all(paper::WALNUT),
         ))
         .with_child(paper::text(text, 15.));
+}
+
+fn draw_chronicle(world: &mut World, panel: Entity, chronicle: &ColonyChronicle) {
+    let container = world
+        .spawn((
+            Node {
+                width: Val::Percent(100.),
+                flex_direction: FlexDirection::Column,
+                row_gap: Val::Px(6.),
+                padding: UiRect::axes(Val::Px(8.), Val::Px(8.)),
+                margin: UiRect::top(Val::Px(6.)),
+                border: UiRect::all(Val::Px(1.)),
+                border_radius: BorderRadius::all(Val::Px(8.)),
+                ..default()
+            },
+            BackgroundColor(paper::WELL),
+            BorderColor::all(paper::STONE),
+            AccessibilityNode(accesskit::Node::new(Role::Group)),
+            ChildOf(panel),
+        ))
+        .id();
+    let lines = [
+        (
+            "Population",
+            format!(
+                "{} living · {} archived · {} eggs · {} memorials",
+                chronicle.living, chronicle.deceased, chronicle.eggs, chronicle.memorials
+            ),
+        ),
+        (
+            "Generations",
+            format!(
+                "Gen {} max · {} births · N2048 {} / N512 {}",
+                chronicle.max_generation.max(1),
+                chronicle.ordinary_births,
+                chronicle.n2048_living,
+                chronicle.n512_living
+            ),
+        ),
+        (
+            "Coats & Manes",
+            format!(
+                "{} coat lines · {} adult maned",
+                chronicle.distinct_coats, chronicle.adult_maned_males
+            ),
+        ),
+        (
+            "Temp Tolerance",
+            TraitBand::format_band(chronicle.temperature_tolerance),
+        ),
+        (
+            "Repro Threshold",
+            TraitBand::format_band(chronicle.reproductive_threshold),
+        ),
+        (
+            "Metabolism",
+            TraitBand::format_band(chronicle.metabolic_efficiency),
+        ),
+    ];
+    for (title, value) in lines {
+        let entry = world
+            .spawn((
+                Node {
+                    width: Val::Percent(100.),
+                    justify_content: JustifyContent::SpaceBetween,
+                    align_items: AlignItems::Center,
+                    column_gap: Val::Px(8.),
+                    ..default()
+                },
+                ChildOf(container),
+            ))
+            .id();
+        world.spawn((
+            paper::text(title, 12.),
+            TextLayout::new_with_no_wrap(),
+            ChildOf(entry),
+        ));
+        world.spawn((
+            paper::text(value, 12.),
+            TextLayout::new_with_no_wrap(),
+            ChildOf(entry),
+        ));
+    }
 }
 
 fn tab_order(world: &World, root: Entity, controls: &mut Vec<Entity>) {

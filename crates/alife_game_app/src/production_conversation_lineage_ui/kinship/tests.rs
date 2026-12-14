@@ -112,3 +112,19 @@ fn promotion_eligibility_and_tier_badges_distinguish_n512_n2048_and_ineligible_s
         "Unsupported tier"
     );
 }
+
+#[test]
+fn colony_chronicle_computes_generation_depth_and_honest_trait_bands() {
+    let album = family();
+    assert_eq!(album.generation_of(1), 1);
+    assert_eq!(album.generation_of(3), 2);
+    assert_eq!(album.generation_of(8), 3);
+    assert_eq!(album.max_generation(), 3);
+
+    assert_eq!(TraitBand::format_band(TraitBand::from_samples([])), "—");
+    let band = TraitBand::from_samples([0.40, 0.50, 0.60]).unwrap();
+    assert!((band.mean - 0.50).abs() < 1e-6);
+    assert!((band.min - 0.40).abs() < 1e-6);
+    assert!((band.max - 0.60).abs() < 1e-6);
+    assert_eq!(TraitBand::format_band(Some(band)), "0.50 (0.40–0.60)");
+}

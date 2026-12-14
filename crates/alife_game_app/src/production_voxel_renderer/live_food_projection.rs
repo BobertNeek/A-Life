@@ -175,7 +175,13 @@ pub(super) fn sync_care_objects(
         let egg = dressing.and_then(|state| state.eggs.get(&object.id.raw()));
         let rock = egg
             .filter(|egg| egg.hatch_at.raw().saturating_sub(tick) < 180)
-            .map_or(0., |_| (tick as f32 * 0.22).sin() * 0.13);
+            .map_or(0., |egg| {
+                let remaining = egg.hatch_at.raw().saturating_sub(tick) as f32;
+                let urgency = 1.0 - (remaining / 180.0).clamp(0.0, 1.0);
+                let freq = 0.22 + 0.24 * urgency;
+                let amp = 0.11 + 0.12 * urgency;
+                (tick as f32 * freq).sin() * amp
+            });
         let motion = if let Some(care) = care {
             let age = care
                 .struck_at
@@ -221,13 +227,13 @@ pub(super) fn sync_care_objects(
         let next = translation(object);
         let travel = (next - transform.translation).with_y(0.);
         let distance = travel.length();
-        if object.kind == WorldObjectKind::Ball
+        if matches!(object.kind, WorldObjectKind::Ball | WorldObjectKind::Food)
             && object.carried_by.is_none()
             && (0.0001..=0.72).contains(&distance)
         {
             transform.rotate(Quat::from_axis_angle(
                 Vec3::Y.cross(travel) / distance,
-                distance / object.radius,
+                distance / object.radius.max(0.18),
             ));
         }
         if transform.translation != next {
@@ -309,6 +315,34 @@ pub(super) fn sync_care_objects(
                             },
                             Transform::from_xyz(0.18, 0.965, 0.),
                         ));
+                    } else if care(object.id).is_some_and(|care| care.kind == IslandCareKind::Egg) {
+                        parent.commands().spawn((
+                            ChildOf(art),
+                            EggLight(WorldEntityId(id)),
+                            PointLight {
+                                intensity: 0.,
+                                range: 3.4,
+                                color: Color::srgb(1.0, 0.80, 0.44),
+                                radius: 0.12,
+                                shadows_enabled: false,
+                                ..default()
+                            },
+                            Transform::from_xyz(0., 0.32, 0.),
+                        ));
+                    } else if asset == "lantern_pear" {
+                        parent.commands().spawn((
+                            ChildOf(art),
+                            LanternPearLight((id % 1024) as f32 * 1.618_034),
+                            PointLight {
+                                intensity: if evening { 280. } else { 0. },
+                                range: 2.2,
+                                color: Color::srgb(1.0, 0.74, 0.34),
+                                radius: 0.08,
+                                shadows_enabled: false,
+                                ..default()
+                            },
+                            Transform::from_xyz(0., 0.18, 0.),
+                        ));
                     }
                 }
             });
@@ -318,15 +352,22 @@ pub(super) fn sync_care_objects(
 #[derive(Component)]
 pub(super) struct LanternLight(f32);
 
+#[derive(Component)]
+pub(super) struct EggLight(WorldEntityId);
+
+#[derive(Component)]
+pub(super) struct LanternPearLight(f32);
+
 #[cfg(feature = "gpu-runtime")]
 pub(super) fn animate_lanterns(
     runtime: Option<NonSend<ProductionGpuBrainRuntimeResource>>,
     time: Res<Time>,
-    mut lights: Query<(&LanternLight, &mut PointLight)>,
+    mut lights: Query<(&LanternLight, &mut PointLight), (Without<EggLight>, Without<LanternPearLight>)>,
+    mut egg_lights: Query<(&EggLight, &mut PointLight), (Without<LanternLight>, Without<LanternPearLight>)>,
+    mut pear_lights: Query<(&LanternPearLight, &mut PointLight), (Without<LanternLight>, Without<EggLight>)>,
 ) {
-    let climate = runtime
-        .as_ref()
-        .and_then(|r| r.runtime.world().island_climate());
+    let world = runtime.as_ref().map(|r| r.runtime.world());
+    let climate = world.and_then(|w| w.island_climate());
     let evening = climate.is_some_and(|climate| {
         matches!(
             climate.phase(),
@@ -337,6 +378,29 @@ pub(super) fn animate_lanterns(
     for (phase, mut light) in &mut lights {
         light.intensity = if evening {
             3450. * (1. + 0.07 * (t * 10. + phase.0).sin() + 0.03 * (t * 21. - phase.0).sin())
+        } else {
+            0.
+        };
+    }
+    let tick = world.map_or(0, |w| w.tick().raw());
+    let dressing = world.and_then(|w| w.island_dressing_state());
+    for (egg_light, mut light) in &mut egg_lights {
+        let hatching = dressing
+            .and_then(|state| state.eggs.get(&egg_light.0.raw()))
+            .filter(|egg| egg.hatch_at.raw().saturating_sub(tick) < 180)
+            .map(|egg| 1.0 - (egg.hatch_at.raw().saturating_sub(tick) as f32 / 180.0).clamp(0.0, 1.0));
+        light.intensity = match hatching {
+            Some(urgency) => {
+                let pulse = 0.65 + 0.35 * (t * (4.0 + 6.0 * urgency)).sin();
+                (850. + 1650. * urgency) * pulse
+            }
+            None => 0.,
+        };
+    }
+    // Soft golden Lantern Pear glow at Dusk/Night (bounded non-shadowing point lights).
+    for (phase, mut light) in &mut pear_lights {
+        light.intensity = if evening {
+            280. * (0.85 + 0.15 * (t * 2.4 + phase.0).sin())
         } else {
             0.
         };

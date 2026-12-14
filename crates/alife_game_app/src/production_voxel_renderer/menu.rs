@@ -111,12 +111,13 @@ const SPEED: [(Action, &str); 5] = [
     (Action::Max, "Max"),
     (Action::Back, "Back"),
 ];
-const MAP: [(Action, &str); 4] = [
+const MAP: [(Action, &str); 5] = [
     (
         Action::MapFilter(island_map::Filter::Creatures),
         "Creatures",
     ),
     (Action::MapFilter(island_map::Filter::Gardens), "Gardens"),
+    (Action::MapFilter(island_map::Filter::Shelters), "Shelters"),
     (Action::MapFilter(island_map::Filter::Places), "Places"),
     (Action::Back, "Close"),
 ];
