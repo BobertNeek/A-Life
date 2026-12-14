@@ -5001,6 +5001,21 @@ mod tests {
         apply_layout(app.world_mut(), size);
     }
 
+    #[cfg(feature = "gpu-runtime")]
+    #[test]
+    fn tv_safe_area_keeps_the_speech_box_above_the_dock() {
+        let mut world = World::new();
+        let mut settings = test_settings_state(std::path::Path::new("."));
+        settings.draft.display.safe_area_percent = 85;
+        world.insert_resource(settings);
+        let size = Vec2::new(1280., 720.);
+        let top = crate::production_voxel_renderer::care_dock::occupied_top(&mut world, size);
+        let bottom =
+            crate::production_conversation_lineage_ui::speech_composer_bottom(&world, size);
+        assert!((top - 600.).abs() < 0.01);
+        assert!((top - (size.y - bottom) - 8.).abs() < 0.01);
+    }
+
     #[test]
     fn closed_menu_stays_idle_until_resize_or_reopen() {
         use crate::production_voxel_renderer::menu::adapt_layout;
@@ -5618,11 +5633,14 @@ mod tests {
 
     #[test]
     fn responsive_layout_keeps_all_8_tabs_and_controls_inside_supported_viewports() {
-        for size in [
-            Vec2::new(1280.0, 720.0),
-            Vec2::new(640.0, 360.0),
-            Vec2::new(320.0, 480.0),
-            Vec2::new(320.0, 240.0),
+        use crate::production_voxel_renderer::menu::{adapt_layout, ui_layout_size};
+        for (size, dpi, ui_scale) in [
+            (Vec2::new(1280.0, 720.0), 1., 1.),
+            (Vec2::new(640.0, 360.0), 1., 1.),
+            (Vec2::new(320.0, 480.0), 1., 1.),
+            (Vec2::new(320.0, 240.0), 1., 1.),
+            (Vec2::new(1440., 1080.), 1.5, 1.5),
+            (Vec2::new(1920., 810.), 1.25, 1.5),
         ] {
             for tab in SettingsTab::ALL {
                 let mut app = App::new();
@@ -5655,17 +5673,33 @@ mod tests {
                         .after(propagate_ui_target_cameras)
                         .before(ui_layout_system),
                 );
+                app.insert_resource(UiScale(ui_scale));
+                let target = if dpi > 1. {
+                    UVec2::new(1920, 1080)
+                } else {
+                    size.as_uvec2()
+                };
+                let mut resolution = bevy::window::WindowResolution::new(target.x, target.y);
+                resolution.set_scale_factor(dpi);
+                app.world_mut().spawn((
+                    Window {
+                        resolution,
+                        ..default()
+                    },
+                    PrimaryWindow,
+                ));
                 app.world_mut().spawn((
                     Camera2d,
                     Camera {
                         computed: ComputedCameraValues {
                             target_info: Some(RenderTargetInfo {
-                                physical_size: size.as_uvec2(),
-                                scale_factor: 1.0,
+                                physical_size: target,
+                                scale_factor: dpi,
                             }),
                             ..default()
                         },
                         viewport: Some(Viewport {
+                            physical_position: (target - size.as_uvec2()) / 2,
                             physical_size: size.as_uvec2(),
                             ..default()
                         }),
@@ -5693,8 +5727,11 @@ mod tests {
                         Display::None
                     };
                 }
-                apply_layout(app.world_mut(), size);
                 app.update();
+                assert!(
+                    (ui_layout_size(app.world_mut()) - size / (dpi * ui_scale)).length() < 0.01
+                );
+                app.world_mut().run_system_cached(adapt_layout).unwrap();
                 app.update();
 
                 let world = app.world_mut();

@@ -813,12 +813,9 @@ fn set_text<M: Component>(world: &mut World, value: &str) {
 }
 
 fn sync_strip(world: &mut World, size: Vec2, inset: Vec2) -> Option<Entity> {
-    let scale = world
-        .get_resource::<bevy::ui::UiScale>()
-        .map_or(1., |s| s.0);
-    let margin = Vec2::splat(12.) + inset / scale;
+    let margin = Vec2::splat(12.) + inset;
     // Leave space for a multi-digit day before switching to the wider buttons.
-    let compact = size.x / scale - 2. * margin.x < 400.;
+    let compact = size.x - 2. * margin.x < 400.;
     let (strip, parent, mut node) = world
         .query_filtered::<(Entity, &ChildOf, &mut Node), With<Strip>>()
         .iter_mut(world)
@@ -1003,11 +1000,7 @@ pub(super) fn sync(world: &mut World) {
         })
         .max_by(|a, b| a.3.total_cmp(&b.3).then_with(|| b.0.raw().cmp(&a.0.raw())));
     world.resource_mut::<HudInput>().urgent = alert.as_ref().map(|a| a.0);
-    let size = world
-        .query_filtered::<&Window, With<PrimaryWindow>>()
-        .iter(world)
-        .next()
-        .map_or(Vec2::new(1280., 720.), |w| Vec2::new(w.width(), w.height()));
+    let size = menu::ui_layout_size(world);
     let dock = care_dock::dock_size(size);
     let card_bottom = if (size.x - dock.x) / 2. < CARD_WIDTH + 20. {
         (size.y - care_dock::occupied_top(world, size) + 8.).max(20. + dock.y)

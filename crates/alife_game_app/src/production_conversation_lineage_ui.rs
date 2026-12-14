@@ -3035,14 +3035,14 @@ pub(crate) fn speech_composer_bottom(
     world: &bevy::prelude::World,
     size: bevy::prelude::Vec2,
 ) -> f32 {
-    let dock_height = crate::production_voxel_renderer::care_dock::dock_size(size).y;
+    let dock_top = crate::production_voxel_renderer::care_dock::dock_top_from_bottom(world, size);
     if world
         .get_resource::<Fvr05ProductionUxStateResource>()
         .is_some_and(|u| u.last_error.is_some())
     {
-        dock_height + 36.0
+        dock_top + 24.0
     } else {
-        dock_height + 20.0
+        dock_top + 8.0
     }
 }
 /// Keep controls fixed while the clipped draft follows its end caret.

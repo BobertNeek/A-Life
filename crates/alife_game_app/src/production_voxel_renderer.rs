@@ -5243,13 +5243,10 @@ fn handle_fvr03_mouse_selection(
         };
         #[cfg(not(feature = "gpu-runtime"))]
         let chime = || None;
-        let viewport = camera
-            .logical_viewport_rect()
-            .unwrap_or_else(|| bevy::math::Rect::from_corners(Vec2::ZERO, window.size()));
+        let viewport = camera_navigation::game_viewport(window, Some(camera));
         let cursor = match &review {
             Some(pointer) => viewport.min + pointer.0 * viewport.size(),
-            None if window.focused => window.cursor_position()?,
-            None => return None,
+            None => camera_navigation::viewport_cursor(window, viewport)?,
         };
         if !viewport.contains(cursor) {
             return None;

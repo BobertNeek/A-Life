@@ -679,13 +679,7 @@ pub(crate) fn adapt(world: &mut World) {
         sync_focus(world, false, false);
         return;
     }
-    let size = world
-        .query_filtered::<&Window, With<bevy::window::PrimaryWindow>>()
-        .iter(world)
-        .next()
-        .map_or(Vec2::new(1280.0, 720.0), |w| {
-            Vec2::new(w.width(), w.height())
-        });
+    let size = crate::production_voxel_renderer::menu::ui_layout_size(world);
     let bottom = speech_composer_bottom(world, size);
     let state = world.resource::<ProductionConversationLineageUiState>();
     let open = state.input_open;

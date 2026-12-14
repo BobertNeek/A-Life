@@ -3,6 +3,26 @@
 use super::*;
 use crate::terrain_lighting::PRODUCTION_CAMERA_MAX_ZOOM;
 use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
+use bevy::math::Rect;
+
+// The camera can occupy only part of the primary window. Use the current
+// physical viewport even before Bevy refreshes its target after a resize.
+pub(super) fn game_viewport(window: &Window, camera: Option<&Camera>) -> Rect {
+    let Some(view) = camera.and_then(|camera| camera.viewport.as_ref()) else {
+        return Rect::from_corners(Vec2::ZERO, window.size());
+    };
+    let scale = window.resolution.scale_factor();
+    Rect {
+        min: view.physical_position.as_vec2() / scale,
+        max: (view.physical_position + view.physical_size).as_vec2() / scale,
+    }
+}
+
+pub(super) fn viewport_cursor(window: &Window, viewport: Rect) -> Option<Vec2> {
+    window
+        .cursor_position()
+        .filter(|p| window.focused && p.cmpge(viewport.min).all() && p.cmplt(viewport.max).all())
+}
 
 fn scroll_lines(event: &MouseWheel, scale_factor: f32) -> Option<f32> {
     if !event.y.is_finite() {
@@ -52,11 +72,13 @@ pub(crate) fn camera_navigation_only_between_ticks(world: &mut World) -> bool {
         conversation: Option<Res<ProductionConversationLineageUiState>>,
         pad: Option<Res<settings_runtime::GamepadWorldInput>>,
         interactions: Query<&Interaction>,
+        windows: Query<&Window, With<PrimaryWindow>>,
     ) -> bool {
         // UI capture is ordinarily refreshed in Update. Check this frame's
         // hover/press and modal states before letting camera-only controls
         // bypass waiting for the live tick worker.
-        menu::world_input_allowed(menu_state)
+        windows.iter().all(|w| w.focused)
+            && menu::world_input_allowed(menu_state)
             && !dock.as_ref().is_some_and(|s| {
                 s.hand_focus.is_some()
                     || s.framing.is_some()
@@ -233,7 +255,10 @@ fn apply_zoom(
     settings: Option<Res<super::settings_runtime::PlayerSettingsState>>,
     gamepad_world: Option<Res<super::settings_runtime::GamepadWorldInput>>,
     time: Option<Res<Time>>,
-    mut cameras: bevy::prelude::Query<&mut Projection, With<Fvr03ProductionVoxelCamera>>,
+    mut cameras: bevy::prelude::Query<
+        (&mut Projection, Option<&Camera>),
+        With<Fvr03ProductionVoxelCamera>,
+    >,
 ) {
     let Ok((window_entity, window)) = windows.single() else {
         wheel.clear();
@@ -263,11 +288,24 @@ fn apply_zoom(
         .as_deref()
         .filter(|_| window.focused)
         .map_or(0.0, |g| g.zoom_delta * 6.0 * dt);
-    let delta = wheel_delta * kbm_zoom + pad_zoom;
-    if delta == 0.0 || !delta.is_finite() {
+    if wheel_delta == 0. && pad_zoom == 0. {
         return;
     }
-    for mut projection in &mut cameras {
+    for (mut projection, view) in &mut cameras {
+        // Consume wheel events in the bars without suppressing the stick.
+        let wheel_inside = view.is_none_or(|camera| {
+            camera.viewport.is_none()
+                || viewport_cursor(window, game_viewport(window, Some(camera))).is_some()
+        });
+        let delta = pad_zoom
+            + if wheel_inside {
+                wheel_delta * kbm_zoom
+            } else {
+                0.
+            };
+        if delta == 0.0 || !delta.is_finite() {
+            continue;
+        }
         if let Projection::Perspective(camera) = &mut *projection {
             camera.fov = (camera.fov * (-delta * 0.09).exp()).clamp(0.55, 1.36);
         }
@@ -475,13 +513,15 @@ pub(super) fn pan_camera(
         *drag_anchor = None;
         return;
     };
+    let viewport = game_viewport(window, cameras.iter().find_map(|(_, _, view)| view));
+    let cursor = viewport_cursor(window, viewport);
     let middle_dragging = window.focused
         && mouse
             .as_ref()
             .is_some_and(|m| m.pressed(MouseButton::Middle));
     let drag_delta = sample_drag_delta(
         &mut drag_anchor,
-        window.cursor_position(),
+        cursor,
         middle_dragging,
         mouse
             .as_ref()
@@ -500,10 +540,8 @@ pub(super) fn pan_camera(
             Vec2::new(drag_delta.x * sx, drag_delta.y * sy)
         });
         let extent = production_camera_extent(scene.profile_id);
-        for (mut camera, projection, view) in &mut cameras {
-            let window_height = view
-                .and_then(Camera::logical_viewport_size)
-                .map_or(window.height(), |v| v.y);
+        for (mut camera, projection, _) in &mut cameras {
+            let window_height = viewport.height();
             if let Projection::Perspective(p) = projection {
                 let depth = terrain.as_ref().map_or(24., |t| {
                     camera
@@ -566,8 +604,10 @@ pub(super) fn pan_camera(
     });
     let axis = camera_pan_axis(
         keys,
-        edge_scrolling.then(|| window.cursor_position()).flatten(),
-        Vec2::new(window.width(), window.height()),
+        cursor
+            .filter(|_| edge_scrolling)
+            .map(|pos| pos - viewport.min),
+        viewport.size(),
         window.focused,
         pan_mult,
         pad_pan,
@@ -594,7 +634,7 @@ pub(super) fn pan_camera(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bevy::{camera::OrthographicProjection, window::WindowResolution};
+    use bevy::{camera::OrthographicProjection, math::UVec2, window::WindowResolution};
 
     fn zoom_app(scale_factor: f32) -> (App, Entity, Entity) {
         let mut app = App::new();
@@ -647,6 +687,100 @@ mod tests {
             Projection::Orthographic(projection) => projection.scale,
             _ => panic!("expected orthographic camera"),
         }
+    }
+
+    #[test]
+    fn scaled_viewport_excludes_bars_and_reanchors_middle_drag() {
+        let mut window = Window {
+            focused: true,
+            resolution: WindowResolution::new(1280, 720),
+            ..default()
+        };
+        window.resolution.set_scale_factor(2.);
+        let camera = Camera {
+            viewport: Some(bevy::camera::Viewport {
+                physical_position: UVec2::new(160, 60),
+                physical_size: UVec2::new(960, 600),
+                ..default()
+            }),
+            ..default()
+        };
+        let viewport = game_viewport(&window, Some(&camera));
+        assert_eq!(viewport.size(), Vec2::new(480., 300.));
+        let mut anchor = None;
+        for (x, y, edge, drag) in [
+            (80., 180., Vec2::NEG_X, Vec2::ZERO),
+            (84., 180., Vec2::NEG_X, Vec2::new(4., 0.)),
+            (79., 180., Vec2::ZERO, Vec2::ZERO),
+            (559., 180., Vec2::X, Vec2::ZERO),
+            (560., 180., Vec2::ZERO, Vec2::ZERO),
+            (160., 30., Vec2::Y, Vec2::ZERO),
+            (160., 29., Vec2::ZERO, Vec2::ZERO),
+            (160., 329., Vec2::NEG_Y, Vec2::ZERO),
+            (160., 330., Vec2::ZERO, Vec2::ZERO),
+        ] {
+            window.set_cursor_position(Some(Vec2::new(x, y)));
+            let cursor = viewport_cursor(&window, viewport);
+            assert_eq!(sample_drag_delta(&mut anchor, cursor, true, false), drag);
+            assert_eq!(
+                camera_pan_axis(
+                    Vec2::ZERO,
+                    cursor.map(|p| p - viewport.min),
+                    viewport.size(),
+                    true,
+                    1.,
+                    Vec2::ZERO
+                ),
+                edge
+            );
+        }
+    }
+
+    #[test]
+    fn wheel_in_a_bar_is_consumed_without_losing_stick_zoom_or_replaying_on_reentry() {
+        let (mut app, window, camera) = zoom_app(2.);
+        app.world_mut().entity_mut(camera).insert(Camera {
+            viewport: Some(bevy::camera::Viewport {
+                physical_position: UVec2::new(160, 0),
+                physical_size: UVec2::new(960, 720),
+                ..default()
+            }),
+            ..default()
+        });
+        let point = |app: &mut App, x| {
+            app.world_mut()
+                .get_mut::<Window>(window)
+                .unwrap()
+                .set_cursor_position(Some(Vec2::new(x, 180.)))
+        };
+        point(&mut app, 20.);
+        scroll(&mut app, window, &[(MouseScrollUnit::Line, 2.)]);
+        assert_eq!(camera_scale(&app, camera), 1.);
+        app.insert_resource(settings_runtime::GamepadWorldInput {
+            zoom_delta: 1.,
+            ..default()
+        });
+        scroll(&mut app, window, &[(MouseScrollUnit::Pixel, -200.)]);
+        let stick = zoom_scale(1., 6. * 0.016, None);
+        assert_eq!(camera_scale(&app, camera), stick);
+        app.world_mut()
+            .resource_mut::<settings_runtime::GamepadWorldInput>()
+            .zoom_delta = 0.;
+        point(&mut app, 80.);
+        app.update();
+        assert_eq!(camera_scale(&app, camera), stick);
+        scroll(&mut app, window, &[(MouseScrollUnit::Line, 1.)]);
+        assert_eq!(camera_scale(&app, camera), zoom_scale(stick, 1., None));
+    }
+
+    #[cfg(feature = "gpu-runtime")]
+    #[test]
+    fn focus_loss_blocks_camera_shortcuts_even_before_menu_capture_refreshes() {
+        let (mut app, window, _) = zoom_app(1.);
+        app.world_mut().get_mut::<Window>(window).unwrap().focused = false;
+        assert!(!camera_navigation_only_between_ticks(app.world_mut()));
+        app.world_mut().get_mut::<Window>(window).unwrap().focused = true;
+        assert!(camera_navigation_only_between_ticks(app.world_mut()));
     }
 
     #[test]

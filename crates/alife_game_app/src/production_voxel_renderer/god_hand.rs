@@ -1131,14 +1131,16 @@ pub(super) fn animate(
     let Some((camera, projection, view)) = cameras.iter().next() else {
         return;
     };
+    let pointer = windows.single().ok().map(|(window, _)| {
+        let viewport = super::camera_navigation::game_viewport(window, view);
+        let cursor = super::camera_navigation::viewport_cursor(window, viewport);
+        (viewport, cursor)
+    });
     let visible = !(super::renderer_benchmark::enabled()
         && std::env::var_os("ALIFE_GRAPHICS_CAPTURE_FAMILY").is_some())
         && !menu::captures_input(menu)
         && !care_dock::captures_input(dock)
-        && (review.is_some()
-            || windows
-                .single()
-                .is_ok_and(|(w, _)| w.focused && w.cursor_position().is_some()))
+        && (review.is_some() || pointer.is_some_and(|(_, pos)| pos.is_some()))
         && hand.position.is_some();
     let state = if hand.held.is_some() {
         3
@@ -1161,18 +1163,14 @@ pub(super) fn animate(
     let mut contact = hand.position;
     let mut hover = None;
     if visible && hand.stroke.is_none() && matches!(state, 0 | 1) {
-        if let (Projection::Perspective(lens), Ok((window, _)), Some(point)) =
-            (projection, windows.single(), contact)
+        if let (Projection::Perspective(lens), Some((viewport, cursor)), Some(point)) =
+            (projection, pointer, contact)
         {
-            let viewport = view
-                .and_then(Camera::logical_viewport_rect)
-                .unwrap_or_else(|| Rect::from_corners(Vec2::ZERO, window.size()));
             let size = viewport.size();
-            let uv = review.as_ref().map(|p| p.0).or_else(|| {
-                window
-                    .cursor_position()
-                    .map(|pos| (pos - viewport.min) / size)
-            });
+            let uv = review
+                .as_ref()
+                .map(|p| p.0)
+                .or_else(|| cursor.map(|pos| (pos - viewport.min) / size));
             if let Some(uv) = uv.filter(|uv| size.min_element() > 0. && uv.is_finite()) {
                 let ray = hover_ray(camera, lens.fov, size, uv);
                 if state == 1 {
@@ -1318,8 +1316,11 @@ pub(super) fn highlight(
 pub(super) fn cancel_for_menu(world: &mut World) {
     if let Some(mut hand) = world.get_resource_mut::<HandInteraction>() {
         hand.pressed = None;
+        hand.stroke = None;
+        hand.last_tile_click = None;
         #[cfg(feature = "gpu-runtime")]
         {
+            hand.flick = None;
             hand.direct_prey_aim = None;
             if keep_reopened_chime_on_menu(&mut hand) {
                 return;
@@ -1331,32 +1332,44 @@ pub(super) fn cancel_for_menu(world: &mut World) {
         .get_resource::<HandInteraction>()
         .and_then(|hand| hand.held);
     #[cfg(feature = "gpu-runtime")]
-    if let Some(mut runtime) =
+    let released = if let Some(mut runtime) =
         world.get_non_send_resource_mut::<ProductionGpuBrainRuntimeResource>()
     {
         if may_release_hand(local_hold, runtime.runtime.world()) {
-            if let Err(error) = runtime.runtime.release_player_hold() {
-                if let Some(mut hand) = world.get_resource_mut::<HandInteraction>() {
-                    detach_denied_reopened_chime(&mut hand);
+            match runtime.runtime.release_player_hold() {
+                Ok(id) => id.is_some(),
+                Err(error) => {
+                    if let Some(mut hand) = world.get_resource_mut::<HandInteraction>() {
+                        detach_denied_reopened_chime(&mut hand);
+                    }
+                    if let Some(mut ux) = world.get_resource_mut::<Fvr05ProductionUxStateResource>()
+                    {
+                        ux.last_error = Some(error.to_string());
+                        ux.last_action = "Hand release failed; menu remains paused".into();
+                    }
+                    return;
                 }
-                if let Some(mut ux) = world.get_resource_mut::<Fvr05ProductionUxStateResource>() {
-                    ux.last_error = Some(error.to_string());
-                    ux.last_action = "Hand release failed; menu remains paused".into();
-                }
-                return;
             }
+        } else {
+            false
         }
-    }
+    } else {
+        false
+    };
+    // Hovering the dock calls this every update. Only a real drop changes
+    // the world and needs a fresh snapshot of the island while paused.
     #[cfg(feature = "gpu-runtime")]
-    world.resource_scope(
-        |world, mut frame: Mut<LiveBrainPresentationFrameResource>| {
-            if let Some(runtime) =
-                world.get_non_send_resource::<ProductionGpuBrainRuntimeResource>()
-            {
-                frame.refresh_world_objects(runtime.runtime.world());
-            }
-        },
-    );
+    if released {
+        world.resource_scope(
+            |world, mut frame: Mut<LiveBrainPresentationFrameResource>| {
+                if let Some(runtime) =
+                    world.get_non_send_resource::<ProductionGpuBrainRuntimeResource>()
+                {
+                    frame.refresh_world_objects(runtime.runtime.world());
+                }
+            },
+        );
+    }
     if let Some(mut hand) = world.get_resource_mut::<HandInteraction>() {
         hand.held = None;
         #[cfg(feature = "gpu-runtime")]
@@ -1364,13 +1377,30 @@ pub(super) fn cancel_for_menu(world: &mut World) {
             hand.reopened_chime = None;
         }
         hand.resume_follow_after_drop = false;
-        hand.last_tile_click = None;
+        hand.placement_valid = None;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "gpu-runtime")]
+    #[test]
+    fn empty_hand_menu_hover_clears_gestures_without_needing_a_world_snapshot() {
+        let mut world = World::new();
+        world.insert_resource(HandInteraction {
+            flick: Some((Vec2::X, 1.)),
+            last_tile_click: Some((VoxelTileCoord::new(2, 3), 1.)),
+            placement_valid: Some(false),
+            ..default()
+        });
+        for _ in 0..2 {
+            cancel_for_menu(&mut world);
+            let hand = world.resource::<HandInteraction>();
+            assert!(hand.flick.is_none() && hand.last_tile_click.is_none());
+            assert!(hand.placement_valid.is_none());
+        }
+    }
 
     #[test]
     fn palm_faces_ground_and_all_five_contacts_remain_anchored() {

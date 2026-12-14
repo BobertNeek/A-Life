@@ -2261,14 +2261,31 @@ fn apply_layout(world: &mut World, size: Vec2) {
     settings_ui::sync_and_adapt(world, size);
 }
 
-fn adapt_layout(world: &mut World, mut cached: Local<Option<(Screen, MenuLayout)>>) {
-    let size = world
+/// Menu panels, the status strip and the care dock share a UI target. A
+/// Val::Px is measured after both monitor DPI and player UI scale are applied.
+pub(crate) fn ui_layout_size(world: &mut World) -> Vec2 {
+    if let Some(size) = world
+        .query_filtered::<&bevy::ui::ComputedUiRenderTargetInfo, With<MenuRoot>>()
+        .iter(world)
+        .map(|info| info.logical_size())
+        .find(|size| size.is_finite() && size.min_element() > 0.)
+    {
+        return size;
+    }
+    // The target isn't propagated until the first PostUpdate.
+    let scale = world
+        .get_resource::<bevy::ui::UiScale>()
+        .map_or(1., |s| s.0);
+    world
         .query_filtered::<&Window, With<PrimaryWindow>>()
         .iter(world)
         .next()
-        .map_or(Vec2::new(1280.0, 720.0), |window| {
-            Vec2::new(window.width(), window.height())
-        });
+        .map_or(Vec2::new(1280., 720.), Window::size)
+        / scale
+}
+
+fn adapt_layout(world: &mut World, mut cached: Local<Option<(Screen, MenuLayout)>>) {
+    let size = ui_layout_size(world);
     // These screens keep their entities. Focus and the Settings inspector
     // still update independently of panel sizing and font layout.
     let screen = world.resource::<MenuState>().screen;

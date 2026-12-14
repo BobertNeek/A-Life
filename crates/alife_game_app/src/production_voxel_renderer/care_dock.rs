@@ -269,6 +269,19 @@ const WIDTH: f32 = 424.;
 pub(crate) fn dock_size(viewport: Vec2) -> Vec2 {
     Vec2::new((viewport.x - 24.).clamp(272., WIDTH), HEIGHT)
 }
+
+fn dock_bottom(world: &World, size: Vec2) -> f32 {
+    let safe = world
+        .get_resource::<super::settings_runtime::PlayerSettingsState>()
+        .map_or(100, |s| {
+            s.live_preview().display.safe_area_percent.clamp(85, 100)
+        });
+    BOTTOM + f32::from(100 - safe) * 0.005 * size.y
+}
+
+pub(crate) fn dock_top_from_bottom(world: &World, size: Vec2) -> f32 {
+    dock_bottom(world, size) + dock_size(size).y
+}
 const EMBEDDED: [(&str, &[u8]); 12] = [
     (
         "food",
@@ -1211,7 +1224,7 @@ pub(super) fn dispatch_with_feed(
 /// Bottom controls retain priority over readouts in short viewports. The
 /// composer budget conservatively includes its preserved typed-text wrapping.
 pub(super) fn occupied_top(world: &mut World, size: Vec2) -> f32 {
-    let mut top = size.y - BOTTOM - dock_size(size).y;
+    let mut top = size.y - dock_top_from_bottom(world, size);
     if world
         .get_resource::<Fvr05ProductionUxStateResource>()
         .is_some_and(|u| u.last_error.is_some())
@@ -1241,7 +1254,7 @@ pub(super) fn occupied_top(world: &mut World, size: Vec2) -> f32 {
             .split('\n')
             .map(|l| l.chars().count().max(1).div_ceil(columns))
             .sum::<usize>();
-        let height = (lines as f32 * font.font_size * 1.3 + 20.0).max(computed.map_or(0.0, |n|n.size().y));
+        let height = (lines as f32 * font.font_size * 1.3 + 20.0).max(computed.map_or(0.0, |n| n.size().y * n.inverse_scale_factor()));
         let bottom = match node.bottom {
             Val::Px(p) => p,
             _ => 92.0,
@@ -1258,27 +1271,20 @@ pub(super) fn sync(world: &mut World) {
     let ux = world.resource::<Fvr05ProductionUxStateResource>();
     let debug = ux.debug_mode;
     let error = ux.last_error.is_some();
-    let size = world
-        .query_filtered::<&Window, With<PrimaryWindow>>()
-        .iter(world)
-        .next()
-        .map_or(Vec2::new(1280.0, 720.0), |w| {
-            Vec2::new(w.width(), w.height())
-        });
+    let size = menu::ui_layout_size(world);
     let dock = dock_size(size);
-    let (show_care_dock, hud_opacity, safe_area_pct, high_contrast) = world
+    let (show_care_dock, hud_opacity, high_contrast) = world
         .get_resource::<super::settings_runtime::PlayerSettingsState>()
         .map(|s| {
             let live = s.live_preview();
             (
                 live.interface.show_care_dock,
                 f32::from(live.interface.hud_opacity_percent.clamp(25, 100)) / 100.0,
-                live.display.safe_area_percent.clamp(85, 100),
                 live.accessibility.high_contrast_mode,
             )
         })
-        .unwrap_or((true, 1.0, 100, false));
-    let safe_bottom = BOTTOM + ((100.0 - f32::from(safe_area_pct)) * 0.5) * 0.01 * size.y;
+        .unwrap_or((true, 1.0, false));
+    let safe_bottom = dock_bottom(world, size);
     let hidden = debug || !show_care_dock;
     let (feed_open, feed_focus) = {
         let state = world.resource::<State>();
