@@ -77,10 +77,28 @@ fn world_with_hungry_organism() -> HeadlessWorld {
         .register_creature(ORGANISM, HabitatId::DEFAULT_WILD, Tick::ZERO)
         .unwrap();
     world.replace_habitat_authority(habitats).unwrap();
-    // Let actual biology express low reserves in its homeostasis before the meal.
-    for _ in 0..3 {
+    // Low energy precedes the first developmental chemistry update. Wait
+    // for the actual hunger signal before testing relief from the meal.
+    let hunger = |world: &HeadlessWorld| {
+        world
+            .organism_registry()
+            .get(ORGANISM)
+            .unwrap()
+            .biochemistry()
+            .homeostasis
+            .drives
+            .hunger
+    };
+    for _ in 0..600 {
+        if hunger(&world) > 0.5 {
+            break;
+        }
         world.try_advance_tick().unwrap();
     }
+    assert!(
+        hunger(&world) > 0.5,
+        "low reserves must produce hunger before the meal"
+    );
     assert_alive(&world);
     world
 }
