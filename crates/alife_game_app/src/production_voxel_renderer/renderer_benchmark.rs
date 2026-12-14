@@ -11,7 +11,7 @@ use bevy::{
             BinnedPhaseItem, BinnedRenderPhase, ViewBinnedRenderPhases, ViewSortedRenderPhases,
         },
         renderer::RenderAdapterInfo,
-        view::window::ExtractedWindows,
+        view::window::{prepare_windows, ExtractedWindows},
         Extract, ExtractSchedule, Render, RenderApp, RenderSystems,
     },
 };
@@ -80,6 +80,7 @@ pub(super) fn install(app: &mut App) {
                 authority_error: None,
                 previous: None,
                 extracted_at: Instant::now(),
+                marks: FrameMarks::default(),
                 update_ms: 0.,
                 route: "world",
                 #[cfg(feature = "gpu-runtime")]
@@ -91,6 +92,20 @@ pub(super) fn install(app: &mut App) {
                 finished: false,
             })
             .add_systems(ExtractSchedule, extract_tick)
+            .add_systems(
+                Render,
+                (
+                    mark_before_surface
+                        .before(prepare_windows)
+                        .in_set(RenderSystems::ManageViews),
+                    mark_after_surface
+                        .after(prepare_windows)
+                        .in_set(RenderSystems::ManageViews),
+                    mark_before_render
+                        .after(RenderSystems::Prepare)
+                        .before(RenderSystems::Render),
+                ),
+            )
             .add_systems(Render, sample.in_set(RenderSystems::Cleanup));
     }
 }
@@ -100,17 +115,51 @@ pub(super) fn install(app: &mut App) {
 #[derive(Resource, Default)]
 struct UpdateTiming {
     start: Option<Instant>,
+    last: Option<Instant>,
+    gap_ms: f64,
+    key_down: bool,
     ms: f64,
 }
 
 fn start_update(mut timing: ResMut<UpdateTiming>) {
-    timing.start = Some(Instant::now());
+    let now = Instant::now();
+    timing.gap_ms = timing.last.map_or(0., |last| elapsed_ms(last, now));
+    timing.start = Some(now);
 }
 
-fn finish_update(mut timing: ResMut<UpdateTiming>) {
+fn finish_update(mut timing: ResMut<UpdateTiming>, keys: Option<Res<ButtonInput<KeyCode>>>) {
+    // Only record the edge. Typed text and key identities stay out of the trace.
+    timing.key_down = keys.is_some_and(|keys| keys.get_just_pressed().next().is_some());
     if let Some(start) = timing.start.take() {
-        timing.ms = start.elapsed().as_secs_f64() * 1000.;
+        let now = Instant::now();
+        timing.ms = elapsed_ms(start, now);
+        timing.last = Some(now);
     }
+}
+
+fn elapsed_ms(start: Instant, end: Instant) -> f64 {
+    end.saturating_duration_since(start).as_secs_f64() * 1000.
+}
+
+#[derive(Default)]
+struct FrameMarks {
+    update_gap_ms: f64,
+    key_down: bool,
+    before_surface: Option<Instant>,
+    after_surface: Option<Instant>,
+    before_render: Option<Instant>,
+}
+
+fn mark_before_surface(mut recording: ResMut<Recording>) {
+    recording.marks.before_surface = Some(Instant::now());
+}
+
+fn mark_after_surface(mut recording: ResMut<Recording>) {
+    recording.marks.after_surface = Some(Instant::now());
+}
+
+fn mark_before_render(mut recording: ResMut<Recording>) {
+    recording.marks.before_render = Some(Instant::now());
 }
 
 #[derive(Resource)]
@@ -126,6 +175,7 @@ struct Recording {
     authority_error: Option<String>,
     previous: Option<Instant>,
     extracted_at: Instant,
+    marks: FrameMarks,
     update_ms: f64,
     route: &'static str,
     #[cfg(feature = "gpu-runtime")]
@@ -175,6 +225,14 @@ struct Frame {
     ms: f64,
     route: &'static str,
     update_ms: f64,
+    // End of the preceding update to start of this one, including pacing,
+    // render synchronization and window event processing.
+    update_gap_ms: f64,
+    key_down: bool,
+    // Wall-clock brackets, not GPU timestamps. Other scheduled work can
+    // overlap prepare_windows, which acquires the presentation surface.
+    surface_phase_ms: Option<f64>,
+    render_to_cleanup_ms: Option<f64>,
     // Wall time from extract_tick to render cleanup, including driver waits.
     extract_to_cleanup_ms: f64,
     // Track which published pose the renderer received, so stalls on a
@@ -210,6 +268,11 @@ fn extract_tick(
         return;
     }
     recording.extracted_at = Instant::now();
+    recording.marks = FrameMarks {
+        update_gap_ms: timing.gap_ms,
+        key_down: timing.key_down,
+        ..Default::default()
+    };
     recording.update_ms = timing.ms;
     recording.route = match menu.as_deref() {
         Some(state) if menu::settings_open(state) => "settings",
@@ -326,9 +389,17 @@ fn sample(
         recording.baseline.input_wait_ns = waited;
         delta as f64 / 1_000_000.
     };
+    let marks = std::mem::take(&mut recording.marks);
     recording.frames.push(Frame {
         route,
         update_ms,
+        update_gap_ms: marks.update_gap_ms,
+        key_down: marks.key_down,
+        surface_phase_ms: marks
+            .before_surface
+            .zip(marks.after_surface)
+            .map(|(a, b)| elapsed_ms(a, b)),
+        render_to_cleanup_ms: marks.before_render.map(|a| elapsed_ms(a, now)),
         extract_to_cleanup_ms,
         #[cfg(feature = "gpu-runtime")]
         input_wait_ms,
@@ -342,6 +413,12 @@ fn sample(
     if ready_at.elapsed() < WARMUP + recording.duration {
         return;
     }
+    // Anchor outside event logs to the last measured frame, before sorting
+    // and writing a potentially large trace to disk.
+    let ended_at_unix_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs_f64() * 1000. - elapsed_ms(now, Instant::now()));
     let mut sorted_ms: Vec<f64> = recording.frames.iter().map(|frame| frame.ms).collect();
     let seconds = sorted_ms.iter().sum::<f64>() / 1000.;
     sorted_ms.sort_by(f64::total_cmp);
@@ -353,6 +430,7 @@ fn sample(
         "render_extent": [window.physical_width, window.physical_height],
         "warmup_seconds": WARMUP.as_secs(),
         "requested_seconds": recording.duration.as_secs(),
+        "ended_at_unix_ms": ended_at_unix_ms,
         "seconds": seconds,
         "frame_count": count,
         "fps": count as f64 / seconds,
