@@ -343,6 +343,19 @@ fn drag_pan_world_delta(
     }
 }
 
+// Project screen motion onto the ground around the field camera's focus.
+// Bound the depth and slope so a near-horizontal view can't fling the island away.
+fn field_drag_delta(pose: &Transform, fov: f32, depth: f32, pixels: Vec2, height: f32) -> Vec3 {
+    let extent = 2.0 * depth.clamp(1., 80.) * (fov * 0.5).tan();
+    let right = (pose.rotation * Vec3::X).with_y(0.).normalize_or_zero();
+    let forward = (pose.rotation * Vec3::NEG_Z).with_y(0.).normalize_or_zero();
+    let slope = pose.forward().y.abs().max(0.15);
+    if !pixels.is_finite() || !extent.is_finite() || !height.is_finite() || height <= 1.0 {
+        return Vec3::ZERO;
+    }
+    (forward * (pixels.y / slope) - right * pixels.x) * (extent / height)
+}
+
 fn sample_drag_delta(
     anchor: &mut Option<Vec2>,
     cursor: Option<Vec2>,
@@ -379,8 +392,9 @@ pub(super) fn pan_camera(
     windows: bevy::prelude::Query<&bevy::window::Window, With<bevy::window::PrimaryWindow>>,
     scene: Res<Fvr03ProductionVoxelSceneResource>,
     mut follow: ResMut<Fvr04ProductionCreatureFollowResource>,
+    terrain: Option<Res<creature_grounding::SelectedTerrain>>,
     mut cameras: bevy::prelude::Query<
-        (&mut Transform, &Projection),
+        (&mut Transform, &Projection, Option<&Camera>),
         With<Fvr03ProductionVoxelCamera>,
     >,
     ux: Option<Res<Fvr05ProductionUxStateResource>>,
@@ -448,7 +462,6 @@ pub(super) fn pan_camera(
         if drag_delta == Vec2::ZERO {
             return;
         }
-        follow.enabled = false;
         let scaled_drag = settings_ref.map_or(drag_delta, |s| {
             let k = &s.live_preview().kbm;
             let sx =
@@ -458,8 +471,23 @@ pub(super) fn pan_camera(
             Vec2::new(drag_delta.x * sx, drag_delta.y * sy)
         });
         let extent = production_camera_extent(scene.profile_id);
-        let window_height = window.height();
-        for (mut camera, projection) in &mut cameras {
+        for (mut camera, projection, view) in &mut cameras {
+            let window_height = view
+                .and_then(Camera::logical_viewport_size)
+                .map_or(window.height(), |v| v.y);
+            if let Projection::Perspective(p) = projection {
+                let depth = terrain.as_ref().map_or(24., |t| {
+                    camera
+                        .translation
+                        .distance(island::focus_on_surface(&camera, t.0.surface()))
+                });
+                let delta = field_drag_delta(&camera, p.fov, depth, scaled_drag, window_height);
+                if delta != Vec3::ZERO {
+                    follow.enabled = false;
+                    camera.translation += delta;
+                }
+                continue;
+            }
             let Projection::Orthographic(p) = projection else {
                 continue;
             };
@@ -469,8 +497,12 @@ pub(super) fn pan_camera(
             };
             let right = camera.rotation * Vec3::X;
             let up = camera.rotation * Vec3::Y;
-            camera.translation +=
+            let delta =
                 drag_pan_world_delta(scaled_drag, window_height, extent, p.scale, right, up);
+            if delta != Vec3::ZERO {
+                follow.enabled = false;
+                camera.translation += delta;
+            }
         }
         return;
     }
@@ -516,7 +548,7 @@ pub(super) fn pan_camera(
     let pan_mult = settings_ref.map_or(1.0, |s| {
         f32::from(s.live_preview().kbm.pan_sensitivity) / 100.0
     });
-    for (mut camera, projection) in &mut cameras {
+    for (mut camera, projection, _) in &mut cameras {
         let scale = match projection {
             Projection::Orthographic(p) => p.scale,
             _ => 1.0,
@@ -668,6 +700,19 @@ mod tests {
             zoom_scale(close, -10000.0, None),
             PRODUCTION_CAMERA_MAX_ZOOM
         );
+    }
+
+    #[test]
+    fn field_drag_tracks_zoom_inversion_and_viewport_scale() {
+        let pose = Transform::from_xyz(0., 5., 24.).looking_at(Vec3::ZERO, Vec3::Y);
+        let drag = |fov, pixels, h| field_drag_delta(&pose, fov, 24., pixels, h);
+        let p = Vec2::new(120., 40.);
+        let d = drag(0.8, p, 900.);
+        assert!(d.x < 0. && d.z < 0. && d.y == 0.);
+        assert_eq!(-d, drag(0.8, -p, 900.));
+        assert_eq!(d, drag(0.8, p * 2., 1800.));
+        assert!(drag(0.6, p, 900.).length() < d.length());
+        assert_eq!(drag(0.8, p, 0.), Vec3::ZERO);
     }
 
     #[test]

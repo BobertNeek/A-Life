@@ -1256,10 +1256,34 @@ impl BiochemicalPhenotype {
             row.decay_retention = Self::norn_retention(codon);
         }
         let loss = |codon| 1.0 - Self::norn_retention(codon);
+        // The Norn mating stimulus releases a short-lived inhibitor. It clears
+        // reproductive drive while present, without being consumed itself.
+        if !self.species.iter().any(|s| s.id == MATING_INHIBITOR) {
+            self.species
+                .push(regulatory(MATING_INHIBITOR, 0.0, Self::norn_retention(18)));
+            self.species.sort_by_key(|row| row.id);
+            // The world repeats the contact dose each tick. A single Norn
+            // pheromone sample spans three updates of the half-speed organ.
+            // Let the inhibitor clear that many doses without weakening the
+            // first response to a passing partner.
+            let contact_ticks = 3.0 * tick_rate / (5.0 * (128.0 / 255.0));
+            self.reactions.push(SparseReaction {
+                reactants: vec![
+                    term(MATING_INHIBITOR, 1.0),
+                    term(REPRODUCTIVE, contact_ticks),
+                ],
+                products: vec![term(MATING_INHIBITOR, 1.0)],
+                rate: 1.0,
+                rate_control: None,
+            });
+        }
         // Sustained input / passive loss sets the equilibrium above baseline.
         // Keep acute damage, contact, food and praise as discrete events.
         for row in &mut self.emitters {
             match (row.source, row.target) {
+                // A hatchling can already feel hunger. Its first meal must
+                // relieve that need and produce the paired reward pulse.
+                (Source::Nutrition, HUNGER | DOPAMINE) => row.developmental_expression_floor = 1.0,
                 (Source::EnergyDeficit, HUNGER) => {
                     // Reserve depletion adds up to one extra low-tissue secretion.
                     row.threshold = 0.20;
@@ -1781,6 +1805,22 @@ impl BiochemicalGraphState {
                 neural_emitter_evaluations: neural_evaluations,
             },
         ))
+    }
+
+    pub(crate) fn mating_stimulus(&mut self, phenotype: &BiochemicalPhenotype) -> bool {
+        use ids::*;
+        // Only genomes carrying this reaction receive the stimulus.
+        let Some(index) = phenotype.species_index(MATING_INHIBITOR) else {
+            return false;
+        };
+        // C3 stimulus 45 stores signed doses as (codon - 124) / 124.
+        apply_delta(phenotype, self, index, 0.5);
+        for (id, dose) in [(REPRODUCTIVE, -50.0), (LONELINESS, -7.0), (FATIGUE, 7.0)] {
+            if let Some(index) = phenotype.species_index(id) {
+                apply_delta(phenotype, self, index, dose / 124.0);
+            }
+        }
+        true
     }
 
     pub(crate) fn developmental_homeostasis(
@@ -2465,6 +2505,7 @@ mod ids {
     pub const SLEEP_STATE: ChemicalSpeciesId = ChemicalSpeciesId(20);
     pub const PRAISE: ChemicalSpeciesId = ChemicalSpeciesId(21);
     pub const BOREDOM: ChemicalSpeciesId = ChemicalSpeciesId(22);
+    pub const MATING_INHIBITOR: ChemicalSpeciesId = ChemicalSpeciesId(23);
 }
 
 #[cfg(test)]

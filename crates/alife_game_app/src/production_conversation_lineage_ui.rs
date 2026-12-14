@@ -2044,10 +2044,27 @@ pub(crate) fn handle_production_conversation_lineage_input(
                 &keyboard,
                 crate::player_settings::GameAction::OpenSpeech,
             );
-        if open_speech || speech_enter_just_pressed(&keyboard) {
+        if open_speech {
             state.open_player_speech_input();
-            // Only raw text after this frame's opening Enter belongs to the composer.
-            append_player_speech_key_text(&mut state.input, key_messages.read(), true);
+            let action = crate::player_settings::GameAction::OpenSpeech;
+            let slot = settings.as_deref().map_or_else(
+                || action.default_slot(),
+                |s| s.live_preview().kbm.slot_for(action),
+            );
+            let mut messages = key_messages.read();
+            messages.find(|message| {
+                message.state == ButtonState::Pressed
+                    && !message.repeat
+                    && [slot.primary, slot.secondary]
+                        .into_iter()
+                        .flatten()
+                        .any(|k| {
+                            crate::production_voxel_renderer::settings_runtime::bindable_to_keycode(
+                                k,
+                            ) == message.key_code
+                        })
+            });
+            append_player_speech_key_text(&mut state.input, messages, false);
         } else if state.developer_overlay && keyboard.just_pressed(KeyCode::KeyY) {
             state.ensure_lineage_loaded();
             state.lineage_open = true;
@@ -2177,7 +2194,7 @@ fn handle_speech_setting_keys(
     settings: Option<&mut crate::production_voxel_renderer::settings_runtime::PlayerSettingsState>,
 ) {
     let s_ref = settings.as_deref();
-    if keyboard.just_pressed(KeyCode::F6) {
+    if state.developer_overlay && keyboard.just_pressed(KeyCode::F6) {
         state.muted = !state.muted;
     }
     let next_narration = crate::production_voxel_renderer::settings_runtime::is_action_just_pressed(

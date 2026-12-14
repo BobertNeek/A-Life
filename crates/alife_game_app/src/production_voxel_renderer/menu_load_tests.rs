@@ -30,6 +30,58 @@ fn key_frame(state: &mut MenuState, codes: &[KeyCode]) -> InputOutcome {
 fn release(state: &mut MenuState) {
     key_frame(state, &[]);
 }
+
+#[test]
+fn failed_quit_needs_a_new_decision_and_defaults_to_staying() {
+    let mut state = MenuState::default();
+    state.open(true);
+    state.quit_failed("test failure");
+    assert!(!key_frame(&mut state, &[KeyCode::Enter]).discard_and_quit);
+    assert_eq!(state.screen, Screen::QuitFailed);
+    release(&mut state);
+    assert!(!key_frame(&mut state, &[KeyCode::Enter]).discard_and_quit);
+    assert_eq!(state.screen, Screen::Main);
+
+    state.quit_failed("test failure");
+    release(&mut state);
+    key_frame(&mut state, &[KeyCode::ArrowDown]);
+    assert!(!key_frame(&mut state, &[KeyCode::Enter]).discard_and_quit);
+    assert_eq!(state.pending, Some(Action::Quit));
+
+    state.quit_failed("test failure");
+    release(&mut state);
+    key_frame(&mut state, &[KeyCode::ArrowUp]);
+    assert!(key_frame(&mut state, &[KeyCode::Enter]).discard_and_quit);
+}
+
+#[test]
+fn failed_quit_rejects_held_pointer_and_stale_clicks() {
+    let mut state = MenuState::default();
+    state.quit_failed("test failure");
+    let mut frame = |down, pressed, hit| {
+        state
+            .input(
+                &keys(&[]),
+                down,
+                pressed,
+                false,
+                None,
+                hit,
+                &[(Screen::QuitFailed, Action::DiscardAndQuit)],
+                true,
+                false,
+                LoadAvailability::Unavailable,
+            )
+            .discard_and_quit
+    };
+    assert!(!frame(true, true, true));
+    assert!(!frame(false, false, false));
+    assert!(!frame(true, true, true));
+    assert!(!frame(false, false, true));
+    assert!(!frame(true, false, true));
+    assert!(frame(true, true, true));
+}
+
 fn prompt(origin: Screen, paused: bool) -> MenuState {
     let mut state = MenuState::default();
     if origin != Screen::Closed {
@@ -288,7 +340,7 @@ pub(super) fn ux() -> Fvr05ProductionUxStateResource {
     }
 }
 
-mod accessible_input {
+pub(super) mod accessible_input {
     use super::*;
 
     use bevy::a11y::ActionRequest;
@@ -350,8 +402,7 @@ mod accessible_input {
         .init_resource::<Messages<bevy::picking::backend::PointerHits>>();
     }
 
-    #[test]
-    fn actual_ui_focus_keeps_pointer_menu_open_and_save_functional() {
+    pub(in super::super) fn cpu_ui_app() -> App {
         let mut app = app();
         install_cpu_ui(&mut app);
         app.world_mut().spawn((
@@ -415,6 +466,12 @@ mod accessible_input {
         );
         frame(&mut app, &[], false);
         frame(&mut app, &[], false);
+        app
+    }
+
+    #[test]
+    fn actual_ui_focus_keeps_pointer_menu_open_and_save_functional() {
+        let mut app = cpu_ui_app();
         for (screen, action) in [(Screen::Closed, Action::Open), (Screen::Main, Action::Save)] {
             let entity = button(app.world_mut(), screen, action);
             let point = app

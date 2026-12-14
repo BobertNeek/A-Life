@@ -1,4 +1,22 @@
 use super::*;
+
+#[test]
+fn player_speed_keys_match_hud_and_cannot_close_the_window() {
+    use crate::ProductionRunMode::*;
+    for (key, mode) in [
+        (KeyCode::Digit1, Some(OneX)),
+        (KeyCode::Digit2, Some(TwoX)),
+        (KeyCode::Digit4, Some(FourX)),
+        (KeyCode::BracketRight, Some(MaxSpeed)),
+        (KeyCode::Digit3, None),
+    ] {
+        let mut input = ButtonInput::default();
+        input.press(key);
+        assert_eq!(super::requested_speed_with_settings(&input, None), mode);
+        input.press(KeyCode::ShiftLeft);
+        assert_eq!(super::requested_speed_with_settings(&input, None), None);
+    }
+}
 use bevy::{
     input::{keyboard::Key, keyboard::KeyboardFocusLost, InputPlugin},
     prelude::Query,

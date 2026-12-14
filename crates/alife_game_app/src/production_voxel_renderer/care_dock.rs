@@ -67,6 +67,18 @@ impl Action {
             Self::Speech => "Speech",
         }
     }
+    fn binding(self) -> crate::player_settings::GameAction {
+        use crate::player_settings::GameAction;
+        match self {
+            Self::Food => GameAction::PlaceFood,
+            Self::Pet => GameAction::Pet,
+            Self::Toy => GameAction::OfferToy,
+            Self::Praise => GameAction::Praise,
+            Self::Scold => GameAction::Scold,
+            Self::Slap => GameAction::Slap,
+            Self::Speech => GameAction::OpenSpeech,
+        }
+    }
     fn accessible_label(self) -> &'static str {
         match self {
             Self::Food => "Place food. Select ground first. E.",
@@ -322,13 +334,20 @@ pub(super) fn spawn_accessory(
             ChildOf(parent),
         ))
         .id();
-    hotkey_badge(world, root, "U");
+    hotkey_badge(world, root, crate::player_settings::GameAction::GardenTool);
     paper::tooltip(world, root, "Plant", false);
     let icon = world.spawn((paper::icon(image, 22.), ChildOf(root))).id();
     (root, icon)
 }
 
-fn hotkey_badge(world: &mut World, button: Entity, key: &str) {
+#[derive(Component)]
+struct Hotkey(crate::player_settings::GameAction);
+
+fn hotkey_badge(world: &mut World, button: Entity, action: crate::player_settings::GameAction) {
+    let key = action
+        .default_slot()
+        .primary
+        .map_or("", crate::player_settings::BindableKey::label);
     let badge = world
         .spawn((
             Badge,
@@ -344,18 +363,10 @@ fn hotkey_badge(world: &mut World, button: Entity, key: &str) {
             },
         ))
         .id();
-    world.spawn((paper::text(key, 10.), ChildOf(badge)));
+    world.spawn((paper::text(key, 10.), Hotkey(action), ChildOf(badge)));
 }
 
-const CARE_LABELS: [(&str, &str); 7] = [
-    ("Feed", "E"),
-    ("Pet", "C"),
-    ("Toy", "J"),
-    ("Praise", "K"),
-    ("Scold", "V"),
-    ("Tap", "B"),
-    ("Talk", "Enter"),
-];
+const CARE_LABELS: [&str; 7] = ["Feed", "Pet", "Toy", "Praise", "Scold", "Tap", "Talk"];
 
 const BASKET: [(&str, alife_world::FoodVariety); 3] = [
     ("Pear", alife_world::FoodVariety::LanternPear),
@@ -450,7 +461,7 @@ pub(super) fn spawn(world: &mut World) {
         ))
         .id();
     spawn_feed_picker(world, root);
-    for (action, (label, hotkey)) in ACTIONS.into_iter().zip(CARE_LABELS) {
+    for (action, label) in ACTIONS.into_iter().zip(CARE_LABELS) {
         let button = world
             .spawn((
                 Name::new(format!("Player {label}")),
@@ -469,7 +480,7 @@ pub(super) fn spawn(world: &mut World) {
             paper::icon(icons[action.icon()].clone(), 23.),
             ChildOf(button),
         ));
-        hotkey_badge(world, button, hotkey);
+        hotkey_badge(world, button, action.binding());
         let tip = paper::tooltip(world, button, label, false);
         world.entity_mut(tip).insert(CareTooltip(action));
         world.spawn((
@@ -562,7 +573,12 @@ pub(crate) fn collect_input(world: &mut World) {
         })
         .flatten();
     let click = ACTIONS.into_iter().find(|a| {
-        left_down && !state.release_gate && pressed[a.index()] && !state.pressed[a.index()]
+        world
+            .resource::<ButtonInput<MouseButton>>()
+            .just_pressed(MouseButton::Left)
+            && !state.release_gate
+            && pressed[a.index()]
+            && !state.pressed[a.index()]
     });
     let cursor = world
         .query_filtered::<&Window, With<PrimaryWindow>>()
@@ -629,15 +645,26 @@ pub(crate) fn collect_input(world: &mut World) {
     let feed_enabled = world
         .get_resource::<creature_grounding::SelectedTerrain>()
         .is_some_and(|terrain| island::is_v2(&terrain.0));
+    let food_action = Action::Food.binding();
+    let food_slot = world
+        .get_resource::<settings_runtime::PlayerSettingsState>()
+        .map_or_else(
+            || food_action.default_slot(),
+            |s| s.live_preview().kbm.slot_for(food_action),
+        );
+    let food_keys = [food_slot.primary, food_slot.secondary]
+        .into_iter()
+        .flatten()
+        .map(settings_runtime::bindable_to_keycode);
     let (feed_key, cancel_feed, previous_food, next_food, choose_food) = world
         .get_resource::<ButtonInput<KeyCode>>()
         .map_or((false, false, false, false, false), |keys| {
             (
-                keys.just_pressed(KeyCode::KeyE),
+                food_keys.clone().any(|key| keys.just_pressed(key)),
                 keys.just_pressed(KeyCode::Escape),
                 keys.just_pressed(KeyCode::ArrowLeft),
                 keys.just_pressed(KeyCode::ArrowRight),
-                keys.just_pressed(KeyCode::Enter),
+                keys.any_just_pressed([KeyCode::Enter, KeyCode::NumpadEnter]),
             )
         });
     let mut feed_click = (world
@@ -674,7 +701,9 @@ pub(crate) fn collect_input(world: &mut World) {
     if feed_enabled && !blocked && (toggle_feed || feed_was_open) {
         if let Some(mut keys) = world.get_resource_mut::<ButtonInput<KeyCode>>() {
             if toggle_feed {
-                keys.clear_just_pressed(KeyCode::KeyE);
+                for key in food_keys {
+                    keys.clear_just_pressed(key);
+                }
             }
             if feed_was_open {
                 for key in [
@@ -682,6 +711,7 @@ pub(crate) fn collect_input(world: &mut World) {
                     KeyCode::ArrowLeft,
                     KeyCode::ArrowRight,
                     KeyCode::Enter,
+                    KeyCode::NumpadEnter,
                 ] {
                     keys.clear_just_pressed(key);
                 }
@@ -746,7 +776,12 @@ pub(crate) fn collect_input(world: &mut World) {
             state.release_gate = true;
         }
         state.captured = (!blocked
-            && (pointer || accessible_click.is_some() || tool.is_some() || feed_click.is_some()))
+            && (pointer
+                || accessible_click.is_some()
+                || tool.is_some()
+                || feed_click.is_some()
+                || feed_was_open
+                || state.feed_open))
             || state.release_gate;
         if !blocked {
             state.pending = if state.feed_choice.is_some() {
@@ -1072,16 +1107,7 @@ pub(super) fn requested_with_settings(
     if pointer == Some(action) {
         return true;
     }
-    let game_action = match action {
-        Action::Food => crate::player_settings::GameAction::PlaceFood,
-        Action::Pet => crate::player_settings::GameAction::Pet,
-        Action::Toy => crate::player_settings::GameAction::OfferToy,
-        Action::Praise => crate::player_settings::GameAction::Praise,
-        Action::Scold => crate::player_settings::GameAction::Scold,
-        Action::Slap => crate::player_settings::GameAction::Slap,
-        Action::Speech => return false,
-    };
-    super::settings_runtime::is_action_just_pressed(settings, keyboard, game_action)
+    super::settings_runtime::is_action_just_pressed(settings, keyboard, action.binding())
         && (action == Action::Food || !debug)
 }
 
@@ -1390,19 +1416,36 @@ pub(super) fn sync(world: &mut World) {
             image.image = toy_icon.clone();
         }
     }
-    let label = if selected_ball.is_some() {
-        "Roll this ball toward its chime table. J."
-    } else {
-        Action::Toy.accessible_label()
-    };
-    for (action, mut node) in world
-        .query::<(&Action, &mut AccessibilityNode)>()
-        .iter_mut(world)
-    {
-        if *action == Action::Toy && node.label() != Some(label) {
-            node.set_label(label);
-        }
-    }
+    let _ = world.try_resource_scope(
+        |world, settings: Mut<settings_runtime::PlayerSettingsState>| {
+            for (hotkey, mut text, mut font) in world
+                .query::<(&Hotkey, &mut Text, &mut TextFont)>()
+                .iter_mut(world)
+            {
+                let key = settings.first_key_label(hotkey.0);
+                let label = if key == "Unbound" { "" } else { key };
+                if text.0 != label {
+                    text.0 = label.into();
+                    font.font_size = if label.len() > 6 { 7. } else { 10. };
+                }
+            }
+            for (action, mut node) in world
+                .query::<(&Action, &mut AccessibilityNode)>()
+                .iter_mut(world)
+            {
+                let base = if *action == Action::Toy && selected_ball.is_some() {
+                    "Roll this ball toward its chime table."
+                } else {
+                    action.accessible_label().rsplit_once(' ').unwrap().0
+                };
+                let key = settings.first_key_label(action.binding());
+                let label = format!("{base} {key}.");
+                if node.label() != Some(label.as_str()) {
+                    node.set_label(label);
+                }
+            }
+        },
+    );
     apply_feedback(world, availability, evidence, error);
     super::orchard::sync_tool(world, selected, debug);
     #[cfg(feature = "gpu-runtime")]
@@ -1457,7 +1500,7 @@ fn apply_feedback(
     }
     for (tip, mut text) in world.query::<(&CareTooltip, &mut Text)>().iter_mut(world) {
         let index = tip.0.index();
-        let action = CARE_LABELS[index].0;
+        let action = CARE_LABELS[index];
         let label = evidence[index]
             .label()
             .map_or_else(|| action.to_string(), |value| format!("{action} {value}"));

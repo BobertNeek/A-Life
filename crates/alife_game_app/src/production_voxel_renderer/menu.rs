@@ -30,6 +30,7 @@ enum Screen {
     Garden,
     Map,
     ConfirmLoad,
+    QuitFailed,
     Worlds,
     NewWorld,
     ConfirmDelete,
@@ -50,6 +51,7 @@ pub(super) enum Action {
     Speed,
     Settings,
     Quit,
+    DiscardAndQuit,
     Photos,
     Garden,
     Map,
@@ -123,6 +125,13 @@ const CONFIRM_LOAD: [(Action, &str); 2] = [
     (Action::ConfirmLoad, "Load"),
 ];
 const LOAD_WARNING: &str = "Load replaces this world.\nUnsaved changes are lost.";
+const QUIT_WARNING: &str =
+    "Couldn’t save your world.\nQuitting now will lose changes since your last save.";
+const QUIT_FAILED: [(Action, &str); 3] = [
+    (Action::Back, "Stay in game"),
+    (Action::Quit, "Retry save and quit"),
+    (Action::DiscardAndQuit, "Quit without saving"),
+];
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum LoadPhase {
@@ -153,6 +162,7 @@ impl LoadAvailability {
 #[derive(Debug, Default)]
 struct InputOutcome {
     opening: bool,
+    discard_and_quit: bool,
     resume: Option<bool>,
     load_error: Option<&'static str>,
 }
@@ -235,6 +245,18 @@ impl MenuState {
         self.screen = Screen::Main;
         self.selected = 0;
     }
+    fn quit_failed(&mut self, message: &str) {
+        eprintln!("Save on quit failed: {message}");
+        #[cfg(feature = "gpu-runtime")]
+        {
+            self.quit = None;
+        }
+        self.screen = Screen::QuitFailed;
+        self.selected = 0;
+        self.pending = None;
+        self.release_gate = true;
+        self.pointer_confirm_armed = false;
+    }
     #[cfg(test)]
     pub(super) fn open_for_settings_test(&mut self) {
         self.screen = Screen::Settings;
@@ -253,6 +275,7 @@ impl MenuState {
             Screen::Settings => &[],
             Screen::Worlds | Screen::NewWorld | Screen::ConfirmDelete => &self.sanctuary_rows,
             Screen::ConfirmLoad => &CONFIRM_LOAD,
+            Screen::QuitFailed => &QUIT_FAILED,
             Screen::Closed => &[],
         }
     }
@@ -353,6 +376,7 @@ struct MenuShortcuts {
     quick_load: bool,
     map_cursor: bool,
     editing_seed: bool,
+    map: bool,
     gp_map: bool,
     gp_open: bool,
     gp_up: bool,
@@ -374,6 +398,7 @@ impl MenuShortcuts {
             quick_load: keyboard.just_pressed(KeyCode::KeyL),
             map_cursor: false,
             editing_seed: false,
+            map: keyboard.just_pressed(KeyCode::KeyM),
             gp_map: false,
             gp_open: false,
             gp_up: false,
@@ -456,8 +481,10 @@ impl MenuState {
             self.initialized = true;
             outcome.opening |= self.screen != Screen::Closed;
         }
-        if self.load_phase == LoadPhase::Confirming {
-            if !confirm_hit || availability != LoadAvailability::Ready {
+        if self.load_phase == LoadPhase::Confirming || self.screen == Screen::QuitFailed {
+            if !confirm_hit
+                || (self.screen == Screen::ConfirmLoad && availability != LoadAvailability::Ready)
+            {
                 self.pointer_confirm_armed = false;
             } else if !gated && !left_down {
                 self.pointer_confirm_armed = true;
@@ -483,7 +510,7 @@ impl MenuState {
         let mut action = accessible_action.or_else(|| {
             clicks.iter().find_map(|&(screen, action)| {
                 (screen == self.screen
-                    && (action != Action::ConfirmLoad
+                    && (!matches!(action, Action::ConfirmLoad | Action::DiscardAndQuit)
                         || (self.pointer_confirm_armed && left_pressed && confirm_hit)))
                     .then_some(action)
             })
@@ -495,7 +522,7 @@ impl MenuState {
         }
         if self.screen == Screen::Map
             && (keyboard.just_pressed(KeyCode::Escape)
-                || keyboard.just_pressed(KeyCode::KeyM)
+                || shortcuts.map
                 || shortcuts.gp_back
                 || shortcuts.gp_map)
         {
@@ -523,7 +550,7 @@ impl MenuState {
                 action = Some(Action::Garden);
             } else if shortcuts.expose {
                 action = Some(Action::Expose);
-            } else if keyboard.just_pressed(KeyCode::KeyM) || shortcuts.gp_map {
+            } else if shortcuts.map || shortcuts.gp_map {
                 action = Some(Action::Map);
             } else if shortcuts.quick_load {
                 action = Some(Action::Load);
@@ -590,6 +617,9 @@ impl MenuState {
             }
         }
         match action {
+            Some(Action::DiscardAndQuit) => {
+                outcome.discard_and_quit = self.screen == Screen::QuitFailed;
+            }
             Some(Action::Open) => {
                 self.open(paused);
                 outcome.opening = true;
@@ -903,6 +933,7 @@ fn spawn_ui(world: &mut World) {
         (Screen::Garden, GARDEN.as_slice()),
         (Screen::Map, MAP.as_slice()),
         (Screen::ConfirmLoad, CONFIRM_LOAD.as_slice()),
+        (Screen::QuitFailed, QUIT_FAILED.as_slice()),
     ] {
         world
             .spawn((
@@ -932,6 +963,7 @@ fn spawn_ui(world: &mut World) {
                             Screen::Garden => "Map of your planted garden",
                             Screen::Map => "Island map",
                             Screen::ConfirmLoad => LOAD_WARNING,
+                            Screen::QuitFailed => QUIT_WARNING,
                             _ => unreachable!(),
                         },
                     ),
@@ -963,6 +995,16 @@ fn spawn_ui(world: &mut World) {
                     }
                     if screen == Screen::Photos {
                         field_camera::paper(panel, &glyphs.shutter);
+                    }
+                    if screen == Screen::QuitFailed {
+                        panel.spawn((
+                            paper::text(QUIT_WARNING, 16.),
+                            Node {
+                                width: Val::Percent(100.),
+                                ..default()
+                            },
+                            TextLayout::new_with_justify(Justify::Center),
+                        ));
                     }
                     if screen == Screen::ConfirmLoad {
                         panel.spawn((
@@ -1144,7 +1186,7 @@ fn handle_input_with_availability(world: &mut World, availability: LoadAvailabil
         .query::<(&MenuButton, Ref<Interaction>)>()
         .iter(world)
         .filter(|(_, interaction)| {
-            interaction.is_changed() && **interaction == Interaction::Pressed
+            left_pressed && interaction.is_changed() && **interaction == Interaction::Pressed
         })
         .map(|(button, _)| (button.screen, button.action))
         .collect::<Vec<_>>();
@@ -1170,6 +1212,10 @@ fn handle_input_with_availability(world: &mut World, availability: LoadAvailabil
         .iter(world)
         .next()
         .is_none_or(|window| window.focused);
+    if !focused {
+        keyboard.clear();
+        clicks.clear();
+    }
     world.resource_scope(|world, mut state: Mut<MenuState>| {
         let mut action = None;
         let mut focus_index = None;
@@ -1248,18 +1294,15 @@ fn handle_input_with_availability(world: &mut World, availability: LoadAvailabil
                 .is_some_and(|ux| ux.settings.paused)
         }
     };
-    let cursor = world
-        .query_filtered::<&Window, With<PrimaryWindow>>()
-        .iter(world)
-        .next()
-        .and_then(Window::physical_cursor_position);
+    let active_screen = world.resource::<MenuState>().screen;
+    let cursor = ui_cursor(world);
     let confirm_hit = cursor.is_some_and(|cursor| {
         world
             .query::<(&MenuButton, &ComputedNode, &bevy::ui::UiGlobalTransform)>()
             .iter(world)
             .any(|(button, node, transform)| {
-                button.screen == Screen::ConfirmLoad
-                    && button.action == Action::ConfirmLoad
+                button.screen == active_screen
+                    && matches!(button.action, Action::ConfirmLoad | Action::DiscardAndQuit)
                     && node.contains_point(*transform, cursor)
             })
     });
@@ -1276,7 +1319,16 @@ fn handle_input_with_availability(world: &mut World, availability: LoadAvailabil
                 ps,
                 &keyboard,
                 crate::player_settings::GameAction::OpenSpeech,
-            ) || keyboard.just_pressed(KeyCode::KeyY),
+            ) || super::settings_runtime::is_action_just_pressed(
+                ps,
+                &keyboard,
+                crate::player_settings::GameAction::OpenFamily,
+            ),
+            map: super::settings_runtime::is_action_just_pressed(
+                ps,
+                &keyboard,
+                crate::player_settings::GameAction::OpenMap,
+            ),
             garden: super::settings_runtime::is_action_just_pressed(
                 ps,
                 &keyboard,
@@ -1326,12 +1378,19 @@ fn handle_input_with_availability(world: &mut World, availability: LoadAvailabil
             bevy::input::gamepad::GamepadButton::Select,
         );
         for pad in world.query::<&Gamepad>().iter(world) {
+            if !focused {
+                continue;
+            }
             s.gp_open |= open_btn.is_some_and(|b| pad.just_pressed(b));
             s.gp_confirm |= confirm_btn.is_some_and(|b| pad.just_pressed(b));
             s.gp_back |= back_btn.is_some_and(|b| pad.just_pressed(b));
             s.gp_map |= map_btn.is_some_and(|b| pad.just_pressed(b));
-            s.gp_up |= pad.just_pressed(bevy::input::gamepad::GamepadButton::DPadUp);
-            s.gp_down |= pad.just_pressed(bevy::input::gamepad::GamepadButton::DPadDown);
+            let nav = |button| {
+                ![confirm_btn, back_btn, open_btn, map_btn].contains(&Some(button))
+                    && pad.just_pressed(button)
+            };
+            s.gp_up |= nav(bevy::input::gamepad::GamepadButton::DPadUp);
+            s.gp_down |= nav(bevy::input::gamepad::GamepadButton::DPadDown);
         }
         s
     };
@@ -1436,7 +1495,12 @@ fn handle_input_with_availability(world: &mut World, availability: LoadAvailabil
         opening,
         resume,
         load_error,
+        discard_and_quit,
     } = outcome;
+    if discard_and_quit {
+        world.write_message(AppExit::Success);
+        return;
+    }
     if let Some(error) = load_error {
         let mut ux = world.resource_mut::<Fvr05ProductionUxStateResource>();
         ux.last_error = Some(error.into());
@@ -1476,6 +1540,24 @@ fn handle_input_with_availability(world: &mut World, availability: LoadAvailabil
             wheel.clear();
         }
     }
+}
+
+// Bevy's UI transforms are relative to the viewport, including when the
+// display uses letterboxing. Match the coordinates used by ui_focus_system.
+fn ui_cursor(world: &mut World) -> Option<Vec2> {
+    let cursor = world
+        .query_filtered::<&Window, With<PrimaryWindow>>()
+        .iter(world)
+        .next()?
+        .physical_cursor_position()?;
+    let offset = world
+        .query_filtered::<&bevy::ui::ComputedUiTargetCamera, With<MenuRoot>>()
+        .iter(world)
+        .find_map(|target| target.get())
+        .and_then(|entity| world.get::<Camera>(entity))
+        .and_then(|camera| camera.viewport.as_ref())
+        .map_or(Vec2::ZERO, |vp| vp.physical_position.as_vec2());
+    Some(cursor - offset)
 }
 
 pub(super) fn save(
@@ -1562,17 +1644,19 @@ pub(super) fn begin_quit(
     }
     let Some(runtime) = runtime else {
         ux.last_error = Some("GPU runtime unavailable; quit save was not queued".into());
+        state.quit_failed("GPU runtime unavailable");
         return;
     };
     let tick = runtime.world().tick();
     let destination = PathBuf::from(&ux.settings.runtime_save_path);
-    save(ux, Some(runtime));
-    if ux.last_error.is_none() {
+    if save(ux, Some(runtime)) {
         state.quit = Some(QuitCheckpoint {
             destination,
             tick,
             started: std::time::Instant::now(),
         });
+    } else {
+        state.quit_failed(ux.last_error.as_deref().unwrap_or("Unable to queue save"));
     }
 }
 
@@ -1623,7 +1707,7 @@ fn poll_quit(world: &mut World) {
         }
         Ok(false) => {}
         Err(message) => {
-            world.resource_mut::<MenuState>().quit = None;
+            world.resource_mut::<MenuState>().quit_failed(&message);
             let mut ux = world.resource_mut::<Fvr05ProductionUxStateResource>();
             ux.last_error = Some(message);
             ux.last_action = "Quit save failed; window remains open".into();

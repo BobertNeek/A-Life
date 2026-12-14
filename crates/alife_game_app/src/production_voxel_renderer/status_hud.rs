@@ -1090,6 +1090,10 @@ pub(super) fn sync(world: &mut World) {
     let urgent_key = key_label(crate::player_settings::GameAction::UrgentCreature, "N");
     let pause_key = key_label(crate::player_settings::GameAction::PlayPause, "Space");
     let one_x_key = key_label(crate::player_settings::GameAction::Speed1x, "1");
+    let two_x_key = key_label(crate::player_settings::GameAction::Speed2x, "2");
+    let four_x_key = key_label(crate::player_settings::GameAction::Speed4x, "4");
+    let map_key = key_label(crate::player_settings::GameAction::OpenMap, "M");
+    let family_key = key_label(crate::player_settings::GameAction::OpenFamily, "Y");
     let garden_key = key_label(crate::player_settings::GameAction::GardenSurvey, "F6");
     let photos_key = key_label(crate::player_settings::GameAction::PhotoShutter, "F5");
     let follow_key = key_label(crate::player_settings::GameAction::FollowToggle, "F");
@@ -1169,6 +1173,14 @@ pub(super) fn sync(world: &mut World) {
             Control::Speed(crate::ProductionRunMode::OneX) => {
                 accessible.set_label(format!("Normal speed. {one_x_key}."))
             }
+            Control::Speed(crate::ProductionRunMode::TwoX) => {
+                accessible.set_label(format!("Double speed. {two_x_key}."))
+            }
+            Control::Speed(crate::ProductionRunMode::FourX) => {
+                accessible.set_label(format!("Quadruple speed. {four_x_key}."))
+            }
+            Control::Map => accessible.set_label(format!("Island map. {map_key}.")),
+            Control::Family => accessible.set_label(format!("Family tree. {family_key}.")),
             Control::Garden => accessible.set_label(format!("Garden survey. {garden_key}.")),
             Control::Photos => accessible.set_label(format!("Photo album. {photos_key}.")),
             Control::Follow => {

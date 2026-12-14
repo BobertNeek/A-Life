@@ -156,6 +156,11 @@ fn input_waiting(world: &World, camera_only: bool) -> bool {
     key_waiting
         || mouse_waiting
         || wheel_waiting
+        // Button edges are cleared by the next PreUpdate, even if this
+        // frame's Update was skipped while a simulation tick was in flight.
+        || world
+            .get_resource::<Messages<bevy::input::gamepad::GamepadButtonStateChangedEvent>>()
+            .is_some_and(|events| events.iter_current_update_messages().next().is_some())
         || world
             .get_resource::<Messages<WindowFocused>>()
             .is_some_and(|events| !events.is_empty())
@@ -400,6 +405,28 @@ mod tests {
     }
 
     #[test]
+    fn controller_edges_reach_update_once_even_during_camera_motion() {
+        use bevy::input::{
+            gamepad::{GamepadButton, GamepadButtonStateChangedEvent},
+            ButtonState,
+        };
+        let mut world = test_world();
+        world.init_resource::<Messages<GamepadButtonStateChangedEvent>>();
+        for state in [ButtonState::Pressed, ButtonState::Released] {
+            world.write_message(GamepadButtonStateChangedEvent::new(
+                Entity::PLACEHOLDER,
+                GamepadButton::South,
+                state,
+            ));
+            assert!(input_waiting(&world, true));
+            world
+                .resource_mut::<Messages<GamepadButtonStateChangedEvent>>()
+                .update();
+            assert!(!input_waiting(&world, true));
+        }
+    }
+
+    #[test]
     fn camera_only_inputs_do_not_stall_live_tick_worker() {
         for key in [
             KeyCode::ArrowUp,
@@ -429,12 +456,14 @@ mod tests {
         assert!(input_waiting(&world, false));
 
         let mut world = test_world();
-        world.resource_mut::<Messages<MouseWheel>>().write(MouseWheel {
-            unit: MouseScrollUnit::Line,
-            x: 0.0,
-            y: 1.0,
-            window: Entity::PLACEHOLDER,
-        });
+        world
+            .resource_mut::<Messages<MouseWheel>>()
+            .write(MouseWheel {
+                unit: MouseScrollUnit::Line,
+                x: 0.0,
+                y: 1.0,
+                window: Entity::PLACEHOLDER,
+            });
         assert!(!input_waiting(&world, true));
         assert!(input_waiting(&world, false));
     }

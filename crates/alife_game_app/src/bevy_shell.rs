@@ -657,8 +657,12 @@ fn mark_production_gpu_authority_unavailable(
     authority: &mut ProductionGpuBrainAuthorityResource,
     reason: impl Into<String>,
 ) {
+    let reason = reason.into();
+    if authority.telemetry.authoritative {
+        eprintln!("Live simulation stopped: {reason}");
+    }
     authority.telemetry.authoritative = false;
-    authority.telemetry.unavailable_reason = Some(reason.into());
+    authority.telemetry.unavailable_reason = Some(reason);
 }
 
 #[cfg(feature = "gpu-runtime")]
@@ -868,10 +872,25 @@ fn tick_production_gpu_brain(
     if consume_step {
         schedule.step_pending = false;
     }
-    let (ticks_to_run, paced_deferred_ticks) = if consume_step || rate.is_none() {
+    let (ticks_to_run, paced_deferred_ticks) = if consume_step {
         (planned_ticks, 0)
+    } else if rate.is_none() {
+        // Max has no wall-time debt. Keep the worker busy without blocking
+        // a desktop frame on a batch of synchronous ticks.
+        (
+            if desktop.is_some() {
+                planned_ticks.min(1)
+            } else {
+                planned_ticks
+            },
+            0,
+        )
     } else {
-        let max_ticks_this_frame = rate.unwrap_or(1);
+        let max_ticks_this_frame = if desktop.is_some() {
+            1
+        } else {
+            rate.unwrap_or(1)
+        };
         match schedule
             .scheduler
             .pace_planned_ticks(planned_ticks, max_ticks_this_frame)
@@ -891,15 +910,15 @@ fn tick_production_gpu_brain(
         .deferred_catch_up_ticks
         .saturating_add(u64::from(paced_deferred_ticks));
 
-    // A normal 1x attempt reserves exactly one tick. Step, accelerated
-    // playback and headless execution stay on the existing scheduler path.
-    if ticks_to_run == 1 && rate == Some(1) && !consume_step {
+    // The desktop worker owns one authoritative tick at a time. The scheduler
+    // retains deferred paced ticks. Debug steps and offline runs stay synchronous.
+    if ticks_to_run == 1 && !consume_step {
         if let Some(worker) = desktop {
             schedule.scheduler_attempts = schedule.scheduler_attempts.saturating_add(1);
             worker.queued = Some(live_tick_worker::PendingWork::Tick(
                 live_tick_worker::TickAttempt {
                     step: false,
-                    paced: true,
+                    paced: rate.is_some(),
                     unspent: 1,
                 },
             ));

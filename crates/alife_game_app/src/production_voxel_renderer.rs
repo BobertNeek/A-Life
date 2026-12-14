@@ -38,10 +38,7 @@ use bevy::{
         TextFont, Time, Torus, Transform, Update, Val, Vec2, Vec3, Visibility, Window, With,
         Without, World,
     },
-    render::{
-        render_resource::PrimitiveTopology,
-        view::screenshot::{save_to_disk, Screenshot},
-    },
+    render::{render_resource::PrimitiveTopology, view::screenshot::Screenshot},
     window::{PrimaryWindow, WindowFocused},
 };
 
@@ -4917,9 +4914,6 @@ fn spawn_fvr05_production_ux_ui(app: &mut App) {
     ));
 }
 
-const V0_PLAYER_CONTROL_HINTS: &str =
-    "Click Select | Hold Carry | Tab Next | N Urgent | Wheel Zoom | Edges Pan | E Food | C Pet | J Play | K Praise | V Scold | B Slap | Enter Speak | Space Pause | F1 Help";
-
 fn spawn_v0_player_experience_ui(app: &mut App) {
     status_hud::spawn(app.world_mut());
     status_hud::spawn_portrait(app.world_mut());
@@ -4927,55 +4921,84 @@ fn spawn_v0_player_experience_ui(app: &mut App) {
     app.world_mut().spawn((
         Name::new("A-Life explicit keyboard help"),
         Visibility::Hidden,
-        Text::new(V0_PLAYER_CONTROL_HINTS),
+        Text::default(),
         TextFont {
-            font_size: 13.0,
+            font_size: 16.0,
             ..default()
         },
         TextColor(Color::srgb(0.89, 0.88, 0.74)),
         Node {
             position_type: PositionType::Absolute,
-            left: Val::Px(18.0),
-            max_width: Val::Percent(95.0),
-            bottom: Val::Px(92.0),
+            left: Val::Percent(3.0),
+            max_width: Val::Percent(94.0),
+            top: Val::Percent(16.0),
             padding: bevy::ui::UiRect::axes(Val::Px(16.0), Val::Px(10.0)),
             ..default()
         },
         BackgroundColor(Color::srgba(0.050, 0.066, 0.044, 0.88)),
+        bevy::ui::GlobalZIndex(80),
         V0PlayerControlStrip,
     ));
 }
 
 fn sync_v0_player_control_strip(
     ux: Res<Fvr05ProductionUxStateResource>,
+    settings: Option<Res<settings_runtime::PlayerSettingsState>>,
+    menu_state: Option<Res<menu::MenuState>>,
     #[cfg(feature = "gpu-runtime")] authority: Option<Res<ProductionGpuBrainAuthorityResource>>,
-    mut strips: bevy::prelude::Query<
-        (&mut Text, &mut Visibility, &mut Node),
-        With<V0PlayerControlStrip>,
-    >,
+    mut strips: bevy::prelude::Query<(&mut Text, &mut Visibility), With<V0PlayerControlStrip>>,
 ) {
     #[cfg(feature = "gpu-runtime")]
     let authority_changed = authority.as_ref().is_some_and(|state| state.is_changed());
     #[cfg(not(feature = "gpu-runtime"))]
     let authority_changed = false;
-    if !ux.is_changed() && !authority_changed {
+    let blocked = menu_state.as_deref().is_some_and(menu::is_captured);
+    if !ux.is_changed()
+        && !authority_changed
+        && !settings.as_ref().is_some_and(|s| s.is_changed())
+        && !menu_state.as_ref().is_some_and(|s| s.is_changed())
+    {
         return;
     }
-    if !ux.debug_mode {
-        for (_, mut visibility, _) in &mut strips {
+    if blocked || (!ux.debug_mode && !ux.show_help) {
+        for (_, mut visibility) in &mut strips {
             if *visibility != Visibility::Hidden {
                 *visibility = Visibility::Hidden;
             }
         }
         return;
     }
+
+    use crate::player_settings::GameAction::*;
+    let key = |action: crate::player_settings::GameAction| {
+        settings.as_ref().map_or_else(
+            || {
+                action
+                    .default_slot()
+                    .primary
+                    .map_or("Unbound", crate::player_settings::BindableKey::label)
+            },
+            |s| s.first_key_label(action),
+        )
+    };
     let mut text = if ux.show_help {
-        "F1 Close help | Space Pause | 1 1x | 2 Max | 3 Headless max (closes window) | S Save | L Load\nClick Select | E Food on ground | G Move food | C Pet | J Offer play | K Praise reward | V Scold | B Slap\nEnter Speak | Y Lineage | Arrows/Edges Pan | Home Find creature | F Follow | Tab/Shift+Tab or PgUp/PgDn Next creature | N Urgent | R Reset view\nF6 Speech text | F7 Narration | F8 Translation | F3 Debug".to_string()
+        format!("{} Close help   •   Esc Menu   •   {} Pause   •   {} 1x   {} 2x   {} 4x   {} Max   •   {} Save   {} Load\nClick Select   •   Hold Carry   •   Middle drag Pan   •   Wheel Zoom   •   {} Isometric   {} Orbit   {} Reset\n{} Previous   {} Next   {} Urgent   {} Find   {} Follow   •   {} Family   {} Map   {} Garden   {} Photo   F12 Screenshot\n{} Feed   {} Move food   {} Pet   {} Play   {} Praise   {} Scold   {} Slap   {} Plant   {} Inspect\n{} Talk   {} Narration   {} Translation   F2 Rename",
+            key(ToggleHelp), key(PlayPause), key(Speed1x), key(Speed2x), key(Speed4x), key(SpeedMax), key(QuickSave), key(QuickLoad),
+            key(CameraIsometric), key(CameraOrbit), key(CameraReset), key(PrevCreature), key(NextCreature), key(UrgentCreature),
+            key(FindCreature), key(FollowToggle), key(OpenFamily), key(OpenMap), key(GardenSurvey), key(PhotoShutter),
+            key(PlaceFood), key(MoveFood), key(Pet), key(OfferToy), key(Praise), key(Scold), key(Slap), key(GardenTool), key(Fieldglass),
+            key(OpenSpeech), key(SpeechNarration), key(SpeechTranslation))
     } else {
-        V0_PLAYER_CONTROL_HINTS.to_string()
+        format!(
+            "{} Help   •   {} Pause   •   {} Save   •   {} Load",
+            key(ToggleHelp),
+            key(PlayPause),
+            key(QuickSave),
+            key(QuickLoad)
+        )
     };
     if ux.debug_mode {
-        text.push_str(" | F3 Exit debug");
+        text.push_str(" | F3 Exit debug | 3 Headless max (closes window)");
     }
     #[cfg(feature = "gpu-runtime")]
     let simulation_failed = authority.as_ref().is_some_and(|state| {
@@ -4990,19 +5013,15 @@ fn sync_v0_player_control_strip(
         let message = match error {
             "select a visible terrain tile first"
             | "invalid production voxel frontend launch: select a visible terrain tile first" => {
-                "Click a ground tile, then press E to place food."
+                "Select a ground tile before placing food."
             }
             "select a living creature first"
             | "invalid production voxel frontend launch: select a living creature first" => {
-                "Click a creature, or press PgUp/PgDn, before giving care."
+                "Select a living creature before giving care."
             }
             "GPU runtime unavailable" => "Care tools are unavailable. F3 has details.",
-            "select loose food to move" => {
-                "Click loose food, then press G to choose it for moving."
-            }
-            "select ground for food move" => {
-                "Click a ground tile, then press G to move the chosen food."
-            }
+            "select loose food to move" => "Select loose food first.",
+            "select ground for food move" => "Select a ground tile for the chosen food.",
             "food move source unavailable" => {
                 "That food is no longer loose. Choose another food to move."
             }
@@ -5021,7 +5040,7 @@ fn sync_v0_player_control_strip(
             _ if ux.last_action == "Save failed"
                 || ux.last_action.starts_with("GPU checkpoint save failed") =>
             {
-                "The world wasn't saved. Press S to retry; F3 has details."
+                "The world wasn't saved. Use Save to retry."
             }
             _ => "The last action couldn't finish. F3 has details.",
         };
@@ -5055,7 +5074,7 @@ fn sync_v0_player_control_strip(
             .into_iter()
             .any(|action| ux.last_action == action.queued_status())
         {
-            text.push_str(" Resume with Space to deliver the stimulus.");
+            text.push_str(" Resume play to deliver the stimulus.");
         }
         #[cfg(feature = "gpu-runtime")]
         match ux.last_manual_checkpoint_status.as_ref() {
@@ -5065,16 +5084,20 @@ fn sync_v0_player_control_strip(
         }
     }
     if ux.pending_food_move.is_some() && !ux.debug_mode {
-        text.push_str("\nFood chosen to move: click ground, then G. Esc cancels.");
+        text.push_str(&format!(
+            "\nClick ground, then press {} to move food. Esc cancels.",
+            key(MoveFood)
+        ));
     }
-    for (mut strip, mut visibility, mut node) in &mut strips {
-        node.bottom = Val::Px(if ux.last_error.is_some() { 108.0 } else { 92.0 });
-        strip.0 = text.clone();
-        *visibility = if ux.show_help || ux.debug_mode {
+    for (mut strip, mut visibility) in &mut strips {
+        if strip.0 != text {
+            strip.0.clone_from(&text);
+        }
+        visibility.set_if_neq(if ux.show_help || ux.debug_mode {
             Visibility::Inherited
         } else {
             Visibility::Hidden
-        };
+        });
     }
 }
 
@@ -5218,11 +5241,17 @@ fn handle_fvr03_mouse_selection(
         };
         #[cfg(not(feature = "gpu-runtime"))]
         let chime = || None;
+        let viewport = camera
+            .logical_viewport_rect()
+            .unwrap_or_else(|| bevy::math::Rect::from_corners(Vec2::ZERO, window.size()));
         let cursor = match &review {
-            Some(pointer) => pointer.0 * window.size(),
+            Some(pointer) => viewport.min + pointer.0 * viewport.size(),
             None if window.focused => window.cursor_position()?,
             None => return None,
         };
+        if !viewport.contains(cursor) {
+            return None;
+        }
         sample_fvr03_world_pointer(
             cursor,
             camera,

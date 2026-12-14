@@ -821,12 +821,15 @@ fn sync_detected_monitors(
                 )
             })
             .collect();
-        if let Some(notice) = settings.applied.validate_against_monitors(&summary) {
+        let previous = settings.applied.display.clone();
+        let notice = settings.applied.validate_against_monitors(&summary);
+        settings.draft.hardware = settings.applied.hardware.clone();
+        if settings.applied.display != previous {
             settings.draft.display = settings.applied.display.clone();
             settings.dirty_display_apply = true;
-            if settings.recovery_notice.is_none() {
-                settings.recovery_notice = Some(notice);
-            }
+        }
+        if settings.recovery_notice.is_none() {
+            settings.recovery_notice = notice;
         }
     }
 }
@@ -967,7 +970,7 @@ fn apply_display_settings(
         .unwrap_or(UVec2::new(1280, 720));
     let desired_viewport = compute_aspect_viewport(win_phys, display.aspect_ratio);
 
-    let live = settings.live_preview().clone();
+    let live = settings.live_preview();
     let norm_brightness = (f32::from(live.display.brightness_percent.min(100)) - 50.0) / 50.0;
     let exposure = (norm_brightness * 0.75).clamp(-0.75, 0.75);
     let mid_gamma = (1.0 - norm_brightness * 0.22).clamp(0.75, 1.35);
@@ -1107,6 +1110,42 @@ fn pace_frame_rate(
         }
     }
     *last_frame = Some(Instant::now());
+}
+
+// Assets::iter_mut emits Modified even for images skipped in the loop.
+// Re-uploading a live render target discards the content its camera wrote.
+fn sampler_updates(
+    images: &Assets<Image>,
+    clamp: u16,
+) -> Vec<(AssetId<Image>, ImageSamplerDescriptor)> {
+    images
+        .iter()
+        .filter_map(|(id, image)| {
+            if image.texture_descriptor.dimension != TextureDimension::D2
+                || image.width() <= 1
+                || image.height() <= 1
+                || image
+                    .texture_descriptor
+                    .usage
+                    .contains(TextureUsages::RENDER_ATTACHMENT)
+            {
+                return None;
+            }
+            let mut sampler = match &image.sampler {
+                ImageSampler::Default => ImageSamplerDescriptor::linear(),
+                ImageSampler::Descriptor(d) => d.clone(),
+            };
+            if sampler.anisotropy_clamp == clamp
+                || sampler.mag_filter != ImageFilterMode::Linear
+                || sampler.min_filter != ImageFilterMode::Linear
+                || sampler.mipmap_filter != ImageFilterMode::Linear
+            {
+                return None;
+            }
+            sampler.anisotropy_clamp = clamp;
+            Some((id, sampler))
+        })
+        .collect()
 }
 
 #[allow(
@@ -1274,29 +1313,9 @@ fn apply_graphics_settings(
         AnisotropicLevel::X16 => 16,
     };
     if let Some(ref mut imgs) = images {
-        for (_id, image) in imgs.iter_mut() {
-            if image.texture_descriptor.dimension != TextureDimension::D2
-                || image.width() <= 1
-                || image.height() <= 1
-                || image
-                    .texture_descriptor
-                    .usage
-                    .contains(TextureUsages::RENDER_ATTACHMENT)
-            {
-                continue;
-            }
-            let current_desc = match &image.sampler {
-                ImageSampler::Default => ImageSamplerDescriptor::linear(),
-                ImageSampler::Descriptor(d) => d.clone(),
-            };
-            if current_desc.mag_filter == ImageFilterMode::Linear
-                && current_desc.min_filter == ImageFilterMode::Linear
-                && current_desc.mipmap_filter == ImageFilterMode::Linear
-                && current_desc.anisotropy_clamp != target_clamp
-            {
-                let mut next = current_desc;
-                next.anisotropy_clamp = target_clamp;
-                image.sampler = ImageSampler::Descriptor(next);
+        for (id, sampler) in sampler_updates(imgs, target_clamp) {
+            if let Some(image) = imgs.get_mut(id) {
+                image.sampler = ImageSampler::Descriptor(sampler);
             }
         }
     }
@@ -1394,6 +1413,7 @@ fn sync_gamepad_settings_and_input(
     keyboard: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
     menu: Option<Res<menu::MenuState>>,
+    windows: Query<&Window, With<PrimaryWindow>>,
     #[cfg(feature = "gpu-runtime")] conversation: Option<Res<ProductionConversationLineageUiState>>,
     mut gamepads: Query<(Entity, &Gamepad, &mut GamepadSettings)>,
     mut rumble_writer: MessageWriter<GamepadRumbleRequest>,
@@ -1421,7 +1441,9 @@ fn sync_gamepad_settings_and_input(
         .is_some_and(|c| c.captures_menu_input());
     #[cfg(not(feature = "gpu-runtime"))]
     let conv_blocked = false;
-    let ui_blocked = menu.as_deref().is_some_and(menu::captures_input_state) || conv_blocked;
+    let ui_blocked = menu.as_deref().is_some_and(menu::captures_input_state)
+        || conv_blocked
+        || windows.iter().any(|window| !window.focused);
 
     let mut triggered_rumble = false;
     let trigger_test = std::mem::take(&mut settings.test_rumble_requested);
@@ -2035,6 +2057,29 @@ fn sync_interface_and_accessibility_overlays(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn filtering_only_updates_changed_linear_textures_and_leaves_live_views_alone() {
+        use bevy::render::render_resource::TextureFormat;
+        let mut images = Assets::<Image>::default();
+        let mut texture = Image::new_target_texture(8, 8, TextureFormat::Rgba8UnormSrgb, None);
+        texture.sampler = ImageSampler::linear();
+        let _portrait = images.add(texture.clone());
+        texture
+            .texture_descriptor
+            .usage
+            .remove(TextureUsages::RENDER_ATTACHMENT);
+        let material = images.add(texture.clone());
+        texture.sampler = ImageSampler::nearest();
+        let _mask = images.add(texture);
+        let updates = sampler_updates(&images, 8);
+        assert_eq!(updates.len(), 1);
+        for (id, sampler) in updates {
+            assert_eq!(id, material.id());
+            images.get_mut(id).unwrap().sampler = ImageSampler::Descriptor(sampler);
+        }
+        assert!(sampler_updates(&images, 8).is_empty());
+    }
     use std::fs;
 
     fn test_state(dir: &std::path::Path) -> PlayerSettingsState {

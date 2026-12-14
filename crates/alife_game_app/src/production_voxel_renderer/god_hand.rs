@@ -1123,12 +1123,12 @@ pub(super) fn animate(
     terrain: Option<Res<creature_grounding::SelectedTerrain>>,
     surface: Res<creature_grounding::RenderedTerrainSurface>,
     selection: Res<Fvr03ProductionVoxelSelectionResource>,
-    cameras: Query<(&Transform, &Projection), HandCameraFilter>,
+    cameras: Query<(&Transform, &Projection, Option<&Camera>), HandCameraFilter>,
     mut hands: Query<(&mut Transform, &mut Visibility), HandTransformFilter>,
     mut windows: Query<(&Window, &mut CursorOptions), With<PrimaryWindow>>,
     mut players: Query<(&mut AnimationPlayer, &mut HandPlayer)>,
 ) {
-    let Some((camera, projection)) = cameras.iter().next() else {
+    let Some((camera, projection, view)) = cameras.iter().next() else {
         return;
     };
     let visible = !(super::renderer_benchmark::enabled()
@@ -1164,11 +1164,15 @@ pub(super) fn animate(
         if let (Projection::Perspective(lens), Ok((window, _)), Some(point)) =
             (projection, windows.single(), contact)
         {
-            let size = window.size();
-            let uv = review
-                .as_ref()
-                .map(|p| p.0)
-                .or_else(|| window.cursor_position().map(|pos| pos / size));
+            let viewport = view
+                .and_then(Camera::logical_viewport_rect)
+                .unwrap_or_else(|| Rect::from_corners(Vec2::ZERO, window.size()));
+            let size = viewport.size();
+            let uv = review.as_ref().map(|p| p.0).or_else(|| {
+                window
+                    .cursor_position()
+                    .map(|pos| (pos - viewport.min) / size)
+            });
             if let Some(uv) = uv.filter(|uv| size.min_element() > 0. && uv.is_finite()) {
                 let ray = hover_ray(camera, lens.fov, size, uv);
                 if state == 1 {

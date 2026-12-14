@@ -145,7 +145,10 @@ fn input(world: &mut World) {
         } else {
             Control::Close
         })
-    } else if !naming && (keys.just_pressed(KeyCode::KeyY) || family) {
+    } else if !naming && (family || crate::production_voxel_renderer::settings_runtime::is_action_just_pressed(
+        world.get_resource::<crate::production_voxel_renderer::settings_runtime::PlayerSettingsState>(),
+        keys, crate::player_settings::GameAction::OpenFamily,
+    )) {
         Some(Control::Open)
     } else if !naming && keys.just_pressed(KeyCode::Backspace) {
         Some(Control::Back)
