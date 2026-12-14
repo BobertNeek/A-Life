@@ -570,6 +570,9 @@ pub(crate) fn safe_ui_scale_for_viewport(logical_size: Vec2, requested_percent: 
     (f32::from(requested_percent.clamp(75, 150)) / 100.0).clamp(0.75, 1.50)
 }
 
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct FramePacing;
+
 pub(crate) fn install(app: &mut App, summary: &ProductionVoxelLaunchSummary) {
     app.insert_resource(PlayerSettingsState::from_summary(summary))
         .init_resource::<GraphicsQualityRuntime>()
@@ -602,7 +605,7 @@ pub(crate) fn install(app: &mut App, summary: &ProductionVoxelLaunchSummary) {
                 .chain()
                 .in_set(ProductionVoxelPresentationSet::RootReaders),
         )
-        .add_systems(Last, pace_frame_rate);
+        .add_systems(Last, pace_frame_rate.in_set(FramePacing));
 }
 
 #[derive(Component)]
@@ -772,8 +775,22 @@ fn disambiguate_monitor_names(monitors: &mut [DetectedMonitorInfo]) {
 
 fn sync_detected_monitors(
     mut settings: ResMut<PlayerSettingsState>,
-    monitors: Query<(Entity, &Monitor, Option<&PrimaryMonitor>)>,
+    monitors: Query<(Entity, Ref<Monitor>, Has<PrimaryMonitor>)>,
 ) {
+    // Avoid cloning and sorting the driver's full video mode list every frame.
+    // Primary status is a separate component, and a hot swap can keep the count.
+    if (settings.detected_monitors_validated || settings.monitors.is_empty())
+        && monitors.iter().len() == settings.monitors.len()
+        && settings.monitors.iter().all(|cached| {
+            monitors
+                .get(cached.entity)
+                .is_ok_and(|(_, monitor, primary)| {
+                    !monitor.is_changed() && primary == cached.is_primary
+                })
+        })
+    {
+        return;
+    }
     let mut detected: Vec<DetectedMonitorInfo> = monitors
         .iter()
         .enumerate()
@@ -802,7 +819,7 @@ fn sync_detected_monitors(
             DetectedMonitorInfo {
                 entity,
                 name,
-                is_primary: primary.is_some(),
+                is_primary: primary,
                 physical_position: monitor.physical_position,
                 physical_size: monitor.physical_size(),
                 native_refresh_hz,
@@ -2252,6 +2269,17 @@ mod tests {
         app.world_mut().entity_mut(id).remove::<PrimaryMonitor>();
         app.update();
         assert!(!cached(&app).is_primary);
+        let replacement = app.world_mut().entity_mut(id).take::<Monitor>().unwrap();
+        let new_id = app.world_mut().spawn(replacement).id();
+        app.update();
+        assert_eq!(cached(&app).entity, new_id);
+        app.world_mut().despawn(new_id);
+        app.update();
+        assert!(app
+            .world()
+            .resource::<PlayerSettingsState>()
+            .monitors
+            .is_empty());
     }
 
     #[test]

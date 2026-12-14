@@ -2,6 +2,7 @@
 //! so normal frame pacing measurements never pay for the query readback.
 use super::*;
 use bevy::{
+    app::{First, Last},
     core_pipeline::core_3d::{AlphaMask3d, Opaque3d, Transparent3d},
     diagnostic::DiagnosticsStore,
     render::{
@@ -58,6 +59,9 @@ pub(super) fn install(app: &mut App) {
     if profile_passes && !app.is_plugin_added::<RenderDiagnosticsPlugin>() {
         app.add_plugins(RenderDiagnosticsPlugin);
     }
+    app.init_resource::<UpdateTiming>()
+        .add_systems(First, start_update)
+        .add_systems(Last, finish_update.before(settings_runtime::FramePacing));
     if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
         render_app
             .insert_resource(Recording {
@@ -75,6 +79,9 @@ pub(super) fn install(app: &mut App) {
                 residents: 0,
                 authority_error: None,
                 previous: None,
+                extracted_at: Instant::now(),
+                update_ms: 0.,
+                route: "world",
                 #[cfg(feature = "gpu-runtime")]
                 profile: Default::default(),
                 #[cfg(feature = "gpu-runtime")]
@@ -85,6 +92,24 @@ pub(super) fn install(app: &mut App) {
             })
             .add_systems(ExtractSchedule, extract_tick)
             .add_systems(Render, sample.in_set(RenderSystems::Cleanup));
+    }
+}
+
+// Measure the main app before its optional frame limiter. Bevy can overlap
+// this work with rendering, so the two intervals must not be added together.
+#[derive(Resource, Default)]
+struct UpdateTiming {
+    start: Option<Instant>,
+    ms: f64,
+}
+
+fn start_update(mut timing: ResMut<UpdateTiming>) {
+    timing.start = Some(Instant::now());
+}
+
+fn finish_update(mut timing: ResMut<UpdateTiming>) {
+    if let Some(start) = timing.start.take() {
+        timing.ms = start.elapsed().as_secs_f64() * 1000.;
     }
 }
 
@@ -100,6 +125,9 @@ struct Recording {
     residents: usize,
     authority_error: Option<String>,
     previous: Option<Instant>,
+    extracted_at: Instant,
+    update_ms: f64,
+    route: &'static str,
     #[cfg(feature = "gpu-runtime")]
     profile: crate::bevy_shell::ProductionTickProfile,
     #[cfg(feature = "gpu-runtime")]
@@ -145,6 +173,10 @@ struct FollowSample {
 #[derive(serde::Serialize)]
 struct Frame {
     ms: f64,
+    route: &'static str,
+    update_ms: f64,
+    // Wall time from extract_tick to render cleanup, including driver waits.
+    extract_to_cleanup_ms: f64,
     // Track which published pose the renderer received, so stalls on a
     // simulation commit can be distinguished from ordinary display frames.
     world_tick: u64,
@@ -158,6 +190,8 @@ struct Frame {
 }
 
 fn extract_tick(
+    timing: Extract<Res<UpdateTiming>>,
+    menu: Extract<Option<Res<menu::MenuState>>>,
     settings: Extract<Option<Res<settings_runtime::PlayerSettingsState>>>,
     diagnostics: Extract<Option<Res<DiagnosticsStore>>>,
     frame: Extract<Option<Res<LiveBrainPresentationFrameResource>>>,
@@ -175,6 +209,13 @@ fn extract_tick(
     if recording.finished {
         return;
     }
+    recording.extracted_at = Instant::now();
+    recording.update_ms = timing.ms;
+    recording.route = match menu.as_deref() {
+        Some(state) if menu::settings_open(state) => "settings",
+        Some(state) if menu::is_open(state) => "menu",
+        _ => "world",
+    };
     recording.bypass_limits = settings.as_ref().is_some_and(|s| s.record_performance);
     recording.follow = terrain.as_ref().and_then(|assets| {
         let target = assets.follow_focus?;
@@ -271,6 +312,12 @@ fn sample(
         instances += phase.items.len();
     }
     let world_tick = recording.tick;
+    let route = recording.route;
+    let update_ms = recording.update_ms;
+    let extract_to_cleanup_ms = now
+        .saturating_duration_since(recording.extracted_at)
+        .as_secs_f64()
+        * 1000.;
     let follow = recording.follow;
     #[cfg(feature = "gpu-runtime")]
     let input_wait_ms = {
@@ -280,6 +327,9 @@ fn sample(
         delta as f64 / 1_000_000.
     };
     recording.frames.push(Frame {
+        route,
+        update_ms,
+        extract_to_cleanup_ms,
         #[cfg(feature = "gpu-runtime")]
         input_wait_ms,
         ms: (now - previous).as_secs_f64() * 1000.,

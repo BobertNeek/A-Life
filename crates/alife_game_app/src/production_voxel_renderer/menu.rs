@@ -747,6 +747,10 @@ pub(crate) fn is_open(state: &MenuState) -> bool {
     state.screen != Screen::Closed || state.busy()
 }
 
+pub(super) fn settings_open(state: &MenuState) -> bool {
+    state.screen == Screen::Settings
+}
+
 pub(crate) fn captures_input(state: Option<Res<MenuState>>) -> bool {
     state.is_some_and(|state| captures_input_state(&state))
 }
@@ -2021,6 +2025,25 @@ fn menu_layout(world: &World, size: Vec2) -> MenuLayout {
     }
 }
 
+fn sync_menu_focus(world: &mut World) {
+    if let Some((screen, selected)) = world
+        .get_resource::<MenuState>()
+        .map(|s| (s.screen, s.selected))
+    {
+        if screen != Screen::Closed && screen != Screen::Settings {
+            let focus_entity = world
+                .query::<(Entity, &MenuButton)>()
+                .iter(world)
+                .find_map(|(e, b)| (b.screen == screen && b.index == selected).then_some(e));
+            world.init_resource::<bevy::input_focus::InputFocus>();
+            let mut input_focus = world.resource_mut::<bevy::input_focus::InputFocus>();
+            if input_focus.0 != focus_entity {
+                input_focus.0 = focus_entity;
+            }
+        }
+    }
+}
+
 fn apply_layout(world: &mut World, size: Vec2) {
     let bottom = 0.;
     let MenuLayout {
@@ -2089,28 +2112,13 @@ fn apply_layout(world: &mut World, size: Vec2) {
             }
         }
     }
-    if let Some((screen, selected)) = world
-        .get_resource::<MenuState>()
-        .map(|s| (s.screen, s.selected))
-    {
-        if screen != Screen::Closed && screen != Screen::Settings {
-            let focus_entity = world
-                .query::<(Entity, &MenuButton)>()
-                .iter(world)
-                .find_map(|(e, b)| (b.screen == screen && b.index == selected).then_some(e));
-            world.init_resource::<bevy::input_focus::InputFocus>();
-            let mut input_focus = world.resource_mut::<bevy::input_focus::InputFocus>();
-            if input_focus.0 != focus_entity {
-                input_focus.0 = focus_entity;
-            }
-        }
-    }
-    let mut nodes = world.query::<(
+    sync_menu_focus(world);
+    let mut nodes = world.query_filtered::<(
         &mut Node,
         Option<&MenuRoot>,
         Option<&MenuPanel>,
         Option<&MenuButton>,
-    )>();
+    ), Or<(With<MenuRoot>, With<MenuPanel>, With<MenuButton>)>>();
     for (mut node, root, panel, button) in nodes.iter_mut(world) {
         if root.is_some_and(|root| root.0 != Screen::Closed) {
             if node.padding.bottom != Val::Px(bottom) {
@@ -2253,7 +2261,7 @@ fn apply_layout(world: &mut World, size: Vec2) {
     settings_ui::sync_and_adapt(world, size);
 }
 
-fn adapt_layout(world: &mut World, mut closed: Local<Option<MenuLayout>>) {
+fn adapt_layout(world: &mut World, mut cached: Local<Option<(Screen, MenuLayout)>>) {
     let size = world
         .query_filtered::<&Window, With<PrimaryWindow>>()
         .iter(world)
@@ -2261,18 +2269,31 @@ fn adapt_layout(world: &mut World, mut closed: Local<Option<MenuLayout>>) {
         .map_or(Vec2::new(1280.0, 720.0), |window| {
             Vec2::new(window.width(), window.height())
         });
-    // The closed menu has no dynamic pages. Lay out once on
-    // dismissal so Settings leaves the accessibility tree, then leave the
-    // hidden pages alone until the viewport or layout preferences change.
-    // Open pages have dynamic controls, modal focus and live previews.
-    if world.resource::<MenuState>().screen == Screen::Closed {
-        let key = menu_layout(world, size);
-        if closed.as_ref() == Some(&key) {
+    // These screens keep their entities. Focus and the Settings inspector
+    // still update independently of panel sizing and font layout.
+    let screen = world.resource::<MenuState>().screen;
+    if matches!(
+        screen,
+        Screen::Closed
+            | Screen::Main
+            | Screen::Speed
+            | Screen::Settings
+            | Screen::ConfirmLoad
+            | Screen::QuitFailed
+    ) {
+        let key = (screen, menu_layout(world, size));
+        if cached.as_ref() == Some(&key) {
+            if screen == Screen::Settings {
+                settings_ui::sync_and_adapt(world, size);
+            } else if screen != Screen::Closed {
+                sync_menu_focus(world);
+            }
             return;
         }
-        *closed = Some(key);
+        *cached = Some(key);
     } else {
-        *closed = None;
+        // World cards, maps, albums and garden pages can replace controls.
+        *cached = None;
     }
     apply_layout(world, size);
 }

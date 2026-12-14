@@ -2675,6 +2675,24 @@ pub(crate) fn adjust_setting(
 
 // ---------- Input Handling (Runs BEFORE menu's wheel.clear!) ----------
 
+fn pressed_control<T: Component>(world: &mut World, left_pressed: bool) -> Option<&T> {
+    if !left_pressed {
+        return None;
+    }
+    world
+        .query::<(&T, Ref<Interaction>)>()
+        .iter(world)
+        .find_map(|(control, interaction)| {
+            (interaction.is_changed() && *interaction == Interaction::Pressed).then_some(control)
+        })
+}
+
+// AccessKit targets are Bevy entity bits. Resolve the requested entity only,
+// including its generation, so a retired button cannot activate its replacement.
+fn requested_control<T: Component>(world: &World, target: u64) -> Option<&T> {
+    world.get::<T>(Entity::try_from_bits(target)?)
+}
+
 pub(super) fn handle_input(world: &mut World) {
     let is_settings_screen = world
         .get_resource::<MenuState>()
@@ -2809,97 +2827,21 @@ pub(super) fn handle_input(world: &mut World) {
         total
     });
 
-    // Inspect clicked UI components on this frame
-    let tab_click = world
-        .query::<(&SettingsTabBtn, Ref<Interaction>)>()
-        .iter(world)
-        .find_map(|(t, int)| {
-            (left_pressed && int.is_changed() && *int == Interaction::Pressed).then_some(t.0)
-        });
-    let footer_click = world
-        .query::<(&SettingsFooterBtn, Ref<Interaction>)>()
-        .iter(world)
-        .find_map(|(f, int)| {
-            (left_pressed && int.is_changed() && *int == Interaction::Pressed).then_some((f.0, f.1))
-        });
-    let modal_click = world
-        .query::<(&SettingsModalBtn, Ref<Interaction>)>()
-        .iter(world)
-        .find_map(|(b, int)| {
-            (left_pressed && int.is_changed() && *int == Interaction::Pressed).then_some(b.0)
-        });
-    let step_click = world
-        .query::<(&SettingsRowStepBtn, Ref<Interaction>)>()
-        .iter(world)
-        .find_map(|(b, int)| {
-            (left_pressed && int.is_changed() && *int == Interaction::Pressed)
-                .then_some((b.index, b.dir))
-        });
-    let mute_click = world
-        .query::<(&SettingsRowMuteBtn, Ref<Interaction>)>()
-        .iter(world)
-        .find_map(|(b, int)| {
-            (left_pressed && int.is_changed() && *int == Interaction::Pressed).then_some(b.0)
-        });
-    let bind_click = world
-        .query::<(&SettingsRowBindBtn, Ref<Interaction>)>()
-        .iter(world)
-        .find_map(|(b, int)| {
-            (left_pressed && int.is_changed() && *int == Interaction::Pressed)
-                .then_some((b.index, b.slot))
-        });
+    let tab_click = pressed_control::<SettingsTabBtn>(world, left_pressed).map(|b| b.0);
+    let footer_click =
+        pressed_control::<SettingsFooterBtn>(world, left_pressed).map(|b| (b.0, b.1));
+    let modal_click = pressed_control::<SettingsModalBtn>(world, left_pressed).map(|b| b.0);
+    let step_click =
+        pressed_control::<SettingsRowStepBtn>(world, left_pressed).map(|b| (b.index, b.dir));
+    let mute_click = pressed_control::<SettingsRowMuteBtn>(world, left_pressed).map(|b| b.0);
+    let bind_click =
+        pressed_control::<SettingsRowBindBtn>(world, left_pressed).map(|b| (b.index, b.slot));
+    let slider_pressed_row =
+        pressed_control::<SettingsSliderTrack>(world, left_pressed).map(|s| s.0);
     let row_hovered = world
         .query::<(&SettingsRow, &Interaction)>()
         .iter(world)
         .find_map(|(r, int)| (*int != Interaction::None).then_some(r.0));
-    let slider_pressed_row = world
-        .query::<(&SettingsSliderTrack, Ref<Interaction>)>()
-        .iter(world)
-        .find_map(|(s, int)| {
-            (left_pressed && int.is_changed() && *int == Interaction::Pressed).then_some(s.0)
-        });
-    let slider_tracks: Vec<(usize, ComputedNode, UiGlobalTransform)> = world
-        .query::<(&SettingsSliderTrack, &ComputedNode, &UiGlobalTransform)>()
-        .iter(world)
-        .map(|(s, c, t)| (s.0, *c, *t))
-        .collect();
-
-    // Collect entity IDs for AccessKit targets
-    let acc_tab_map: Vec<(u64, SettingsTab)> = world
-        .query::<(Entity, &SettingsTabBtn)>()
-        .iter(world)
-        .map(|(e, t)| (e.to_bits(), t.0))
-        .collect();
-    let acc_footer_map: Vec<(u64, FooterAction, usize)> = world
-        .query::<(Entity, &SettingsFooterBtn)>()
-        .iter(world)
-        .map(|(e, f)| (e.to_bits(), f.0, f.1))
-        .collect();
-    let acc_modal_map: Vec<(u64, usize)> = world
-        .query::<(Entity, &SettingsModalBtn)>()
-        .iter(world)
-        .map(|(e, b)| (e.to_bits(), b.0))
-        .collect();
-    let acc_step_map: Vec<(u64, usize, i8)> = world
-        .query::<(Entity, &SettingsRowStepBtn)>()
-        .iter(world)
-        .map(|(e, b)| (e.to_bits(), b.index, b.dir))
-        .collect();
-    let acc_slider_map: Vec<(u64, usize)> = world
-        .query::<(Entity, &SettingsSliderTrack)>()
-        .iter(world)
-        .map(|(e, s)| (e.to_bits(), s.0))
-        .collect();
-    let acc_mute_map: Vec<(u64, usize)> = world
-        .query::<(Entity, &SettingsRowMuteBtn)>()
-        .iter(world)
-        .map(|(e, m)| (e.to_bits(), m.0))
-        .collect();
-    let acc_bind_map: Vec<(u64, usize, usize)> = world
-        .query::<(Entity, &SettingsRowBindBtn)>()
-        .iter(world)
-        .map(|(e, b)| (e.to_bits(), b.index, b.slot))
-        .collect();
 
     // Collect gamepad inputs
     let mut gp_confirm = false;
@@ -3065,20 +3007,12 @@ pub(super) fn handle_input(world: &mut World) {
             let mut close_modal = false;
             let modal_acc_focus = acc_reqs.iter().find_map(|&(target, action, _)| {
                 (action == AccessibleAction::Focus)
-                    .then(|| {
-                        acc_modal_map
-                            .iter()
-                            .find_map(|&(e, idx)| (e == target).then_some(idx))
-                    })
+                    .then(|| requested_control::<SettingsModalBtn>(world, target).map(|b| b.0))
                     .flatten()
             });
             let modal_acc_hit = acc_reqs.iter().find_map(|&(target, action, _)| {
                 (action == AccessibleAction::Click)
-                    .then(|| {
-                        acc_modal_map
-                            .iter()
-                            .find_map(|&(e, idx)| (e == target).then_some(idx))
-                    })
+                    .then(|| requested_control::<SettingsModalBtn>(world, target).map(|b| b.0))
                     .flatten()
             });
             let modal_btn_choice = |selected: usize, cancel_idx: usize| -> Option<usize> {
@@ -3336,7 +3270,11 @@ pub(super) fn handle_input(world: &mut World) {
                 cursor.filter(|_| left_down || left_released),
             ) {
                 if let Some(pos) = current_rows.iter().position(|r| *r == drag_id) {
-                    if let Some((_, cnode, ctf)) = slider_tracks.iter().find(|t| t.0 == pos) {
+                    if let Some((_, cnode, ctf)) = world
+                        .query::<(&SettingsSliderTrack, &ComputedNode, &UiGlobalTransform)>()
+                        .iter(world)
+                        .find(|(track, _, _)| track.0 == pos)
+                    {
                         let size_x = cnode.size().x.max(1.0);
                         let left_x = ctf.translation.x - size_x * 0.5;
                         let t = (((cur.x - viewport_origin_x) - left_x) / size_x).clamp(0.0, 1.0);
@@ -3375,38 +3313,41 @@ pub(super) fn handle_input(world: &mut World) {
                     continue;
                 }
                 if req_action == AccessibleAction::Focus {
-                    if let Some(&(_, tab)) = acc_tab_map.iter().find(|&&(e, _)| e == target) {
+                    if let Some(&SettingsTabBtn(tab)) =
+                        requested_control::<SettingsTabBtn>(world, target)
+                    {
                         ui.select_tab(tab);
-                    } else if let Some(&(_, idx, _)) =
-                        acc_step_map.iter().find(|&&(e, _, _)| e == target)
+                    } else if let Some(&SettingsRowStepBtn { index: idx, .. }) =
+                        requested_control::<SettingsRowStepBtn>(world, target)
                     {
                         if idx < current_rows.len() {
                             ui.selected_row = idx;
                             ui.focus_zone = FocusZone::Rows;
                         }
-                    } else if let Some(&(_, idx)) =
-                        acc_slider_map.iter().find(|&&(e, _)| e == target)
+                    } else if let Some(&SettingsSliderTrack(idx)) =
+                        requested_control::<SettingsSliderTrack>(world, target)
                     {
                         if idx < current_rows.len() {
                             ui.selected_row = idx;
                             ui.focus_zone = FocusZone::Rows;
                         }
-                    } else if let Some(&(_, idx)) = acc_mute_map.iter().find(|&&(e, _)| e == target)
+                    } else if let Some(&SettingsRowMuteBtn(idx)) =
+                        requested_control::<SettingsRowMuteBtn>(world, target)
                     {
                         if idx < current_rows.len() {
                             ui.selected_row = idx;
                             ui.focus_zone = FocusZone::Rows;
                         }
-                    } else if let Some(&(_, idx, slot)) =
-                        acc_bind_map.iter().find(|&&(e, _, _)| e == target)
+                    } else if let Some(&SettingsRowBindBtn { index: idx, slot }) =
+                        requested_control::<SettingsRowBindBtn>(world, target)
                     {
                         if idx < current_rows.len() {
                             ui.selected_row = idx;
                             ui.sub_slot = slot;
                             ui.focus_zone = FocusZone::Rows;
                         }
-                    } else if let Some(&(_, _, fidx)) =
-                        acc_footer_map.iter().find(|&&(e, _, _)| e == target)
+                    } else if let Some(&SettingsFooterBtn(_, fidx)) =
+                        requested_control::<SettingsFooterBtn>(world, target)
                     {
                         ui.selected_footer = fidx;
                         ui.focus_zone = FocusZone::Footer;
@@ -3414,7 +3355,9 @@ pub(super) fn handle_input(world: &mut World) {
                     continue;
                 }
                 if req_action == AccessibleAction::SetValue {
-                    if let Some(&(_, idx)) = acc_slider_map.iter().find(|&&(e, _)| e == target) {
+                    if let Some(&SettingsSliderTrack(idx)) =
+                        requested_control::<SettingsSliderTrack>(world, target)
+                    {
                         if let Some(&id) = current_rows.get(idx) {
                             if let Some(accesskit::ActionData::NumericValue(v)) = req_data {
                                 apply_slider_numeric_value(&mut settings.draft, id, *v);
@@ -3436,13 +3379,15 @@ pub(super) fn handle_input(world: &mut World) {
                 ) {
                     continue;
                 }
-                if let Some(&(_, tab)) = acc_tab_map.iter().find(|&&(e, _)| e == target) {
+                if let Some(&SettingsTabBtn(tab)) =
+                    requested_control::<SettingsTabBtn>(world, target)
+                {
                     ui.select_tab(tab);
                     if let Some(ref mut a) = audio {
                         a.push(AudioCue::UiClick);
                     }
-                } else if let Some(&(_, idx, dir)) =
-                    acc_step_map.iter().find(|&&(e, _, _)| e == target)
+                } else if let Some(&SettingsRowStepBtn { index: idx, dir }) =
+                    requested_control::<SettingsRowStepBtn>(world, target)
                 {
                     if let Some(&id) = current_rows.get(idx) {
                         let adj = if req_action == AccessibleAction::Decrement {
@@ -3456,7 +3401,9 @@ pub(super) fn handle_input(world: &mut World) {
                         ui.selected_row = idx;
                         ui.focus_zone = FocusZone::Rows;
                     }
-                } else if let Some(&(_, idx)) = acc_slider_map.iter().find(|&&(e, _)| e == target) {
+                } else if let Some(&SettingsSliderTrack(idx)) =
+                    requested_control::<SettingsSliderTrack>(world, target)
+                {
                     if let Some(&id) = current_rows.get(idx) {
                         let adj = if req_action == AccessibleAction::Decrement {
                             -1
@@ -3467,7 +3414,9 @@ pub(super) fn handle_input(world: &mut World) {
                         ui.selected_row = idx;
                         ui.focus_zone = FocusZone::Rows;
                     }
-                } else if let Some(&(_, idx)) = acc_mute_map.iter().find(|&&(e, _)| e == target) {
+                } else if let Some(&SettingsRowMuteBtn(idx)) =
+                    requested_control::<SettingsRowMuteBtn>(world, target)
+                {
                     if let Some(&id) = current_rows.get(idx) {
                         ui.selected_row = idx;
                         ui.focus_zone = FocusZone::Rows;
@@ -3476,8 +3425,8 @@ pub(super) fn handle_input(world: &mut World) {
                             a.push(AudioCue::UiToggle);
                         }
                     }
-                } else if let Some(&(_, idx, slot)) =
-                    acc_bind_map.iter().find(|&&(e, _, _)| e == target)
+                } else if let Some(&SettingsRowBindBtn { index: idx, slot }) =
+                    requested_control::<SettingsRowBindBtn>(world, target)
                 {
                     if let Some(&id) = current_rows.get(idx) {
                         ui.selected_row = idx;
@@ -3485,8 +3434,8 @@ pub(super) fn handle_input(world: &mut World) {
                         ui.focus_zone = FocusZone::Rows;
                         adjust_setting(&mut settings, &mut ui, id, 1, &mut audio);
                     }
-                } else if let Some(&(_, fact, fidx)) =
-                    acc_footer_map.iter().find(|&&(e, _, _)| e == target)
+                } else if let Some(&SettingsFooterBtn(fact, fidx)) =
+                    requested_control::<SettingsFooterBtn>(world, target)
                 {
                     ui.selected_footer = fidx;
                     ui.focus_zone = FocusZone::Footer;
@@ -3747,9 +3696,8 @@ pub(super) fn handle_input(world: &mut World) {
         }
         let back_acc = acc_reqs.iter().any(|&(target, action, _)| {
             action == AccessibleAction::Click
-                && acc_footer_map
-                    .iter()
-                    .any(|&(e, fact, _)| e == target && fact == FooterAction::Back)
+                && requested_control::<SettingsFooterBtn>(world, target)
+                    .is_some_and(|button| button.0 == FooterAction::Back)
         });
         let back_click = footer_click.is_some_and(|(fact, _)| fact == FooterAction::Back);
         if back_acc
@@ -3910,7 +3858,12 @@ fn modal_view(
 #[derive(Resource, PartialEq)]
 struct SettingsPresentation {
     viewport: Vec2,
-    ui: SettingsUiState,
+    tab: SettingsTab,
+    focus: (FocusZone, usize, usize, usize),
+    hovered_row: Option<usize>,
+    scroll_y: f32,
+    modal: Option<SettingsModal>,
+    conflict: Option<String>,
     draft: PlayerSettings,
     dirty: bool,
     input: ActiveInputKind,
@@ -3948,7 +3901,19 @@ pub(super) fn sync_and_adapt(world: &mut World, viewport: Vec2) {
         if let Some(ps) = world.get_resource::<PlayerSettingsState>() {
             let next = SettingsPresentation {
                 viewport,
-                ui: ui.clone(),
+                // Mouse coordinates and repeat/hold timers change while the
+                // visible controls remain identical. Keep those input-only.
+                tab: ui.tab,
+                focus: (
+                    ui.focus_zone,
+                    ui.selected_row,
+                    ui.selected_footer,
+                    ui.sub_slot,
+                ),
+                hovered_row: ui.hovered_row,
+                scroll_y: ui.scroll_y,
+                modal: ui.active_modal,
+                conflict: ui.last_conflict_notice.clone(),
                 draft: ps.draft.clone(),
                 dirty: ps.is_dirty(),
                 input: ps.active_input,
@@ -5041,6 +5006,49 @@ mod tests {
         world.resource_mut::<MenuState>().screen = Screen::Settings;
         world.run_system_cached(adapt_layout).unwrap();
         assert!(controls.iter(world).any(|a| !a.is_hidden()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stable_menu_layout_keeps_focus_and_only_reacts_to_visible_changes() {
+        use crate::production_voxel_renderer::menu::adapt_layout;
+        let dir = temp_dir("open_layout");
+        let mut app = settings_test_app(&dir);
+        let w = app.world_mut();
+        let layout = |world: &mut World| world.run_system_cached(adapt_layout).unwrap();
+        let mut changed = w.query_filtered::<Entity, Changed<Node>>();
+        layout(w);
+        let first = w.resource::<InputFocus>().0.unwrap();
+        w.clear_trackers();
+        {
+            let mut ui = w.resource_mut::<SettingsUiState>();
+            ui.last_cursor = Some(Vec2::new(400., 200.));
+            ui.gp_repeat_timer = 0.1;
+        }
+        layout(w);
+        assert_eq!(changed.iter(w).count(), 0, "unchanged Settings layout");
+        w.resource_mut::<SettingsUiState>().selected_row = 1;
+        layout(w);
+        assert_ne!(w.resource::<InputFocus>().0.unwrap(), first);
+        w.resource_mut::<MenuState>().screen = Screen::Main;
+        layout(w);
+        let main = w.resource::<InputFocus>().0.unwrap();
+        w.clear_trackers();
+        w.resource_mut::<MenuState>().selected = 1;
+        layout(w);
+        assert_ne!(w.resource::<InputFocus>().0.unwrap(), main);
+        assert_eq!(
+            changed.iter(w).count(),
+            0,
+            "focus should not reflow the menu"
+        );
+        w.query::<&mut Window>()
+            .single_mut(w)
+            .unwrap()
+            .resolution
+            .set(680., 420.);
+        layout(w);
+        assert!(changed.iter(w).count() > 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
