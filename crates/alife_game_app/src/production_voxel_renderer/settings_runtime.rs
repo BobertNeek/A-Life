@@ -3,7 +3,9 @@
 //! frame-rate pacing, auto-save, UI scale, performance telemetry, and subtitle/urgent captions.
 
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+mod frame_limiter;
 
 use bevy::{
     camera::Viewport,
@@ -573,6 +575,20 @@ pub(crate) fn install(app: &mut App, summary: &ProductionVoxelLaunchSummary) {
         .init_resource::<GraphicsQualityRuntime>()
         .init_resource::<GamepadWorldInput>()
         .add_systems(Startup, spawn_settings_overlays)
+        // Gamepad edges must be available before the gameplay input readers.
+        // PreUpdate still runs when a worker owns the world for several frames.
+        .add_systems(
+            PreUpdate,
+            sync_gamepad_settings_and_input.after(bevy::input::InputSystems),
+        )
+        .add_systems(PostUpdate, advance_auto_save_clock)
+        .add_systems(
+            Update,
+            queue_due_auto_save
+                .in_set(ProductionVoxelPresentationSet::Input)
+                .after(menu::handle_input)
+                .before(super::handle_fvr05_production_ux_input),
+        )
         .add_systems(
             Update,
             (
@@ -580,8 +596,6 @@ pub(crate) fn install(app: &mut App, summary: &ProductionVoxelLaunchSummary) {
                 tick_display_revert_timer,
                 apply_display_settings,
                 apply_graphics_settings,
-                sync_gamepad_settings_and_input,
-                tick_auto_save,
                 sync_brightness_fallback_and_vignette_overlays,
                 sync_interface_and_accessibility_overlays,
             )
@@ -1051,10 +1065,10 @@ fn pace_frame_rate(
     #[cfg(feature = "gpu-runtime")] schedule: Option<
         Res<crate::bevy_shell::ProductionGpuBrainTickScheduleResource>,
     >,
-    mut last_frame: Local<Option<Instant>>,
+    mut limiter: Local<frame_limiter::FrameLimiter>,
 ) {
     if settings.dry_run || settings.record_performance {
-        *last_frame = Some(Instant::now());
+        limiter.pace(None);
         return;
     }
     #[cfg(feature = "gpu-runtime")]
@@ -1100,16 +1114,7 @@ fn pace_frame_rate(
         cap = Some(cap.map_or(half, |existing| existing.min(half)));
     }
 
-    let now = Instant::now();
-    if let (Some(fps), Some(prev)) = (cap, *last_frame) {
-        let target_dt = Duration::from_secs_f64(1.0 / f64::from(fps));
-        let elapsed = now.saturating_duration_since(prev);
-        if elapsed < target_dt {
-            let sleep_dur = (target_dt - elapsed).min(Duration::from_millis(120));
-            std::thread::sleep(sleep_dur);
-        }
-    }
-    *last_frame = Some(Instant::now());
+    limiter.pace(cap);
 }
 
 // Assets::iter_mut emits Modified even for images skipped in the loop.
@@ -1426,6 +1431,10 @@ fn sync_gamepad_settings_and_input(
         settings.active_input = ActiveInputKind::KeyboardMouse;
     }
 
+    if gamepads.is_empty() && !settings.test_rumble_requested {
+        return;
+    }
+
     let ctrl = settings.live_preview().controller.clone();
     let left_inner = (f32::from(ctrl.left_deadzone_inner.min(40)) / 100.0).clamp(0.0, 0.45);
     let left_outer = (f32::from(ctrl.left_deadzone_outer.clamp(70, 100)) / 100.0).clamp(0.55, 1.0);
@@ -1591,21 +1600,18 @@ fn sync_gamepad_settings_and_input(
     }
 }
 
-fn tick_auto_save(
-    time: Res<Time>,
+// Count real playing time even on render frames without a simulation Update.
+// Keep a due save outstanding until the world is available for dispatch.
+fn advance_auto_save_clock(
+    time: Res<Time<bevy::time::Real>>,
     mut settings: ResMut<PlayerSettingsState>,
-    mut menu: Option<ResMut<menu::MenuState>>,
+    menu: Option<Res<menu::MenuState>>,
     ux: Option<Res<Fvr05ProductionUxStateResource>>,
 ) {
     if settings.dry_run {
         return;
     }
-    let Some(interval) = settings
-        .live_preview()
-        .gameplay
-        .auto_save
-        .interval_seconds()
-    else {
+    let Some(interval) = settings.applied.gameplay.auto_save.interval_seconds() else {
         settings.auto_save_elapsed_secs = 0.0;
         return;
     };
@@ -1614,15 +1620,35 @@ fn tick_auto_save(
     if paused || menu_open {
         return;
     }
-    settings.auto_save_elapsed_secs += time.delta_secs();
-    if settings.auto_save_elapsed_secs >= interval {
-        settings.auto_save_elapsed_secs = 0.0;
-        if let Some(ref mut menu) = menu {
-            if menu.pending.is_none() {
-                menu.pending = Some(menu::Action::Save);
-            }
-        }
+    settings.auto_save_elapsed_secs =
+        (settings.auto_save_elapsed_secs + time.delta_secs()).min(interval);
+}
+
+fn queue_due_auto_save(
+    mut settings: ResMut<PlayerSettingsState>,
+    mut menu: ResMut<menu::MenuState>,
+    ux: Option<Res<Fvr05ProductionUxStateResource>>,
+) {
+    let Some(interval) = settings.applied.gameplay.auto_save.interval_seconds() else {
+        return;
+    };
+    if settings.dry_run || settings.auto_save_elapsed_secs < interval {
+        return;
     }
+    if menu.pending == Some(menu::Action::Save) {
+        // A manual save already scheduled for this update covers this interval.
+        settings.auto_save_elapsed_secs = 0.0;
+        return;
+    }
+    if menu.pending.is_some()
+        || menu::is_open(&menu)
+        || menu::is_captured(&menu)
+        || ux.is_some_and(|ux| ux.settings.paused)
+    {
+        return;
+    }
+    menu.pending = Some(menu::Action::Save);
+    settings.auto_save_elapsed_secs = 0.0;
 }
 
 #[allow(
@@ -2112,6 +2138,104 @@ mod tests {
         s.applied.display.resolution = (1920, 1080);
         s.draft = s.applied.clone();
         s
+    }
+
+    #[test]
+    fn autosave_counts_render_frames_and_waits_for_a_free_world_update() {
+        use crate::player_settings::AutoSaveFrequency;
+        let mut app = App::new();
+        let mut settings = test_state(std::path::Path::new("."));
+        settings.applied.gameplay.auto_save = AutoSaveFrequency::Every5Min;
+        // An uncommitted preview is not the active save policy.
+        settings.draft.gameplay.auto_save = AutoSaveFrequency::Off;
+        app.insert_resource(settings)
+            .init_resource::<Time<bevy::time::Real>>()
+            .init_resource::<menu::MenuState>()
+            .add_systems(PostUpdate, advance_auto_save_clock)
+            .add_systems(Update, queue_due_auto_save);
+        let w = app.world_mut();
+        let render = |world: &mut World, seconds| {
+            world
+                .resource_mut::<Time<bevy::time::Real>>()
+                .advance_by(Duration::from_secs(seconds));
+            world.run_schedule(PostUpdate);
+        };
+        for _ in 0..299 {
+            render(w, 1);
+        }
+        w.run_schedule(Update);
+        assert_eq!(w.resource::<menu::MenuState>().pending, None);
+        render(w, 1);
+        w.resource_mut::<menu::MenuState>().pending = Some(menu::Action::Quit);
+        w.run_schedule(Update);
+        assert_eq!(
+            w.resource_mut::<menu::MenuState>().pending.take(),
+            Some(menu::Action::Quit)
+        );
+        w.run_schedule(Update);
+        assert_eq!(
+            w.resource_mut::<menu::MenuState>().pending.take(),
+            Some(menu::Action::Save)
+        );
+        w.run_schedule(Update);
+        assert_eq!(w.resource::<menu::MenuState>().pending, None);
+        render(w, 300);
+        w.resource_mut::<menu::MenuState>().pending = Some(menu::Action::Save);
+        w.run_schedule(Update);
+        assert_eq!(
+            w.resource_mut::<menu::MenuState>().pending.take(),
+            Some(menu::Action::Save)
+        );
+        w.run_schedule(Update);
+        assert_eq!(w.resource::<menu::MenuState>().pending, None);
+        w.resource_mut::<PlayerSettingsState>()
+            .applied
+            .gameplay
+            .auto_save = AutoSaveFrequency::Off;
+        render(w, 600);
+        assert_eq!(
+            w.resource::<PlayerSettingsState>().auto_save_elapsed_secs,
+            0.
+        );
+    }
+
+    #[test]
+    fn gamepad_press_and_sticks_are_current_before_update_and_clear_on_focus_loss() {
+        use bevy::input::gamepad::GamepadAxis;
+        let mut app = App::new();
+        app.insert_resource(test_state(std::path::Path::new(".")))
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<GamepadWorldInput>()
+            .add_message::<GamepadRumbleRequest>()
+            .add_systems(PreUpdate, sync_gamepad_settings_and_input);
+        let w = app.world_mut();
+        let window = w.spawn((Window::default(), PrimaryWindow)).id();
+        let mut pad = Gamepad::default();
+        pad.digital_mut().press(GamepadButton::West);
+        pad.analog_mut().set(GamepadAxis::RightStickY, 1.);
+        pad.analog_mut().set(GamepadAxis::LeftStickX, -1.);
+        let id = w.spawn((pad, GamepadSettings::default())).id();
+        w.run_schedule(PreUpdate);
+        let input = w.resource::<GamepadWorldInput>();
+        assert!(input.consumed_action(GamepadAction::PlayPause));
+        assert_eq!(input.zoom_delta, 1.);
+        assert_eq!(input.pan, Vec2::NEG_X);
+        w.get_mut::<Gamepad>(id).unwrap().digital_mut().clear();
+        w.resource_mut::<PlayerSettingsState>()
+            .draft
+            .controller
+            .swap_sticks = true;
+        w.run_schedule(PreUpdate);
+        let input = w.resource::<GamepadWorldInput>();
+        assert!(input.just_pressed.is_empty());
+        assert_eq!(input.pan, Vec2::Y);
+        assert_eq!(input.zoom_delta, 0.);
+        w.get_mut::<Window>(window).unwrap().focused = false;
+        w.run_schedule(PreUpdate);
+        let input = w.resource::<GamepadWorldInput>();
+        assert_eq!(input.pan, Vec2::ZERO);
+        assert_eq!(input.zoom_delta, 0.);
     }
 
     #[test]

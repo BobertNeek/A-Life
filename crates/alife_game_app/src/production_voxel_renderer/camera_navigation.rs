@@ -66,7 +66,7 @@ pub(crate) fn camera_navigation_only_between_ticks(world: &mut World) -> bool {
             && care_dock::world_input_allowed(dock)
             && !ux.as_ref().is_some_and(|s| s.debug_mode)
             && !conversation.is_some_and(|s| s.blocks_world_shortcuts())
-            && !pad.is_some_and(|s| s.zoom_delta != 0. || !s.just_pressed.is_empty())
+            && !pad.is_some_and(|s| !s.just_pressed.is_empty())
             && interactions.iter().all(|i| *i == Interaction::None)
     }
 
@@ -213,6 +213,9 @@ pub(crate) fn drive_camera_between_ticks(world: &mut World) {
     if world
         .get_resource::<bevy::ecs::message::Messages<MouseWheel>>()
         .is_some_and(|events| !events.is_empty())
+        || world
+            .get_resource::<settings_runtime::GamepadWorldInput>()
+            .is_some_and(|pad| pad.zoom_delta != 0.)
     {
         zoom_camera(world);
     }
@@ -286,7 +289,14 @@ fn apply_zoom(
 
 use bevy::math::Vec2;
 
-fn camera_pan_axis(keys: Vec2, cursor: Option<Vec2>, window_size: Vec2, focused: bool) -> Vec2 {
+fn camera_pan_axis(
+    keys: Vec2,
+    cursor: Option<Vec2>,
+    window_size: Vec2,
+    focused: bool,
+    keyboard_speed: f32,
+    stick: Vec2,
+) -> Vec2 {
     if !focused {
         return Vec2::ZERO;
     }
@@ -298,7 +308,14 @@ fn camera_pan_axis(keys: Vec2, cursor: Option<Vec2>, window_size: Vec2, focused:
         axis.x += f32::from(cursor.x >= window_size.x - EDGE) - f32::from(cursor.x < EDGE);
         axis.y += f32::from(cursor.y < EDGE) - f32::from(cursor.y >= window_size.y - EDGE);
     }
-    axis.clamp_length_max(1.0)
+    // The stick has its own response curve and per-axis sensitivity. Only keys
+    // and edge scrolling use the keyboard slider. Bound simultaneous inputs.
+    let keyboard = axis.clamp_length_max(1.0) * keyboard_speed;
+    if stick.length_squared() > 1e-6 {
+        (keyboard + stick.clamp_length_max(2.0)).clamp_length_max(3.0)
+    } else {
+        keyboard
+    }
 }
 
 /// Invert the orthographic screen projection restricted to the horizontal ground plane.
@@ -423,6 +440,7 @@ pub(super) fn pan_camera(
     let settings_ref = settings.as_deref();
     let player_mode = ux.as_ref().is_none_or(|state| !state.debug_mode);
     // A snap wins over a cursor left resting at an edge for this frame.
+    use crate::player_settings::GamepadAction;
     if [
         crate::player_settings::GameAction::FindCreature,
         crate::player_settings::GameAction::FollowToggle,
@@ -432,6 +450,17 @@ pub(super) fn pan_camera(
     ]
     .into_iter()
     .any(|action| super::settings_runtime::is_action_just_pressed(settings_ref, &keyboard, action))
+        || gamepad_world.as_deref().is_some_and(|pad| {
+            [
+                GamepadAction::FollowToggle,
+                GamepadAction::PrevCreature,
+                GamepadAction::NextCreature,
+                GamepadAction::ResetView,
+                GamepadAction::UrgentCreature,
+            ]
+            .into_iter()
+            .any(|action| pad.consumed_action(action))
+        })
         || (player_mode
             && (super::settings_runtime::is_action_just_pressed(
                 settings_ref,
@@ -532,32 +561,28 @@ pub(super) fn pan_camera(
     );
     let edge_scrolling = settings_ref.is_none_or(|s| s.live_preview().kbm.edge_scrolling);
     let pad_pan = gamepad_world.as_deref().map_or(Vec2::ZERO, |g| g.pan);
-    let mut axis = camera_pan_axis(
+    let pan_mult = settings_ref.map_or(1.0, |s| {
+        f32::from(s.live_preview().kbm.pan_sensitivity) / 100.0
+    });
+    let axis = camera_pan_axis(
         keys,
         edge_scrolling.then(|| window.cursor_position()).flatten(),
         Vec2::new(window.width(), window.height()),
         window.focused,
+        pan_mult,
+        pad_pan,
     );
-    if window.focused && pad_pan.length_squared() > 1e-6 {
-        axis = (axis + pad_pan).clamp_length_max(1.5);
-    }
     if axis == Vec2::ZERO {
         return;
     }
     follow.enabled = false;
-    let pan_mult = settings_ref.map_or(1.0, |s| {
-        f32::from(s.live_preview().kbm.pan_sensitivity) / 100.0
-    });
     for (mut camera, projection, _) in &mut cameras {
         let scale = match projection {
             Projection::Orthographic(p) => p.scale,
             _ => 1.0,
         };
-        let distance = production_camera_extent(scene.profile_id)
-            * scale
-            * 0.55
-            * pan_mult
-            * time.delta_secs().min(0.05);
+        let distance =
+            production_camera_extent(scene.profile_id) * scale * 0.55 * time.delta_secs().min(0.05);
         let right = camera.rotation * Vec3::X;
         let forward = camera.rotation * Vec3::NEG_Z;
         let right = Vec3::new(right.x, 0.0, right.z).normalize_or_zero();
@@ -622,6 +647,53 @@ mod tests {
             Projection::Orthographic(projection) => projection.scale,
             _ => panic!("expected orthographic camera"),
         }
+    }
+
+    #[test]
+    fn pan_speed_settings_are_independent_and_focus_gates_both_devices() {
+        let size = Vec2::new(1280., 720.);
+        let stick = Vec2::X * 2.;
+        for speed in [0.2, 1., 3.] {
+            assert_eq!(
+                camera_pan_axis(Vec2::ZERO, None, size, true, speed, stick),
+                stick
+            );
+            assert_eq!(
+                camera_pan_axis(Vec2::X, None, size, true, speed, Vec2::ZERO),
+                Vec2::X * speed
+            );
+            let edge = Some(Vec2::new(1279., 360.));
+            assert_eq!(
+                camera_pan_axis(Vec2::ZERO, edge, size, true, speed, Vec2::ZERO),
+                Vec2::X * speed
+            );
+            assert_eq!(
+                camera_pan_axis(Vec2::X, edge, size, false, speed, stick),
+                Vec2::ZERO
+            );
+        }
+    }
+
+    #[cfg(feature = "gpu-runtime")]
+    #[test]
+    fn stick_zoom_runs_between_ticks_and_stops_as_soon_as_the_stick_centers() {
+        let (mut app, _, camera) = zoom_app(1.);
+        app.insert_resource(settings_runtime::GamepadWorldInput {
+            zoom_delta: 1.,
+            ..default()
+        });
+        assert!(camera_navigation_only_between_ticks(app.world_mut()));
+        drive_camera_between_ticks(app.world_mut());
+        let once = camera_scale(&app, camera);
+        assert!(once < 1.);
+        app.update();
+        let twice = camera_scale(&app, camera);
+        assert!((twice - once * once).abs() < 1e-6);
+        app.world_mut()
+            .resource_mut::<settings_runtime::GamepadWorldInput>()
+            .zoom_delta = 0.;
+        drive_camera_between_ticks(app.world_mut());
+        assert_eq!(camera_scale(&app, camera), twice);
     }
 
     #[cfg(feature = "gpu-runtime")]
