@@ -91,4 +91,25 @@ fn resident_acquisition_catches_a_still_rolling_ball_without_releasing_or_duplic
     assert_eq!(w.object_count(), 2);
 }
 
+#[test]
+fn flicked_loose_fruit_rolls_safely_stops_at_obstacles_and_round_trips_save() {
+    let mut world = HeadlessScenarioBuilder::new(88)
+        .food("pear", Vec3f::ZERO, 0.6)
+        .obstacle("rock", Vec3f::new(2.0, 0.0, 0.0), 0.5)
+        .build()
+        .unwrap();
+    let pear = world.entity_id("pear").unwrap();
+    assert!(world.can_roll_toy(pear));
+    world.roll_player_toy(pear, [4.0, 0.0]).unwrap();
+    let save = world.save_state();
+    let mut restored = HeadlessWorld::from_save_state(&save).unwrap();
+    assert_eq!(restored.toy_rolls.len(), 1);
+    for _ in 0..50 {
+        restored.advance_toy_rolls();
+    }
+    let landed = restored.entity(pear).unwrap().position;
+    assert!(landed.x > 0.1 && landed.x < 1.9);
+    assert!(restored.toy_rolls.is_empty());
+}
+
 mod original_chime_relocation {}
