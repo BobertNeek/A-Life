@@ -64,6 +64,8 @@ mod camera_navigation;
 pub(crate) use camera_navigation::{
     camera_navigation_only_between_ticks, drive_camera_between_ticks, is_camera_only_key,
 };
+#[cfg(feature = "gpu-runtime")]
+pub(crate) use ux_input::try_hud_input_between_ticks;
 pub(crate) mod care_dock;
 mod creature_grounding;
 #[cfg(feature = "gpu-runtime")]

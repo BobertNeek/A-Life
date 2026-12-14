@@ -1,5 +1,6 @@
 //! The atlas projects live world geography and navigates the existing camera.
 use super::*;
+use bevy::tasks::{block_on, poll_once, AsyncComputeTaskPool, Task};
 use bevy::ui::UiGlobalTransform;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,6 +32,8 @@ pub(super) struct Atlas {
     )>,
     pins: Vec<Marker>,
     portrait: Handle<Image>,
+    chart_task: Option<Task<Image>>,
+    island_chart: Option<Handle<Image>>,
     pub(super) cursor_uv: Option<Vec2>,
 }
 
@@ -42,6 +45,8 @@ impl Default for Atlas {
             refresh: None,
             pins: Vec::new(),
             portrait: Handle::default(),
+            chart_task: None,
+            island_chart: None,
             cursor_uv: None,
         }
     }
@@ -199,14 +204,40 @@ fn unproject(surface: &alife_world::TerrainSurface, uv: Vec2) -> Vec2 {
 }
 
 #[cfg(feature = "gpu-runtime")]
-fn chart_image(
-    terrain: &alife_world::WorldTerrain,
-    inland: Option<&island::water_surface::BakedWater>,
-) -> Option<Image> {
-    if !island::is_v2(terrain) {
-        return Some(garden_survey::overview(terrain.surface()));
+// The island relief and waterways are shared by all saves with this binding.
+// Decode the source maps and shade the 768² chart during island loading.
+// Only live markers and the cursor need to be refreshed on opening.
+fn prepare_island_chart(world: &mut World) {
+    let Some(atlas) = world.get_resource::<Atlas>() else {
+        return;
+    };
+    if atlas.island_chart.is_some() {
+        return;
     }
-    let inland = inland?;
+    if atlas.chart_task.is_none() {
+        let Some(water) = world.get_resource::<island::water_surface::BakedWater>() else {
+            return;
+        };
+        let elevations = water.map_elevations().to_vec();
+        world.resource_mut::<Atlas>().chart_task =
+            Some(AsyncComputeTaskPool::get().spawn(async move { chart_image(&elevations) }));
+        return;
+    }
+    let image = world
+        .resource_mut::<Atlas>()
+        .chart_task
+        .as_mut()
+        .and_then(|task| block_on(poll_once(task)));
+    if let Some(image) = image {
+        let handle = world.resource_mut::<Assets<Image>>().add(image);
+        let mut atlas = world.resource_mut::<Atlas>();
+        atlas.chart_task = None;
+        atlas.island_chart = Some(handle);
+    }
+}
+
+fn chart_image(inland: &[f32]) -> Image {
+    let terrain = alife_world::island_v2_terrain();
     use bevy::asset::RenderAssetUsages;
     use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
     use image::{imageops::FilterType, GenericImageView};
@@ -234,7 +265,7 @@ fn chart_image(
             let is_contour = (height / 9.0).fract() < 0.024;
             let sea_edge = (-height / 28.).clamp(0., 1.);
             let sea = terrain.water_level().unwrap_or(0.);
-            let water_height = inland.pixel(col, row);
+            let water_height = inland[(row * SIZE + col) as usize];
             let color = if water_height > height && water_height > sea {
                 let depth = (water_height - height).clamp(0., 4.) / 4.;
                 [87. - depth * 27., 155. - depth * 30., 157. - depth * 22.]
@@ -252,7 +283,7 @@ fn chart_image(
             rgba.push(255);
         }
     }
-    Some(Image::new(
+    Image::new(
         Extent3d {
             width: SIZE,
             height: SIZE,
@@ -262,7 +293,7 @@ fn chart_image(
         rgba,
         TextureFormat::Rgba8UnormSrgb,
         RenderAssetUsages::default(),
-    ))
+    )
 }
 
 #[cfg(feature = "gpu-runtime")]
@@ -504,6 +535,7 @@ fn mount_marker(
 }
 
 pub(super) fn sync(world: &mut World) {
+    prepare_island_chart(world);
     if world.resource::<MenuState>().screen != Screen::Map {
         if let Some(mut atlas) = world.get_resource_mut::<Atlas>() {
             atlas.refresh = None;
@@ -540,12 +572,9 @@ pub(super) fn sync(world: &mut World) {
         let binding = live.terrain_binding();
         let refresh = Some((binding, live.tick(), filters));
         let image = if world.resource::<Atlas>().binding != binding {
-            live.terrain().and_then(|terrain| {
-                chart_image(
-                    terrain,
-                    world.get_resource::<island::water_surface::BakedWater>(),
-                )
-            })
+            live.terrain()
+                .filter(|terrain| !island::is_v2(terrain))
+                .map(|terrain| garden_survey::overview(terrain.surface()))
         } else {
             None
         };
@@ -558,12 +587,16 @@ pub(super) fn sync(world: &mut World) {
     let (binding, refresh, image, markers): (_, _, Option<Image>, Option<Vec<Marker>>) =
         (None, None, None, Some(Vec::new()));
     world.resource_mut::<Atlas>().refresh = refresh;
-    if world.resource::<Atlas>().binding != binding && (binding.is_none() || image.is_some()) {
-        let handle = image
-            .map(|image| world.resource_mut::<Assets<Image>>().add(image))
-            .unwrap_or_default();
-        world.get_mut::<ImageNode>(chart).unwrap().image = handle;
-        world.resource_mut::<Atlas>().binding = binding;
+    if world.resource::<Atlas>().binding != binding {
+        let handle = if binding == Some(alife_world::island_v2_terrain().binding()) {
+            world.resource::<Atlas>().island_chart.clone()
+        } else {
+            image.map(|image| world.resource_mut::<Assets<Image>>().add(image))
+        };
+        // A player who skips the opening may arrive before the image is ready.
+        // Leave the binding unset and retry next frame, without showing old art.
+        world.resource_mut::<Atlas>().binding = handle.as_ref().and(binding);
+        world.get_mut::<ImageNode>(chart).unwrap().image = handle.unwrap_or_default();
     }
     if let Some(markers) = markers.filter(|markers| world.resource::<Atlas>().pins != *markers) {
         let old = world
@@ -886,6 +919,19 @@ pub(in crate::production_voxel_renderer) fn glide(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn island_chart_uses_the_water_snapshot_in_row_major_order() {
+        use island::water_surface::SIZE;
+        let mut elevations = vec![f32::NEG_INFINITY; (SIZE * SIZE) as usize];
+        let idx = (35 * SIZE + 17) as usize;
+        elevations[idx] = 1000.;
+        let image = chart_image(&elevations);
+        assert_eq!(image.size(), UVec2::splat(SIZE));
+        let bytes = image.data.unwrap();
+        assert_eq!(&bytes[idx * 4..idx * 4 + 4], &[60, 125, 135, 255]);
+        assert_ne!(&bytes[idx * 4 + 4..idx * 4 + 8], &[60, 125, 135, 255]);
+    }
 
     #[test]
     fn baked_map_northwest_and_nursery_keep_their_world_coordinates() {

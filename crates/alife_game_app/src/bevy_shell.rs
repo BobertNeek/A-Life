@@ -514,7 +514,7 @@ pub(crate) struct ProductionGpuTickPerformanceCounters {
 
 #[cfg(feature = "gpu-runtime")]
 impl ProductionGpuBrainTickScheduleResource {
-    fn new(startup_render_frames: u8) -> Self {
+    pub(crate) fn new(startup_render_frames: u8) -> Self {
         Self {
             startup_render_frames_remaining: startup_render_frames,
             playback: RuntimePlaybackState::Running,

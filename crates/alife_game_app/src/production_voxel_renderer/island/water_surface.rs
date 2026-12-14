@@ -184,6 +184,10 @@ impl BakedWater {
         }
     }
 
+    pub(in crate::production_voxel_renderer) fn map_elevations(&self) -> &[f32] {
+        &self.elevations
+    }
+
     pub(in crate::production_voxel_renderer) fn pixel(&self, col: u32, row: u32) -> f32 {
         self.elevations[(row * SIZE + col) as usize]
     }

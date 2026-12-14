@@ -60,8 +60,8 @@ impl Action {
         match self {
             Self::Food => "Food placement",
             Self::Pet => "Pet",
-            Self::Toy => "Toy offer",
-            Self::Praise => "Praise offer",
+            Self::Toy => "Toy",
+            Self::Praise => "Praise",
             Self::Scold => "Scold",
             Self::Slap => "Slap",
             Self::Speech => "Speech",

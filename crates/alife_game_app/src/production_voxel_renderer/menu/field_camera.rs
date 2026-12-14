@@ -3,15 +3,23 @@
 use super::*;
 use bevy::{
     camera::RenderTarget,
-    core_pipeline::tonemapping::Tonemapping,
+    core_pipeline::{core_3d::Opaque3d, tonemapping::Tonemapping},
+    light::ShadowFilteringMethod,
     render::{
-        render_resource::{TextureFormat, TextureUsages},
-        view::screenshot::ScreenshotCaptured,
+        extract_component::{ExtractComponent, ExtractComponentPlugin},
+        render_phase::ViewBinnedRenderPhases,
+        render_resource::{PipelineCache, TextureFormat, TextureUsages},
+        view::{screenshot::ScreenshotCaptured, ColorGrading, ExtractedView, Hdr},
+        Render, RenderApp, RenderSystems,
     },
     tasks::{block_on, poll_once, IoTaskPool, Task},
 };
 use std::{
     io,
+    sync::{
+        atomic::{AtomicU8, Ordering},
+        Arc,
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 mod album;
@@ -43,11 +51,51 @@ struct Flight {
     camera: Entity,
     texture: Handle<Image>,
     started: Instant,
-    frames: u8,
+    readiness: PlateReadiness,
     shutter: Option<Entity>,
 }
 
+// Count complete render frames for this specific camera. Simulation updates can
+// run ahead of pipeline compilation, especially on the first exposure.
+#[derive(Clone, Component, Default, ExtractComponent)]
+struct PlateReadiness(Arc<AtomicU8>);
+
+impl PlateReadiness {
+    fn observe(&self, has_scene: bool, compiling: bool) {
+        let previous = self.0.load(Ordering::Relaxed);
+        let next = if has_scene && !compiling {
+            previous.saturating_add(1)
+        } else {
+            0
+        };
+        self.0.store(next, Ordering::Release);
+    }
+
+    fn ready(&self) -> bool {
+        self.0.load(Ordering::Acquire) >= 2
+    }
+}
+
+fn observe_plate(
+    cameras: Query<(&ExtractedView, &PlateReadiness)>,
+    opaque: Res<ViewBinnedRenderPhases<Opaque3d>>,
+    cache: Res<PipelineCache>,
+) {
+    for (view, readiness) in &cameras {
+        let drawn = opaque.get(&view.retained_view_entity).is_some_and(|phase| {
+            !phase.multidrawable_meshes.is_empty()
+                || !phase.batchable_meshes.is_empty()
+                || !phase.unbatchable_meshes.is_empty()
+        });
+        readiness.observe(drawn, cache.waiting_pipelines().next().is_some());
+    }
+}
+
 pub(super) fn install(app: &mut App) {
+    app.add_plugins(ExtractComponentPlugin::<PlateReadiness>::default());
+    if let Some(render) = app.get_sub_app_mut(RenderApp) {
+        render.add_systems(Render, observe_plate.in_set(RenderSystems::Cleanup));
+    }
     app.init_resource::<Shelf>().add_systems(
         Update,
         develop
@@ -63,7 +111,7 @@ fn refresh(s: &mut Shelf) -> io::Result<()> {
     Ok(())
 }
 fn expose(world: &mut World, s: &mut Shelf) -> bool {
-    let Ok((pose, proj, camera, ambient, fog, tone, fxaa)) = world
+    let Ok((pose, proj, camera, ambient, fog, tone, fxaa, msaa, shadows, grading, hdr)) = world
         .query_filtered::<(
             &Transform,
             &Projection,
@@ -72,6 +120,10 @@ fn expose(world: &mut World, s: &mut Shelf) -> bool {
             &DistanceFog,
             &Tonemapping,
             &bevy_anti_alias::fxaa::Fxaa,
+            &Msaa,
+            &ShadowFilteringMethod,
+            &ColorGrading,
+            Option<&Hdr>,
         ), With<Fvr03ProductionVoxelCamera>>()
         .single(world)
     else {
@@ -86,6 +138,7 @@ fn expose(world: &mut World, s: &mut Shelf) -> bool {
         *tone,
         fxaa.clone(),
     );
+    let (msaa, shadows, grading, hdr) = (*msaa, *shadows, grading.clone(), hdr.is_some());
     let mut target = Image::new_target_texture(
         plates::WIDTH,
         plates::HEIGHT,
@@ -94,6 +147,7 @@ fn expose(world: &mut World, s: &mut Shelf) -> bool {
     );
     target.texture_descriptor.usage |= TextureUsages::COPY_SRC;
     let texture = world.resource_mut::<Assets<Image>>().add(target);
+    let readiness = PlateReadiness::default();
     let camera = world
         .spawn((
             Name::new("Disposable field camera"),
@@ -109,14 +163,20 @@ fn expose(world: &mut World, s: &mut Shelf) -> bool {
             ambient,
             fog,
             tonemapping,
-            Msaa::Off,
+            msaa,
+            shadows,
+            grading,
+            readiness.clone(),
             fxaa,
         ))
         .id();
+    if hdr {
+        world.entity_mut(camera).insert(Hdr);
+    }
     s.flight = Some(Flight {
         camera,
         texture,
-        frames: 0,
+        readiness,
         started: Instant::now(),
         shutter: None,
     });
@@ -226,8 +286,7 @@ fn develop(world: &mut World) {
 
 fn advance_exposure(world: &mut World, s: &mut Shelf, viewing: bool) {
     if let Some(flight) = s.flight.as_mut() {
-        flight.frames = flight.frames.saturating_add(1);
-        if flight.started.elapsed() > Duration::from_secs(12) {
+        if flight.started.elapsed() > Duration::from_secs(30) {
             let flight = s.flight.take().unwrap();
             if let Ok(e) = world.get_entity_mut(flight.camera) {
                 e.despawn();
@@ -238,7 +297,7 @@ fn advance_exposure(world: &mut World, s: &mut Shelf, viewing: bool) {
                 }
             }
             s.failed = true;
-        } else if flight.frames >= 3 && flight.shutter.is_none() {
+        } else if flight.readiness.ready() && flight.shutter.is_none() {
             flight.shutter = Some(
                 world
                     .spawn(Screenshot::image(flight.texture.clone()))
@@ -260,6 +319,22 @@ fn advance_exposure(world: &mut World, s: &mut Shelf, viewing: bool) {
             }
         }
     }
+}
+#[test]
+fn shutter_requires_consecutive_rendered_scene_frames_after_compilation() {
+    let plate = PlateReadiness::default();
+    let render = plate.clone();
+    for _ in 0..5 {
+        render.observe(false, false);
+        assert!(!plate.ready());
+    }
+    render.observe(true, false);
+    render.observe(true, true);
+    render.observe(true, false);
+    assert!(!plate.ready());
+    render.observe(true, false);
+    assert!(plate.ready());
+    assert!(!PlateReadiness::default().ready());
 }
 impl Shelf {
     pub(super) fn available_in_mode(&self, action: Action, debug_mode: bool) -> bool {
