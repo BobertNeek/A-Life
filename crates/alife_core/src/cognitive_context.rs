@@ -497,6 +497,14 @@ impl CognitiveContextFrame {
 
     pub fn canonical_digest(&self) -> Result<[u64; 4], ScaffoldContractError> {
         self.validate_contract()?;
+        self.canonical_digest_validated()
+    }
+
+    /// Computes the exact canonical digest of an already-validated
+    /// `CognitiveContextFrame` without re-validating all nested candidate projections.
+    pub fn canonical_digest_validated(&self) -> Result<[u64; 4], ScaffoldContractError> {
+        #[cfg(debug_assertions)]
+        self.validate_contract()?;
         let mut builder = CanonicalDigestBuilder::new(b"ALIFE-V11-COGNITIVE-CONTEXT");
         builder.write_u16(self.schema_version);
         builder.write_u64(self.organism_id.raw());
@@ -652,10 +660,16 @@ impl CognitiveContextFrame {
         builder.write_u64(self.budget.work_used);
         Ok(builder.finish256())
     }
-}
+    /// Validates all contract invariants assuming `self.cognitive_projection`
+    /// was already validated by the caller in the current pass.
+    pub fn validate_contract_with_validated_projection(&self) -> Result<(), ScaffoldContractError> {
+        self.validate_contract_inner(false)
+    }
 
-impl Validate for CognitiveContextFrame {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract_inner(
+        &self,
+        validate_projection: bool,
+    ) -> Result<(), ScaffoldContractError> {
         if self.schema_version != COGNITIVE_CONTEXT_SCHEMA_VERSION {
             return Err(ScaffoldContractError::IncompatibleAbi {
                 kind: crate::SchemaKind::Experience,
@@ -680,7 +694,9 @@ impl Validate for CognitiveContextFrame {
         self.gap.validate_contract()?;
         self.prediction.validate_contract()?;
         if let Some(projection) = &self.cognitive_projection {
-            projection.validate_contract()?;
+            if validate_projection || cfg!(debug_assertions) {
+                projection.validate_contract()?;
+            }
         }
         self.budget.validate_contract()?;
         if self.peripheral.summaries.len() > usize::from(self.budget.peripheral_capacity)
@@ -689,6 +705,12 @@ impl Validate for CognitiveContextFrame {
             return Err(ScaffoldContractError::InvalidDecisionEvidence);
         }
         Ok(())
+    }
+}
+
+impl Validate for CognitiveContextFrame {
+    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+        self.validate_contract_inner(true)
     }
 }
 

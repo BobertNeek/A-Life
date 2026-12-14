@@ -38,8 +38,7 @@ impl GpuLiveBrainRuntime {
         if let Some(prior) = self.semantic_prior.as_mut() {
             prior.retain_lives(&self.handles);
         }
-        self.last_sealed_patches
-            .retain(|patch| self.handles.contains_key(&patch.header().organism_id.raw()));
+        self.retain_live_last_sealed_patches();
         self.restored_replay_patches
             .retain(|patch| self.handles.contains_key(&patch.header().organism_id.raw()));
         self.last_learning_receipts.clear();
@@ -276,12 +275,14 @@ impl GpuLiveBrainRuntime {
                         handle,
                         sleep_config: Some(sleep_config),
                         context: Some(AuthoritativeSleepContext {
+                            organism_id_raw: raw,
                             structural_edits_enabled: self.sleep_structural_edits_enabled,
                             reserve_structural_edits: self.reserve_structural_edits,
                             memory: self
                                 .memories
                                 .get_mut(&raw)
                                 .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?,
+                            staged_memories_rollback: &mut self.staged_memories_rollback,
                             predictor: &mut resident.predictor,
                             topology: self
                                 .topologies
@@ -838,6 +839,8 @@ impl GpuLiveBrainRuntime {
         for (organism_id, memory, receipt) in memory_commits {
             let previous = self.memories.insert(organism_id.raw(), memory);
             debug_assert!(previous.is_some());
+            self.staged_memories_rollback
+                .record_replaced(organism_id.raw(), previous);
             self.last_memory_compaction_receipts.push(receipt);
             self.restored_replay_patches
                 .retain(|patch| patch.header().organism_id != organism_id);
@@ -855,11 +858,19 @@ impl GpuLiveBrainRuntime {
             let memory_inputs = batch
                 .iter()
                 .map(|prepared| {
-                    GpuClosedLoopMemoryTickInput::try_new(
-                        prepared.handle,
-                        &prepared.frame,
-                        &prepared.memory_upload,
-                    )
+                    if audited_cognition {
+                        GpuClosedLoopMemoryTickInput::try_new(
+                            prepared.handle,
+                            &prepared.frame,
+                            &prepared.memory_upload,
+                        )
+                    } else {
+                        GpuClosedLoopMemoryTickInput::try_new_runtime(
+                            prepared.handle,
+                            &prepared.frame,
+                            &prepared.memory_upload,
+                        )
+                    }
                 })
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|error| GameAppShellError::InvalidProductionFrontend {
@@ -1288,7 +1299,7 @@ impl GpuLiveBrainRuntime {
                     input: &row.input,
                     slot: slot.as_ref().ok(),
                     memory: self.memories.get(&raw),
-                    topology: self.topologies.get(&raw),
+                    topology: self.topologies.get(&raw).map(std::sync::Arc::as_ref),
                     predictor: self.residents.get(&raw).map(|resident| &resident.predictor),
                 }
             })

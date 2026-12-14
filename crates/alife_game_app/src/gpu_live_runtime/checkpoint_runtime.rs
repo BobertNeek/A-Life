@@ -518,11 +518,11 @@ impl GpuLiveBrainRuntime {
                     .get(&raw)
                     .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?
                     .clone(),
-                topology: self
+                topology: (**self
                     .topologies
                     .get(&raw)
-                    .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?
-                    .clone(),
+                    .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?)
+                .clone(),
                 tracked_objects: self.world.tracked_objects().save_state(organism_id)?,
                 language_grounding: resident.language_grounding.clone(),
                 life_statistics: resident.life_statistics.clone(),

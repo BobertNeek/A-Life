@@ -878,10 +878,18 @@ impl GpuClosedLoopBackend {
                         return Err(ScaffoldContractError::InvalidDecisionEvidence);
                     }
                     if resident.brain_slot.record().reserved[0] != 0 {
-                        let channels = resident
-                            .phenotype
-                            .candidate_decoder()
-                            .factorized_motor_channels(&resident.phenotype)?;
+                        let fallback_channels;
+                        let channels: &[alife_core::MotorChannel] =
+                            match resident.cached_factorized_motor_channels.as_deref() {
+                                Some(cached) => cached,
+                                None => {
+                                    fallback_channels = resident
+                                        .phenotype
+                                        .candidate_decoder()
+                                        .factorized_motor_channels(&resident.phenotype)?;
+                                    &fallback_channels
+                                }
+                            };
                         let command = candidate
                             .to_command(handle.organism_id, candidate.sensor_confidence)?;
                         let prompted = frame
@@ -899,7 +907,7 @@ impl GpuClosedLoopBackend {
                             frame.tick(),
                             frame,
                             *motor_candidates,
-                            &channels,
+                            channels,
                             &command,
                             candidate_index,
                             speech_payload.as_ref(),

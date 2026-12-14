@@ -13,7 +13,7 @@ pub(crate) const INK: Color = Color::srgb_u8(46, 35, 26);
 pub(crate) const SAGE: Color = Color::srgb_u8(91, 138, 94);
 pub(super) const AMBER: Color = Color::srgb_u8(217, 147, 59);
 pub(super) const CORAL: Color = Color::srgb_u8(201, 91, 72);
-pub(super) const STONE: Color = Color::srgb_u8(184, 173, 155);
+pub(crate) const STONE: Color = Color::srgb_u8(184, 173, 155);
 pub(crate) const WELL: Color = Color::srgb_u8(237, 225, 205);
 pub(crate) const HOVER: Color = Color::srgb_u8(245, 215, 169);
 

@@ -146,7 +146,7 @@ fn values_use_measured_world_fields_and_leave_missing_channels_unknown() {
     row.body.temperature_stress = 0.93;
     assert_eq!(
         QUANTITIES.map(|quantity| quantity.value(&row)),
-        [Some(1. - 0.11), None, Some(0.22), None, Some(0.47), None]
+        [Some(1. - 0.11), Some(0.22), None, Some(0.47), None]
     );
     row.body.energy = f32::NAN;
     assert_eq!(Quantity::Energy.value(&row), None);
@@ -199,6 +199,7 @@ fn gameplay_hud_reserves_less_than_twelve_percent_at_1080p() {
     assert_eq!(w.get::<Visibility>(card), Some(&Visibility::Hidden));
     let alert = w.query_filtered::<Entity, With<Alert>>().single(w).unwrap();
     assert_eq!(w.get::<Visibility>(alert), Some(&Visibility::Hidden));
+    assert_eq!(w.query::<&Meter>().iter(w).count(), 5);
     w.resource_mut::<Fvr03ProductionVoxelSelectionResource>()
         .selected = Some(StableVoxelObjectRef {
         kind: StableVoxelRefKind::Creature,
@@ -296,6 +297,43 @@ fn strip_and_card_tooltips_fit_the_view_and_keep_their_one_word_labels() {
             );
         }
     }
+}
+
+#[test]
+fn bio_lens_drawer_is_hidden_by_default_and_displays_live_16_channel_bus_when_opened() {
+    let mut app = care_dock::tests::layout_app(Vec2::new(1920., 1080.));
+    let world = authoritative_world();
+    let id = world.entity_id("agent").unwrap();
+    app.insert_resource(
+        LiveBrainPresentationFrameResource::from_authoritative_world(&world).unwrap(),
+    );
+    let w = app.world_mut();
+    spawn(w);
+    w.resource_mut::<Fvr03ProductionVoxelSelectionResource>()
+        .selected = Some(StableVoxelObjectRef {
+        kind: StableVoxelRefKind::Creature,
+        stable_id: Some(id),
+        tile: None,
+        chunk: VoxelChunkCoord::for_tile(16, VoxelTileCoord::new(0, 0)),
+    });
+    sync(w);
+    let drawer = w
+        .query_filtered::<Entity, With<BioLensDrawer>>()
+        .single(w)
+        .unwrap();
+    assert_eq!(w.get::<Visibility>(drawer), Some(&Visibility::Hidden));
+    assert_eq!(w.get::<Node>(drawer).unwrap().display, Display::None);
+
+    w.resource_mut::<HudInput>().bio_lens_open = true;
+    sync(w);
+    assert_eq!(w.get::<Visibility>(drawer), Some(&Visibility::Inherited));
+    assert_eq!(w.get::<Node>(drawer).unwrap().display, Display::Flex);
+    let retired = w
+        .query::<(&BioLensValue, &Text)>()
+        .iter(w)
+        .find_map(|(v, text)| (v.0 == BioChannel::Ext1Retired).then_some(text.0.as_str()));
+    assert_eq!(retired, Some("ret"));
+    assert_eq!(w.query::<&BioLensFill>().iter(w).count(), 16);
 }
 
 #[test]

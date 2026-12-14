@@ -235,6 +235,23 @@ fn fragment(in: Flow) -> @location(0) vec4<f32> {
         let density = select(0.023+0.093*billow,0.04+0.55*billow,burst);
         alpha *= (1.0-smoothstep(0.11,0.97,rim))*density*(1.0-smoothstep(0.67,1.0,length(uv)));
         color = white*(0.47+0.55*billow+0.13*uv.y);
+        // Subtle sunlit afternoon rainbow prism across the drifting Mist Falls spray.
+        if !burst {
+            let afternoon = smoothstep(0.10, 0.45, light.key_direction.x) * smoothstep(0.50, 0.85, sun);
+            if afternoon > 0.001 {
+                let sun_dir = normalize(light.key_direction.xyz);
+                let anti = dot(eye, sun_dir);
+                let band = clamp((anti - 0.68) / 0.13, 0.0, 1.0);
+                let arch = sin(band * 3.14159265) * smoothstep(0.68, 0.71, anti) * (1.0 - smoothstep(0.79, 0.82, anti));
+                let prism = vec3(
+                    1.0 - smoothstep(0.05, 0.55, band),
+                    sin(band * 3.14159265),
+                    smoothstep(0.45, 0.95, band),
+                );
+                color = mix(color, color + prism * 0.55, arch * afternoon * 0.48);
+                alpha = min(1.0, alpha + arch * afternoon * 0.045 * (1.0 - smoothstep(0.25, 0.95, rim)));
+            }
+        }
     } else {
         alpha *= (1.0-smoothstep(0.17,1.0,dot(uv,uv))) * 0.88;
         color = white*(0.88+0.92*sun*in.data.z);

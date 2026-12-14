@@ -114,11 +114,76 @@ fn clear_ground(
     pose.translation.y += (floor + 0.07 - anchor.y).max(0.);
 }
 
+#[derive(Clone, Copy)]
+struct FurRub {
+    target: StableVoxelObjectRef,
+    id: WorldEntityId,
+    anchor_x: f32,
+    last_x: f32,
+    direction: i8,
+    travel: f32,
+    visual_offset: f32,
+    last_pet_at: f64,
+}
+
+const RUB_REVERSAL_PX: f32 = 24.0;
+const RUB_PET_COOLDOWN_SECS: f64 = 0.85;
+
+impl FurRub {
+    fn start(target: StableVoxelObjectRef, id: WorldEntityId, cursor_x: f32, now: f64) -> Self {
+        Self {
+            target,
+            id,
+            anchor_x: cursor_x,
+            last_x: cursor_x,
+            direction: 0,
+            travel: 0.0,
+            visual_offset: 0.0,
+            last_pet_at: now,
+        }
+    }
+
+    /// Track back-and-forth lateral stroking across fur. Returns `true` only when
+    /// a genuine stroke reversal completes past the cooldown so holding still never spams.
+    fn advance(&mut self, cursor_x: f32, now: f64) -> bool {
+        if !cursor_x.is_finite() {
+            return false;
+        }
+        let dx = cursor_x - self.last_x;
+        self.last_x = cursor_x;
+        self.visual_offset = ((cursor_x - self.anchor_x) / 140.0).clamp(-0.24, 0.24);
+        if dx.abs() < 1.5 {
+            return false;
+        }
+        let sign = if dx > 0.0 { 1 } else { -1 };
+        if self.direction == 0 {
+            self.direction = sign;
+            self.travel = dx.abs();
+            return false;
+        }
+        if sign == self.direction {
+            self.travel = (self.travel + dx.abs()).min(160.0);
+            return false;
+        }
+        let crossed = self.travel >= RUB_REVERSAL_PX;
+        self.direction = sign;
+        self.travel = dx.abs();
+        self.anchor_x = self.anchor_x * 0.5 + cursor_x * 0.5;
+        if crossed && now - self.last_pet_at >= RUB_PET_COOLDOWN_SECS {
+            self.last_pet_at = now;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 #[derive(Resource, Default)]
 pub(super) struct HandInteraction {
     pub ground: Option<Vec3>,
     ground_hover: bool,
     pressed: Option<(StableVoxelObjectRef, f64, Vec2)>,
+    pending_pluck: Option<(VoxelTileCoord, f64)>,
     pub held: Option<WorldEntityId>,
     pub placement_valid: Option<bool>,
     #[cfg(feature = "gpu-runtime")]
@@ -127,11 +192,24 @@ pub(super) struct HandInteraction {
     direct_prey_aim: Option<DirectPreyAim>,
     release_until: f64,
     stroke: Option<(WorldEntityId, f64)>,
+    rub: Option<FurRub>,
+    purr_cue: Option<Vec3>,
     pub position: Option<Vec3>,
     last_tile_click: Option<(VoxelTileCoord, f64)>,
     resume_follow_after_drop: bool,
     #[cfg(any(feature = "gpu-runtime", test))]
     reopened_chime: Option<ReopenedChimeGrip>,
+}
+
+impl HandInteraction {
+    pub(super) fn is_stroking(&self, id: WorldEntityId) -> bool {
+        self.stroke.is_some_and(|(target, _)| target == id)
+            || self.rub.is_some_and(|rub| rub.id == id)
+    }
+
+    pub(super) fn take_purr_cue(&mut self) -> Option<Vec3> {
+        self.purr_cue.take()
+    }
 }
 const STROKE_SECONDS: f64 = 0.42;
 
@@ -194,6 +272,21 @@ fn grab_intent_target(
         StableVoxelRefKind::Creature | StableVoxelRefKind::Resource
     ) && world?.can_begin_player_hold(id))
     .then_some(target)
+}
+
+fn ripe_garden_tile(
+    hovered: Option<StableVoxelObjectRef>,
+    world: Option<&alife_world::HeadlessWorld>,
+) -> Option<VoxelTileCoord> {
+    let world = world?;
+    if world.player_held_object().is_some() {
+        return None;
+    }
+    let tile = hovered
+        .filter(|s| s.kind == StableVoxelRefKind::Tile)
+        .and_then(|s| s.tile)?;
+    (world.orchard_gesture(tile) == Some(alife_world::orchard::OrchardGesture::Pick))
+        .then_some(tile)
 }
 #[cfg(any(feature = "gpu-runtime", test))]
 struct ReopenedChimeGrip {
@@ -802,6 +895,18 @@ pub(super) fn input(
         #[cfg(not(feature = "gpu-runtime"))]
         let grab_target = None::<StableVoxelObjectRef>;
         hand.pressed = grab_target.and_then(|s| window.cursor_position().map(|p| (s, now, p)));
+        #[cfg(feature = "gpu-runtime")]
+        {
+            hand.pending_pluck = if grab_target.is_none() {
+                ripe_garden_tile(
+                    selection.hovered,
+                    runtime.as_deref().map(|runtime| runtime.runtime.world()),
+                )
+                .map(|tile| (tile, now))
+            } else {
+                None
+            };
+        }
         if let Some(s) = selection
             .hovered
             .filter(|s| s.kind == StableVoxelRefKind::Creature)
@@ -836,6 +941,14 @@ pub(super) fn input(
         {
             hand.stroke = None;
         }
+        if !window.focused
+            || keyboard.just_pressed(KeyCode::Escape)
+            || !mouse.pressed(MouseButton::Right)
+            || mouse.pressed(MouseButton::Left)
+            || runtime.runtime.world().player_held_object().is_some()
+        {
+            hand.rub = None;
+        }
         let pet_press = window.focused
             && !keyboard.just_pressed(KeyCode::Escape)
             && !mouse.pressed(MouseButton::Left)
@@ -858,6 +971,42 @@ pub(super) fn input(
             if outcome == care_dock::Evidence::Queued {
                 selection.selected = Some(target);
                 hand.stroke = Some((id, now));
+                if let Some(cursor) = window.cursor_position() {
+                    hand.rub = Some(FurRub::start(target, id, cursor.x, now));
+                }
+                if let Some(pos) = runtime.runtime.world().entity(id).map(|o| o.position) {
+                    hand.purr_cue = Some(Vec3::new(pos.x, pos.y, pos.z));
+                }
+            }
+        } else if let (Some(mut rub), Some(cursor)) = (hand.rub, window.cursor_position()) {
+            let alive = runtime
+                .runtime
+                .world()
+                .entity(rub.id)
+                .is_some_and(|o| o.kind == WorldObjectKind::Agent && !o.consumed);
+            if alive {
+                let completed_stroke = rub.advance(cursor.x, now);
+                hand.rub = Some(rub);
+                if completed_stroke {
+                    if let (Some(ux), Some(frame)) = (ux.as_deref_mut(), frame.as_deref_mut()) {
+                        let outcome = care_dock::dispatch(
+                            care_dock::Action::Pet,
+                            Some(rub.target),
+                            ux,
+                            Some(&mut runtime.runtime),
+                            frame,
+                        );
+                        if outcome == care_dock::Evidence::Queued {
+                            if let Some(pos) =
+                                runtime.runtime.world().entity(rub.id).map(|o| o.position)
+                            {
+                                hand.purr_cue = Some(Vec3::new(pos.x, pos.y, pos.z));
+                            }
+                        }
+                    }
+                }
+            } else {
+                hand.rub = None;
             }
         }
         if hand.held.is_some() && runtime.runtime.world().player_held_object() != hand.held {
@@ -998,6 +1147,7 @@ pub(super) fn input(
                 hand.release_until = now + 0.18;
             }
             hand.pressed = None;
+            hand.pending_pluck = None;
         } else if let Some((target, started, _)) = hand.pressed {
             let hold_delay = settings.as_deref().map_or_else(
                 || hold_activation_delay_secs(target.kind),
@@ -1026,6 +1176,29 @@ pub(super) fn input(
                     }
                 }
                 hand.pressed = None;
+            }
+        } else if let Some((tile, started)) = hand.pending_pluck {
+            let pluck_delay = settings.as_deref().map_or_else(
+                || hold_activation_delay_secs(StableVoxelRefKind::Resource),
+                |s| {
+                    s.live_preview()
+                        .accessibility
+                        .hold_to_grab_timing
+                        .delay_seconds(true)
+                },
+            );
+            if hand.held.is_none() && now - started >= pluck_delay {
+                if let Ok(alife_world::orchard::OrchardReceipt::Picked(fruit_id)) =
+                    runtime.runtime.tend_player_orchard(tile)
+                {
+                    if runtime.runtime.begin_player_hold(fruit_id).is_ok() {
+                        hand.held = Some(fruit_id);
+                    }
+                    if let Some(frame) = frame.as_deref_mut() {
+                        frame.refresh_world_objects(runtime.runtime.world());
+                    }
+                }
+                hand.pending_pluck = None;
             }
         }
         if hand.held.is_some() {
@@ -1078,6 +1251,7 @@ pub(super) fn input(
         }
         // A committed hold or stroke takes priority over the hovered body.
         let contact = contact_id(&hand)
+            .or_else(|| hand.rub.map(|rub| rub.id))
             .or_else(|| hand.stroke.map(|(id, _)| id))
             .or_else(|| selection.hovered.and_then(|target| target.stable_id));
         hand.ground_hover = contact.is_none();
@@ -1162,7 +1336,7 @@ pub(super) fn animate(
     }
     let mut contact = hand.position;
     let mut hover = None;
-    if visible && hand.stroke.is_none() && matches!(state, 0 | 1) {
+    if visible && hand.stroke.is_none() && hand.rub.is_none() && matches!(state, 0 | 1) {
         if let (Projection::Perspective(lens), Some((viewport, cursor)), Some(point)) =
             (projection, pointer, contact)
         {
@@ -1214,9 +1388,14 @@ pub(super) fn animate(
         if let Some(hover) = hover {
             *transform = hover;
         } else if let Some(contact) = contact {
-            let stroke = hand.stroke.map_or(Vec3::ZERO, |(_, start)| {
-                stroke_offset(start, time.elapsed_secs_f64(), camera.rotation, extent)
-            });
+            let stroke = if let Some(rub) = hand.rub {
+                pointer_scale(extent, false)
+                    * (camera.rotation * Vec3::X * rub.visual_offset - Vec3::Y * 0.04)
+            } else {
+                hand.stroke.map_or(Vec3::ZERO, |(_, start)| {
+                    stroke_offset(start, time.elapsed_secs_f64(), camera.rotation, extent)
+                })
+            };
             *transform = pose_transform(camera.rotation, contact + stroke, extent, state);
             if visible && hand.ground_hover && matches!(state, 0 | 4) {
                 clear_ground(&mut transform, state, contact, |at| surface.height(at));
@@ -1318,6 +1497,8 @@ pub(super) fn cancel_for_menu(world: &mut World) {
         hand.pressed = None;
         hand.stroke = None;
         hand.last_tile_click = None;
+        hand.pending_pluck = None;
+        hand.rub = None;
         #[cfg(feature = "gpu-runtime")]
         {
             hand.flick = None;
@@ -1928,5 +2109,49 @@ mod tests {
         assert_eq!(world.release_player_hold().unwrap(), Some(id));
         assert_eq!(world.entity(id).unwrap().position, accepted);
         assert_eq!(world.player_held_object(), None);
+    }
+
+    #[test]
+    fn fur_rub_requires_back_and_forth_reversal_and_cooldown_without_spam() {
+        let mut rub = FurRub::start(
+            target(StableVoxelRefKind::Creature, Some(WorldEntityId(7))),
+            WorldEntityId(7),
+            200.0,
+            1.0,
+        );
+        // Holding still or dragging only one direction never triggers a second receipt.
+        assert!(!rub.advance(200.0, 1.2));
+        assert!(!rub.advance(236.0, 1.4));
+        assert!(rub.visual_offset > 0.0);
+        // Reversing too early (before cooldown) does not fire.
+        assert!(!rub.advance(204.0, 1.6));
+        // Reversing past threshold after cooldown fires once, then cools down again.
+        assert!(rub.advance(245.0, 1.95));
+        assert!(!rub.advance(210.0, 2.1));
+        assert!(!rub.advance(250.0, 2.25));
+        assert!(rub.advance(210.0, 2.9));
+    }
+
+    #[test]
+    fn ripe_garden_tile_detects_only_ready_orchard_beds() {
+        let mut world = alife_world::HeadlessWorld::new(26);
+        world.enable_island_v2_for_new_game().unwrap();
+        let tile = VoxelTileCoord::new(95, 190);
+        let tile_ref = StableVoxelObjectRef {
+            kind: StableVoxelRefKind::Tile,
+            stable_id: None,
+            chunk: VoxelChunkCoord::for_tile(16, tile),
+            tile: Some(tile),
+        };
+        assert_eq!(ripe_garden_tile(Some(tile_ref), Some(&world)), None);
+        world.tend_orchard(tile).unwrap();
+        assert_eq!(ripe_garden_tile(Some(tile_ref), Some(&world)), None);
+        for _ in 0..8_000 {
+            world.try_advance_tick().unwrap();
+            if ripe_garden_tile(Some(tile_ref), Some(&world)).is_some() {
+                break;
+            }
+        }
+        assert_eq!(ripe_garden_tile(Some(tile_ref), Some(&world)), Some(tile));
     }
 }

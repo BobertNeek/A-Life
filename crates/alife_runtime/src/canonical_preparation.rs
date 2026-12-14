@@ -199,6 +199,114 @@ fn route_observed_focal_candidates_with_active(
     ))
 }
 
+pub fn route_observed_focal_candidates_with_novelty(
+    draft: &PerceptionFrameDraft,
+    attention: &AttentionFrame,
+    binding: Option<&GroundedCandidateBinding>,
+    novelty: f32,
+) -> Result<PerceptionFrameDraft, ScaffoldContractError> {
+    attention.validate_contract()?;
+    if attention.organism_id != draft.organism_id() || attention.world_tick != draft.tick() {
+        return Err(ScaffoldContractError::InvalidDecisionEvidence);
+    }
+    if let Some(binding) = binding.filter(|binding| binding.coverage_plan().is_some()) {
+        let focal = attention.focal_targets.first().and_then(|identity| {
+            if let StableFocusIdentity::TrackedObject(id) = identity {
+                Some(*id)
+            } else {
+                None
+            }
+        });
+        let initial_work = draft
+            .candidate_opportunity_coverage()
+            .map_or(0, |r| r.work_units());
+        let (candidates, receipt) =
+            binding.candidates_for_focus_with_coverage(draft, focal, initial_work)?;
+        let observed = match receipt {
+            Some(receipt) => draft
+                .clone()
+                .with_candidates_and_opportunity_coverage(candidates, receipt)?,
+            None => draft.clone().with_candidates(candidates)?,
+        };
+        return route_focal_candidates_with_novelty(&observed, attention, novelty);
+    }
+    let Some(StableFocusIdentity::TrackedObject(focal_object)) = attention.focal_targets.first()
+    else {
+        return route_focal_candidates_with_novelty(draft, attention, novelty);
+    };
+    let Some(slot) = draft
+        .grounded_object_slots()
+        .iter()
+        .find(|slot| slot.tracked_object_id == *focal_object)
+    else {
+        return route_focal_candidates_with_novelty(draft, attention, novelty);
+    };
+    if draft.candidates().iter().any(|candidate| {
+        candidate.observation == CandidateObservationRef::ObjectSlot(slot.slot_index)
+    }) {
+        return route_focal_candidates_with_novelty(draft, attention, novelty);
+    }
+    let Some(binding) = binding else {
+        return route_focal_candidates_with_novelty(draft, attention, novelty);
+    };
+    let candidates = binding.candidates_for_focus(draft, Some(*focal_object))?;
+    let observed = draft.clone().with_candidates(candidates)?;
+    route_focal_candidates_with_novelty(&observed, attention, novelty)
+}
+
+fn route_focal_candidates_with_novelty(
+    draft: &PerceptionFrameDraft,
+    attention: &AttentionFrame,
+    novelty: f32,
+) -> Result<PerceptionFrameDraft, ScaffoldContractError> {
+    let Some(alife_core::StableFocusIdentity::TrackedObject(focal_id)) =
+        attention.focal_targets.first().copied()
+    else {
+        return draft.clone().with_remembered_novelty(novelty);
+    };
+    let Some(focal_slot) = draft
+        .grounded_object_slots()
+        .iter()
+        .position(|slot| slot.tracked_object_id == focal_id)
+        .and_then(|index| u16::try_from(index).ok())
+    else {
+        return draft.clone().with_remembered_novelty(novelty);
+    };
+
+    let mut candidates = draft.candidates().to_vec();
+    let already_ordered = candidates.windows(2).all(|pair| {
+        let a_non_focal = !matches!(
+            pair[0].observation,
+            CandidateObservationRef::ObjectSlot(slot) if slot == focal_slot
+        );
+        let b_non_focal = !matches!(
+            pair[1].observation,
+            CandidateObservationRef::ObjectSlot(slot) if slot == focal_slot
+        );
+        (a_non_focal, pair[0].candidate_index) <= (b_non_focal, pair[1].candidate_index)
+    });
+    if already_ordered {
+        return draft.clone().with_remembered_novelty(novelty);
+    }
+    candidates.sort_by_key(|candidate| {
+        (
+            !matches!(
+                candidate.observation,
+                CandidateObservationRef::ObjectSlot(slot) if slot == focal_slot
+            ),
+            candidate.candidate_index,
+        )
+    });
+    for (index, candidate) in candidates.iter_mut().enumerate() {
+        candidate.candidate_index =
+            u16::try_from(index).map_err(|_| ScaffoldContractError::InvalidActionCandidate)?;
+    }
+
+    draft
+        .clone()
+        .with_candidates_and_remembered_novelty(candidates, novelty)
+}
+
 pub fn route_observed_focal_candidates(
     draft: &PerceptionFrameDraft,
     attention: &AttentionFrame,
@@ -314,6 +422,27 @@ pub fn cognitive_context_with_projection(
 ) -> Result<CognitiveContextFrame, ScaffoldContractError> {
     context.cognitive_projection = Some(projection);
     context.validate_contract()?;
+    Ok(context)
+}
+
+/// Attaches both `attention` and `projection` to `context` in a single
+/// validated pass instead of validating the frame twice.
+pub fn cognitive_context_with_attention_and_projection(
+    mut context: CognitiveContextFrame,
+    attention: AttentionFrame,
+    projection: alife_core::cognitive_context::CognitiveProjectionFrame,
+) -> Result<CognitiveContextFrame, ScaffoldContractError> {
+    context.peripheral.summaries = attention.peripheral_summaries.clone();
+    context.focal.identities = attention.focal_targets.clone();
+    context.focal.salience = attention.salience_components.clone();
+    context.focal.hysteresis = attention.hysteresis;
+    context.budget.peripheral_capacity = attention.budget_receipt.peripheral_capacity;
+    context.budget.focal_capacity = attention.budget_receipt.focal_capacity;
+    context.budget.work_used = attention.budget_receipt.work_units;
+    context.budget.work_limit = attention.budget_receipt.work_units;
+    context.attention = attention;
+    context.cognitive_projection = Some(projection);
+    context.validate_contract_with_validated_projection()?;
     Ok(context)
 }
 
@@ -455,6 +584,7 @@ pub fn cognitive_projection_for_draft(
     }
 
     let forecast_available = predictor.has_acquired_state();
+    let prepared_source = predictor.prepare_source_state(&source_state)?;
     let mut object_priors = BTreeMap::<TrackedObjectId, NormalizedScalar>::new();
     let mut candidates = Vec::with_capacity(draft.candidates().len());
     for (index, candidate) in draft.candidates().iter().enumerate() {
@@ -477,23 +607,17 @@ pub fn cognitive_projection_for_draft(
             let object_prior = object_priors.entry(id).or_insert(NormalizedScalar(0.0));
             *object_prior = NormalizedScalar(object_prior.raw().max(prior_residual.raw()));
         }
-        let command = candidate.to_command(draft.organism_id(), candidate.sensor_confidence)?;
-        let hypothetical_bundle =
-            alife_core::arbitrate_gpu_selected_command_into_factorized_bundle(
-                draft.organism_id(),
-                sequence_id,
-                draft.tick(),
-                Vec::new(),
-                &command,
-                None,
-                false,
-            )?;
-        let motor_condition = JointMotorCondition::from_bundle(&hypothetical_bundle)?;
-        let mut prediction = predictor.predict(&source_state, &motor_condition)?;
+        let motor_condition = JointMotorCondition::from_single_candidate_direct(candidate)?;
+        let mut prediction =
+            predictor.predict_prepared(&prepared_source, &source_state, &motor_condition)?;
         prediction.source_digest = source_digest;
+        let candidate_feature_digest = match recall.candidate_feature_digest(index) {
+            Some(digest) => digest,
+            None => candidate.feature_digest()?,
+        };
         candidates.push(alife_core::cognitive_context::CognitiveCandidateInput {
             candidate_index: expected_index,
-            candidate_feature_digest: candidate.feature_digest()?,
+            candidate_feature_digest,
             tracked_object_id,
             prediction,
             forecast_available,
@@ -671,6 +795,22 @@ pub fn apply_prediction_evidence(
     errors: &[f32],
     category_coverage: alife_core::predictive::PredictionCategoryCoverage,
 ) -> Result<f32, ScaffoldContractError> {
+    let (prediction, mean_absolute_error) =
+        build_prediction_evidence(&context.prediction, target, errors, category_coverage)?;
+    context.prediction = prediction;
+    context.validate_contract()?;
+    Ok(mean_absolute_error)
+}
+
+/// Builds the updated `CognitivePredictionView` and mean absolute error from an
+/// existing validated view without cloning or re-validating the enclosing
+/// `CognitiveContextFrame`.
+pub fn build_prediction_evidence(
+    base: &alife_core::cognitive_context::CognitivePredictionView,
+    target: &PredictionTargetReceipt,
+    errors: &[f32],
+    category_coverage: alife_core::predictive::PredictionCategoryCoverage,
+) -> Result<(alife_core::cognitive_context::CognitivePredictionView, f32), ScaffoldContractError> {
     let bounded_errors = errors
         .iter()
         .map(|error| error.abs().clamp(0.0, 1.0))
@@ -680,20 +820,20 @@ pub fn apply_prediction_evidence(
     } else {
         bounded_errors.iter().copied().sum::<f32>() / bounded_errors.len() as f32
     };
-    context.prediction.source_digest = target.source_digest;
-    context.prediction.semantic_state_abi = target.source_state.abi_version;
-    context.prediction.source_state = Some(target.source_state.clone());
-    context.prediction.prediction_error = bounded_errors
+    let mut prediction = base.clone();
+    prediction.source_digest = target.source_digest;
+    prediction.semantic_state_abi = target.source_state.abi_version;
+    prediction.source_state = Some(target.source_state.clone());
+    prediction.prediction_error = bounded_errors
         .iter()
         .copied()
         .map(NormalizedScalar::new)
         .collect::<Result<Vec<_>, _>>()?;
-    context.prediction.motor_condition_magnitude =
+    prediction.motor_condition_magnitude =
         NormalizedScalar::new(target.motor_condition_magnitude.clamp(0.0, 1.0))?;
-    context.prediction.category_coverage = Some(category_coverage);
-
-    context.validate_contract()?;
-    Ok(mean_absolute_error)
+    prediction.category_coverage = Some(category_coverage);
+    prediction.validate_contract()?;
+    Ok((prediction, mean_absolute_error))
 }
 
 pub fn attention_selection_policy_for(

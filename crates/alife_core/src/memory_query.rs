@@ -406,6 +406,16 @@ impl EpisodicDecisionKeyV2 {
         final_frame_digest: PerceptionFrameDigest,
     ) -> Result<Self, ScaffoldContractError> {
         query.validate_contract()?;
+        Self::try_new_validated(query, retrieval_context_digest, final_frame_digest)
+    }
+
+    pub(crate) fn try_new_validated(
+        query: CandidateMemoryQueryV2,
+        retrieval_context_digest: PerceptionContextDigest,
+        final_frame_digest: PerceptionFrameDigest,
+    ) -> Result<Self, ScaffoldContractError> {
+        #[cfg(debug_assertions)]
+        query.validate_contract()?;
         if query.base_frame_digest.0 == final_frame_digest.0 {
             return Err(ScaffoldContractError::InvalidMemoryQuery);
         }

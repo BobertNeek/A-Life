@@ -9,6 +9,8 @@ fn member(id: u64, genome: u64, born: u64, parents: &[u64]) -> Member {
         founder: parents.is_empty(),
         alive: true,
         name: format!("Individual {id}"),
+        brain_tier: "N512",
+        promotion: pedigree::PromotionEligibility::Eligible,
     }
 }
 pub(super) fn family() -> Album {
@@ -125,4 +127,56 @@ fn switching_windows_preserves_name_and_discards_background_requests() {
         world.resource::<State>().promotion_name.as_deref(),
         Some("Birchy")
     );
+}
+
+#[test]
+fn promotion_eligibility_and_tier_badges_distinguish_n512_n2048_and_ineligible_states() {
+    use pedigree::PromotionEligibility;
+
+    let mut n2048_adult = member(10, 210, 0, &[]);
+    n2048_adult.brain_tier = "N2048";
+    n2048_adult.promotion = PromotionEligibility::Eligible;
+
+    let mut n2048_juvenile = member(11, 211, 5, &[210]);
+    n2048_juvenile.brain_tier = "N2048";
+    n2048_juvenile.promotion = PromotionEligibility::Immature;
+
+    let mut archived_no_ckpt = member(12, 212, 0, &[]);
+    archived_no_ckpt.alive = false;
+    archived_no_ckpt.brain_tier = "N512";
+    archived_no_ckpt.promotion = PromotionEligibility::NoRetainedCheckpoint;
+
+    let album = Album::new([n2048_adult, n2048_juvenile, archived_no_ckpt], Some(10)).unwrap();
+    assert_eq!(album.members[&10].brain_tier, "N2048");
+    assert_eq!(album.members[&10].promotion.label(), "Eligible to promote");
+    assert_eq!(album.members[&11].brain_tier, "N2048");
+    assert_eq!(
+        album.members[&11].promotion.label(),
+        "Juvenile · adult required"
+    );
+    assert_eq!(album.members[&12].brain_tier, "N512");
+    assert_eq!(
+        album.members[&12].promotion.label(),
+        "No retained checkpoint"
+    );
+    assert_eq!(
+        PromotionEligibility::UnsupportedTier.label(),
+        "Unsupported tier"
+    );
+}
+
+#[test]
+fn colony_chronicle_computes_generation_depth_and_honest_trait_bands() {
+    let album = family();
+    assert_eq!(album.generation_of(1), 1);
+    assert_eq!(album.generation_of(3), 2);
+    assert_eq!(album.generation_of(8), 3);
+    assert_eq!(album.max_generation(), 3);
+
+    assert_eq!(TraitBand::format_band(TraitBand::from_samples([])), "—");
+    let band = TraitBand::from_samples([0.40, 0.50, 0.60]).unwrap();
+    assert!((band.mean - 0.50).abs() < 1e-6);
+    assert!((band.min - 0.40).abs() < 1e-6);
+    assert!((band.max - 0.60).abs() < 1e-6);
+    assert_eq!(TraitBand::format_band(Some(band)), "0.50 (0.40–0.60)");
 }

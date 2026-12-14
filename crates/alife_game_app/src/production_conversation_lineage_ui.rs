@@ -53,6 +53,7 @@ use crate::{
     Fvr05ProductionUxStateResource, GameAppShellError, ProductionVoxelLaunchSummary,
 };
 
+mod bubbles;
 pub(crate) mod composer;
 pub(crate) mod kinship;
 mod naming;
@@ -1099,6 +1100,7 @@ pub fn install_production_conversation_lineage_ui(
     let layout = LineageLabLayout::for_resolution(summary.resolution.0, summary.resolution.1);
     app.insert_resource(layout);
     spawn_ui(app, layout);
+    bubbles::install(app);
     kinship::install(app);
     app.add_systems(
         Update,

@@ -54,16 +54,7 @@ impl CanonicalNewGame {
                 4 => u64::from(phenotype.development.maturation_duration_ticks) / 3,
                 _ => 0,
             };
-            let mut biology = BiochemistryState::new_with_age(&phenotype, now, Tick::new(age))?;
-            if let Some(vitals) = self.world.island_vitals(record.organism_id()) {
-                biology.apply_hydration_stress_sync(
-                    &phenotype,
-                    alife_core::HydrationStressSync {
-                        dehydration: Some(1.0 - vitals.hydration),
-                        ..Default::default()
-                    },
-                )?;
-            }
+            let biology = BiochemistryState::new_with_age(&phenotype, now, Tick::new(age))?;
             if let Some((a, b)) = parents {
                 let appearance = CreatureAppearanceGenome::offspring_from_parents(
                     creatures[a].appearance,

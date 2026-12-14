@@ -105,7 +105,7 @@ impl GpuLiveBrainRuntime {
             sensor_profile: self.sensor_profile,
             residents: self.residents.clone(),
             memory: self.memories.get(&raw).ok_or("memory missing")?.clone(),
-            topology: self.topologies.get(&raw).ok_or("topology missing")?.clone(),
+            topology: (**self.topologies.get(&raw).ok_or("topology missing")?).clone(),
         };
         Ok((room, gpu))
     }
@@ -505,6 +505,7 @@ impl WorkbenchRoom {
                     .cognitive_context()
                     .cloned()
                     .ok_or("cognitive context missing")?,
+                cognitive_context_digest: None,
                 work: row.work,
                 v11_work: row.v11_work,
                 pre_action: row.pre_action,

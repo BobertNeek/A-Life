@@ -12,9 +12,10 @@ use alife_world::{
 use super::*;
 use crate::gpu_live_runtime::{
     gpu_sleep_state_label, replay_patches_for_checkpoint, synchronize_resident_from_record,
-    GpuSleepScheduler,
+    GpuSleepScheduler, StoredCognitiveContext,
 };
 use alife_runtime::canonical_preparation::sleep_consolidation_config_for;
+use std::sync::Arc;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -288,9 +289,11 @@ impl GpuLiveBrainRuntime {
         resident.language_grounding = input.language;
         resident.life_statistics = input.life_statistics;
         resident.attention_hysteresis = input.cognitive.cognitive_context.attention.hysteresis;
-        resident.last_cognitive_context = Some(input.cognitive.cognitive_context);
+        resident.last_cognitive_context = Some(StoredCognitiveContext::Materialized(Arc::new(
+            input.cognitive.cognitive_context,
+        )));
         resident.predictor = input.cognitive.predictor;
-        resident.last_selected_motor_bundle = input.cognitive.selected_motor_bundle;
+        resident.last_selected_motor_bundle = input.cognitive.selected_motor_bundle.map(Arc::new);
         resident.last_cognitive_work = input.cognitive.cognitive_work;
         resident.last_sleep_work = input.cognitive.last_sleep_work;
         resident.last_structural_edit_receipts = input.cognitive.structural_edit_receipts;
@@ -299,7 +302,7 @@ impl GpuLiveBrainRuntime {
         self.sealed_patches.clear();
         self.last_sealed_patches.clear();
         self.memories.insert(raw, memory);
-        self.topologies.insert(raw, concepts);
+        self.topologies.insert(raw, Arc::new(concepts));
         self.world = world;
         self.backend = alife_runtime::GpuAuthoritativeSession::new(
             target,

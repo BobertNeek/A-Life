@@ -364,8 +364,8 @@ fn homologous_chemistry_and_brain_settings_recombine_and_survive_extreme_mutatio
 fn reproductive_threshold_and_temperature_tolerance_modulate_chemistry_symmetrically_and_roundtrip()
 {
     use alife_core::{
-        BiochemistryState, BodyEventDelta, HydrationStressSync, N2048ExperimentalGraphV1,
-        NeuralReceptorClass, SensorChannelKind, SensorProfile,
+        BiochemistryState, BodyEventDelta, N2048ExperimentalGraphV1, SensorChannelKind,
+        SensorProfile,
     };
 
     let baseline_genome = early_mammal(0xE10_7001);
@@ -498,38 +498,15 @@ fn reproductive_threshold_and_temperature_tolerance_modulate_chemistry_symmetric
         "temperature_tolerance must modulate thermal cortisol symmetrically: sens={sens_cort}, base={base_cort}, hardy={hardy_cort}"
     );
 
-    // 3. HydrationStressSync sets Extension1 (thirst) and pulses Cortisol + PlasticityAversive cleanly.
-    let mut bio = BiochemistryState::new(&hardy, Tick(4_080)).unwrap();
-    let base_cortisol = bio.homeostasis.hormones.cortisol;
-    let base_aversive = bio
-        .neural_receptor_frame(&hardy)
-        .unwrap()
-        .activation_for(NeuralReceptorClass::PlasticityAversive);
-    bio.apply_hydration_stress_sync(
-        &hardy,
-        HydrationStressSync {
-            dehydration: Some(0.72),
-            cortisol_pulse: 0.25,
-        },
-    )
-    .unwrap();
-    assert!((bio.homeostasis.drives.extension[1] - 0.72).abs() < 1e-6);
-    assert!((bio.homeostasis.hormones.cortisol - (base_cortisol + 0.25)).abs() < 1e-5);
-    let pulsed_aversive = bio
-        .neural_receptor_frame(&hardy)
-        .unwrap()
-        .activation_for(NeuralReceptorClass::PlasticityAversive);
-    assert!(pulsed_aversive > base_aversive + 0.20);
-    let after_decay = bio
+    // 3. Mutated genomes and advanced biochemistry round-trip through JSON identically.
+    let bio = BiochemistryState::new(&hardy, Tick(4_080)).unwrap();
+    let after_step = bio
         .advance(Tick(4_081), BodyEventDelta::zero(), &hardy)
         .unwrap();
-    assert!(after_decay.homeostasis.hormones.cortisol < bio.homeostasis.hormones.cortisol);
-
-    // 4. Mutated genomes and synced biochemistry round-trip through JSON identically.
     for (genome, state) in [
         (&low_repro_genome, high_state),
         (&hardy_genome, bio),
-        (&sensitive_genome, after_decay),
+        (&sensitive_genome, after_step),
     ] {
         let restored_genome: CreatureGenome =
             serde_json::from_slice(&serde_json::to_vec(genome).unwrap()).unwrap();

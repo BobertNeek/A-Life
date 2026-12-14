@@ -7,12 +7,13 @@ const SETTLE: f32 = 0.045;
 
 impl HeadlessWorld {
     pub fn can_roll_toy(&self, id: WorldEntityId) -> bool {
-        self.player_held_object().is_none() && self.loose_ball(id)
+        self.player_held_object().is_none() && self.loose_rollable(id)
     }
 
-    fn loose_ball(&self, id: WorldEntityId) -> bool {
+    fn loose_rollable(&self, id: WorldEntityId) -> bool {
         self.entity(id).is_some_and(|o| {
-            o.kind == WorldObjectKind::Ball
+            (o.kind == WorldObjectKind::Ball
+                || (o.kind == WorldObjectKind::Food && self.autonomous_critter(id).is_none()))
                 && !o.consumed
                 && o.carried_by.is_none()
                 && !o.activity_hold
@@ -98,7 +99,7 @@ impl HeadlessWorld {
         let mut rolls = std::mem::take(&mut self.toy_rolls);
         rolls.retain(|&raw, remaining| {
             let id = WorldEntityId(raw);
-            if !self.loose_ball(id) {
+            if !self.loose_rollable(id) {
                 return false;
             }
             let ball = &self.objects[&raw];
@@ -142,7 +143,7 @@ impl crate::WorldSaveState {
             .iter()
             .filter(|o| {
                 self.toy_rolls.contains_key(&o.id.raw())
-                    && o.kind == WorldObjectKind::Ball
+                    && matches!(o.kind, WorldObjectKind::Ball | WorldObjectKind::Food)
                     && !o.consumed
                     && o.carried_by.is_none()
                     && !o.activity_hold

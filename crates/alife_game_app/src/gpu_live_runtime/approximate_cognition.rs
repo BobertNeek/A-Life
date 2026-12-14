@@ -180,8 +180,6 @@ pub(super) fn prepare_row(job: &CpuPreparationJob<'_>, measure: bool) -> CpuPrep
             input.policy,
         )?;
         hysteresis = Some(attention.hysteresis);
-        let routed =
-            route_observed_focal_candidates(draft, &attention, input.candidate_binding.as_ref())?;
         let novelty = attention
             .focal_targets
             .first()
@@ -194,7 +192,13 @@ pub(super) fn prepare_row(job: &CpuPreparationJob<'_>, measure: bool) -> CpuPrep
                 _ => None,
             })
             .unwrap_or(0.0);
-        let routed = routed.with_remembered_novelty(novelty)?;
+        let routed =
+            alife_runtime::canonical_preparation::route_observed_focal_candidates_with_novelty(
+                draft,
+                &attention,
+                input.candidate_binding.as_ref(),
+                novelty,
+            )?;
         timing.attention_context_wall_ns = started.map_or(0, elapsed_ns);
         stage = "focused runtime recall";
         let started = measure.then(Instant::now);
@@ -230,7 +234,6 @@ pub(super) fn prepare_row(job: &CpuPreparationJob<'_>, measure: bool) -> CpuPrep
         if refresh_summary || recall_changed {
             next.summary = Some(Arc::new(context.clone()));
         }
-        context = cognitive_context_with_attention(context, attention)?;
         timing.routed_context_wall_ns = leaf_started.map_or(0, elapsed_ns);
         let leaf_started = measure.then(Instant::now);
         let projection = cognitive_projection_for_draft(
@@ -240,12 +243,15 @@ pub(super) fn prepare_row(job: &CpuPreparationJob<'_>, measure: bool) -> CpuPrep
             predictor,
             &next.object_evidence,
         )?;
-        context = cognitive_context_with_projection(context, projection)?;
+        context =
+            alife_runtime::canonical_preparation::cognitive_context_with_attention_and_projection(
+                context, attention, projection,
+            )?;
         timing.cognitive_projection_wall_ns = leaf_started.map_or(0, elapsed_ns);
         let leaf_started = measure.then(Instant::now);
-        let mut recall = recall.with_cognitive_context(context)?;
+        let mut recall = recall.with_validated_cognitive_context_runtime(context)?;
         memory.bank().populate_blockage_support(&mut recall)?;
-        let (frame, memory_recall) = recall.finalize(routed)?;
+        let (frame, memory_recall) = recall.finalize_validated(routed)?;
         timing.routed_finalize_wall_ns = leaf_started.map_or(0, elapsed_ns);
         timing.topology_concept_wall_ns = started.map_or(0, elapsed_ns);
         stage = "GPU memory upload";
@@ -265,11 +271,16 @@ pub(super) fn prepare_row(job: &CpuPreparationJob<'_>, measure: bool) -> CpuPrep
             context_digest: frame.context().canonical_digest(),
             final_frame_digest: frame.frame_digest(),
         };
-        let memory_upload =
-            GpuMemoryContextUpload::try_from_finalized(&frame, &memory_recall, binding, slot)
-                .map_err(super::cpu_preparation::upload_error)?
-                .bind_neural_receptor_effects(input.receptor_effects)
-                .map_err(|_| ScaffoldContractError::InvalidDecisionEvidence)?;
+        let memory_upload = GpuMemoryContextUpload::try_from_finalized_runtime(
+            &frame,
+            &memory_recall,
+            binding,
+            slot,
+            input.forecast_enabled,
+        )
+        .map_err(super::cpu_preparation::upload_error)?
+        .bind_neural_receptor_effects(input.receptor_effects)
+        .map_err(|_| ScaffoldContractError::InvalidDecisionEvidence)?;
         timing.gpu_upload_wall_ns = started.map_or(0, elapsed_ns);
         if !slots
             .iter()

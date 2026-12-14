@@ -78,6 +78,15 @@ impl HeadlessWorld {
     }
 
     pub(super) fn thermal_contact_severity_at(&self, own: WorldEntityId, position: Vec3f) -> f32 {
+        self.thermal_contact_severity_at_cached(own, position, None)
+    }
+
+    pub(super) fn thermal_contact_severity_at_cached(
+        &self,
+        own: WorldEntityId,
+        position: Vec3f,
+        motor_cache: Option<&HeadlessMotorCache>,
+    ) -> f32 {
         let Some(parameters) = &self.thermal_contact_candidate else {
             return 0.0;
         };
@@ -90,12 +99,23 @@ impl HeadlessWorld {
                     || object.consumed
                     || distance(position, object.position)
                         > object.radius.max(HEADLESS_CONTACT_RADIUS)
-                    || !self.solid_segment_clear_from(
-                        position,
-                        object.position,
-                        Some(object.id),
-                        self.objects.values(),
-                    )
+                    || !match motor_cache {
+                        Some(cache) => self.solid_segment_clear_from(
+                            position,
+                            object.position,
+                            Some(object.id),
+                            cache
+                                .obstacles
+                                .iter()
+                                .filter_map(|oid| self.objects.get(oid)),
+                        ),
+                        None => self.solid_segment_clear_from(
+                            position,
+                            object.position,
+                            Some(object.id),
+                            self.objects.values(),
+                        ),
+                    }
                 {
                     return None;
                 }
@@ -138,6 +158,7 @@ impl HeadlessWorld {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn advance_biology_with_thermal_candidate(
         &mut self,
         organism: OrganismId,
@@ -145,9 +166,23 @@ impl HeadlessWorld {
         event: BodyEventDelta,
         neural: Option<&NeuralEmissionFrame>,
         relief: ThermalBalanceCandidate,
-        hydration_stress_sync: alife_core::HydrationStressSync,
+        defer_biochemistry_digest: bool,
     ) -> Result<(), ScaffoldContractError> {
-        if self.disable_age_death || !hydration_stress_sync.is_empty() {
+        if defer_biochemistry_digest {
+            return self
+                .organism_registry
+                .advance_biology_body_research_v1_deferred_digest(
+                    organism,
+                    tick,
+                    event,
+                    neural,
+                    relief,
+                    alife_core::AwakeRestEventV1::NONE,
+                    !self.disable_age_death,
+                )
+                .map_err(map_organism_registry_error);
+        }
+        if self.disable_age_death {
             self.organism_registry.advance_biology_body_research_v1(
                 organism,
                 tick,
@@ -156,7 +191,6 @@ impl HeadlessWorld {
                 relief,
                 alife_core::AwakeRestEventV1::NONE,
                 !self.disable_age_death,
-                hydration_stress_sync,
             )
         } else if self.thermal_contact_candidate.is_some()
             || relief.passive_relief > 0.0

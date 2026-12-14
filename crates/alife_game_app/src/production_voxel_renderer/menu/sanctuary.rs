@@ -93,6 +93,9 @@ pub(super) struct Shelf {
     volume_dirty: bool,
     population: u16,
     founder: usize,
+    #[cfg(feature = "gpu-runtime")]
+    breeds: Vec<crate::founder_promotion::BreedChoice>,
+    #[cfg(not(feature = "gpu-runtime"))]
     breeds: Vec<(String, PathBuf)>,
     ageless: bool,
     keys: MessageCursor<KeyboardInput>,
@@ -279,7 +282,7 @@ pub(super) fn prepare(world: &mut World) {
         if entering && screen == Screen::NewWorld {
             let root = breeds_directory(world.resource());
             shelf.breeds = crate::founder_promotion::choices(&root);
-            shelf.founder = shelf.founder.min(shelf.breeds.len());
+            shelf.founder = shelf.founder.min(founder_choice_count(&shelf) - 1);
         }
         if let Some(slots) = shelf
             .scan
@@ -692,6 +695,61 @@ fn mount_settings(
     }
 }
 
+fn founder_choice_count(shelf: &Shelf) -> usize {
+    shelf.breeds.len() + 2
+}
+
+fn founder_display_label(shelf: &Shelf) -> String {
+    match shelf.founder {
+        0 => "Built-in · N512".to_string(),
+        1 => "Built-in · N2048".to_string(),
+        index => {
+            #[cfg(feature = "gpu-runtime")]
+            {
+                shelf.breeds.get(index - 2).map_or_else(
+                    || "Built-in · N512".to_string(),
+                    |breed| format!("Promoted {} · {}", breed.name, breed.badge),
+                )
+            }
+            #[cfg(not(feature = "gpu-runtime"))]
+            {
+                shelf.breeds.get(index - 2).map_or_else(
+                    || "Built-in · N512".to_string(),
+                    |(name, _)| format!("Promoted {name}"),
+                )
+            }
+        }
+    }
+}
+
+#[cfg(feature = "gpu-runtime")]
+fn selected_founder(shelf: &Shelf) -> (crate::NewGameFounderSelection, alife_core::BrainScaleTier) {
+    match shelf.founder {
+        0 => (
+            crate::NewGameFounderSelection::BuiltinNano512,
+            alife_core::BrainScaleTier::Nano512,
+        ),
+        1 => (
+            crate::NewGameFounderSelection::BuiltinStandard2048,
+            alife_core::BrainScaleTier::Standard2048,
+        ),
+        index => shelf.breeds.get(index - 2).map_or(
+            (
+                crate::NewGameFounderSelection::BuiltinNano512,
+                alife_core::BrainScaleTier::Nano512,
+            ),
+            |breed| {
+                (
+                    crate::NewGameFounderSelection::DurableLearnedFounder {
+                        manifest_path: breed.path.clone(),
+                    },
+                    breed.tier,
+                )
+            },
+        ),
+    }
+}
+
 fn mount_new(panel: &mut ChildrenSpawner<'_>, controls: &mut Controls, shelf: &Shelf) {
     panel.spawn(paper::text("Seed", 15.));
     panel.spawn((row(), group())).with_children(|row| {
@@ -716,17 +774,13 @@ fn mount_new(panel: &mut ChildrenSpawner<'_>, controls: &mut Controls, shelf: &S
         row.spawn(paper::text(shelf.population.to_string(), 19.));
         controls.button(row, Action::Sanctuary(Control::More), "More", "+", false);
     });
-    let founder = shelf
-        .founder
-        .checked_sub(1)
-        .and_then(|index| shelf.breeds.get(index))
-        .map_or("Built-in", |breed| breed.0.as_str());
+    let founder = founder_display_label(shelf);
     panel.spawn(paper::text("Founder Line", 15.));
     controls.button(
         panel,
         Action::Sanctuary(Control::Founder),
         "Founder Line",
-        founder,
+        &founder,
         shelf.founder != 0,
     );
     controls.button(
@@ -1025,7 +1079,9 @@ pub(super) fn handle(
                 Control::Shuffle => shelf.seed = random_seed(),
                 Control::Fewer => shelf.population = (shelf.population - 1).max(1),
                 Control::More => shelf.population = (shelf.population + 1).min(6),
-                Control::Founder => shelf.founder = (shelf.founder + 1) % (shelf.breeds.len() + 1),
+                Control::Founder => {
+                    shelf.founder = (shelf.founder + 1) % founder_choice_count(&shelf);
+                }
                 Control::Lifespan => shelf.ageless = !shelf.ageless,
                 Control::Create if availability == LoadAvailability::Ready => {
                     create(world, &mut shelf)
@@ -1190,16 +1246,7 @@ fn create(world: &mut World, shelf: &mut Shelf) {
     let assets_path = PathBuf::from(&ux.settings.asset_manifest_path);
     let population = shelf.population;
     let disable_age_death = shelf.ageless;
-    let founder = shelf
-        .founder
-        .checked_sub(1)
-        .and_then(|index| shelf.breeds.get(index))
-        .map_or(
-            crate::NewGameFounderSelection::BuiltinNano512,
-            |(_, manifest_path)| crate::NewGameFounderSelection::DurableLearnedFounder {
-                manifest_path: manifest_path.clone(),
-            },
-        );
+    let (founder, tier) = selected_founder(shelf);
     shelf.operation = Some(IoTaskPool::get().spawn(async move {
         let assets = alife_world::AssetManifest::from_json_file(&assets_path)
             .map_err(|error| error.to_string())?;
@@ -1220,7 +1267,7 @@ fn create(world: &mut World, shelf: &mut Shelf) {
             disable_age_death,
             save_path: save_path.clone(),
             asset_root,
-            config: crate::new_game_lifecycle::gpu_new_game_config(seed),
+            config: crate::new_game_lifecycle::gpu_new_game_config_for_tier(seed, tier),
             assets,
         };
         match crate::create_canonical_new_game_runtime_with_founder(request, founder) {
@@ -1253,8 +1300,9 @@ pub(crate) fn breed_eligible(
         .find(|record| record.world_entity_id().raw() == stable)?;
     let id = record.organism_id();
     (crate::founder_promotion::adult(record)
-        && record.genome().foundation.brain_class_id
-            == alife_core::BrainScaleTier::Nano512.default_class_id()
+        && crate::founder_promotion::supported_capacity_class_id(
+            record.genome().foundation.brain_class_id,
+        )
         && (record.lifecycle().is_alive()
             || runtime
                 .archive_retirement_receipt(id)
@@ -1448,5 +1496,79 @@ mod delete_tests {
             plate: None,
         };
         assert_eq!(slot.name(), "World 5");
+    }
+}
+
+#[cfg(all(test, feature = "gpu-runtime"))]
+mod founder_selector_tests {
+    use super::*;
+    use crate::founder_promotion::BreedChoice;
+    use alife_core::BrainScaleTier;
+
+    #[test]
+    fn founder_selector_exposes_builtin_n512_builtin_n2048_and_promoted_tier_badges() {
+        let mut shelf = Shelf::default();
+        shelf.breeds = vec![
+            BreedChoice {
+                name: "Cinder Line".into(),
+                path: PathBuf::from("breed-cinder/breed.json"),
+                tier: BrainScaleTier::Standard2048,
+                badge: "N2048",
+            },
+            BreedChoice {
+                name: "Meadow Line".into(),
+                path: PathBuf::from("breed-meadow/breed.json"),
+                tier: BrainScaleTier::Nano512,
+                badge: "N512",
+            },
+        ];
+        assert_eq!(founder_choice_count(&shelf), 4);
+
+        shelf.founder = 0;
+        assert_eq!(founder_display_label(&shelf), "Built-in · N512");
+        assert_eq!(
+            selected_founder(&shelf),
+            (
+                crate::NewGameFounderSelection::BuiltinNano512,
+                BrainScaleTier::Nano512,
+            )
+        );
+
+        shelf.founder = 1;
+        assert_eq!(founder_display_label(&shelf), "Built-in · N2048");
+        assert_eq!(
+            selected_founder(&shelf),
+            (
+                crate::NewGameFounderSelection::BuiltinStandard2048,
+                BrainScaleTier::Standard2048,
+            )
+        );
+
+        shelf.founder = 2;
+        assert_eq!(
+            founder_display_label(&shelf),
+            "Promoted Cinder Line · N2048"
+        );
+        assert_eq!(
+            selected_founder(&shelf),
+            (
+                crate::NewGameFounderSelection::DurableLearnedFounder {
+                    manifest_path: PathBuf::from("breed-cinder/breed.json"),
+                },
+                BrainScaleTier::Standard2048,
+            )
+        );
+
+        shelf.founder = 3;
+        assert_eq!(founder_display_label(&shelf), "Promoted Meadow Line · N512");
+        assert_eq!(
+            selected_founder(&shelf),
+            (
+                crate::NewGameFounderSelection::DurableLearnedFounder {
+                    manifest_path: PathBuf::from("breed-meadow/breed.json"),
+                },
+                BrainScaleTier::Nano512,
+            )
+        );
     }
 }

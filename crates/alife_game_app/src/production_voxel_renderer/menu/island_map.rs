@@ -8,24 +8,28 @@ use bevy::ui::UiGlobalTransform;
 pub(in crate::production_voxel_renderer) enum Filter {
     Creatures,
     Gardens,
+    Shelters,
     Places,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::production_voxel_renderer) enum Pin {
     Creature(WorldEntityId),
+    Egg(WorldEntityId),
     Garden(VoxelTileCoord),
+    Shelter(WorldEntityId),
+    Memorial(WorldEntityId),
     Place(alife_world::EcologyZoneId),
 }
 
 #[derive(Resource)]
 pub(super) struct Atlas {
-    filters: [bool; 3],
+    filters: [bool; 4],
     binding: Option<alife_world::TerrainBinding>,
     refresh: Option<(
         Option<alife_world::TerrainBinding>,
         alife_core::Tick,
-        [bool; 3],
+        [bool; 4],
     )>,
     pins: Vec<Marker>,
     portrait: Handle<Image>,
@@ -38,7 +42,7 @@ pub(super) struct Atlas {
 impl Default for Atlas {
     fn default() -> Self {
         Self {
-            filters: [true; 3],
+            filters: [true; 4],
             binding: None,
             refresh: None,
             pins: Vec::new(),
@@ -117,7 +121,7 @@ pub(super) fn mount(panel: &mut ChildSpawner) {
         .with_children(|bar| {
             for (index, (action, label)) in MAP.iter().copied().enumerate() {
                 let mut layout = paper::button(100., 36.);
-                layout.width = Val::Percent(if action == Action::Back { 19. } else { 24. });
+                layout.width = Val::Percent(if action == Action::Back { 15.5 } else { 20. });
                 bar.spawn((
                     MenuButton {
                         screen: Screen::Map,
@@ -318,11 +322,13 @@ fn chart_image(inland: &[f32]) -> Image {
 }
 
 #[cfg(feature = "gpu-runtime")]
-fn markers(world: &alife_world::HeadlessWorld, filters: [bool; 3]) -> Vec<Marker> {
+fn markers(world: &alife_world::HeadlessWorld, filters: [bool; 4]) -> Vec<Marker> {
+    use alife_world::island_dressing::IslandCareKind;
     let Some(terrain) = world.terrain() else {
         return Vec::new();
     };
     let surface = terrain.surface();
+    let tick = world.tick().raw();
     let mut markers = Vec::new();
     if filters[Filter::Places as usize] {
         for zone in &world.ecology().zones {
@@ -360,7 +366,57 @@ fn markers(world: &alife_world::HeadlessWorld, filters: [bool; 3]) -> Vec<Marker
             });
         }
     }
+    if filters[Filter::Shelters as usize] {
+        if let Some(dressing) = world.island_dressing_state() {
+            for (&raw_id, care) in &dressing.care {
+                let id = WorldEntityId(raw_id);
+                let Some(object) = world.entity(id).filter(|o| !o.consumed) else {
+                    continue;
+                };
+                let (pin, accessible) = match care.kind {
+                    IslandCareKind::Nest => (Pin::Shelter(id), "Woven nest bed"),
+                    IslandCareKind::Lantern => (Pin::Shelter(id), "Camp lantern"),
+                    IslandCareKind::Incubator => (Pin::Shelter(id), "Egg incubator hearth"),
+                    IslandCareKind::Memorial => (Pin::Memorial(id), "Memorial blossom stone"),
+                    _ => continue,
+                };
+                markers.push(Marker {
+                    pin,
+                    label: String::new(),
+                    accessible: accessible.into(),
+                    uv: project(surface, Vec2::new(object.position.x, object.position.z)),
+                    urgent: false,
+                    ripe: matches!(
+                        care.kind,
+                        IslandCareKind::Lantern | IslandCareKind::Incubator
+                    ),
+                });
+            }
+        }
+    }
     if filters[Filter::Creatures as usize] {
+        if let Some(dressing) = world.island_dressing_state() {
+            for (&raw_id, egg) in &dressing.eggs {
+                let id = WorldEntityId(raw_id);
+                let Some(object) = world.entity(id).filter(|o| !o.consumed) else {
+                    continue;
+                };
+                let hatching = egg.hatch_at.raw().saturating_sub(tick) < 180;
+                markers.push(Marker {
+                    pin: Pin::Egg(id),
+                    label: String::new(),
+                    accessible: if hatching {
+                        "Hearthling egg, hatching"
+                    } else {
+                        "Hearthling egg"
+                    }
+                    .into(),
+                    uv: project(surface, Vec2::new(object.position.x, object.position.z)),
+                    urgent: hatching,
+                    ripe: true,
+                });
+            }
+        }
         for row in world.presentation_snapshot().organisms {
             if !row.lifecycle.is_alive() || row.object.consumed {
                 continue;
@@ -397,8 +453,14 @@ fn mount_marker(
 ) {
     let place = matches!(marker.pin, Pin::Place(_));
     let creature = matches!(marker.pin, Pin::Creature(_));
+    let egg = matches!(marker.pin, Pin::Egg(_));
+    let memorial = matches!(marker.pin, Pin::Memorial(_));
     let fill = if place {
         paper::PAPER
+    } else if egg {
+        Color::srgb_u8(248, 224, 166)
+    } else if memorial {
+        Color::srgb_u8(216, 206, 224)
     } else if marker.ripe {
         paper::AMBER
     } else {
@@ -412,7 +474,13 @@ fn mount_marker(
     let x = marker.uv.x * 100.;
     let y = marker.uv.y * 100.;
     let label_lift = if place && x > 76. { 24. } else { 0. };
-    let dimension = if creature { 27. } else { 16. };
+    let dimension = if creature {
+        27.
+    } else if egg {
+        18.
+    } else {
+        16.
+    };
     let mut layout = if place {
         Node {
             height: Val::Px(22.),
@@ -422,7 +490,7 @@ fn mount_marker(
         }
     } else {
         let mut node = paper::button(dimension, dimension);
-        if creature {
+        if creature || egg {
             node.border_radius = BorderRadius::all(Val::Percent(50.));
         }
         node
@@ -832,6 +900,12 @@ pub(super) fn handle(
                 }
                 Vec2::new(tile.x as f32 + 0.5, tile.z as f32 + 0.5)
             }
+            Some(Pin::Egg(id) | Pin::Shelter(id) | Pin::Memorial(id)) => {
+                let Some(object) = live.entity(id).filter(|object| !object.consumed) else {
+                    return;
+                };
+                Vec2::new(object.position.x, object.position.z)
+            }
             Some(Pin::Place(id)) => {
                 let Some(zone) = live.ecology().zones.iter().find(|zone| zone.id == id) else {
                     return;
@@ -1020,7 +1094,10 @@ mod tests {
             ..default()
         });
         handle(&mut world, &mut InputOutcome::default(), true, true, None);
-        assert_eq!(world.resource::<MenuState>().selected, 2);
+        assert_eq!(
+            MAP[world.resource::<MenuState>().selected].0,
+            Action::MapFilter(Filter::Places)
+        );
         let atlas = world.resource::<Atlas>();
         assert!(atlas.cursor_uv.is_none());
         assert!(!atlas.filters[Filter::Places as usize]);
@@ -1056,12 +1133,12 @@ mod tests {
         live.enable_island_v2_for_new_game().unwrap();
         let bed = VoxelTileCoord::new(95, 190);
         live.tend_orchard(bed).unwrap();
-        let places = markers(&live, [false, false, true]);
+        let places = markers(&live, [false, false, false, true]);
         assert_eq!(places.len(), 14);
         assert!(places
             .iter()
             .all(|pin| (1..=2).contains(&pin.label.split_whitespace().count())));
-        let beds = markers(&live, [false, true, false]);
+        let beds = markers(&live, [false, true, false, false]);
         assert_eq!(beds.len(), live.ecology().orchard_beds.len());
         assert!(beds.iter().any(|marker| marker.pin == Pin::Garden(bed)));
         for planted in &live.ecology().orchard_beds {
@@ -1069,5 +1146,12 @@ mod tests {
                 .iter()
                 .any(|marker| marker.pin == Pin::Garden(planted.tile)));
         }
+        let shelters = markers(&live, [false, false, true, false]);
+        assert!(
+            shelters
+                .iter()
+                .any(|marker| matches!(marker.pin, Pin::Shelter(_))),
+            "island sanctuary should expose placed nests/lanterns/incubator on the Shelters filter"
+        );
     }
 }

@@ -137,12 +137,22 @@ fn prepare_cpu_row(job: &CpuPreparationJob<'_>, measure: bool) -> CpuPreparation
         let slot = job
             .slot
             .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
-        let perception = alife_gpu_backend::GpuPerceptionUpload::try_from_frame(&frame, slot, 0)
-            .map_err(upload_error)?;
-        let memory_upload = GpuMemoryContextUpload::try_from_finalized_with_forecasts(
+        // The backend packs the payload; preparation needs only its binding.
+        let record = slot.record();
+        let binding = alife_gpu_backend::GpuPerceptionFrameBinding {
+            perception_header_index: 0,
+            slot: record.slot,
+            slot_generation: record.slot_generation,
+            tick: frame.tick(),
+            candidate_count: frame.candidates().len() as u16,
+            base_frame_digest: frame.base_digest(),
+            context_digest: frame.context().canonical_digest(),
+            final_frame_digest: frame.frame_digest(),
+        };
+        let memory_upload = GpuMemoryContextUpload::try_from_finalized_runtime(
             &frame,
             &memory_recall,
-            perception.frame_binding,
+            binding,
             slot,
             input.forecast_enabled,
         )
@@ -190,6 +200,192 @@ pub(super) fn prepare_cpu_rows(
     )
 }
 
+struct PoolTask {
+    run: unsafe fn(*const ()),
+    data: *const (),
+}
+
+// SAFETY: `PoolTask` carries a typed pointer to a stack-resident `ChunkSlot`
+// whose referenced `jobs` slice and `compute` closure are `Sync`, and whose
+// exclusive output cell is only accessed by the single worker that receives
+// this task before `done_tx` signals completion.
+unsafe impl Send for PoolTask {}
+
+struct PoolWorker {
+    tx: std::sync::mpsc::SyncSender<PoolTask>,
+    done_rx: std::sync::mpsc::Receiver<bool>,
+}
+
+const MAX_PERSISTENT_WORKERS: usize = 7;
+
+fn persistent_pool() -> &'static std::sync::Mutex<Vec<PoolWorker>> {
+    static POOL: std::sync::OnceLock<std::sync::Mutex<Vec<PoolWorker>>> =
+        std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let mut workers = Vec::with_capacity(MAX_PERSISTENT_WORKERS);
+        for _ in 0..MAX_PERSISTENT_WORKERS {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<PoolTask>(1);
+            let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<bool>(1);
+            let spawned = thread::Builder::new()
+                .name("alife-cpu-preparation".into())
+                .spawn(move || {
+                    while let Ok(task) = rx.recv() {
+                        let panicked = catch_unwind(AssertUnwindSafe(|| {
+                            // SAFETY: The caller holds the pool mutex and waits
+                            // on `done_rx` (including on unwind via `JoinGuard`)
+                            // before dropping `task.data`.
+                            unsafe { (task.run)(task.data) };
+                        }))
+                        .is_err();
+                        if done_tx.send(panicked).is_err() {
+                            break;
+                        }
+                    }
+                });
+            if spawned.is_ok() {
+                workers.push(PoolWorker { tx, done_rx });
+            }
+        }
+        std::sync::Mutex::new(workers)
+    })
+}
+
+struct ChunkSlot<'a, F> {
+    compute: &'a F,
+    chunk: &'a [CpuPreparationJob<'a>],
+    offset: usize,
+    output: std::cell::UnsafeCell<Option<Vec<CpuPreparationOutcome>>>,
+}
+
+unsafe fn run_chunk_slot<F>(ptr: *const ())
+where
+    F: Fn(&[CpuPreparationJob<'_>], usize) -> Vec<CpuPreparationOutcome> + Sync,
+{
+    let slot = unsafe { &*(ptr as *const ChunkSlot<'_, F>) };
+    let rows = (slot.compute)(slot.chunk, slot.offset);
+    unsafe {
+        *slot.output.get() = Some(rows);
+    }
+}
+
+fn make_pool_task<F>(slot: &ChunkSlot<'_, F>) -> PoolTask
+where
+    F: Fn(&[CpuPreparationJob<'_>], usize) -> Vec<CpuPreparationOutcome> + Sync,
+{
+    PoolTask {
+        run: run_chunk_slot::<F>,
+        data: (slot as *const ChunkSlot<'_, F>).cast(),
+    }
+}
+
+struct MutSliceSlot<'a, T, F> {
+    func: &'a F,
+    slice: std::cell::UnsafeCell<&'a mut [T]>,
+}
+
+unsafe fn run_mut_slice_slot<T, F>(ptr: *const ())
+where
+    T: Send,
+    F: Fn(&mut T) + Sync,
+{
+    let slot = unsafe { &*(ptr as *const MutSliceSlot<'_, T, F>) };
+    let slice = unsafe { &mut *slot.slice.get() };
+    for item in slice.iter_mut() {
+        (slot.func)(item);
+    }
+}
+
+fn make_mut_slice_task<T, F>(slot: &MutSliceSlot<'_, T, F>) -> PoolTask
+where
+    T: Send,
+    F: Fn(&mut T) + Sync,
+{
+    PoolTask {
+        run: run_mut_slice_slot::<T, F>,
+        data: (slot as *const MutSliceSlot<'_, T, F>).cast(),
+    }
+}
+
+/// Runs `func` over disjoint chunks of `items` using the persistent CPU worker
+/// pool, guaranteeing deterministic in-place mutation of every element.
+pub(super) fn run_parallel_mut<T, F>(items: &mut [T], workers: usize, func: F)
+where
+    T: Send,
+    F: Fn(&mut T) + Sync,
+{
+    if workers < 2 || items.len() < 4 {
+        for item in items {
+            func(item);
+        }
+        return;
+    }
+    let grain = items.len().div_ceil(workers);
+    let mut chunks = items.chunks_mut(grain);
+    let Some(first) = chunks.next() else {
+        return;
+    };
+    let pool_guard = persistent_pool()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut slots: Vec<MutSliceSlot<'_, T, F>> = chunks
+        .map(|chunk| MutSliceSlot {
+            func: &func,
+            slice: std::cell::UnsafeCell::new(chunk),
+        })
+        .collect();
+    let dispatch_count = slots.len().min(pool_guard.len());
+    let mut join_guard = PoolJoinGuard {
+        workers: &pool_guard,
+        dispatched: 0,
+        joined: 0,
+        any_panicked: false,
+    };
+    for i in 0..dispatch_count {
+        let task = make_mut_slice_task(&slots[i]);
+        if pool_guard[i].tx.send(task).is_ok() {
+            join_guard.dispatched += 1;
+        } else {
+            break;
+        }
+    }
+    let dispatched = join_guard.dispatched;
+    for item in first {
+        func(item);
+    }
+    for slot in &mut slots[dispatched..] {
+        for item in slot.slice.get_mut().iter_mut() {
+            func(item);
+        }
+    }
+    join_guard.join_all();
+    drop(join_guard);
+}
+
+struct PoolJoinGuard<'a> {
+    workers: &'a [PoolWorker],
+    dispatched: usize,
+    joined: usize,
+    any_panicked: bool,
+}
+
+impl PoolJoinGuard<'_> {
+    fn join_all(&mut self) {
+        while self.joined < self.dispatched {
+            match self.workers[self.joined].done_rx.recv() {
+                Ok(false) => {}
+                Ok(true) | Err(_) => self.any_panicked = true,
+            }
+            self.joined += 1;
+        }
+    }
+}
+
+impl Drop for PoolJoinGuard<'_> {
+    fn drop(&mut self) {
+        self.join_all();
+    }
+}
+
 fn prepare_cpu_rows_inner(
     jobs: &[CpuPreparationJob<'_>],
     workers: usize,
@@ -223,53 +419,70 @@ fn prepare_cpu_rows_inner(
         if workers < 2 || jobs.len() < 2 {
             return Ok(compute(jobs, 0));
         }
-        thread::scope(|scope| {
-            let grain = jobs.len().div_ceil(workers);
-            let mut chunks = jobs.chunks(grain);
-            let first = chunks.next().expect("nonempty jobs");
-            #[cfg(test)]
-            let forced_spawn_failure = faults.spawn_failure;
-            #[cfg(not(test))]
-            let forced_spawn_failure = false;
-            if forced_spawn_failure {
-                return Ok(compute(jobs, 0));
+        #[cfg(test)]
+        let forced_spawn_failure = faults.spawn_failure;
+        #[cfg(not(test))]
+        let forced_spawn_failure = false;
+        if forced_spawn_failure {
+            return Ok(compute(jobs, 0));
+        }
+        let grain = jobs.len().div_ceil(workers);
+        let mut chunks = jobs.chunks(grain);
+        let first = chunks.next().expect("nonempty jobs");
+        let pool_guard = persistent_pool()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut slots: Vec<ChunkSlot<'_, _>> = chunks
+            .enumerate()
+            .map(|(i, chunk)| ChunkSlot {
+                compute: &compute,
+                chunk,
+                offset: (i + 1) * grain,
+                output: std::cell::UnsafeCell::new(None),
+            })
+            .collect();
+        let dispatch_count = slots.len().min(pool_guard.len());
+        let mut join_guard = PoolJoinGuard {
+            workers: &pool_guard,
+            dispatched: 0,
+            joined: 0,
+            any_panicked: false,
+        };
+        for i in 0..dispatch_count {
+            let task = make_pool_task(&slots[i]);
+            if pool_guard[i].tx.send(task).is_ok() {
+                join_guard.dispatched += 1;
+            } else {
+                break;
             }
-            let children: Vec<_> = chunks
-                .enumerate()
-                .map(|(i, chunk)| {
-                    let offset = (i + 1) * grain;
-                    let child = thread::Builder::new()
-                        .name("alife-cpu-preparation".into())
-                        .spawn_scoped(scope, move || {
-                            catch_unwind(AssertUnwindSafe(|| compute(chunk, offset)))
-                        })
-                        .ok();
-                    (child, chunk, offset)
-                })
-                .collect();
-            let mut output = catch_unwind(AssertUnwindSafe(|| compute(first, 0)));
-            // Join all started jobs even if a different chunk fails. Preserve
-            // roster order in the returned vector regardless of completion order.
-            let mut child_failed = false;
-            for (child, chunk, offset) in children {
-                let result = match child {
-                    Some(child) => child.join(),
-                    None => Ok(catch_unwind(AssertUnwindSafe(|| compute(chunk, offset)))),
-                };
-                match result {
-                    Ok(Ok(rows)) => {
-                        if let Ok(output) = &mut output {
-                            output.extend(rows);
-                        }
-                    }
-                    Ok(Err(_)) | Err(_) => child_failed = true,
-                }
+        }
+        let dispatched = join_guard.dispatched;
+        let output = catch_unwind(AssertUnwindSafe(|| compute(first, 0)));
+        // Run any remaining chunks if fewer pool workers were available.
+        let mut fallback_failed = false;
+        for slot in &mut slots[dispatched..] {
+            match catch_unwind(AssertUnwindSafe(|| compute(slot.chunk, slot.offset))) {
+                Ok(rows) => *slot.output.get_mut() = Some(rows),
+                Err(_) => fallback_failed = true,
             }
-            if child_failed {
-                return Err(ScaffoldContractError::InvalidDecisionEvidence);
-            }
-            output.map_err(|_| ScaffoldContractError::InvalidDecisionEvidence)
-        })
+        }
+        // Join all dispatched workers before reading `slots` or returning.
+        join_guard.join_all();
+        let child_failed = join_guard.any_panicked || fallback_failed;
+        drop(join_guard);
+        if child_failed {
+            return Err(ScaffoldContractError::InvalidDecisionEvidence);
+        }
+        let mut output = output.map_err(|_| ScaffoldContractError::InvalidDecisionEvidence)?;
+        for slot in &mut slots {
+            let rows = slot
+                .output
+                .get_mut()
+                .take()
+                .ok_or(ScaffoldContractError::InvalidDecisionEvidence)?;
+            output.extend(rows);
+        }
+        Ok(output)
     }))
     .map_err(|_| ScaffoldContractError::InvalidDecisionEvidence)?
 }

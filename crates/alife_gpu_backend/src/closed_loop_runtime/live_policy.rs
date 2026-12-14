@@ -121,6 +121,11 @@ impl GpuClosedLoopBackend {
         let slot = pool.resident_mut(handle).expect("prevalidated resident");
         slot.ownership.phenotype_hash = new_handle.phenotype_hash;
         slot.phenotype = transition.next_phenotype().clone();
+        slot.cached_factorized_motor_channels = slot
+            .phenotype
+            .candidate_decoder()
+            .factorized_motor_channels(&slot.phenotype)
+            .ok();
         slot.brain_slot = after.brain_slot().clone();
         #[cfg(feature = "training-rollout")]
         {

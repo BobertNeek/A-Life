@@ -3,9 +3,9 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ActionId, ActionTarget, CanonicalDigestBuilder, ChannelCommand, ExperienceSequenceId,
-    MotorChannel, MotorCommandBundle, NormalizedScalar, OrganismId, ScaffoldContractError, Tick,
-    Validate, Vec3f, MAX_MOTOR_CHANNELS, MAX_MOTOR_PAYLOAD_VALUES,
+    ActionCandidate, ActionId, ActionKind, ActionTarget, CanonicalDigestBuilder, ChannelCommand,
+    ExperienceSequenceId, MotorChannel, MotorCommandBundle, NormalizedScalar, OrganismId,
+    ScaffoldContractError, Tick, Validate, Vec3f, MAX_MOTOR_CHANNELS, MAX_MOTOR_PAYLOAD_VALUES,
 };
 
 pub const PREDICTION_TARGET_SCHEMA_VERSION: u16 = 3;
@@ -162,7 +162,7 @@ impl MotorChannelFactor {
         Ok(factor)
     }
 
-    fn features(&self) -> Vec<(PredictionFeatureKey, f32)> {
+    fn for_each_continuous_feature(&self, mut f: impl FnMut(PredictionFeatureKey, f32)) {
         use MotorContinuousComponent::*;
         let channel = self.channel.canonical_key();
         let position = self.target.and_then(|target| target.position);
@@ -200,35 +200,60 @@ impl MotorChannelFactor {
                 self.payload.len() as f32 / MAX_MOTOR_PAYLOAD_VALUES as f32,
             ),
         ];
-        let mut features = values
-            .into_iter()
-            .map(|(component, value)| {
-                (
-                    PredictionFeatureKey::Continuous { channel, component },
-                    value,
-                )
-            })
-            .collect::<Vec<_>>();
-        let mut categories = vec![
-            MotorCategory::Primitive(self.primitive.raw()),
-            MotorCategory::TargetEntity(
-                self.target
-                    .and_then(|target| target.entity)
-                    .map(|id| id.raw()),
-            ),
-            MotorCategory::CoordinationGroup(self.coordination_group),
-        ];
-        categories.extend(self.payload.iter().enumerate().map(|(position, value)| {
-            MotorCategory::Payload {
-                position: position as u8,
-                value: *value,
-            }
-        }));
-        features.extend(
-            categories
-                .into_iter()
-                .map(|category| (PredictionFeatureKey::Category { channel, category }, 1.0)),
+        for (component, value) in values {
+            f(
+                PredictionFeatureKey::Continuous { channel, component },
+                value,
+            );
+        }
+    }
+
+    fn for_each_category_feature(&self, mut f: impl FnMut(PredictionFeatureKey, f32)) {
+        let channel = self.channel.canonical_key();
+        f(
+            PredictionFeatureKey::Category {
+                channel,
+                category: MotorCategory::Primitive(self.primitive.raw()),
+            },
+            1.0,
         );
+        f(
+            PredictionFeatureKey::Category {
+                channel,
+                category: MotorCategory::TargetEntity(
+                    self.target
+                        .and_then(|target| target.entity)
+                        .map(|id| id.raw()),
+                ),
+            },
+            1.0,
+        );
+        for (position, value) in self.payload.iter().enumerate() {
+            f(
+                PredictionFeatureKey::Category {
+                    channel,
+                    category: MotorCategory::Payload {
+                        position: position as u8,
+                        value: *value,
+                    },
+                },
+                1.0,
+            );
+        }
+        f(
+            PredictionFeatureKey::Category {
+                channel,
+                category: MotorCategory::CoordinationGroup(self.coordination_group),
+            },
+            1.0,
+        );
+    }
+
+    #[cfg(test)]
+    fn features(&self) -> Vec<(PredictionFeatureKey, f32)> {
+        let mut features = Vec::with_capacity(MOTOR_CONTINUOUS_COMPONENTS + 3 + self.payload.len());
+        self.for_each_continuous_feature(|key, value| features.push((key, value)));
+        self.for_each_category_feature(|key, value| features.push((key, value)));
         features
     }
 }
@@ -277,6 +302,12 @@ impl JointMotorCondition {
 
     pub fn from_bundle(bundle: &MotorCommandBundle) -> Result<Self, ScaffoldContractError> {
         bundle.validate_contract()?;
+        Self::from_validated_bundle(bundle)
+    }
+
+    pub fn from_validated_bundle(
+        bundle: &MotorCommandBundle,
+    ) -> Result<Self, ScaffoldContractError> {
         bundle
             .channels
             .iter()
@@ -285,6 +316,67 @@ impl JointMotorCondition {
             .and_then(Self::new)
     }
 
+    /// Constructs the exact single-channel `JointMotorCondition` corresponding to
+    /// `candidate.to_command(...)` followed by
+    /// `arbitrate_gpu_selected_command_into_factorized_bundle(...)`, without
+    /// allocating intermediate command or bundle structs.
+    pub fn from_single_candidate_direct(
+        candidate: &ActionCandidate,
+    ) -> Result<Self, ScaffoldContractError> {
+        let channel = match candidate.kind {
+            ActionKind::Idle
+            | ActionKind::Hold
+            | ActionKind::Rest
+            | ActionKind::Inspect
+            | ActionKind::Gesture => MotorChannel::Posture,
+            ActionKind::Move => MotorChannel::Locomotion,
+            ActionKind::Look => MotorChannel::Orientation,
+            ActionKind::Interact | ActionKind::Write => MotorChannel::Manipulation,
+            ActionKind::Vocalize => MotorChannel::Vocal,
+        };
+        let target = (candidate.target.entity.is_some() || candidate.target.position.is_some())
+            .then_some(candidate.target);
+        let factor = MotorChannelFactor {
+            channel,
+            primitive: candidate.action_id,
+            intensity: 1.0,
+            duration_ticks: candidate.min_duration.raw(),
+            direction: candidate.target.position.unwrap_or(Vec3f::ZERO),
+            stand_off_distance: 0.0,
+            confidence: candidate.sensor_confidence.raw(),
+            target,
+            payload: Vec::new(),
+            coordination_group: 0,
+        };
+        factor.validate_contract()?;
+        Ok(Self {
+            schema_version: JOINT_MOTOR_CONDITION_SCHEMA_VERSION,
+            abi_version: JOINT_MOTOR_CONDITION_ABI_V2,
+            channels: vec![factor],
+        })
+    }
+
+    fn for_each_feature_sorted(&self, mut f: impl FnMut(PredictionFeatureKey, f32)) {
+        // `self.channels` is strictly ascending by `channel.canonical_key()`.
+        // `PredictionFeatureKey` orders all `Continuous { channel, component }`
+        // before all `Category { channel, category }`, and within each factor
+        // both loops emit keys in exact derived `Ord` order.
+        for factor in &self.channels {
+            factor.for_each_continuous_feature(&mut f);
+        }
+        for factor in &self.channels {
+            factor.for_each_category_feature(&mut f);
+        }
+    }
+
+    fn category_count(&self) -> usize {
+        self.channels
+            .iter()
+            .map(|factor| 3 + factor.payload.len())
+            .sum()
+    }
+
+    #[cfg(test)]
     fn features(&self) -> Vec<(PredictionFeatureKey, f32)> {
         let mut features = self
             .channels
@@ -299,9 +391,13 @@ impl JointMotorCondition {
     /// motor information. It is diagnostic, not a reward or credit value.
     pub fn mean_feature_magnitude(&self) -> Result<f32, ScaffoldContractError> {
         self.validate_contract()?;
-        let features = self.features();
-        let score =
-            features.iter().map(|(_, value)| value.abs()).sum::<f32>() / features.len() as f32;
+        let mut sum = 0.0_f32;
+        let mut count = 0usize;
+        self.for_each_feature_sorted(|_, value| {
+            sum += value.abs();
+            count += 1;
+        });
+        let score = sum / count as f32;
         if score.is_finite() {
             Ok(score.clamp(0.0, 1.0))
         } else {
@@ -676,6 +772,18 @@ impl Default for GroundedSuccessorPredictor {
     }
 }
 
+/// Precomputed source-state contribution for evaluating many candidate motor
+/// conditions against the same `GroundedSuccessorPredictor` and `SemanticStateVector`
+/// with bit-exact floating-point summation order.
+#[derive(Debug, Clone)]
+pub struct PreparedSuccessorSource {
+    semantic_state_abi: u16,
+    semantic_state_len: usize,
+    base_predicted_successor: Vec<f32>,
+    stored_categorical_keys: u16,
+    motor_row_start: usize,
+}
+
 impl GroundedSuccessorPredictor {
     pub fn with_learning_rate(learning_rate: f32) -> Result<Self, ScaffoldContractError> {
         let value = Self {
@@ -684,6 +792,128 @@ impl GroundedSuccessorPredictor {
         };
         value.validate_contract()?;
         Ok(value)
+    }
+
+    pub fn prepare_source_state(
+        &self,
+        source_state: &SemanticStateVector,
+    ) -> Result<PreparedSuccessorSource, ScaffoldContractError> {
+        source_state.validate_contract()?;
+        if self.schema_version != GROUNDED_PREDICTOR_ABI_VERSION
+            || (self.semantic_state_abi != 0
+                && (self.semantic_state_abi != source_state.abi_version
+                    || self.semantic_state_count != source_state.len()))
+        {
+            return Err(ScaffoldContractError::InvalidDecisionEvidence);
+        }
+        let source_scale = ((1 + source_state.len()) as f32).sqrt().recip();
+        let mut base_predicted_successor = vec![0.0_f32; source_state.len()];
+        let mut row_cursor = 0;
+        if let Some(first) = self.rows.first() {
+            if first.key == PredictionFeatureKey::Bias {
+                for (prediction, weight) in base_predicted_successor.iter_mut().zip(&first.weights)
+                {
+                    *prediction += weight * source_scale;
+                }
+                row_cursor = 1;
+            }
+        }
+        for (index, value) in source_state.values.iter().enumerate() {
+            let key = PredictionFeatureKey::Semantic(index as u8);
+            if let Ok(offset) = self.rows[row_cursor..].binary_search_by(|row| row.key.cmp(&key)) {
+                let row_idx = row_cursor + offset;
+                let scaled = *value * source_scale;
+                for (prediction, weight) in base_predicted_successor
+                    .iter_mut()
+                    .zip(&self.rows[row_idx].weights)
+                {
+                    *prediction += weight * scaled;
+                }
+                row_cursor = row_idx + 1;
+            }
+        }
+        let motor_row_start = self.rows.partition_point(|row| {
+            matches!(
+                row.key,
+                PredictionFeatureKey::Bias | PredictionFeatureKey::Semantic(_)
+            )
+        });
+        let stored_categorical_keys = self.stored_category_count() as u16;
+        Ok(PreparedSuccessorSource {
+            semantic_state_abi: source_state.abi_version,
+            semantic_state_len: source_state.len(),
+            base_predicted_successor,
+            stored_categorical_keys,
+            motor_row_start,
+        })
+    }
+
+    pub fn predict_prepared(
+        &self,
+        prepared: &PreparedSuccessorSource,
+        source_state: &SemanticStateVector,
+        motor_condition: &JointMotorCondition,
+    ) -> Result<SuccessorPrediction, ScaffoldContractError> {
+        motor_condition.validate_contract()?;
+        if self.motor_condition_abi != motor_condition.abi_version
+            || prepared.semantic_state_abi != source_state.abi_version
+            || prepared.semantic_state_len != source_state.len()
+        {
+            return Err(ScaffoldContractError::InvalidDecisionEvidence);
+        }
+        let channel_scale = (MOTOR_CONTINUOUS_COMPONENTS as f32).sqrt().recip();
+        let mut predicted_successor = prepared.base_predicted_successor.clone();
+        let mut modelled_categories = 0;
+        let mut unmodelled_categories = 0;
+        let motor_rows = &self.rows[prepared.motor_row_start..];
+        let mut search_from = 0;
+        motor_condition.for_each_feature_sorted(|key, raw_value| {
+            let value = if matches!(key, PredictionFeatureKey::Continuous { .. }) {
+                raw_value * channel_scale
+            } else {
+                raw_value
+            };
+            match motor_rows[search_from..].binary_search_by(|row| row.key.cmp(&key)) {
+                Ok(offset) => {
+                    let row_idx = search_from + offset;
+                    if key.is_category() {
+                        modelled_categories += 1;
+                    }
+                    for (prediction, weight) in predicted_successor
+                        .iter_mut()
+                        .zip(&motor_rows[row_idx].weights)
+                    {
+                        *prediction += weight * value;
+                    }
+                    search_from = row_idx;
+                }
+                Err(insert_offset) => {
+                    if key.is_category() {
+                        unmodelled_categories += 1;
+                    }
+                    search_from += insert_offset;
+                }
+            }
+        });
+        for prediction in &mut predicted_successor {
+            if !prediction.is_finite() {
+                return Err(ScaffoldContractError::NonFiniteFloat);
+            }
+            *prediction = prediction.clamp(0.0, 1.0);
+        }
+        Ok(SuccessorPrediction {
+            source_digest: [0; 4],
+            source_state: source_state.clone(),
+            motor_condition: motor_condition.clone(),
+            semantic_state_abi: source_state.abi_version,
+            predicted_successor,
+            predictor_abi_version: GROUNDED_PREDICTOR_ABI_VERSION,
+            category_coverage: PredictionCategoryCoverage {
+                stored_categorical_keys: prepared.stored_categorical_keys,
+                modelled_categories,
+                unmodelled_categories,
+            },
+        })
     }
 
     pub fn predict(
@@ -763,7 +993,13 @@ impl GroundedSuccessorPredictor {
         frozen: &SuccessorPrediction,
     ) -> Result<PredictionUpdate, ScaffoldContractError> {
         receipt.validate_contract()?;
-        self.validate_contract()?;
+        if !self.learning_rate.is_finite()
+            || !(0.0..=1.0).contains(&self.learning_rate)
+            || self.learning_rate == 0.0
+        {
+            return Err(ScaffoldContractError::ScalarOutOfRange);
+        }
+        self.validate_runtime_shape(&receipt.source_state, &receipt.motor_condition)?;
         frozen.source_state.validate_contract()?;
         frozen.motor_condition.validate_contract()?;
         if frozen.source_digest != receipt.source_digest
@@ -778,41 +1014,53 @@ impl GroundedSuccessorPredictor {
         let mut prediction = frozen.clone();
         prediction.source_digest = receipt.source_digest;
         let features = predictor_inputs(&receipt.source_state, &receipt.motor_condition);
-        // Stage all admission and arithmetic. Invalid input or overflow cannot partly
-        // allocate categories, change coefficients, or replace the last forecast.
-        let mut staged = self.clone();
-        if staged.semantic_state_abi == 0 {
-            staged.semantic_state_abi = receipt.source_state.abi_version;
-            staged.semantic_state_count = receipt.source_state.len();
+        let semantic_state_count = if self.semantic_state_abi == 0 {
+            receipt.source_state.len()
+        } else {
+            self.semantic_state_count
+        };
+        // Stage only touched and newly admitted weight rows so invalid input or
+        // overflow cannot partly allocate categories, change coefficients, or
+        // replace the last forecast — without cloning untouched predictor rows.
+        enum ActiveRow {
+            Existing(usize),
+            New(usize),
         }
-        let mut categories = staged.stored_category_count();
-        for (key, _) in &features {
-            if let Err(index) = staged.rows.binary_search_by(|row| row.key.cmp(key)) {
-                if key.is_category() {
-                    if categories == MAX_PREDICTOR_CATEGORIES {
-                        continue;
-                    }
-                    categories += 1;
+        let mut categories = self.stored_category_count();
+        let mut staged_existing: Vec<(usize, Vec<f32>)> = Vec::with_capacity(features.len());
+        let mut staged_new: Vec<PredictorWeightRow> = Vec::new();
+        let mut active: Vec<(ActiveRow, f32)> = Vec::with_capacity(features.len());
+        let mut search_from = 0usize;
+        for (key, value) in features {
+            match self.rows[search_from..].binary_search_by(|row| row.key.cmp(&key)) {
+                Ok(offset) => {
+                    let row_idx = search_from + offset;
+                    search_from = row_idx + 1;
+                    let slot = staged_existing.len();
+                    staged_existing.push((row_idx, self.rows[row_idx].weights.clone()));
+                    active.push((ActiveRow::Existing(slot), value));
                 }
-                staged.rows.insert(
-                    index,
-                    PredictorWeightRow {
-                        key: key.clone(),
-                        weights: vec![0.0; staged.semantic_state_count],
-                    },
-                );
+                Err(insert_offset) => {
+                    search_from += insert_offset;
+                    if key.is_category() {
+                        if categories == MAX_PREDICTOR_CATEGORIES {
+                            continue;
+                        }
+                        categories += 1;
+                    }
+                    key.validate(semantic_state_count)?;
+                    let slot = staged_new.len();
+                    staged_new.push(PredictorWeightRow {
+                        key,
+                        weights: vec![0.0; semantic_state_count],
+                    });
+                    active.push((ActiveRow::New(slot), value));
+                }
             }
         }
-        let active = features
-            .iter()
-            .filter_map(|(key, value)| {
-                staged
-                    .rows
-                    .binary_search_by(|row| row.key.cmp(key))
-                    .ok()
-                    .map(|index| (index, *value))
-            })
-            .collect::<Vec<_>>();
+        if self.rows.len() + staged_new.len() > MAX_PREDICTOR_ROWS {
+            return Err(ScaffoldContractError::InvalidDecisionEvidence);
+        }
         let input_energy = active.iter().map(|(_, value)| value * value).sum::<f32>();
         let normalized_step = self.learning_rate / input_energy.max(f32::EPSILON);
         let mut error = Vec::with_capacity(receipt.target_state.len());
@@ -828,8 +1076,11 @@ impl GroundedSuccessorPredictor {
             error.push(difference);
             squared_error += difference * difference;
             absolute_error += difference.abs();
-            for &(index, input) in &active {
-                let weight = &mut staged.rows[index].weights[output];
+            for &(ref target_row, input) in &active {
+                let weight = match *target_row {
+                    ActiveRow::Existing(slot) => &mut staged_existing[slot].1[output],
+                    ActiveRow::New(slot) => &mut staged_new[slot].weights[output],
+                };
                 *weight += normalized_step * difference * input;
                 if !weight.is_finite() {
                     return Err(ScaffoldContractError::NonFiniteFloat);
@@ -844,9 +1095,26 @@ impl GroundedSuccessorPredictor {
             mean_squared_error: squared_error / count,
             mean_absolute_error: absolute_error / count,
         };
-        staged.last_update = Some(update.clone());
-        staged.validate_contract()?;
-        *self = staged;
+        validate_prediction_update(&update, semantic_state_count)?;
+        if usize::from(update.prediction.category_coverage.stored_categorical_keys) > categories {
+            return Err(ScaffoldContractError::InvalidDecisionEvidence);
+        }
+        // Commit all validated changes atomically.
+        if self.semantic_state_abi == 0 {
+            self.semantic_state_abi = receipt.source_state.abi_version;
+            self.semantic_state_count = semantic_state_count;
+        }
+        for (row_idx, weights) in staged_existing {
+            self.rows[row_idx].weights = weights;
+        }
+        for new_row in staged_new {
+            if let Err(insert_idx) = self.rows.binary_search_by(|row| row.key.cmp(&new_row.key)) {
+                self.rows.insert(insert_idx, new_row);
+            }
+        }
+        self.last_update = Some(update.clone());
+        #[cfg(debug_assertions)]
+        self.validate_contract()?;
         Ok(update)
     }
 
@@ -855,7 +1123,7 @@ impl GroundedSuccessorPredictor {
     }
 
     pub fn stored_category_count(&self) -> usize {
-        self.rows.iter().filter(|row| row.key.is_category()).count()
+        self.rows.len() - self.rows.partition_point(|row| !row.key.is_category())
     }
 
     fn validate_runtime_shape(
@@ -877,10 +1145,11 @@ impl GroundedSuccessorPredictor {
 
 impl Validate for GroundedSuccessorPredictor {
     fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+        let category_count = self.rows.iter().filter(|row| row.key.is_category()).count();
         if self.schema_version != GROUNDED_PREDICTOR_ABI_VERSION
             || self.motor_condition_abi != JOINT_MOTOR_CONDITION_ABI_V2
             || self.rows.len() > MAX_PREDICTOR_ROWS
-            || self.stored_category_count() > MAX_PREDICTOR_CATEGORIES
+            || category_count > MAX_PREDICTOR_CATEGORIES
         {
             return Err(ScaffoldContractError::InvalidDecisionEvidence);
         }
@@ -949,6 +1218,9 @@ impl PredictionTargetReceipt {
         motor_condition: JointMotorCondition,
         target_state: SemanticStateVector,
     ) -> Result<Self, ScaffoldContractError> {
+        organism_id.validate()?;
+        experience_sequence.validate()?;
+        decision.validate()?;
         source_state.validate_contract()?;
         motor_condition.validate_contract()?;
         target_state.validate_contract()?;
@@ -959,6 +1231,19 @@ impl PredictionTargetReceipt {
             return Err(ScaffoldContractError::InvalidDecisionEvidence);
         }
         let target_digest = target_state.canonical_digest()?;
+        let target_component_variance = target_state.variance()?;
+        let motor_condition_magnitude = motor_condition.mean_feature_magnitude()?;
+        let successor_observed_distance = source_state.mean_absolute_distance(&target_state)?;
+        if target_digest == [0; 4]
+            || !target_component_variance.is_finite()
+            || !motor_condition_magnitude.is_finite()
+            || !successor_observed_distance.is_finite()
+            || !(0.0..=1.0).contains(&target_component_variance)
+            || !(0.0..=1.0).contains(&motor_condition_magnitude)
+            || !(0.0..=1.0).contains(&successor_observed_distance)
+        {
+            return Err(ScaffoldContractError::InvalidDecisionEvidence);
+        }
         let receipt = Self {
             schema_version: PREDICTION_TARGET_SCHEMA_VERSION,
             organism_id,
@@ -966,14 +1251,15 @@ impl PredictionTargetReceipt {
             decision,
             world_tick,
             source_digest,
-            source_state: source_state.clone(),
-            motor_condition: motor_condition.clone(),
+            source_state,
+            motor_condition,
             target_digest,
-            target_state: target_state.clone(),
-            target_component_variance: target_state.variance()?,
-            motor_condition_magnitude: motor_condition.mean_feature_magnitude()?,
-            successor_observed_distance: source_state.mean_absolute_distance(&target_state)?,
+            target_state,
+            target_component_variance,
+            motor_condition_magnitude,
+            successor_observed_distance,
         };
+        #[cfg(debug_assertions)]
         receipt.validate_contract()?;
         Ok(receipt)
     }
@@ -1066,28 +1352,24 @@ fn predictor_inputs(
     // unit indicators rather than acquiring a geometry from their logical IDs.
     let source_scale = ((1 + source_state.len()) as f32).sqrt().recip();
     let channel_scale = (MOTOR_CONTINUOUS_COMPONENTS as f32).sqrt().recip();
-    let mut inputs = vec![(PredictionFeatureKey::Bias, source_scale)];
-    inputs.extend(
-        source_state
-            .values
-            .iter()
-            .enumerate()
-            .map(|(index, value)| {
-                (
-                    PredictionFeatureKey::Semantic(index as u8),
-                    *value * source_scale,
-                )
-            }),
-    );
-    inputs.extend(motor_condition.features().into_iter().map(|(key, value)| {
+    let motor_feature_count = motor_condition.channels.len() * MOTOR_CONTINUOUS_COMPONENTS
+        + motor_condition.category_count();
+    let mut inputs = Vec::with_capacity(1 + source_state.len() + motor_feature_count);
+    inputs.push((PredictionFeatureKey::Bias, source_scale));
+    for (index, value) in source_state.values.iter().enumerate() {
+        inputs.push((
+            PredictionFeatureKey::Semantic(index as u8),
+            *value * source_scale,
+        ));
+    }
+    motor_condition.for_each_feature_sorted(|key, value| {
         let scale = if matches!(key, PredictionFeatureKey::Continuous { .. }) {
             channel_scale
         } else {
             1.0
         };
-        (key, value * scale)
-    }));
-    inputs.sort_by(|left, right| left.0.cmp(&right.0));
+        inputs.push((key, value * scale));
+    });
     inputs
 }
 
@@ -1115,13 +1397,7 @@ fn validate_prediction_update(
     update.prediction.source_state.validate_contract()?;
     update.prediction.motor_condition.validate_contract()?;
     update.prediction.category_coverage.validate_contract()?;
-    let categories = update
-        .prediction
-        .motor_condition
-        .features()
-        .iter()
-        .filter(|(key, _)| key.is_category())
-        .count();
+    let categories = update.prediction.motor_condition.category_count();
     if update.prediction.predictor_abi_version != GROUNDED_PREDICTOR_ABI_VERSION
         || update.prediction.semantic_state_abi != update.prediction.source_state.abi_version
         || update.prediction.source_state.len() != semantic_state_count
@@ -1166,5 +1442,158 @@ fn write_words(builder: &mut CanonicalDigestBuilder, words: [u64; 4]) {
     builder.write_sequence_len(words.len());
     for word in words {
         builder.write_u64(word);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        arbitrate_gpu_selected_command_into_factorized_bundle, BoundedMotorPayload,
+        CandidateActionFamily, CandidateFeatureVector, CandidateObservationRef, Confidence,
+        DurationTicks, Intensity, WorldEntityId,
+    };
+
+    #[test]
+    fn for_each_feature_sorted_matches_sorted_features_for_multichannel_payloads() {
+        let mut vocal = ChannelCommand::new(
+            MotorChannel::Vocal,
+            ActionId(12),
+            Some(ActionTarget::new(
+                Some(WorldEntityId(77)),
+                Some(Vec3f::new(1.5, 0.25, -2.0)),
+            )),
+            Vec3f::new(0.5, 0.0, -0.5),
+            Intensity::new(0.75).unwrap(),
+            DurationTicks::new(3),
+            0.2,
+            Confidence::new(0.9).unwrap(),
+            2,
+        )
+        .unwrap();
+        vocal.payload = BoundedMotorPayload::new(vec![101, 202, 303]).unwrap();
+        let loco = ChannelCommand::new(
+            MotorChannel::Locomotion,
+            ActionId(4),
+            None,
+            Vec3f::new(1.0, 0.0, 0.0),
+            Intensity::new(1.0).unwrap(),
+            DurationTicks::new(1),
+            0.0,
+            Confidence::new(0.8).unwrap(),
+            0,
+        )
+        .unwrap();
+        let bundle = MotorCommandBundle::new(
+            OrganismId(1),
+            ExperienceSequenceId(1),
+            Tick(1),
+            vec![loco, vocal],
+        )
+        .unwrap();
+        let condition = JointMotorCondition::from_bundle(&bundle).unwrap();
+        let expected = condition.features();
+        let mut streamed = Vec::new();
+        condition.for_each_feature_sorted(|k, v| streamed.push((k, v)));
+        assert_eq!(streamed, expected);
+    }
+
+    #[test]
+    fn from_single_candidate_direct_matches_bundle_path_across_action_kinds() {
+        let kinds = [
+            (ActionKind::Idle, ActionId(1)),
+            (ActionKind::Move, ActionId(2)),
+            (ActionKind::Look, ActionId(3)),
+            (ActionKind::Interact, ActionId(4)),
+            (ActionKind::Rest, ActionId(5)),
+            (ActionKind::Inspect, ActionId(6)),
+            (ActionKind::Vocalize, ActionId(7)),
+            (ActionKind::Hold, ActionId(8)),
+            (ActionKind::Write, ActionId(9)),
+            (ActionKind::Gesture, ActionId(10)),
+        ];
+        for (idx, (kind, action_id)) in kinds.into_iter().enumerate() {
+            let candidate = ActionCandidate::new(
+                idx as u16,
+                action_id,
+                kind,
+                CandidateActionFamily::baseline_for_kind(kind),
+                CandidateObservationRef::None,
+                ActionTarget::new(
+                    (idx % 2 == 0).then_some(WorldEntityId(50 + idx as u64)),
+                    (idx % 3 != 0).then_some(Vec3f::new(1.0, 0.0, -0.5)),
+                ),
+                CandidateFeatureVector::default(),
+                Confidence::new(0.85).unwrap(),
+                NormalizedScalar::new(0.2).unwrap(),
+                DurationTicks::new(1),
+                DurationTicks::new(2),
+            )
+            .unwrap();
+            let command = candidate
+                .to_command(OrganismId(1), candidate.sensor_confidence)
+                .unwrap();
+            let bundle = arbitrate_gpu_selected_command_into_factorized_bundle(
+                OrganismId(1),
+                ExperienceSequenceId(1),
+                Tick(1),
+                Vec::new(),
+                &command,
+                None,
+                false,
+            )
+            .unwrap();
+            let expected = JointMotorCondition::from_validated_bundle(&bundle).unwrap();
+            let direct = JointMotorCondition::from_single_candidate_direct(&candidate).unwrap();
+            assert_eq!(direct, expected, "mismatch for kind {kind:?}");
+        }
+    }
+
+    #[test]
+    fn observe_frozen_is_atomic_on_error_and_updates_in_place_cleanly() {
+        let mut predictor = GroundedSuccessorPredictor::default();
+        let source = SemanticStateVector::new(vec![0.2, 0.4, 0.6, 0.8]).unwrap();
+        let target = SemanticStateVector::new(vec![0.3, 0.5, 0.5, 0.7]).unwrap();
+        let candidate = ActionCandidate::new(
+            0,
+            ActionId(2),
+            ActionKind::Move,
+            CandidateActionFamily::baseline_for_kind(ActionKind::Move),
+            CandidateObservationRef::None,
+            ActionTarget::new(None, Some(Vec3f::new(1.0, 0.0, 0.0))),
+            CandidateFeatureVector::default(),
+            Confidence::new(0.9).unwrap(),
+            NormalizedScalar::new(0.1).unwrap(),
+            DurationTicks::new(1),
+            DurationTicks::new(1),
+        )
+        .unwrap();
+        let condition = JointMotorCondition::from_single_candidate_direct(&candidate).unwrap();
+        let receipt = PredictionTargetReceipt::for_successor(
+            OrganismId(1),
+            ExperienceSequenceId(1),
+            ActionId(2),
+            Tick(1),
+            [1, 2, 3, 4],
+            source.clone(),
+            condition.clone(),
+            target.clone(),
+        )
+        .unwrap();
+        let prepared = predictor.prepare_source_state(&source).unwrap();
+        let mut forecast = predictor
+            .predict_prepared(&prepared, &source, &condition)
+            .unwrap();
+        forecast.source_digest = receipt.source_digest;
+        let first = predictor.observe_frozen(&receipt, &forecast).unwrap();
+        assert!(predictor.has_acquired_state());
+        assert_eq!(predictor.last_update(), Some(&first));
+
+        // Corrupted frozen forecast must leave predictor state completely unchanged.
+        let snapshot = predictor.clone();
+        let mut bad_forecast = forecast.clone();
+        bad_forecast.predicted_successor[0] = f32::NAN;
+        assert!(predictor.observe_frozen(&receipt, &bad_forecast).is_err());
+        assert_eq!(predictor, snapshot);
     }
 }

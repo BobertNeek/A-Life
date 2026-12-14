@@ -390,7 +390,7 @@ In `crates/alife_training/src/current_checkpoint/same_individual.rs` (leaving `t
 ## 7. Exact Parity Field List & Complete Verification Commands
 
 ### 7.1 Normalized Semantic Parity Comparator
-- **Bit-exact match required:** `alive_after_tick`, `candidate_logits_bits`, `candidate_identities` (`action_id`, `kind`, `family`, `target_entity_id`), `representative_index`, `motor_indices`, emitted `UtteranceSourceKind::Creature` token sequences, actor & object poses + ownership, organism biochemistry (`energy`, `hydration`, `nutrition`, `fatigue`, `pain`, `drives`), GPU `lifetime` & `fast` weight bank `u32` bits, normalized memory records (payloads/counts excluding transport digests), normalized topology state (concepts/edges/strengths excluding transport digests).
+- **Bit-exact match required:** `alive_after_tick`, `candidate_logits_bits`, `candidate_identities` (`action_id`, `kind`, `family`, `target_entity_id`), `representative_index`, `motor_indices`, emitted `UtteranceSourceKind::Creature` token sequences, actor & object poses + ownership, organism biochemistry (`energy`, `nutrition`, `fatigue`, `pain`, `drives`), GPU `lifetime` & `fast` weight bank `u32` bits, normalized memory records (payloads/counts excluding transport digests), normalized topology state (concepts/edges/strengths excluding transport digests).
 - **Excluded transport metadata:** `transport_dispatch_generation`, `slot`, `generation`, wall-clock timestamps, and receipt/world authority hashes incorporating transport identity.
 
 ### 7.2 Verification Commands & Complete Required Test Matrix

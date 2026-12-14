@@ -368,10 +368,7 @@ fn step_generational_tick(
             continue;
         };
         let bio = *record.biochemistry();
-        let needs_hydration = world
-            .island_vitals(org_id)
-            .is_some_and(|vitals| vitals.hydration < 0.72);
-        let needs_food = bio.body.energy < 0.78 || needs_hydration;
+        let needs_food = bio.body.energy < 0.78;
         let needs_rest = bio.homeostasis.drives.fatigue > 0.40
             || bio.homeostasis.drives.brain_atp < 0.45
             || bio.body.health < 0.80;
@@ -395,7 +392,7 @@ fn step_generational_tick(
             continue;
         }
 
-        // 2. If hungry or thirsty, forage for the nearest fresh edible food.
+        // 2. If hungry, forage for the nearest fresh edible food.
         if needs_food {
             if let Some(target_food) = objects
                 .iter()
@@ -667,7 +664,7 @@ fn island_v2_multi_generation_survivor_loop_eggs_hatching_maturation_and_save_lo
                     b.development.puberty_reached,
                     b.reproduction.mating_opportunity,
                     b.reproduction.ready,
-                    v.map(|x| (x.hydration, x.warmth)),
+                    v.map(|x| x.warmth),
                 )
             })
             .collect::<Vec<_>>()
