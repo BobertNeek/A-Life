@@ -248,7 +248,8 @@ pub(crate) struct HudInput {
     pub(crate) action: Option<Control>,
     pub(super) pointer: bool,
     pub(super) urgent: Option<WorldEntityId>,
-    held: bool,
+    pub(super) held: bool,
+    pub(super) deferred_panel: Option<Control>,
     reader: MessageCursor<ActionRequest>,
 }
 #[derive(Resource)]
@@ -752,8 +753,10 @@ pub(crate) fn collect_input(world: &mut World) {
         .map(|(e, a, i, _)| (e, *a, *i))
         .collect();
     world.resource_scope(|world, mut input: Mut<HudInput>| {
-        let mut action = None;
-        if !blocked && fresh && !input.held {
+        // A panel click can arrive while the worker owns the live world.
+        // Consume it once, after rechecking focus and modal ownership.
+        let mut action = input.deferred_panel.take().filter(|_| !blocked);
+        if action.is_none() && !blocked && fresh && !input.held {
             action = controls.iter().find_map(|(_, action, interaction)| {
                 (*interaction == Interaction::Pressed).then_some(*action)
             });

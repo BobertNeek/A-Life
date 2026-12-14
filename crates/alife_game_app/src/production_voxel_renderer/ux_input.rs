@@ -73,6 +73,197 @@ fn requested_speed_with_settings(
     })
 }
 
+fn toggle_simulation(
+    ux: &mut Fvr05ProductionUxStateResource,
+    #[cfg(feature = "gpu-runtime")] schedule: Option<&mut ProductionGpuBrainTickScheduleResource>,
+) {
+    #[cfg(feature = "gpu-runtime")]
+    if let Some(schedule) = schedule {
+        schedule.toggle_playback();
+        ux.settings.paused = schedule.is_paused();
+    } else {
+        ux.settings.paused = !ux.settings.paused;
+    }
+    #[cfg(not(feature = "gpu-runtime"))]
+    {
+        ux.settings.paused = !ux.settings.paused;
+    }
+    ux.last_action = if ux.settings.paused {
+        "Paused production simulation".into()
+    } else {
+        "Resumed production simulation".into()
+    };
+}
+
+/// Apply playback now or retain a panel click for the next world update.
+/// World clicks, modal input and mixed batches still need the ordinary Update.
+#[cfg(feature = "gpu-runtime")]
+pub(crate) fn try_hud_input_between_ticks(world: &mut World) -> bool {
+    world
+        .run_system_cached(hud_input_during_tick)
+        .unwrap_or(false)
+}
+
+#[cfg(feature = "gpu-runtime")]
+#[allow(clippy::too_many_arguments)]
+fn hud_input_during_tick(
+    keyboard: Res<ButtonInput<KeyCode>>,
+    mouse: Res<ButtonInput<MouseButton>>,
+    mut events: MessageReader<KeyboardInput>,
+    windows: bevy::prelude::Query<(Entity, &Window), With<PrimaryWindow>>,
+    controls: bevy::prelude::Query<(
+        &status_hud::Control,
+        &bevy::prelude::Interaction,
+        &bevy::prelude::InheritedVisibility,
+    )>,
+    mut hud: ResMut<status_hud::HudInput>,
+    mut menu_state: ResMut<menu::MenuState>,
+    dock: Option<Res<care_dock::State>>,
+    conversation: Option<Res<ProductionConversationLineageUiState>>,
+    settings: Option<Res<settings_runtime::PlayerSettingsState>>,
+    mut ux: ResMut<Fvr05ProductionUxStateResource>,
+    mut schedule: ResMut<ProductionGpuBrainTickScheduleResource>,
+) -> bool {
+    use crate::player_settings::GameAction;
+    use status_hud::Control;
+    let Ok((window_id, window)) = windows.single() else {
+        return false;
+    };
+    if !window.focused
+        || ux.debug_mode
+        || menu::is_open(&menu_state)
+        || menu::is_captured(&menu_state)
+        || conversation.is_some_and(|c| c.blocks_world_shortcuts())
+        || fvr05_overlay_modifier_pressed(&keyboard)
+        || keyboard.any_pressed([
+            KeyCode::ControlLeft,
+            KeyCode::ControlRight,
+            KeyCode::AltLeft,
+            KeyCode::AltRight,
+            KeyCode::SuperLeft,
+            KeyCode::SuperRight,
+        ])
+    {
+        return false;
+    }
+    let mut key_edge = false;
+    let mut shortcut = None;
+    for &code in keyboard.get_just_pressed() {
+        if code == KeyCode::Escape {
+            shortcut = Some(menu::Action::Open);
+            continue;
+        }
+        let Some(key) = settings_runtime::keycode_to_bindable(code) else {
+            return false;
+        };
+        let mut matched = false;
+        for action in GameAction::ALL {
+            let binding = settings.as_ref().map_or_else(
+                || action.default_slot(),
+                |s| s.live_preview().kbm.slot_for(action),
+            );
+            if binding.primary == Some(key) || binding.secondary == Some(key) {
+                if matched {
+                    return false;
+                }
+                matched = true;
+                match action {
+                    GameAction::PhotoShutter => shortcut = Some(menu::Action::Expose),
+                    GameAction::OpenMap => shortcut = Some(menu::Action::Map),
+                    GameAction::GardenSurvey => shortcut = Some(menu::Action::Garden),
+                    GameAction::PlayPause
+                    | GameAction::Speed1x
+                    | GameAction::Speed2x
+                    | GameAction::Speed4x
+                    | GameAction::SpeedMax => {}
+                    _ => return false,
+                }
+            }
+        }
+        if !matched {
+            return false;
+        }
+        key_edge = true;
+    }
+    if let Some(action) = shortcut {
+        if keyboard.get_just_pressed().count() != 1
+            || mouse.get_pressed().next().is_some()
+            || mouse.get_just_pressed().next().is_some()
+            || mouse.get_just_released().next().is_some()
+            || hud.deferred_panel.is_some()
+            || menu_state.deferred_shortcut.is_some()
+            || dock
+                .as_ref()
+                .is_some_and(|s| s.garden_armed || s.hand_focus.is_some())
+            || !care_dock::world_input_allowed(dock)
+        {
+            return false;
+        }
+        menu_state.deferred_shortcut = Some(action);
+        return true;
+    }
+    if mouse
+        .get_just_pressed()
+        .chain(mouse.get_just_released())
+        .any(|&button| button != MouseButton::Left)
+    {
+        return false;
+    }
+    let down = mouse.just_pressed(MouseButton::Left);
+    let up = mouse.just_released(MouseButton::Left);
+    let mut clicked = None;
+    if down {
+        if hud.held || hud.deferred_panel.is_some() || menu_state.deferred_shortcut.is_some() {
+            return false;
+        }
+        clicked = controls.iter().find_map(|(action, interaction, visible)| {
+            (visible.get() && *interaction == bevy::prelude::Interaction::Pressed)
+                .then_some(*action)
+        });
+        if matches!(
+            clicked,
+            Some(Control::Map | Control::Photos | Control::Garden | Control::Menu)
+        ) {
+            if key_edge {
+                return false;
+            }
+            hud.deferred_panel = clicked;
+        } else if !matches!(clicked, Some(Control::Pause | Control::Speed(_))) {
+            return false;
+        }
+    } else if up {
+        if !hud.held {
+            return false;
+        }
+    } else if !key_edge {
+        return false;
+    }
+
+    let toggle = playback_toggle_requested_with_settings(
+        &keyboard,
+        events.read(),
+        Some(window_id),
+        settings.as_deref(),
+    ) || clicked == Some(Control::Pause);
+    let speed = if let Some(Control::Speed(mode)) = clicked {
+        Some(mode)
+    } else {
+        requested_speed_with_settings(&keyboard, settings.as_deref())
+    };
+    if down || up {
+        hud.held = mouse.pressed(MouseButton::Left);
+        hud.pointer = true;
+        hud.action = None;
+    }
+    if toggle {
+        toggle_simulation(&mut ux, Some(&mut schedule));
+    }
+    if let Some(mode) = speed {
+        menu::speed(mode, &mut ux, Some(&mut schedule), false, false);
+    }
+    true
+}
+
 #[cfg(feature = "gpu-runtime")]
 fn requested_fieldglass_with_settings(
     keyboard: &ButtonInput<KeyCode>,
@@ -286,22 +477,11 @@ pub(super) fn handle_fvr05_production_ux_input(
         ux.settings.show_menu = ux.debug_mode;
     }
     if toggle_playback {
-        #[cfg(feature = "gpu-runtime")]
-        if let Some(schedule) = schedule.as_deref_mut() {
-            schedule.toggle_playback();
-            ux.settings.paused = schedule.is_paused();
-        } else {
-            ux.settings.paused = !ux.settings.paused;
-        }
-        #[cfg(not(feature = "gpu-runtime"))]
-        {
-            ux.settings.paused = !ux.settings.paused;
-        }
-        ux.last_action = if ux.settings.paused {
-            "Paused production simulation".to_string()
-        } else {
-            "Resumed production simulation".to_string()
-        };
+        toggle_simulation(
+            &mut ux,
+            #[cfg(feature = "gpu-runtime")]
+            schedule.as_deref_mut(),
+        );
     }
     if ux.debug_mode && keyboard.just_pressed(KeyCode::Tab) {
         ux.settings.active_inspector_tab = ux.settings.active_inspector_tab.next();

@@ -133,13 +133,12 @@ fn input_waiting(world: &World, camera_only: bool) -> bool {
     let key_waiting = world
         .get_resource::<ButtonInput<KeyCode>>()
         .is_some_and(|input| {
-            input
-                .get_just_pressed()
-                .chain(input.get_just_released())
-                .any(|&key| {
-                    !(camera_only
-                        && crate::production_voxel_renderer::is_camera_only_key(world, key))
-                })
+            // Keyboard commands use press edges or held state. PreUpdate has
+            // already cleared held state on release. Mouse drops, in contrast,
+            // need their release edge delivered to the world.
+            input.get_just_pressed().any(|&key| {
+                !(camera_only && crate::production_voxel_renderer::is_camera_only_key(world, key))
+            })
         });
     let mouse_waiting = world
         .get_resource::<ButtonInput<MouseButton>>()
@@ -153,14 +152,15 @@ fn input_waiting(world: &World, camera_only: bool) -> bool {
         && world
             .get_resource::<Messages<MouseWheel>>()
             .is_some_and(|events| !events.is_empty());
-    key_waiting
-        || mouse_waiting
-        || wheel_waiting
-        // Button edges are cleared by the next PreUpdate, even if this
-        // frame's Update was skipped while a simulation tick was in flight.
-        || world
-            .get_resource::<Messages<bevy::input::gamepad::GamepadButtonStateChangedEvent>>()
-            .is_some_and(|events| events.iter_current_update_messages().next().is_some())
+    key_waiting || mouse_waiting || wheel_waiting || requires_full_update(world)
+}
+
+fn requires_full_update(world: &World) -> bool {
+    // Button edges are cleared by the next PreUpdate, even if this
+    // frame's Update was skipped while a simulation tick was in flight.
+    world
+        .get_resource::<Messages<bevy::input::gamepad::GamepadButtonStateChangedEvent>>()
+        .is_some_and(|events| events.iter_current_update_messages().next().is_some())
         || world
             .get_resource::<Messages<WindowFocused>>()
             .is_some_and(|events| !events.is_empty())
@@ -185,14 +185,25 @@ fn drive_desktop_update(world: &mut World) {
         worker.elapsed += dt;
         worker.published = false;
         if worker.busy {
-            let result = if wait {
-                worker
+            let mut result = worker.receive.try_recv();
+            if wait && matches!(result, Err(TryRecvError::Empty)) {
+                // Playback changes the next dispatch. Panel clicks can wait
+                // for publication without blocking the render thread.
+                drop(worker);
+                if !requires_full_update(world)
+                    && !world
+                        .get_resource::<Messages<MouseWheel>>()
+                        .is_some_and(|m| !m.is_empty())
+                    && crate::production_voxel_renderer::try_hud_input_between_ticks(world)
+                {
+                    return;
+                }
+                worker = world.non_send_resource_mut::<LiveTickWorker>();
+                result = worker
                     .receive
                     .recv()
-                    .map_err(|_| TryRecvError::Disconnected)
-            } else {
-                worker.receive.try_recv()
-            };
+                    .map_err(|_| TryRecvError::Disconnected);
+            }
             match result {
                 Ok(completed) => {
                     worker.busy = false;
@@ -465,6 +476,21 @@ mod tests {
                 window: Entity::PLACEHOLDER,
             });
         assert!(!input_waiting(&world, true));
+        assert!(input_waiting(&world, false));
+    }
+
+    #[test]
+    fn key_up_does_not_wait_for_world_ownership_but_mouse_drop_does() {
+        let mut world = test_world();
+        let mut keys = world.resource_mut::<ButtonInput<KeyCode>>();
+        keys.press(KeyCode::Escape);
+        keys.clear();
+        keys.release(KeyCode::Escape);
+        assert!(!input_waiting(&world, false));
+        let mut mouse = world.resource_mut::<ButtonInput<MouseButton>>();
+        mouse.press(MouseButton::Left);
+        mouse.clear();
+        mouse.release(MouseButton::Left);
         assert!(input_waiting(&world, false));
     }
 

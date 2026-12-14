@@ -198,6 +198,133 @@ struct ReaderRuns(usize);
 fn ready_input(world: &mut World) {
     handle_input_with_availability(world, LoadAvailability::Ready);
 }
+
+#[cfg(feature = "gpu-runtime")]
+#[test]
+fn deferred_shortcuts_fire_once_on_publish_and_expire_on_focus_loss() {
+    use crate::bevy_shell::ProductionGpuBrainTickScheduleResource as Schedule;
+    use crate::production_voxel_renderer::try_hud_input_between_ticks;
+    let mut app = input_app();
+    let w = app.world_mut();
+    w.init_resource::<HudInput>();
+    w.insert_resource(Schedule::new(0));
+    let window = w.spawn((Window::default(), PrimaryWindow)).id();
+    let defer = |w: &mut World, code| {
+        *w.resource_mut::<ButtonInput<KeyCode>>() = keys(&[code]);
+        assert!(try_hud_input_between_ticks(w));
+        w.resource_mut::<ButtonInput<KeyCode>>().reset_all();
+    };
+    defer(w, KeyCode::F5);
+    ready_input(w);
+    assert_eq!(w.resource::<MenuState>().plate_action, Some(Action::Expose));
+    ready_input(w);
+    assert_eq!(w.resource::<MenuState>().plate_action, None);
+    defer(w, KeyCode::Escape);
+    w.get_mut::<Window>(window).unwrap().focused = false;
+    ready_input(w);
+    w.get_mut::<Window>(window).unwrap().focused = true;
+    ready_input(w);
+    assert_eq!(w.resource::<MenuState>().screen, Screen::Closed);
+    defer(w, KeyCode::Escape);
+    ready_input(w);
+    assert_eq!(w.resource::<MenuState>().screen, Screen::Main);
+    assert!(w.resource::<Schedule>().is_paused());
+}
+
+#[cfg(feature = "gpu-runtime")]
+#[test]
+fn in_flight_playback_handles_hud_and_keys_without_stealing_world_or_menu_input() {
+    use crate::bevy_shell::ProductionGpuBrainTickScheduleResource as Schedule;
+    use crate::production_voxel_renderer::try_hud_input_between_ticks;
+    use crate::ProductionRunMode::{FourX, OneX, TwoX};
+    let mut app = input_app();
+    let w = app.world_mut();
+    w.init_resource::<HudInput>();
+    w.insert_resource(Schedule::new(0));
+    let window = w.spawn((Window::default(), PrimaryWindow)).id();
+    let mode = |w: &World| w.resource::<Schedule>().run_mode();
+    let paused = |w: &World| w.resource::<Schedule>().is_paused();
+    let press = |w: &mut World, codes: &[KeyCode]| {
+        *w.resource_mut::<ButtonInput<KeyCode>>() = keys(codes);
+        try_hud_input_between_ticks(w)
+    };
+    assert!(!press(w, &[KeyCode::Digit4, KeyCode::KeyS]));
+    assert_eq!(mode(w), OneX);
+    assert!(press(w, &[KeyCode::Digit4]));
+    assert_eq!(mode(w), FourX);
+    w.resource_mut::<MenuState>().open(false);
+    assert!(!press(w, &[KeyCode::Digit2]));
+    w.resource_mut::<MenuState>().close(false);
+    assert!(!press(w, &[KeyCode::Digit2]));
+    *w.resource_mut::<MenuState>() = MenuState::default();
+    w.get_mut::<Window>(window).unwrap().focused = false;
+    assert!(!press(w, &[KeyCode::Digit2]));
+    assert_eq!(mode(w), FourX);
+    w.get_mut::<Window>(window).unwrap().focused = true;
+    assert!(press(w, &[KeyCode::Digit2]));
+    assert_eq!(mode(w), TwoX);
+    for repeat in [true, false] {
+        w.write_message(KeyboardInput {
+            key_code: KeyCode::Space,
+            logical_key: Key::Space,
+            state: ButtonState::Pressed,
+            text: None,
+            repeat,
+            window,
+        });
+        assert!(press(w, &[KeyCode::Space]));
+        assert_eq!(paused(w), !repeat);
+    }
+    w.resource_mut::<ButtonInput<KeyCode>>().reset_all();
+    let mut mouse = w.resource_mut::<ButtonInput<MouseButton>>();
+    mouse.press(MouseButton::Left);
+    assert!(
+        !try_hud_input_between_ticks(w),
+        "world click must reach the hand"
+    );
+    let control = w
+        .spawn((
+            Control::Pause,
+            Interaction::Pressed,
+            bevy::prelude::InheritedVisibility::VISIBLE,
+        ))
+        .id();
+    assert!(try_hud_input_between_ticks(w));
+    assert!(!paused(w));
+    w.entity_mut(control).insert(Control::Speed(OneX));
+    let mut mouse = w.resource_mut::<ButtonInput<MouseButton>>();
+    mouse.clear();
+    mouse.release(MouseButton::Left);
+    assert!(try_hud_input_between_ticks(w));
+    assert_eq!(
+        mode(w),
+        TwoX,
+        "release over another button must not trigger it"
+    );
+    let mut mouse = w.resource_mut::<ButtonInput<MouseButton>>();
+    mouse.clear();
+    mouse.press(MouseButton::Left);
+    assert!(try_hud_input_between_ticks(w));
+    assert_eq!(mode(w), OneX);
+    w.entity_mut(control).insert(Control::Map);
+    let mut mouse = w.resource_mut::<ButtonInput<MouseButton>>();
+    mouse.clear();
+    mouse.release(MouseButton::Left);
+    assert!(try_hud_input_between_ticks(w));
+    let mut mouse = w.resource_mut::<ButtonInput<MouseButton>>();
+    mouse.clear();
+    mouse.press(MouseButton::Left);
+    assert!(try_hud_input_between_ticks(w));
+    let mut mouse = w.resource_mut::<ButtonInput<MouseButton>>();
+    mouse.clear();
+    mouse.release(MouseButton::Left);
+    assert!(try_hud_input_between_ticks(w));
+    crate::production_voxel_renderer::status_hud::collect_input(w);
+    assert_eq!(w.resource::<HudInput>().action, Some(Control::Map));
+    crate::production_voxel_renderer::status_hud::collect_input(w);
+    assert_eq!(w.resource::<HudInput>().action, None);
+}
+
 fn input_app() -> App {
     let mut app = App::new();
     app.insert_resource(ux())
@@ -242,6 +369,27 @@ fn frame(app: &mut App, codes: &[KeyCode], repeat: bool) {
         });
     }
     app.update();
+}
+
+#[test]
+fn unfocused_window_blocks_world_and_menu_then_accepts_fresh_input() {
+    let mut app = input_app();
+    let window = app
+        .world_mut()
+        .spawn((Window::default(), PrimaryWindow))
+        .id();
+    app.world_mut().get_mut::<Window>(window).unwrap().focused = false;
+    frame(&mut app, &[KeyCode::KeyL, KeyCode::Digit4], false);
+    assert_eq!(app.world().resource::<MenuState>().screen, Screen::Closed);
+    assert_eq!(app.world().resource::<ReaderRuns>().0, 0);
+    app.world_mut().get_mut::<Window>(window).unwrap().focused = true;
+    frame(&mut app, &[], false);
+    assert_eq!(app.world().resource::<ReaderRuns>().0, 1);
+    frame(&mut app, &[KeyCode::KeyL], false);
+    assert_eq!(
+        app.world().resource::<MenuState>().screen,
+        Screen::ConfirmLoad
+    );
 }
 
 #[test]
@@ -467,6 +615,72 @@ pub(super) mod accessible_input {
         frame(&mut app, &[], false);
         frame(&mut app, &[], false);
         app
+    }
+
+    #[test]
+    fn pointer_reaches_each_main_and_speed_button_at_its_rendered_center() {
+        let mut app = cpu_ui_app();
+        // Isolate navigation from asynchronous catalog availability. Stop
+        // at dispatch so Save, Continue and Quit have no external effects.
+        app.world_mut().remove_resource::<sanctuary::Shelf>();
+        for (screen, rows) in [
+            (Screen::Main, MAIN.as_slice()),
+            (Screen::Speed, SPEED.as_slice()),
+        ] {
+            for &(action, label) in rows {
+                let mut menu = MenuState::default();
+                menu.open(false);
+                menu.screen = screen;
+                app.insert_resource(menu);
+                app.world_mut()
+                    .resource_mut::<ButtonInput<MouseButton>>()
+                    .clear();
+                frame(&mut app, &[], false);
+                frame(&mut app, &[], false);
+                let world = app.world_mut();
+                let entity = button(world, screen, action);
+                let center = world
+                    .get::<bevy::ui::UiGlobalTransform>(entity)
+                    .unwrap()
+                    .translation;
+                world
+                    .query_filtered::<&mut Window, With<PrimaryWindow>>()
+                    .single_mut(world)
+                    .unwrap()
+                    .set_cursor_position(Some(center));
+                frame(&mut app, &[], false);
+                assert_eq!(
+                    app.world().get::<Interaction>(entity),
+                    Some(&Interaction::Hovered),
+                    "{label}"
+                );
+                app.world_mut()
+                    .resource_mut::<ButtonInput<MouseButton>>()
+                    .press(MouseButton::Left);
+                frame(&mut app, &[], false);
+                let menu = app.world().resource::<MenuState>();
+                let target = match action {
+                    Action::Play => Screen::Closed,
+                    Action::Worlds => Screen::Worlds,
+                    Action::NewWorld => Screen::NewWorld,
+                    Action::Load => Screen::ConfirmLoad,
+                    Action::Speed => Screen::Speed,
+                    Action::Settings => Screen::Settings,
+                    Action::Photos => Screen::Photos,
+                    Action::Garden => Screen::Garden,
+                    Action::Back => Screen::Main,
+                    _ => {
+                        assert_eq!(menu.pending, Some(action), "{label}");
+                        screen
+                    }
+                };
+                assert_eq!(menu.screen, target, "{label}");
+                let mut mouse = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+                mouse.clear();
+                mouse.release(MouseButton::Left);
+                frame(&mut app, &[], false);
+            }
+        }
     }
 
     #[test]

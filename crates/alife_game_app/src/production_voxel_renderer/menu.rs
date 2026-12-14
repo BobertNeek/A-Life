@@ -170,6 +170,7 @@ struct InputOutcome {
 #[derive(Default, Resource)]
 pub(crate) struct MenuState {
     screen: Screen,
+    pub(super) deferred_shortcut: Option<Action>,
     resume_on_close: bool,
     external_pause: bool,
     captured: bool,
@@ -1173,9 +1174,14 @@ fn handle_input_with_availability(world: &mut World, availability: LoadAvailabil
     {
         keyboard.clear_just_pressed(KeyCode::KeyM);
     }
+    let focused = world
+        .query_filtered::<&Window, With<PrimaryWindow>>()
+        .iter(world)
+        .next()
+        .is_none_or(|window| window.focused);
     let mouse = world.resource::<ButtonInput<MouseButton>>();
-    let left_down = mouse.pressed(MouseButton::Left);
-    let left_pressed = mouse.just_pressed(MouseButton::Left);
+    let left_down = focused && mouse.pressed(MouseButton::Left);
+    let left_pressed = focused && mouse.just_pressed(MouseButton::Left);
     #[cfg(feature = "gpu-runtime")]
     let conversation_open = world
         .get_resource::<ProductionConversationLineageUiState>()
@@ -1190,6 +1196,14 @@ fn handle_input_with_availability(world: &mut World, availability: LoadAvailabil
         })
         .map(|(button, _)| (button.screen, button.action))
         .collect::<Vec<_>>();
+    // Delayed shortcuts are only valid on the unobstructed world where
+    // they originated. Never replay them into a dialog or a text field.
+    let mut state = world.resource_mut::<MenuState>();
+    if let Some(action) = state.deferred_shortcut.take() {
+        if focused && !conversation_open && !is_open(&state) && !is_captured(&state) {
+            clicks.push((Screen::Closed, action));
+        }
+    }
     if let Some(action) = world
         .get_resource::<HudInput>()
         .and_then(|input| match input.action {
@@ -1207,13 +1221,8 @@ fn handle_input_with_availability(world: &mut World, availability: LoadAvailabil
         .iter(world)
         .map(|(entity, button)| (entity.to_bits(), button.screen, button.action, button.index))
         .collect::<Vec<_>>();
-    let focused = world
-        .query_filtered::<&Window, With<PrimaryWindow>>()
-        .iter(world)
-        .next()
-        .is_none_or(|window| window.focused);
     if !focused {
-        keyboard.clear();
+        keyboard.reset_all();
         clicks.clear();
     }
     world.resource_scope(|world, mut state: Mut<MenuState>| {
@@ -1531,6 +1540,11 @@ fn handle_input_with_availability(world: &mut World, availability: LoadAvailabil
         if let Some(mut ux) = world.get_resource_mut::<Fvr05ProductionUxStateResource>() {
             ux.settings.paused = modal || resume == Some(false);
         }
+    }
+    // Gameplay systems read the original devices, not the filtered menu copy.
+    // Recompute capture next frame so focus recovery needs no dismissal click.
+    if !focused {
+        world.resource_mut::<MenuState>().captured = true;
     }
     if world.resource::<MenuState>().captured || world.resource::<MenuState>().conversation_capture
     {
