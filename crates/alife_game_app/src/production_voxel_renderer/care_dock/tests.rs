@@ -583,6 +583,41 @@ fn collected_pointer_care_resolves_dispatch_selection_and_rejects_retired_snapsh
     }
 }
 #[test]
+fn keyboard_food_cancels_planting_before_the_basket_is_dismissed() {
+    let mut app = input_app();
+    app.insert_resource(creature_grounding::SelectedTerrain(
+        alife_world::island_v2_terrain(),
+    ));
+    app.world_mut().resource_mut::<State>().garden_armed = true;
+    app.world_mut()
+        .resource_mut::<god_hand::HandInteraction>()
+        .held = Some(WorldEntityId(41));
+    let key = settings_runtime::bindable_to_keycode(
+        Action::Food.binding().default_slot().primary.unwrap(),
+    );
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .press(key);
+    app.update();
+    let dock = app.world().resource::<State>();
+    assert!(dock.feed_open && dock.captured);
+    assert!(!dock.camera_keys_allowed());
+    assert!(!dock.garden_armed);
+    assert_eq!(
+        app.world().resource::<god_hand::HandInteraction>().held,
+        None
+    );
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .press(MouseButton::Left);
+    app.update();
+    let dock = app.world().resource::<State>();
+    assert!(!dock.feed_open && dock.captured);
+    assert!(dock.camera_keys_allowed());
+    assert!(!dock.garden_ground_click);
+}
+
+#[test]
 fn actual_collect_input_captures_hover_press_wheel_and_release_without_repeat_dispatch() {
     let mut app = input_app();
     app.update();
@@ -601,6 +636,7 @@ fn actual_collect_input_captures_hover_press_wheel_and_release_without_repeat_di
     let before = app.world().resource::<WorldReaderRuns>().0;
     app.update();
     assert!(app.world().resource::<State>().captured);
+    assert!(app.world().resource::<State>().camera_keys_allowed());
     assert_eq!(app.world().resource::<WorldReaderRuns>().0, before);
     assert!(app.world().resource::<Messages<MouseWheel>>().is_empty());
     assert_eq!(app.world_mut().resource_mut::<State>().take_pending(), None);

@@ -182,6 +182,11 @@ pub(crate) struct State {
     evidence: [Evidence; 7],
 }
 impl State {
+    /// Hovering the HUD only owns pointer input. The food picker also uses keys.
+    pub(super) fn camera_keys_allowed(&self) -> bool {
+        !self.feed_open
+    }
+
     #[cfg(feature = "gpu-runtime")]
     pub(super) fn take_garden(&mut self) -> bool {
         std::mem::take(&mut self.garden_pending)
@@ -758,7 +763,7 @@ pub(crate) fn collect_input(world: &mut World) {
             state.garden_pointer = true;
         }
         state.garden_last_cursor = cursor;
-        if blocked || click.is_some() {
+        if blocked || click.is_some() || toggle_feed {
             state.garden_armed = false;
             #[cfg(feature = "gpu-runtime")]
             {
@@ -794,7 +799,11 @@ pub(crate) fn collect_input(world: &mut World) {
         }
     }
     if !blocked
-        && (pointer || click.is_some() || tool.is_some() || world.resource::<State>().release_gate)
+        && (pointer
+            || toggle_feed
+            || click.is_some()
+            || tool.is_some()
+            || world.resource::<State>().release_gate)
     {
         god_hand::cancel_for_menu(world);
     }
@@ -835,6 +844,10 @@ pub(super) fn captures_input(state: Option<Res<State>>) -> bool {
 
 pub(super) fn world_input_allowed(state: Option<Res<State>>) -> bool {
     !state.is_some_and(|s| s.captured)
+}
+
+pub(super) fn camera_keys_allowed(state: Option<Res<State>>) -> bool {
+    state.is_none_or(|s| s.camera_keys_allowed())
 }
 
 /// Food can be placed from any stable selection with a ground tile.

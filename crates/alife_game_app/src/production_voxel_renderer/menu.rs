@@ -73,6 +73,15 @@ pub(super) enum Action {
     Back,
 }
 
+impl Action {
+    fn requires_pointer_confirmation(self) -> bool {
+        matches!(
+            self,
+            Self::ConfirmLoad | Self::DiscardAndQuit | Self::Sanctuary(sanctuary::Control::Remove)
+        )
+    }
+}
+
 const MAIN: [(Action, &str); 11] = [
     (Action::Play, "Play"),
     (Action::Continue, "Continue"),
@@ -182,6 +191,7 @@ pub(crate) struct MenuState {
     map_action: Option<Action>,
     load_phase: LoadPhase,
     load_origin: Screen,
+    delete_origin: Screen,
     pointer_confirm_armed: bool,
     key_reader: MessageCursor<KeyboardInput>,
     accessible_reader: MessageCursor<ActionRequest>,
@@ -246,6 +256,21 @@ impl MenuState {
         self.screen = Screen::Main;
         self.selected = 0;
     }
+    fn confirm_delete(&mut self) {
+        self.delete_origin = self.screen;
+        self.screen = Screen::ConfirmDelete;
+        self.selected = 1; // Default to Back.
+        self.pointer_confirm_armed = false;
+        self.release_gate = true;
+    }
+
+    fn finish_delete(&mut self) {
+        self.screen = self.delete_origin;
+        self.selected = 0;
+        self.pointer_confirm_armed = false;
+        self.release_gate = true;
+    }
+
     fn quit_failed(&mut self, message: &str) {
         eprintln!("Save on quit failed: {message}");
         #[cfg(feature = "gpu-runtime")]
@@ -482,7 +507,9 @@ impl MenuState {
             self.initialized = true;
             outcome.opening |= self.screen != Screen::Closed;
         }
-        if self.load_phase == LoadPhase::Confirming || self.screen == Screen::QuitFailed {
+        if self.load_phase == LoadPhase::Confirming
+            || matches!(self.screen, Screen::QuitFailed | Screen::ConfirmDelete)
+        {
             if !confirm_hit
                 || (self.screen == Screen::ConfirmLoad && availability != LoadAvailability::Ready)
             {
@@ -511,7 +538,7 @@ impl MenuState {
         let mut action = accessible_action.or_else(|| {
             clicks.iter().find_map(|&(screen, action)| {
                 (screen == self.screen
-                    && (!matches!(action, Action::ConfirmLoad | Action::DiscardAndQuit)
+                    && (!action.requires_pointer_confirmation()
                         || (self.pointer_confirm_armed && left_pressed && confirm_hit)))
                     .then_some(action)
             })
@@ -571,7 +598,7 @@ impl MenuState {
             let horizontal_control = self.rows().get(self.selected).is_some_and(|row| {
                 matches!(row.0, Action::Sanctuary(sanctuary::Control::Volume(_)))
             });
-            if !shortcuts.editing_seed
+            if (!shortcuts.editing_seed || tab)
                 && count != 0
                 && (keyboard.just_pressed(KeyCode::ArrowDown)
                     || shortcuts.gp_down
@@ -580,7 +607,7 @@ impl MenuState {
             {
                 self.selected = (self.selected + 1) % count;
             }
-            if !shortcuts.editing_seed
+            if (!shortcuts.editing_seed || tab)
                 && count != 0
                 && (keyboard.just_pressed(KeyCode::ArrowUp)
                     || shortcuts.gp_up
@@ -703,11 +730,7 @@ impl MenuState {
             Some(Action::Back) if self.screen == Screen::Map => {
                 outcome.resume = Some(self.close(false))
             }
-            Some(Action::Back) if self.screen == Screen::ConfirmDelete => {
-                self.screen = Screen::Worlds;
-                self.selected = 0;
-                self.release_gate = true;
-            }
+            Some(Action::Back) if self.screen == Screen::ConfirmDelete => self.finish_delete(),
             Some(Action::Back) => self.back(),
             Some(action) => self.pending = Some(action),
             None => {}
@@ -1311,7 +1334,7 @@ fn handle_input_with_availability(world: &mut World, availability: LoadAvailabil
             .iter(world)
             .any(|(button, node, transform)| {
                 button.screen == active_screen
-                    && matches!(button.action, Action::ConfirmLoad | Action::DiscardAndQuit)
+                    && button.action.requires_pointer_confirmation()
                     && node.contains_point(*transform, cursor)
             })
     });
@@ -1488,7 +1511,15 @@ fn handle_input_with_availability(world: &mut World, availability: LoadAvailabil
     }
     island_map::handle(world, &mut outcome, focused, left_pressed, cursor);
     if world.contains_resource::<sanctuary::Shelf>() {
-        sanctuary::handle(world, before, &keyboard, &mut outcome, availability);
+        sanctuary::handle(
+            world,
+            before,
+            &keyboard,
+            &mut outcome,
+            availability,
+            focused && !conversation_open,
+            shortcuts,
+        );
     }
     #[cfg(feature = "gpu-runtime")]
     if before != world.resource::<MenuState>().screen

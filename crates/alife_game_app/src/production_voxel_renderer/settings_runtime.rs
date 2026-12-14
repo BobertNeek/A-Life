@@ -74,7 +74,7 @@ pub(crate) struct PendingDisplayRevert {
     pub remaining_secs: f32,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct DetectedMonitorInfo {
     pub entity: Entity,
     pub name: String,
@@ -814,11 +814,7 @@ fn sync_detected_monitors(
     detected.sort_by_key(|m| (!m.is_primary, m.physical_position.x, m.name.clone()));
     disambiguate_monitor_names(&mut detected);
 
-    let same_list = settings.monitors.len() == detected.len()
-        && settings.monitors.iter().zip(detected.iter()).all(|(a, b)| {
-            a.entity == b.entity && a.physical_size == b.physical_size && a.name == b.name
-        });
-    if !same_list {
+    if settings.monitors != detected {
         settings.monitors = detected;
     }
 
@@ -869,6 +865,36 @@ fn tick_display_revert_timer(
     }
 }
 
+fn selected_video_mode(
+    monitor: &DetectedMonitorInfo,
+    display: &DisplaySettings,
+) -> Option<VideoMode> {
+    let size = UVec2::new(display.resolution.0, display.resolution.1);
+    let target = display.refresh_rate_hz.or(monitor.native_refresh_hz);
+    monitor
+        .raw_video_modes
+        .iter()
+        .filter(|mode| mode.physical_size == size)
+        .min_by_key(|mode| {
+            let rate = mode.refresh_rate_millihertz;
+            // Driver enumeration order is arbitrary. Prefer the desktop rate for Native.
+            target.map_or(u32::MAX - rate, |hz| rate.abs_diff(hz.saturating_mul(1000)))
+        })
+        .copied()
+}
+
+fn half_rate_cap(display: &DisplaySettings, monitor: Option<&DetectedMonitorInfo>) -> u32 {
+    let desktop = monitor.and_then(|m| m.native_refresh_hz).unwrap_or(60);
+    let hz = if display.display_mode == DisplayMode::ExclusiveFullscreen {
+        monitor
+            .and_then(|m| selected_video_mode(m, display))
+            .map_or(desktop, |mode| (mode.refresh_rate_millihertz + 500) / 1000)
+    } else {
+        desktop
+    };
+    (hz / 2).max(15)
+}
+
 fn apply_display_settings(
     mut settings: ResMut<PlayerSettingsState>,
     menu: Option<Res<menu::MenuState>>,
@@ -905,35 +931,15 @@ fn apply_display_settings(
         }
     };
 
-    let selected_monitor = settings.selected_monitor().cloned();
-    let monitor_sel = selected_monitor
-        .as_ref()
-        .map_or(MonitorSelection::Primary, |m| {
-            MonitorSelection::Entity(m.entity)
-        });
+    let selected_monitor = settings.selected_monitor();
+    let monitor_sel = selected_monitor.map_or(MonitorSelection::Primary, |m| {
+        MonitorSelection::Entity(m.entity)
+    });
     let video_mode_sel = selected_monitor
-        .as_ref()
-        .and_then(|m| {
-            let exact = m.raw_video_modes.iter().find(|mode| {
-                let hz = (mode.refresh_rate_millihertz + 500) / 1000;
-                mode.physical_size.x == display.resolution.0
-                    && mode.physical_size.y == display.resolution.1
-                    && display.refresh_rate_hz.is_none_or(|req| req == hz)
-            });
-            exact.or_else(|| {
-                m.raw_video_modes
-                    .iter()
-                    .filter(|mode| {
-                        mode.physical_size.x == display.resolution.0
-                            && mode.physical_size.y == display.resolution.1
-                    })
-                    .min_by_key(|mode| {
-                        let hz = (mode.refresh_rate_millihertz + 500) / 1000;
-                        display.refresh_rate_hz.map_or(0, |req| hz.abs_diff(req))
-                    })
-            })
+        .filter(|_| {
+            display.display_mode == DisplayMode::ExclusiveFullscreen && settings.dirty_display_apply
         })
-        .copied()
+        .and_then(|m| selected_video_mode(m, &display))
         .map_or(VideoModeSelection::Current, VideoModeSelection::Specific);
 
     let desired_mode = match display.display_mode {
@@ -961,7 +967,7 @@ fn apply_display_settings(
                             .resolution
                             .set_physical_resolution(display.resolution.0, display.resolution.1);
                     }
-                    if let Some(mon) = selected_monitor.as_ref() {
+                    if let Some(mon) = selected_monitor {
                         let cx = mon.physical_position.x
                             + ((mon.physical_size.x as i32 - display.resolution.0 as i32) / 2)
                                 .max(0);
@@ -1105,12 +1111,7 @@ fn pace_frame_rate(
     if settings.applied.display.vsync == VSyncMode::HalfRate
         && !(max_speed && focused && !menu_open)
     {
-        let native_hz = settings
-            .selected_monitor()
-            .and_then(|m| m.native_refresh_hz)
-            .unwrap_or(60)
-            .max(30);
-        let half = (native_hz / 2).max(15);
+        let half = half_rate_cap(&settings.applied.display, settings.selected_monitor());
         cap = Some(cap.map_or(half, |existing| existing.min(half)));
     }
 
@@ -2138,6 +2139,119 @@ mod tests {
         s.applied.display.resolution = (1920, 1080);
         s.draft = s.applied.clone();
         s
+    }
+
+    fn refresh_fixture() -> (DetectedMonitorInfo, DisplaySettings) {
+        let physical_size = UVec2::new(1920, 1080);
+        let monitor = DetectedMonitorInfo {
+            entity: Entity::PLACEHOLDER,
+            name: "Display".into(),
+            is_primary: true,
+            physical_position: IVec2::ZERO,
+            physical_size,
+            native_refresh_hz: Some(60),
+            video_modes: vec![(1920, 1080, 60), (1920, 1080, 120)],
+            raw_video_modes: [119_880, 59_940]
+                .map(|refresh_rate_millihertz| VideoMode {
+                    physical_size,
+                    bit_depth: 24,
+                    refresh_rate_millihertz,
+                })
+                .to_vec(),
+        };
+        let display = DisplaySettings {
+            display_mode: DisplayMode::ExclusiveFullscreen,
+            resolution: (1920, 1080),
+            refresh_rate_hz: None,
+            ..Default::default()
+        };
+        (monitor, display)
+    }
+
+    #[test]
+    fn native_and_explicit_refresh_pick_nearest_supported_rate_at_selected_resolution() {
+        let (mut monitor, mut display) = refresh_fixture();
+        assert_eq!(
+            selected_video_mode(&monitor, &display)
+                .unwrap()
+                .refresh_rate_millihertz,
+            59_940
+        );
+        monitor.raw_video_modes.push(VideoMode {
+            physical_size: UVec2::new(1280, 720),
+            bit_depth: 24,
+            refresh_rate_millihertz: 119_000,
+        });
+        display.refresh_rate_hz = Some(119);
+        assert_eq!(
+            selected_video_mode(&monitor, &display)
+                .unwrap()
+                .refresh_rate_millihertz,
+            119_880
+        );
+        display.resolution = (800, 600);
+        assert!(selected_video_mode(&monitor, &display).is_none());
+    }
+
+    #[test]
+    fn half_rate_uses_exclusive_mode_only_when_active_and_available() {
+        let (monitor, mut display) = refresh_fixture();
+        display.refresh_rate_hz = Some(120);
+        assert_eq!(half_rate_cap(&display, Some(&monitor)), 60);
+        display.display_mode = DisplayMode::BorderlessWindowed;
+        assert_eq!(half_rate_cap(&display, Some(&monitor)), 30);
+        display.display_mode = DisplayMode::ExclusiveFullscreen;
+        display.resolution = (800, 600);
+        assert_eq!(half_rate_cap(&display, Some(&monitor)), 30);
+    }
+
+    #[test]
+    fn monitor_cache_detects_refresh_modes_position_and_primary_changes() {
+        let (fixture, _) = refresh_fixture();
+        let mut app = App::new();
+        app.insert_resource(test_state(std::path::Path::new(".")))
+            .add_systems(Update, sync_detected_monitors);
+        let id = app
+            .world_mut()
+            .spawn((
+                Monitor {
+                    name: Some(fixture.name),
+                    physical_width: 1920,
+                    physical_height: 1080,
+                    physical_position: IVec2::ZERO,
+                    scale_factor: 1.0,
+                    refresh_rate_millihertz: Some(60_000),
+                    video_modes: fixture.raw_video_modes,
+                },
+                PrimaryMonitor,
+            ))
+            .id();
+        app.update();
+        let cached = |app: &App| app.world().resource::<PlayerSettingsState>().monitors[0].clone();
+        assert_eq!(cached(&app).native_refresh_hz, Some(60));
+        app.world_mut()
+            .get_mut::<Monitor>(id)
+            .unwrap()
+            .refresh_rate_millihertz = Some(120_000);
+        app.update();
+        assert_eq!(cached(&app).native_refresh_hz, Some(120));
+        app.world_mut()
+            .get_mut::<Monitor>(id)
+            .unwrap()
+            .video_modes
+            .truncate(1);
+        app.update();
+        assert_eq!(cached(&app).video_modes, vec![(1920, 1080, 120)]);
+        app.world_mut()
+            .get_mut::<Monitor>(id)
+            .unwrap()
+            .physical_position
+            .x = -1920;
+        app.update();
+        assert_eq!(cached(&app).physical_position.x, -1920);
+        app.world_mut().entity_mut(id).remove::<PrimaryMonitor>();
+        app.update();
+        assert!(!cached(&app).is_primary);
     }
 
     #[test]

@@ -50,6 +50,33 @@ struct Slot {
     plate: Option<image::DynamicImage>,
 }
 
+impl Slot {
+    // Cards are sorted by save time. Their positions are not stable identifiers.
+    fn name(&self) -> String {
+        if self.managed {
+            if let Some(number) = self
+                .path
+                .parent()
+                .and_then(Path::file_name)
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.strip_prefix("world-"))
+            {
+                return format!("World {number}");
+            }
+        }
+        "Current".to_owned()
+    }
+
+    fn description(&self) -> String {
+        format!(
+            "{} · Day {} · {} living Hearthlings",
+            self.name(),
+            self.day,
+            self.residents.len()
+        )
+    }
+}
+
 #[derive(Resource)]
 pub(super) struct Shelf {
     root: Option<Entity>,
@@ -60,7 +87,7 @@ pub(super) struct Shelf {
     scan: Option<Task<Vec<Slot>>>,
     cameo: Option<Handle<Image>>,
     operation: Option<Task<Result<Option<PathBuf>, String>>>,
-    delete: Option<PathBuf>,
+    delete: Option<(PathBuf, String)>,
     seed: String,
     pub(super) edit_seed: bool,
     volume_dirty: bool,
@@ -404,6 +431,9 @@ pub(super) fn prepare(world: &mut World) {
                                 false,
                             ),
                             Screen::ConfirmDelete => {
+                                if let Some((_, description)) = &shelf.delete {
+                                    panel.spawn(paper::text(description.clone(), 17.));
+                                }
                                 controls.button(
                                     panel,
                                     Action::Sanctuary(Control::Remove),
@@ -743,11 +773,7 @@ fn mount_worlds(
         .with_children(|grid| {
             for (index, slot) in shelf.slots.iter().enumerate() {
                 let mut card_label = group();
-                card_label.set_label(format!(
-                    "Day {}, {} living Hearthlings",
-                    slot.day,
-                    slot.residents.len()
-                ));
+                card_label.set_label(slot.description());
                 grid.spawn((
                     Node {
                         width: Val::Percent(if inline { 47. } else { 31.8 }),
@@ -774,7 +800,10 @@ fn mount_worlds(
                         ));
                     }
                     card.spawn((row(), group())).with_children(|caption| {
-                        caption.spawn(paper::text(format!("Day {}", slot.day), 17.));
+                        caption.spawn(paper::text(
+                            format!("{} · Day {}", slot.name(), slot.day),
+                            14.,
+                        ));
                         caption.spawn(paper::text(format!("{} Living", slot.residents.len()), 14.));
                     });
                     card.spawn((row(), group())).with_children(|cameos| {
@@ -853,68 +882,90 @@ const CAMEOS: [Color; 6] = [
     Color::srgb_u8(225, 193, 142),
 ];
 
+fn update_seed(
+    world: &mut World,
+    shelf: &mut Shelf,
+    before: Screen,
+    focused: bool,
+    shortcuts: MenuShortcuts,
+) {
+    let menu = world.resource::<MenuState>();
+    let selected = menu.rows().get(menu.selected).map(|row| row.0);
+    if shelf.edit_seed
+        && (menu.screen != Screen::NewWorld
+            || selected != Some(Action::Sanctuary(Control::Seed))
+            || menu
+                .pending
+                .is_some_and(|action| action != Action::Sanctuary(Control::Seed)))
+    {
+        shelf.edit_seed = false;
+        shelf.dirty = true;
+    }
+    let editing = focused
+        && before == Screen::NewWorld
+        && shelf.edit_seed
+        && !menu.release_gate
+        && !menu.busy()
+        && menu.pending.is_none();
+    let window = if editing {
+        world
+            .query_filtered::<Entity, With<PrimaryWindow>>()
+            .iter(world)
+            .next()
+    } else {
+        None
+    };
+    // Drain blocked messages too so focus changes cannot replay old typing.
+    if let Some(messages) = world.get_resource::<bevy::ecs::message::Messages<KeyboardInput>>() {
+        for input in shelf.keys.read(messages) {
+            if !editing
+                || input.state != ButtonState::Pressed
+                || window.is_some_and(|id| input.window != id)
+            {
+                continue;
+            }
+            let len = shelf.seed.len();
+            if input.key_code == KeyCode::Backspace {
+                shelf.seed.pop();
+            } else if let Some(text) = &input.text {
+                shelf
+                    .seed
+                    .extend(text.chars().filter(char::is_ascii_digit).take(20 - len));
+            }
+            shelf.dirty |= shelf.seed.len() != len;
+        }
+    }
+    // Menu navigation already excludes buttons rebound to Confirm, Back, Map or Menu.
+    if editing && shortcuts.gp_up != shortcuts.gp_down {
+        let current = shelf.seed.parse::<u64>().unwrap_or(1);
+        let next = if shortcuts.gp_up {
+            current.saturating_add(1)
+        } else {
+            current.saturating_sub(1)
+        };
+        let next = next.to_string();
+        if next != shelf.seed {
+            shelf.seed = next;
+            shelf.dirty = true;
+        }
+    }
+}
+
 pub(super) fn handle(
     world: &mut World,
     before: Screen,
     keyboard: &ButtonInput<KeyCode>,
     outcome: &mut InputOutcome,
     availability: LoadAvailability,
+    focused: bool,
+    shortcuts: MenuShortcuts,
 ) {
     world.resource_scope(|world, mut shelf: Mut<Shelf>| {
         let screen = world.resource::<MenuState>().screen;
         let ready = !world.resource::<MenuState>().release_gate;
-        if let Some(messages) = world.get_resource::<bevy::ecs::message::Messages<KeyboardInput>>()
-        {
-            let editing =
-                before == Screen::NewWorld && screen == before && shelf.edit_seed && ready;
-            let mut seed = shelf.seed.clone();
-            for input in shelf.keys.read(messages) {
-                if !editing || input.state != ButtonState::Pressed {
-                    continue;
-                }
-                if input.key_code == KeyCode::Backspace {
-                    seed.pop();
-                }
-                if let Some(text) = &input.text {
-                    seed.extend(
-                        text.chars()
-                            .filter(char::is_ascii_digit)
-                            .take(20 - seed.len()),
-                    );
-                }
-            }
-            if seed != shelf.seed {
-                shelf.seed = seed;
-                shelf.dirty = true;
-            }
-        }
-        if before == Screen::NewWorld && screen == before && shelf.edit_seed && ready {
-            let mut delta: i64 = 0;
-            for pad in world.query::<&Gamepad>().iter(world) {
-                if pad.just_pressed(bevy::input::gamepad::GamepadButton::DPadUp) {
-                    delta += 1;
-                }
-                if pad.just_pressed(bevy::input::gamepad::GamepadButton::DPadDown) {
-                    delta -= 1;
-                }
-            }
-            if delta != 0 {
-                let current = shelf.seed.parse::<u64>().unwrap_or(1);
-                let next = if delta > 0 {
-                    current.saturating_add(delta as u64)
-                } else {
-                    current.saturating_sub((-delta) as u64)
-                }
-                .clamp(1, 999_999_999_999);
-                let next_str = next.to_string();
-                if next_str != shelf.seed {
-                    shelf.seed = next_str;
-                    shelf.dirty = true;
-                }
-            }
-        }
-        if screen != Screen::NewWorld {
-            shelf.edit_seed = false;
+        update_seed(world, &mut shelf, before, focused, shortcuts);
+        if screen != Screen::ConfirmDelete {
+            shelf.delete = None;
         }
 
         let finished = shelf
@@ -958,21 +1009,17 @@ pub(super) fn handle(
                 }
                 Control::Delete(index) => {
                     if let Some(slot) = shelf.slots.get(index).filter(|slot| slot.managed) {
-                        shelf.delete = Some(slot.path.clone());
-                        let mut menu = world.resource_mut::<MenuState>();
-                        menu.screen = Screen::ConfirmDelete;
-                        menu.selected = 1;
-                        menu.release_gate = true;
+                        shelf.delete = Some((slot.path.clone(), slot.description()));
+                        world.resource_mut::<MenuState>().confirm_delete();
                     }
                 }
                 Control::Remove => {
-                    if let Some(path) = shelf.delete.take() {
-                        remove(world, &mut shelf, path);
+                    if screen == Screen::ConfirmDelete {
+                        if let Some((path, _)) = shelf.delete.take() {
+                            remove(world, &mut shelf, path);
+                        }
+                        world.resource_mut::<MenuState>().finish_delete();
                     }
-                    let mut menu = world.resource_mut::<MenuState>();
-                    menu.screen = Screen::Worlds;
-                    menu.selected = 0;
-                    menu.release_gate = true;
                 }
                 Control::Seed => shelf.edit_seed = !shelf.edit_seed,
                 Control::Shuffle => shelf.seed = random_seed(),
@@ -1250,4 +1297,156 @@ pub(crate) fn promote_breed(
         Ok(())
     })
     .map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod seed_tests {
+    use super::*;
+    use bevy::ecs::message::Messages;
+    use bevy::input::keyboard::Key;
+
+    fn editor() -> (World, Shelf) {
+        let mut world = World::new();
+        world.insert_resource(MenuState {
+            screen: Screen::NewWorld,
+            sanctuary_rows: vec![
+                (Action::Sanctuary(Control::Seed), "Seed"),
+                (Action::Sanctuary(Control::Shuffle), "Randomize"),
+            ],
+            ..default()
+        });
+        world.init_resource::<Messages<KeyboardInput>>();
+        let shelf = Shelf {
+            seed: "123".into(),
+            edit_seed: true,
+            ..default()
+        };
+        (world, shelf)
+    }
+
+    #[test]
+    fn seed_rejects_unfocused_and_foreign_keys_without_replaying_them() {
+        let (mut world, mut shelf) = editor();
+        let primary = world.spawn(PrimaryWindow).id();
+        let digit = |window| KeyboardInput {
+            key_code: KeyCode::Digit7,
+            logical_key: Key::Character("7".into()),
+            state: ButtonState::Pressed,
+            text: Some("7".into()),
+            repeat: false,
+            window,
+        };
+        let up = MenuShortcuts {
+            gp_up: true,
+            ..default()
+        };
+        world.write_message(digit(primary));
+        update_seed(&mut world, &mut shelf, Screen::NewWorld, false, up);
+        world.write_message(digit(Entity::PLACEHOLDER));
+        update_seed(&mut world, &mut shelf, Screen::NewWorld, true, default());
+        assert_eq!(shelf.seed, "123");
+        world.write_message(digit(primary));
+        update_seed(&mut world, &mut shelf, Screen::NewWorld, true, default());
+        assert_eq!(shelf.seed, "1237");
+    }
+
+    #[test]
+    fn seed_dpad_keeps_large_values_and_tab_returns_to_navigation() {
+        let (mut world, mut shelf) = editor();
+        let mut shortcuts = MenuShortcuts {
+            editing_seed: true,
+            gp_up: true,
+            ..default()
+        };
+        shelf.seed = (u64::MAX - 1).to_string();
+        for _ in 0..2 {
+            update_seed(&mut world, &mut shelf, Screen::NewWorld, true, shortcuts);
+            assert_eq!(shelf.seed, u64::MAX.to_string());
+        }
+        shortcuts.gp_up = false;
+        let mut keys = ButtonInput::default();
+        keys.press(KeyCode::Tab);
+        world.resource_mut::<MenuState>().input_with_shortcuts(
+            &keys,
+            false,
+            false,
+            false,
+            None,
+            false,
+            &[],
+            false,
+            false,
+            LoadAvailability::Ready,
+            shortcuts,
+        );
+        update_seed(&mut world, &mut shelf, Screen::NewWorld, true, shortcuts);
+        assert_eq!(world.resource::<MenuState>().selected, 1);
+        assert!(!shelf.edit_seed);
+    }
+}
+
+#[cfg(test)]
+mod delete_tests {
+    use super::*;
+
+    #[test]
+    fn delete_rejects_held_clicks_and_escape_returns_to_invoking_page() {
+        let remove = Action::Sanctuary(Control::Remove);
+        let click = [(Screen::ConfirmDelete, remove)];
+        for origin in [Screen::NewWorld, Screen::Worlds] {
+            let mut menu = MenuState {
+                screen: origin,
+                pointer_confirm_armed: true,
+                sanctuary_rows: vec![(remove, "Delete"), (Action::Back, "Back")],
+                ..default()
+            };
+            menu.confirm_delete();
+            assert_eq!(menu.rows()[menu.selected].0, Action::Back);
+            let frame = |menu: &mut MenuState, down: bool, escape: bool| {
+                let mut keys = ButtonInput::default();
+                if escape {
+                    keys.press(KeyCode::Escape);
+                }
+                menu.input(
+                    &keys,
+                    down,
+                    down,
+                    false,
+                    None,
+                    true,
+                    if down { &click } else { &[] },
+                    false,
+                    false,
+                    LoadAvailability::Ready,
+                );
+            };
+            frame(&mut menu, true, false);
+            frame(&mut menu, false, false);
+            frame(&mut menu, true, false);
+            assert!(menu.pending.is_none());
+            frame(&mut menu, false, false);
+            frame(&mut menu, true, true);
+            assert!(menu.pending.is_none());
+            assert_eq!(menu.screen, origin);
+
+            menu.confirm_delete();
+            frame(&mut menu, false, false);
+            frame(&mut menu, false, false);
+            frame(&mut menu, true, false);
+            assert_eq!(menu.pending, Some(remove));
+        }
+    }
+
+    #[test]
+    fn world_card_identity_comes_from_the_slot_not_the_sorted_index() {
+        let slot = Slot {
+            path: slot_dir(Path::new("saves"), 4).join("sanctuary.json"),
+            managed: true,
+            day: 12,
+            residents: Vec::new(),
+            modified: UNIX_EPOCH,
+            plate: None,
+        };
+        assert_eq!(slot.name(), "World 5");
+    }
 }

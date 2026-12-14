@@ -5943,7 +5943,7 @@ fn camera_view_input_systems(
         handle_fvr03_camera_mode_input
             .after(menu::handle_input)
             .run_if(menu::world_input_allowed)
-            .run_if(care_dock::world_input_allowed),
+            .run_if(care_dock::camera_keys_allowed),
         // Consume scrolling before the reset so R wins without deferring wheel input.
         camera_navigation::zoom_camera
             .before(handle_fvr03_camera_mode_input)

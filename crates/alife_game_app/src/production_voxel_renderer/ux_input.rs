@@ -719,14 +719,14 @@ pub(super) fn handle_fvr05_production_ux_input(
             ux.settings.preferred_profile_for_next_launch.label()
         );
     }
-    if super::settings_runtime::is_action_just_pressed(
+    let reset_requested = super::settings_runtime::is_action_just_pressed(
         settings.as_deref(),
         &keyboard,
         crate::player_settings::GameAction::CameraReset,
     ) || gamepad_world
         .as_deref()
-        .is_some_and(|g| g.consumed_action(crate::player_settings::GamepadAction::ResetView))
-    {
+        .is_some_and(|g| g.consumed_action(crate::player_settings::GamepadAction::ResetView));
+    if reset_requested && dock.camera_keys_allowed() {
         follow.enabled = false;
         ux.debug_mode = false;
         ux.settings.show_menu = false;

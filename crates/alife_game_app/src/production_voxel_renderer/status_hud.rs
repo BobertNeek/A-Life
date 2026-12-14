@@ -483,7 +483,11 @@ pub(super) fn spawn(world: &mut World) {
         (Control::Map, "Map", "Island map. M."),
         (Control::Family, "Family", "Family tree. Y."),
         (Control::Garden, "Garden", "Garden survey. F6."),
-        (Control::Photos, "Photos", "Photo album. F5."),
+        (
+            Control::Photos,
+            "Photos",
+            "Open photo album. Take a photo with F5.",
+        ),
         (Control::Menu, "Menu", "Open player menu. Escape."),
     ] {
         control(world, strip, &icons, action, label, accessible, 28., true);
@@ -1107,7 +1111,7 @@ pub(super) fn sync(world: &mut World) {
     let map_key = key_label(crate::player_settings::GameAction::OpenMap, "M");
     let family_key = key_label(crate::player_settings::GameAction::OpenFamily, "Y");
     let garden_key = key_label(crate::player_settings::GameAction::GardenSurvey, "F6");
-    let photos_key = key_label(crate::player_settings::GameAction::PhotoShutter, "F5");
+    let shutter_key = key_label(crate::player_settings::GameAction::PhotoShutter, "F5");
     let follow_key = key_label(crate::player_settings::GameAction::FollowToggle, "F");
     let talk_key = key_label(crate::player_settings::GameAction::OpenSpeech, "Enter");
     let next_key = key_label(crate::player_settings::GameAction::NextCreature, "Tab");
@@ -1194,7 +1198,9 @@ pub(super) fn sync(world: &mut World) {
             Control::Map => accessible.set_label(format!("Island map. {map_key}.")),
             Control::Family => accessible.set_label(format!("Family tree. {family_key}.")),
             Control::Garden => accessible.set_label(format!("Garden survey. {garden_key}.")),
-            Control::Photos => accessible.set_label(format!("Photo album. {photos_key}.")),
+            Control::Photos => accessible.set_label(format!(
+                "Open photo album. Take a photo with {shutter_key}."
+            )),
             Control::Follow => {
                 accessible.set_label(format!("Follow selected creature. {follow_key}."))
             }

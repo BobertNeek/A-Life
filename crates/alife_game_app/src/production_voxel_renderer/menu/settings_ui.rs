@@ -536,7 +536,7 @@ pub(crate) struct SettingsUiState {
     pub last_panel_size: Vec2,
     pub exit_after_display_confirm: bool,
     pub capture_back_hold_secs: f32,
-    pub capture_back_pending: bool,
+    capture_back_pad: Option<Entity>,
 }
 
 impl Default for SettingsUiState {
@@ -558,7 +558,7 @@ impl Default for SettingsUiState {
             last_panel_size: Vec2::new(1020.0, 620.0),
             exit_after_display_confirm: false,
             capture_back_hold_secs: 0.0,
-            capture_back_pending: false,
+            capture_back_pad: None,
         }
     }
 }
@@ -583,12 +583,16 @@ pub(super) fn on_enter_settings(world: &mut World) {
             ui.active_modal = Some(SettingsModal::DisplayRevertConfirm { selected: 0 });
         }
     }
+    discard_settings_input(world);
+}
+
+fn discard_settings_input(world: &mut World) {
     world.resource_scope(|world, mut cursors: Mut<SettingsInputCursors>| {
-        if let Some(msgs) = world.get_resource::<bevy::ecs::message::Messages<KeyboardInput>>() {
-            let _ = cursors.nav_key_reader.read(msgs).count();
+        if let Some(msgs) = world.get_resource::<Messages<KeyboardInput>>() {
+            cursors.nav_key_reader.clear(msgs);
         }
-        if let Some(msgs) = world.get_resource::<bevy::ecs::message::Messages<ActionRequest>>() {
-            let _ = cursors.accessible_reader.read(msgs).count();
+        if let Some(msgs) = world.get_resource::<Messages<ActionRequest>>() {
+            cursors.accessible_reader.clear(msgs);
         }
         if let Some(msgs) = world.get_resource::<Messages<MouseWheel>>() {
             cursors.wheel_reader.clear(msgs);
@@ -609,7 +613,7 @@ impl SettingsUiState {
         self.last_conflict_notice = None;
         self.exit_after_display_confirm = false;
         self.capture_back_hold_secs = 0.0;
-        self.capture_back_pending = false;
+        self.capture_back_pad = None;
     }
 
     pub(crate) fn select_tab(&mut self, tab: SettingsTab) {
@@ -1436,6 +1440,14 @@ fn spawn_setting_row(list: &mut ChildSpawner, idx: usize) {
                     wrap.spawn((
                         SettingsRowValueText(idx),
                         SettingsRowMember(idx),
+                        // Reserve room for the longest value (Unlimited) so a
+                        // digit change cannot move or wrap a track mid-drag.
+                        Node {
+                            width: Val::Px(64.),
+                            flex_shrink: 0.,
+                            ..default()
+                        },
+                        TextLayout::new_with_no_wrap().with_justify(Justify::Right),
                         Text::new(""),
                         TextFont::from_font_size(12.0),
                         TextColor(ink::PORCELAIN),
@@ -1482,7 +1494,10 @@ fn spawn_setting_row(list: &mut ChildSpawner, idx: usize) {
                         Interaction::None,
                         FocusPolicy::Block,
                         acc_node(Role::Switch, "Mute Bus"),
-                        btn_style(24.0),
+                        Node {
+                            width: Val::Px(66.),
+                            ..btn_style(24.0)
+                        },
                         BackgroundColor(ink::GLASS),
                         ink::bevel(true),
                     ))
@@ -1492,7 +1507,7 @@ fn spawn_setting_row(list: &mut ChildSpawner, idx: usize) {
                             SettingsRowMember(idx),
                             SettingsAccessNode,
                             acc_node(Role::GenericContainer, ""),
-                            Text::new("On"),
+                            Text::new("Mute"),
                             TextFont::from_font_size(10.5),
                             TextColor(ink::PORCELAIN),
                             Pickable::IGNORE,
@@ -2670,25 +2685,28 @@ pub(super) fn handle_input(world: &mut World) {
 
     world.init_resource::<SettingsUiState>();
     world.init_resource::<SettingsInputCursors>();
-    let focused = world
-        .query_filtered::<&Window, With<PrimaryWindow>>()
+    let primary = world
+        .query_filtered::<(Entity, &Window), With<PrimaryWindow>>()
         .iter(world)
-        .next()
-        .is_none_or(|w| w.focused);
-    if !focused {
-        world.resource_mut::<SettingsUiState>().dragging_slider = None;
+        .next();
+    if primary.is_some_and(|(_, window)| !window.focused) {
+        // Input posted while inactive must not confirm a display change,
+        // finish a rebind or resume a drag when the player returns.
+        discard_settings_input(world);
+        let mut ui = world.resource_mut::<SettingsUiState>();
+        ui.dragging_slider = None;
+        ui.capture_back_pad = None;
+        ui.capture_back_hold_secs = 0.;
+        ui.gp_repeat_timer = 0.;
         return;
     }
-
+    let window_id = primary.map(|(entity, _)| entity);
+    let cursor = primary.and_then(|(_, window)| window.physical_cursor_position());
     let keyboard = world.resource::<ButtonInput<KeyCode>>().clone();
     let mouse = world.resource::<ButtonInput<MouseButton>>().clone();
     let left_down = mouse.pressed(MouseButton::Left);
     let left_pressed = mouse.just_pressed(MouseButton::Left);
-    let cursor = world
-        .query_filtered::<&Window, With<PrimaryWindow>>()
-        .iter(world)
-        .next()
-        .and_then(Window::physical_cursor_position);
+    let left_released = mouse.just_released(MouseButton::Left);
 
     let dt = world
         .get_resource::<Time>()
@@ -2756,22 +2774,22 @@ pub(super) fn handle_input(world: &mut World) {
         .and_then(|e| world.get::<Camera>(e))
         .and_then(|cam| cam.viewport.as_ref())
         .map_or(0.0, |v| v.physical_position.x as f32);
-    let mut enter_pressed_msg = false;
-    let mut enter_fresh_msg = false;
-    for msg in &key_msgs {
-        if msg.state == ButtonState::Pressed
-            && matches!(msg.key_code, KeyCode::Enter | KeyCode::NumpadEnter)
-        {
-            enter_pressed_msg = true;
-            if !msg.repeat {
-                enter_fresh_msg = true;
+    let enter_fresh = [KeyCode::Enter, KeyCode::NumpadEnter, KeyCode::Space]
+        .into_iter()
+        .any(|key| {
+            if !keyboard.just_pressed(key) {
+                return false;
             }
-        }
-    }
-    let enter_fresh = enter_fresh_msg
-        || (!enter_pressed_msg
-            && keyboard.any_just_pressed([KeyCode::Enter, KeyCode::NumpadEnter]))
-        || keyboard.just_pressed(KeyCode::Space);
+            // A held key can look like a new press after a focus change.
+            // Synthetic inputs may supply only ButtonInput, without a message.
+            let mut presses = key_msgs
+                .iter()
+                .filter(|msg| msg.key_code == key && msg.state == ButtonState::Pressed)
+                .peekable();
+            presses.peek().is_none()
+                || presses
+                    .any(|msg| !msg.repeat && window_id.is_none_or(|window| msg.window == window))
+        });
     // Winit may post before First rotates the message buffers. Read both
     // buffers exactly once, including events delivered between live ticks.
     let wheel_lines: f32 = world.resource_scope(|world, mut cursors: Mut<SettingsInputCursors>| {
@@ -2780,7 +2798,7 @@ pub(super) fn handle_input(world: &mut World) {
         };
         let mut total = 0.0;
         for ev in cursors.wheel_reader.read(m) {
-            if !ev.y.is_finite() {
+            if !ev.y.is_finite() || window_id.is_some_and(|window| ev.window != window) {
                 continue;
             }
             total += match ev.unit {
@@ -2885,8 +2903,7 @@ pub(super) fn handle_input(world: &mut World) {
 
     // Collect gamepad inputs
     let mut gp_confirm = false;
-    let mut gp_back = false;
-    let mut gp_back_held = false;
+    let mut back_pressed_by = None;
     let mut gp_tab_next = false;
     let mut gp_tab_prev = false;
     let mut gp_apply = false;
@@ -2902,7 +2919,7 @@ pub(super) fn handle_input(world: &mut World) {
     let mut settings_opt = world.remove_resource::<PlayerSettingsState>();
     let mut exit_to_main = false;
 
-    for pad in world.query::<&Gamepad>().iter(world) {
+    for (entity, pad) in world.query::<(Entity, &Gamepad)>().iter(world) {
         let (confirm_btn, back_btn) = if let Some(ref settings) = settings_opt {
             (
                 settings
@@ -2920,9 +2937,8 @@ pub(super) fn handle_input(world: &mut World) {
             (Some(GamepadButton::South), Some(GamepadButton::East))
         };
         gp_confirm |= confirm_btn.is_some_and(|btn| pad.just_pressed(btn));
-        if let Some(b) = back_btn {
-            gp_back |= pad.just_pressed(b);
-            gp_back_held |= pad.pressed(b);
+        if back_btn.is_some_and(|b| pad.just_pressed(b)) {
+            back_pressed_by = Some(entity);
         }
         let is_confirm_or_back =
             |btn: GamepadButton| Some(btn) == confirm_btn || back_btn == Some(btn);
@@ -3000,6 +3016,7 @@ pub(super) fn handle_input(world: &mut World) {
         }
     }
 
+    let gp_back = back_pressed_by.is_some();
     if let Some(mut settings) = settings_opt.take() {
         let previous_focus = (ui.tab, ui.focus_zone, ui.selected_row);
         let keyboard_nav = keyboard.get_just_pressed().next().is_some()
@@ -3065,19 +3082,20 @@ pub(super) fn handle_input(world: &mut World) {
                     .flatten()
             });
             let modal_btn_choice = |selected: usize, cancel_idx: usize| -> Option<usize> {
-                modal_click.or(modal_acc_hit).or_else(|| {
-                    if enter_fresh || gp_confirm {
-                        Some(selected)
-                    } else if keyboard.just_pressed(KeyCode::Escape) || gp_back {
-                        Some(cancel_idx)
-                    } else {
-                        None
-                    }
-                })
+                if keyboard.just_pressed(KeyCode::Escape) || gp_back {
+                    return Some(cancel_idx);
+                }
+                modal_click
+                    .or(modal_acc_hit)
+                    .or((enter_fresh || gp_confirm).then_some(selected))
             };
             match modal {
                 SettingsModal::CaptureKey { action, slot } => {
-                    if keyboard.just_pressed(KeyCode::Escape) || gp_back {
+                    if keyboard.just_pressed(KeyCode::Escape)
+                        || gp_back
+                        || modal_click.is_some()
+                        || modal_acc_hit.is_some()
+                    {
                         close_modal = true;
                         if let Some(ref mut a) = audio {
                             a.push(AudioCue::UiBack);
@@ -3106,13 +3124,13 @@ pub(super) fn handle_input(world: &mut World) {
                             }
                         }
                     }
-                    if modal_click.is_some() || modal_acc_hit.is_some() {
-                        close_modal = true;
-                    }
                 }
                 SettingsModal::CaptureGamepad { action } => {
                     let back_bind = settings.draft.controller.button_for(GamepadAction::Back);
-                    if keyboard.just_pressed(KeyCode::Escape) {
+                    if keyboard.just_pressed(KeyCode::Escape)
+                        || modal_click.is_some()
+                        || modal_acc_hit.is_some()
+                    {
                         close_modal = true;
                         if let Some(ref mut a) = audio {
                             a.push(AudioCue::UiBack);
@@ -3123,8 +3141,6 @@ pub(super) fn handle_input(world: &mut World) {
                         settings.draft.controller.clear_button(action);
                         ui.last_conflict_notice = Some(format!("Cleared {}", action.label()));
                         close_modal = true;
-                    } else if modal_click.is_some() || modal_acc_hit.is_some() {
-                        close_modal = true;
                     } else if let Some(btn) = gp_any_bind.filter(|&b| Some(b) != back_bind) {
                         ui.last_conflict_notice =
                             settings.draft.controller.rebind_button(action, btn);
@@ -3132,26 +3148,31 @@ pub(super) fn handle_input(world: &mut World) {
                         if let Some(ref mut a) = audio {
                             a.push(AudioCue::UiConfirm);
                         }
-                    } else if gp_back {
-                        ui.capture_back_pending = true;
-                        ui.capture_back_hold_secs = 0.0;
-                    } else if ui.capture_back_pending {
-                        if gp_back_held {
+                    } else if let (Some(id), Some(btn)) =
+                        (ui.capture_back_pad.or(back_pressed_by), back_bind)
+                    {
+                        // A tap requires the matching release from the original pad.
+                        // Losing a controller is never a request to steal Back.
+                        if ui.capture_back_pad.is_some() {
                             ui.capture_back_hold_secs += dt;
-                            if ui.capture_back_hold_secs >= 0.45 {
-                                close_modal = true;
-                                if let Some(ref mut a) = audio {
-                                    a.push(AudioCue::UiBack);
-                                }
+                        }
+                        let button = bindable_to_gamepad_button(btn);
+                        let pad = world.get::<Gamepad>(id);
+                        if ui.capture_back_hold_secs >= 0.45 || pad.is_none() {
+                            close_modal = true;
+                            if let Some(ref mut a) = audio {
+                                a.push(AudioCue::UiBack);
                             }
+                        } else if pad.is_some_and(|p| p.just_released(button)) {
+                            ui.last_conflict_notice =
+                                settings.draft.controller.rebind_button(action, btn);
+                            if let Some(ref mut a) = audio {
+                                a.push(AudioCue::UiConfirm);
+                            }
+                            close_modal = true;
+                        } else if pad.is_some_and(|p| p.pressed(button)) {
+                            ui.capture_back_pad = Some(id);
                         } else {
-                            if let Some(btn) = back_bind {
-                                ui.last_conflict_notice =
-                                    settings.draft.controller.rebind_button(action, btn);
-                                if let Some(ref mut a) = audio {
-                                    a.push(AudioCue::UiConfirm);
-                                }
-                            }
                             close_modal = true;
                         }
                     }
@@ -3295,7 +3316,7 @@ pub(super) fn handle_input(world: &mut World) {
             }
             if close_modal {
                 ui.active_modal = None;
-                ui.capture_back_pending = false;
+                ui.capture_back_pad = None;
                 ui.capture_back_hold_secs = 0.0;
                 ui.release_gate = true;
             }
@@ -3308,9 +3329,12 @@ pub(super) fn handle_input(world: &mut World) {
                     ui.focus_zone = FocusZone::Rows;
                 }
             }
-            if !left_down {
-                ui.dragging_slider = None;
-            } else if let (Some(drag_id), Some(cur)) = (ui.dragging_slider, cursor) {
+            // A short tap can begin and end in one frame. Sample the release
+            // coordinate before dropping capture, even outside the track.
+            if let (Some(drag_id), Some(cur)) = (
+                ui.dragging_slider,
+                cursor.filter(|_| left_down || left_released),
+            ) {
                 if let Some(pos) = current_rows.iter().position(|r| *r == drag_id) {
                     if let Some((_, cnode, ctf)) = slider_tracks.iter().find(|t| t.0 == pos) {
                         let size_x = cnode.size().x.max(1.0);
@@ -3326,6 +3350,9 @@ pub(super) fn handle_input(world: &mut World) {
                 }
             }
 
+            if !left_down {
+                ui.dragging_slider = None;
+            }
             // Apply scroll wheel
             if wheel_lines.abs() > 0.1 && ui.dragging_slider.is_none() {
                 ui.scroll_y = (ui.scroll_y - wheel_lines).clamp(0.0, max_scroll);
@@ -4436,15 +4463,9 @@ pub(super) fn sync_and_adapt(world: &mut World, viewport: Vec2) {
     {
         if let Some(&sid) = rows.get(mt.0) {
             let muted = audio_bus_muted(active_settings, sid).unwrap_or(false);
-            let pct =
-                slider_fraction(active_settings, sid).map_or(100, |f| (f * 100.0).round() as u32);
-            let label = if muted {
-                "Muted".to_string()
-            } else {
-                format!("{pct}%")
-            };
+            let label = if muted { "Unmute" } else { "Mute" };
             if text.0 != label {
-                text.0 = label;
+                text.0 = label.to_owned();
             }
             color.0 = if muted {
                 Color::srgb(0.96, 0.50, 0.42)
@@ -5157,6 +5178,279 @@ mod tests {
         assert!(volume(&app).abs_diff(75) <= 1);
     }
 
+    fn primary_window(app: &mut App) -> Entity {
+        let w = app.world_mut();
+        w.query_filtered::<Entity, With<PrimaryWindow>>()
+            .single(w)
+            .unwrap()
+    }
+
+    #[test]
+    fn slider_finishes_at_release_and_accepts_a_tap_within_one_frame() {
+        let mut app = super::super::load_tests::accessible_input::cpu_ui_app();
+        let dir = temp_dir("slider-release");
+        app.insert_resource(test_settings_state(&dir));
+        app.world_mut()
+            .resource_mut::<MenuState>()
+            .open_for_settings_test();
+        app.update();
+        app.world_mut()
+            .resource_mut::<SettingsUiState>()
+            .select_tab(SettingsTab::Audio);
+        app.update();
+        app.update();
+        let window = primary_window(&mut app);
+        let w = app.world_mut();
+        let track = w
+            .query::<(Entity, &SettingsSliderTrack)>()
+            .iter(w)
+            .find(|(_, t)| t.0 == 0)
+            .unwrap()
+            .0;
+        let center = w.get::<UiGlobalTransform>(track).unwrap().translation;
+        let width = w.get::<ComputedNode>(track).unwrap().size().x;
+        assert!(width > 0.);
+        let sample = |app: &mut App, fraction: f32, press: bool, release: bool| {
+            let w = app.world_mut();
+            assert_eq!(
+                w.get::<UiGlobalTransform>(track).unwrap().translation,
+                center
+            );
+            assert_eq!(w.get::<ComputedNode>(track).unwrap().size().x, width);
+            w.get_mut::<Window>(window)
+                .unwrap()
+                .set_cursor_position(Some(center + Vec2::X * width * (fraction - 0.5)));
+            let mut mouse = w.resource_mut::<ButtonInput<MouseButton>>();
+            mouse.clear();
+            if press {
+                mouse.press(MouseButton::Left);
+            }
+            if release {
+                mouse.release(MouseButton::Left);
+            }
+            app.update();
+            app.world()
+                .resource::<PlayerSettingsState>()
+                .draft
+                .audio
+                .master_volume
+        };
+        sample(&mut app, 0.2, false, false);
+        assert!(sample(&mut app, 0.2, true, false).abs_diff(20) <= 1);
+        assert_eq!(
+            app.world().resource::<SettingsUiState>().dragging_slider,
+            Some(SettingId::MasterVolume)
+        );
+        let released = sample(&mut app, 0.8, false, true);
+        assert!(
+            released.abs_diff(80) <= 1,
+            "release at 80% yielded {released}%"
+        );
+        sample(&mut app, 0.4, false, false);
+        let tapped = sample(&mut app, 0.4, true, true);
+        assert!(tapped.abs_diff(40) <= 1, "tap at 40% yielded {tapped}%");
+        assert_eq!(
+            app.world().resource::<SettingsUiState>().dragging_slider,
+            None
+        );
+        assert!(sample(&mut app, 0.9, false, false).abs_diff(40) <= 1);
+        let w = app.world_mut();
+        let mute = w
+            .query::<(Entity, &SettingsRowMuteBtn)>()
+            .iter(w)
+            .find(|(_, b)| b.0 == 0)
+            .unwrap()
+            .0;
+        let button = w.get::<UiGlobalTransform>(mute).unwrap().translation;
+        w.get_mut::<Window>(window)
+            .unwrap()
+            .set_cursor_position(Some(button));
+        for muted in [true, false] {
+            app.update();
+            let mut mouse = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+            mouse.press(MouseButton::Left);
+            mouse.release(MouseButton::Left);
+            app.update();
+            app.world_mut()
+                .resource_mut::<ButtonInput<MouseButton>>()
+                .clear();
+            let audio = &app.world().resource::<PlayerSettingsState>().draft.audio;
+            assert_eq!(audio.master_muted, muted);
+            assert_eq!(audio.master_volume, tapped);
+            assert_eq!(
+                app.world()
+                    .get::<UiGlobalTransform>(track)
+                    .unwrap()
+                    .translation,
+                center
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unfocused_settings_discard_pending_confirm_and_accessibility_clicks() {
+        let dir = temp_dir("inactive-confirm");
+        let mut app = settings_test_app(&dir);
+        let window = primary_window(&mut app);
+        let w = app.world_mut();
+        w.resource_mut::<PlayerSettingsState>()
+            .draft
+            .audio
+            .master_volume = 17;
+        let modal = SettingsModal::ConfirmResetAll { selected: 0 };
+        w.resource_mut::<SettingsUiState>().active_modal = Some(modal);
+        let confirm = w
+            .query::<(Entity, &SettingsModalBtn)>()
+            .iter(w)
+            .find(|(_, b)| b.0 == 0)
+            .unwrap()
+            .0;
+        w.get_mut::<Window>(window).unwrap().focused = false;
+        w.write_message(KeyboardInput {
+            key_code: KeyCode::Enter,
+            logical_key: Key::Enter,
+            state: ButtonState::Pressed,
+            repeat: false,
+            text: None,
+            window,
+        });
+        w.write_message(ActionRequest(accesskit::ActionRequest {
+            action: AccessibleAction::Click,
+            target: accesskit::NodeId(confirm.to_bits()),
+            data: None,
+        }));
+        step_settings_ui(&mut app);
+        app.world_mut().get_mut::<Window>(window).unwrap().focused = true;
+        step_settings_ui(&mut app);
+        assert_eq!(
+            app.world().resource::<SettingsUiState>().active_modal,
+            Some(modal)
+        );
+        assert_eq!(
+            app.world()
+                .resource::<PlayerSettingsState>()
+                .draft
+                .audio
+                .master_volume,
+            17
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn foreign_window_events_and_held_space_cannot_scroll_or_confirm() {
+        let dir = temp_dir("foreign-input");
+        let mut app = settings_test_app(&dir);
+        let primary = primary_window(&mut app);
+        let w = app.world_mut();
+        let other = w.spawn(Window::default()).id();
+        let original = w.resource::<PlayerSettingsState>().draft.display.clone();
+        w.write_message(MouseWheel {
+            unit: bevy::input::mouse::MouseScrollUnit::Line,
+            x: 0.,
+            y: -3.,
+            window: other,
+        });
+        for (window, repeat) in [(other, false), (primary, true)] {
+            w.write_message(KeyboardInput {
+                key_code: KeyCode::Space,
+                logical_key: Key::Space,
+                state: ButtonState::Pressed,
+                repeat,
+                text: None,
+                window,
+            });
+        }
+        w.resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::Space);
+        step_settings_ui(&mut app);
+        assert_eq!(app.world().resource::<SettingsUiState>().scroll_y, 0.);
+        assert_eq!(
+            app.world().resource::<PlayerSettingsState>().draft.display,
+            original
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn escape_wins_over_simultaneous_reset_click_and_confirm_key() {
+        let dir = temp_dir("cancel-reset");
+        let mut app = settings_test_app(&dir);
+        let w = app.world_mut();
+        w.resource_mut::<PlayerSettingsState>()
+            .draft
+            .audio
+            .master_volume = 17;
+        w.resource_mut::<SettingsUiState>().active_modal =
+            Some(SettingsModal::ConfirmResetAll { selected: 0 });
+        let confirm = w
+            .query::<(Entity, &SettingsModalBtn)>()
+            .iter(w)
+            .find(|(_, b)| b.0 == 0)
+            .unwrap()
+            .0;
+        w.entity_mut(confirm).insert(Interaction::Pressed);
+        w.resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        w.resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::Escape);
+        w.resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::Enter);
+        step_settings_ui(&mut app);
+        assert_eq!(app.world().resource::<SettingsUiState>().active_modal, None);
+        assert_eq!(
+            app.world()
+                .resource::<PlayerSettingsState>()
+                .draft
+                .audio
+                .master_volume,
+            17
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn losing_focus_or_unplugging_while_holding_back_never_rebinds_it() {
+        for unplug in [false, true] {
+            let dir = temp_dir("interrupt-back");
+            let mut app = settings_test_app(&dir);
+            let window = primary_window(&mut app);
+            let w = app.world_mut();
+            let mut pad = Gamepad::default();
+            pad.digital_mut().press(GamepadButton::East);
+            let id = w.spawn(pad).id();
+            let before = w.resource::<PlayerSettingsState>().draft.controller.clone();
+            w.resource_mut::<SettingsUiState>().active_modal =
+                Some(SettingsModal::CaptureGamepad {
+                    action: GamepadAction::QuickPet,
+                });
+            step_settings_ui(&mut app);
+            if unplug {
+                app.world_mut().despawn(id);
+            } else {
+                app.world_mut().get_mut::<Window>(window).unwrap().focused = false;
+                step_settings_ui(&mut app);
+                app.world_mut()
+                    .get_mut::<Gamepad>(id)
+                    .unwrap()
+                    .digital_mut()
+                    .reset_all();
+                app.world_mut().get_mut::<Window>(window).unwrap().focused = true;
+            }
+            step_settings_ui(&mut app);
+            assert_eq!(
+                app.world()
+                    .resource::<PlayerSettingsState>()
+                    .draft
+                    .controller,
+                before,
+                "unplug={unplug}"
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
     #[test]
     fn held_pointer_cannot_activate_another_tab_or_button() {
         let dir = temp_dir("settings-pointer");
@@ -5416,6 +5710,7 @@ mod tests {
             .resource_mut::<ButtonInput<KeyCode>>()
             .reset_all();
 
+        let window = primary_window(&mut app);
         // Repeat Enter must not activate DisplayMode toggle
         app.world_mut()
             .resource_mut::<Messages<KeyboardInput>>()
@@ -5425,7 +5720,7 @@ mod tests {
                 state: ButtonState::Pressed,
                 text: None,
                 repeat: true,
-                window: Entity::PLACEHOLDER,
+                window,
             });
         app.world_mut()
             .resource_mut::<ButtonInput<KeyCode>>()
@@ -5452,7 +5747,7 @@ mod tests {
                 state: ButtonState::Pressed,
                 text: None,
                 repeat: false,
-                window: Entity::PLACEHOLDER,
+                window,
             });
         app.world_mut()
             .resource_mut::<ButtonInput<KeyCode>>()
@@ -6446,11 +6741,11 @@ mod tests {
             .digital_mut()
             .press(GamepadButton::East);
         step_settings_ui(&mut app);
-        app.world_mut()
-            .get_mut::<Gamepad>(pad_id)
-            .unwrap()
-            .digital_mut()
-            .reset_all();
+        {
+            let mut pad = app.world_mut().get_mut::<Gamepad>(pad_id).unwrap();
+            pad.digital_mut().clear();
+            pad.digital_mut().release(GamepadButton::East);
+        }
         app.world_mut()
             .resource_mut::<Time>()
             .advance_by(std::time::Duration::from_secs_f32(0.05));
@@ -6472,6 +6767,7 @@ mod tests {
             .resource_mut::<SettingsUiState>()
             .release_gate = false;
 
+        let window = primary_window(&mut app);
         // Wheel scroll updates scroll_y and stays put on idle frame (no snap-back).
         app.world_mut()
             .resource_mut::<SettingsUiState>()
@@ -6482,7 +6778,7 @@ mod tests {
                 unit: bevy::input::mouse::MouseScrollUnit::Line,
                 x: 0.0,
                 y: -3.0,
-                window: Entity::PLACEHOLDER,
+                window,
             });
         app.world_mut()
             .resource_mut::<Messages<MouseWheel>>()
