@@ -102,6 +102,10 @@ impl Locomotion {
         self.shown.head
     }
 
+    pub(super) fn stride_phase(&self) -> f32 {
+        self.phase
+    }
+
     fn advance(&mut self, target: Pose, step: MotionStep, dt: f32, held: bool) -> Vec2 {
         let previous = self.shown;
         // A drag, drop, restore or relocation is not a stride. Rebase both

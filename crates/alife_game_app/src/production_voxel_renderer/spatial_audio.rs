@@ -74,8 +74,15 @@ pub(crate) enum Sound {
     Rain,
     Hearth,
     Night,
+    Birds,
     Voice,
+    Purr,
+    Shake,
     Step,
+    StepSand,
+    StepMud,
+    StepGravel,
+    StepWood,
     Crunch,
     Lap,
     Ball,
@@ -87,7 +94,7 @@ pub(crate) enum Sound {
     Shutter,
 }
 
-const AMBIENCE: [Sound; 7] = [
+const AMBIENCE: [Sound; 8] = [
     Sound::Breeze,
     Sound::River,
     Sound::Surf,
@@ -95,10 +102,17 @@ const AMBIENCE: [Sound; 7] = [
     Sound::Rain,
     Sound::Hearth,
     Sound::Night,
+    Sound::Birds,
 ];
-const FOLEY: [Sound; 11] = [
+const FOLEY: [Sound; 17] = [
     Sound::Voice,
+    Sound::Purr,
+    Sound::Shake,
     Sound::Step,
+    Sound::StepSand,
+    Sound::StepMud,
+    Sound::StepGravel,
+    Sound::StepWood,
     Sound::Crunch,
     Sound::Lap,
     Sound::Ball,
@@ -143,7 +157,7 @@ struct Track {
 fn channel(sound: Sound) -> usize {
     if AMBIENCE.contains(&sound) {
         1
-    } else if sound == Sound::Voice {
+    } else if matches!(sound, Sound::Voice | Sound::Purr) {
         2
     } else {
         3
@@ -156,7 +170,7 @@ fn sound_bus(sound: Sound) -> super::sanctuary_audio::AudioBus {
     use super::sanctuary_audio::AudioBus;
     if AMBIENCE.contains(&sound) {
         AudioBus::Ambient
-    } else if sound == Sound::Voice {
+    } else if matches!(sound, Sound::Voice | Sound::Purr) {
         AudioBus::Voice
     } else if matches!(sound, Sound::Paper | Sound::Shutter) {
         AudioBus::Ui
@@ -218,8 +232,40 @@ fn synthesize(sound: Sound, looping: bool) -> Samples {
                 let trill = (TAU * 3.6 * t).sin().max(0.0).powi(4);
                 0.075 * sine(1900.0) * trill + 0.065 * sine(188.0) * sine(0.8).max(0.0).powi(6)
             }
+            Sound::Birds => {
+                // Soft woodland birdsong phrases with natural silent rests across the 5s loop.
+                let motif_a = ((t - 0.65).abs() < 0.22) as u8 as f32
+                    * (-18.0 * (t - 0.65).abs()).exp()
+                    * (TAU * (2450.0 + 480.0 * (TAU * 9.5 * t).sin()) * t).sin();
+                let motif_b = ((t - 2.35).abs() < 0.26) as u8 as f32
+                    * (-15.0 * (t - 2.35).abs()).exp()
+                    * (TAU * (3120.0 - 520.0 * ((t - 2.1) * 3.8).sin()) * t).sin();
+                let motif_c = ((t - 3.90).abs() < 0.18) as u8 as f32
+                    * (-22.0 * (t - 3.90).abs()).exp()
+                    * (TAU * (2760.0 + 340.0 * (TAU * 13.0 * t).sin()) * t).sin();
+                0.14 * (motif_a + motif_b + motif_c) + 0.015 * low
+            }
             Sound::Voice => (0.58 * sine(360.0 + 25.0 * sine(7.0)) + 0.12 * sine(720.0)) * envelope,
+            Sound::Purr => {
+                let flutter = 0.55 + 0.45 * sine(27.0);
+                let soft_env = (1.0 - (-22.0 * t).exp()) * (-4.5 * t).exp();
+                (0.36 * sine(148.0) + 0.18 * sine(296.0) + 0.06 * low) * flutter * soft_env
+            }
+            Sound::Shake => {
+                let burst = (0.5 + 0.5 * sine(22.0)).powi(2);
+                (0.38 * high + 0.24 * noise) * burst * (1.0 - (-65.0 * t).exp()) * (-5.2 * t).exp()
+            }
             Sound::Step => (0.28 * high + 0.18 * sine(104.0)) * envelope.powf(1.7),
+            Sound::StepSand => (0.34 * high + 0.14 * noise) * envelope.powf(1.3),
+            Sound::StepMud => {
+                (0.24 * high + 0.28 * sine(210.0 + 180.0 * t) + 0.12 * low) * envelope.powf(1.2)
+            }
+            Sound::StepGravel => {
+                (0.32 * noise + 0.22 * high + 0.10 * sine(580.0)) * envelope.powf(1.9)
+            }
+            Sound::StepWood => {
+                (0.42 * sine(164.0) + 0.18 * sine(328.0) + 0.08 * high) * envelope.powf(2.0)
+            }
             Sound::Crunch => {
                 (noise * 0.32 + high * 0.15) * envelope * (0.5 + 0.5 * sine(24.0).abs())
             }
@@ -342,12 +388,50 @@ fn point(value: alife_core::Vec3f) -> Vec3 {
     Vec3::new(value.x, value.y, value.z)
 }
 
+fn footstep_sound(world: &alife_world::HeadlessWorld, pos: Vec3) -> (Sound, f32) {
+    let xz = pos.xz();
+    let on_bridge = (xz.x - alife_world::sanctuary::BRIDGE_XZ[0]).abs() <= 11.0
+        && (xz.y - alife_world::sanctuary::BRIDGE_XZ[1]).abs() <= 1.2;
+    let on_pavilion = (xz.x - alife_world::sanctuary::PAVILION_XZ[0]).abs() < 3.4
+        && (xz.y - alife_world::sanctuary::PAVILION_XZ[1]).abs() < 2.8;
+    if on_bridge || on_pavilion {
+        return (Sound::StepWood, if on_bridge { 0.96 } else { 1.06 });
+    }
+    if world.island_water_at(pos.x, pos.z).is_some() {
+        return (Sound::Lap, 1.0);
+    }
+    if let Some(zone) = world.ecology().zone_at(alife_core::Vec3f::new(pos.x, pos.y, pos.z)) {
+        if zone.label.contains("Marsh") {
+            return (Sound::StepMud, 0.96);
+        }
+        if zone.label.contains("South Bay") || zone.label.contains("Tidepool") {
+            return (Sound::StepSand, 1.05);
+        }
+        if zone.label.contains("Eagle Crest")
+            || zone.label.contains("Hot Springs")
+            || zone.label.contains("Mist Falls")
+            || zone.kind == alife_world::TerrainZoneKind::Rocky
+        {
+            return (Sound::StepGravel, if pos.y > 75.0 { 1.24 } else { 1.05 });
+        }
+    }
+    if pos.y > 75.0 {
+        (Sound::StepGravel, 1.26)
+    } else if pos.y < 3.4 {
+        (Sound::StepSand, 1.08)
+    } else {
+        (Sound::Step, 1.0)
+    }
+}
+
 fn collect(
     mut commands: Commands,
     time: Res<Time<bevy::time::Real>>,
     bank: Option<Res<Bank>>,
     frame: Option<Res<LiveBrainPresentationFrameResource>>,
     runtime: Option<NonSend<ProductionGpuBrainRuntimeResource>>,
+    mut hand: Option<ResMut<super::god_hand::HandInteraction>>,
+    shakers: Query<(&super::hearthling::HearthlingVisual, &Transform)>,
     mut events: MessageReader<Cue>,
     mut motion: Local<Motion>,
     ux: Res<Fvr05ProductionUxStateResource>,
@@ -363,6 +447,23 @@ fn collect(
             pitch: cue.pitch,
         })
         .collect();
+    if let Some(place) = hand.as_deref_mut().and_then(super::god_hand::HandInteraction::take_purr_cue)
+    {
+        cues.push(Cue {
+            sound: Sound::Purr,
+            place: Some(place),
+            pitch: 1.0,
+        });
+    }
+    for (visual, pose) in &shakers {
+        if visual.wet_shake_started() {
+            cues.push(Cue {
+                sound: Sound::Shake,
+                place: Some(pose.translation),
+                pitch: 1.0,
+            });
+        }
+    }
     let captions_enabled = settings
         .as_deref()
         .map_or(ux.settings.preferences.captions, |s| {
@@ -428,16 +529,9 @@ fn collect(
                 step.0 = pos;
                 if step.1 >= 0.34 {
                     step.1 %= 0.34;
-                    let water = world.island_water_at(pos.x, pos.z).is_some();
-                    let pitch = if pos.y > 75.0 {
-                        1.30
-                    } else if pos.y < 3.4 {
-                        1.12
-                    } else {
-                        1.0
-                    };
+                    let (sound, pitch) = footstep_sound(world, pos);
                     cues.push(Cue {
-                        sound: if water { Sound::Lap } else { Sound::Step },
+                        sound,
                         place: Some(pos),
                         pitch,
                     });
@@ -481,6 +575,8 @@ fn collect(
     if captions_enabled && motion.caption.is_none() {
         if let Some(title) = cues.iter().find_map(|cue| match cue.sound {
             Sound::Voice => Some("Call"),
+            Sound::Purr => Some("Purr"),
+            Sound::Shake => Some("Shake"),
             Sound::Crunch => Some("Crunch"),
             Sound::Lap => Some("Splash"),
             Sound::Paper => Some("Rustle"),
@@ -613,6 +709,22 @@ fn mix(world: &mut World) {
     }
     let rain = climate.is_some_and(|v| v.weather == IslandWeather::Rain);
     let wind = climate.is_some_and(|v| v.weather == IslandWeather::Breeze);
+    let daytime = climate.is_some_and(|v| matches!(v.phase(), DayPhase::Dawn | DayPhase::Day));
+    let woods_and_nursery = path_volume(
+        pos,
+        &[
+            Vec2::new(-210., 180.),
+            Vec2::new(-140., 90.),
+            Vec2::new(95., 185.),
+            Vec2::new(110., 80.),
+        ],
+        130.,
+    );
+    let birds = if daytime && !rain {
+        (0.14 + 0.24 * woods_and_nursery) * if wind { 0.7 } else { 1.0 }
+    } else {
+        0.0
+    };
     let targets = [
         if wind { 0.35 } else { 0.18 },
         path_volume(pos, &river, 84.) * 0.40,
@@ -621,6 +733,7 @@ fn mix(world: &mut World) {
         if rain { 0.44 } else { 0.0 },
         hearth * if night { 0.55 } else { 0.22 },
         if night { 0.59 } else { 0.0 },
+        birds,
     ];
     for (mut listener, mut ear_transform) in world
         .query_filtered::<(&mut SpatialListener, &mut Transform), With<Listener>>()
@@ -708,5 +821,45 @@ mod tests {
         audio.mute_when_unfocused = false;
         let unfocused = spatial_track_gain(Some(&audio), [1.0; 4], Sound::River, 0.5, false);
         assert!((unfocused - full).abs() < 1e-6);
+    }
+
+    #[test]
+    fn footsteps_match_bridge_marsh_beach_highlands_water_and_nursery_surfaces() {
+        let mut world = alife_world::HeadlessWorld::new(42);
+        world.enable_island_v2_for_new_game().unwrap();
+        let bridge = Vec3::new(
+            alife_world::sanctuary::BRIDGE_XZ[0],
+            14.0,
+            alife_world::sanctuary::BRIDGE_XZ[1],
+        );
+        assert_eq!(footstep_sound(&world, bridge).0, Sound::StepWood);
+        assert_eq!(
+            footstep_sound(&world, Vec3::new(260.0, 4.0, 75.0)).0,
+            Sound::StepMud
+        );
+        assert_eq!(
+            footstep_sound(&world, Vec3::new(90.0, 2.0, 310.0)).0,
+            Sound::StepSand
+        );
+        assert_eq!(
+            footstep_sound(&world, Vec3::new(20.0, 145.0, -290.0)).0,
+            Sound::StepGravel
+        );
+        assert_eq!(
+            footstep_sound(&world, Vec3::new(105.0, 10.0, 188.0)).0,
+            Sound::Step
+        );
+        assert_eq!(
+            footstep_sound(
+                &world,
+                Vec3::new(
+                    alife_world::sanctuary::BRIDGE_XZ[0],
+                    6.0,
+                    alife_world::sanctuary::BRIDGE_XZ[1] + 5.0,
+                )
+            )
+            .0,
+            Sound::Lap
+        );
     }
 }

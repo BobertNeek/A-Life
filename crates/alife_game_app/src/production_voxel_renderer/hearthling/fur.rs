@@ -224,11 +224,14 @@ impl CoatAssets {
 }
 
 #[derive(Component, Default)]
-pub(super) struct CoatWetness {
+pub(in crate::production_voxel_renderer) struct CoatWetness {
     pigments: u32,
     displayed: f32,
     last_authority: Option<(alife_core::Tick, f32)>,
     wading: bool,
+    was_exposed: bool,
+    shake_pending: bool,
+    shake_cooldown: f32,
 }
 
 impl CoatWetness {
@@ -262,6 +265,10 @@ impl CoatWetness {
         MeshTag(self.pigments | (self.displayed * 255.).round() as u32)
     }
 
+    pub(super) fn take_wet_shake_trigger(&mut self) -> bool {
+        std::mem::take(&mut self.shake_pending)
+    }
+
     fn sample(
         &mut self,
         tick: alife_core::Tick,
@@ -281,6 +288,13 @@ impl CoatWetness {
         }
         self.last_authority = Some((tick, wetness));
         let exposed = rain_exposed || self.wading;
+        self.shake_cooldown = (self.shake_cooldown - delta.max(0.0)).max(0.0);
+        // Trigger a wet dog-shake when stepping out of water/rain while soaked.
+        if self.was_exposed && !exposed && self.displayed >= 0.45 && self.shake_cooldown <= 0.0 {
+            self.shake_pending = true;
+            self.shake_cooldown = 8.0;
+        }
+        self.was_exposed = exposed;
         // Dry the extra surface sheen towards the body's recorded moisture.
         // A newly loaded creature starts at that same level.
         let target = if exposed { wetness.max(0.86) } else { wetness };
@@ -440,5 +454,19 @@ mod tests {
         coat.sample(Tick::new(3), 1., false, 0.25, 0.1);
         coat.sample(Tick::new(4), 1., false, 0.25, 0.1);
         assert!(coat.wading);
+    }
+
+    #[test]
+    fn stepping_out_of_soak_triggers_a_cooldown_bounded_wet_shake() {
+        let mut coat = CoatWetness::default();
+        coat.sample(Tick::ZERO, 0.60, true, 0.25, 0.5);
+        assert!(!coat.take_wet_shake_trigger());
+        coat.sample(Tick::new(1), 0.58, false, 0.25, 0.1);
+        assert!(coat.take_wet_shake_trigger());
+        assert!(!coat.take_wet_shake_trigger());
+        // Cooldown prevents spamming repeated shakes immediately.
+        coat.sample(Tick::new(2), 0.60, true, 0.25, 0.1);
+        coat.sample(Tick::new(3), 0.58, false, 0.25, 0.1);
+        assert!(!coat.take_wet_shake_trigger());
     }
 }

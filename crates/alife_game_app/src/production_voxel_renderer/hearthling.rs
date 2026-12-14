@@ -124,6 +124,221 @@ const FAMILIARITY_HEAD_MAX: f32 = 0.08;
 const FAMILIARITY_EAR_MAX: f32 = 0.08;
 const HUNGRY_EAR_ANGLE: f32 = 0.15;
 const HUNGRY_EAR_BLEND_SECONDS: f32 = 0.25;
+const RECOIL_HOP_SECONDS: f32 = 0.38;
+const WET_SHAKE_SECONDS: f32 = 0.70;
+
+/// Presentation-only body-language state derived strictly from committed
+/// neurochemical drives, island thermal vitals, coat wetness, and player hand contact.
+#[derive(Default, Clone, Copy)]
+struct BodyLanguage {
+    clock: f32,
+    cold_intensity: f32,
+    heat_intensity: f32,
+    limp_intensity: f32,
+    last_pain: Option<f32>,
+    recoil_remaining: f32,
+    wet_shake_remaining: f32,
+    wet_shake_just_started: bool,
+    pet_stroke_active: bool,
+    carried_by_hand: bool,
+}
+
+impl BodyLanguage {
+    fn observe_row(&mut self, row: &WorldOrganismPresentationRow) {
+        let drives = &row.biochemistry.homeostasis.drives;
+        let temp_stress = drives.temperature_stress.clamp(0.0, 1.0);
+        let pain = drives.pain.clamp(0.0, 1.0);
+        let health = row.body.health.clamp(0.0, 1.0);
+        if let Some(vitals) = row.island_vitals {
+            let warmth = vitals.warmth.clamp(0.0, 1.0);
+            let cold_deficit = ((0.44 - warmth) / 0.32).clamp(0.0, 1.0);
+            let heat_excess = ((warmth - 0.78) / 0.22).clamp(0.0, 1.0);
+            self.cold_intensity = cold_deficit.max(if warmth < 0.50 { temp_stress } else { 0.0 });
+            self.heat_intensity = heat_excess.max(if warmth > 0.72 { temp_stress } else { 0.0 });
+        } else {
+            self.cold_intensity = 0.0;
+            self.heat_intensity = 0.0;
+        }
+        let injury = ((0.55 - health) / 0.45).clamp(0.0, 1.0);
+        let pain_limp = ((pain - 0.35) / 0.50).clamp(0.0, 1.0);
+        self.limp_intensity = injury.max(pain_limp);
+        if let Some(prev_pain) = self.last_pain {
+            if pain - prev_pain >= 0.14 {
+                self.recoil_remaining = RECOIL_HOP_SECONDS;
+            }
+        }
+        self.last_pain = Some(pain);
+    }
+
+    fn clear_observations(&mut self) {
+        self.cold_intensity = 0.0;
+        self.heat_intensity = 0.0;
+        self.limp_intensity = 0.0;
+        self.last_pain = None;
+    }
+
+    fn advance(&mut self, dt: f32, paused: bool, start_wet_shake: bool, awake_and_grounded: bool) {
+        self.wet_shake_just_started = false;
+        if paused || !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
+        let step = dt.min(0.1);
+        self.clock = (self.clock + step).rem_euclid(std::f32::consts::TAU * 64.0);
+        self.recoil_remaining = (self.recoil_remaining - step).max(0.0);
+        self.wet_shake_remaining = (self.wet_shake_remaining - step).max(0.0);
+        if start_wet_shake && awake_and_grounded && self.wet_shake_remaining <= 0.0 {
+            self.wet_shake_remaining = WET_SHAKE_SECONDS;
+            self.wet_shake_just_started = true;
+        }
+    }
+
+    /// Local offset and rotation applied to `HearthlingModel` so the parent root
+    /// retains exact authoritative world ground position and heading.
+    fn model_pose(
+        &self,
+        animation: CreatureAnimationState,
+        moving: bool,
+        stride_phase: f32,
+    ) -> (Vec3, Quat) {
+        if self.carried_by_hand {
+            let sway = (self.clock * 2.2).sin() * 0.09;
+            let bob = (self.clock * 4.4).cos() * 0.015;
+            return (
+                Vec3::new(0.0, 0.04 + bob, 0.0),
+                Quat::from_rotation_z(sway) * Quat::from_rotation_x(0.16),
+            );
+        }
+        let mut offset = Vec3::ZERO;
+        let mut pitch = 0.0_f32;
+        let mut roll = 0.0_f32;
+        if self.recoil_remaining > 0.0 {
+            let u = 1.0 - (self.recoil_remaining / RECOIL_HOP_SECONDS).clamp(0.0, 1.0);
+            let arc = (std::f32::consts::PI * u).sin();
+            offset.y += 0.22 * arc;
+            pitch -= 0.14 * arc;
+        }
+        if animation == CreatureAnimationState::Sleeping {
+            if self.cold_intensity > 0.1 {
+                let shiver = (self.clock * 88.0).sin() * 0.008 * self.cold_intensity;
+                offset.x += shiver;
+            }
+            return (offset, Quat::from_rotation_x(pitch) * Quat::from_rotation_z(roll));
+        }
+        if self.wet_shake_remaining > 0.0 {
+            let u = 1.0 - (self.wet_shake_remaining / WET_SHAKE_SECONDS).clamp(0.0, 1.0);
+            let env = (std::f32::consts::PI * u).sin();
+            roll += (self.clock * 69.0).sin() * 0.26 * env;
+            offset.y += 0.015 * env;
+        }
+        if self.cold_intensity > 0.05 {
+            let tremble = (self.clock * 94.0).sin() * self.cold_intensity;
+            offset.x += tremble * 0.011;
+            pitch += 0.08 * self.cold_intensity;
+            roll += tremble * 0.018;
+        }
+        if self.heat_intensity > 0.05 && !moving {
+            // Relaxed sprawled drop in heat while resting/idle.
+            offset.y -= 0.045 * self.heat_intensity;
+            pitch += 0.06 * self.heat_intensity;
+        }
+        if moving && self.limp_intensity > 0.05 {
+            // Favoring limp: asymmetric dip and slight roll on one half of the stride.
+            let step = (stride_phase * std::f32::consts::TAU).sin().max(0.0);
+            roll += step * 0.085 * self.limp_intensity;
+            offset.y -= step * 0.032 * self.limp_intensity;
+        }
+        (
+            offset,
+            Quat::from_rotation_x(pitch) * Quat::from_rotation_z(roll),
+        )
+    }
+
+    fn bone_rotation(
+        &self,
+        sampled: Quat,
+        part: ExpressionBone,
+        animation: CreatureAnimationState,
+    ) -> Quat {
+        if animation == CreatureAnimationState::Sleeping {
+            return sampled;
+        }
+        let mut out = sampled;
+        if self.carried_by_hand {
+            match part {
+                ExpressionBone::Head => {
+                    let look = (self.clock * 1.9).sin() * 0.16;
+                    out *= Quat::from_rotation_z(look) * Quat::from_rotation_x(-0.08);
+                }
+                ExpressionBone::Ear(side) => {
+                    out *= Quat::from_rotation_z(side * 0.14);
+                }
+                ExpressionBone::Lid(_) => {}
+            }
+            return out;
+        }
+        if self.wet_shake_remaining > 0.0 {
+            let u = 1.0 - (self.wet_shake_remaining / WET_SHAKE_SECONDS).clamp(0.0, 1.0);
+            let env = (std::f32::consts::PI * u).sin();
+            let whip = (self.clock * 69.0 + 0.9).sin() * env;
+            match part {
+                ExpressionBone::Head => out *= Quat::from_rotation_y(whip * 0.34),
+                ExpressionBone::Ear(side) => {
+                    out *= Quat::from_rotation_z(side * whip * 0.42);
+                }
+                ExpressionBone::Lid(_) => {}
+            }
+        }
+        if self.pet_stroke_active {
+            match part {
+                ExpressionBone::Head => {
+                    let lean = (self.clock * 5.2).sin() * 0.05;
+                    out *= Quat::from_rotation_x(0.11) * Quat::from_rotation_y(lean);
+                }
+                ExpressionBone::Ear(side) => {
+                    // Alternating reactive ear wiggle while stroked.
+                    let wiggle = (self.clock * 18.0 + side * 1.2).sin() * 0.19;
+                    out *= Quat::from_rotation_z(side * 0.10 + wiggle) * Quat::from_rotation_x(0.12);
+                }
+                ExpressionBone::Lid(_) => {}
+            }
+        }
+        if self.cold_intensity > 0.05 {
+            match part {
+                ExpressionBone::Head => {
+                    let tremor = (self.clock * 94.0).sin() * 0.025 * self.cold_intensity;
+                    out *= Quat::from_rotation_x(0.12 * self.cold_intensity)
+                        * Quat::from_rotation_y(tremor);
+                }
+                ExpressionBone::Ear(_) => {
+                    out *= Quat::from_rotation_x(-0.18 * self.cold_intensity);
+                }
+                ExpressionBone::Lid(_) => {}
+            }
+        }
+        if self.heat_intensity > 0.05 {
+            match part {
+                ExpressionBone::Head => {
+                    let pant = (self.clock * 15.0).sin() * 0.065 * self.heat_intensity;
+                    out *= Quat::from_rotation_x(0.08 * self.heat_intensity + pant);
+                }
+                ExpressionBone::Ear(side) => {
+                    out *= Quat::from_rotation_z(side * 0.24 * self.heat_intensity);
+                }
+                ExpressionBone::Lid(_) => {}
+            }
+        }
+        if self.recoil_remaining > 0.0 {
+            let u = 1.0 - (self.recoil_remaining / RECOIL_HOP_SECONDS).clamp(0.0, 1.0);
+            let arc = (std::f32::consts::PI * u).sin();
+            match part {
+                ExpressionBone::Head => out *= Quat::from_rotation_x(-0.18 * arc),
+                ExpressionBone::Ear(_) => out *= Quat::from_rotation_x(-0.28 * arc),
+                ExpressionBone::Lid(_) => {}
+            }
+        }
+        out
+    }
+}
 
 #[derive(Default)]
 // Presentation-only weight. Each post-animation application starts from a fresh
@@ -299,6 +514,7 @@ pub(super) struct HearthlingVisual {
     motion: motion::Locomotion,
     carrying: bool,
     feedback: OutcomeFeedback,
+    body_language: BodyLanguage,
     /// Decayed familiarity value from the last frame sync, in [-1, 1].
     /// `None` means the row carries no record â€” unknown, so the creature
     /// stands in its default pose. A standing value, not an event: it is
@@ -317,12 +533,17 @@ impl HearthlingVisual {
             motion: motion::Locomotion::default(),
             carrying: false,
             feedback: OutcomeFeedback::default(),
+            body_language: BodyLanguage::default(),
             familiarity: None,
             hungry_ears: HungryEars::default(),
             hungry_ears_eligible: false,
             stage: "Adult",
             clip_phase: None,
         }
+    }
+
+    pub(super) fn wet_shake_started(&self) -> bool {
+        self.body_language.wet_shake_just_started
     }
 
     pub(super) fn portrait_scale(&self) -> f32 {
@@ -445,7 +666,14 @@ pub(super) fn update_models(
         (&Transform, &Projection, &Camera),
         (With<Fvr03ProductionVoxelCamera>, Without<HearthlingModel>),
     >,
-    roots: Query<(&Transform, &HearthlingVisual), Without<HearthlingModel>>,
+    roots: Query<
+        (
+            &Transform,
+            &HearthlingVisual,
+            &Fvr04ProductionCreatureVisualMarker,
+        ),
+        Without<HearthlingModel>,
+    >,
     mut models: Query<(
         Entity,
         &ChildOf,
@@ -504,7 +732,7 @@ pub(super) fn update_models(
         *warmup = models
             .iter()
             .filter_map(|(entity, parent, ..)| {
-                let (root, _) = roots.get(parent.parent()).ok()?;
+                let (root, _, _) = roots.get(parent.parent()).ok()?;
                 let offset = root.translation - eye;
                 let depth = offset.dot(*forward);
                 (depth > 0.).then(|| (entity, (offset - *forward * depth).length_squared()))
@@ -513,7 +741,7 @@ pub(super) fn update_models(
             .map(|(entity, _)| (entity, 120));
     }
     for (entity, parent, instance, mut model, scene, mut pose) in &mut models {
-        let Ok((root, visual)) = roots.get(parent.parent()) else {
+        let Ok((root, visual, marker)) = roots.get(parent.parent()) else {
             continue;
         };
         let stage = visual.stage;
@@ -543,6 +771,17 @@ pub(super) fn update_models(
         let scale = Vec3::splat(size);
         if pose.scale != scale {
             pose.scale = scale;
+        }
+        let (body_offset, body_rotation) = visual.body_language.model_pose(
+            marker.animation,
+            visual.motion.gait.is_some(),
+            visual.motion.stride_phase(),
+        );
+        if pose.translation != body_offset {
+            pose.translation = body_offset;
+        }
+        if pose.rotation != body_rotation {
+            pose.rotation = body_rotation;
         }
         if scene.is_none() || (model.model, model.elder) != (target, elder) {
             let Some(next) = ready[target] else {
@@ -807,6 +1046,10 @@ pub(super) fn apply_head_direction(
                 visual.familiarity,
                 marker.animation,
             );
+            let expression =
+                visual
+                    .body_language
+                    .bone_rotation(expression, bone.part, marker.animation);
             transform.rotation = expression;
         }
     }
@@ -1176,6 +1419,7 @@ pub(super) fn animate(
         &mut Transform,
         &mut HearthlingVisual,
         &Fvr04ProductionCreatureVisualMarker,
+        Option<&mut fur::CoatWetness>,
     )>,
 ) {
     let new_frame = frame.as_ref().is_some_and(|frame| frame.is_changed());
@@ -1205,7 +1449,7 @@ pub(super) fn animate(
     };
     #[cfg(not(feature = "gpu-runtime"))]
     let utterances = Vec::new();
-    for (mut transform, mut visual, marker) in &mut transforms {
+    for (mut transform, mut visual, marker, mut coat) in &mut transforms {
         visual
             .feedback
             .advance(time.delta_secs(), ux.settings.paused);
@@ -1223,12 +1467,11 @@ pub(super) fn animate(
                 })
             }) {
                 let tick = frame.current.authoritative_world_tick.raw();
-                if let Some(stage) = frame
-                    .current
-                    .organism(marker.stable_id)
-                    .and_then(|row| stage_name(row, frame.current.authoritative_world_tick))
-                {
-                    visual.stage = stage;
+                if let Some(row) = frame.current.organism(marker.stable_id) {
+                    visual.body_language.observe_row(row);
+                    if let Some(stage) = stage_name(row, frame.current.authoritative_world_tick) {
+                        visual.stage = stage;
+                    }
                 }
                 let ingestion = frame
                     .current
@@ -1263,15 +1506,31 @@ pub(super) fn animate(
                 });
             } else {
                 visual.feedback.cancel_active_care();
+                visual.body_language.clear_observations();
                 visual.familiarity = None;
             }
         } else if frame.is_none() {
             visual.feedback.cancel_active_care();
+            visual.body_language.clear_observations();
             visual.familiarity = None;
         }
         let held = hand
             .as_ref()
             .is_some_and(|h| h.held == Some(marker.stable_id));
+        let stroking = hand
+            .as_ref()
+            .is_some_and(|h| h.is_stroking(marker.stable_id));
+        visual.body_language.carried_by_hand = held;
+        visual.body_language.pet_stroke_active = stroking && !held;
+        let wet_shake = coat
+            .as_deref_mut()
+            .is_some_and(fur::CoatWetness::take_wet_shake_trigger);
+        visual.body_language.advance(
+            dt,
+            paused,
+            wet_shake,
+            !held && marker.animation != CreatureAnimationState::Sleeping,
+        );
         visual.present(marker, &mut transform, step, dt, held);
         visual.hungry_ears_eligible = HungryEars::eligible(
             marker.expression,
@@ -1284,7 +1543,7 @@ pub(super) fn animate(
         visual.hungry_ears.advance(dt, paused, hungry_idle);
     }
     for (mut player, mut model) in &mut players {
-        let Ok((_, mut visual, marker)) = transforms.get_mut(model.root) else {
+        let Ok((_, mut visual, marker, _)) = transforms.get_mut(model.root) else {
             continue;
         };
         let next = if hand
@@ -1449,5 +1708,79 @@ mod tests {
         spawn(&mut world, root, CreatureAppearanceGenome::default());
         assert!(world.get::<Transform>(root).is_some());
         assert!(world.get::<HearthlingVisual>(root).is_none());
+    }
+
+    #[test]
+    fn drive_body_language_responds_to_cold_heat_pain_wet_shake_pet_and_hand_carry() {
+        let mut body = BodyLanguage::default();
+        assert_eq!(
+            body.model_pose(CreatureAnimationState::Idle, false, 0.0),
+            (Vec3::ZERO, Quat::IDENTITY)
+        );
+
+        // Cold shiver tremor & hunched posture.
+        body.cold_intensity = 0.85;
+        body.advance(0.017, false, false, true);
+        let (cold_offset, cold_rot) = body.model_pose(CreatureAnimationState::Idle, false, 0.0);
+        assert!(cold_offset.x.abs() > 0.0 && cold_rot != Quat::IDENTITY);
+        let cold_ear = body.bone_rotation(
+            Quat::IDENTITY,
+            ExpressionBone::Ear(1.0),
+            CreatureAnimationState::Idle,
+        );
+        assert_ne!(cold_ear, Quat::IDENTITY);
+        body.cold_intensity = 0.0;
+
+        // Heat sprawled stance & panting head bob.
+        body.heat_intensity = 0.9;
+        body.advance(0.05, false, false, true);
+        let (heat_offset, _) = body.model_pose(CreatureAnimationState::Idle, false, 0.0);
+        assert!(heat_offset.y < -0.02);
+        let heat_head = body.bone_rotation(
+            Quat::IDENTITY,
+            ExpressionBone::Head,
+            CreatureAnimationState::Idle,
+        );
+        assert_ne!(heat_head, Quat::IDENTITY);
+        body.heat_intensity = 0.0;
+
+        // Pain recoil hop + favoring limp while moving.
+        body.recoil_remaining = RECOIL_HOP_SECONDS * 0.5;
+        body.limp_intensity = 0.8;
+        let (hop_offset, _) = body.model_pose(CreatureAnimationState::Moving, true, 0.25);
+        assert!(hop_offset.y > 0.15);
+        body.recoil_remaining = 0.0;
+        let (limp_offset, limp_rot) = body.model_pose(CreatureAnimationState::Moving, true, 0.25);
+        assert!(limp_offset.y < 0.0 && limp_rot != Quat::IDENTITY);
+        body.limp_intensity = 0.0;
+
+        // Wet dog-shake starts once and stops advancing while paused.
+        body.advance(0.05, false, true, true);
+        assert!(body.wet_shake_just_started);
+        assert!(body.wet_shake_remaining > 0.0);
+        let remaining = body.wet_shake_remaining;
+        body.advance(0.10, true, false, true);
+        assert!(!body.wet_shake_just_started);
+        assert_eq!(body.wet_shake_remaining, remaining);
+
+        // Pet stroke triggers reactive ear-wiggle; hand carry tucks and sways.
+        body.wet_shake_remaining = 0.0;
+        body.pet_stroke_active = true;
+        body.advance(0.05, false, false, true);
+        let ear_l = body.bone_rotation(
+            Quat::IDENTITY,
+            ExpressionBone::Ear(1.0),
+            CreatureAnimationState::Idle,
+        );
+        let ear_r = body.bone_rotation(
+            Quat::IDENTITY,
+            ExpressionBone::Ear(-1.0),
+            CreatureAnimationState::Idle,
+        );
+        assert_ne!(ear_l, ear_r);
+
+        body.carried_by_hand = true;
+        let (carry_offset, carry_rot) = body.model_pose(CreatureAnimationState::Idle, false, 0.0);
+        assert!(carry_offset.y > 0.0 && carry_rot != Quat::IDENTITY);
     }
 }
