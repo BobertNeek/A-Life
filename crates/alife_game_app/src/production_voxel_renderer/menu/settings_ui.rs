@@ -2961,7 +2961,30 @@ pub(super) fn handle_input(world: &mut World) {
     let gp_back = back_pressed_by.is_some();
     if let Some(mut settings) = settings_opt.take() {
         let previous_focus = (ui.tab, ui.focus_zone, ui.selected_row);
-        let keyboard_nav = keyboard.get_just_pressed().next().is_some()
+        let current_rows = rows_for_tab(ui.tab);
+        let row_shortcut = match current_rows.get(ui.selected_row) {
+            Some(SettingId::Keybind(_) | SettingId::PadBind(_)) => {
+                keyboard.any_just_pressed([KeyCode::Delete, KeyCode::Backspace])
+            }
+            Some(id) if keyboard.just_pressed(KeyCode::KeyM) => {
+                matches!(meta(*id).kind, ControlKind::AudioBus)
+            }
+            _ => false,
+        };
+        // Only navigation or an action on the focused control can move
+        // the list back to keyboard focus after a manual scroll.
+        let keyboard_nav = keyboard.any_just_pressed([
+            KeyCode::ArrowUp,
+            KeyCode::ArrowDown,
+            KeyCode::ArrowLeft,
+            KeyCode::ArrowRight,
+            KeyCode::KeyW,
+            KeyCode::KeyA,
+            KeyCode::KeyS,
+            KeyCode::KeyD,
+            KeyCode::Tab,
+        ]) || enter_fresh
+            || row_shortcut
             || gp_dpad_x != 0
             || gp_dpad_y != 0
             || gp_confirm;
@@ -2993,7 +3016,6 @@ pub(super) fn handle_input(world: &mut World) {
             }
         }
 
-        let current_rows = rows_for_tab(ui.tab);
         let max_scroll = measured.map_or_else(
             || (current_rows.len() as f32 * ROW_STRIDE_PX - 220.).max(0.),
             |(_, node, _)| ((node.content_size().y - node.size().y) * units).max(0.),
@@ -3001,6 +3023,18 @@ pub(super) fn handle_input(world: &mut World) {
         let original_scroll = ui.scroll_y.clamp(0., max_scroll);
         ui.scroll_y = original_scroll;
 
+        // All row entities and their indices still describe the tab that
+        // was rendered. A tab switch consumes this frame's activation.
+        let tab_request = tab_click.map(|tab| (tab, true)).or_else(|| {
+            acc_reqs.iter().find_map(|&(target, action, _)| {
+                let tab = requested_control::<SettingsTabBtn>(world, target)?.0;
+                match action {
+                    AccessibleAction::Focus if tab != ui.tab => Some((tab, false)),
+                    AccessibleAction::Click => Some((tab, true)),
+                    _ => None,
+                }
+            })
+        });
         // Active modal takes exclusive priority over normal Settings controls
         if let Some(modal) = ui.active_modal {
             ui.dragging_slider = None;
@@ -3254,6 +3288,13 @@ pub(super) fn handle_input(world: &mut World) {
                 ui.capture_back_hold_secs = 0.0;
                 ui.release_gate = true;
             }
+        } else if let Some((tab, click)) = tab_request {
+            ui.select_tab(tab);
+            if click {
+                if let Some(ref mut a) = audio {
+                    a.push(AudioCue::UiClick);
+                }
+            }
         } else {
             // Handle slider mouse drag (only when no modal is open)
             if let Some(idx) = slider_pressed_row {
@@ -3313,11 +3354,7 @@ pub(super) fn handle_input(world: &mut World) {
                     continue;
                 }
                 if req_action == AccessibleAction::Focus {
-                    if let Some(&SettingsTabBtn(tab)) =
-                        requested_control::<SettingsTabBtn>(world, target)
-                    {
-                        ui.select_tab(tab);
-                    } else if let Some(&SettingsRowStepBtn { index: idx, .. }) =
+                    if let Some(&SettingsRowStepBtn { index: idx, .. }) =
                         requested_control::<SettingsRowStepBtn>(world, target)
                     {
                         if idx < current_rows.len() {
@@ -3379,14 +3416,7 @@ pub(super) fn handle_input(world: &mut World) {
                 ) {
                     continue;
                 }
-                if let Some(&SettingsTabBtn(tab)) =
-                    requested_control::<SettingsTabBtn>(world, target)
-                {
-                    ui.select_tab(tab);
-                    if let Some(ref mut a) = audio {
-                        a.push(AudioCue::UiClick);
-                    }
-                } else if let Some(&SettingsRowStepBtn { index: idx, dir }) =
+                if let Some(&SettingsRowStepBtn { index: idx, dir }) =
                     requested_control::<SettingsRowStepBtn>(world, target)
                 {
                     if let Some(&id) = current_rows.get(idx) {
@@ -3444,12 +3474,6 @@ pub(super) fn handle_input(world: &mut World) {
             }
 
             // 2. Pointer clicks
-            if let Some(tab) = tab_click {
-                ui.select_tab(tab);
-                if let Some(ref mut a) = audio {
-                    a.push(AudioCue::UiClick);
-                }
-            }
             if let Some((idx, dir)) = step_click {
                 if let Some(&id) = current_rows.get(idx) {
                     ui.selected_row = idx;
@@ -5191,6 +5215,85 @@ mod tests {
         w.query_filtered::<Entity, With<PrimaryWindow>>()
             .single(w)
             .unwrap()
+    }
+
+    #[test]
+    fn changing_tabs_does_not_edit_a_row_from_the_previous_tab() {
+        let dir = temp_dir("tab-switch-input");
+        for accessible in [false, true] {
+            let mut app = settings_test_app(&dir);
+            step_settings_ui(&mut app);
+            let w = app.world_mut();
+            let tab = w
+                .query::<(Entity, &SettingsTabBtn)>()
+                .iter(w)
+                .find(|(_, b)| b.0 == SettingsTab::Audio)
+                .unwrap()
+                .0;
+            let before = w.resource::<PlayerSettingsState>().draft.clone();
+            if accessible {
+                let old_button = w
+                    .query::<(Entity, &SettingsRowStepBtn)>()
+                    .iter(w)
+                    .find(|(_, b)| b.index == 0 && b.dir == 0)
+                    .unwrap()
+                    .0;
+                for target in [tab, old_button] {
+                    w.write_message(ActionRequest(accesskit::ActionRequest {
+                        action: AccessibleAction::Click,
+                        target: accesskit::NodeId(target.to_bits()),
+                        data: None,
+                    }));
+                }
+            } else {
+                w.entity_mut(tab).insert(Interaction::Pressed);
+                w.resource_mut::<ButtonInput<MouseButton>>()
+                    .press(MouseButton::Left);
+                w.resource_mut::<ButtonInput<KeyCode>>()
+                    .press(KeyCode::ArrowRight);
+            }
+            step_settings_ui(&mut app);
+            assert_eq!(
+                app.world().resource::<SettingsUiState>().tab,
+                SettingsTab::Audio
+            );
+            assert_eq!(app.world().resource::<PlayerSettingsState>().draft, before);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unrelated_press_keeps_manual_scroll_until_navigation_resumes() {
+        let mut app = super::super::load_tests::accessible_input::cpu_ui_app();
+        let dir = temp_dir("scroll-unbound");
+        app.insert_resource(test_settings_state(&dir));
+        app.world_mut()
+            .resource_mut::<MenuState>()
+            .open_for_settings_test();
+        app.update();
+        app.world_mut()
+            .resource_mut::<SettingsUiState>()
+            .select_tab(SettingsTab::Keyboard);
+        app.update();
+        app.update();
+        app.world_mut().resource_mut::<SettingsUiState>().scroll_y = 390.;
+        app.update();
+        app.update();
+        let scroll = |app: &App| app.world().resource::<SettingsUiState>().scroll_y;
+        let before = scroll(&app);
+        assert!(before > 300.);
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::KeyJ);
+        app.update();
+        assert_eq!(scroll(&app), before);
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::ArrowDown);
+        app.update();
+        assert!(scroll(&app) < before);
+        assert_eq!(app.world().resource::<SettingsUiState>().selected_row, 1);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
