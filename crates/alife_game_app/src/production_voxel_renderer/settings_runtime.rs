@@ -14,8 +14,8 @@ use bevy::{
     diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin},
     image::{ImageFilterMode, ImageSampler, ImageSamplerDescriptor},
     input::gamepad::{
-        AxisSettings, ButtonSettings, Gamepad, GamepadButton, GamepadRumbleIntensity,
-        GamepadRumbleRequest, GamepadSettings,
+        AxisSettings, ButtonAxisSettings, ButtonSettings, Gamepad, GamepadButton,
+        GamepadRumbleIntensity, GamepadRumbleRequest, GamepadSettings,
     },
     light::{DirectionalLightShadowMap, ShadowFilteringMethod},
     picking::Pickable,
@@ -591,7 +591,12 @@ pub(crate) fn install(app: &mut App, summary: &ProductionVoxelLaunchSummary) {
         // PreUpdate still runs when a worker owns the world for several frames.
         .add_systems(
             PreUpdate,
-            sync_gamepad_settings_and_input.after(bevy::input::InputSystems),
+            (
+                configure_gamepad_filters
+                    .after(bevy::input::gamepad::gamepad_connection_system)
+                    .before(bevy::input::gamepad::gamepad_event_processing_system),
+                sync_gamepad_settings_and_input.after(bevy::input::InputSystems),
+            ),
         )
         .add_systems(PostUpdate, advance_auto_save_clock)
         .add_systems(
@@ -1464,6 +1469,48 @@ pub(super) fn sync_applied_ui_settings(
     }
 }
 
+// Configure before the first raw sample, including the frame a pad connects.
+// Otherwise a light press may be lost before the digital thresholds run.
+fn configure_gamepad_filters(
+    settings: Res<PlayerSettingsState>,
+    mut gamepads: Query<&mut GamepadSettings, With<Gamepad>>,
+) {
+    use bevy::input::gamepad::GamepadAxis::*;
+    if gamepads.is_empty() {
+        return;
+    }
+    let ctrl = &settings.live_preview().controller;
+    let press = (f32::from(ctrl.trigger_deadzone.min(50)) / 100.).max(0.002);
+    let trigger = ButtonSettings::new(press, press * 0.5).expect("bounded trigger thresholds");
+    // Bevy otherwise rounds the bottom 5% to zero for change detection and
+    // ignores movements below 1%. Both can hide a press or a release edge.
+    let raw = ButtonAxisSettings {
+        low: 0.,
+        high: 1.,
+        threshold: f32::EPSILON,
+    };
+    // Read the full stick range. The player curve below applies the selected
+    // inner and outer deadzones to the raw position, also for held sticks.
+    let stick = AxisSettings::new(-1., 0., 0., 1., f32::EPSILON).expect("full stick range");
+    for mut pad in &mut gamepads {
+        for axis in [LeftStickX, LeftStickY, RightStickX, RightStickY] {
+            if pad.axis_settings.get(&axis) != Some(&stick) {
+                pad.axis_settings.insert(axis, stick.clone());
+            }
+        }
+        for button in [GamepadButton::LeftTrigger2, GamepadButton::RightTrigger2] {
+            if pad.button_settings.get(&button) != Some(&trigger) {
+                pad.button_settings.insert(button, trigger.clone());
+            }
+            let current = pad.get_button_axis_settings(button);
+            if (current.low, current.high, current.threshold) != (raw.low, raw.high, raw.threshold)
+            {
+                pad.button_axis_settings.insert(button, raw.clone());
+            }
+        }
+    }
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "Bevy injects independent ECS gamepad, UI, and input resources."
@@ -1473,32 +1520,44 @@ fn sync_gamepad_settings_and_input(
     mut world_input: ResMut<GamepadWorldInput>,
     keyboard: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
+    motion: Option<Res<bevy::input::mouse::AccumulatedMouseMotion>>,
+    scroll: Option<Res<bevy::input::mouse::AccumulatedMouseScroll>>,
     menu: Option<Res<menu::MenuState>>,
     windows: Query<&Window, With<PrimaryWindow>>,
     #[cfg(feature = "gpu-runtime")] conversation: Option<Res<ProductionConversationLineageUiState>>,
-    mut gamepads: Query<(Entity, &Gamepad, &mut GamepadSettings)>,
+    gamepads: Query<(Entity, &Gamepad)>,
     mut rumble_writer: MessageWriter<GamepadRumbleRequest>,
 ) {
     world_input.pan = Vec2::ZERO;
     world_input.zoom_delta = 0.0;
     world_input.just_pressed.clear();
 
-    if keyboard.get_just_pressed().next().is_some() || mouse.get_just_pressed().next().is_some() {
+    if gamepads.is_empty() {
+        settings.active_input = ActiveInputKind::KeyboardMouse;
+        settings.vendor_detected = false;
+        settings.detected_vendor_style = ControllerPromptStyle::Xbox;
+        if !settings.test_rumble_requested {
+            return;
+        }
+    }
+
+    let focused = windows.iter().all(|window| window.focused);
+    let desktop_input = keyboard.get_just_pressed().next().is_some()
+        || mouse.get_just_pressed().next().is_some()
+        || scroll.is_some_and(|s| s.delta != Vec2::ZERO)
+        || motion.is_some_and(|m| m.delta.length_squared() > 0.);
+    if focused && desktop_input {
         settings.active_input = ActiveInputKind::KeyboardMouse;
     }
 
-    if gamepads.is_empty() && !settings.test_rumble_requested {
-        return;
-    }
-
-    let ctrl = settings.live_preview().controller.clone();
+    let trigger_test = std::mem::take(&mut settings.test_rumble_requested);
+    let settings = &mut *settings;
+    let ctrl = &settings.draft.controller;
     let left_inner = (f32::from(ctrl.left_deadzone_inner.min(40)) / 100.0).clamp(0.0, 0.45);
     let left_outer = (f32::from(ctrl.left_deadzone_outer.clamp(70, 100)) / 100.0).clamp(0.55, 1.0);
     let right_inner = (f32::from(ctrl.right_deadzone_inner.min(40)) / 100.0).clamp(0.0, 0.45);
     let right_outer =
         (f32::from(ctrl.right_deadzone_outer.clamp(70, 100)) / 100.0).clamp(0.55, 1.0);
-    let trig_press = (f32::from(ctrl.trigger_deadzone.min(50)) / 100.0).max(0.002);
-    let trig_release = (trig_press * 0.5).max(0.001);
 
     #[cfg(feature = "gpu-runtime")]
     let conv_blocked = conversation
@@ -1506,30 +1565,18 @@ fn sync_gamepad_settings_and_input(
         .is_some_and(|c| c.captures_menu_input());
     #[cfg(not(feature = "gpu-runtime"))]
     let conv_blocked = false;
-    let ui_blocked = menu.as_deref().is_some_and(menu::captures_input_state)
-        || conv_blocked
-        || windows.iter().any(|window| !window.focused);
+    let ui_blocked =
+        menu.as_deref().is_some_and(menu::captures_input_state) || conv_blocked || !focused;
 
     let mut triggered_rumble = false;
-    let trigger_test = std::mem::take(&mut settings.test_rumble_requested);
-
-    for (entity, pad, mut pad_settings) in &mut gamepads {
+    for (entity, pad) in &gamepads {
         let ls = pad.left_stick();
         let rs = pad.right_stick();
-        let pad_active = ls.length_squared() > 0.04
-            || rs.length_squared() > 0.04
-            || [
-                GamepadButton::DPadUp,
-                GamepadButton::DPadDown,
-                GamepadButton::DPadLeft,
-                GamepadButton::DPadRight,
-            ]
-            .into_iter()
-            .any(|b| pad.just_pressed(b))
-            || GamepadAction::ALL
-                .into_iter()
-                .filter_map(|a| ctrl.button_for(a))
-                .any(|b| pad.just_pressed(bindable_to_gamepad_button(b)));
+        let pad_active = focused
+            && !desktop_input
+            && (ls.abs().max_element() > left_inner.max(0.20)
+                || rs.abs().max_element() > right_inner.max(0.20)
+                || pad.get_just_pressed().next().is_some());
         if pad_active {
             settings.active_input = ActiveInputKind::Gamepad;
         }
@@ -1542,37 +1589,6 @@ fn sync_gamepad_settings_and_input(
                     _ => ControllerPromptStyle::Generic,
                 };
                 settings.vendor_detected = true;
-            }
-        }
-
-        if let Ok(axis) = AxisSettings::new(-left_outer, -left_inner, left_inner, left_outer, 0.01)
-        {
-            for ax in [
-                bevy::input::gamepad::GamepadAxis::LeftStickX,
-                bevy::input::gamepad::GamepadAxis::LeftStickY,
-            ] {
-                if pad_settings.axis_settings.get(&ax) != Some(&axis) {
-                    pad_settings.axis_settings.insert(ax, axis.clone());
-                }
-            }
-        }
-        if let Ok(axis) =
-            AxisSettings::new(-right_outer, -right_inner, right_inner, right_outer, 0.01)
-        {
-            for ax in [
-                bevy::input::gamepad::GamepadAxis::RightStickX,
-                bevy::input::gamepad::GamepadAxis::RightStickY,
-            ] {
-                if pad_settings.axis_settings.get(&ax) != Some(&axis) {
-                    pad_settings.axis_settings.insert(ax, axis.clone());
-                }
-            }
-        }
-        if let Ok(btn) = ButtonSettings::new(trig_press, trig_release) {
-            for b in [GamepadButton::LeftTrigger2, GamepadButton::RightTrigger2] {
-                if pad_settings.button_settings.get(&b) != Some(&btn) {
-                    pad_settings.button_settings.insert(b, btn.clone());
-                }
             }
         }
 
@@ -2433,6 +2449,113 @@ mod tests {
             w.resource::<PlayerSettingsState>().auto_save_elapsed_secs,
             0.
         );
+    }
+
+    #[test]
+    fn raw_trigger_edges_and_small_stick_movements_use_current_player_thresholds() {
+        use bevy::input::gamepad::{
+            GamepadAxis, RawGamepadAxisChangedEvent, RawGamepadButtonChangedEvent, RawGamepadEvent,
+        };
+        let mut app = App::new();
+        let mut settings = test_state(std::path::Path::new("."));
+        settings.draft.controller.trigger_deadzone = 2;
+        settings.draft.controller.left_deadzone_inner = 0;
+        settings
+            .draft
+            .controller
+            .rebind_button(GamepadAction::QuickPet, BindableGamepadButton::LeftTrigger2);
+        app.add_plugins(bevy::input::InputPlugin)
+            .insert_resource(settings)
+            .init_resource::<GamepadWorldInput>()
+            .add_systems(
+                PreUpdate,
+                (
+                    configure_gamepad_filters
+                        .after(bevy::input::gamepad::gamepad_connection_system)
+                        .before(bevy::input::gamepad::gamepad_event_processing_system),
+                    sync_gamepad_settings_and_input.after(bevy::input::InputSystems),
+                ),
+            );
+        let id = app
+            .world_mut()
+            .spawn((Gamepad::default(), GamepadSettings::default()))
+            .id();
+        let button = GamepadButton::LeftTrigger2;
+        let sample = |app: &mut App, value, pressed, edge| {
+            app.world_mut().write_message(RawGamepadEvent::Button(
+                RawGamepadButtonChangedEvent::new(id, button, value),
+            ));
+            app.update();
+            assert_eq!(
+                app.world().get::<Gamepad>(id).unwrap().pressed(button),
+                pressed,
+                "trigger {value}"
+            );
+            assert_eq!(
+                app.world()
+                    .resource::<GamepadWorldInput>()
+                    .consumed_action(GamepadAction::QuickPet),
+                edge
+            );
+        };
+        sample(&mut app, 0.021, true, true);
+        sample(&mut app, 0.011, true, false);
+        sample(&mut app, 0.009, false, false);
+        app.world_mut()
+            .resource_mut::<PlayerSettingsState>()
+            .draft
+            .controller
+            .trigger_deadzone = 50;
+        sample(&mut app, 0.499, false, false);
+        sample(&mut app, 0.501, true, true);
+        sample(&mut app, 0.251, true, false);
+        sample(&mut app, 0.249, false, false);
+        for x in [0.008, 0.] {
+            app.world_mut()
+                .write_message(RawGamepadEvent::Axis(RawGamepadAxisChangedEvent::new(
+                    id,
+                    GamepadAxis::LeftStickX,
+                    x,
+                )));
+            app.update();
+            assert_eq!(
+                app.world().resource::<GamepadWorldInput>().pan.x > 0.,
+                x > 0.
+            );
+        }
+    }
+
+    #[test]
+    fn mouse_motion_and_disconnect_restore_keyboard_prompts() {
+        use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll};
+        let mut app = App::new();
+        app.insert_resource(test_state(std::path::Path::new(".")))
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<AccumulatedMouseMotion>()
+            .init_resource::<AccumulatedMouseScroll>()
+            .init_resource::<GamepadWorldInput>()
+            .add_message::<GamepadRumbleRequest>()
+            .add_systems(PreUpdate, sync_gamepad_settings_and_input);
+        let w = app.world_mut();
+        let mut pad = Gamepad::default();
+        pad.digital_mut().press(GamepadButton::LeftTrigger2);
+        let id = w.spawn(pad).id();
+        let read = |w: &mut World| {
+            w.run_schedule(PreUpdate);
+            w.resource::<PlayerSettingsState>().active_input
+        };
+        assert_eq!(read(w), ActiveInputKind::Gamepad);
+        w.resource_mut::<AccumulatedMouseMotion>().delta = Vec2::X;
+        assert_eq!(read(w), ActiveInputKind::KeyboardMouse);
+        w.resource_mut::<AccumulatedMouseMotion>().delta = Vec2::ZERO;
+        assert_eq!(read(w), ActiveInputKind::Gamepad);
+        w.resource_mut::<AccumulatedMouseScroll>().delta = Vec2::Y;
+        assert_eq!(read(w), ActiveInputKind::KeyboardMouse);
+        w.resource_mut::<AccumulatedMouseScroll>().delta = Vec2::ZERO;
+        assert_eq!(read(w), ActiveInputKind::Gamepad);
+        w.despawn(id);
+        assert_eq!(read(w), ActiveInputKind::KeyboardMouse);
     }
 
     #[test]

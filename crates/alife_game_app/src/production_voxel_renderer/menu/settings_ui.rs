@@ -22,13 +22,14 @@ use super::{MenuState, Screen};
 use crate::{
     player_settings::{
         transform_color_rgb, AnisotropicLevel, AntiAliasingMode, AspectRatioMode,
-        AutoSaveFrequency, BackgroundFpsLimit, BindingSlotIndex, CameraDistancePreset,
-        CameraViewMode, ColorblindMode, ColorblindScope, ControllerPromptStyle, ControllerScheme,
-        DefaultPlaybackSpeed, DisplayMode, DynamicRangeMode, FpsLimit, GameAction, GamepadAction,
-        GraphicsPreset, HoldTimingMode, HudPreset, MenuFpsLimit, OverlayCorner,
-        PerformanceOverlayMode, PlayerSettings, QualityLevel, QualityLevelWithOff, SettingsTab,
-        ShadowQuality, SpeechFrequencySetting, StickResponseCurve, SubtitleColor, SubtitleSize,
-        SubtitlesMode, TonemappingMode, UiTextSize, VSyncMode,
+        AutoSaveFrequency, BackgroundFpsLimit, BindableGamepadButton, BindingSlotIndex,
+        CameraDistancePreset, CameraViewMode, ColorblindMode, ColorblindScope,
+        ControllerPromptStyle, ControllerScheme, ControllerSettings, DefaultPlaybackSpeed,
+        DisplayMode, DynamicRangeMode, FpsLimit, GameAction, GamepadAction, GraphicsPreset,
+        HoldTimingMode, HudPreset, MenuFpsLimit, OverlayCorner, PerformanceOverlayMode,
+        PlayerSettings, QualityLevel, QualityLevelWithOff, SettingsTab, ShadowQuality,
+        SpeechFrequencySetting, StickResponseCurve, SubtitleColor, SubtitleSize, SubtitlesMode,
+        TonemappingMode, UiTextSize, VSyncMode,
     },
     production_voxel_renderer::{
         sanctuary_audio::{AudioCue, AudioEventQueue},
@@ -532,6 +533,7 @@ pub(crate) struct SettingsUiState {
     pub active_modal: Option<SettingsModal>,
     pub release_gate: bool,
     pub gp_repeat_timer: f32,
+    gp_repeat_direction: IVec2,
     pub last_conflict_notice: Option<String>,
     pub last_panel_size: Vec2,
     pub exit_after_display_confirm: bool,
@@ -554,6 +556,7 @@ impl Default for SettingsUiState {
             active_modal: None,
             release_gate: true,
             gp_repeat_timer: 0.0,
+            gp_repeat_direction: IVec2::ZERO,
             last_conflict_notice: None,
             last_panel_size: Vec2::new(1020.0, 620.0),
             exit_after_display_confirm: false,
@@ -614,6 +617,8 @@ impl SettingsUiState {
         self.exit_after_display_confirm = false;
         self.capture_back_hold_secs = 0.0;
         self.capture_back_pad = None;
+        self.gp_repeat_direction = IVec2::ZERO;
+        self.gp_repeat_timer = 0.;
     }
 
     pub(crate) fn select_tab(&mut self, tab: SettingsTab) {
@@ -2716,6 +2721,7 @@ pub(super) fn handle_input(world: &mut World) {
         ui.capture_back_pad = None;
         ui.capture_back_hold_secs = 0.;
         ui.gp_repeat_timer = 0.;
+        ui.gp_repeat_direction = IVec2::ZERO;
         return;
     }
     let window_id = primary.map(|(entity, _)| entity);
@@ -2857,6 +2863,7 @@ pub(super) fn handle_input(world: &mut World) {
     let mut gp_reset_tab = false;
     let mut gp_dpad_x = 0_i8;
     let mut gp_dpad_y = 0_i8;
+    let mut nav_stick = Vec2::ZERO;
     let mut gp_any_bind: Option<crate::player_settings::BindableGamepadButton> = None;
 
     let mut ui = world
@@ -2866,41 +2873,24 @@ pub(super) fn handle_input(world: &mut World) {
     let mut settings_opt = world.remove_resource::<PlayerSettingsState>();
     let mut exit_to_main = false;
 
+    let shortcuts = PadShortcuts::new(settings_opt.as_ref().map(|s| &s.draft.controller));
+    let confirm_btn = shortcuts.confirm.map(bindable_to_gamepad_button);
+    let back_btn = shortcuts.back.map(bindable_to_gamepad_button);
     for (entity, pad) in world.query::<(Entity, &Gamepad)>().iter(world) {
-        let (confirm_btn, back_btn) = if let Some(ref settings) = settings_opt {
-            (
-                settings
-                    .draft
-                    .controller
-                    .button_for(GamepadAction::Confirm)
-                    .map(bindable_to_gamepad_button),
-                settings
-                    .draft
-                    .controller
-                    .button_for(GamepadAction::Back)
-                    .map(bindable_to_gamepad_button),
-            )
-        } else {
-            (Some(GamepadButton::South), Some(GamepadButton::East))
-        };
         gp_confirm |= confirm_btn.is_some_and(|btn| pad.just_pressed(btn));
         if back_btn.is_some_and(|b| pad.just_pressed(b)) {
             back_pressed_by = Some(entity);
         }
         let is_confirm_or_back =
             |btn: GamepadButton| Some(btn) == confirm_btn || back_btn == Some(btn);
-        if !is_confirm_or_back(GamepadButton::RightTrigger) {
-            gp_tab_next |= pad.just_pressed(GamepadButton::RightTrigger);
-        }
-        if !is_confirm_or_back(GamepadButton::LeftTrigger) {
-            gp_tab_prev |= pad.just_pressed(GamepadButton::LeftTrigger);
-        }
-        if !is_confirm_or_back(GamepadButton::West) {
-            gp_apply |= pad.just_pressed(GamepadButton::West);
-        }
-        if !is_confirm_or_back(GamepadButton::North) {
-            gp_reset_tab |= pad.just_pressed(GamepadButton::North);
-        }
+        gp_tab_prev |= pad.just_pressed(bindable_to_gamepad_button(shortcuts.prev));
+        gp_tab_next |= pad.just_pressed(bindable_to_gamepad_button(shortcuts.next));
+        gp_apply |= shortcuts
+            .apply
+            .is_some_and(|b| pad.just_pressed(bindable_to_gamepad_button(b)));
+        gp_reset_tab |= shortcuts
+            .reset
+            .is_some_and(|b| pad.just_pressed(bindable_to_gamepad_button(b)));
 
         let nav = |btn| !is_confirm_or_back(btn) && pad.just_pressed(btn);
         if nav(GamepadButton::DPadUp) {
@@ -2913,31 +2903,9 @@ pub(super) fn handle_input(world: &mut World) {
         } else if nav(GamepadButton::DPadRight) {
             gp_dpad_x = 1;
         }
-        if gp_dpad_x == 0 && gp_dpad_y == 0 {
-            let ls = pad.left_stick();
-            let repeating = if ls.length() > 0.55 {
-                ui.gp_repeat_timer -= dt;
-                if ui.gp_repeat_timer <= 0.0 {
-                    ui.gp_repeat_timer = 0.20;
-                    true
-                } else {
-                    false
-                }
-            } else {
-                ui.gp_repeat_timer = 0.0;
-                false
-            };
-            if repeating {
-                if ls.y > 0.55 {
-                    gp_dpad_y = -1;
-                } else if ls.y < -0.55 {
-                    gp_dpad_y = 1;
-                } else if ls.x < -0.55 {
-                    gp_dpad_x = -1;
-                } else if ls.x > 0.55 {
-                    gp_dpad_x = 1;
-                }
-            }
+        let stick = pad.left_stick();
+        if stick.is_finite() && stick.abs().max_element() > nav_stick.abs().max_element() {
+            nav_stick = stick;
         }
         for b in [
             GamepadButton::South,
@@ -2959,6 +2927,30 @@ pub(super) fn handle_input(world: &mut World) {
         ] {
             if pad.just_pressed(b) && gp_any_bind.is_none() {
                 gp_any_bind = gamepad_button_to_bindable(b);
+            }
+        }
+    }
+
+    // Advance the repeat clock once per frame. A second, idle controller
+    // must not reset the first one's clock or turn a hold into rapid taps.
+    let direction = if nav_stick.abs().max_element() <= 0.55 {
+        IVec2::ZERO
+    } else if nav_stick.y.abs() >= nav_stick.x.abs() {
+        IVec2::new(0, -nav_stick.y.signum() as i32)
+    } else {
+        IVec2::new(nav_stick.x.signum() as i32, 0)
+    };
+    if direction != ui.gp_repeat_direction {
+        ui.gp_repeat_timer = 0.;
+        ui.gp_repeat_direction = direction;
+    }
+    if direction != IVec2::ZERO {
+        ui.gp_repeat_timer -= dt;
+        if ui.gp_repeat_timer <= 0. {
+            ui.gp_repeat_timer = 0.20;
+            if gp_dpad_x == 0 && gp_dpad_y == 0 {
+                gp_dpad_x = direction.x as i8;
+                gp_dpad_y = direction.y as i8;
             }
         }
     }
@@ -3880,6 +3872,65 @@ fn modal_view(
     }
 }
 
+// The legend and the input reader must agree after rebinding Select or Back.
+// Keep both tab directions reachable even when both bumpers are reassigned.
+struct PadShortcuts {
+    confirm: Option<BindableGamepadButton>,
+    back: Option<BindableGamepadButton>,
+    prev: BindableGamepadButton,
+    next: BindableGamepadButton,
+    apply: Option<BindableGamepadButton>,
+    reset: Option<BindableGamepadButton>,
+}
+
+impl PadShortcuts {
+    fn new(ctrl: Option<&ControllerSettings>) -> Self {
+        use BindableGamepadButton::*;
+        let button = |action: GamepadAction| {
+            ctrl.map_or_else(|| Some(action.default_button()), |c| c.button_for(action))
+        };
+        let confirm = button(GamepadAction::Confirm);
+        let back = button(GamepadAction::Back);
+        let free = |b| ![confirm, back].contains(&Some(b));
+        let tab = |bumper, trigger, thumb| {
+            if free(bumper) {
+                bumper
+            } else if free(trigger) {
+                trigger
+            } else {
+                thumb
+            }
+        };
+        Self {
+            confirm,
+            back,
+            prev: tab(LeftBumper, LeftTrigger2, LeftThumb),
+            next: tab(RightBumper, RightTrigger2, RightThumb),
+            apply: free(West).then_some(West),
+            reset: free(North).then_some(North),
+        }
+    }
+
+    fn legend(&self, style: ControllerPromptStyle) -> String {
+        let mut labels = vec![format!(
+            "{}/{} Tabs",
+            self.prev.label_for(style),
+            self.next.label_for(style)
+        )];
+        for (button, action) in [
+            (self.confirm, "Select"),
+            (self.apply, "Apply"),
+            (self.reset, "Reset Tab"),
+            (self.back, "Back"),
+        ] {
+            if let Some(b) = button {
+                labels.push(format!("{} {action}", b.label_for(style)));
+            }
+        }
+        labels.join(" | ")
+    }
+}
+
 // Rewriting every hidden row dirties the Bevy layout and accessibility trees.
 // Cache only what can change the presentation. Timer text updates once per second.
 #[derive(Resource, PartialEq)]
@@ -4701,21 +4752,7 @@ pub(super) fn sync_and_adapt(world: &mut World, viewport: Vec2) {
         .iter_mut(world)
     {
         let next = if active_pad {
-            let confirm = active_settings
-                .controller
-                .button_for(GamepadAction::Confirm)
-                .map_or("Unbound", |b| b.label_for(prompt_style));
-            let back = active_settings
-                .controller
-                .button_for(GamepadAction::Back)
-                .map_or("Unbound", |b| b.label_for(prompt_style));
-            let x = crate::player_settings::BindableGamepadButton::West.label_for(prompt_style);
-            let y = crate::player_settings::BindableGamepadButton::North.label_for(prompt_style);
-            let lb =
-                crate::player_settings::BindableGamepadButton::LeftBumper.label_for(prompt_style);
-            let rb =
-                crate::player_settings::BindableGamepadButton::RightBumper.label_for(prompt_style);
-            format!("{lb}/{rb} Tabs | {confirm} Select | {x} Apply | {y} Reset Tab | {back} Back")
+            PadShortcuts::new(Some(&active_settings.controller)).legend(prompt_style)
         } else if tiny {
             "Q/E Tabs | Enter Act | Esc Back".to_string()
         } else {
@@ -5938,6 +5975,72 @@ mod tests {
             .press(KeyCode::Escape);
         step_settings_ui(&mut app);
         assert_eq!(app.world().resource::<MenuState>().screen, Screen::Main);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn idle_second_pad_does_not_accelerate_navigation_and_reversal_is_immediate() {
+        let dir = temp_dir("pad-repeat");
+        let mut app = settings_test_app(&dir);
+        app.world_mut().spawn(Gamepad::default());
+        let id = app.world_mut().spawn(Gamepad::default()).id();
+        let stick = |app: &mut App, y| {
+            app.world_mut()
+                .get_mut::<Gamepad>(id)
+                .unwrap()
+                .analog_mut()
+                .set(bevy::input::gamepad::GamepadAxis::LeftStickY, y);
+            step_settings_ui(app);
+            app.world().resource::<SettingsUiState>().selected_row
+        };
+        assert_eq!(stick(&mut app, -1.), 1);
+        assert_eq!(stick(&mut app, -1.), 1);
+        assert_eq!(stick(&mut app, 1.), 0);
+        assert_eq!(stick(&mut app, 0.), 0);
+        assert_eq!(stick(&mut app, -1.), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remapping_bumpers_preserves_tabs_and_legend_omits_conflicting_shortcuts() {
+        use BindableGamepadButton::*;
+        let dir = temp_dir("bumper-tabs");
+        let mut app = settings_test_app(&dir);
+        let ctrl = &mut app
+            .world_mut()
+            .resource_mut::<PlayerSettingsState>()
+            .draft
+            .controller;
+        ctrl.rebind_button(GamepadAction::Confirm, LeftBumper);
+        ctrl.rebind_button(GamepadAction::Back, RightBumper);
+        let shortcuts = PadShortcuts::new(Some(ctrl));
+        assert_eq!(
+            (shortcuts.prev, shortcuts.next),
+            (LeftTrigger2, RightTrigger2)
+        );
+        let id = app.world_mut().spawn(Gamepad::default()).id();
+        for (trigger, expected) in [
+            (GamepadButton::RightTrigger2, SettingsTab::Graphics),
+            (GamepadButton::LeftTrigger2, SettingsTab::Display),
+        ] {
+            let mut pad = app.world_mut().get_mut::<Gamepad>(id).unwrap();
+            pad.digital_mut().reset_all();
+            pad.digital_mut().press(trigger);
+            step_settings_ui(&mut app);
+            assert_eq!(app.world().resource::<SettingsUiState>().tab, expected);
+        }
+        let ctrl = &mut app
+            .world_mut()
+            .resource_mut::<PlayerSettingsState>()
+            .draft
+            .controller;
+        ctrl.rebind_button(GamepadAction::Confirm, West);
+        ctrl.rebind_button(GamepadAction::Back, North);
+        let buttons = PadShortcuts::new(Some(ctrl));
+        assert!(buttons.apply.is_none() && buttons.reset.is_none());
+        let legend = buttons.legend(ControllerPromptStyle::Xbox);
+        assert!(legend.contains("X Select") && legend.contains("Y Back"));
+        assert!(!legend.contains("X Apply") && !legend.contains("Y Reset"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
