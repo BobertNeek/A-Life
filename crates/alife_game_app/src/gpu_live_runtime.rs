@@ -8665,6 +8665,11 @@ impl GpuLiveBrainRuntime {
         &self.world
     }
 
+    #[cfg(feature = "bevy-app")]
+    pub(crate) fn set_island_hatch_limit(&mut self, limit: u8) {
+        self.world.set_island_hatch_limit(limit);
+    }
+
     pub fn world_seed(&self) -> u64 {
         self.world.seed()
     }

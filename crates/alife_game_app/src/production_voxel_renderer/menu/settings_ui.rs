@@ -3,6 +3,7 @@
 //! scrollable rows, and dynamic Descriptions & GPU/CPU/VRAM Performance Impact panel.
 
 use accesskit::{Action as AccessibleAction, Role, Toggled};
+use alife_world::MAX_ISLAND_HATCH_LIMIT;
 use bevy::{
     a11y::{AccessibilityNode, ActionRequest},
     ecs::message::MessageCursor,
@@ -172,6 +173,7 @@ pub(crate) enum SettingId {
     // 6. Gameplay
     PauseOnFocusLoss,
     DefaultSpeed,
+    IslandHatchLimit,
     AutoSave,
     DefaultCameraMode,
     DefaultCameraDistance,
@@ -309,6 +311,7 @@ pub(crate) fn rows_for_tab(tab: SettingsTab) -> Vec<SettingId> {
         SettingsTab::Gameplay => vec![
             SettingId::PauseOnFocusLoss,
             SettingId::DefaultSpeed,
+            SettingId::IslandHatchLimit,
             SettingId::AutoSave,
             SettingId::DefaultCameraMode,
             SettingId::DefaultCameraDistance,
@@ -451,6 +454,7 @@ pub(crate) fn meta(id: SettingId) -> SettingMeta {
 
         SettingId::PauseOnFocusLoss => m("Pause on Focus Loss", "Automatically pauses world time when window loses focus.", Toggle, LivePreview, Low, Low, Low),
         SettingId::DefaultSpeed => m("Default Playback Speed", "Initial world tick speed chosen on future launches (1x Normal vs Max Speed).", Stepper, LivePreview, Low, Medium, Low),
+        SettingId::IslandHatchLimit => m("Island Hatch Limit", "Eggs wait when the living population reaches this number. Eggs don't count toward it. Set to 0 to pause hatching. Larger populations use more memory.", Slider, RequiresApply, High, High, High),
         SettingId::AutoSave => m("Auto-Save Frequency", "Periodically commits a durable habitat save while running unpaused outside menus.", Stepper, LivePreview, Low, Low, Low),
         SettingId::DefaultCameraMode => m("Default Camera Mode", "Camera view restored when launching or pressing Reset Camera View.", Stepper, LivePreview, Low, Low, Low),
         SettingId::DefaultCameraDistance => m("Camera Zoom Distance", "Initial and Reset View zoom framing distance (Close, Medium, Far).", Stepper, LivePreview, Low, Low, Low),
@@ -1713,6 +1717,9 @@ fn step_u16(val: u16, min: u16, max: u16, step: u16, dir: i8) -> u16 {
 
 fn slider_fraction(settings: &PlayerSettings, id: SettingId) -> Option<f32> {
     let f = match id {
+        SettingId::IslandHatchLimit => {
+            f32::from(settings.gameplay.island_hatch_limit) / f32::from(MAX_ISLAND_HATCH_LIMIT)
+        }
         SettingId::GameplayFpsLimit => match settings.display.gameplay_fps_limit {
             FpsLimit::Fixed(fps) => ((f32::from(fps) - 30.0) / 275.0).clamp(0.0, 1.0),
             FpsLimit::Unlimited => 1.0,
@@ -1792,6 +1799,9 @@ fn apply_slider_fraction(settings: &mut PlayerSettings, id: SettingId, t: f32) {
         (((raw / step as f32).round() as u16).saturating_mul(step)).clamp(min, max)
     };
     match id {
+        SettingId::IslandHatchLimit => {
+            settings.gameplay.island_hatch_limit = u8_range(0, MAX_ISLAND_HATCH_LIMIT, 1);
+        }
         SettingId::GameplayFpsLimit => {
             let v = 30.0 + t * 275.0;
             settings.display.gameplay_fps_limit = if v >= 303.0 {
@@ -1855,6 +1865,12 @@ fn apply_slider_fraction(settings: &mut PlayerSettings, id: SettingId, t: f32) {
 
 fn slider_numeric_spec(settings: &PlayerSettings, id: SettingId) -> Option<(f64, f64, f64, f64)> {
     let spec = match id {
+        SettingId::IslandHatchLimit => (
+            f64::from(settings.gameplay.island_hatch_limit),
+            0.0,
+            f64::from(MAX_ISLAND_HATCH_LIMIT),
+            1.0,
+        ),
         SettingId::GameplayFpsLimit => {
             let val = match settings.display.gameplay_fps_limit {
                 FpsLimit::Fixed(fps) => f64::from(fps.clamp(30, 300)),
@@ -2126,6 +2142,10 @@ fn value_label(settings_state: &PlayerSettingsState, id: SettingId) -> String {
 
         SettingId::PauseOnFocusLoss => bool_str(s.gameplay.pause_on_focus_loss),
         SettingId::DefaultSpeed => s.gameplay.default_speed.label().to_string(),
+        SettingId::IslandHatchLimit => match s.gameplay.island_hatch_limit {
+            0 => "Paused".to_string(),
+            n => n.to_string(),
+        },
         SettingId::AutoSave => s.gameplay.auto_save.label().to_string(),
         SettingId::DefaultCameraMode => s.gameplay.default_camera_mode.label().to_string(),
         SettingId::DefaultCameraDistance => s.gameplay.default_camera_distance.label().to_string(),
@@ -2569,6 +2589,15 @@ pub(crate) fn adjust_setting(
         SettingId::DefaultSpeed => {
             d.gameplay.default_speed =
                 cycle_slice(&DefaultPlaybackSpeed::ALL, d.gameplay.default_speed, dir)
+        }
+        SettingId::IslandHatchLimit => {
+            d.gameplay.island_hatch_limit = step_u8(
+                d.gameplay.island_hatch_limit,
+                0,
+                MAX_ISLAND_HATCH_LIMIT,
+                1,
+                dir,
+            );
         }
         SettingId::AutoSave => {
             d.gameplay.auto_save = cycle_slice(&AutoSaveFrequency::ALL, d.gameplay.auto_save, dir)
@@ -5447,6 +5476,19 @@ mod tests {
         assert!(scroll(&app) < before);
         assert_eq!(app.world().resource::<SettingsUiState>().selected_row, 1);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn hatch_limit_supports_pause_and_single_creature_steps() {
+        let mut settings = PlayerSettings::default();
+        let id = SettingId::IslandHatchLimit;
+        assert_eq!(settings.gameplay.island_hatch_limit, 24);
+        apply_slider_numeric_value(&mut settings, id, 0.0);
+        assert_eq!(slider_fraction(&settings, id), Some(0.0));
+        apply_slider_numeric_value(&mut settings, id, 25.0);
+        assert_eq!(settings.gameplay.island_hatch_limit, 25);
+        apply_slider_fraction(&mut settings, id, 1.0);
+        assert_eq!(settings.gameplay.island_hatch_limit, MAX_ISLAND_HATCH_LIMIT);
     }
 
     #[test]

@@ -115,9 +115,14 @@ impl HeadlessWorld {
         self.first_sight_hit(eye, direction, range, observer.id, Some(target.id))
             .is_none_or(|hit| hit >= range - target.radius * 0.25)
     }
-    fn visible_unattended_egg(&self, scavenger: &WorldObject, range: f32) -> Option<&WorldObject> {
+    fn visible_unattended_egg(
+        &self,
+        scavenger: &WorldObject,
+        range: f32,
+        eaten: &BTreeSet<u64>,
+    ) -> Option<&WorldObject> {
         let island = self.island_dressing_state()?;
-        if island.eggs.is_empty()
+        if island.eggs.len().saturating_sub(eaten.len()) < island_dressing::SCAVENGE_AT_EGGS
             || !island.wildlife.iter().any(|animal| {
                 animal.prey == Some(scavenger.id)
                     && matches!(
@@ -131,6 +136,7 @@ impl HeadlessWorld {
         island
             .eggs
             .keys()
+            .filter(|id| !eaten.contains(*id))
             .filter_map(|&id| {
                 let egg = self.entity(WorldEntityId(id))?;
                 let d = distance(egg.position, scavenger.position);
@@ -199,7 +205,7 @@ impl HeadlessWorld {
                     c.heading = (o.position.z - p.z).atan2(o.position.x - p.x);
                 }
                 c.speed_per_tick
-            } else if let Some(egg) = self.visible_unattended_egg(o, c.sight_radius) {
+            } else if let Some(egg) = self.visible_unattended_egg(o, c.sight_radius, &eaten_eggs) {
                 c.last_mode = CritterMode::Scavenge;
                 if distance(egg.position, o.position) <= o.radius + egg.radius {
                     eaten_eggs.insert(egg.id.raw());

@@ -24,6 +24,8 @@ pub enum TaskKind {
     UDetour,
     /// Experiment-only fixed geometry: two perpendicular room doorways.
     DoorwayChambers,
+    /// Alternating openings with turning space around the meal in the final chamber.
+    WideTwoTurnMaze,
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -171,7 +173,7 @@ fn wall_layout() -> Vec<[f32; 2]> {
 }
 // Enclosed 10m x 6m corridor with two alternating baffles: upper gap first,
 // lower gap second. The perimeter prevents a straight outside-wall shortcut.
-fn maze_layout() -> Vec<[f32; 2]> {
+fn maze_layout(tip: f32) -> Vec<[f32; 2]> {
     let mut walls = Vec::new();
     for i in -3..=17 {
         walls.push([i as f32 * 0.5, -3.0]);
@@ -181,11 +183,12 @@ fn maze_layout() -> Vec<[f32; 2]> {
         walls.push([-1.5, i as f32 * 0.5]);
         walls.push([8.5, i as f32 * 0.5]);
     }
-    for i in -6..=2 {
-        walls.push([2.0, i as f32 * 0.5]);
+    let spacing = (3.0 + tip) / 8.0;
+    for i in 0..=8 {
+        walls.push([2.0, -3.0 + i as f32 * spacing]);
     }
-    for i in -2..=6 {
-        walls.push([5.0, i as f32 * 0.5]);
+    for i in 0..=8 {
+        walls.push([5.0, -tip + i as f32 * spacing]);
     }
     walls
 }
@@ -247,6 +250,32 @@ fn wall_line(walls: &mut Vec<[f32; 2]>, p: [f32; 2], q: [f32; 2]) {
 fn shape_layout(kind: TaskKind) -> Option<ShapeLayout> {
     let mut walls = Vec::new();
     let (regions, gates, goal, route) = match kind {
+        TaskKind::WideTwoTurnMaze => {
+            const TIP: f32 = 0.25;
+            walls = maze_layout(TIP);
+            let goal = [6.75, 0.0];
+            (
+                vec![[-1.5, 8.5, -3.0, 3.0]],
+                vec![
+                    ShapeGate {
+                        axis: 0,
+                        plane: 2.0,
+                        direction: 1.0,
+                        low: TIP,
+                        high: 3.0,
+                    },
+                    ShapeGate {
+                        axis: 0,
+                        plane: 5.0,
+                        direction: 1.0,
+                        low: -3.0,
+                        high: -TIP,
+                    },
+                ],
+                goal,
+                vec![[0.0, 0.0], [2.0, 1.5], [5.0, -1.5], goal],
+            )
+        }
         TaskKind::DoglegCorridor => {
             let corners = [
                 [-1.5, -2.0],
@@ -416,6 +445,21 @@ fn score_shape_segment(
     }
 }
 
+#[test]
+fn wide_maze_requires_two_opposite_crossings() {
+    let layout = shape_layout(TaskKind::WideTwoTurnMaze).unwrap();
+    let check = |route: &[[f32; 2]]| {
+        let (mut gates, mut invalid) = (0, false);
+        for pair in route.windows(2) {
+            score_shape_segment(&layout, &mut gates, &mut invalid, pair[0], pair[1]);
+        }
+        (gates, invalid)
+    };
+    assert_eq!(check(&layout.route), (2, false));
+    assert_eq!(check(&[[0.0, 0.0], layout.goal]), (0, true));
+    assert_eq!(check(&[[4.0, -1.5], [6.0, -1.5]]), (0, true));
+}
+
 fn spawn(
     world: &mut HeadlessWorld,
     label: String,
@@ -491,7 +535,7 @@ pub(crate) fn configure(
             spec.kind,
             TaskKind::TwoTurnMaze | TaskKind::TwoTurnVisibleMaze
         ) {
-            maze_layout()
+            maze_layout(1.0)
         } else {
             wall_layout()
         };
@@ -551,7 +595,7 @@ pub(crate) fn configure(
     // Keep original ground-wall and goal identities unchanged. Extra visible
     // layers are public geometry only; the old task remains an independent control.
     if spec.kind == TaskKind::TwoTurnVisibleMaze {
-        for (i, p) in maze_layout().iter().enumerate() {
+        for (i, p) in maze_layout(1.0).iter().enumerate() {
             for (layer, height) in [0.5_f32, 1.0].into_iter().enumerate() {
                 let mut elevated = position(origin, yaw, p[0], sign * p[1]);
                 elevated.y += height;

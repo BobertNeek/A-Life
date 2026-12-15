@@ -1518,12 +1518,12 @@ mod island_dressing;
 mod island_life;
 pub use island_dressing::{
     IslandCare, IslandDressingState, IslandEgg, Wildlife, WildlifeKind, WildlifeMode,
-    ISLAND_EMBERSTONE_CHEMICAL, ISLAND_EMBERSTONE_COLOR, ISLAND_EMBERSTONE_MATERIAL,
-    ISLAND_EMBERSTONE_SHAPE, ISLAND_EMBERSTONE_TEMPERATURE, ISLAND_HEARTH_CHEMICAL,
-    ISLAND_HEARTH_COLOR, ISLAND_HEARTH_MATERIAL, ISLAND_HEARTH_SHAPE, ISLAND_HEARTH_TEMPERATURE,
-    ISLAND_LANTERN_COLOR, ISLAND_LANTERN_MATERIAL, ISLAND_LANTERN_SHAPE,
+    DEFAULT_ISLAND_HATCH_LIMIT, ISLAND_EMBERSTONE_CHEMICAL, ISLAND_EMBERSTONE_COLOR,
+    ISLAND_EMBERSTONE_MATERIAL, ISLAND_EMBERSTONE_SHAPE, ISLAND_EMBERSTONE_TEMPERATURE,
+    ISLAND_HEARTH_CHEMICAL, ISLAND_HEARTH_COLOR, ISLAND_HEARTH_MATERIAL, ISLAND_HEARTH_SHAPE,
+    ISLAND_HEARTH_TEMPERATURE, ISLAND_LANTERN_COLOR, ISLAND_LANTERN_MATERIAL, ISLAND_LANTERN_SHAPE,
     ISLAND_LANTERN_TEMPERATURE, ISLAND_NEST_COLOR, ISLAND_NEST_MATERIAL, ISLAND_NEST_SHAPE,
-    ISLAND_NEST_TEMPERATURE,
+    ISLAND_NEST_TEMPERATURE, MAX_ISLAND_HATCH_LIMIT,
 };
 pub use island_life::{
     island_shelter_at, FoodStage, IslandFood, IslandLife, IslandShelter, IslandVitals,
@@ -2840,7 +2840,7 @@ impl HeadlessWorld {
             .peer_pushes
             .retain(|_, push| push.tick == current_tick);
         let mut conception_pair = None;
-        if alive_count < living_capacity && candidate.has_room_for_conception(alive_count) {
+        if alive_count < living_capacity {
             for pair in eligible_pairs {
                 let directions = [
                     (pair.maternal_id, pair.paternal_id),

@@ -4,13 +4,13 @@ import random
 
 from qualia_workbench_v3_terrain import read_world, terrain_room
 
-ROOM_REVISION = 2
+ROOM_REVISION = 3
 CALM = dict(hunger=.15, fatigue=.15, pain=0., fear=.05, loneliness=.10, curiosity=.30,
             boredom=0., brain_atp=.80, temperature_stress=0., reproductive_drive=0.,
             adrenaline=.20, cortisol=.15, dopamine=.45, oxytocin=.45, serotonin=.55,
             energy=.75)
 SWITCH = 36
-MAZES = ("two_turn_maze", "doorway_chambers", "dogleg_corridor", "u_detour")
+MAZES = ("wide_two_turn_maze", "doorway_chambers", "dogleg_corridor", "u_detour")
 
 
 def prop(label, kind, position, radius=.22, nutrition=0., pain=0., **surface):

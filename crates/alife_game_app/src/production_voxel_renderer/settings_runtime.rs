@@ -658,6 +658,8 @@ pub(crate) fn install(app: &mut App, summary: &ProductionVoxelLaunchSummary) {
                 tick_display_revert_timer,
                 apply_display_settings,
                 apply_graphics_settings,
+                #[cfg(feature = "gpu-runtime")]
+                sync_hatch_limit,
                 sync_applied_ui_settings,
                 sync_brightness_fallback_and_vignette_overlays,
                 sync_interface_and_accessibility_overlays,
@@ -1490,6 +1492,18 @@ fn apply_graphics_settings(
                 Visibility::Hidden
             });
         }
+    }
+}
+
+#[cfg(feature = "gpu-runtime")]
+fn sync_hatch_limit(
+    settings: Res<PlayerSettingsState>,
+    runtime: Option<NonSendMut<crate::bevy_shell::ProductionGpuBrainRuntimeResource>>,
+) {
+    if let Some(mut runtime) = runtime {
+        runtime
+            .runtime
+            .set_island_hatch_limit(settings.applied.gameplay.island_hatch_limit);
     }
 }
 

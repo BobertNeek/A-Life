@@ -55,11 +55,13 @@ Initial energy stays equal across the chemical comparisons. A meal while full ca
 | Second patch | 1 | Eat from two distinct locations. Hunger rises again at tick 96. Early completion counts. |
 | Search | 2 | Find and eat food absent from the initial target choices. |
 | Ridge | 2 | Cross a heightfield with a validated route and eat. |
-| Detours | 4 | Two turns, doorways, dogleg and U-detour. Each receives half credit for a valid traversal and the rest for nourishment from the target. Continuous rotation and mirroring vary the approach. |
+| Detours | 4 | Wide two-turn maze, doorways, dogleg and U-detour. Each receives half credit for a valid traversal and the rest for nourishment from the target. Continuous rotation and mirroring vary the approach. |
 | Caregiver | 1 | With neutral drives, hear “get food” or “get toy” and acquire the correct item first. |
 | Grounded speech | 1 | In two unprompted encounters, the first spoken object noun must match the visible food or toy. Voluntary narration is allowed. |
 
-The standalone probes exclude complex conversation, tool chains, abstract planning and higher-tier memory (thirst/drinking has been removed from the game). The Island still applies the ordinary consequences of its simulated biology.
+Room revision 3 uses a 10 m by 6 m enclosed maze. Two solid walls extend 0.25 m beyond the centerline from opposite sides. The creature must pass both openings in order, then reach the food at the center of the final chamber. Crossing a wall or going outside invalidates the route.
+
+The standalone probes exclude complex conversation, tool chains, abstract planning and higher-tier memory. The Island applies the ordinary consequences of its simulated biology.
 
 | Autonomous Island life | Points | Required behavior |
 | --- | ---: | --- |
@@ -71,9 +73,11 @@ The standalone probes exclude complex conversation, tool chains, abstract planni
 | Raise the next adults | 10 | A second-generation animal must reach adulthood and eat again after sleeping between meals. |
 | Living grandchildren | 10 | Also meet the native generation criteria, hatch at least three eggs in total and retain a living third-generation animal that has eaten. The population must still be feeding. |
 
-Every Island starts with four juvenile founders. The standard Island (`nursery-grove-v2`) starts with 476 edible food objects. These include 180 Sunberries and 36 Lantern Pears on walkable ground around the nursery. The fruit can be carried away, eaten or spoiled. It regrows at its original site half an Island day (9,600 ticks) after composting. The same grove is present in ordinary new Island games.
+Every Island starts with four juvenile founders. The standard Island (`nursery-grove-v3`) starts with 476 edible food objects. These include 180 Sunberries and 36 Lantern Pears on walkable ground around the nursery. The fruit can be carried away, eaten or spoiled. It regrows at its original site half an Island day (9,600 ticks) after composting. The same grove is present in ordinary new Island games.
 
-The Island has room for 24 living creatures. Each viable egg reserves a place at conception. Founders normally recover fertility about two minutes after laying, and the recovery rate is heritable. Dew beetles and tide crabs can eat unattended eggs on contact. Carried eggs, eggs within two metres of a living creature and eggs sheltered by a nest or incubator are safe.
+The benchmark uses the default hatch limit of 24 living creatures. Eggs count separately. Adults can keep laying eggs at the limit and ready eggs wait for a vacancy. In ordinary games, **Settings → Gameplay → Island Hatch Limit** accepts 0–64. Zero pauses hatching. Lowering the limit leaves all creatures and eggs in place.
+
+Founders normally recover fertility about two minutes after laying, and the recovery rate is heritable. At 50 or more unhatched eggs, dew beetles and tide crabs can eat unattended eggs on contact. Scavenging stops below 50. Carried eggs, eggs within two metres of a living creature and eggs sheltered by a nest or incubator are safe.
 
 Creatures have to locate and eat the food themselves. No teacher, adult start, chemical clamps, hand-pairing, supply relocation or assisted replenishment is allowed.
 

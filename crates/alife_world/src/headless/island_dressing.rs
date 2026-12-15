@@ -6,7 +6,9 @@ use crate::island_dressing::{island_dressing, IslandCareKind};
 use crate::VoxelTileCoord;
 use serde::{Deserialize, Serialize};
 
-const ISLAND_POPULATION_LIMIT: usize = 24;
+pub const DEFAULT_ISLAND_HATCH_LIMIT: u8 = 24;
+pub const MAX_ISLAND_HATCH_LIMIT: u8 = 64;
+pub(super) const SCAVENGE_AT_EGGS: usize = 50;
 
 /// Grounded physical cue profiles for Island radiant warmth landmarks.
 pub const ISLAND_HEARTH_COLOR: [f32; 3] = [0.98, 0.56, 0.16];
@@ -48,6 +50,8 @@ pub struct IslandDressingState {
     pub wildlife: Vec<Wildlife>,
     #[serde(default)]
     pub eggs: BTreeMap<u64, IslandEgg>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hatch_limit: Option<u8>,
     #[serde(default)]
     pub memorials: BTreeSet<u64>,
 }
@@ -963,10 +967,16 @@ impl HeadlessWorld {
         Ok(())
     }
 
-    // Each viable egg reserves a place before either parent spends energy.
-    pub(super) fn has_room_for_conception(&self, living: usize) -> bool {
-        self.island_dressing_state()
-            .is_none_or(|island| island.eggs.len() < ISLAND_POPULATION_LIMIT.saturating_sub(living))
+    /// Limits new hatches only. A lower limit never displaces a living creature.
+    pub fn set_island_hatch_limit(&mut self, limit: u8) {
+        if let Some(island) = self
+            .island_life
+            .as_mut()
+            .and_then(|life| life.dressing.as_mut())
+        {
+            island.hatch_limit =
+                (limit != DEFAULT_ISLAND_HATCH_LIMIT).then_some(limit.min(MAX_ISLAND_HATCH_LIMIT));
+        }
     }
 
     pub(super) fn egg_is_sheltered(&self, position: Vec3f) -> bool {
@@ -978,8 +988,12 @@ impl HeadlessWorld {
     }
 
     fn hatch_island_eggs(&mut self) -> Result<(), ScaffoldContractError> {
-        let eggs = &self.island_dressing_state().unwrap().eggs;
-        if eggs.is_empty() {
+        let island = self.island_dressing_state().unwrap();
+        let limit = island
+            .hatch_limit
+            .unwrap_or(DEFAULT_ISLAND_HATCH_LIMIT)
+            .min(MAX_ISLAND_HATCH_LIMIT);
+        if island.eggs.is_empty() {
             return Ok(());
         }
         let living = self
@@ -987,7 +1001,8 @@ impl HeadlessWorld {
             .iter()
             .filter(|r| r.lifecycle().is_alive())
             .count();
-        let ready: Vec<_> = eggs
+        let ready: Vec<_> = island
+            .eggs
             .iter()
             .filter_map(|(&id, egg)| {
                 let id = WorldEntityId(id);
@@ -999,7 +1014,7 @@ impl HeadlessWorld {
                         >= egg.hatch_at.raw())
                 .then(|| (id, body.position, egg.clone()))
             })
-            .take(ISLAND_POPULATION_LIMIT.saturating_sub(living))
+            .take(usize::from(limit).saturating_sub(living))
             .collect();
         for (id, position, egg) in ready {
             let child = OrganismId(self.next_organism_id);
@@ -1225,11 +1240,10 @@ mod tests {
         (world, egg)
     }
 
-    #[test]
-    fn eggs_reserve_places_and_excess_ready_eggs_wait() {
-        let (mut world, id) = island_with_one_egg();
-        let egg = world.island_dressing_state().unwrap().eggs[&id.raw()].clone();
-        for _ in 1..ISLAND_POPULATION_LIMIT {
+    fn fill_eggs(world: &mut HeadlessWorld, count: usize) {
+        let eggs = &world.island_dressing_state().unwrap().eggs;
+        let egg = eggs.values().next().unwrap().clone();
+        for _ in eggs.len()..count {
             world
                 .lay_island_egg(
                     Vec3f::new(99., 0., 182.),
@@ -1240,17 +1254,28 @@ mod tests {
                 )
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn ready_eggs_wait_for_living_slots_and_resume_when_limit_changes() {
+        let (mut world, _) = island_with_one_egg();
+        let limit = usize::from(DEFAULT_ISLAND_HATCH_LIMIT);
+        fill_eggs(&mut world, limit);
         let tick = world.tick();
         for egg in world.dressing_mut().eggs.values_mut() {
             egg.hatch_at = tick;
         }
-        // A crowded save can have more eggs than open places.
         world.hatch_island_eggs().unwrap();
+        assert_eq!(world.organism_registry.len(), limit);
+        world.set_island_hatch_limit(0);
+        fill_eggs(&mut world, 2);
         world.hatch_island_eggs().unwrap();
-        assert_eq!(world.organism_registry.len(), ISLAND_POPULATION_LIMIT);
+        assert_eq!(world.organism_registry.len(), limit);
+        assert_eq!(world.island_dressing_state().unwrap().eggs.len(), 2);
+        world.set_island_hatch_limit(DEFAULT_ISLAND_HATCH_LIMIT + 1);
+        world.hatch_island_eggs().unwrap();
+        assert_eq!(world.organism_registry.len(), limit + 1);
         assert_eq!(world.island_dressing_state().unwrap().eggs.len(), 1);
-        assert!(!world.has_room_for_conception(ISLAND_POPULATION_LIMIT - 1));
-        assert!(world.has_room_for_conception(ISLAND_POPULATION_LIMIT - 2));
     }
 
     #[test]
@@ -1265,6 +1290,18 @@ mod tests {
             .unwrap()
             .prey
             .unwrap();
+        fill_eggs(&mut world, SCAVENGE_AT_EGGS - 1);
+        world
+            .editor_move_object(egg, world.entity(beetle).unwrap().position)
+            .unwrap();
+        world.try_advance_tick().unwrap();
+        assert!(world.entity(egg).is_some());
+        assert_ne!(
+            world.autonomous_critter(beetle).unwrap().last_mode,
+            crate::ecology::CritterMode::Scavenge
+        );
+
+        fill_eggs(&mut world, SCAVENGE_AT_EGGS);
         let at = world.entity(beetle).unwrap().position;
         world.editor_move_object(egg, at).unwrap();
         for kind in [IslandCareKind::Nest, IslandCareKind::Incubator] {
@@ -1302,8 +1339,27 @@ mod tests {
             }
         }
         assert!(world.entity(egg).is_none());
+        let next = WorldEntityId(
+            *world
+                .island_dressing_state()
+                .unwrap()
+                .eggs
+                .keys()
+                .next()
+                .unwrap(),
+        );
+        world
+            .editor_move_object(next, world.entity(beetle).unwrap().position)
+            .unwrap();
+        world.try_advance_tick().unwrap();
+        assert!(world.entity(next).is_some());
+        world.set_island_hatch_limit(12);
         let saved = restored(&world);
-        assert!(saved.island_dressing_state().unwrap().eggs.is_empty());
+        assert_eq!(
+            saved.island_dressing_state().unwrap().eggs.len(),
+            SCAVENGE_AT_EGGS - 1
+        );
+        assert_eq!(saved.island_dressing_state().unwrap().hatch_limit, Some(12));
         assert_eq!(saved.organism_registry.len(), 1);
     }
 

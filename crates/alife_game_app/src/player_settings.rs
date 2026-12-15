@@ -1870,6 +1870,7 @@ impl CameraDistancePreset {
 pub struct GameplaySettings {
     pub pause_on_focus_loss: bool,
     pub default_speed: DefaultPlaybackSpeed,
+    pub island_hatch_limit: u8,
     pub auto_save: AutoSaveFrequency,
     pub default_camera_mode: CameraViewMode,
     pub default_camera_distance: CameraDistancePreset,
@@ -1885,6 +1886,7 @@ impl Default for GameplaySettings {
         Self {
             pause_on_focus_loss: true,
             default_speed: DefaultPlaybackSpeed::OneX,
+            island_hatch_limit: alife_world::DEFAULT_ISLAND_HATCH_LIMIT,
             auto_save: AutoSaveFrequency::Every10Min,
             default_camera_mode: CameraViewMode::Isometric,
             default_camera_distance: CameraDistancePreset::Medium,
@@ -2476,6 +2478,10 @@ impl PlayerSettings {
         self.audio.sanitize();
         self.kbm.sanitize();
         self.controller.sanitize();
+        self.gameplay.island_hatch_limit = self
+            .gameplay
+            .island_hatch_limit
+            .min(alife_world::MAX_ISLAND_HATCH_LIMIT);
         self.interface.sanitize();
         self.accessibility.sanitize();
         self.accessibility.mono_audio = self.audio.mono_audio;
@@ -2773,6 +2779,7 @@ mod tests {
             BindingSlotIndex::Primary,
             BindableKey::KeyT,
         );
+        settings.gameplay.island_hatch_limit = 17;
         settings.interface.performance_overlay = PerformanceOverlayMode::Detailed;
         settings.accessibility.colorblind_mode = ColorblindMode::Deuteranopia;
 
@@ -2790,6 +2797,7 @@ mod tests {
         assert_eq!(loaded.display.display_mode, DisplayMode::Windowed);
         assert_eq!(loaded.display.resolution, (1600, 900));
         assert_eq!(loaded.display.gameplay_fps_limit, FpsLimit::Fixed(144));
+        assert_eq!(loaded.gameplay.island_hatch_limit, 17);
         assert_eq!(loaded.audio.music_volume, 42);
         assert!(loaded.audio.mono_audio && loaded.accessibility.mono_audio);
         assert_eq!(
