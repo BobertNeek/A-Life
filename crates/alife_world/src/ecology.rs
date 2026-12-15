@@ -550,6 +550,7 @@ pub enum CritterMode {
     Blocked,
     Held,
     Consumed,
+    Scavenge,
 }
 impl AutonomousCritterState {
     pub fn validate(&self) -> Result<(), ScaffoldContractError> {

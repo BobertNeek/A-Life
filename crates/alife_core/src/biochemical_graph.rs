@@ -1256,11 +1256,11 @@ impl BiochemicalPhenotype {
             row.decay_retention = Self::norn_retention(codon);
         }
         let loss = |codon| 1.0 - Self::norn_retention(codon);
-        // The Norn mating stimulus releases a short-lived inhibitor. It clears
-        // reproductive drive while present, without being consumed itself.
+        // Founders recover over roughly one incubation and juvenile period.
+        // Descendants inherit the inhibitor's decay rate and can evolve it.
         if !self.species.iter().any(|s| s.id == MATING_INHIBITOR) {
             self.species
-                .push(regulatory(MATING_INHIBITOR, 0.0, Self::norn_retention(18)));
+                .push(regulatory(MATING_INHIBITOR, 0.0, Self::norn_retention(48)));
             self.species.sort_by_key(|row| row.id);
             // The world repeats the contact dose each tick. A single Norn
             // pheromone sample spans three updates of the half-speed organ.

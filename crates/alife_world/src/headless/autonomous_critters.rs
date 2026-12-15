@@ -1,5 +1,5 @@
 //! Autonomous edible critters advance only with native world ticks. Their controller
-//! perceives nearby visible agents; it never knows goals, learner decisions or weights.
+//! perceives nearby agents and exposed eggs through ordinary sight.
 use super::*;
 use crate::ecology::{AutonomousCritterState, CritterMode};
 
@@ -115,10 +115,51 @@ impl HeadlessWorld {
         self.first_sight_hit(eye, direction, range, observer.id, Some(target.id))
             .is_none_or(|hit| hit >= range - target.radius * 0.25)
     }
-    pub(super) fn advance_autonomous_critters(&mut self) {
+    fn visible_unattended_egg(&self, scavenger: &WorldObject, range: f32) -> Option<&WorldObject> {
+        let island = self.island_dressing_state()?;
+        if island.eggs.is_empty()
+            || !island.wildlife.iter().any(|animal| {
+                animal.prey == Some(scavenger.id)
+                    && matches!(
+                        animal.kind,
+                        WildlifeKind::DewBeetle | WildlifeKind::TideCrab
+                    )
+            })
+        {
+            return None;
+        }
+        island
+            .eggs
+            .keys()
+            .filter_map(|&id| {
+                let egg = self.entity(WorldEntityId(id))?;
+                let d = distance(egg.position, scavenger.position);
+                if d > range
+                    || egg.consumed
+                    || egg.carried_by.is_some()
+                    || self.player_held_object() == Some(egg.id)
+                    || self.egg_is_sheltered(egg.position)
+                    || !self.critter_can_see(scavenger, egg)
+                {
+                    return None;
+                }
+                let guarded = self.organism_registry.iter().any(|record| {
+                    record.lifecycle().is_alive()
+                        && self
+                            .entity(record.world_entity_id())
+                            .is_some_and(|body| distance(body.position, egg.position) <= 2.0)
+                });
+                (!guarded).then_some((d, egg))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, egg)| egg)
+    }
+
+    pub(super) fn advance_autonomous_critters(&mut self) -> Result<(), ScaffoldContractError> {
         // Decisions see one shared pre-movement snapshot; stable vector order is persisted.
         let mut states = self.ecology.autonomous_critters.clone();
         let mut moves = Vec::new();
+        let mut eaten_eggs = BTreeSet::new();
         for c in &mut states {
             if c.last_tick == self.tick {
                 continue;
@@ -157,6 +198,15 @@ impl HeadlessWorld {
                 if d > 1e-5 {
                     c.heading = (o.position.z - p.z).atan2(o.position.x - p.x);
                 }
+                c.speed_per_tick
+            } else if let Some(egg) = self.visible_unattended_egg(o, c.sight_radius) {
+                c.last_mode = CritterMode::Scavenge;
+                if distance(egg.position, o.position) <= o.radius + egg.radius {
+                    eaten_eggs.insert(egg.id.raw());
+                    moves.push((o.id, o.position, Vec3f::ZERO));
+                    continue;
+                }
+                c.heading = (egg.position.z - o.position.z).atan2(egg.position.x - o.position.x);
                 c.speed_per_tick
             } else {
                 c.last_mode = CritterMode::Wander;
@@ -199,6 +249,10 @@ impl HeadlessWorld {
             }
         }
         self.ecology.autonomous_critters = states;
+        for id in eaten_eggs {
+            self.editor_remove_object(WorldEntityId(id))?;
+        }
+        Ok(())
     }
 }
 #[cfg(test)]

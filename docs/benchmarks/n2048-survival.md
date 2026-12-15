@@ -71,7 +71,9 @@ The standalone probes exclude complex conversation, tool chains, abstract planni
 | Raise the next adults | 10 | A second-generation animal must reach adulthood and eat again after sleeping between meals. |
 | Living grandchildren | 10 | Also meet the native generation criteria, hatch at least three eggs in total and retain a living third-generation animal that has eaten. The population must still be feeding. |
 
-Every Island starts with four juvenile founders. The standard Island (`nursery-grove-v1`) starts with 476 edible food objects. These include 180 Sunberries and 36 Lantern Pears on walkable ground around the nursery. The fruit can be carried away, eaten or spoiled. It regrows at its original site half an Island day (9,600 ticks) after composting. The same grove is present in ordinary new Island games.
+Every Island starts with four juvenile founders. The standard Island (`nursery-grove-v2`) starts with 476 edible food objects. These include 180 Sunberries and 36 Lantern Pears on walkable ground around the nursery. The fruit can be carried away, eaten or spoiled. It regrows at its original site half an Island day (9,600 ticks) after composting. The same grove is present in ordinary new Island games.
+
+The Island has room for 24 living creatures. Each viable egg reserves a place at conception. Founders normally recover fertility about two minutes after laying, and the recovery rate is heritable. Dew beetles and tide crabs can eat unattended eggs on contact. Carried eggs, eggs within two metres of a living creature and eggs sheltered by a nest or incubator are safe.
 
 Creatures have to locate and eat the food themselves. No teacher, adult start, chemical clamps, hand-pairing, supply relocation or assisted replenishment is allowed.
 

@@ -13,7 +13,7 @@ ISLAND = dict(first_meals=8, repeated_meals=8, sleep_cycle=4, sustain=10,
               hatch=10, next_adults=10, grandchildren=10)
 WEIGHTS = {**REFLEX, **TRANSFER, **ISLAND}
 DEV_SEEDS = (21419, 53047)
-ISLAND_REVISION = "nursery-grove-v1"
+ISLAND_REVISION = "nursery-grove-v2"
 INITIAL_EDIBLE_FOODS = 476
 SCREEN_TICKS = 2400
 FULL_TICKS = 18000

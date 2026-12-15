@@ -2840,7 +2840,7 @@ impl HeadlessWorld {
             .peer_pushes
             .retain(|_, push| push.tick == current_tick);
         let mut conception_pair = None;
-        if alive_count < living_capacity {
+        if alive_count < living_capacity && candidate.has_room_for_conception(alive_count) {
             for pair in eligible_pairs {
                 let directions = [
                     (pair.maternal_id, pair.paternal_id),
@@ -3062,7 +3062,7 @@ impl HeadlessWorld {
         }
 
         let ecology_started = ecology_ns.as_ref().map(|_| std::time::Instant::now());
-        candidate.advance_autonomous_critters();
+        candidate.advance_autonomous_critters()?;
         candidate.advance_toy_rolls();
         candidate.advance_pressure_gates();
         if candidate.island_climate.is_some() {

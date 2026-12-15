@@ -6,6 +6,8 @@ use crate::island_dressing::{island_dressing, IslandCareKind};
 use crate::VoxelTileCoord;
 use serde::{Deserialize, Serialize};
 
+const ISLAND_POPULATION_LIMIT: usize = 24;
+
 /// Grounded physical cue profiles for Island radiant warmth landmarks.
 pub const ISLAND_HEARTH_COLOR: [f32; 3] = [0.98, 0.56, 0.16];
 pub const ISLAND_HEARTH_MATERIAL: [f32; 3] = [0.75, 0.35, 0.18];
@@ -961,27 +963,43 @@ impl HeadlessWorld {
         Ok(())
     }
 
+    // Each viable egg reserves a place before either parent spends energy.
+    pub(super) fn has_room_for_conception(&self, living: usize) -> bool {
+        self.island_dressing_state()
+            .is_none_or(|island| island.eggs.len() < ISLAND_POPULATION_LIMIT.saturating_sub(living))
+    }
+
+    pub(super) fn egg_is_sheltered(&self, position: Vec3f) -> bool {
+        self.island_care_at(position, IslandCareKind::Incubator, 1.2)
+            .is_some()
+            || self
+                .island_care_at(position, IslandCareKind::Nest, 0.8)
+                .is_some()
+    }
+
     fn hatch_island_eggs(&mut self) -> Result<(), ScaffoldContractError> {
-        let ready: Vec<_> = self
-            .island_dressing_state()
-            .unwrap()
-            .eggs
+        let eggs = &self.island_dressing_state().unwrap().eggs;
+        if eggs.is_empty() {
+            return Ok(());
+        }
+        let living = self
+            .organism_registry
+            .iter()
+            .filter(|r| r.lifecycle().is_alive())
+            .count();
+        let ready: Vec<_> = eggs
             .iter()
             .filter_map(|(&id, egg)| {
                 let id = WorldEntityId(id);
                 let body = self.entity(id)?;
-                let cozy = self
-                    .island_care_at(body.position, IslandCareKind::Incubator, 1.2)
-                    .is_some()
-                    || self
-                        .island_care_at(body.position, IslandCareKind::Nest, 0.8)
-                        .is_some();
+                let cozy = self.egg_is_sheltered(body.position);
                 (self.player_held_object() != Some(id)
                     && body.carried_by.is_none()
                     && self.tick.raw().saturating_add(if cozy { 200 } else { 0 })
                         >= egg.hatch_at.raw())
                 .then(|| (id, body.position, egg.clone()))
             })
+            .take(ISLAND_POPULATION_LIMIT.saturating_sub(living))
             .collect();
         for (id, position, egg) in ready {
             let child = OrganismId(self.next_organism_id);
@@ -1166,8 +1184,7 @@ mod tests {
         assert_eq!(world.island_dressing_state().unwrap().eggs.len(), 1);
     }
 
-    #[test]
-    fn island_egg_can_be_reopened_in_hand_and_hatches_on_its_new_support() {
+    fn island_with_one_egg() -> (HeadlessWorld, WorldEntityId) {
         let foundation = alife_core::FoundationWeightAsset::builtin_nano512_v1(
             alife_core::SensorProfile::GroundedObjectSlotsV1,
         )
@@ -1205,6 +1222,95 @@ mod tests {
                 .next()
                 .unwrap(),
         );
+        (world, egg)
+    }
+
+    #[test]
+    fn eggs_reserve_places_and_excess_ready_eggs_wait() {
+        let (mut world, id) = island_with_one_egg();
+        let egg = world.island_dressing_state().unwrap().eggs[&id.raw()].clone();
+        for _ in 1..ISLAND_POPULATION_LIMIT {
+            world
+                .lay_island_egg(
+                    Vec3f::new(99., 0., 182.),
+                    egg.habitat,
+                    egg.genome.clone(),
+                    egg.appearance,
+                    egg.provision,
+                )
+                .unwrap();
+        }
+        let tick = world.tick();
+        for egg in world.dressing_mut().eggs.values_mut() {
+            egg.hatch_at = tick;
+        }
+        // A crowded save can have more eggs than open places.
+        world.hatch_island_eggs().unwrap();
+        world.hatch_island_eggs().unwrap();
+        assert_eq!(world.organism_registry.len(), ISLAND_POPULATION_LIMIT);
+        assert_eq!(world.island_dressing_state().unwrap().eggs.len(), 1);
+        assert!(!world.has_room_for_conception(ISLAND_POPULATION_LIMIT - 1));
+        assert!(world.has_room_for_conception(ISLAND_POPULATION_LIMIT - 2));
+    }
+
+    #[test]
+    fn scavengers_only_eat_exposed_eggs_on_contact() {
+        let (mut world, egg) = island_with_one_egg();
+        let beetle = world
+            .island_dressing_state()
+            .unwrap()
+            .wildlife
+            .iter()
+            .find(|animal| animal.kind == WildlifeKind::DewBeetle)
+            .unwrap()
+            .prey
+            .unwrap();
+        let at = world.entity(beetle).unwrap().position;
+        world.editor_move_object(egg, at).unwrap();
+        for kind in [IslandCareKind::Nest, IslandCareKind::Incubator] {
+            let shelter = WorldEntityId(
+                *world
+                    .island_dressing_state()
+                    .unwrap()
+                    .care
+                    .iter()
+                    .find(|(_, care)| care.kind == kind)
+                    .unwrap()
+                    .0,
+            );
+            let previous = world.entity(shelter).unwrap().position;
+            world.editor_move_object(shelter, at).unwrap();
+            world.try_advance_tick().unwrap();
+            assert!(world.entity(egg).is_some());
+            world.editor_move_object(shelter, previous).unwrap();
+        }
+        world.begin_player_hold(egg).unwrap();
+        world.try_advance_tick().unwrap();
+        world.release_player_hold().unwrap();
+        let beyond_reach = add(at, Vec3f::new(1., 0., 0.));
+        world.editor_move_object(egg, beyond_reach).unwrap();
+        world.try_advance_tick().unwrap();
+        assert!(world.entity(egg).is_some());
+        assert_eq!(
+            world.autonomous_critter(beetle).unwrap().last_mode,
+            crate::ecology::CritterMode::Scavenge
+        );
+        for _ in 0..40 {
+            world.try_advance_tick().unwrap();
+            if world.entity(egg).is_none() {
+                break;
+            }
+        }
+        assert!(world.entity(egg).is_none());
+        let saved = restored(&world);
+        assert!(saved.island_dressing_state().unwrap().eggs.is_empty());
+        assert_eq!(saved.organism_registry.len(), 1);
+    }
+
+    #[test]
+    fn island_egg_can_be_reopened_in_hand_and_hatches_on_its_new_support() {
+        let (mut world, egg) = island_with_one_egg();
+        let appearance = world.island_dressing_state().unwrap().eggs[&egg.raw()].appearance;
         world.begin_player_hold(egg).unwrap();
         let mut world = restored(&world);
         world.move_player_hold(Vec3f::new(104., 0., 184.)).unwrap();

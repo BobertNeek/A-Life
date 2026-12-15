@@ -742,9 +742,9 @@ fn successful_mating_relief_outlasts_contact_and_wears_off() {
     assert!(!adult.reproduction.ready);
     assert!(adult.homeostasis.drives.fatigue > before.homeostasis.drives.fatigue);
     assert!(adult.homeostasis.drives.loneliness < before.homeostasis.drives.loneliness);
-    for t in 121..=360 {
+    for t in 121..=2720 {
         adult = adult.advance(Tick(age + t), contact, p).unwrap();
-        if t == 145 {
+        if t == 145 || t == 1320 {
             assert!(adult.homeostasis.drives.reproductive_drive < 0.1);
         }
     }

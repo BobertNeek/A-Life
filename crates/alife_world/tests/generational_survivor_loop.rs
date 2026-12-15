@@ -557,9 +557,11 @@ fn step_generational_tick(
             .iter()
             .filter(|id| !dressing.eggs.contains_key(*id))
             .count() as u64;
-        if world.organism_registry().len() > organisms_before {
-            stats.eggs_hatched += hatched_now;
-        }
+        let births = world
+            .organism_registry()
+            .len()
+            .saturating_sub(organisms_before);
+        stats.eggs_hatched += hatched_now.min(births as u64);
     }
 }
 
