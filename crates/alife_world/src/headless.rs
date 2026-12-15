@@ -2971,10 +2971,14 @@ impl HeadlessWorld {
                 .get(paternal_id)
                 .ok_or(ScaffoldContractError::InvalidId)?
                 .genome();
-            let conception = alife_core::CreatureGenome::reproduce(
+            let allow_mutation = !candidate
+                .island_dressing_state()
+                .is_some_and(|island| island.offspring_mutations_disabled);
+            let conception = alife_core::CreatureGenome::reproduce_with_mutation(
                 maternal_genome,
                 paternal_genome,
                 conception_seed,
+                allow_mutation,
             )
             .and_then(|genome| {
                 let phenotype = genome.express()?;
@@ -2994,8 +2998,13 @@ impl HeadlessWorld {
                 // be shared by clones, and either parent may die before hatch.
                 let parent = |id| candidate.organism_registry.get(id)?.birth_appearance;
                 let appearance = parent(maternal_id).zip(parent(paternal_id)).map(|(a, b)| {
-                    crate::CreatureAppearanceGenome::offspring_from_parents(a, b, conception_seed)
-                        .with_body_phenotype(&child_phenotype.body)
+                    crate::CreatureAppearanceGenome::offspring_with_mutation(
+                        a,
+                        b,
+                        conception_seed,
+                        allow_mutation,
+                    )
+                    .with_body_phenotype(&child_phenotype.body)
                 });
                 let mut provision = 0.0;
                 for parent_id in [maternal_id, paternal_id] {

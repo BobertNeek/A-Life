@@ -13,7 +13,7 @@ ISLAND = dict(first_meals=8, repeated_meals=8, sleep_cycle=4, sustain=10,
               hatch=10, next_adults=10, grandchildren=10)
 WEIGHTS = {**REFLEX, **TRANSFER, **ISLAND}
 DEV_SEEDS = (21419, 53047)
-ISLAND_REVISION = "nursery-grove-v3"
+ISLAND_REVISION = "nursery-grove-v4"
 INITIAL_EDIBLE_FOODS = 476
 SCREEN_TICKS = 2400
 FULL_TICKS = 18000
@@ -195,7 +195,8 @@ def grade_island(report, digest, seed, ticks):
     """Reject incompatible evidence. Extinction is a measured failure, not a missing run."""
     expected = dict(schema="alife.generational_survivor_graduation.v1", checkpoint_sha256=digest,
                     seed=seed, habitat="island", founders_requested=4, adult_founders=False,
-                    natural_supplies=True, ticks_requested=ticks, execution_backend="gpu_authoritative")
+                    natural_supplies=True, mutations_disabled=True, ticks_requested=ticks,
+                    execution_backend="gpu_authoritative")
     if any(report.get(k) != v for k, v in expected.items()) or report["runtime_errors"]:
         raise ValueError("Invalid Island run, backend, provenance or runtime errors")
     ecology = report["ecology"]
@@ -214,6 +215,11 @@ def grade_island(report, digest, seed, ticks):
     children = [p for p in lives if p["generation"] == 2]
     grand = [p for p in lives if p["generation"] == 3]
     g = report["generations"]
+    offspring = {p["generation"] for p in lives if p["generation"] > 1}
+    generations = [r for r in g["by_generation"] if r["generation"] > 1]
+    if ({r["generation"] for r in generations} != offspring
+            or any(r.get("total_mutations") != 0 for r in generations)):
+        raise ValueError("Expected zero new mutations in each offspring generation")
     body = report["survival_and_physiology"]
     if (len(founders) != 4 or len(children) != g["gen2_born"] or len(grand) != g["gen3_born"]
             or sum(p["alive"] for p in lives) != g["alive_at_end"]
@@ -281,6 +287,7 @@ def score(trials, qualify):
                               measured=sum(skills[k] for k in measured), possible=sum(skills.values()))
     return dict(benchmark="n2048-survival-v1", qualification=qualify, deployment_ready=ready,
                 island_revision=ISLAND_REVISION if sections["island"]["measured"] else None,
+                mutations_disabled=True if sections["island"]["measured"] else None,
                 score=100 if ready else min(99.99, round(float(total), 4)),
                 measured_points=sum(WEIGHTS[k] for k, v in points.items() if v is not None),
                 trials=expected, room_deaths=deaths, sections=sections, blockers=blocked,

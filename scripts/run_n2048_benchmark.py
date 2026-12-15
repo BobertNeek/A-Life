@@ -51,7 +51,7 @@ def measure_island(binary, checkpoint, seed, ticks, stall_control=None):
     print(f"Island, four juvenile founders, {ticks} ticks", flush=True)
     command = [binary, "--checkpoint", checkpoint, "--seed", str(seed),
                "--ticks", str(ticks), "--founders", "4", "--habitat", "island",
-               "--natural-supplies"]
+               "--natural-supplies", "--no-mutations"]
     if stall_control is not None:
         command.extend(["--stall-control", stall_control])
     run = subprocess.run(command, stdout=subprocess.PIPE, check=True)
@@ -91,6 +91,12 @@ def main():
         # Never put private layouts, seeds or action traces into a coaching report.
         with tempfile.TemporaryDirectory(dir=output) as work:
             sides, hardware = measure_rooms(bench, checkpoint, digest, seed, Path(work))
+            if public:
+                save(output / f"rooms-{seed}.json", {
+                    "hardware": hardware, "checkpoint_sha256": digest, "room_revision": ROOM_REVISION,
+                    "orientations": {side: {"rates": {k: float(x) for k, x in rates.items()},
+                                            "observations": info}
+                                     for side, (rates, info) in sides.items()}})
             cohort = None
             if not args.rooms_only:
                 control = output / f"checkpoint-{index + 1}" if args.ask_on_stall else None
@@ -99,12 +105,6 @@ def main():
                     save(output / f"island-{seed}.json", report)
                 cohort = grade_island(report, digest, seed, ticks)
             trials.append((seed, sides, cohort))
-            if public:
-                save(output / f"rooms-{seed}.json", {
-                    "hardware": hardware, "checkpoint_sha256": digest, "room_revision": ROOM_REVISION,
-                    "orientations": {side: {"rates": {k: float(x) for k, x in rates.items()},
-                                            "observations": info}
-                                     for side, (rates, info) in sides.items()}})
         if sha256(checkpoint) != digest:
             raise ValueError("Checkpoint changed during evaluation")
     result = score(trials, args.qualify)

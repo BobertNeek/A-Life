@@ -234,7 +234,7 @@ struct ShapeLayout {
     regions: Vec<[f32; 4]>, // inclusive x_min, x_max, z_min, z_max
     gates: Vec<ShapeGate>,
     goal: [f32; 2],
-    #[expect(dead_code, reason = "witness for geometry tests")]
+    #[cfg_attr(not(test), expect(dead_code, reason = "witness for geometry tests"))]
     route: Vec<[f32; 2]>,
 }
 fn wall_line(walls: &mut Vec<[f32; 2]>, p: [f32; 2], q: [f32; 2]) {

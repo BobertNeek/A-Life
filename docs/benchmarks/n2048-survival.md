@@ -73,7 +73,9 @@ The standalone probes exclude complex conversation, tool chains, abstract planni
 | Raise the next adults | 10 | A second-generation animal must reach adulthood and eat again after sleeping between meals. |
 | Living grandchildren | 10 | Also meet the native generation criteria, hatch at least three eggs in total and retain a living third-generation animal that has eaten. The population must still be feeding. |
 
-Every Island starts with four juvenile founders. The standard Island (`nursery-grove-v3`) starts with 476 edible food objects. These include 180 Sunberries and 36 Lantern Pears on walkable ground around the nursery. The fruit can be carried away, eaten or spoiled. It regrows at its original site half an Island day (9,600 ticks) after composting. The same grove is present in ordinary new Island games.
+Every Island starts with four juvenile founders. The standard Island (`nursery-grove-v4`) starts with 476 edible food objects. These include 180 Sunberries and 36 Lantern Pears on walkable ground around the nursery. The fruit can be carried away, eaten or spoiled. It regrows at its original site half an Island day (9,600 ticks) after composting. The same grove is present in ordinary new Island games.
+
+All benchmark modes use `--no-mutations` on the Island. Offspring still inherit from both parents through recombination. The evaluator suppresses new genome and appearance mutations while preserving lifetime learning. The scorer requires the switch and zero recorded mutations in every offspring generation. Ordinary gameplay retains mutation. Compare checkpoints using the same Island revision and binaries. Qualification measures survival under these conditions only.
 
 The benchmark uses the default hatch limit of 24 living creatures. Eggs count separately. Adults can keep laying eggs at the limit and ready eggs wait for a vacancy. In ordinary games, **Settings → Gameplay → Island Hatch Limit** accepts 0–64. Zero pauses hatching. Lowering the limit leaves all creatures and eggs in place.
 

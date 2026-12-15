@@ -52,6 +52,8 @@ pub struct IslandDressingState {
     pub eggs: BTreeMap<u64, IslandEgg>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hatch_limit: Option<u8>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub offspring_mutations_disabled: bool,
     #[serde(default)]
     pub memorials: BTreeSet<u64>,
 }
@@ -964,6 +966,17 @@ impl HeadlessWorld {
                 hatch_at,
             },
         );
+        Ok(())
+    }
+
+    /// Keep sexual recombination and suppress new mutations for this Island only.
+    pub fn disable_island_offspring_mutations(&mut self) -> Result<(), ScaffoldContractError> {
+        let island = self
+            .island_life
+            .as_mut()
+            .and_then(|life| life.dressing.as_mut())
+            .ok_or(ScaffoldContractError::InvalidId)?;
+        island.offspring_mutations_disabled = true;
         Ok(())
     }
 

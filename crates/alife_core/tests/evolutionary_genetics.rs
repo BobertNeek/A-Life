@@ -19,6 +19,25 @@ fn early_mammal(seed: u64) -> CreatureGenome {
 }
 
 #[test]
+fn mutation_free_conception_still_recombines_both_parents() {
+    let mother = early_mammal(0xE10_0101);
+    let father = early_mammal(0xE10_0102);
+    let seed = 0xC0FF_EE01;
+    let child = CreatureGenome::reproduce_with_mutation(&mother, &father, seed, false).unwrap();
+    child.express().unwrap();
+    assert!(child.provenance.mutations.is_empty());
+    assert_eq!(child.parent_genome_ids, vec![mother.id, father.id]);
+    assert_eq!(child.provenance.recombination.len(), 6);
+    assert!(child
+        .provenance
+        .recombination
+        .iter()
+        .all(|r| { r.maternal_segments > 0 && r.paternal_segments > 0 }));
+    let ordinary = CreatureGenome::reproduce(&mother, &father, seed).unwrap();
+    assert!(!ordinary.provenance.mutations.is_empty());
+}
+
+#[test]
 fn seeded_reproduction_is_byte_deterministic_bounded_and_records_both_parents() {
     let maternal = early_mammal(0xE10_0101);
     let paternal = early_mammal(0xE10_0102);

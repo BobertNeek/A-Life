@@ -15,8 +15,10 @@ def population(seed, ticks=FULL_TICKS):
     return dict(schema="alife.generational_survivor_graduation.v1", checkpoint_sha256="brain",
                 execution_backend="gpu_authoritative", habitat="island", seed=seed, founders_requested=4,
                 adult_founders=False, natural_supplies=True, ticks_requested=ticks, ticks_executed=ticks,
+                mutations_disabled=True,
                 extinct_at_tick=None, individuals=lives, runtime_errors=[], graduation_passed=True,
-                generations=dict(gen2_born=2, gen3_born=1, alive_at_end=7),
+                generations=dict(gen2_born=2, gen3_born=1, alive_at_end=7,
+                                 by_generation=[dict(generation=g, total_mutations=0) for g in (2, 3)]),
                 survival_and_physiology=dict(meals_eaten=14, eggs_laid=3, eggs_hatched=3),
                 ecology=dict(ecology_collapsed=False, initial_edible_foods=476,
                              island_supplies=dict(food_replenishments=0, toy_replenishments=0)))
@@ -76,6 +78,7 @@ class BenchmarkTests(unittest.TestCase):
         self.assertFalse(screen["deployment_ready"])
         public = score([run(seed) for seed in DEV_SEEDS], False)
         self.assertEqual(public["island_revision"], ISLAND_REVISION)
+        self.assertTrue(public["mutations_disabled"])
         self.assertEqual(public["measured_points"], 100)
         self.assertLess(public["score"], 100)
         self.assertFalse(public["deployment_ready"])
@@ -96,9 +99,14 @@ class BenchmarkTests(unittest.TestCase):
     def test_incompatible_runs_are_not_scores(self):
         for key, value in dict(checkpoint_sha256="other", adult_founders=True,
                                execution_backend="cpu_opt_in", ticks_executed=400,
-                               natural_supplies=False, runtime_errors=["GPU error"], seed=1).items():
+                               natural_supplies=False, mutations_disabled=False,
+                               runtime_errors=["GPU error"], seed=1).items():
             with self.subTest(key=key), self.assertRaises(ValueError):
                 grade_island({**population(7), key: value}, "brain", 7, FULL_TICKS)
+        report = population(7)
+        report["generations"]["by_generation"][1]["total_mutations"] = 1
+        with self.assertRaisesRegex(ValueError, "mutations"):
+            grade_island(report, "brain", 7, FULL_TICKS)
         report = population(7)
         report["ecology"]["initial_edible_foods"] -= 1
         with self.assertRaisesRegex(ValueError, ISLAND_REVISION):

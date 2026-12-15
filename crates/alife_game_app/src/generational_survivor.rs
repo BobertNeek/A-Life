@@ -107,6 +107,7 @@ pub struct GenerationalSurvivorConfig {
     pub stall_control: Option<PathBuf>,
     pub adult_founders: bool,
     pub natural_supplies: bool,
+    pub mutations_disabled: bool,
     pub founders: u16,
     pub ticks: u64,
     pub seed: u64,
@@ -122,6 +123,7 @@ impl GenerationalSurvivorConfig {
             stall_control: None,
             adult_founders: false,
             natural_supplies: false,
+            mutations_disabled: false,
             founders: 4,
             ticks: 6_000,
             seed: 2_026_120_901,
@@ -304,6 +306,8 @@ pub struct GenerationalSurvivorReport {
     pub adult_founders: bool,
     #[serde(default)]
     pub natural_supplies: bool,
+    #[serde(default)]
+    pub mutations_disabled: bool,
     #[serde(default)]
     pub individuals: BTreeMap<u64, IndividualSurvival>,
     pub ticks_requested: u64,
@@ -1130,6 +1134,7 @@ impl CohortTracker {
             founders_requested: config.founders,
             adult_founders: config.adult_founders,
             natural_supplies: config.natural_supplies,
+            mutations_disabled: config.mutations_disabled,
             individuals,
             ticks_requested: config.ticks,
             ticks_executed,
@@ -1310,6 +1315,11 @@ fn build_cohort_world(
         create_canonical_new_game_with_n2048_checkpoint(&world_config, &loaded.compiler_inputs)?;
     if config.habitat == GenerationalHabitat::Island {
         game.world.enable_island_v2_for_new_game()?;
+        if config.mutations_disabled {
+            game.world.disable_island_offspring_mutations()?;
+        }
+    } else if config.mutations_disabled {
+        return Err("--no-mutations requires the Island habitat".into());
     }
     if config.adult_founders {
         game.world.start_with_adult_founders()?;

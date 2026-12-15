@@ -1188,6 +1188,17 @@ impl CreatureGenome {
         paternal: &Self,
         conception_seed: u64,
     ) -> Result<Self, ScaffoldContractError> {
+        Self::reproduce_with_mutation(maternal, paternal, conception_seed, true)
+    }
+
+    /// The mutation switch applies to this conception only. Both parents still
+    /// contribute gametes, including their heritable mutation-rate alleles.
+    pub fn reproduce_with_mutation(
+        maternal: &Self,
+        paternal: &Self,
+        conception_seed: u64,
+        allow_mutation: bool,
+    ) -> Result<Self, ScaffoldContractError> {
         maternal.validate_contract()?;
         paternal.validate_contract()?;
         if conception_seed == 0
@@ -1215,7 +1226,11 @@ impl CreatureGenome {
             return Err(ScaffoldContractError::IncompatibleGeneticClass);
         }
 
-        let settings = ReproductionSettings::from_parents(maternal, paternal)?;
+        let mut settings = ReproductionSettings::from_parents(maternal, paternal)?;
+        if !allow_mutation {
+            settings.mutation_rate = 0.0;
+            settings.discrete_mutation_rate = 0.0;
+        }
         let mixed_seed = conception_seed
             ^ maternal.id.0.rotate_left(17)
             ^ paternal.id.0.rotate_right(11)

@@ -309,7 +309,16 @@ impl CreatureAppearanceGenome {
     }
 
     pub fn offspring_from_parents(parent_a: Self, parent_b: Self, mutation_seed: u64) -> Self {
-        let blend = |a, b, salt| blend_gene(a, b, mutation_seed, salt);
+        Self::offspring_with_mutation(parent_a, parent_b, mutation_seed, true)
+    }
+
+    pub(crate) fn offspring_with_mutation(
+        parent_a: Self,
+        parent_b: Self,
+        mutation_seed: u64,
+        allow_mutation: bool,
+    ) -> Self {
+        let blend = |a, b, salt| blend_gene(a, b, mutation_seed, salt, allow_mutation);
         Self {
             schema_version: CREATURE_APPEARANCE_SCHEMA_VERSION,
             species_archetype: if gene(mutation_seed, 0x0F1) & 1 == 0 {
@@ -442,11 +451,14 @@ fn choose_family(
 /// Independent, bounded dominance per quantitative trait. Both parents
 /// contribute 30-70%. Quantization can choose either adjacent bucket. A
 /// rare one-step mutation cannot turn a light coat into a dark one.
-fn blend_gene(a: u8, b: u8, seed: u64, salt: u64) -> u8 {
+fn blend_gene(a: u8, b: u8, seed: u64, salt: u64, allow_mutation: bool) -> u8 {
     let bits = mix_seed(seed, salt, u64::from(a), u64::from(b));
     let weight = 3 + (bits % 5) as u16;
     let rounding = ((bits >> 8) % 10) as u16;
     let mean = (u16::from(a) * weight + u16::from(b) * (10 - weight) + rounding) / 10;
+    if !allow_mutation {
+        return mean as u8;
+    }
     let mutation = match (bits >> 16) & 0xf {
         0 => -1,
         1 => 1,
@@ -472,6 +484,15 @@ fn mix_seed(a: u64, b: u64, c: u64, d: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disabling_new_variation_preserves_the_parental_blend() {
+        for seed in 1..=64 {
+            assert_eq!(blend_gene(7, 7, seed, 1, false), 7);
+            assert!((4..=11).contains(&blend_gene(0, 15, seed, 1, false)));
+        }
+        assert!((1..=64).any(|seed| blend_gene(7, 7, seed, 1, true) != 7));
+    }
 
     #[test]
     fn quantitative_traits_blend_both_parents_and_vary_among_siblings() {
