@@ -1750,19 +1750,40 @@ impl HeadlessMotorBatch<'_> {
 const HEADLESS_MATING_RADIUS: f32 = 1.0;
 
 #[derive(Debug, Clone, Copy)]
-struct EligibleMatingPair {
+struct MateEncounter {
     maternal_id: OrganismId,
     paternal_id: OrganismId,
     maternal_position: Vec3f,
     paternal_position: Vec3f,
     habitat_id: HabitatId,
+    in_contact: bool,
+    scent: f32,
+}
+
+impl MateEncounter {
+    fn stimulate(
+        &self,
+        event: &mut BodyEventDelta,
+        own: &WorldOrganismRecord,
+        other: &WorldOrganismRecord,
+    ) {
+        let response = own.phenotype().reproduction.mate_response(
+            own.phenotype(),
+            other.phenotype(),
+            other.biochemistry().body.health,
+        );
+        if self.in_contact {
+            event.mating_opportunity = event.mating_opportunity.max(response);
+        }
+        event.mate_scent = event.mate_scent.max(self.scent * response);
+    }
 }
 
 #[derive(Debug)]
 struct MatingOpportunityReport {
     alive_organism_ids: Vec<OrganismId>,
-    eligible_pairs: Vec<EligibleMatingPair>,
-    mating_organism_ids: BTreeSet<u64>,
+    eligible_pairs: Vec<MateEncounter>,
+    mate_events: BTreeMap<u64, BodyEventDelta>,
 }
 
 impl HeadlessWorld {
@@ -2554,30 +2575,8 @@ impl HeadlessWorld {
         let MatingOpportunityReport {
             alive_organism_ids,
             eligible_pairs,
-            mating_organism_ids,
+            mate_events,
         } = candidate.collect_mating_opportunities(next_tick)?;
-        // Both responses use the same pre-update biology snapshot. Traverse pairs
-        // once, rather than rescanning every pair for every living organism.
-        let mut mate_responses = BTreeMap::<u64, f32>::new();
-        for pair in &eligible_pairs {
-            let first = candidate
-                .organism_registry
-                .get(pair.maternal_id)
-                .ok_or(ScaffoldContractError::InvalidId)?;
-            let second = candidate
-                .organism_registry
-                .get(pair.paternal_id)
-                .ok_or(ScaffoldContractError::InvalidId)?;
-            for (own, other) in [(first, second), (second, first)] {
-                let response = own.phenotype().reproduction.mate_response(
-                    own.phenotype(),
-                    other.phenotype(),
-                    other.biochemistry().body.health,
-                );
-                let stored = mate_responses.entry(own.organism_id().raw()).or_default();
-                *stored = stored.max(response);
-            }
-        }
 
         #[cfg(test)]
         let mut advanced_organism = false;
@@ -2590,17 +2589,10 @@ impl HeadlessWorld {
                 .tick;
             match biology_tick {
                 tick if tick == current_tick => {
-                    let ambient_event = if mating_organism_ids.contains(&organism_id.raw()) {
-                        BodyEventDelta {
-                            mating_opportunity: mate_responses
-                                .get(&organism_id.raw())
-                                .copied()
-                                .unwrap_or(0.0),
-                            ..BodyEventDelta::zero()
-                        }
-                    } else {
-                        BodyEventDelta::zero()
-                    };
+                    let ambient_event = mate_events
+                        .get(&organism_id.raw())
+                        .copied()
+                        .unwrap_or_else(BodyEventDelta::zero);
                     let entity = candidate
                         .organism_registry
                         .get(organism_id)
@@ -2983,11 +2975,11 @@ impl HeadlessWorld {
         let alive_organism_ids = self.alive_organism_ids();
 
         let mut eligible_pairs = Vec::new();
-        let mut mating_organism_ids = BTreeSet::new();
+        let mut mate_events = BTreeMap::new();
         for (maternal_index, maternal_id) in alive_organism_ids.iter().enumerate() {
             let candidates = std::cell::OnceCell::new();
             for paternal_id in alive_organism_ids.iter().skip(maternal_index + 1) {
-                let Some(pair) = self.eligible_mating_pair_with_reach(
+                let Some(pair) = self.mate_encounter_with_reach(
                     *maternal_id,
                     *paternal_id,
                     next_tick,
@@ -2996,16 +2988,30 @@ impl HeadlessWorld {
                 else {
                     continue;
                 };
-                mating_organism_ids.insert(pair.maternal_id.raw());
-                mating_organism_ids.insert(pair.paternal_id.raw());
-                eligible_pairs.push(pair);
+                let first = self
+                    .organism_registry
+                    .get(pair.maternal_id)
+                    .ok_or(ScaffoldContractError::InvalidId)?;
+                let second = self
+                    .organism_registry
+                    .get(pair.paternal_id)
+                    .ok_or(ScaffoldContractError::InvalidId)?;
+                for (own, other) in [(first, second), (second, first)] {
+                    let event = mate_events
+                        .entry(own.organism_id().raw())
+                        .or_insert_with(BodyEventDelta::zero);
+                    pair.stimulate(event, own, other);
+                }
+                if pair.in_contact {
+                    eligible_pairs.push(pair);
+                }
             }
         }
 
         Ok(MatingOpportunityReport {
             alive_organism_ids,
             eligible_pairs,
-            mating_organism_ids,
+            mate_events,
         })
     }
 
@@ -3041,19 +3047,21 @@ impl HeadlessWorld {
         maternal_id: OrganismId,
         paternal_id: OrganismId,
         next_tick: Tick,
-    ) -> Result<Option<EligibleMatingPair>, ScaffoldContractError> {
-        self.eligible_mating_pair_with_reach(maternal_id, paternal_id, next_tick, |start, end| {
-            self.solid_segment_clear(start, end)
-        })
+    ) -> Result<Option<MateEncounter>, ScaffoldContractError> {
+        Ok(self
+            .mate_encounter_with_reach(maternal_id, paternal_id, next_tick, |start, end| {
+                self.solid_segment_clear(start, end)
+            })?
+            .filter(|pair| pair.in_contact))
     }
 
-    fn eligible_mating_pair_with_reach(
+    fn mate_encounter_with_reach(
         &self,
         maternal_id: OrganismId,
         paternal_id: OrganismId,
         next_tick: Tick,
         mut reachable: impl FnMut(Vec3f, Vec3f) -> bool,
-    ) -> Result<Option<EligibleMatingPair>, ScaffoldContractError> {
+    ) -> Result<Option<MateEncounter>, ScaffoldContractError> {
         if maternal_id == paternal_id {
             return Ok(None);
         }
@@ -3078,7 +3086,16 @@ impl HeadlessWorld {
             .objects
             .get(&paternal.world_entity_id().raw())
             .ok_or(ScaffoldContractError::InvalidId)?;
-        if distance(maternal_object.position, paternal_object.position) > HEADLESS_MATING_RADIUS {
+        let separation = distance(maternal_object.position, paternal_object.position);
+        if separation > HEADLESS_VISION_RADIUS {
+            return Ok(None);
+        }
+        let in_contact = separation <= HEADLESS_MATING_RADIUS;
+        let opposite = maternal
+            .birth_appearance()
+            .zip(paternal.birth_appearance())
+            .is_some_and(|(a, b)| a.sex() != b.sex());
+        if !in_contact && !opposite {
             return Ok(None);
         }
         let maternal_expressed_brain_class = maternal.genome().expressed_brain_class()?;
@@ -3121,18 +3138,24 @@ impl HeadlessWorld {
             return Ok(None);
         }
 
-        // Mating keeps its own proximity radius, but cannot cross the solids
-        // that block ordinary contact. This is not a gaze or walking-path test.
+        // Nearby adults can detect each other without looking, but the cue
+        // and physical contact both stop at solid barriers.
         if !reachable(maternal_object.position, paternal_object.position) {
             return Ok(None);
         }
 
-        Ok(Some(EligibleMatingPair {
+        Ok(Some(MateEncounter {
             maternal_id,
             paternal_id,
             maternal_position: maternal_object.position,
             paternal_position: paternal_object.position,
             habitat_id,
+            in_contact,
+            scent: if opposite {
+                1.0 - separation / HEADLESS_VISION_RADIUS
+            } else {
+                0.0
+            },
         }))
     }
 
@@ -3142,15 +3165,17 @@ impl HeadlessWorld {
         organism_id: OrganismId,
         next_tick: Tick,
     ) -> Result<f32, ScaffoldContractError> {
-        self.mating_response_cached(organism_id, next_tick, None)
+        Ok(self
+            .mate_event_cached(organism_id, next_tick, None)?
+            .mating_opportunity)
     }
 
-    fn mating_response_cached(
+    fn mate_event_cached(
         &self,
         organism_id: OrganismId,
         next_tick: Tick,
         motor_cache: Option<&HeadlessMotorCache>,
-    ) -> Result<f32, ScaffoldContractError> {
+    ) -> Result<BodyEventDelta, ScaffoldContractError> {
         let own = self
             .organism_registry
             .get(organism_id)
@@ -3158,14 +3183,14 @@ impl HeadlessWorld {
         if !own.biochemistry().development.puberty_reached
             || self.habitats.membership(organism_id).is_none()
         {
-            return Ok(0.0);
+            return Ok(BodyEventDelta::zero());
         }
         let own_object = self
             .objects
             .get(&own.world_entity_id().raw())
             .ok_or(ScaffoldContractError::InvalidId)?;
         let own_pos = own_object.position;
-        let mut strongest = 0.0_f32;
+        let mut event = BodyEventDelta::zero();
         let candidates = std::cell::OnceCell::new();
         let mut evaluate_partner = |partner_id: OrganismId| -> Result<(), ScaffoldContractError> {
             if partner_id.raw() == organism_id.raw() {
@@ -3180,9 +3205,9 @@ impl HeadlessWorld {
             let Some(other_obj) = self.objects.get(&other.world_entity_id().raw()) else {
                 return Ok(());
             };
-            if (other_obj.position.x - own_pos.x).abs() > HEADLESS_MATING_RADIUS
-                || (other_obj.position.z - own_pos.z).abs() > HEADLESS_MATING_RADIUS
-                || (other_obj.position.y - own_pos.y).abs() > HEADLESS_MATING_RADIUS
+            if (other_obj.position.x - own_pos.x).abs() > HEADLESS_VISION_RADIUS
+                || (other_obj.position.z - own_pos.z).abs() > HEADLESS_VISION_RADIUS
+                || (other_obj.position.y - own_pos.y).abs() > HEADLESS_VISION_RADIUS
             {
                 return Ok(());
             }
@@ -3191,27 +3216,20 @@ impl HeadlessWorld {
             } else {
                 (partner_id, organism_id)
             };
-            if self
-                .eligible_mating_pair_with_reach(
-                    maternal_id,
-                    paternal_id,
-                    next_tick,
-                    |start, end| {
-                        let center = if maternal_id == organism_id {
-                            start
-                        } else {
-                            end
-                        };
-                        self.mating_segment_clear(center, start, end, None, &candidates)
-                    },
-                )?
-                .is_some()
-            {
-                strongest = strongest.max(own.phenotype().reproduction.mate_response(
-                    own.phenotype(),
-                    other.phenotype(),
-                    other.biochemistry().body.health,
-                ));
+            if let Some(pair) = self.mate_encounter_with_reach(
+                maternal_id,
+                paternal_id,
+                next_tick,
+                |start, end| {
+                    let center = if maternal_id == organism_id {
+                        start
+                    } else {
+                        end
+                    };
+                    self.mating_segment_clear(center, start, end, None, &candidates)
+                },
+            )? {
+                pair.stimulate(&mut event, own, other);
             }
             Ok(())
         };
@@ -3223,9 +3241,9 @@ impl HeadlessWorld {
                 if object.consumed {
                     continue;
                 }
-                if (object.position.x - own_pos.x).abs() > HEADLESS_MATING_RADIUS
-                    || (object.position.z - own_pos.z).abs() > HEADLESS_MATING_RADIUS
-                    || (object.position.y - own_pos.y).abs() > HEADLESS_MATING_RADIUS
+                if (object.position.x - own_pos.x).abs() > HEADLESS_VISION_RADIUS
+                    || (object.position.z - own_pos.z).abs() > HEADLESS_VISION_RADIUS
+                    || (object.position.y - own_pos.y).abs() > HEADLESS_VISION_RADIUS
                 {
                     continue;
                 }
@@ -3238,7 +3256,7 @@ impl HeadlessWorld {
                 evaluate_partner(partner_id)?;
             }
         }
-        Ok(strongest)
+        Ok(event)
     }
 
     pub fn advance_tick(&mut self) -> Tick {
@@ -4840,6 +4858,7 @@ impl HeadlessWorld {
                 || event.investigation != 0.0
                 || event.sleep_recovery != 0.0
                 || event.mating_opportunity != 0.0
+                || event.mate_scent != 0.0
             {
                 return Err(ScaffoldContractError::InvalidId);
             }
@@ -6827,15 +6846,9 @@ impl HeadlessWorld {
         let action_and_hazard_event = hazard_contact.map_or(action_body_event, |(_, pain)| {
             merge_hazard_contact_body_event(action_body_event, pain)
         });
-        let ambient_event = BodyEventDelta {
-            social_contact: peer_touch_dose(initial_peer_touch || final_peer_touch),
-            mating_opportunity: self.mating_response_cached(
-                bundle.organism_id,
-                outcome_tick,
-                motor_cache.as_deref(),
-            )?,
-            ..BodyEventDelta::zero()
-        };
+        let mut ambient_event =
+            self.mate_event_cached(bundle.organism_id, outcome_tick, motor_cache.as_deref())?;
+        ambient_event.social_contact = peer_touch_dose(initial_peer_touch || final_peer_touch);
         let body_event = combine_body_event(ambient_event, action_and_hazard_event);
         let applied_care = self
             .pending_player_care
@@ -10370,6 +10383,7 @@ fn combine_body_event(total: BodyEventDelta, event: BodyEventDelta) -> BodyEvent
         investigation: (total.investigation + event.investigation).clamp(0.0, 1.0),
         sleep_recovery: (total.sleep_recovery + event.sleep_recovery).clamp(0.0, 1.0),
         mating_opportunity: (total.mating_opportunity + event.mating_opportunity).clamp(0.0, 1.0),
+        mate_scent: total.mate_scent.max(event.mate_scent),
     }
 }
 
@@ -11623,6 +11637,7 @@ mod task_6_factorized_motor_tests {
             investigation: 0.09,
             sleep_recovery: 1.0,
             mating_opportunity: 0.11,
+            mate_scent: 0.12,
         };
         assert_eq!(normalize_sleep_recovery_for_motion(event, []), event);
         assert_eq!(

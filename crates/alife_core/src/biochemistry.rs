@@ -513,6 +513,9 @@ pub struct BodyEventDelta {
     pub investigation: f32,
     pub sleep_recovery: f32,
     pub mating_opportunity: f32,
+    /// Local courtship cue. Only contact can grant a mating opportunity.
+    #[serde(default, skip_serializing_if = "is_zero_player_reward")]
+    pub mate_scent: f32,
 }
 
 impl BodyEventDelta {
@@ -531,6 +534,7 @@ impl BodyEventDelta {
             investigation: 0.0,
             sleep_recovery: 0.0,
             mating_opportunity: 0.0,
+            mate_scent: 0.0,
         }
     }
 }
@@ -551,6 +555,7 @@ impl Validate for BodyEventDelta {
             self.investigation,
             self.sleep_recovery,
             self.mating_opportunity,
+            self.mate_scent,
         ])
     }
 }
@@ -1127,12 +1132,26 @@ impl BiochemistryState {
         let mut event = event;
         if !development.puberty_reached {
             event.mating_opportunity = 0.0;
+            event.mate_scent = 0.0;
+        }
+        // Nearby mates prime the inherited reproductive emitter. Limit the
+        // rise to the strength of the scent so a faint cue cannot saturate it.
+        // The readiness check below receives only actual physical encounters.
+        let mut chemical_input = event;
+        if event.mate_scent > 0.0 {
+            let (healthy, fueled, _) =
+                ReproductionReadiness::physiological_flags(body, &self.homeostasis, phenotype);
+            if healthy && fueled {
+                let rise = (event.mate_scent - self.homeostasis.drives.reproductive_drive).max(0.0);
+                chemical_input.mating_opportunity =
+                    (event.mating_opportunity + rise * 0.08).min(1.0);
+            }
         }
         let (mut graph_state, biochemical_work) =
             self.graph_state.advance_with_awake_rest_event_v1(
                 next_tick,
                 body,
-                event,
+                chemical_input,
                 pending_frame.as_ref().or(neural),
                 &phenotype.chemistry.biochemical,
                 biochemical_expression,

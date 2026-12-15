@@ -120,3 +120,111 @@ fn solid_barriers_defer_birth_without_stalling_or_debiting_parental_investment()
         assert_eq!(restored.save_state(), world.save_state());
     }
 }
+
+fn set_pair_sexes(world: &mut HeadlessWorld, opposite: bool) {
+    let mut pair = records(world);
+    let first = crate::CreatureAppearanceGenome::founder_for_species(0, 1);
+    let second = (1..100)
+        .map(|seed| crate::CreatureAppearanceGenome::founder_for_species(0, seed))
+        .find(|other| (first.sex() != other.sex()) == opposite)
+        .unwrap();
+    pair[0].birth_appearance = Some(first);
+    pair[1].birth_appearance = Some(second);
+    world.replace_organism_registry_exact(pair).unwrap();
+}
+
+#[test]
+fn nearby_adults_prime_each_others_drive_without_granting_contact() {
+    let position = Vec3f::new(3.0, 0.0, 0.0);
+    let (mut near, tick) = prepared_world_with_genes(
+        position,
+        COMPATIBILITY_FAMILY_ID,
+        Tick::ZERO,
+        Tick::ZERO,
+        |genome| {
+            // Use the Island's waking ATP recovery and reproductive half-life.
+            for allele in [
+                alife_core::AlleleSide::Maternal,
+                alife_core::AlleleSide::Paternal,
+            ] {
+                genome.chemistry.graph = genome
+                    .chemistry
+                    .graph
+                    .clone()
+                    .with_waking_recovery(allele)
+                    .unwrap();
+            }
+            genome.chemistry.graph.calibrate_founder_signals().unwrap();
+        },
+    );
+    let mut same = near.clone();
+    let (mut young, _) =
+        prepared_world_with_birth_ticks(position, COMPATIBILITY_FAMILY_ID, Tick::ZERO, Tick(600));
+    let mut blocked = near.clone();
+    blocked.terrain = Some(terrain(vec![[1.0, -0.2, 1.5, 0.2, 0.0, 2.0]]));
+    set_pair_sexes(&mut near, true);
+    set_pair_sexes(&mut same, false);
+    set_pair_sexes(&mut young, true);
+    set_pair_sexes(&mut blocked, true);
+
+    let drive = |w: &HeadlessWorld, id| {
+        w.organism_registry
+            .get(id)
+            .unwrap()
+            .biochemistry()
+            .homeostasis
+            .drives
+            .reproductive_drive
+    };
+    for id in [MATERNAL_ID, PATERNAL_ID] {
+        for control in [&same, &young, &blocked] {
+            assert_eq!(
+                control
+                    .mate_event_cached(id, tick, None)
+                    .unwrap()
+                    .mate_scent,
+                0.0
+            );
+        }
+        let event = near.mate_event_cached(id, tick, None).unwrap();
+        assert!(event.mate_scent > 0.0);
+        assert_eq!(event.mating_opportunity, 0.0);
+    }
+    for _ in 0..60 {
+        near.try_advance_tick().unwrap();
+        same.try_advance_tick().unwrap();
+    }
+    let mut separated = near.clone();
+    separated
+        .editor_move_object(
+            separated.agent_entity_id(PATERNAL_ID).unwrap(),
+            Vec3f::new(10.0, 0.0, 0.0),
+        )
+        .unwrap();
+    for _ in 0..60 {
+        separated.try_advance_tick().unwrap();
+    }
+    for id in [MATERNAL_ID, PATERNAL_ID] {
+        assert!(
+            near.organism_registry
+                .get(id)
+                .unwrap()
+                .biochemistry()
+                .homeostasis
+                .drives
+                .brain_atp
+                >= 0.25
+        );
+        assert!(drive(&near, id) > drive(&same, id) + 0.1);
+        assert!(drive(&separated, id) < drive(&near, id));
+        let reproduction = near
+            .organism_registry
+            .get(id)
+            .unwrap()
+            .biochemistry()
+            .reproduction;
+        assert_eq!(reproduction.mating_opportunity, 0.0);
+        assert!(!reproduction.ready);
+    }
+    assert_eq!(near.organism_registry.iter().count(), 2);
+}

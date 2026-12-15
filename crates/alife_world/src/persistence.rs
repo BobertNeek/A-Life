@@ -2348,6 +2348,7 @@ impl WorldSaveState {
                 || event.investigation != 0.0
                 || event.sleep_recovery != 0.0
                 || event.mating_opportunity != 0.0
+                || event.mate_scent != 0.0
             {
                 return Err(PersistenceError::Contract(ScaffoldContractError::InvalidId));
             }

@@ -2637,6 +2637,7 @@ mod awake_rest_v1_tests {
             investigation: 0.9,
             sleep_recovery: 1.0,
             mating_opportunity: 0.1,
+            mate_scent: 0.0,
         };
         let expected: Vec<u8> = [-0.1_f32, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 0.1]
             .into_iter()
