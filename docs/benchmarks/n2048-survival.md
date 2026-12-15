@@ -17,6 +17,8 @@ Choose a new output directory for each run. Compare candidates on the same GPU w
 
 For supervised runs, add `--ask-on-stall`. After 60 seconds waiting for checkpoint publication, the evaluator holds the simulation at the same tick. It prints a request and writes it under `checkpoint-<trial>/<number>.request` in the output directory. The supervisor writes `wait` to the matching `.reply` file to retry the same tick for another minute, or `stop` to end the trial without a score. Each timeout requires a fresh reply. Unattended runs retain the one-minute timeout.
 
+If a GPU tick fails, the supervised evaluator keeps the temporary archive open for inspection until the supervisor replies `stop`. A failed tick may have partially committed, so retrying it could count an action twice. The trial remains unscored.
+
 | Mode | Matched room trials | Island | Available points |
 | --- | ---: | --- | ---: |
 | `--rooms-only` | 116 | Skipped | 40 |

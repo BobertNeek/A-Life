@@ -1318,22 +1318,24 @@ fn build_cohort_world(
     Ok(game)
 }
 
-fn ask_on_checkpoint_stall(
+fn ask_before_exit(
     directory: &Path,
     request: u64,
-    tick: u64,
     status: &str,
+    can_wait: bool,
 ) -> std::io::Result<bool> {
     let answer = directory.join(format!("{request}.reply"));
-    let prompt = format!(
-        "Checkpoint still pending at tick {tick}. {status}\nWrite wait or stop to {}",
-        answer.display()
-    );
+    let choices = if can_wait {
+        "wait or stop"
+    } else {
+        "stop after inspection"
+    };
+    let prompt = format!("{status}\nWrite {choices} to {}", answer.display());
     fs::write(directory.join(format!("{request}.request")), &prompt)?;
     eprintln!("{prompt}");
     loop {
         match fs::read_to_string(&answer) {
-            Ok(text) if text.trim() == "wait" => return Ok(true),
+            Ok(text) if can_wait && text.trim() == "wait" => return Ok(true),
             Ok(text) if text.trim() == "stop" => return Ok(false),
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1416,6 +1418,7 @@ fn run_gpu_cohort(
     let mut tracker = CohortTracker::new(runtime.live_world());
     let mut ticks_executed = 0u64;
     let mut requests = 0;
+    let mut stop_requested = false;
     if let Some(directory) = &config.stall_control {
         fs::create_dir(directory)?;
     }
@@ -1435,12 +1438,16 @@ fn run_gpu_cohort(
                             break pending;
                         };
                         requests += 1;
-                        if !ask_on_checkpoint_stall(
+                        if !ask_before_exit(
                             directory,
                             requests,
-                            ticks_executed,
-                            &runtime.persistence_shutdown_diagnostics(),
+                            &format!(
+                                "Checkpoint still pending at tick {ticks_executed}. {}",
+                                runtime.persistence_shutdown_diagnostics()
+                            ),
+                            true,
                         )? {
+                            stop_requested = true;
                             break pending;
                         }
                         deadline = Instant::now() + timeout;
@@ -1503,7 +1510,7 @@ fn run_gpu_cohort(
             }
         }
 
-        if tracker.is_extinct() {
+        if tracker.is_extinct() || !tracker.runtime_errors.is_empty() {
             break;
         }
     }
@@ -1512,6 +1519,24 @@ fn run_gpu_cohort(
         tracker
             .runtime_errors
             .push(format!("final organism binding validation failed: {error}"));
+    }
+
+    // An errored GPU tick may already have committed part of its work. Keep
+    // the transient archive available for inspection, but never replay the tick.
+    if let (Some(directory), Some(error)) = (&config.stall_control, tracker.runtime_errors.first())
+    {
+        if !stop_requested {
+            ask_before_exit(
+                directory,
+                requests + 1,
+                &format!(
+                    "Trial failed after {ticks_executed} ticks. {error}\nTemporary archive {}\n{}",
+                    archive_dir.path().display(),
+                    runtime.persistence_shutdown_diagnostics()
+                ),
+                false,
+            )?;
+        }
     }
 
     Ok(tracker.finalize(
@@ -2149,15 +2174,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn each_checkpoint_timeout_needs_its_own_supervisor_reply() {
+    fn each_interruption_needs_its_own_supervisor_reply() {
         let dir = tempfile::tempdir().unwrap();
-        for (request, reply, retry) in [(1, "wait\n", true), (2, "stop\n", false)] {
+        for (request, can_wait, reply, retry) in [
+            (1, true, "wait\n", true),
+            (2, true, "stop\n", false),
+            (3, false, "stop", false),
+        ] {
             fs::write(dir.path().join(format!("{request}.reply")), reply).unwrap();
             assert_eq!(
-                ask_on_checkpoint_stall(dir.path(), request, 76, "publishing").unwrap(),
+                ask_before_exit(dir.path(), request, "interrupted", can_wait).unwrap(),
                 retry
             );
-            assert!(dir.path().join(format!("{request}.request")).is_file());
+            let prompt = fs::read_to_string(dir.path().join(format!("{request}.request"))).unwrap();
+            assert_eq!(prompt.contains("wait or stop"), can_wait);
         }
     }
 
