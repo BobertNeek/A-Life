@@ -6845,10 +6845,20 @@ impl HeadlessWorld {
                         self.tick(),
                     )
                     .ok_or(ScaffoldContractError::InvalidDecisionEvidence)?;
+                    let mut arousal = drives
+                        .fear
+                        .max(drives.pain)
+                        .max(drives.hunger)
+                        .max(drives.temperature_stress)
+                        .max(drives.loneliness);
+                    if command.primitive == HeadlessActionIds::APPROACH {
+                        // Curiosity and boredom quicken a chosen approach.
+                        arousal = arousal.max(drives.curiosity).max(drives.extension[0]);
+                    }
                     let speed = voluntary_speed(
                         stage,
                         carrying,
-                        drives.fear.max(drives.pain),
+                        arousal,
                         command.primitive == HeadlessActionIds::FLEE,
                     );
                     adapted.intensity = Intensity::new(adapted.intensity.raw() * (speed / 2.0))?;
@@ -8529,7 +8539,15 @@ impl HeadlessWorld {
         let initial_yaw = self.objects[&agent_id.raw()].body_yaw;
         let delta = subtract(destination, start);
         let planar = delta.x.hypot(delta.z);
-        let error = if matches!(intent, MoveIntent::Forward) || planar <= f32::EPSILON {
+        // A chosen retreat can start with a backward step while still in contact.
+        let recoil = intent == MoveIntent::Flee
+            && command
+                .target_entity
+                .and_then(|id| self.objects.get(&id.raw()))
+                .is_some_and(|object| {
+                    !object.consumed && distance(start, object.position) <= object.radius
+                });
+        let error = if recoil || matches!(intent, MoveIntent::Forward) || planar <= f32::EPSILON {
             0.0
         } else {
             signed_turn(initial_yaw, delta.z.atan2(delta.x))

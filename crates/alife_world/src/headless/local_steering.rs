@@ -522,6 +522,19 @@ mod tests {
     }
 
     #[test]
+    fn retreat_from_contact_can_start_with_a_backward_step() {
+        let (mut world, target) = world(vec![], 0.2);
+        let contact = Vec3f::new(0.25, 0., 0.);
+        world.editor_move_object(target, contact).unwrap();
+        let flee = command(HeadlessActionIds::FLEE, Some(target), None);
+        let result = world.apply_command(&flee).unwrap();
+        let movement = result.execution.physical.displacement;
+        assert!(result.execution.succeeded && movement.x < 0.);
+        assert!(distance(movement, Vec3f::ZERO) <= MOVE_STEP + 1e-5);
+        assert_eq!(world.agent_for(ORGANISM).unwrap().body_yaw, 0.);
+    }
+
+    #[test]
     fn voluntary_flee_turns_before_escape() {
         let (mut world, target) = world(vec![], 0.2);
         let flee = command(

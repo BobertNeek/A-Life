@@ -32,6 +32,7 @@ struct CohortStats {
     rest_ticks: u64,
     eggs_seen: BTreeSet<u64>,
     eggs_hatched: u64,
+    blocked: BTreeMap<u64, WorldEntityId>,
 }
 
 fn horizontal_dist(a: Vec3f, b: Vec3f, has_terrain: bool) -> f32 {
@@ -300,8 +301,9 @@ fn move_toward_entity(
     body_obj: &WorldObject,
     target_id: WorldEntityId,
     target_pos: Vec3f,
-    current_tick: Tick,
+    stats: &mut CohortStats,
 ) -> bool {
+    let current_tick = world.tick();
     let desired_yaw = angle_to_target(body_obj.position, target_pos);
     let delta = wrap_angle(desired_yaw - body_obj.body_yaw);
     if delta.abs() > 0.55 {
@@ -322,9 +324,10 @@ fn move_toward_entity(
             .is_ok();
     }
     // APPROACH needs a visible target. Keep walking on the chosen heading
-    // until the food or partner is within sight range.
+    // when out of range or when the last approach was blocked.
     let distance = horizontal_dist(body_obj.position, target_pos, world.terrain().is_some());
-    let (action, target) = if distance > alife_world::HEADLESS_VISION_RADIUS {
+    let blocked = stats.blocked.remove(&org_id.raw()) == Some(target_id);
+    let (action, target) = if blocked || distance > alife_world::HEADLESS_VISION_RADIUS {
         (HeadlessActionIds::STEP_FORWARD, None)
     } else {
         (HeadlessActionIds::APPROACH, Some(target_id))
@@ -336,9 +339,13 @@ fn move_toward_entity(
         action,
         target,
     );
-    world
-        .apply_registered_motor_bundle(&approach, entity_id)
-        .is_ok()
+    let Ok(receipt) = world.apply_registered_motor_bundle(&approach, entity_id) else {
+        return false;
+    };
+    if target.is_some() && !receipt.succeeded {
+        stats.blocked.insert(org_id.raw(), target_id);
+    }
+    true
 }
 
 /// Deterministic survival + foraging + rest + courtship driver using ONLY real
@@ -433,7 +440,7 @@ fn step_generational_tick(
                     &body_obj,
                     target_food.id,
                     target_food.position,
-                    current_tick,
+                    stats,
                 ) {
                     continue;
                 }
@@ -498,7 +505,7 @@ fn step_generational_tick(
                                 &body_obj,
                                 mate_entity,
                                 mate_obj.position,
-                                current_tick,
+                                stats,
                             ) {
                                 continue;
                             }
