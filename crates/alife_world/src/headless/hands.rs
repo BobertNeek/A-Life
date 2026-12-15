@@ -57,14 +57,15 @@ impl HeadlessWorld {
         eating: bool,
     ) -> Result<Option<HeadlessActionResult>, ScaffoldContractError> {
         let object = &self.objects[&target.raw()];
-        let mobile = object.kind != WorldObjectKind::ActivityToy;
+        // A peer is touched in place. Only food and balls need to be picked up.
+        let mobile = matches!(object.kind, WorldObjectKind::Food | WorldObjectKind::Ball);
         let already_held = object.carried_by == Some(command.organism_id);
         let valid_kind = if eating {
             object.kind == WorldObjectKind::Food
         } else {
             matches!(
                 object.kind,
-                WorldObjectKind::Ball | WorldObjectKind::ActivityToy
+                WorldObjectKind::Ball | WorldObjectKind::ActivityToy | WorldObjectKind::Agent
             )
         };
         let effector = self

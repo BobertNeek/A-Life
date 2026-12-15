@@ -2,7 +2,7 @@
 //!
 //! Exercises the real `HeadlessWorld` lifecycle end-to-end across Gen 1 -> Gen 2 -> Gen 3:
 //! foraging, multi-bite Island foods & regrowth, awake rest recovery, maturation/puberty,
-//! natural proximity courtship & conception, diploid crossover/mutation (`CreatureGenome`),
+//! creature-initiated courtship & conception, diploid crossover/mutation (`CreatureGenome`),
 //! appearance inheritance (`CreatureAppearanceGenome`), Island egg incubation & hatching,
 //! Gardens live birth, mortality accounting, N2048 foundation inheritance, and
 //! `PortableSaveFile` save/load continuity across generation boundaries.
@@ -329,13 +329,18 @@ fn move_toward_entity(
     } else {
         (HeadlessActionIds::APPROACH, Some(target_id))
     };
-    let approach = action_bundle(
+    let mut approach = action_bundle(
         org_id,
         current_tick,
         MotorChannel::Locomotion,
         action,
         target,
     );
+    if world.terrain().is_none() && target.is_some() {
+        // In the Gardens, a parent can obscure the path from a newborn's position.
+        // Supply the same destination the scripted navigator used to turn.
+        approach.channels[0].target = Some(ActionTarget::new(target, Some(target_pos)));
+    }
     world
         .apply_registered_motor_bundle(&approach, entity_id)
         .is_ok()
@@ -452,7 +457,7 @@ fn step_generational_tick(
             }
         }
 
-        // 4. If mature and part of a courting pair, approach mate into mating reach (<= 1.0m).
+        // 4. Approach the chosen partner and repeat distinct activation gestures.
         //    Non-courting mature peers keep gentle personal space (> 1.4m) so completed
         //    generations do not endlessly spam extra offspring while testing Gen 2 -> Gen 3.
         if bio.development.puberty_reached {
@@ -474,17 +479,32 @@ fn step_generational_tick(
                         if let Some(mate_obj) = world.entity(mate_entity).cloned() {
                             let dist =
                                 horizontal_dist(body_obj.position, mate_obj.position, has_terrain);
-                            if dist > 0.65
-                                && move_toward_entity(
-                                    world,
+                            if dist <= 0.65 {
+                                // Holding a touch is one gesture. Release between attempts.
+                                if !current_tick.raw().is_multiple_of(20) {
+                                    continue;
+                                }
+                                let push = action_bundle(
                                     org_id,
-                                    entity_id,
-                                    &body_obj,
-                                    mate_entity,
-                                    mate_obj.position,
                                     current_tick,
-                                )
-                            {
+                                    MotorChannel::Manipulation,
+                                    HeadlessActionIds::PLAY,
+                                    Some(mate_entity),
+                                );
+                                world
+                                    .apply_registered_motor_bundle(&push, entity_id)
+                                    .unwrap();
+                                continue;
+                            }
+                            if move_toward_entity(
+                                world,
+                                org_id,
+                                entity_id,
+                                &body_obj,
+                                mate_entity,
+                                mate_obj.position,
+                                current_tick,
+                            ) {
                                 continue;
                             }
                         }

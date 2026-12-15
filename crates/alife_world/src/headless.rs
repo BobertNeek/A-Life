@@ -1446,6 +1446,7 @@ pub struct HeadlessWorld {
     ecology: EcologyState,
     speech: SpatialSpeechBus,
     last_creature_utterance_ticks: BTreeMap<u64, Tick>,
+    peer_pushes: BTreeMap<u64, PeerPush>,
     pending_player_care: BTreeMap<u64, BodyEventDelta>,
     /// Last applied player-care receipt per organism. Last-only history, not
     /// a pending obligation: a rejected queue never erases it.
@@ -1747,7 +1748,30 @@ impl HeadlessMotorBatch<'_> {
     }
 }
 
-const HEADLESS_MATING_RADIUS: f32 = 1.0;
+// Pushing a peer requires the same reach as using a hand on an object.
+const HEADLESS_MATING_RADIUS: f32 = EAT_RADIUS;
+
+/// A directed activation of a peer. Continuous pressure is a single gesture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerPush {
+    target: OrganismId,
+    tick: Tick,
+    attempted: bool,
+}
+
+impl PeerPush {
+    pub(crate) fn validate(&self, actor: u64, now: Tick) -> Result<(), ScaffoldContractError> {
+        OrganismId(actor).validate()?;
+        self.target.validate()?;
+        if actor == self.target.raw()
+            || self.tick.raw() > now.raw()
+            || now.raw() - self.tick.raw() > 1
+        {
+            return Err(ScaffoldContractError::InvalidId);
+        }
+        Ok(())
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 struct MateEncounter {
@@ -2147,6 +2171,7 @@ impl HeadlessWorld {
             ecology: EcologyState::default(),
             speech: SpatialSpeechBus::default(),
             last_creature_utterance_ticks: BTreeMap::new(),
+            peer_pushes: BTreeMap::new(),
             pending_player_care: BTreeMap::new(),
             last_player_care: BTreeMap::new(),
             last_familiarity: BTreeMap::new(),
@@ -2743,9 +2768,26 @@ impl HeadlessWorld {
             .filter(|record| record.lifecycle().is_alive())
             .count();
 
+        // Only a creature's directed push this tick can initiate courtship.
+        // A pair gets one fertility trial per press, even when both push.
+        candidate
+            .peer_pushes
+            .retain(|_, push| push.tick == current_tick);
         let mut conception_pair = None;
         if alive_count < living_capacity {
             for pair in eligible_pairs {
+                let directions = [
+                    (pair.maternal_id, pair.paternal_id),
+                    (pair.paternal_id, pair.maternal_id),
+                ];
+                if !directions.iter().any(|(actor, target)| {
+                    candidate
+                        .peer_pushes
+                        .get(&actor.raw())
+                        .is_some_and(|p| p.target == *target && !p.attempted)
+                }) {
+                    continue;
+                }
                 let Some(pair) = candidate.eligible_mating_pair(
                     pair.maternal_id,
                     pair.paternal_id,
@@ -2764,13 +2806,6 @@ impl HeadlessWorld {
                     .ok_or(ScaffoldContractError::InvalidId)?;
                 let maternal_age = maternal.age_at(next_tick)?;
                 let paternal_age = paternal.age_at(next_tick)?;
-                let cadence = u64::from(
-                    maternal
-                        .biochemistry()
-                        .cadence
-                        .reproduction_ticks
-                        .max(paternal.biochemistry().cadence.reproduction_ticks),
-                );
                 let trial = conception_trial(
                     candidate.seed,
                     pair.maternal_id,
@@ -2780,11 +2815,7 @@ impl HeadlessWorld {
                 let fertility = (maternal.phenotype().reproduction.fertility
                     * paternal.phenotype().reproduction.fertility)
                     .sqrt();
-                let refreshed = cadence > 0
-                    && (maternal_age.raw() % cadence == 0 || paternal_age.raw() % cadence == 0);
-                if refreshed
-                    && trial < fertility
-                    && maternal.lifecycle().is_alive()
+                if maternal.lifecycle().is_alive()
                     && paternal.lifecycle().is_alive()
                     && maternal.biochemistry().is_reproduction_ready_at(
                         next_tick,
@@ -2797,6 +2828,18 @@ impl HeadlessWorld {
                         paternal.phenotype(),
                     )
                 {
+                    for (actor, target) in directions {
+                        if let Some(push) = candidate
+                            .peer_pushes
+                            .get_mut(&actor.raw())
+                            .filter(|p| p.target == target)
+                        {
+                            push.attempted = true;
+                        }
+                    }
+                    if trial >= fertility {
+                        continue;
+                    }
                     let midpoint = Vec3f::new(
                         (pair.maternal_position.x + pair.paternal_position.x) * 0.5,
                         (pair.maternal_position.y + pair.paternal_position.y) * 0.5,
@@ -3612,6 +3655,16 @@ impl HeadlessWorld {
                     .map_err(|_| ScaffoldContractError::InvalidId)?,
             );
         }
+        if !self.peer_pushes.is_empty() {
+            digest.write_bytes(b"peer-push-v1");
+            digest.write_sequence_len(self.peer_pushes.len());
+            for (actor, push) in &self.peer_pushes {
+                digest.write_u64(*actor);
+                digest.write_u64(push.target.raw());
+                digest.write_u64(push.tick.raw());
+                digest.write_u64(u64::from(push.attempted));
+            }
+        }
         if !self.pending_player_care.is_empty() {
             digest.write_bytes(b"player-care-v1");
             digest.write_bytes(
@@ -4001,6 +4054,9 @@ impl HeadlessWorld {
         {
             candidate.last_action_result = None;
         }
+        candidate
+            .peer_pushes
+            .retain(|actor, push| *actor != organism_id.raw() && push.target != organism_id);
         candidate
             .last_creature_utterance_ticks
             .remove(&organism_id.raw());
@@ -4669,6 +4725,7 @@ impl HeadlessWorld {
             last_touched_entities: self.last_touched_entities.clone(),
             ecology: self.ecology.clone(),
             audible_utterances: self.speech.snapshot(),
+            peer_pushes: self.peer_pushes.clone(),
             pending_player_care: self.pending_player_care.clone(),
             last_player_care: self.last_player_care.clone(),
             last_familiarity: self.last_familiarity.clone(),
@@ -4843,6 +4900,9 @@ impl HeadlessWorld {
                 return Err(ScaffoldContractError::InvalidId);
             }
         }
+        for (&actor, push) in &state.peer_pushes {
+            push.validate(actor, state.tick)?;
+        }
         for (id, event) in &state.pending_player_care {
             event.validate_contract()?;
             if !organism_registry
@@ -4882,6 +4942,7 @@ impl HeadlessWorld {
             ingestion_observations: state.ingestion_observations.clone(),
             ecology: state.ecology.clone(),
             speech: SpatialSpeechBus::restore(state.audible_utterances.clone(), state.tick)?,
+            peer_pushes: state.peer_pushes.clone(),
             pending_player_care: state.pending_player_care.clone(),
             last_player_care: state.last_player_care.clone(),
             last_familiarity: state.last_familiarity.clone(),
@@ -7812,6 +7873,47 @@ impl HeadlessWorld {
                     .effector_gain(EffectorCapability::Manipulation)
                     > 0.0
             });
+        // The existing activation motor pushes a peer or operates a toy.
+        // An untargeted step, mere proximity or player touch cannot push.
+        if let Some(peer) = toy.organism_id {
+            let actor = command.organism_id;
+            if !effector
+                || command.intensity.raw() <= 0.0
+                || actor == peer
+                || toy.consumed
+                || !self.physical_contact_reachable(agent.position, toy.position)
+                || [actor, peer].iter().any(|id| {
+                    self.organism_registry
+                        .get(*id)
+                        .is_none_or(|r| !r.lifecycle().is_alive())
+                })
+            {
+                return self.invalid_target(command, Some(target));
+            }
+            let attempted = self
+                .peer_pushes
+                .get(&actor.raw())
+                .is_some_and(|p| p.target == peer && p.attempted);
+            let mut profile = OutcomeProfile::grab();
+            profile.body_event.social_contact = peer_touch_dose(true);
+            let result = self.finish_action(
+                command,
+                true,
+                None,
+                physical(PhysicalContactKind::Touch, Some(target), Vec3f::ZERO, 0.06)?,
+                profile,
+                vec![target],
+            )?;
+            self.peer_pushes.insert(
+                actor.raw(),
+                PeerPush {
+                    target: peer,
+                    tick: self.tick,
+                    attempted,
+                },
+            );
+            return Ok(result);
+        }
         if !effector
             || toy.consumed
             || !matches!(
@@ -9810,6 +9912,20 @@ impl HeadlessWorldCommand {
         Self::structured(
             organism_id,
             HeadlessActionIds::EAT,
+            ActionKind::Interact,
+            Some(target),
+            None,
+        )
+    }
+
+    /// Use the activation motor on a specific peer.
+    pub fn push(
+        organism_id: OrganismId,
+        target: WorldEntityId,
+    ) -> Result<ActionCommand, ScaffoldContractError> {
+        Self::structured(
+            organism_id,
+            HeadlessActionIds::PLAY,
             ActionKind::Interact,
             Some(target),
             None,
@@ -12995,6 +13111,25 @@ mod task_4_3a2_tests {
         }
     }
 
+    fn push_partner(world: &mut HeadlessWorld) {
+        let target = world.agent_entity_id(PATERNAL_ID).unwrap();
+        let command = HeadlessWorldCommand::push(MATERNAL_ID, target).unwrap();
+        assert!(world.apply_command(&command).unwrap().execution.succeeded);
+    }
+
+    #[test]
+    fn proximity_alone_never_conceives_and_a_push_works_between_boundaries() {
+        let (mut world, _) = prepared_world(Vec3f::new(0.5, 0.0, 0.0), COMPATIBILITY_FAMILY_ID);
+        world.try_advance_tick().unwrap();
+        assert_eq!(world.organism_registry().len(), 2);
+        push_partner(&mut world);
+        let mut replay = HeadlessWorld::from_save_state(&world.save_state()).unwrap();
+        for w in [&mut world, &mut replay] {
+            w.try_advance_tick().unwrap();
+            assert_eq!(w.organism_registry().len(), 3);
+        }
+    }
+
     #[test]
     fn nearby_ready_compatible_parents_create_one_deterministic_newborn() {
         let (mut forward, next_tick) =
@@ -13028,6 +13163,9 @@ mod task_4_3a2_tests {
             .genome()
             .id;
 
+        for world in [&mut forward, &mut replay] {
+            push_partner(world);
+        }
         assert_eq!(forward.try_advance_tick().unwrap(), next_tick);
         assert_eq!(replay.try_advance_tick().unwrap(), replay_next_tick);
         assert_eq!(forward.object_count(), 3);
@@ -13107,6 +13245,7 @@ mod task_4_3a2_tests {
         };
         world.configure_ecology(ecology).unwrap();
         let before_next_organism_id = world.next_organism_id;
+        push_partner(&mut world);
         let before_agent_ids = world.organism_entity_ids();
 
         assert_eq!(world.try_advance_tick().unwrap(), next_tick);
@@ -13191,6 +13330,7 @@ mod task_4_3a2_tests {
                 token_id: None,
             })
             .unwrap();
+        push_partner(&mut world);
         let before_signature = world.canonical_signature_digest().unwrap();
         let before_tick = world.tick();
         let before_objects = world.object_snapshots();

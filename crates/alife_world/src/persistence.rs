@@ -1056,6 +1056,8 @@ pub struct WorldSaveState {
     #[serde(default)]
     pub last_creature_utterance_ticks: Vec<(OrganismId, Tick)>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub peer_pushes: BTreeMap<u64, crate::PeerPush>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pending_player_care: BTreeMap<u64, BodyEventDelta>,
     /// Last applied player-care receipt per organism. History, not a pending
     /// obligation: older saves predate it and load with an empty map.
@@ -1281,6 +1283,8 @@ impl<'de> Deserialize<'de> for WorldSaveState {
             #[serde(default)]
             last_creature_utterance_ticks: Vec<(OrganismId, Tick)>,
             #[serde(default)]
+            peer_pushes: BTreeMap<u64, crate::PeerPush>,
+            #[serde(default)]
             pending_player_care: BTreeMap<u64, BodyEventDelta>,
             #[serde(default)]
             last_player_care: BTreeMap<u64, crate::PlayerCareReceipt>,
@@ -1384,6 +1388,7 @@ impl<'de> Deserialize<'de> for WorldSaveState {
             last_touched_entities: wire.last_touched_entities,
             audible_utterances: wire.audible_utterances,
             last_creature_utterance_ticks: wire.last_creature_utterance_ticks,
+            peer_pushes: wire.peer_pushes,
             pending_player_care: wire.pending_player_care,
             last_player_care: wire.last_player_care,
             last_familiarity: wire.last_familiarity,
@@ -2331,6 +2336,9 @@ impl WorldSaveState {
             }) {
                 return Err(PersistenceError::Contract(ScaffoldContractError::InvalidId));
             }
+        }
+        for (&actor, push) in &self.peer_pushes {
+            push.validate(actor, self.tick)?;
         }
         for (id, event) in &self.pending_player_care {
             event.validate_contract()?;
