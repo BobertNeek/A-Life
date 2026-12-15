@@ -24,6 +24,12 @@ Default presentation profile: `MinSpecComfort1080p` (`MinimumSettings30x30` is t
 
 ## Play on Google Colab
 
+**Testing while your PC is offline** — [Open the graphics test in Colab](https://colab.research.google.com/github/BobertNeek/A-Life/blob/main/scripts/colab/smoke.ipynb).
+Use a fresh high-memory T4 and select **Runtime → Run all**. The notebook
+builds the latest `main` on that VM and checks GPU cognition and a rendered
+720p frame in a disposable world. The build uses GPU runtime minutes too.
+Choose **Runtime → Disconnect and delete runtime** after the test or on failure.
+
 On Windows, double-click [Play A-Life on Colab](scripts/Play%20A-Life%20on%20Colab.cmd).
 Requires Git, uv, OpenSSH, the [Colab CLI](https://github.com/googlecolab/google-colab-cli)
 with SSH support, and a signed-in paid account with a [positive compute balance](https://research.google.com/colaboratory/faq.html).

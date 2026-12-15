@@ -30,3 +30,9 @@ ages. Report CPU results as CPU results.
 On Windows use `scripts/check.ps1` and `scripts/check_core_boundaries.ps1` as
 appropriate. Shell wrappers use Git Bash; plain `bash` may invoke unavailable
 WSL. Graphify is optional; Cargo and source navigation work without it.
+
+When the PC is unavailable for graphics testing, use the Colab fallback in
+`README.md`. On a signed-in host, `uv run --script scripts/colab/play.py --smoke`
+tests committed HEAD silently on a fresh high-memory T4 at 1280x720. The
+`scripts/colab/smoke.ipynb` notebook runs directly in Colab against pushed
+`main`. Use a disposable world and release only the runtime created for the test.
