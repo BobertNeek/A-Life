@@ -87,6 +87,7 @@ const MOVE_STEP: f32 = WALK_SPEED_UNITS_PER_SECOND / WORLD_TICKS_PER_SECOND as f
 // physical source; the individual's inherited emitters own its chemical effect.
 const PEER_TOUCH_PER_INTERVAL: f32 = 0.25 / WORLD_TICKS_PER_SECOND as f32;
 const HEAD_SWIVEL_LIMIT: f32 = 70.0_f32.to_radians();
+const BODY_TURN_STEP: f32 = 20.0_f32.to_radians();
 const HEAD_SWIVEL_STEP: f32 = 20.0_f32.to_radians();
 const VISION_HALF_ANGLE: f32 = 110.0_f32.to_radians();
 const VISION_EYE_HEIGHT: f32 = 1.0;
@@ -6719,22 +6720,13 @@ impl HeadlessWorld {
         }
         let outcome_tick =
             self.validate_motor_subject(bundle, world_entity_id, cohort_validated)?;
-        let embodiment = self
+        let record = self
             .organism_registry
             .get(bundle.organism_id)
-            .ok_or(ScaffoldContractError::InvalidId)?
-            .embodiment()
-            .clone();
-        let biology_before = *self
-            .organism_registry
-            .get(bundle.organism_id)
-            .ok_or(ScaffoldContractError::InvalidId)?
-            .biochemistry();
-        let phenotype = self
-            .organism_registry
-            .get(bundle.organism_id)
-            .ok_or(ScaffoldContractError::InvalidId)?
-            .phenotype();
+            .ok_or(ScaffoldContractError::InvalidId)?;
+        let embodiment = record.embodiment().clone();
+        let biology_before = *record.biochemistry();
+        let phenotype = record.phenotype();
         let locomotor_capacity = biology_before
             .graph_state()
             .locomotor_capacity(&phenotype.chemistry.biochemical)?
@@ -6766,11 +6758,32 @@ impl HeadlessWorld {
             motor_cache.as_deref(),
         );
 
+        let drives = biology_before.homeostasis.drives;
+        let carrying = carried_positions.iter().any(|entry| entry.2);
         let mut channels = bundle
             .channels
             .iter()
             .map(|command| {
-                adapt_motor_channel_to_embodiment(command, &embodiment, locomotor_capacity)
+                let mut adapted =
+                    adapt_motor_channel_to_embodiment(command, &embodiment, locomotor_capacity)?;
+                if command.channel == MotorChannel::Locomotion
+                    && command.primitive != HeadlessActionIds::NO_LOCOMOTION
+                {
+                    let stage = crate::presentation::life_stage(
+                        phenotype,
+                        record.birth_tick(),
+                        self.tick(),
+                    )
+                    .ok_or(ScaffoldContractError::InvalidDecisionEvidence)?;
+                    let speed = voluntary_speed(
+                        stage,
+                        carrying,
+                        drives.fear.max(drives.pain),
+                        command.primitive == HeadlessActionIds::FLEE,
+                    );
+                    adapted.intensity = Intensity::new(adapted.intensity.raw() * (speed / 2.0))?;
+                }
+                Ok::<_, HeadlessMotorTransactionError>(adapted)
             })
             .collect::<Result<Vec<_>, _>>()?;
         channels.sort_by_key(|command| motor_channel_order(command.channel));
@@ -6783,8 +6796,20 @@ impl HeadlessWorld {
                 &embodiment,
             )?;
         }
+        // Locomotion executes first. Charge only its accepted rotation, including
+        // across the compass seam. Head swivel has its own independent allowance.
+        let initial_yaw = self.objects[&world_entity_id.raw()].body_yaw;
         let mut executed = Vec::with_capacity(channels.len());
-        for channel in &channels {
+        for channel in &mut channels {
+            if matches!(
+                channel.primitive,
+                HeadlessActionIds::TURN_LEFT | HeadlessActionIds::TURN_RIGHT
+            ) {
+                let used =
+                    signed_turn(initial_yaw, self.objects[&world_entity_id.raw()].body_yaw).abs();
+                let remaining = (1.0 - used / BODY_TURN_STEP).max(0.0);
+                channel.intensity = Intensity::new(channel.intensity.raw().min(remaining))?;
+            }
             let command = legacy_action_for_motor_channel(bundle.organism_id, channel)?;
             let action_kind = classify_action(&command);
             let mut result = if translation
@@ -7713,7 +7738,7 @@ impl HeadlessWorld {
                     -1.0
                 };
                 let yaw = (agent.body_yaw
-                    + sign * HEAD_SWIVEL_STEP * command.intensity.raw()
+                    + sign * BODY_TURN_STEP * command.intensity.raw()
                     + std::f32::consts::PI)
                     .rem_euclid(std::f32::consts::TAU)
                     - std::f32::consts::PI;
@@ -8412,9 +8437,6 @@ impl HeadlessWorld {
             return self.invalid_target(command, command.target_entity);
         };
         destination.validate()?;
-        if let Some(state) = translation.as_deref_mut() {
-            state.set_planned_time(planned_time);
-        }
         let mut detour = false;
         if let Some((target, relative)) = observed_goal {
             let Some((selected, diverted)) = self.steer_visible_step_cached(
@@ -8431,6 +8453,87 @@ impl HeadlessWorld {
             };
             destination = selected;
             detour = diverted;
+        }
+        // Select a local bearing before imposing the actuator limit. Keep exact
+        // aligned endpoints (including short arrivals and perpendicular escapes).
+        let initial_yaw = self.objects[&agent_id.raw()].body_yaw;
+        let delta = subtract(destination, start);
+        let planar = delta.x.hypot(delta.z);
+        let error = if matches!(intent, MoveIntent::Forward) || planar <= f32::EPSILON {
+            0.0
+        } else {
+            signed_turn(initial_yaw, delta.z.atan2(delta.x))
+        };
+        let taper = ((90.0 - error.to_degrees().abs()) / 60.0).clamp(0.0, 1.0);
+        let turn = error.clamp(-BODY_TURN_STEP, BODY_TURN_STEP);
+        let yaw = if turn == 0. {
+            initial_yaw
+        } else {
+            signed_turn(0., initial_yaw + turn)
+        };
+        let max_step = max_step * taper;
+        if turn != error {
+            let toward = match intent {
+                MoveIntent::Approach | MoveIntent::Absolute => observed_goal
+                    .map(|(_, v)| v)
+                    .or_else(|| command.target_position.map(|v| subtract(v, start))),
+                _ => None,
+            };
+            planned_time = toward.map_or_else(
+                || awake_translation::PlannedTranslationTime::full(max_step),
+                |relative| awake_translation::PlannedTranslationTime::toward(relative, max_step),
+            );
+            let ratio = if self.terrain.is_some() {
+                1.0
+            } else {
+                planar / distance(Vec3f::ZERO, delta)
+            };
+            let travel = max_step * planned_time.duration;
+            let horizontal = travel * ratio;
+            destination = add(
+                start,
+                Vec3f::new(
+                    yaw.cos() * horizontal,
+                    if self.terrain.is_some() {
+                        0.0
+                    } else {
+                        travel * delta.y / distance(Vec3f::ZERO, delta)
+                    },
+                    yaw.sin() * horizontal,
+                ),
+            );
+        }
+        if let Some(state) = translation.as_deref_mut() {
+            state.set_planned_time(planned_time, max_step);
+        }
+        // If the selected detour is clear but our current tangent isn't,
+        // plant the feet and turn. Never search for a second route.
+        if turn != 0.0
+            && (destination == start
+                || (detour
+                    && turn != error
+                    && (self.terrain.as_ref().is_some_and(|terrain| {
+                        terrain.resolve_move(start, destination).is_none()
+                    }) || self
+                        .first_motion_blocker_cached(start, destination, motor_cache)
+                        .is_some())))
+        {
+            if !self.carried_pose_reachable_cached(command.organism_id, start, yaw, motor_cache) {
+                return self.blocked_local_move(command);
+            }
+            if let Some(state) = translation.as_deref_mut() {
+                state.set_planned_time(awake_translation::PlannedTranslationTime::full(0.), 0.);
+            }
+            self.objects.get_mut(&agent_id.raw()).unwrap().body_yaw = yaw;
+            self.sync_carried_pose_cached(command.organism_id, motor_cache)?;
+            return self.finish_action(
+                command,
+                true,
+                None,
+                physical(PhysicalContactKind::None, None, Vec3f::ZERO, 0.01)?,
+                OutcomeProfile::look(),
+                Vec::new(),
+            );
         }
         // Bound coordinate rounding before terrain's own swept legality checks.
         // Recheck the resolved endpoint below before body/contact/carry checks.
@@ -8568,11 +8671,6 @@ impl HeadlessWorld {
             })
             .map(|(id, pain, _, _)| (id, pain));
         let displacement = subtract(destination, start);
-        let yaw = if displacement.x.hypot(displacement.z) > f32::EPSILON {
-            displacement.z.atan2(displacement.x)
-        } else {
-            self.objects[&agent_id.raw()].body_yaw
-        };
         if !self.carried_pose_reachable_cached(command.organism_id, destination, yaw, motor_cache) {
             return self.finish_action(
                 command,
@@ -8588,7 +8686,12 @@ impl HeadlessWorld {
             agent.body_yaw = yaw;
         }
         self.sync_carried_pose_cached(command.organism_id, motor_cache)?;
-        self.commit_local_steering(command.organism_id, observed_goal, displacement, detour)?;
+        self.commit_local_steering(
+            command.organism_id,
+            observed_goal,
+            displacement,
+            detour && taper == 1.0,
+        )?;
         let zone_hazard = self
             .ecology
             .zone_at(destination)
@@ -8625,11 +8728,22 @@ impl HeadlessWorld {
         };
         // Peer exposure is measured once at the biology boundary, independently
         // of static affinity and how many motor channels report the same touch.
+        // The swept-contact path allocates the elapsed fraction separately.
+        let effort = max_step / MOVE_STEP
+            * if contact_plan.is_some() {
+                1.0
+            } else {
+                planned_time.duration
+            };
+        let mut profile = profile;
+        profile.energy *= effort;
+        profile.body_event.energy *= effort;
+        profile.homeostatic_delta.drives.brain_atp *= effort;
         let mut result = self.finish_action(
             command,
             true,
             None,
-            physical(contact, target, displacement, 0.08)?,
+            physical(contact, target, displacement, 0.08 * effort)?,
             profile,
             touched,
         )?;
@@ -10284,6 +10398,26 @@ fn conception_trial(seed: u64, maternal: OrganismId, paternal: OrganismId, tick:
     (bits >> 40) as f32 / (1_u32 << 24) as f32
 }
 
+fn voluntary_speed(
+    stage: alife_core::DevelopmentStage,
+    carrying: bool,
+    arousal: f32,
+    flee: bool,
+) -> f32 {
+    use alife_core::DevelopmentStage::*;
+    let scale = match stage {
+        Hatchling => 0.56,
+        Juvenile => 0.68,
+        Adolescent => 0.86,
+        Adult => 1.0,
+        Elder => 0.99,
+    };
+    let t = ((arousal - 0.35) / 0.45).clamp(0., 1.);
+    let urgency = if flee { 1. } else { t * t * (3. - 2. * t) };
+    let walk = if carrying { 0.60 } else { 0.80 };
+    scale * (walk + (2.0 - walk) * urgency)
+}
+
 fn adapt_motor_channel_to_embodiment(
     command: &ChannelCommand,
     embodiment: &EmbodimentState,
@@ -11193,6 +11327,17 @@ fn scale_sensory_group<const N: usize>(values: &mut [f32; N], gain: f32) {
     }
 }
 
+fn signed_turn(from: f32, to: f32) -> f32 {
+    let delta = to - from;
+    let angle = delta.sin().atan2(delta.cos());
+    // Resolve the antipode identically for +PI, -PI and signed zero.
+    if std::f32::consts::PI - angle.abs() <= 4. * f32::EPSILON {
+        std::f32::consts::PI
+    } else {
+        angle
+    }
+}
+
 fn step_toward(start: Vec3f, target: Vec3f, step: f32) -> Vec3f {
     let delta = subtract(target, start);
     let length = distance(start, target);
@@ -11711,7 +11856,8 @@ mod task_6_factorized_motor_tests {
                     label: "rest-motion-blocker".to_string(),
                     kind: WorldObjectKind::Obstacle,
                     organism_id: None,
-                    position: Vec3f::new(0.8, 0.0, 0.0),
+                    // Leave 1 cm of clearance, inside the newborn's walk step.
+                    position: Vec3f::new(0.76, 0.0, 0.0),
                     nutrition: 0.0,
                     hazard_pain: 0.0,
                     radius: 0.55,

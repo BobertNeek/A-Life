@@ -883,6 +883,8 @@ impl GpuLiveBrainRuntime {
                     .saturating_add(elapsed_ns(started));
             }
             let input_batch_started = measure_preparation.then(Instant::now);
+            #[cfg(all(test, not(feature = "foundation-training")))]
+            let trace_inputs = locomotion_trace::enabled().then(|| memory_inputs.clone());
             let memory_batch = GpuClosedLoopMemoryBatchInput::try_new(memory_inputs)?;
             if let Some(started) = input_batch_started {
                 self.performance_metrics
@@ -904,7 +906,9 @@ impl GpuLiveBrainRuntime {
                 Vec::new()
             };
             let inference_started = Instant::now();
-            #[cfg(not(feature = "foundation-training"))]
+            #[cfg(all(test, not(feature = "foundation-training")))]
+            let gpu_ticks = locomotion_trace::infer(self, &batch, &memory_batch, trace_inputs)?;
+            #[cfg(not(any(test, feature = "foundation-training")))]
             let gpu_ticks = self
                 .backend
                 .tick_memory_batch(&memory_batch)

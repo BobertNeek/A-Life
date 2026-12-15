@@ -108,6 +108,7 @@ pub(super) struct AwakeTranslationState {
     pub(super) thermal_peak: f32,
     voluntary_time: f32,
     planned_time: Option<PlannedTranslationTime>,
+    planned_step: f32,
     voluntary_time_provenance: VoluntaryTimeProvenance,
     reflex_time: f32,
     late_response: bool,
@@ -220,7 +221,7 @@ impl AwakeTranslationState {
             .planned_time
             .ok_or(ScaffoldContractError::InvalidDecisionEvidence)?
             .duration;
-        let speed = MOVE_STEP * command.intensity.raw();
+        let speed = self.planned_step;
         let point_at = |fraction: f64| {
             Vec3f::new(
                 (f64::from(start.x) + (f64::from(end.x) - f64::from(start.x)) * fraction) as f32,
@@ -307,7 +308,7 @@ impl AwakeTranslationState {
         start: Vec3f,
         end: Vec3f,
     ) -> Option<SweptContactPlan> {
-        let speed = MOVE_STEP * command.intensity.raw();
+        let speed = self.planned_step;
         let delta = subtract(end, start);
         if speed <= 0.0 || self.time_metric.path_length(delta) <= 0.0 {
             return None;
@@ -367,7 +368,7 @@ impl AwakeTranslationState {
             .as_mut()
             .ok_or(ScaffoldContractError::InvalidDecisionEvidence)?;
         budget.consume(
-            MOVE_STEP * command.intensity.raw(),
+            self.planned_step,
             plan.duration,
             self.time_metric.path_length(displacement),
         )?;
@@ -447,7 +448,8 @@ impl AwakeTranslationState {
         Ok(())
     }
 
-    pub(super) fn set_planned_time(&mut self, time: PlannedTranslationTime) {
+    pub(super) fn set_planned_time(&mut self, time: PlannedTranslationTime, step: f32) {
+        self.planned_step = step;
         self.planned_time = Some(time);
     }
 
@@ -492,7 +494,7 @@ impl AwakeTranslationState {
         }
         let displacement = result.execution.physical.displacement;
         let path = self.time_metric.path_length(displacement);
-        let speed = MOVE_STEP * command.intensity.raw();
+        let speed = self.planned_step;
         let time = if !result.execution.succeeded {
             self.voluntary_time_provenance = VoluntaryTimeProvenance::BlockedAttempt;
             1.0
@@ -509,7 +511,10 @@ impl AwakeTranslationState {
             .consume(speed, time, path)?;
         self.voluntary_time = time;
         self.voluntary_path += distance(Vec3f::ZERO, displacement);
-        self.voluntary_translation_energy += result.body_event.energy;
+        // A pivot pays the turn cost in biology, with no translation effort.
+        if self.voluntary_time_provenance != VoluntaryTimeProvenance::ZeroSpeed {
+            self.voluntary_translation_energy += result.body_event.energy;
+        }
         Ok(())
     }
 

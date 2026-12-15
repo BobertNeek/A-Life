@@ -66,6 +66,9 @@ pub struct GpuSelectorAdaptiveExplorationDiagnostic {
     pub curiosity: f32,
     pub urgency: f32,
     pub candidate_gap_matches: Vec<f32>,
+    /// Support uploaded to the global selector, absent on older receipts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blockage_support: Vec<f32>,
     pub candidate_identities: Vec<GpuSelectorExplorationCandidateIdentity>,
 }
 
@@ -109,6 +112,7 @@ impl GpuSelectorAdaptiveExplorationDiagnostic {
             curiosity: drives.curiosity,
             urgency: drives.fear.max(drives.pain).max(critical_need),
             candidate_gap_matches,
+            blockage_support: memory_upload.map_or_else(Vec::new, |m| m.blockage_support.clone()),
             candidate_identities: frame
                 .candidates()
                 .iter()
@@ -122,10 +126,12 @@ impl GpuSelectorAdaptiveExplorationDiagnostic {
     fn validate(&self, candidate_count: usize) -> Result<(), ScaffoldContractError> {
         if self.organism_id_raw == 0
             || self.candidate_gap_matches.len() != candidate_count
+            || (!self.blockage_support.is_empty() && self.blockage_support.len() != candidate_count)
             || self.candidate_identities.len() != candidate_count
             || [self.focal_novelty, self.curiosity, self.urgency]
                 .iter()
                 .chain(&self.candidate_gap_matches)
+                .chain(&self.blockage_support)
                 .any(|value| !value.is_finite() || !(0.0..=1.0).contains(value))
         {
             return Err(ScaffoldContractError::InvalidDecisionEvidence);
@@ -141,18 +147,25 @@ impl GpuSelectorAdaptiveExplorationDiagnostic {
             * (1.0 - self.urgency)
     }
 
-    fn score(&self, candidate: &GpuSelectorCandidateDiagnostic, logit: f32) -> f32 {
+    /// Reconstruct the pre-blockage score for a candidate from this diagnostic.
+    pub fn score(&self, candidate: &GpuSelectorCandidateDiagnostic, logit: f32) -> f32 {
         let scale = self.scale(usize::from(candidate.candidate_index));
         if scale == 0.0 {
             return logit;
         }
-        logit
-            + scale
-                * bounded_noise(
-                    self.organism_id_raw,
-                    self.world_tick,
-                    self.candidate_identities[usize::from(candidate.candidate_index)].digest,
-                )
+        let identity = &self.candidate_identities[usize::from(candidate.candidate_index)];
+        logit + scale * identity.noise(self.organism_id_raw, self.world_tick)
+    }
+}
+
+impl GpuSelectorExplorationCandidateIdentity {
+    fn noise(&self, organism: u64, tick: u64) -> f32 {
+        let draw_tick = if self.kind == ActionKind::Move {
+            tick >> 2
+        } else {
+            tick
+        };
+        bounded_noise(organism, draw_tick, self.digest)
     }
 }
 
@@ -199,6 +212,32 @@ pub(super) fn validate_arbitration(
         .as_ref()
         .ok_or(ScaffoldContractError::InvalidDecisionEvidence)?;
     evidence.validate(receipt.candidates.len())?;
+    // The global receipt must validate against the global margin, even if
+    // an independent motor slot uses a different runner-up.
+    let support = |i: u16| {
+        evidence
+            .blockage_support
+            .get(usize::from(i))
+            .copied()
+            .unwrap_or(0.)
+    };
+    let mut gap = 0.;
+    if evidence.blockage_support.iter().any(|&p| p > 0.) {
+        let mut top = [f32::NEG_INFINITY; 2];
+        for c in &receipt.candidates {
+            if let Some(raw) = c.final_logit {
+                let score = evidence.score(c, raw);
+                if score > top[0] {
+                    top = [score, top[0]];
+                } else {
+                    top[1] = top[1].max(score);
+                }
+            }
+        }
+        if top[1].is_finite() {
+            gap = top[0] - top[1];
+        }
+    }
     let mut best = None::<(u16, f32)>;
     let mut chosen_score = None;
     for candidate in &receipt.candidates {
@@ -207,7 +246,8 @@ pub(super) fn validate_arbitration(
         let Some(logit) = candidate.final_logit else {
             continue;
         };
-        let score = evidence.score(candidate, logit);
+        let score =
+            evidence.score(candidate, logit) - 2.0 * support(candidate.candidate_index) * gap;
         if !score.is_finite() {
             return Err(ScaffoldContractError::InvalidDecisionEvidence);
         }
@@ -215,7 +255,12 @@ pub(super) fn validate_arbitration(
             chosen_score = Some(score);
         }
         if best.is_none_or(|(index, maximum)| {
-            score > maximum || (score == maximum && candidate.candidate_index < index)
+            let precedes = if gap == 0. && support(candidate.candidate_index) != support(index) {
+                support(candidate.candidate_index) < support(index)
+            } else {
+                candidate.candidate_index < index
+            };
+            score > maximum || (score == maximum && precedes)
         }) {
             best = Some((candidate.candidate_index, score));
         }
@@ -233,4 +278,59 @@ pub(super) fn validate_arbitration(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alife_core::{ActionId, ActionTarget, CandidateActionFamily, Vec3f, WorldEntityId};
+
+    #[test]
+    fn locomotion_draw_tracks_entities_and_shifts_the_full_clock() {
+        let identity = |entity, x, kind| {
+            let (action, family) = match kind {
+                ActionKind::Move => (ActionId(101), CandidateActionFamily::Approach),
+                ActionKind::Look => (
+                    ActionKind::Look.canonical_id(),
+                    CandidateActionFamily::Inspect,
+                ),
+                _ => unreachable!(),
+            };
+            let candidate = ActionCandidate::new(
+                0,
+                action,
+                kind,
+                family,
+                CandidateObservationRef::None,
+                ActionTarget::new(entity, Some(Vec3f::new(x, 0., 1.))),
+                CandidateFeatureVector::zero(),
+                Confidence(1.),
+                NormalizedScalar(0.),
+                DurationTicks::new(1),
+                DurationTicks::new(1),
+            )
+            .unwrap();
+            GpuSelectorExplorationCandidateIdentity::from_candidate(&candidate).unwrap()
+        };
+        let entity = Some(WorldEntityId(7));
+        let first = identity(entity, 1., ActionKind::Move);
+        assert_eq!(first, identity(entity, 2., ActionKind::Move));
+        assert_ne!(
+            first,
+            identity(Some(WorldEntityId(8)), 1., ActionKind::Move)
+        );
+        assert_ne!(
+            identity(None, 1., ActionKind::Move),
+            identity(None, 2., ActionKind::Move)
+        );
+        let tick = 1u64 << 32;
+        for t in tick..tick + 4 {
+            assert_eq!(first.noise(30, t).to_bits(), 0x3e1b32b0);
+        }
+        assert_eq!(first.noise(30, tick + 4).to_bits(), 0x3fb199d6);
+        let look = identity(entity, 1., ActionKind::Look);
+        assert_ne!(look, identity(entity, 2., ActionKind::Look));
+        assert_eq!(look.noise(30, tick), bounded_noise(30, tick, look.digest));
+        assert_ne!(look.noise(30, tick), look.noise(30, tick + 1));
+    }
 }

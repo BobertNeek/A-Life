@@ -116,10 +116,11 @@ pub(super) fn ground_creatures(
         let mut surface = surface_mesh
             .height(root.translation)
             .unwrap_or(visual.surface_height);
-        if hearthling.is_some() {
+        if let Some(hearthling) = hearthling {
             // The Blender clips keep their lowest deformed vertex at local Y=0.
             // Sample both contacts on the same triangles used by the terrain renderer.
-            for x in [-0.20, 0.20] {
+            let radius = hearthling.contact_radius(&root);
+            for x in [-radius, radius] {
                 let contact = root.translation + root.rotation * Vec3::new(x, 0.0, 0.0);
                 surface = surface.max(surface_mesh.height(contact).unwrap_or(surface));
             }

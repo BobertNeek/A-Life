@@ -275,3 +275,175 @@ fn body_only_candidate_restore_is_exact_and_never_repeats_an_action_interval() {
         action.biology_after
     );
 }
+
+fn locomotion_bundle(
+    world: &HeadlessWorld,
+    direction: Vec3f,
+    orientation: Option<ActionId>,
+) -> MotorCommandBundle {
+    let make = |channel, id, target| {
+        ChannelCommand::new(
+            channel,
+            id,
+            target,
+            Vec3f::ZERO,
+            Intensity::new(1.).unwrap(),
+            DurationTicks::new(1),
+            0.,
+            Confidence::new(1.).unwrap(),
+            0,
+        )
+        .unwrap()
+    };
+    let mut channels = vec![make(
+        MotorChannel::Locomotion,
+        ActionKind::Move.canonical_id(),
+        Some(ActionTarget::new(None, Some(direction))),
+    )];
+    if let Some(turn) = orientation {
+        channels.push(make(MotorChannel::Orientation, turn, None));
+    }
+    MotorCommandBundle::new(
+        ORGANISM,
+        ExperienceSequenceId(world.tick().raw() + 1),
+        world.tick(),
+        channels,
+    )
+    .unwrap()
+}
+
+#[test]
+fn locomotion_and_body_turn_share_one_allowance_but_gaze_is_independent() {
+    for (angle, primitive, expected) in [
+        (15., HeadlessActionIds::TURN_LEFT, 20.),
+        (15., HeadlessActionIds::TURN_RIGHT, 10.),
+        (60., HeadlessActionIds::TURN_RIGHT, 20.),
+        (60., HeadlessActionIds::LOOK_RIGHT, 20.),
+    ] {
+        let (mut world, body) = fixture();
+        let yaw = f32::to_radians(angle);
+        let bundle = locomotion_bundle(
+            &world,
+            Vec3f::new(yaw.cos(), 0., yaw.sin()),
+            Some(primitive),
+        );
+        let receipt = world
+            .apply_registered_motor_bundle_with_shared_contact_priority(&bundle, body)
+            .unwrap();
+        assert_eq!(receipt.voluntary_time_allocated, 1.);
+        assert!((world.entity(body).unwrap().body_yaw.to_degrees() - expected).abs() < 1e-4);
+        if primitive == HeadlessActionIds::LOOK_RIGHT {
+            assert!(world.entity(body).unwrap().head_yaw < -0.3);
+        }
+        let expected_step = 0.1 * 0.56 * 0.4 * if angle > 30. { 0.5 } else { 1. };
+        assert!(
+            (receipt.voluntary_path - expected_step).abs() < 1e-5,
+            "{receipt:?}"
+        );
+    }
+}
+
+#[test]
+fn tapered_sweep_leaves_only_unused_time_for_immediate_withdrawal() {
+    let (mut world, body) = fixture();
+    let yaw = 20_f32.to_radians();
+    let center = 0.1 + 0.0056;
+    world
+        .editor_spawn_object(WorldEditorSpawnSpec {
+            label: "swept".into(),
+            kind: WorldObjectKind::Hazard,
+            organism_id: None,
+            position: Vec3f::new(center * yaw.cos(), 0., center * yaw.sin()),
+            nutrition: 0.,
+            hazard_pain: 0.4,
+            radius: 0.1,
+            token_id: None,
+        })
+        .unwrap();
+    let bundle = locomotion_bundle(&world, Vec3f::new(0.5, 0., 60_f32.to_radians().sin()), None);
+    let receipt = world
+        .apply_registered_motor_bundle_with_shared_contact_priority(&bundle, body)
+        .unwrap();
+    assert!((receipt.voluntary_time_allocated - 0.5).abs() < 1e-4);
+    assert!((receipt.reflex_time_allocated - 0.5).abs() < 1e-4);
+    assert!(receipt.withdrawal.unwrap().displacement.x < -0.04);
+    assert!((world.entity(body).unwrap().body_yaw - yaw).abs() < 1e-5);
+}
+
+#[test]
+fn carrying_mid_turn_continues_identically_after_restore() {
+    let (mut world, body) = fixture();
+    let toy = world
+        .editor_spawn_object(WorldEditorSpawnSpec {
+            label: "toy".into(),
+            kind: WorldObjectKind::Food,
+            organism_id: None,
+            position: Vec3f::new(0.3, 0., 0.),
+            nutrition: 0.5,
+            hazard_pain: 0.,
+            radius: 0.1,
+            token_id: None,
+        })
+        .unwrap();
+    let mut reaching = world.clone();
+    let mut reach = locomotion_bundle(&world, Vec3f::new(1., 0., 0.), None);
+    reach.channels.push(
+        ChannelCommand::new(
+            MotorChannel::Manipulation,
+            HeadlessActionIds::GRAB,
+            Some(ActionTarget::new(Some(toy), None)),
+            Vec3f::ZERO,
+            Intensity::new(1.).unwrap(),
+            DurationTicks::new(1),
+            0.,
+            Confidence::new(1.).unwrap(),
+            0,
+        )
+        .unwrap(),
+    );
+    let first = reaching
+        .apply_registered_motor_bundle(&reach, body)
+        .unwrap();
+    assert!((first.joint.execution.displacement.x - 0.0224).abs() < 1e-6);
+    assert_eq!(reaching.entity(toy).unwrap().carried_by, Some(ORGANISM));
+    reaching.try_advance_tick().unwrap();
+    let carry = locomotion_bundle(&reaching, Vec3f::new(1., 0., 0.), None);
+    let second = reaching
+        .apply_registered_motor_bundle(&carry, body)
+        .unwrap();
+    assert!((second.joint.execution.displacement.x - 0.0168).abs() < 1e-6);
+    let grab = ActionCommand::structured(
+        ORGANISM,
+        HeadlessActionIds::GRAB,
+        ActionKind::Hold,
+        ActionTarget::new(Some(toy), None),
+        Intensity::new(1.).unwrap(),
+        DurationTicks::new(1),
+        Confidence::new(1.).unwrap(),
+        0,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(world.apply_command(&grab).unwrap().execution.succeeded);
+    let target = Vec3f::new(-1., 0., 0.);
+    let advance = |world: &mut HeadlessWorld| {
+        let bundle = locomotion_bundle(world, target, None);
+        let r = world.apply_registered_motor_bundle(&bundle, body).unwrap();
+        world.try_advance_tick().unwrap();
+        r
+    };
+    for _ in 0..6 {
+        advance(&mut world);
+    }
+    let mut restored = PortableSaveFile::from_json_str(&snapshot(&world))
+        .unwrap()
+        .restore_headless_world()
+        .unwrap();
+    for _ in 0..6 {
+        assert_eq!(advance(&mut world), advance(&mut restored));
+        assert_eq!(snapshot(&world), snapshot(&restored));
+        assert_eq!(world.entity(toy).unwrap().carried_by, Some(ORGANISM));
+    }
+}

@@ -11,6 +11,7 @@ pub(super) const HOLD: usize = 17;
 // Walk and Carry walk share contacts but have different clip durations.
 const WALK_STRIDE: f32 = 0.2467;
 const RUN_STRIDE: f32 = 0.618;
+const PIVOT_RADIUS: f32 = 0.136;
 const FADE_SECONDS: f32 = 0.12;
 
 #[derive(Clone, Copy, Default)]
@@ -37,6 +38,11 @@ impl Pose {
 
 #[derive(Default)]
 pub(super) struct Locomotion {
+    committed: Pose,
+    speed: f32,
+    backing: bool,
+    reverse_pending: bool,
+    pivot: bool,
     from: Pose,
     shown: Pose,
     phase: f32,
@@ -60,8 +66,11 @@ impl HearthlingVisual {
             body: marker.body_yaw,
             head: marker.head_yaw,
         };
+        let scale = (transform.scale.z.abs() * self.stage_scale()).max(f32::EPSILON);
         let motion = &mut self.motion;
-        let delta = motion.advance(target, step, dt, held);
+        let previous = motion.shown;
+        let reset = held || marker.animation == CreatureAnimationState::Sleeping;
+        motion.advance(target, step, dt, reset, scale, self.carrying);
         if transform.translation.xz() != motion.shown.at {
             transform.translation.x = motion.shown.at.x;
             transform.translation.z = motion.shown.at.y;
@@ -70,29 +79,22 @@ impl HearthlingVisual {
         if transform.rotation != rotation {
             transform.rotation = rotation;
         }
-        if delta != Vec2::ZERO {
-            let scale =
-                (transform.scale.z.abs() * stage_art().stages[self.stage].scale).max(f32::EPSILON);
-            // Select once per observation. The last partial frame can be
-            // shorter than a normal step when rendering at a variable rate.
-            if step.changed {
-                motion.running =
-                    delta.length() / (dt * scale) > if motion.running { 0.42 } else { 0.58 };
-            }
-            let gait = if self.carrying {
-                CARRY_WALK
-            } else if motion.running {
-                RUN
+        if let Some(gait) = motion.gait {
+            // The radius and stride scale together for a planted pivot.
+            let cycles = if motion.pivot {
+                let yaw = motion.shown.body - previous.body;
+                yaw.sin().atan2(yaw.cos()).abs() * PIVOT_RADIUS / WALK_STRIDE
             } else {
-                WALK
+                let stride = if gait == RUN { RUN_STRIDE } else { WALK_STRIDE };
+                let distance = motion.shown.at.distance(previous.at);
+                let travel = distance / (stride * scale);
+                if motion.backing {
+                    -travel
+                } else {
+                    travel
+                }
             };
-            motion.gait = Some(gait);
-            let stride = if gait == RUN { RUN_STRIDE } else { WALK_STRIDE };
-            // A backing animal keeps its own heading. Reverse the cycle when
-            // its planted foot needs to travel forward relative to the body.
-            let reverse = delta.dot((rotation * Vec3::Z).xz()) < -0.5 * delta.length();
-            let travel = delta.length() / (stride * scale);
-            motion.phase = (motion.phase + if reverse { -travel } else { travel }).rem_euclid(1.);
+            motion.phase = (motion.phase + cycles).rem_euclid(1.);
         }
     }
 }
@@ -106,33 +108,78 @@ impl Locomotion {
         self.phase
     }
 
-    fn advance(&mut self, target: Pose, step: MotionStep, dt: f32, held: bool) -> Vec2 {
-        let previous = self.shown;
-        // A drag, drop, restore or relocation is not a stride. Rebase both
-        // ends so the first frame after release cannot walk back to the hand.
+    fn stop(&mut self) {
+        self.gait = None;
+        self.speed = 0.;
+        self.running = false;
+        self.backing = false;
+        self.reverse_pending = false;
+        self.pivot = false;
+    }
+
+    fn advance(
+        &mut self,
+        target: Pose,
+        step: MotionStep,
+        dt: f32,
+        held: bool,
+        scale: f32,
+        carrying: bool,
+    ) {
         let snap = !self.initialized
             || step.reset
             || held
             || self.held
-            || target.at.distance_squared(previous.at) > 1.0;
+            || target.at.distance_squared(self.committed.at) > 1.0;
         self.initialized = true;
         self.held = held;
         if snap {
             self.from = target;
             self.shown = target;
-            self.gait = None;
-            self.running = false;
-            return Vec2::ZERO;
+            self.committed = target;
+            self.stop();
+            return;
         }
         if dt <= 0.0 {
-            return Vec2::ZERO;
+            return;
         }
         if step.changed {
-            self.from = previous;
+            self.from = self.shown;
+            let delta = target.at - self.committed.at;
+            let yaw = target.body - self.committed.body;
+            self.committed = target;
+            let distance = delta.length();
+            self.pivot =
+                distance <= 0.001 && yaw.sin().atan2(yaw.cos()).abs() >= 2_f32.to_radians();
+            if distance == 0. && !self.pivot {
+                self.stop();
+            } else {
+                let elapsed = step.committed_seconds;
+                let alpha = 1. - (-elapsed / 0.15).exp();
+                self.speed += alpha * (distance / (scale * elapsed) - self.speed);
+                self.running = !self.pivot && self.speed >= if self.running { 0.75 } else { 0.90 };
+                if !self.pivot {
+                    let forward = (body_rotation(target.body) * Vec3::Z).xz();
+                    let reverse = delta.dot(forward) < -0.5 * distance;
+                    if reverse != self.backing && self.reverse_pending {
+                        self.backing = reverse;
+                    }
+                    self.reverse_pending = reverse != self.backing;
+                } else {
+                    self.reverse_pending = false;
+                }
+                self.gait = Some(if carrying {
+                    CARRY_WALK
+                } else if self.running {
+                    RUN
+                } else {
+                    WALK
+                });
+            }
+        } else if step.stalled {
+            self.stop();
         }
         self.shown = self.from.interpolate(target, step.fraction);
-        self.gait = None;
-        self.shown.at - previous.at
     }
 
     fn sample(&self, clip: usize) -> Option<f32> {
@@ -218,42 +265,133 @@ mod tests {
     }
 
     #[test]
-    fn steps_follow_rendered_travel_at_every_age_and_settle_when_blocked() {
+    fn committed_speed_controls_gait_across_worker_gaps_and_life_stages() {
         for stage in stage_art().stages.keys() {
-            let mut visual = HearthlingVisual::new(Default::default());
-            visual.stage = stage.as_str();
-            let mut marker = marker();
-            let mut root = Transform::from_scale(Vec3::splat(1.25));
-            let scale = root.scale.z * stage_art().stages[visual.stage].scale;
-            let mut clock = motion_clock::MotionClock::default();
-            let dt = 1. / 60.;
-            for frame in 0..6 {
+            for fps in [30, 60, 120] {
+                let mut visual = HearthlingVisual::new(Default::default());
+                visual.stage = stage.as_str();
+                let mut marker = marker();
+                let mut root = Transform::from_scale(Vec3::splat(1.25));
+                let scale = visual.stage_scale();
+                assert!((visual.contact_radius(&root) - 0.25 * scale).abs() < 1e-6);
+                let mut clock = motion_clock::MotionClock::default();
+                let dt = 1. / fps as f32;
                 visual.present(&marker, &mut root, clock.advance(1, dt, false), dt, false);
-                assert_eq!(visual.motion.gait, None, "blocked frame {frame}");
-            }
-            for (tick, gait, stride) in [
-                (2, WALK, WALK_STRIDE),
-                (3, RUN, RUN_STRIDE),
-                (4, CARRY_WALK, WALK_STRIDE),
-            ] {
-                visual.carrying = gait == CARRY_WALK;
-                let start = root.translation.x;
-                let phase = visual.motion.phase;
-                marker.base_translation.x += stride * scale * 0.125;
-                for frame in 1..=6 {
-                    let step = clock.advance(tick, dt, false);
-                    visual.present(&marker, &mut root, step, dt, false);
-                    let cycles = 0.125 * frame as f32 / 6.;
-                    assert_eq!(visual.motion.gait, Some(gait));
-                    assert!((root.translation.x - start - stride * scale * cycles).abs() < 1e-5);
-                    assert!((visual.motion.phase - phase - cycles).abs() < 1e-5);
+                let mut tick = 1;
+                for (speed, gait) in [(0.8, WALK), (2., RUN), (0.6, CARRY_WALK)] {
+                    visual.carrying = gait == CARRY_WALK;
+                    for n in 0..12 {
+                        let advance = 1 + n % 2;
+                        tick += advance;
+                        marker.base_translation.x += speed * scale * advance as f32 / 20.;
+                        for frame in 0..(fps / 10 + (n as i32 % 3 - 1) * fps / 30) {
+                            let step = clock.advance(tick, dt, false);
+                            let before = root.translation.x;
+                            let phase = visual.motion.phase;
+                            visual.present(&marker, &mut root, step, dt, false);
+                            if gait != RUN || n >= 1 {
+                                assert_eq!(
+                                    visual.motion.gait,
+                                    Some(gait),
+                                    "{stage} {fps} {n} {frame}"
+                                );
+                            }
+                            let stride = if visual.motion.running && !visual.carrying {
+                                RUN_STRIDE
+                            } else {
+                                WALK_STRIDE
+                            };
+                            let expected = (phase
+                                + (root.translation.x - before) / (stride * scale * 1.25))
+                                .rem_euclid(1.);
+                            assert!((visual.motion.phase - expected).abs() < 1e-5);
+                        }
+                    }
                 }
+                for _ in 0..fps {
+                    let step = clock.advance(tick, dt, false);
+                    let phase = visual.motion.phase;
+                    let at = root.translation;
+                    visual.present(&marker, &mut root, step, dt, false);
+                    if at == root.translation {
+                        assert_eq!(phase, visual.motion.phase);
+                    }
+                    assert_eq!(visual.motion.gait.is_none(), step.stalled);
+                }
+                assert_eq!(visual.motion.gait, None);
+                marker.base_translation.x += 0.02;
+                visual.present(
+                    &marker,
+                    &mut root,
+                    clock.advance(tick + 1, dt, false),
+                    dt,
+                    false,
+                );
+                assert!(visual.motion.gait.is_some());
+                visual.present(
+                    &marker,
+                    &mut root,
+                    clock.advance(tick + 2, dt, false),
+                    dt,
+                    false,
+                );
+                assert_eq!(visual.motion.gait, None);
             }
-            let phase = visual.motion.phase;
-            visual.present(&marker, &mut root, clock.advance(5, dt, false), dt, false);
-            assert_eq!(visual.motion.gait, None);
-            assert_eq!(visual.motion.phase, phase);
         }
+    }
+
+    #[test]
+    fn pivots_step_once_and_backing_needs_two_committed_observations() {
+        let mut visual = HearthlingVisual::new(Default::default());
+        let mut root = Transform::from_scale(Vec3::splat(1.25));
+        let mut marker = marker();
+        let mut clock = motion_clock::MotionClock::default();
+        let dt = 0.025;
+        for _ in 0..2 {
+            visual.present(&marker, &mut root, clock.advance(1, dt, false), dt, false);
+        }
+        for tick in 2..=3 {
+            visual.carrying = tick == 3;
+            marker.base_translation.x += 0.0005;
+            marker.body_yaw += 20_f32.to_radians();
+            for _ in 0..2 {
+                visual.present(
+                    &marker,
+                    &mut root,
+                    clock.advance(tick, dt, false),
+                    dt,
+                    false,
+                );
+                assert_eq!(
+                    visual.motion.gait,
+                    Some(if visual.carrying { CARRY_WALK } else { WALK })
+                );
+                assert!(
+                    (visual.motion.phase - visual.motion.shown.body * PIVOT_RADIUS / WALK_STRIDE)
+                        .abs()
+                        < 1e-5
+                );
+            }
+        }
+        for tick in 4..=7 {
+            marker.base_translation.x += if tick < 6 { -0.02 } else { 0.02 };
+            for _ in 0..2 {
+                visual.present(
+                    &marker,
+                    &mut root,
+                    clock.advance(tick, dt, false),
+                    dt,
+                    false,
+                );
+                assert_eq!(visual.motion.backing, matches!(tick, 5 | 6));
+            }
+        }
+        marker.animation = CreatureAnimationState::Sleeping;
+        let phase = visual.motion.phase;
+        marker.body_yaw += 0.4;
+        visual.present(&marker, &mut root, clock.advance(8, dt, false), dt, false);
+        assert_eq!(phase, visual.motion.phase);
+        assert_eq!(visual.motion.gait, None);
     }
 
     #[test]
@@ -284,7 +422,10 @@ mod tests {
         );
         assert!((root.rotation * Vec3::Z).abs_diff_eq(Vec3::NEG_X, 1e-5));
         assert!((visual.motion.head_yaw() - 0.3).abs() < 1e-5);
-        assert!(visual.motion.phase > 0.9, "backing up reverses the cycle");
+        assert!(
+            !visual.motion.backing,
+            "one observation cannot reverse the cycle"
+        );
         let phase = visual.motion.phase;
         let midway = root;
         visual.present(&marker, &mut root, clock.advance(2, 1., true), 0., false);

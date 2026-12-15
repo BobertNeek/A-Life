@@ -16,6 +16,8 @@ pub(super) struct MotionStep {
     pub reset: bool,
     pub fraction: f32,
     pub tick: f32,
+    pub committed_seconds: f32,
+    pub stalled: bool,
 }
 
 impl MotionClock {
@@ -30,6 +32,11 @@ impl MotionClock {
                 || self.last.is_none_or(|last| {
                     tick < last || tick - last > u64::from(alife_world::WORLD_TICKS_PER_SECOND)
                 }));
+        let committed_seconds = if changed && !reset {
+            (tick - self.last.unwrap()) as f32 / alife_world::WORLD_TICKS_PER_SECOND as f32
+        } else {
+            0.0
+        };
         if changed {
             self.from_tick = if reset {
                 tick as f32
@@ -47,21 +54,24 @@ impl MotionClock {
             self.since_commit = 0.0;
             self.elapsed = 0.0;
         }
-        self.elapsed = (self.elapsed + dt).min(self.duration);
+        self.elapsed += dt;
         MotionStep {
             changed,
             reset,
+            committed_seconds,
             ..self.sample(tick)
         }
     }
 
     fn sample(&self, tick: u64) -> MotionStep {
         let fraction = if self.duration > 0.0 {
-            self.elapsed / self.duration
+            (self.elapsed / self.duration).min(1.0)
         } else {
             1.0
         };
         MotionStep {
+            committed_seconds: 0.0,
+            stalled: self.elapsed - self.duration >= 0.25,
             changed: false,
             reset: false,
             fraction,
@@ -73,6 +83,17 @@ impl MotionClock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stall_begins_a_quarter_second_after_interpolation_finishes() {
+        let mut clock = MotionClock::default();
+        clock.advance(4, 0.05, false);
+        let first = clock.advance(7, 0.05, false);
+        assert_eq!(first.committed_seconds, 0.15);
+        assert_eq!(first.fraction, 1.);
+        assert!(!clock.advance(7, 0.249, false).stalled);
+        assert!(clock.advance(7, 0.002, false).stalled);
+    }
 
     #[test]
     fn worker_gaps_share_the_whole_interval_and_never_extrapolate() {

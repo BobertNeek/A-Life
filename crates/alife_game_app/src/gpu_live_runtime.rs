@@ -25,6 +25,8 @@ mod journal_capacity_tests;
 #[cfg(all(test, feature = "gpu-tests"))]
 mod journal_worker_poll_tests;
 mod live_policy;
+#[cfg(all(test, not(feature = "foundation-training")))]
+mod locomotion_trace;
 mod neural_receptor_cache;
 #[cfg(test)]
 mod newborn_admission_tests;

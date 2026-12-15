@@ -531,6 +531,14 @@ pub(super) struct HearthlingVisual {
 }
 
 impl HearthlingVisual {
+    fn stage_scale(&self) -> f32 {
+        stage_art().stages[self.stage].scale
+    }
+
+    pub(super) fn contact_radius(&self, root: &Transform) -> f32 {
+        0.20 * root.scale.x.abs() * self.stage_scale()
+    }
+
     pub(super) fn new(appearance: CreatureAppearanceGenome) -> Self {
         Self {
             appearance,

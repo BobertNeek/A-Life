@@ -323,7 +323,12 @@ fn game_candidate_arbitration_score(state:GpuGameExplorationState, stride:u32, i
   let base = identity_base + candidate.candidate_index * 4u;
   let identity = vec4<u32>(frame_payload_words[base], frame_payload_words[base + 1u],
     frame_payload_words[base + 2u], frame_payload_words[base + 3u]);
-  return logit + scale * game_exploration_noise(state, identity);
+  var draw = state;
+  if (candidate.kind == ACTION_KIND_MOVE) {
+    // Shift the entire u64 clock, preserving the high word's low two bits.
+    draw.tick = vec2<u32>((state.tick.x >> 2u) | (state.tick.y << 30u), state.tick.y >> 2u);
+  }
+  return logit + scale * game_exploration_noise(draw, identity);
 }
 
 const INVALID_BLOCKAGE_TAIL:u32 = 0xffffffffu;

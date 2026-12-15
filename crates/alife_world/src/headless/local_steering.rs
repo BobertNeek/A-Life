@@ -452,6 +452,89 @@ mod tests {
         command(HeadlessActionIds::APPROACH, Some(target), None)
     }
 
+    #[test]
+    fn opposite_commands_pivot_before_advancing_and_never_flip() {
+        for sign in [-1., 1.] {
+            let (mut world, _) = world(vec![], 0.2);
+            let back = command(
+                ActionKind::Move.canonical_id(),
+                None,
+                Some(Vec3f::new(-3., 0., sign * 0.)),
+            );
+            for n in 1..=9 {
+                let result = world.apply_command(&back).unwrap();
+                let agent = world.agent_for(ORGANISM).unwrap();
+                assert!(result.execution.succeeded);
+                assert!(signed_turn(agent.body_yaw, n as f32 * BODY_TURN_STEP).abs() < 1e-5);
+                if n <= 5 {
+                    assert_eq!(result.execution.physical.displacement, Vec3f::ZERO);
+                }
+            }
+            assert!(world.agent_for(ORGANISM).unwrap().position.x < 0.);
+        }
+        let (mut world, _) = world(vec![], 0.2);
+        world.terrain = None;
+        // Relative goals keep both targets in range throughout the test.
+        for n in 0..200 {
+            let agent = world.agent_for(ORGANISM).unwrap();
+            let before = agent.body_yaw;
+            let point = add(
+                agent.position,
+                Vec3f::new(if n % 2 == 0 { -1. } else { 1. }, 0., 0.),
+            );
+            let cmd = command(ActionKind::Move.canonical_id(), None, Some(point));
+            let step = world.apply_command(&cmd).unwrap();
+            let after = world.agent_for(ORGANISM).unwrap().body_yaw;
+            assert!(step.execution.succeeded);
+            assert!(signed_turn(before, after).abs() <= BODY_TURN_STEP + 1e-6);
+            assert!(step.execution.physical.displacement.x >= 0.);
+            if n % 2 == 0 {
+                assert_eq!(step.execution.physical.displacement, Vec3f::ZERO);
+            }
+            world.try_advance_tick().unwrap();
+        }
+    }
+
+    #[test]
+    fn embodied_gaits_follow_growth_carry_and_arousal() {
+        use alife_core::DevelopmentStage::*;
+        for (stage, scale) in [
+            (Hatchling, 0.56),
+            (Juvenile, 0.68),
+            (Adolescent, 0.86),
+            (Adult, 1.),
+            (Elder, 0.99),
+        ] {
+            for (carrying, walk) in [(false, 0.8), (true, 0.6)] {
+                for (arousal, flee, speed) in [
+                    (0.35, false, walk),
+                    (0.575, false, (walk + 2.) / 2.),
+                    (0.8, false, 2.),
+                    (0., true, 2.),
+                ] {
+                    assert!(
+                        (voluntary_speed(stage, carrying, arousal, flee) - scale * speed).abs()
+                            < 1e-5
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn voluntary_flee_turns_before_escape() {
+        let (mut world, target) = world(vec![], 0.2);
+        let flee = command(
+            HeadlessActionIds::FLEE,
+            Some(target),
+            Some(Vec3f::new(2., 0., 0.)),
+        );
+        let result = world.apply_command(&flee).unwrap();
+        assert!(result.execution.succeeded);
+        assert_eq!(result.execution.physical.displacement, Vec3f::ZERO);
+        assert!((world.agent_for(ORGANISM).unwrap().body_yaw - BODY_TURN_STEP).abs() < 1e-6);
+    }
+
     fn low_blocker() -> [f32; 6] {
         [0.26, -0.15, 0.45, 0.15, 0.0, 0.2]
     }
@@ -465,17 +548,13 @@ mod tests {
             .is_some());
         let first = world.apply_command(&approach(target)).unwrap();
         assert!(first.execution.succeeded);
-        assert!(first.execution.physical.displacement.z.abs() > 0.05);
+        assert!((world.agent_for(ORGANISM).unwrap().body_yaw.abs() - BODY_TURN_STEP).abs() < 1e-5);
         assert!(distance(first.execution.physical.displacement, Vec3f::ZERO) <= MOVE_STEP + 0.0001);
-        assert_eq!(
-            world
-                .agent_for(ORGANISM)
-                .unwrap()
-                .local_steering
-                .unwrap()
-                .non_progress_steps,
-            0
-        );
+        assert!(world
+            .agent_for(ORGANISM)
+            .unwrap()
+            .local_steering
+            .is_none_or(|s| s.non_progress_steps == 0));
         for _ in 0..60 {
             let before = world.agent_for(ORGANISM).unwrap().position;
             if distance(before, world.entity(target).unwrap().position) < 0.2 {
@@ -541,6 +620,14 @@ mod tests {
                 .execution
                 .succeeded
         );
+        assert!(world.agent_for(ORGANISM).unwrap().body_yaw < 0.0);
+        assert!(
+            world
+                .apply_command(&intermediate)
+                .unwrap()
+                .execution
+                .succeeded
+        );
         assert!(world.agent_for(ORGANISM).unwrap().position.z < 0.0);
     }
 
@@ -561,7 +648,7 @@ mod tests {
         assert!(direct.execution.physical.displacement.x > 0.09);
         let protected = carrying.apply_command(&approach(target)).unwrap();
         assert!(protected.execution.succeeded);
-        assert!(protected.execution.physical.displacement.z.abs() > 0.05);
+        assert!((carrying.entity(actor).unwrap().body_yaw.abs() - BODY_TURN_STEP).abs() < 1e-5);
         assert_eq!(carrying.entity(ball).unwrap().carried_by, Some(ORGANISM));
         assert!(!carrying.entity(ball).unwrap().activity_hold);
         assert!(protected.grip_transfers.is_empty());

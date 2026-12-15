@@ -52,6 +52,32 @@ fn coincident_terrain_food_stays_visible_and_eat_pickup_precedes_consumption() {
             .unwrap();
         let agent = world.entity_id("agent").unwrap();
         let food = world.entity_id("food").unwrap();
+        // This is a sensing fixture. Face the endpoint in legal increments
+        // before checking the last full step and exact short arrival.
+        let mut remaining = angle.abs();
+        while remaining > 1e-6 {
+            let fraction = (remaining / 20_f32.to_radians()).min(1.);
+            let turn = alife_core::ActionCommand::structured(
+                ORGANISM,
+                if angle > 0. {
+                    HeadlessActionIds::TURN_LEFT
+                } else {
+                    HeadlessActionIds::TURN_RIGHT
+                },
+                alife_core::ActionKind::Look,
+                alife_core::ActionTarget::NONE,
+                alife_core::Intensity::new(fraction).unwrap(),
+                alife_core::DurationTicks::new(1),
+                alife_core::Confidence::new(1.).unwrap(),
+                0,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            assert!(world.apply_command(&turn).unwrap().execution.succeeded);
+            remaining -= 20_f32.to_radians();
+        }
         let approach = chosen_point_approach(food, target);
         let mut grab = None;
         for snapped in [false, true] {

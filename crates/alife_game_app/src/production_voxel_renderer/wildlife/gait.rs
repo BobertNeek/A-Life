@@ -157,6 +157,8 @@ mod tests {
             reset: false,
             fraction,
             tick: fraction,
+            committed_seconds: 0.05,
+            stalled: false,
         }
     }
 
