@@ -68,6 +68,7 @@ pub(crate) use camera_navigation::{
 #[cfg(feature = "gpu-runtime")]
 pub(crate) use ux_input::try_hud_input_between_ticks;
 pub(crate) mod care_dock;
+pub(crate) mod classical_soundtrack;
 mod creature_grounding;
 #[cfg(feature = "gpu-runtime")]
 mod field_signs;

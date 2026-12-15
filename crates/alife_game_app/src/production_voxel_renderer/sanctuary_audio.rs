@@ -5,7 +5,7 @@
 use std::f32::consts::TAU;
 use std::sync::{
     atomic::{AtomicBool, AtomicU8, Ordering},
-    Arc,
+    mpsc, Arc, Mutex,
 };
 use std::time::Duration;
 
@@ -16,10 +16,11 @@ use bevy::{
         PlaybackSettings, Source, Volume,
     },
     ecs::prelude::{Commands, Component, Query, Res, ResMut, Resource, With},
-    prelude::{App, Startup, TypePath, Update},
+    prelude::{App, Startup, Time, TypePath, Update},
     window::{PrimaryWindow, Window},
 };
 
+use super::classical_soundtrack::{self, SoundtrackMood, SOUNDTRACK_SAMPLE_RATE_HZ};
 use crate::player_settings::{AudioSettings, DynamicRangeMode};
 
 const SAMPLE_RATE_HZ: u32 = 44_100;
@@ -374,21 +375,7 @@ fn synthesize_ambient_loop() -> Arc<[f32]> {
 }
 
 fn synthesize_music_loop() -> Arc<[f32]> {
-    // Seamless 8.0s gentle sanctuary pentatonic arpeggio bed.
-    let notes = [261.5_f32, 329.5, 392.0, 440.0, 523.25, 392.0, 329.5, 293.5];
-    let mut segs = Vec::with_capacity(notes.len());
-    for (idx, &freq) in notes.iter().enumerate() {
-        segs.push(ToneSegment {
-            start_sec: idx as f32 * 1.0,
-            dur_sec: 1.45,
-            freq_start: freq,
-            freq_end: freq,
-            amp: 0.14,
-            harmonic: 0.18,
-            pan: if idx % 2 == 0 { -0.25 } else { 0.25 },
-        });
-    }
-    render_segments(8.0, &segs)
+    classical_soundtrack::synthesize_movement(SoundtrackMood::Day)
 }
 
 pub(crate) fn synthesize_cue(cue: AudioCue, spatial_enabled: bool) -> Arc<[f32]> {
@@ -667,16 +654,29 @@ pub(crate) fn synthesize_cue(cue: AudioCue, spatial_enabled: bool) -> Arc<[f32]>
     }
 }
 
+#[derive(Component, Clone, Copy, Debug)]
+pub(crate) struct SoundtrackTrack {
+    mood: SoundtrackMood,
+    blend: f32,
+}
+
+#[derive(Resource, Default)]
+struct SoundtrackLoader {
+    rx: Mutex<Option<mpsc::Receiver<(SoundtrackMood, Arc<[f32]>)>>>,
+}
+
 pub(crate) fn install(app: &mut App, dry_run: bool) {
     // Silent captures disable AudioPlugin before it creates the mixer.
     // Registering playback systems without it requires a missing AudioOutput.
     let dry_run = dry_run || !app.is_plugin_added::<bevy::audio::AudioPlugin>();
     app.init_resource::<AudioEventQueue>()
         .init_resource::<AudioMixAtomics>()
+        .init_resource::<SoundtrackLoader>()
         .insert_resource(AudioDryRun(dry_run));
     if !dry_run {
         app.add_audio_source::<ProceduralSound>()
-            .add_systems(Startup, spawn_ambient_and_music_loops);
+            .add_systems(Startup, spawn_ambient_and_music_loops)
+            .add_systems(Update, poll_soundtrack_tracks);
     }
     app.add_systems(Update, (sync_audio_buses, dispatch_audio_events));
 }
@@ -685,6 +685,7 @@ fn spawn_ambient_and_music_loops(
     mut commands: Commands,
     mut sounds: ResMut<Assets<ProceduralSound>>,
     atomics: Res<AudioMixAtomics>,
+    loader: Res<SoundtrackLoader>,
     settings: Option<Res<super::settings_runtime::PlayerSettingsState>>,
 ) {
     let audio = settings
@@ -699,13 +700,6 @@ fn spawn_ambient_and_music_loops(
         looping: true,
         atomics: atomics.clone(),
     });
-    let music = sounds.add(ProceduralSound {
-        samples: synthesize_music_loop(),
-        sample_rate: SAMPLE_RATE_HZ,
-        channels: CHANNELS,
-        looping: true,
-        atomics: atomics.clone(),
-    });
     commands.spawn((
         AudioBus::Ambient,
         AudioPlayer(ambient),
@@ -715,23 +709,81 @@ fn spawn_ambient_and_music_loops(
             true,
         ))),
     ));
-    commands.spawn((
-        AudioBus::Music,
-        AudioPlayer(music),
-        PlaybackSettings::LOOP.with_volume(Volume::Linear(effective_bus_gain(
-            &audio,
-            AudioBus::Music,
-            true,
-        ))),
-    ));
+
+    // Synthesize the three classical chamber movements off the main thread so
+    // startup stays instantaneous and each movement fades in cleanly once ready.
+    let (tx, rx) = mpsc::channel();
+    if let Ok(mut guard) = loader.rx.lock() {
+        *guard = Some(rx);
+    }
+    let _ = std::thread::Builder::new()
+        .name("alife-soundtrack-synth".to_string())
+        .spawn(move || {
+            for mood in SoundtrackMood::ALL {
+                let pcm = classical_soundtrack::synthesize_movement(mood);
+                if tx.send((mood, pcm)).is_err() {
+                    break;
+                }
+            }
+        });
 }
 
+fn poll_soundtrack_tracks(
+    mut commands: Commands,
+    loader: Res<SoundtrackLoader>,
+    mut sounds: ResMut<Assets<ProceduralSound>>,
+    atomics: Res<AudioMixAtomics>,
+) {
+    let mut ready = Vec::new();
+    let mut disconnected = false;
+    if let Ok(mut guard) = loader.rx.lock() {
+        if let Some(rx) = guard.as_ref() {
+            loop {
+                match rx.try_recv() {
+                    Ok(item) => ready.push(item),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if disconnected {
+            *guard = None;
+        }
+    }
+    for (mood, samples) in ready {
+        let handle = sounds.add(ProceduralSound {
+            samples,
+            sample_rate: SOUNDTRACK_SAMPLE_RATE_HZ,
+            channels: CHANNELS,
+            looping: true,
+            atomics: atomics.clone(),
+        });
+        commands.spawn((
+            AudioBus::Music,
+            SoundtrackTrack { mood, blend: 0.0 },
+            AudioPlayer(handle),
+            PlaybackSettings::LOOP.with_volume(Volume::Linear(0.0)),
+        ));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn sync_audio_buses(
     settings: Option<Res<super::settings_runtime::PlayerSettingsState>>,
     atomics: Res<AudioMixAtomics>,
     windows: Query<&Window, With<PrimaryWindow>>,
+    time: Option<Res<Time<bevy::time::Real>>>,
+    #[cfg(feature = "gpu-runtime")] runtime: Option<
+        bevy::ecs::system::NonSend<super::ProductionGpuBrainRuntimeResource>,
+    >,
+    #[cfg(feature = "gpu-runtime")] committed_climate: Option<
+        Res<crate::bevy_shell::LastCommittedIslandClimate>,
+    >,
     mut global_volume: Option<ResMut<GlobalVolume>>,
-    mut sinks: Query<(&AudioBus, &mut AudioSink)>,
+    mut sinks: Query<(&AudioBus, Option<&mut SoundtrackTrack>, &mut AudioSink)>,
 ) {
     let audio = settings
         .as_deref()
@@ -746,8 +798,29 @@ pub(crate) fn sync_audio_buses(
         global.volume = Volume::Linear(1.0);
     }
 
-    for (bus, mut sink) in &mut sinks {
-        let gain = effective_bus_gain(&audio, *bus, focused);
+    #[cfg(feature = "gpu-runtime")]
+    let climate = runtime
+        .as_deref()
+        .and_then(|r| r.runtime.world().island_climate())
+        .or_else(|| committed_climate.as_deref().and_then(|c| c.0));
+    #[cfg(not(feature = "gpu-runtime"))]
+    let climate = None;
+    let active_mood = SoundtrackMood::from_climate(climate);
+    let dt = time.as_deref().map_or(0.016, |t| t.delta_secs()).min(0.25);
+    let fade_alpha = 1.0 - (-0.45 * dt).exp();
+
+    for (bus, soundtrack, mut sink) in &mut sinks {
+        let base_gain = effective_bus_gain(&audio, *bus, focused);
+        let gain = if let Some(mut track) = soundtrack {
+            let target = if track.mood == active_mood { 1.0 } else { 0.0 };
+            track.blend += (target - track.blend) * fade_alpha;
+            if track.blend < 0.0005 && target == 0.0 {
+                track.blend = 0.0;
+            }
+            base_gain * track.blend
+        } else {
+            base_gain
+        };
         sink.set_volume(Volume::Linear(gain));
     }
 }
