@@ -34,9 +34,26 @@ fn ready_parent_world() -> HeadlessWorld {
             .into_iter()
             .find_map(|(id, body)| (id == parent).then_some(body))
             .unwrap();
+        let sex = if parent == PARENTS[0] {
+            alife_world::AppearanceSex::Female
+        } else {
+            alife_world::AppearanceSex::Male
+        };
+        let appearance = (1..100)
+            .map(|n| {
+                CreatureAppearanceGenome::founder_for_species(
+                    (parent.raw() - 1) as u8,
+                    0xA11F_7100 + n,
+                )
+            })
+            .find(|a| a.sex() == sex)
+            .unwrap()
+            .with_body_phenotype(&phenotype.body);
         world
             .register_organism_record(
-                WorldOrganismRecord::newborn(parent, body, genome, phenotype, Tick::ZERO).unwrap(),
+                WorldOrganismRecord::newborn(parent, body, genome, phenotype, Tick::ZERO)
+                    .unwrap()
+                    .with_missing_birth_appearance(appearance),
             )
             .unwrap();
     }
@@ -67,6 +84,21 @@ fn ready_parent_world() -> HeadlessWorld {
         assert!(!record.biochemistry().body.sleeping);
         assert!(record.biochemistry().homeostasis.drives.brain_atp >= 0.25);
     }
+    let partner = world.entity_id("parent-b").unwrap();
+    let push = alife_world::HeadlessWorldCommand::push(PARENTS[0], partner).unwrap();
+    assert!(world.apply_command(&push).unwrap().execution.succeeded);
+    world.try_advance_tick().unwrap();
+    let due = world
+        .organism_registry()
+        .get(PARENTS[0])
+        .unwrap()
+        .pregnancy()
+        .unwrap()
+        .due_at;
+    while world.tick().raw() + 1 < due.raw() {
+        world.try_advance_tick_with_body_events(&rest).unwrap();
+    }
+    assert_eq!(world.organism_registry().len(), 2);
     world
 }
 
@@ -124,7 +156,7 @@ fn natural_newborn_checkpoint_and_reopened_save_keep_the_live_inherited_appearan
     let mut world = ready_parent_world();
     let mut appearances = CreatureAppearanceCache::default();
     let mut summaries = Vec::new();
-    for (index, record) in parent_records(&world).iter().enumerate() {
+    for record in &parent_records(&world) {
         appearances.admit(record).unwrap();
         let (_, resident) = GpuLiveBrainRuntime::compile_birth(
             &world,
@@ -133,7 +165,7 @@ fn natural_newborn_checkpoint_and_reopened_save_keep_the_live_inherited_appearan
             record.organism_id(),
         )
         .unwrap();
-        let mut saved = checkpoint_creature_save_state(
+        let saved = checkpoint_creature_save_state(
             appearances
                 .get(record.organism_id(), record.genome().id)
                 .unwrap(),
@@ -142,9 +174,6 @@ fn natural_newborn_checkpoint_and_reopened_save_keep_the_live_inherited_appearan
             BrainScaleTier::Nano512,
         )
         .unwrap();
-        saved.appearance =
-            CreatureAppearanceGenome::founder_for_species(index as u8, 0xA11F_7100 + index as u64)
-                .with_body_phenotype(&record.phenotype().body);
         summaries.push(saved);
     }
     appearances.seed_saved(&summaries).unwrap();

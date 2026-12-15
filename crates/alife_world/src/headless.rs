@@ -54,7 +54,7 @@ use crate::ecology::{
 };
 use crate::habitat::{
     HabitatActor, HabitatAuthority, HabitatAuthorityError, HabitatBreedingKind,
-    HabitatBreedingRequest, HabitatId,
+    HabitatBreedingRequest,
 };
 use crate::organism::{
     FoundationComparisonProjection, OrganismRegistryError, WorldOrganismRecord,
@@ -1539,6 +1539,7 @@ mod inspection_panel;
 pub use inspection_panel::{InspectionPanel, InspectionReveal};
 pub(crate) mod food_consequences;
 pub use food_consequences::FoodConsequence;
+mod gestation;
 mod local_steering;
 mod mating_reach;
 pub use local_steering::LocalSteeringState;
@@ -1843,9 +1844,6 @@ impl PeerPush {
 struct MateEncounter {
     maternal_id: OrganismId,
     paternal_id: OrganismId,
-    maternal_position: Vec3f,
-    paternal_position: Vec3f,
-    habitat_id: HabitatId,
     in_contact: bool,
     scent: f32,
 }
@@ -2906,29 +2904,8 @@ impl HeadlessWorld {
                     if trial >= fertility {
                         continue;
                     }
-                    let midpoint = Vec3f::new(
-                        (pair.maternal_position.x + pair.paternal_position.x) * 0.5,
-                        (pair.maternal_position.y + pair.paternal_position.y) * 0.5,
-                        (pair.maternal_position.z + pair.paternal_position.z) * 0.5,
-                    );
-                    midpoint.validate()?;
-                    // Nearby parents can stand around a terrain obstacle corner
-                    // whose midpoint is unwalkable. Prefer that midpoint, then
-                    // a supported parent position, without aborting the tick
-                    // or reserving an identity when no position is available.
-                    if let Some(position) =
-                        [midpoint, pair.maternal_position, pair.paternal_position]
-                            .into_iter()
-                            .find(|position| {
-                                candidate
-                                    .terrain
-                                    .as_ref()
-                                    .is_none_or(|terrain| terrain.walkable(position.x, position.z))
-                            })
-                    {
-                        conception_pair = Some((pair, position));
-                        break;
-                    }
+                    conception_pair = Some(pair);
+                    break;
                 }
             }
         }
@@ -2943,132 +2920,18 @@ impl HeadlessWorld {
         }
         candidate.prune_ingestion_observations();
 
-        if let Some((pair, child_position)) = conception_pair {
-            let maternal_id = pair.maternal_id;
-            let paternal_id = pair.paternal_id;
-            let habitat_id = pair.habitat_id;
-            let mut conception_seed = candidate.seed
-                ^ next_tick.raw().rotate_left(17)
-                ^ maternal_id.raw().rotate_left(31)
-                ^ paternal_id.raw().rotate_right(11)
-                ^ 0xC0A1_CE71_4A2D_0001;
-            conception_seed =
-                (conception_seed ^ (conception_seed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            conception_seed =
-                (conception_seed ^ (conception_seed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            conception_seed ^= conception_seed >> 31;
-            if conception_seed == 0 {
-                conception_seed = 1;
-            }
-
-            let maternal_genome = candidate
-                .organism_registry
-                .get(maternal_id)
-                .ok_or(ScaffoldContractError::InvalidId)?
-                .genome();
-            let paternal_genome = candidate
-                .organism_registry
-                .get(paternal_id)
-                .ok_or(ScaffoldContractError::InvalidId)?
-                .genome();
-            let allow_mutation = !candidate
-                .island_dressing_state()
-                .is_some_and(|island| island.offspring_mutations_disabled);
-            let conception = alife_core::CreatureGenome::reproduce_with_mutation(
-                maternal_genome,
-                paternal_genome,
-                conception_seed,
-                allow_mutation,
-            )
-            .and_then(|genome| {
-                let phenotype = genome.express()?;
-                Ok((genome, phenotype))
-            });
-            let conception = match conception {
-                Ok(child) => Some(child),
-                Err(
+        if let Some(pair) = conception_pair {
+            match candidate.conceive(pair.maternal_id, pair.paternal_id) {
+                Ok(())
+                | Err(
                     ScaffoldContractError::InvalidGeneticBounds
                     | ScaffoldContractError::IncompatibleGeneticClass
                     | ScaffoldContractError::MutationOverflow,
-                ) => None,
+                ) => {}
                 Err(error) => return Err(error),
-            };
-            if let Some((child_genome, child_phenotype)) = conception {
-                // Resolve the actual individuals at conception. Genome IDs can
-                // be shared by clones, and either parent may die before hatch.
-                let parent = |id| candidate.organism_registry.get(id)?.birth_appearance;
-                let appearance = parent(maternal_id).zip(parent(paternal_id)).map(|(a, b)| {
-                    crate::CreatureAppearanceGenome::offspring_with_mutation(
-                        a,
-                        b,
-                        conception_seed,
-                        allow_mutation,
-                    )
-                    .with_body_phenotype(&child_phenotype.body)
-                });
-                let mut provision = 0.0;
-                for parent_id in [maternal_id, paternal_id] {
-                    let phenotype = candidate
-                        .organism_registry
-                        .get(parent_id)
-                        .ok_or(ScaffoldContractError::InvalidId)?
-                        .phenotype()
-                        .clone();
-                    provision += candidate
-                        .organism_registry
-                        .with_biology_mut(parent_id, |biology| {
-                            biology
-                                .pay_egg_cost(&phenotype)
-                                .map_err(OrganismRegistryError::InvalidRecord)
-                        })
-                        .map_err(map_organism_registry_error)?;
-                }
-                if candidate.island_dressing_state().is_some() {
-                    candidate.lay_island_egg(
-                        child_position,
-                        habitat_id,
-                        child_genome,
-                        appearance,
-                        provision.min(1.0),
-                    )?;
-                } else {
-                    let child_id = OrganismId(candidate.next_organism_id);
-                    child_id.validate()?;
-                    candidate.next_organism_id = child_id
-                        .raw()
-                        .checked_add(1)
-                        .ok_or(ScaffoldContractError::InvalidId)?;
-                    let child_label = format!("organism-{}", child_id.raw());
-                    let child_entity_id = candidate.spawn_social_agent(
-                        &child_label,
-                        child_id,
-                        child_position,
-                        0.0,
-                    )?;
-                    let mut child_record = WorldOrganismRecord::newborn(
-                        child_id,
-                        child_entity_id,
-                        child_genome,
-                        child_phenotype,
-                        next_tick,
-                    )
-                    .map_err(map_organism_registry_error)?;
-                    child_record.birth_appearance = appearance;
-                    child_record
-                        .fill_birth_reserves()
-                        .map_err(map_organism_registry_error)?;
-                    candidate.register_organism_record(child_record)?;
-                    let mut child_habitats = candidate.habitats.clone();
-                    child_habitats
-                        .register_creature(child_id, habitat_id, next_tick)
-                        .map_err(|_| ScaffoldContractError::InvalidId)?;
-                    candidate
-                        .replace_habitat_authority(child_habitats)
-                        .map_err(|_| ScaffoldContractError::InvalidId)?;
-                    candidate.validate_complete_organism_bindings(true)?;
-                }
             }
         }
+        candidate.deliver_due_pregnancies(living_capacity.saturating_sub(alive_count))?;
 
         let ecology_started = ecology_ns.as_ref().map(|_| std::time::Instant::now());
         candidate.advance_autonomous_critters()?;
@@ -3093,12 +2956,12 @@ impl HeadlessWorld {
 
         let mut eligible_pairs = Vec::new();
         let mut mate_events = BTreeMap::new();
-        for (maternal_index, maternal_id) in alive_organism_ids.iter().enumerate() {
+        for (first_index, first_id) in alive_organism_ids.iter().enumerate() {
             let candidates = std::cell::OnceCell::new();
-            for paternal_id in alive_organism_ids.iter().skip(maternal_index + 1) {
+            for second_id in alive_organism_ids.iter().skip(first_index + 1) {
                 let Some(pair) = self.mate_encounter_with_reach(
-                    *maternal_id,
-                    *paternal_id,
+                    *first_id,
+                    *second_id,
                     next_tick,
                     |start, end| self.mating_segment_clear(start, start, end, None, &candidates),
                 )?
@@ -3174,80 +3037,69 @@ impl HeadlessWorld {
 
     fn mate_encounter_with_reach(
         &self,
-        maternal_id: OrganismId,
-        paternal_id: OrganismId,
+        first_id: OrganismId,
+        second_id: OrganismId,
         next_tick: Tick,
         mut reachable: impl FnMut(Vec3f, Vec3f) -> bool,
     ) -> Result<Option<MateEncounter>, ScaffoldContractError> {
-        if maternal_id == paternal_id {
+        if first_id == second_id {
             return Ok(None);
         }
-        let maternal = self
+        let first = self
             .organism_registry
-            .get(maternal_id)
+            .get(first_id)
             .ok_or(ScaffoldContractError::InvalidId)?;
-        let maternal_object = self
+        let first_object = self
             .objects
-            .get(&maternal.world_entity_id().raw())
+            .get(&first.world_entity_id().raw())
             .ok_or(ScaffoldContractError::InvalidId)?;
-        let paternal = self
+        let second = self
             .organism_registry
-            .get(paternal_id)
+            .get(second_id)
             .ok_or(ScaffoldContractError::InvalidId)?;
-        if !maternal.biochemistry().development.puberty_reached
-            || !paternal.biochemistry().development.puberty_reached
-        {
-            return Ok(None);
-        }
-        let paternal_object = self
+        let second_object = self
             .objects
-            .get(&paternal.world_entity_id().raw())
+            .get(&second.world_entity_id().raw())
             .ok_or(ScaffoldContractError::InvalidId)?;
-        let separation = distance(maternal_object.position, paternal_object.position);
+        let separation = distance(first_object.position, second_object.position);
         if separation > MATE_SCENT_RADIUS {
             return Ok(None);
         }
         let in_contact = separation <= HEADLESS_MATING_RADIUS;
-        let opposite = maternal
-            .birth_appearance()
-            .zip(paternal.birth_appearance())
-            .is_some_and(|(a, b)| a.sex() != b.sex());
-        if !in_contact && !opposite {
+        let Some((mother, father)) = gestation::parents(first, second) else {
             return Ok(None);
-        }
-        let maternal_expressed_brain_class = maternal.genome().expressed_brain_class()?;
-        let paternal_expressed_brain_class = paternal.genome().expressed_brain_class()?;
-        if !maternal
+        };
+        let first_expressed_brain_class = first.genome().expressed_brain_class()?;
+        let second_expressed_brain_class = second.genome().expressed_brain_class()?;
+        if !first
             .genome()
-            .compatible_n2048_foundation_assets(paternal.genome())
-            || maternal.genome().nano512_readout_candidate
-                != paternal.genome().nano512_readout_candidate
-            || maternal.genome().nano512_action_credit_candidate_v2
-                != paternal.genome().nano512_action_credit_candidate_v2
-            || maternal.genome().foundation.compatibility_family_id
-                != paternal.genome().foundation.compatibility_family_id
-            || maternal.genome().foundation.brain_class_id
-                != paternal.genome().foundation.brain_class_id
-            || maternal_expressed_brain_class != paternal_expressed_brain_class
-            || maternal_expressed_brain_class != maternal.genome().foundation.brain_class_id
-            || paternal_expressed_brain_class != paternal.genome().foundation.brain_class_id
+            .compatible_n2048_foundation_assets(second.genome())
+            || first.genome().nano512_readout_candidate != second.genome().nano512_readout_candidate
+            || first.genome().nano512_action_credit_candidate_v2
+                != second.genome().nano512_action_credit_candidate_v2
+            || first.genome().foundation.compatibility_family_id
+                != second.genome().foundation.compatibility_family_id
+            || first.genome().foundation.brain_class_id != second.genome().foundation.brain_class_id
+            || first_expressed_brain_class != second_expressed_brain_class
+            || first_expressed_brain_class != first.genome().foundation.brain_class_id
+            || second_expressed_brain_class != second.genome().foundation.brain_class_id
         {
             return Ok(None);
         }
-        let Some(maternal_membership) = self.habitats.membership(maternal_id) else {
+        let Some(first_membership) = self.habitats.membership(first_id) else {
             // Habitat membership gates reproduction, but it is not a
             // prerequisite for an otherwise valid world organism.
             return Ok(None);
         };
-        let habitat_id = maternal_membership.habitat_id;
+        let habitat_id = first_membership.habitat_id;
         if self
             .habitats
             .authorize_breeding(HabitatBreedingRequest {
                 habitat_id,
-                first_parent: maternal_id,
-                second_parent: paternal_id,
+                first_parent: first_id,
+                second_parent: second_id,
                 kind: HabitatBreedingKind::CreatureChosen,
-                actor: HabitatActor::Organism(maternal_id),
+                actor: HabitatActor::Organism(first_id),
                 tick: next_tick,
             })
             .is_err()
@@ -3257,22 +3109,15 @@ impl HeadlessWorld {
 
         // Nearby adults can detect each other without looking, but the cue
         // and physical contact both stop at solid barriers.
-        if !reachable(maternal_object.position, paternal_object.position) {
+        if !reachable(first_object.position, second_object.position) {
             return Ok(None);
         }
 
         Ok(Some(MateEncounter {
-            maternal_id,
-            paternal_id,
-            maternal_position: maternal_object.position,
-            paternal_position: paternal_object.position,
-            habitat_id,
+            maternal_id: mother,
+            paternal_id: father,
             in_contact,
-            scent: if opposite {
-                1.0 - separation / MATE_SCENT_RADIUS
-            } else {
-                0.0
-            },
+            scent: 1.0 - separation / MATE_SCENT_RADIUS,
         }))
     }
 
@@ -3346,24 +3191,17 @@ impl HeadlessWorld {
             {
                 return Ok(());
             }
-            let (maternal_id, paternal_id) = if organism_id.raw() < partner_id.raw() {
+            let (first_id, second_id) = if organism_id.raw() < partner_id.raw() {
                 (organism_id, partner_id)
             } else {
                 (partner_id, organism_id)
             };
-            if let Some(pair) = self.mate_encounter_with_reach(
-                maternal_id,
-                paternal_id,
-                next_tick,
-                |start, end| {
-                    let center = if maternal_id == organism_id {
-                        start
-                    } else {
-                        end
-                    };
+            if let Some(pair) =
+                self.mate_encounter_with_reach(first_id, second_id, next_tick, |start, end| {
+                    let center = if first_id == organism_id { start } else { end };
                     self.mating_segment_clear(center, start, end, None, &candidates)
-                },
-            )? {
+                })?
+            {
                 visit(pair, own, other, other_obj.position);
             }
             Ok(())
@@ -13183,6 +13021,10 @@ mod task_4_3a2_tests {
     use super::*;
 
     mod mating_reach;
+    use crate::{
+        AppearanceSex::{Female, Male},
+        GESTATION_TICKS,
+    };
 
     const MATERNAL_ID: OrganismId = OrganismId(7);
     const PATERNAL_ID: OrganismId = OrganismId(19);
@@ -13319,6 +13161,7 @@ mod task_4_3a2_tests {
                 .unwrap();
         }
         world.replace_habitat_authority(habitats).unwrap();
+        mating_reach::set_pair_sexes(&mut world, Female, Male);
         (world, next_tick)
     }
 
@@ -13364,13 +13207,58 @@ mod task_4_3a2_tests {
     fn proximity_alone_never_conceives_and_a_push_works_between_boundaries() {
         let (mut world, _) = prepared_world(Vec3f::new(0.5, 0.0, 0.0), COMPATIBILITY_FAMILY_ID);
         world.try_advance_tick().unwrap();
-        assert_eq!(world.organism_registry().len(), 2);
+        assert!(world
+            .organism_registry
+            .iter()
+            .all(|r| r.pregnancy().is_none()));
         push_partner(&mut world);
-        let mut replay = HeadlessWorld::from_save_state(&world.save_state()).unwrap();
-        for w in [&mut world, &mut replay] {
-            w.try_advance_tick().unwrap();
-            assert_eq!(w.organism_registry().len(), 3);
+        world.try_advance_tick().unwrap();
+        let pregnancy = world
+            .organism_registry
+            .get(MATERNAL_ID)
+            .unwrap()
+            .pregnancy()
+            .unwrap()
+            .clone();
+        assert_eq!(pregnancy.conceived_at, world.tick());
+        assert_eq!(pregnancy.father, PATERNAL_ID);
+        assert_eq!(pregnancy.due_at, Tick(world.tick().raw() + GESTATION_TICKS));
+        assert_eq!(world.organism_registry().len(), 2);
+        assert!(world.breeding_pair(MATERNAL_ID, PATERNAL_ID).is_none());
+        let mother = world.agent_entity_id(MATERNAL_ID).unwrap();
+        let here = Vec3f::new(3.0, 0.0, 0.0);
+        world.editor_move_object(mother, here).unwrap();
+        for _ in 0..GESTATION_TICKS / 2 {
+            world.try_advance_tick().unwrap();
         }
+        let saved = serde_json::to_vec(&world.save_state()).unwrap();
+        let mut replay =
+            HeadlessWorld::from_save_state(&serde_json::from_slice(&saved).unwrap()).unwrap();
+        for w in [&mut world, &mut replay] {
+            while w.tick().raw() + 1 < pregnancy.due_at.raw() {
+                w.try_advance_tick().unwrap();
+            }
+            assert_eq!(w.organism_registry().len(), 2);
+            assert_eq!(
+                w.organism_registry.get(MATERNAL_ID).unwrap().pregnancy(),
+                Some(&pregnancy)
+            );
+            assert_eq!(w.try_advance_tick().unwrap(), pregnancy.due_at);
+            assert_eq!(w.organism_registry().len(), 3);
+            let baby = w
+                .organism_registry
+                .iter()
+                .find(|r| r.birth_tick() == w.tick())
+                .unwrap();
+            assert_eq!(w.entity(baby.world_entity_id()).unwrap().position, here);
+            assert!(w
+                .organism_registry
+                .get(MATERNAL_ID)
+                .unwrap()
+                .pregnancy()
+                .is_none());
+        }
+        assert_eq!(world.save_state(), replay.save_state());
     }
 
     #[test]
@@ -13392,6 +13280,7 @@ mod task_4_3a2_tests {
                 expected
             );
         }
+        let parents_before = records(&forward);
         let expected_child_id = OrganismId(forward.next_organism_id);
         let maternal_genome_id = forward
             .organism_registry()
@@ -13411,24 +13300,7 @@ mod task_4_3a2_tests {
         }
         assert_eq!(forward.try_advance_tick().unwrap(), next_tick);
         assert_eq!(replay.try_advance_tick().unwrap(), replay_next_tick);
-        assert_eq!(forward.object_count(), 3);
-        assert_eq!(forward.organism_registry().iter().count(), 3);
-        let child = forward.organism_registry().get(expected_child_id).unwrap();
-        let child_object = forward.entity(child.world_entity_id()).unwrap();
-        assert_eq!(child_object.kind, WorldObjectKind::Agent);
-        assert_eq!(child_object.organism_id, Some(expected_child_id));
-        assert_eq!(
-            child_object.label,
-            format!("organism-{}", expected_child_id.raw())
-        );
-        assert_eq!(child_object.position, Vec3f::new(0.25, 0.0, 0.0));
-        assert_eq!(
-            child.genome().parent_genome_ids,
-            vec![maternal_genome_id, paternal_genome_id]
-        );
-        assert_eq!(child.phenotype(), &child.genome().express().unwrap());
-        let parents_before =
-            records(&prepared_world(Vec3f::new(0.5, 0.0, 0.0), COMPATIBILITY_FAMILY_ID).0);
+        assert_eq!(forward.object_count(), 2);
         let spent: f32 = parents_before
             .iter()
             .map(|parent| {
@@ -13443,9 +13315,30 @@ mod task_4_3a2_tests {
             })
             .sum();
         assert!(spent > 0.0 && spent < 0.11);
+        for _ in 0..GESTATION_TICKS {
+            forward.try_advance_tick().unwrap();
+            replay.try_advance_tick().unwrap();
+        }
+        let birth_tick = Tick(next_tick.raw() + GESTATION_TICKS);
+        assert_eq!(forward.object_count(), 3);
+        assert_eq!(forward.organism_registry().iter().count(), 3);
+        let child = forward.organism_registry().get(expected_child_id).unwrap();
+        let child_object = forward.entity(child.world_entity_id()).unwrap();
+        assert_eq!(child_object.kind, WorldObjectKind::Agent);
+        assert_eq!(child_object.organism_id, Some(expected_child_id));
+        assert_eq!(
+            child_object.label,
+            format!("organism-{}", expected_child_id.raw())
+        );
+        assert_eq!(child_object.position, Vec3f::ZERO);
+        assert_eq!(
+            child.genome().parent_genome_ids,
+            vec![maternal_genome_id, paternal_genome_id]
+        );
+        assert_eq!(child.phenotype(), &child.genome().express().unwrap());
         assert_eq!(child.biochemistry().body.energy, 1.0);
         assert_eq!(child.biochemistry().development.age_ticks, Tick::ZERO);
-        assert_eq!(child.birth_tick(), next_tick);
+        assert_eq!(child.birth_tick(), birth_tick);
         assert!(child.lifecycle().is_alive());
         let maternal_habitat = forward
             .habitat_authority()
@@ -13457,7 +13350,7 @@ mod task_4_3a2_tests {
             .membership(expected_child_id)
             .expect("canonical birth must atomically install habitat membership");
         assert_eq!(child_membership.habitat_id, maternal_habitat);
-        assert_eq!(child_membership.entered_tick, next_tick);
+        assert_eq!(child_membership.entered_tick, birth_tick);
         assert_eq!(
             replay
                 .habitat_authority()
@@ -13493,6 +13386,10 @@ mod task_4_3a2_tests {
         assert_eq!(world.try_advance_tick().unwrap(), next_tick);
         assert_eq!(world.tick(), next_tick);
         assert_eq!(world.next_organism_id, before_next_organism_id);
+        assert!(world
+            .organism_registry
+            .iter()
+            .all(|r| r.pregnancy().is_none()));
         assert_eq!(world.organism_entity_ids(), before_agent_ids);
         assert_eq!(world.organism_registry().iter().count(), 2);
         for organism_id in [MATERNAL_ID, PATERNAL_ID] {
@@ -13573,6 +13470,10 @@ mod task_4_3a2_tests {
             })
             .unwrap();
         push_partner(&mut world);
+        assert_eq!(world.try_advance_tick().unwrap(), next_tick);
+        for _ in 1..GESTATION_TICKS {
+            world.try_advance_tick().unwrap();
+        }
         let before_signature = world.canonical_signature_digest().unwrap();
         let before_tick = world.tick();
         let before_objects = world.object_snapshots();
@@ -13595,7 +13496,7 @@ mod task_4_3a2_tests {
             world.canonical_signature_digest().unwrap(),
             before_signature
         );
-        assert_eq!(next_tick, Tick(before_tick.raw() + 1));
+        assert_eq!(next_tick.raw() + GESTATION_TICKS, before_tick.raw() + 1);
     }
 }
 

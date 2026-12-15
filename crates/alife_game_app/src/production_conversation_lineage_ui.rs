@@ -2872,7 +2872,10 @@ fn handle_habitat_lab_input(
             .memberships()
             .iter()
             .filter(|candidate| {
-                candidate.habitat_id == focus_id && candidate.organism_id != organism_id
+                candidate.habitat_id == focus_id
+                    && snapshot
+                        .breeding_pair(organism_id, candidate.organism_id)
+                        .is_some()
             })
             .map(|candidate| candidate.organism_id)
             .collect::<Vec<_>>();
@@ -2917,11 +2920,8 @@ fn handle_habitat_lab_input(
     );
     match result {
         Ok(HabitatLabOutcome::Breeding(receipt)) => {
-            state.status = match runtime.execute_managed_breed(receipt) {
-                Ok(child_id) => format!(
-                    "Managed breeding executed: newborn creature {} admitted to live GPU and lineage archive",
-                    child_id.raw()
-                ),
+            state.status = match runtime.begin_managed_pregnancy(receipt) {
+                Ok(mother) => format!("Creature {} is pregnant", mother.raw()),
                 Err(error) => format!("Rejected: {error}"),
             };
         }

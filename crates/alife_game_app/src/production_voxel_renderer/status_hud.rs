@@ -1365,7 +1365,7 @@ pub(super) fn sync(world: &mut World) {
             .query_filtered::<&mut AccessibilityNode, With<Card>>()
             .iter_mut(world)
         {
-            description.set_description(format!("{stage}. Age {age}."));
+            description.set_description(format!("{stage}. {age}."));
         }
     }
     let icons = &world.resource::<Icons>().0;
@@ -1665,6 +1665,20 @@ fn stage_and_age(
     row: &WorldOrganismPresentationRow,
     tick: alife_core::Tick,
 ) -> (&'static str, String) {
+    if let Some(due) = row.pregnancy_due {
+        let seconds = due
+            .raw()
+            .saturating_sub(tick.raw())
+            .div_ceil(u64::from(alife_core::WORLD_TICKS_PER_SECOND));
+        return (
+            "Pregnant",
+            if seconds == 0 {
+                "Due now".to_owned()
+            } else {
+                format!("Due in {seconds}s")
+            },
+        );
+    }
     let age = alife_core::Tick::new(tick.raw().saturating_sub(row.birth_tick.raw()));
     let label = hearthling::stage_name(row, tick).unwrap_or("—");
     (label, format!("Day {}", age.raw() / DAY_TICKS + 1))

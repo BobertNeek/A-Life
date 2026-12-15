@@ -44,6 +44,20 @@ pub(super) fn row() -> WorldOrganismPresentationRow {
 }
 
 #[test]
+fn pregnant_creature_card_uses_simulation_time_until_delivery() {
+    let mut person = row();
+    person.pregnancy_due = Some(Tick::new(601));
+    assert_eq!(
+        stage_and_age(&person, Tick::new(1)),
+        ("Pregnant", "Due in 30s".into())
+    );
+    assert_eq!(
+        stage_and_age(&person, Tick::new(601)),
+        ("Pregnant", "Due now".into())
+    );
+}
+
+#[test]
 fn debug_care_line_reports_the_last_observed_response_and_marks_unknown_as_unknown() {
     // No receipt is unknown, never a definite absence: an old save with no
     // recorded receipt reads exactly like a creature never yet cared for.

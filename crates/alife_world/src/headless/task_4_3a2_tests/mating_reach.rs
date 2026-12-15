@@ -121,16 +121,102 @@ fn solid_barriers_defer_birth_without_stalling_or_debiting_parental_investment()
     }
 }
 
-fn set_pair_sexes(world: &mut HeadlessWorld, opposite: bool) {
+pub(super) fn set_pair_sexes(
+    world: &mut HeadlessWorld,
+    first: crate::AppearanceSex,
+    second: crate::AppearanceSex,
+) {
     let mut pair = records(world);
-    let first = crate::CreatureAppearanceGenome::founder_for_species(0, 1);
-    let second = (1..100)
-        .map(|seed| crate::CreatureAppearanceGenome::founder_for_species(0, seed))
-        .find(|other| (first.sex() != other.sex()) == opposite)
-        .unwrap();
-    pair[0].birth_appearance = Some(first);
-    pair[1].birth_appearance = Some(second);
+    for (record, sex) in pair.iter_mut().zip([first, second]) {
+        record.birth_appearance = (1..100)
+            .map(|seed| crate::CreatureAppearanceGenome::founder_for_species(0, seed))
+            .find(|look| look.sex() == sex);
+    }
     world.replace_organism_registry_exact(pair).unwrap();
+}
+
+#[test]
+fn contact_requires_opposite_sexes_and_the_female_carries_regardless_of_push_direction() {
+    for (first, second) in [(Female, Female), (Male, Male), (Male, Female)] {
+        let (mut world, tick) = prepared_world(Vec3f::new(0.5, 0., 0.), COMPATIBILITY_FAMILY_ID);
+        set_pair_sexes(&mut world, first, second);
+        if first == second {
+            for id in [MATERNAL_ID, PATERNAL_ID] {
+                assert_eq!(world.mating_response(id, tick).unwrap(), 0.0);
+            }
+        }
+        push_partner(&mut world);
+        world.try_advance_tick().unwrap();
+        assert!(world
+            .organism_registry
+            .get(MATERNAL_ID)
+            .unwrap()
+            .pregnancy()
+            .is_none());
+        let carrier = world.organism_registry.get(PATERNAL_ID).unwrap();
+        if first == second {
+            assert!(carrier.pregnancy().is_none());
+        } else {
+            let pregnancy = carrier.pregnancy().unwrap();
+            assert_eq!(pregnancy.father, MATERNAL_ID);
+            assert_eq!(pregnancy.genome.parent_genome_ids[0], carrier.genome().id);
+            world
+                .organism_registry
+                .mark_dead(PATERNAL_ID, tick)
+                .unwrap();
+            assert!(world
+                .organism_registry
+                .get(PATERNAL_ID)
+                .unwrap()
+                .pregnancy()
+                .is_none());
+        }
+    }
+}
+
+#[test]
+fn managed_pairing_starts_one_pregnancy_and_does_not_require_the_father_at_delivery() {
+    use crate::{Habitat, HabitatId, HabitatMode};
+    let (mut world, _) = prepared_world(Vec3f::new(0.5, 0., 0.), COMPATIBILITY_FAMILY_ID);
+    let id = HabitatId::new(2).unwrap();
+    let mut habitats = HabitatAuthority::new(vec![
+        Habitat::new(HabitatId::DEFAULT_WILD, "Wild", HabitatMode::Wild).unwrap(),
+        Habitat::new(id, "Nursery", HabitatMode::Managed).unwrap(),
+    ])
+    .unwrap();
+    for parent in [PATERNAL_ID, MATERNAL_ID] {
+        habitats.register_creature(parent, id, Tick::ZERO).unwrap();
+    }
+    world.replace_habitat_authority(habitats).unwrap();
+    let receipt = world
+        .habitat_authority()
+        .authorize_breeding(HabitatBreedingRequest {
+            habitat_id: id,
+            first_parent: PATERNAL_ID,
+            second_parent: MATERNAL_ID,
+            actor: HabitatActor::Player,
+            kind: HabitatBreedingKind::Explicit,
+            tick: world.tick(),
+        })
+        .unwrap();
+    assert_eq!(
+        world.begin_managed_pregnancy(receipt.clone()).unwrap(),
+        MATERNAL_ID
+    );
+    assert!(world.begin_managed_pregnancy(receipt).is_err());
+    assert_eq!(world.organism_registry().len(), 2);
+    world
+        .organism_registry
+        .mark_dead(PATERNAL_ID, world.tick())
+        .unwrap();
+    for _ in 0..GESTATION_TICKS {
+        world.try_advance_tick().unwrap();
+    }
+    assert_eq!(world.organism_registry().len(), 3);
+    assert!(world
+        .organism_registry
+        .iter()
+        .all(|r| r.pregnancy().is_none()));
 }
 
 #[test]
@@ -158,14 +244,11 @@ fn nearby_adults_prime_each_others_drive_without_granting_contact() {
         },
     );
     let mut same = near.clone();
-    let (mut young, _) =
+    let (young, _) =
         prepared_world_with_birth_ticks(position, COMPATIBILITY_FAMILY_ID, Tick::ZERO, Tick(600));
     let mut blocked = near.clone();
     blocked.terrain = Some(terrain(vec![[1.0, -0.2, 1.5, 0.2, 0.0, 2.0]]));
-    set_pair_sexes(&mut near, true);
-    set_pair_sexes(&mut same, false);
-    set_pair_sexes(&mut young, true);
-    set_pair_sexes(&mut blocked, true);
+    set_pair_sexes(&mut same, Female, Female);
 
     let drive = |w: &HeadlessWorld, id| {
         w.organism_registry
@@ -247,7 +330,6 @@ fn adult_partner_odor_guides_beyond_sight_without_granting_contact() {
 
     let left = Vec3f::new(0.0, 0.0, 12.0);
     let (mut world, next) = prepared_world(left, COMPATIBILITY_FAMILY_ID);
-    set_pair_sexes(&mut world, true);
     let peer = world.agent_entity_id(PATERNAL_ID).unwrap();
     let event = world.mate_event_cached(MATERNAL_ID, next, None).unwrap();
     assert!(event.mate_scent > 0.0);
@@ -265,7 +347,6 @@ fn adult_partner_odor_guides_beyond_sight_without_granting_contact() {
 
     for (a, b) in [(Tick::ZERO, Tick(600)), (Tick(600), Tick::ZERO)] {
         let (mut young, _) = prepared_world_with_birth_ticks(left, COMPATIBILITY_FAMILY_ID, a, b);
-        set_pair_sexes(&mut young, true);
         assert_eq!(sample(&mut young), [0.0; 2]);
     }
 }

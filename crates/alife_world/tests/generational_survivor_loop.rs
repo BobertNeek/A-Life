@@ -565,6 +565,27 @@ fn step_generational_tick(
     }
 }
 
+fn next_generation_pair(
+    world: &HeadlessWorld,
+    gen2: &[OrganismId],
+) -> [(OrganismId, OrganismId); 1] {
+    let first = world.organism_registry().get(gen2[0]).unwrap();
+    let sex = first.birth_appearance().unwrap().sex();
+    // The first two hatchlings can be the same sex. Prefer a peer, then an
+    // unrelated founder, without altering anyone's inherited traits.
+    let partner = world
+        .organism_registry()
+        .iter()
+        .filter(|r| {
+            r.lifecycle().is_alive()
+                && r.birth_appearance().unwrap().sex() != sex
+                && !first.genome().parent_genome_ids.contains(&r.genome().id)
+        })
+        .min_by_key(|r| (!gen2.contains(&r.organism_id()), r.organism_id().raw()))
+        .expect("an unrelated opposite-sex partner");
+    [(first.organism_id(), partner.organism_id())]
+}
+
 fn assert_valid_offspring(
     world: &HeadlessWorld,
     child_id: OrganismId,
@@ -635,6 +656,7 @@ fn island_v2_multi_generation_survivor_loop_eggs_hatching_maturation_and_save_lo
         (OrganismId(1), OrganismId(2)),
         (OrganismId(3), OrganismId(4)),
     ];
+    let mut first_pregnancy = None;
     let mut saw_egg_roundtrip = false;
     let mut gen2_ids: Vec<OrganismId> = Vec::new();
 
@@ -646,12 +668,57 @@ fn island_v2_multi_generation_survivor_loop_eggs_hatching_maturation_and_save_lo
         };
         step_generational_tick(&mut world, active_pairs, &mut stats);
 
+        let pregnancy = world
+            .organism_registry()
+            .iter()
+            .find_map(|r| Some((r, r.pregnancy()?)));
+        if let (None, Some((mother, child))) = (first_pregnancy, pregnancy) {
+            assert!(stats.eggs_seen.is_empty());
+            first_pregnancy = Some((mother.world_entity_id(), mother.genome().id, child.due_at));
+            assert_eq!(
+                mother.birth_appearance().unwrap().sex(),
+                alife_world::AppearanceSex::Female
+            );
+            assert_eq!(
+                world
+                    .organism_registry()
+                    .get(child.father)
+                    .unwrap()
+                    .birth_appearance()
+                    .unwrap()
+                    .sex(),
+                alife_world::AppearanceSex::Male
+            );
+            assert_eq!(
+                child.due_at.raw() - world.tick().raw(),
+                alife_world::GESTATION_TICKS
+            );
+            world = assert_save_load_roundtrip(
+                &world,
+                &appearances,
+                BrainScaleTier::Nano512,
+                "island-v2-pregnant",
+            );
+        }
+
         if !saw_egg_roundtrip
             && world
                 .island_dressing_state()
                 .is_some_and(|d| !d.eggs.is_empty())
         {
-            // Verify save/load continuity WHILE Gen 2 IslandEgg is incubating!
+            let (mother, genome, due) = first_pregnancy.unwrap();
+            assert_eq!(world.tick(), due);
+            let (&egg_id, egg) = world
+                .island_dressing_state()
+                .unwrap()
+                .eggs
+                .iter()
+                .find(|(_, egg)| egg.genome.parent_genome_ids.first() == Some(&genome))
+                .unwrap();
+            assert_eq!(egg.hatch_at.raw(), due.raw() + 1_200);
+            let laid = world.entity(WorldEntityId(egg_id)).unwrap().position;
+            let carrier = world.entity(mother).unwrap().position;
+            assert_eq!((laid.x, laid.z), (carrier.x, carrier.z));
             world = assert_save_load_roundtrip(
                 &world,
                 &appearances,
@@ -673,6 +740,7 @@ fn island_v2_multi_generation_survivor_loop_eggs_hatching_maturation_and_save_lo
         }
     }
 
+    assert!(first_pregnancy.is_some());
     assert!(
         saw_egg_roundtrip,
         "Gen 1 must lay real Island v2 eggs; tick={} meals={} rest={} state={:?}",
@@ -732,7 +800,7 @@ fn island_v2_multi_generation_survivor_loop_eggs_hatching_maturation_and_save_lo
 
     // Phase 2: Gen 2 offspring survive, feed, mature through Hatchling -> Juvenile -> Adult,
     // and breed a real Gen 3 IslandEgg that hatches into Gen 3!
-    let gen2_pair = [(gen2_ids[0], gen2_ids[1])];
+    let gen2_pair = next_generation_pair(&world, &gen2_ids);
     let mut gen2_saw_juvenile = false;
     let mut gen2_saw_adult = false;
     let mut gen3_ids: Vec<OrganismId> = Vec::new();
@@ -842,7 +910,7 @@ fn gardens_sanctuary_live_birth_three_generations_mortality_and_determinism() {
             (OrganismId(3), OrganismId(4)),
         ];
         let mut gen2_ids = Vec::new();
-        for _ in 0..2_500 {
+        for _ in 0..2_500 + alife_world::GESTATION_TICKS {
             step_generational_tick(&mut world, &gen1_pairs, &mut stats);
             gen2_ids = world
                 .organism_registry()
@@ -886,9 +954,9 @@ fn gardens_sanctuary_live_birth_three_generations_mortality_and_determinism() {
         );
 
         // Phase 2: Gen 2 matures and produces live-born Gen 3.
-        let gen2_pair = [(gen2_ids[0], gen2_ids[1])];
+        let gen2_pair = next_generation_pair(&world, &gen2_ids);
         let mut gen3_ids = Vec::new();
-        for _ in 0..2_500 {
+        for _ in 0..2_500 + alife_world::GESTATION_TICKS {
             step_generational_tick(&mut world, &gen2_pair, &mut stats);
             gen3_ids = world
                 .organism_registry()
@@ -1057,7 +1125,7 @@ fn n2048_diploid_reproduction_preserves_foundation_and_compiles_across_three_gen
         (OrganismId(3), OrganismId(4)),
     ];
     let mut gen2_ids = Vec::new();
-    for _ in 0..2_500 {
+    for _ in 0..2_500 + alife_world::GESTATION_TICKS {
         step_generational_tick(&mut world, &gen1_pairs, &mut stats);
         gen2_ids = world
             .organism_registry()
@@ -1076,9 +1144,9 @@ fn n2048_diploid_reproduction_preserves_foundation_and_compiles_across_three_gen
     );
 
     // Gen 2 -> Gen 3.
-    let gen2_pair = [(gen2_ids[0], gen2_ids[1])];
+    let gen2_pair = next_generation_pair(&world, &gen2_ids);
     let mut gen3_ids = Vec::new();
-    for _ in 0..2_500 {
+    for _ in 0..2_500 + alife_world::GESTATION_TICKS {
         step_generational_tick(&mut world, &gen2_pair, &mut stats);
         gen3_ids = world
             .organism_registry()

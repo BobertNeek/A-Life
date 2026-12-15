@@ -10,12 +10,14 @@ use bevy::{
 mod details;
 mod fur;
 mod motion;
+mod pregnancy;
 mod shells;
 mod spring_fur;
 
 pub(super) fn install_fur(app: &mut App) {
     fur::install(app);
     spring_fur::install(app);
+    pregnancy::install(app);
     app.add_systems(
         PostUpdate,
         relax_eyelids
@@ -79,6 +81,14 @@ pub(super) fn stage_name(
         Adult => "Adult",
         Elder => "Elder",
     })
+}
+
+// Pregnancy overlays the mother's own age, proportions and animation.
+fn gestation_progress(due: Option<alife_core::Tick>, tick: alife_core::Tick) -> f32 {
+    let Some(due) = due else { return 0.0 };
+    let remaining = due.raw().saturating_sub(tick.raw());
+    alife_world::GESTATION_TICKS.saturating_sub(remaining) as f32
+        / alife_world::GESTATION_TICKS as f32
 }
 
 const SKINNED_BOUND_HALF_EXTENT: f32 = 3.0;
@@ -527,6 +537,7 @@ pub(super) struct HearthlingVisual {
     hungry_ears: HungryEars,
     hungry_ears_eligible: bool,
     stage: &'static str,
+    gestation: f32,
     clip_phase: Option<(usize, f32)>,
 }
 
@@ -550,6 +561,7 @@ impl HearthlingVisual {
             hungry_ears: HungryEars::default(),
             hungry_ears_eligible: false,
             stage: "Adult",
+            gestation: 0.0,
             clip_phase: None,
         }
     }
@@ -573,6 +585,7 @@ impl HearthlingVisual {
             "sex": format!("{:?}",self.appearance.sex()),
             "appearance": self.appearance,
             "stage": self.stage,
+            "gestation": self.gestation,
             "last_confirmed_ingestion_tick": self.feedback.last_ingestion_tick,
             "last_emitted_utterance_id": self.feedback.last_utterance_id,
             "last_care_tick": self.feedback.last_care_tick,
@@ -1246,6 +1259,9 @@ fn ready(
     let mut fur_count = 0;
     for entity in children.iter_descendants(event.entity) {
         if let Ok(name) = names.get(entity) {
+            if let Some(arm) = pregnancy::Shoulder::named(root, name.as_str()) {
+                commands.entity(entity).insert(arm);
+            }
             if matches!(name.as_str(), "Locks.L" | "Locks.R") {
                 let side = if name.as_str() == "Locks.L" { 1. } else { -1. };
                 if let Ok(bind) = transforms.get(entity) {
@@ -1350,6 +1366,9 @@ fn ready(
                 .named_materials
                 .iter()
                 .find_map(|(name, material)| (material == &handle.0).then_some(name.as_ref()));
+            if name.is_some_and(pregnancy::accepts) {
+                commands.entity(entity).insert(pregnancy::Body::new(root));
+            }
             let mut base = elder_variant.unwrap_or_else(|| handle.0.clone());
             if let Some(detail) = name.and_then(details::Detail::named) {
                 details::apply_detail_entity_flags(&mut commands, entity, detail);
@@ -1466,6 +1485,7 @@ pub(super) fn animate(
             .feedback
             .advance(time.delta_secs(), ux.settings.paused);
         if new_frame {
+            visual.gestation = 0.0;
             visual.carrying = carriers.contains(&marker.organism_id.raw());
             if let Some(frame) = frame.as_ref().filter(|frame| {
                 frame.current.organism(marker.stable_id).is_some_and(|row| {
@@ -1481,6 +1501,10 @@ pub(super) fn animate(
                 let tick = frame.current.authoritative_world_tick.raw();
                 if let Some(row) = frame.current.organism(marker.stable_id) {
                     visual.body_language.observe_row(row);
+                    visual.gestation = gestation_progress(
+                        row.pregnancy_due,
+                        frame.current.authoritative_world_tick,
+                    );
                     if let Some(stage) = stage_name(row, frame.current.authoritative_world_tick) {
                         visual.stage = stage;
                     }
@@ -1522,6 +1546,7 @@ pub(super) fn animate(
                 visual.familiarity = None;
             }
         } else if frame.is_none() {
+            visual.gestation = 0.0;
             visual.feedback.cancel_active_care();
             visual.body_language.clear_observations();
             visual.familiarity = None;
@@ -1615,6 +1640,18 @@ pub(super) fn animate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pregnancy_shape_follows_the_saved_clock_and_clears_at_delivery() {
+        use alife_core::Tick;
+        let duration = alife_world::GESTATION_TICKS;
+        let due = Some(Tick::new(duration + 10));
+        assert_eq!(gestation_progress(due, Tick::new(10)), 0.0);
+        assert_eq!(gestation_progress(due, Tick::new(10 + duration / 2)), 0.5);
+        let waiting = Tick::new(20 + duration);
+        assert_eq!(gestation_progress(due, waiting), 1.0);
+        assert_eq!(gestation_progress(None, waiting), 0.0);
+    }
 
     #[test]
     fn coat_detail_tracks_pixel_height_and_retains_each_side_of_the_cut() {

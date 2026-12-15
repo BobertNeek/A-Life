@@ -207,23 +207,42 @@ fn ordinary_default_nano_newborn_damage_reaches_pain_without_maturing_other_chem
     assert!((hurt.homeostasis.drives.pain - 0.12).abs() < 1e-6);
     assert_eq!(quiet.homeostasis.drives.pain, 0.0);
     assert_eq!(hurt.development.biochemical_expression, 0.0);
-    let fed_and_hurt = newborn
-        .advance_with_age(
-            Tick(1),
-            Tick(1),
-            BodyEventDelta {
-                nutrition: 1.0,
-                damage: 0.15,
-                ..BodyEventDelta::zero()
-            },
-            record.phenotype(),
-        )
-        .unwrap();
-    assert_eq!(
-        fed_and_hurt.graph_state(),
-        hurt.graph_state(),
-        "the pain floor must not mature nutrition chemistry"
-    );
+    let meal = |damage| {
+        newborn
+            .advance_with_age(
+                Tick(1),
+                Tick(1),
+                BodyEventDelta {
+                    nutrition: 1.0,
+                    damage,
+                    ..BodyEventDelta::zero()
+                },
+                record.phenotype(),
+            )
+            .unwrap()
+    };
+    let fed = meal(0.0);
+    let fed_and_hurt = meal(0.15);
+    assert!(fed_and_hurt.homeostasis.drives.hunger < hurt.homeostasis.drives.hunger);
+    assert!(fed_and_hurt.homeostasis.hormones.dopamine > hurt.homeostasis.hormones.dopamine);
+    assert_eq!(fed_and_hurt.homeostasis.drives.reproductive_drive, 0.0);
+    assert_eq!(fed_and_hurt.development.biochemical_expression, 0.0);
+    // Injury must not unlock any additional response to a newborn meal.
+    let graph = &record.phenotype().chemistry.biochemical;
+    for species in graph.species() {
+        let level = |state: &BiochemistryState| {
+            state
+                .graph_state()
+                .concentration(graph, species.id)
+                .unwrap()
+        };
+        assert_eq!(
+            level(&fed_and_hurt) - level(&hurt),
+            level(&fed) - level(&quiet),
+            "meal response changed for {:?}",
+            species.id
+        );
+    }
     let mut world = game.world;
     let (organism, entity) = world.organism_entity_ids()[0];
     let hazard = world.entity_id("hazard-01").unwrap();

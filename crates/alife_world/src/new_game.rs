@@ -390,7 +390,8 @@ fn create_new_game_with_identity_and_research(
     )?;
     let mut world = HeadlessWorld::new(config.world_seed);
     let mut habitats = HabitatAuthority::default();
-    let mut creatures = Vec::with_capacity(usize::from(config.founder_count));
+    let mut creatures: Vec<CreatureSaveState> =
+        Vec::with_capacity(usize::from(config.founder_count));
     let mut founders = Vec::with_capacity(usize::from(config.founder_count));
 
     for slot in 0..config.founder_count {
@@ -468,7 +469,14 @@ fn create_new_game_with_identity_and_research(
             Tick::ZERO,
         )
         .map_err(|_| ScaffoldContractError::InvalidId)?;
-        let creature = initial_creature_save(&record, slot, founder_seed, config.brain_class)?;
+        let mut creature = initial_creature_save(&record, slot, founder_seed, config.brain_class)?;
+        // Give each fresh founder pair a chance to reproduce. The first sex
+        // is seed-derived. Offspring roll independently at conception.
+        if !training_group && slot % 2 == 1 {
+            creature.appearance = creature
+                .appearance
+                .complement_founder(creatures[usize::from(slot - 1)].appearance);
+        }
         record.birth_appearance = Some(creature.appearance);
         let receipt = CanonicalFounderReceipt {
             organism_id,

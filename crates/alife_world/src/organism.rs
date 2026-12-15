@@ -123,6 +123,7 @@ fn lifecycle_persistence_digest(
     sleep_cycle_id: u64,
     sleep_work_units: u64,
     archive: &OrganismArchiveIdentity,
+    pregnancy: Option<&Pregnancy>,
 ) -> [u64; 4] {
     let mut digest = CanonicalDigestBuilder::new(b"alife.organism.lifecycle-persistence.v3");
     digest.write_u64(organism_id.raw());
@@ -150,6 +151,14 @@ fn lifecycle_persistence_digest(
             }
             None => digest.write_none(),
         }
+    }
+    if let Some(child) = pregnancy {
+        digest.write_bytes(b"pregnancy");
+        digest.write_u64(child.father.raw());
+        digest.write_u64(child.conceived_at.raw());
+        digest.write_u64(child.due_at.raw());
+        digest.write_u64(child.genome.id.0);
+        digest.write_u32(child.provision.to_bits());
     }
     digest.finish256()
 }
@@ -357,6 +366,21 @@ mod arc_serde {
     }
 }
 
+pub const GESTATION_TICKS: u64 = 30 * alife_core::WORLD_TICKS_PER_SECOND as u64;
+
+/// A conceived child travels with its mother. No world object or population
+/// slot is allocated until delivery. Its inherited traits are already fixed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Pregnancy {
+    pub father: OrganismId,
+    pub conceived_at: Tick,
+    pub due_at: Tick,
+    #[serde(with = "arc_serde")]
+    pub(crate) genome: std::sync::Arc<CreatureGenome>,
+    pub(crate) appearance: crate::CreatureAppearanceGenome,
+    pub(crate) provision: f32,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorldOrganismRecord {
     organism_id: OrganismId,
@@ -369,6 +393,8 @@ pub struct WorldOrganismRecord {
     // egg. Older records have only the portable creature summary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) birth_appearance: Option<crate::CreatureAppearanceGenome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pregnancy: Option<Pregnancy>,
     #[serde(skip)]
     genetic_validation: GeneticValidationCache,
     biochemistry: BiochemistryState,
@@ -420,6 +446,28 @@ impl WorldOrganismRecord {
 
     pub fn birth_appearance(&self) -> Option<crate::CreatureAppearanceGenome> {
         self.birth_appearance
+    }
+
+    /// Import the immutable appearance of a creature whose world record was
+    /// created without its portable summary.
+    pub fn with_missing_birth_appearance(
+        mut self,
+        appearance: crate::CreatureAppearanceGenome,
+    ) -> Self {
+        self.birth_appearance.get_or_insert(appearance);
+        self
+    }
+
+    pub fn pregnancy(&self) -> Option<&Pregnancy> {
+        self.pregnancy.as_ref()
+    }
+
+    pub(crate) fn set_pregnancy(
+        &mut self,
+        pregnancy: Option<Pregnancy>,
+    ) -> Result<(), ScaffoldContractError> {
+        self.pregnancy = pregnancy;
+        self.advance_lifecycle_persistence_ref()
     }
 
     /// Capture both donors while a managed birth still has their exact identities.
@@ -557,6 +605,7 @@ impl WorldOrganismRecord {
             genome: std::sync::Arc::new(genome),
             phenotype: std::sync::Arc::new(phenotype),
             birth_appearance: None,
+            pregnancy: None,
             genetic_validation: GeneticValidationCache {
                 genetics: OnceLock::new(),
                 biochemistry: OnceLock::from((biochemistry, biochemistry_digest)),
@@ -597,6 +646,7 @@ impl WorldOrganismRecord {
                         0,
                         0,
                         &OrganismArchiveIdentity::default(),
+                        None,
                     ),
                     ..initial_ref(5, SchemaVersions::CURRENT.save.raw())
                 },
@@ -635,6 +685,25 @@ impl WorldOrganismRecord {
     }
 
     pub fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+        if let Some(child) = self.pregnancy() {
+            child.father.validate()?;
+            if !self.lifecycle.is_alive()
+                || self.birth_appearance.map(|a| a.sex()) != Some(crate::AppearanceSex::Female)
+                || !self.biochemistry.development.puberty_reached
+                || child.father == self.organism_id
+                || child.conceived_at < self.birth_tick
+                || child.conceived_at > self.biochemistry.tick
+                || child.due_at.raw().checked_sub(child.conceived_at.raw()) != Some(GESTATION_TICKS)
+                || child.genome.parent_genome_ids.first() != Some(&self.genome.id)
+                || !(0.0..=1.0).contains(&child.provision)
+            {
+                return Err(ScaffoldContractError::InvalidId);
+            }
+            if self.genetic_validation.genetics.get().is_none() {
+                child.genome.validate_contract()?;
+                child.appearance.validate()?;
+            }
+        }
         let genetics_digest = match self.genetic_validation.genetics.get() {
             Some(digest) => *digest,
             None => genetics_development_digest(&self.genome, &self.phenotype)?,
@@ -677,6 +746,7 @@ impl WorldOrganismRecord {
                     self.sleep_cycle_id,
                     self.sleep_work_units,
                     &self.archive,
+                    self.pregnancy(),
                 )
         {
             return Err(ScaffoldContractError::BrainOwnershipMismatch);
@@ -1179,6 +1249,7 @@ impl WorldOrganismRecord {
             self.sleep_cycle_id,
             self.sleep_work_units,
             &self.archive,
+            self.pregnancy(),
         );
         self.state_graph.transaction_revision = self
             .state_graph
@@ -1361,15 +1432,15 @@ impl WorldOrganismRecord {
         }
         let original_lifecycle = self.lifecycle;
         let original_graph = self.state_graph.clone();
+        let pregnancy = self.pregnancy.take();
         self.lifecycle = OrganismLifecycle::Dead { death_tick };
-        if let Err(error) = self.advance_lifecycle_persistence_ref() {
+        if let Err(error) = self
+            .advance_lifecycle_persistence_ref()
+            .and_then(|_| self.validate_contract())
+        {
             self.lifecycle = original_lifecycle;
             self.state_graph = original_graph;
-            return Err(error.into());
-        }
-        if let Err(error) = self.validate_contract() {
-            self.lifecycle = original_lifecycle;
-            self.state_graph = original_graph;
+            self.pregnancy = pregnancy;
             return Err(error.into());
         }
         Ok(())

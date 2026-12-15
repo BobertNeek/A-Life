@@ -194,7 +194,10 @@ pub struct SurvivalPhysiologyMetrics {
     pub meals_eaten: u64,
     pub rest_ticks: u64,
     pub sleep_ticks: u64,
+    /// Successful conceptions. Undelivered pregnancies are separate from eggs.
     pub mating_events: u64,
+    #[serde(default)]
+    pub pregnancies_at_end: usize,
     pub eggs_laid: u64,
     pub eggs_hatched: u64,
     pub eggs_incubating_at_end: usize,
@@ -383,7 +386,7 @@ struct CohortTracker {
     prev_eggs: BTreeSet<u64>,
     eggs_laid: u64,
     eggs_hatched: u64,
-    live_births: u64,
+    conceptions: u64,
     meals_eaten: u64,
     rest_ticks: u64,
     sleep_ticks: u64,
@@ -493,7 +496,7 @@ impl CohortTracker {
             prev_eggs: BTreeSet::new(),
             eggs_laid: 0,
             eggs_hatched: 0,
-            live_births: 0,
+            conceptions: 0,
             meals_eaten: 0,
             rest_ticks: 0,
             sleep_ticks: 0,
@@ -643,7 +646,6 @@ impl CohortTracker {
     fn sync_world_organisms(&mut self, world: &HeadlessWorld, initial: bool) {
         let mut records: Vec<_> = world.organism_registry().iter().collect();
         records.sort_unstable_by_key(|r| r.organism_id().raw());
-        let is_island = world.island_dressing_state().is_some();
 
         for record in records {
             let raw = record.organism_id().raw();
@@ -675,9 +677,6 @@ impl CohortTracker {
             } else {
                 let gen =
                     self.resolve_generation(&record.genome().parent_genome_ids, record.genome().id);
-                if !initial && !is_island && gen >= 2 {
-                    self.live_births = self.live_births.saturating_add(1);
-                }
                 let ref_life =
                     PassiveBodyUpkeepPolicy::reference_lifespan_ticks(record.phenotype());
                 let (death_tick, cause_of_death) = match record.lifecycle() {
@@ -783,6 +782,12 @@ impl CohortTracker {
         }
 
         for record in world.organism_registry().iter() {
+            if record
+                .pregnancy()
+                .is_some_and(|p| p.conceived_at == world.tick())
+            {
+                self.conceptions += 1;
+            }
             if !record.lifecycle().is_alive() {
                 continue;
             }
@@ -1150,7 +1155,12 @@ impl CohortTracker {
                 meals_eaten: self.meals_eaten,
                 rest_ticks: self.rest_ticks,
                 sleep_ticks: self.sleep_ticks,
-                mating_events: self.eggs_laid.saturating_add(self.live_births),
+                mating_events: self.conceptions,
+                pregnancies_at_end: world
+                    .organism_registry()
+                    .iter()
+                    .filter(|r| r.pregnancy().is_some())
+                    .count(),
                 eggs_laid: self.eggs_laid,
                 eggs_hatched: self.eggs_hatched,
                 eggs_incubating_at_end: world.island_dressing_state().map_or(0, |d| d.eggs.len()),

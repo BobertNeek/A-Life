@@ -129,10 +129,10 @@ use alife_world::{
         GpuBrainSaveState, LearningTraceSaveSummary, PortableAssetDigest, PortableSaveFile,
         RuntimeConfig, WeightLayerSaveSummary, V11_EXACT_COGNITIVE_STATE_SCHEMA_VERSION,
     },
-    CreatureAppearanceGenome, HabitatActor, HabitatAuthorityError, HabitatBreedingKind,
-    HabitatBreedingReceipt, HabitatBreedingRequest, HabitatId, HabitatMode, HabitatOperation,
-    HabitatOperationRequest, HabitatPermissionReceipt, HeadlessWorld, HeadlessWorldSignatureDigest,
-    WorldEditorSpawnSpec, WorldObjectKind, WorldOrganismAdmissionSnapshot, WorldOrganismRecord,
+    CreatureAppearanceGenome, HabitatActor, HabitatAuthorityError, HabitatBreedingReceipt,
+    HabitatId, HabitatOperation, HabitatOperationRequest, HabitatPermissionReceipt, HeadlessWorld,
+    HeadlessWorldSignatureDigest, WorldEditorSpawnSpec, WorldObjectKind,
+    WorldOrganismAdmissionSnapshot, WorldOrganismRecord,
 };
 use thiserror::Error;
 
@@ -5295,7 +5295,22 @@ impl GpuLiveBrainRuntime {
             brain_class,
         )?;
         let rollback_journal = durable_manifest.load_sleep_transaction_journal(&loaded_save)?;
-        let world = save.restore_headless_world()?;
+        let mut world = save.restore_headless_world()?;
+        // An older playable save can carry the parents' sex and coat only in
+        // its creature summaries. Import them on admission to live play.
+        for saved in &save.creatures {
+            if let Some(record) = world
+                .organism_registry()
+                .get(saved.organism_id)
+                .filter(|record| record.birth_appearance().is_none())
+            {
+                world.replace_organism_record_exact(
+                    record
+                        .clone()
+                        .with_missing_birth_appearance(saved.appearance),
+                )?;
+            }
+        }
         let store = GpuCheckpointAssetStore::new(durable_manifest.asset_root().to_path_buf())?;
         let checkpoints = save
             .creatures
@@ -7305,10 +7320,30 @@ impl GpuLiveBrainRuntime {
         Ok(())
     }
 
-    /// Applies an explicit managed-habitat breeding receipt to the live
-    /// world. The receipt is reauthorized before a candidate child world is
-    /// built, then the existing reconciliation path owns archive-before-GPU
-    /// admission for the inherited child record.
+    pub fn begin_managed_pregnancy(
+        &mut self,
+        receipt: HabitatBreedingReceipt,
+    ) -> Result<OrganismId, GameAppShellError> {
+        if self.lineage_library.is_none() || self.lineage_run_id.is_none() {
+            return Err(GameAppShellError::InvalidProductionFrontend {
+                message: "Managed breeding requires a lineage archive".into(),
+            });
+        }
+        if self
+            .world
+            .breeding_pair(receipt.first_parent, receipt.second_parent)
+            .is_none()
+        {
+            return Err(GameAppShellError::InvalidProductionFrontend {
+                message: "Choose an adult male and an adult female who is not pregnant".into(),
+            });
+        }
+        Ok(self.world.begin_managed_pregnancy(receipt)?)
+    }
+
+    /// Controlled laboratory cross for measuring inheritance and GPU admission.
+    /// Player-directed breeding uses begin_managed_pregnancy.
+    #[cfg(any(feature = "foundation-training", feature = "gpu-tests"))]
     pub fn execute_managed_breed(
         &mut self,
         receipt: HabitatBreedingReceipt,
@@ -7346,6 +7381,7 @@ impl GpuLiveBrainRuntime {
         Ok(child_organism_id)
     }
 
+    #[cfg(any(feature = "foundation-training", feature = "gpu-tests"))]
     pub fn apply_managed_breed_receipt(
         &mut self,
         receipt: HabitatBreedingReceipt,
@@ -7357,7 +7393,7 @@ impl GpuLiveBrainRuntime {
         let expected = self
             .world
             .habitat_authority()
-            .authorize_breeding(HabitatBreedingRequest {
+            .authorize_breeding(alife_world::HabitatBreedingRequest {
                 habitat_id: receipt.habitat_id,
                 first_parent: receipt.first_parent,
                 second_parent: receipt.second_parent,
@@ -7371,8 +7407,8 @@ impl GpuLiveBrainRuntime {
                 ))
             })?;
         if receipt != expected
-            || receipt.mode != HabitatMode::Managed
-            || receipt.kind != HabitatBreedingKind::Explicit
+            || receipt.mode != alife_world::HabitatMode::Managed
+            || receipt.kind != alife_world::HabitatBreedingKind::Explicit
             || receipt.tick != self.world.tick()
             || receipt.cognition_policy != alife_core::PolicyBackend::NeuralClosedLoopGpu
         {

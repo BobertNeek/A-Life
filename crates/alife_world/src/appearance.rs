@@ -135,8 +135,7 @@ impl CreaturePartSources {
     }
 }
 
-/// Dimorphic appearance is fixed at conception. It does not constrain which
-/// organism can contribute either gamete in the existing breeding simulation.
+/// Sex is fixed at conception and determines which parent carries a pregnancy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AppearanceSex {
@@ -270,6 +269,14 @@ impl CreatureAppearanceGenome {
             |gene: u8, body: f32| (f32::from(gene) * 0.8 + body.clamp(0., 1.) * 3.).round() as u8;
         self.palette_family = project(self.palette_family, body.appearance_hue);
         self.body_mass_trait = project(self.body_mass_trait, body.size_scale);
+        self
+    }
+
+    pub(crate) fn complement_founder(mut self, partner: Self) -> Self {
+        self.birth_sex = Some(match partner.sex() {
+            AppearanceSex::Female => AppearanceSex::Male,
+            AppearanceSex::Male => AppearanceSex::Female,
+        });
         self
     }
 
