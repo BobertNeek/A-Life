@@ -22,6 +22,33 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package_windows_prod
 
 Default presentation profile: `MinSpecComfort1080p` (`MinimumSettings30x30` is the graphics floor; cognition always requires GPU).
 
+## Play on Google Colab
+
+On Windows, double-click [Play A-Life on Colab](scripts/Play%20A-Life%20on%20Colab.cmd).
+Requires Git, uv, OpenSSH, the [Colab CLI](https://github.com/googlecolab/google-colab-cli)
+with SSH support, and a signed-in paid account with a [positive compute balance](https://research.google.com/colaboratory/faq.html).
+Run `colab usage` to check the account. Colab charges compute units until the VM stops.
+
+The launcher builds the committed game on a high-memory CPU VM when the local Linux
+cache is missing. It then runs the production frontend and GPU cognition on a
+separate high-memory T4. Video, sound, keyboard and mouse travel over Colab SSH. No public port
+or Drive mount is needed. The first launch starts a new world with one creature.
+
+```powershell
+# Optional settings and checks
+uv run --script scripts/colab/play.py --gpu L4 --resolution 1920x1080
+uv run --script scripts/colab/play.py --build-only
+uv run --script scripts/colab/play.py --smoke
+```
+
+Save in the game, exit normally and leave the console open until the transfer
+finishes. Each successful exit backs up the cloud profile under
+`%LOCALAPPDATA%\A-Life\Colab`. The next session restores the latest backup.
+Local gameplay saves are separate. A VM disconnect can lose progress since the
+last transfer. The silent smoke test uses a disposable world and writes
+`target/colab/smoke.png`. If the launcher itself is interrupted, use `colab sessions`
+and `colab stop -s NAME` to release only the session it printed.
+
 ## Project map
 
 Read only what your task needs:
