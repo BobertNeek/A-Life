@@ -45,7 +45,9 @@ def session(key, gpu=None):
     if sp.run(["colab", "new", "-s", name, *args], check=False).returncode:
         raise SystemExit("Colab couldn't allocate a fresh runtime. Existing sessions were left alone.")
     try:
-        yield ["colab", "ssh", "-s", name, "-i", str(key), "--"]
+        # This VM belongs exclusively to this launch. Colab can retain the
+        # previous SSH lease briefly after its process exits (HTTP 429).
+        yield ["colab", "ssh", "-s", name, "-i", str(key), "--force", "--"]
     finally:
         print(f"Releasing {name}…", flush=True)
         if sp.run(["colab", "stop", "-s", name], check=False).returncode:
