@@ -741,7 +741,7 @@ impl WorldOrganismRecord {
         Ok(())
     }
 
-    pub(crate) fn set_birth_energy(&mut self, energy: f32) -> Result<(), OrganismRegistryError> {
+    pub(crate) fn fill_birth_reserves(&mut self) -> Result<(), OrganismRegistryError> {
         if self.biochemistry.development.age_ticks != Tick::ZERO {
             return Err(OrganismRegistryError::InvalidRecord(
                 ScaffoldContractError::InvalidId,
@@ -749,7 +749,7 @@ impl WorldOrganismRecord {
         }
         self.biochemistry
             .body
-            .set_energy(energy)
+            .set_energy(1.0)
             .map_err(OrganismRegistryError::InvalidRecord)?;
         self.advance_body_state_ref()?;
         self.validate_contract()

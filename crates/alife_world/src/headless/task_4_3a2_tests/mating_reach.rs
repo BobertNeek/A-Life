@@ -228,3 +228,44 @@ fn nearby_adults_prime_each_others_drive_without_granting_contact() {
     }
     assert_eq!(near.organism_registry.iter().count(), 2);
 }
+
+#[test]
+fn adult_partner_odor_guides_beyond_sight_without_granting_contact() {
+    fn sample(world: &mut HeadlessWorld) -> [f32; 2] {
+        let tick = world.tick();
+        let frame = world
+            .perception_frame_draft(
+                MATERNAL_ID,
+                tick,
+                SensorProfile::GroundedTerrainVisionV1,
+                HomeostaticSnapshot::baseline(tick),
+            )
+            .unwrap();
+        let odor = frame.sensory().channels.smell_chemistry;
+        [odor[6], odor[7]]
+    }
+
+    let left = Vec3f::new(0.0, 0.0, 12.0);
+    let (mut world, next) = prepared_world(left, COMPATIBILITY_FAMILY_ID);
+    set_pair_sexes(&mut world, true);
+    let peer = world.agent_entity_id(PATERNAL_ID).unwrap();
+    let event = world.mate_event_cached(MATERNAL_ID, next, None).unwrap();
+    assert!(event.mate_scent > 0.0);
+    assert_eq!(event.mating_opportunity, 0.0);
+    let [near, far] = sample(&mut world);
+    assert!(near > far && far > 0.0);
+    world
+        .editor_move_object(peer, Vec3f::new(0.0, 0.0, -12.0))
+        .unwrap();
+    assert_eq!(sample(&mut world), [far, near]);
+    world
+        .editor_move_object(peer, Vec3f::new(0.0, 0.0, MATE_SCENT_RADIUS + 1.0))
+        .unwrap();
+    assert_eq!(sample(&mut world), [0.0; 2]);
+
+    for (a, b) in [(Tick::ZERO, Tick(600)), (Tick(600), Tick::ZERO)] {
+        let (mut young, _) = prepared_world_with_birth_ticks(left, COMPATIBILITY_FAMILY_ID, a, b);
+        set_pair_sexes(&mut young, true);
+        assert_eq!(sample(&mut young), [0.0; 2]);
+    }
+}

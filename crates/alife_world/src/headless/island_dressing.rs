@@ -56,6 +56,7 @@ pub struct IslandEgg {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub appearance: Option<crate::CreatureAppearanceGenome>,
     pub habitat: crate::HabitatId,
+    /// Combined energy spent by the parents at conception.
     pub provision: f32,
     pub hatch_at: Tick,
 }
@@ -868,7 +869,7 @@ impl HeadlessWorld {
             .genome()
             .clone();
         let habitat = staged.habitats.membership(adult).unwrap().habitat_id;
-        staged.lay_island_egg(Vec3f::new(100.3, 0., 187.9), habitat, genome, None, 0.48)?;
+        staged.lay_island_egg(Vec3f::new(100.3, 0., 187.9), habitat, genome, None, 0.0)?;
         *self = staged;
         Ok(())
     }
@@ -996,7 +997,7 @@ impl HeadlessWorld {
                     .map_err(map_organism_registry_error)?;
             record.birth_appearance = egg.appearance;
             record
-                .set_birth_energy(egg.provision)
+                .fill_birth_reserves()
                 .map_err(map_organism_registry_error)?;
             self.register_organism_record(record)?;
             self.init_island_organism_vitals(child, position);
@@ -1218,10 +1219,20 @@ mod tests {
         assert!(world.entity(egg).is_none());
         let newborn = world.organism_registry.get(OrganismId(2)).unwrap();
         assert_eq!(newborn.birth_appearance(), appearance);
+        assert_eq!(newborn.biochemistry().body.energy, 1.0);
         let body = world.entity(newborn.world_entity_id()).unwrap();
         assert_eq!((body.position.x, body.position.z), (104., 184.));
         assert_eq!(newborn.age_at(world.tick()).unwrap(), Tick::ZERO);
         let reopen = restored(&world);
+        assert_eq!(
+            reopen
+                .organism_registry
+                .get(OrganismId(2))
+                .unwrap()
+                .biochemistry()
+                .body,
+            newborn.biochemistry().body
+        );
         assert_eq!(world.entity(body.id), reopen.entity(body.id));
         let row = reopen
             .presentation_snapshot()

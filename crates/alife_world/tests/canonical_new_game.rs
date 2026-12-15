@@ -717,7 +717,7 @@ fn successful_mating_relief_outlasts_contact_and_wears_off() {
     let founder = game.world.organism_registry().get(OrganismId(1)).unwrap();
     let p = founder.phenotype();
     let mut child = *founder.biochemistry();
-    assert!(child.provision_offspring(p).is_err());
+    assert!(child.pay_egg_cost(p).is_err());
     assert_eq!(child, *founder.biochemistry());
 
     let age = u64::from(p.development.maturation_duration_ticks);
@@ -736,8 +736,9 @@ fn successful_mating_relief_outlasts_contact_and_wears_off() {
     }
     let before = adult;
     assert!(before.reproduction.ready);
-    let provision = adult.provision_offspring(p).unwrap();
-    assert!((before.body.energy - adult.body.energy - provision).abs() < 1e-5);
+    let cost = adult.pay_egg_cost(p).unwrap();
+    assert!((cost - (0.02 + 0.03 * p.reproduction.parental_investment)).abs() < 1e-5);
+    assert!((before.body.energy - adult.body.energy - cost).abs() < 1e-5);
     assert!(!adult.reproduction.ready);
     assert!(adult.homeostasis.drives.fatigue > before.homeostasis.drives.fatigue);
     assert!(adult.homeostasis.drives.loneliness < before.homeostasis.drives.loneliness);

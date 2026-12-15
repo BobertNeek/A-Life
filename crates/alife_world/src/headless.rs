@@ -1751,6 +1751,7 @@ impl HeadlessMotorBatch<'_> {
 
 // Pushing a peer requires the same reach as using a hand on an object.
 const HEADLESS_MATING_RADIUS: f32 = EAT_RADIUS;
+const MATE_SCENT_RADIUS: f32 = 24.0;
 
 /// A directed activation of a peer. Continuous pressure is a single gesture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2944,7 +2945,7 @@ impl HeadlessWorld {
                         .organism_registry
                         .with_biology_mut(parent_id, |biology| {
                             biology
-                                .provision_offspring(&phenotype)
+                                .pay_egg_cost(&phenotype)
                                 .map_err(OrganismRegistryError::InvalidRecord)
                         })
                         .map_err(map_organism_registry_error)?;
@@ -2980,9 +2981,8 @@ impl HeadlessWorld {
                     )
                     .map_err(map_organism_registry_error)?;
                     child_record.birth_appearance = appearance;
-                    // Newborn chemistry is initialized from its genes, not parent's state.
                     child_record
-                        .set_birth_energy(provision.min(1.0))
+                        .fill_birth_reserves()
                         .map_err(map_organism_registry_error)?;
                     candidate.register_organism_record(child_record)?;
                     let mut child_habitats = candidate.habitats.clone();
@@ -3131,7 +3131,7 @@ impl HeadlessWorld {
             .get(&paternal.world_entity_id().raw())
             .ok_or(ScaffoldContractError::InvalidId)?;
         let separation = distance(maternal_object.position, paternal_object.position);
-        if separation > HEADLESS_VISION_RADIUS {
+        if separation > MATE_SCENT_RADIUS {
             return Ok(None);
         }
         let in_contact = separation <= HEADLESS_MATING_RADIUS;
@@ -3196,7 +3196,7 @@ impl HeadlessWorld {
             habitat_id,
             in_contact,
             scent: if opposite {
-                1.0 - separation / HEADLESS_VISION_RADIUS
+                1.0 - separation / MATE_SCENT_RADIUS
             } else {
                 0.0
             },
@@ -3220,6 +3220,25 @@ impl HeadlessWorld {
         next_tick: Tick,
         motor_cache: Option<&HeadlessMotorCache>,
     ) -> Result<BodyEventDelta, ScaffoldContractError> {
+        let mut event = BodyEventDelta::zero();
+        self.visit_mates(
+            organism_id,
+            next_tick,
+            motor_cache,
+            |pair, own, other, _| {
+                pair.stimulate(&mut event, own, other);
+            },
+        )?;
+        Ok(event)
+    }
+
+    fn visit_mates(
+        &self,
+        organism_id: OrganismId,
+        next_tick: Tick,
+        motor_cache: Option<&HeadlessMotorCache>,
+        mut visit: impl FnMut(MateEncounter, &WorldOrganismRecord, &WorldOrganismRecord, Vec3f),
+    ) -> Result<(), ScaffoldContractError> {
         let own = self
             .organism_registry
             .get(organism_id)
@@ -3227,14 +3246,13 @@ impl HeadlessWorld {
         if !own.biochemistry().development.puberty_reached
             || self.habitats.membership(organism_id).is_none()
         {
-            return Ok(BodyEventDelta::zero());
+            return Ok(());
         }
         let own_object = self
             .objects
             .get(&own.world_entity_id().raw())
             .ok_or(ScaffoldContractError::InvalidId)?;
         let own_pos = own_object.position;
-        let mut event = BodyEventDelta::zero();
         let candidates = std::cell::OnceCell::new();
         let mut evaluate_partner = |partner_id: OrganismId| -> Result<(), ScaffoldContractError> {
             if partner_id.raw() == organism_id.raw() {
@@ -3249,9 +3267,9 @@ impl HeadlessWorld {
             let Some(other_obj) = self.objects.get(&other.world_entity_id().raw()) else {
                 return Ok(());
             };
-            if (other_obj.position.x - own_pos.x).abs() > HEADLESS_VISION_RADIUS
-                || (other_obj.position.z - own_pos.z).abs() > HEADLESS_VISION_RADIUS
-                || (other_obj.position.y - own_pos.y).abs() > HEADLESS_VISION_RADIUS
+            if (other_obj.position.x - own_pos.x).abs() > MATE_SCENT_RADIUS
+                || (other_obj.position.z - own_pos.z).abs() > MATE_SCENT_RADIUS
+                || (other_obj.position.y - own_pos.y).abs() > MATE_SCENT_RADIUS
             {
                 return Ok(());
             }
@@ -3273,7 +3291,7 @@ impl HeadlessWorld {
                     self.mating_segment_clear(center, start, end, None, &candidates)
                 },
             )? {
-                pair.stimulate(&mut event, own, other);
+                visit(pair, own, other, other_obj.position);
             }
             Ok(())
         };
@@ -3285,9 +3303,9 @@ impl HeadlessWorld {
                 if object.consumed {
                     continue;
                 }
-                if (object.position.x - own_pos.x).abs() > HEADLESS_VISION_RADIUS
-                    || (object.position.z - own_pos.z).abs() > HEADLESS_VISION_RADIUS
-                    || (object.position.y - own_pos.y).abs() > HEADLESS_VISION_RADIUS
+                if (object.position.x - own_pos.x).abs() > MATE_SCENT_RADIUS
+                    || (object.position.z - own_pos.z).abs() > MATE_SCENT_RADIUS
+                    || (object.position.y - own_pos.y).abs() > MATE_SCENT_RADIUS
                 {
                     continue;
                 }
@@ -3300,7 +3318,7 @@ impl HeadlessWorld {
                 evaluate_partner(partner_id)?;
             }
         }
-        Ok(event)
+        Ok(())
     }
 
     pub fn advance_tick(&mut self) -> Tick {
@@ -5893,6 +5911,28 @@ impl HeadlessWorld {
             let taste = observation.taste * gain(SensorCapability::Chemical);
             sensory.channels.tactile_contact[5] = taste.max(0.0);
             sensory.channels.tactile_contact[6] = (-taste).max(0.0);
+        }
+        // Sample the same volatile cue as the reproductive emitter. Each
+        // nostril gets a concentration, never a target, bearing or action.
+        if let Some(own) = record.filter(|r| r.lifecycle().is_alive()) {
+            self.visit_mates(
+                own.organism_id(),
+                sensory.tick,
+                None,
+                |pair, _, _, position| {
+                    if pair.scent > 0.0 {
+                        for (sample, band) in samples
+                            .iter()
+                            .zip(&mut sensory.channels.smell_chemistry[6..8])
+                        {
+                            *band = band.max(proximity_salience(
+                                distance(*sample, position),
+                                MATE_SCENT_RADIUS,
+                            ));
+                        }
+                    }
+                },
+            )?;
         }
         for value in &mut sensory.channels.smell_chemistry {
             *value = (*value * gain(SensorCapability::Chemical)).clamp(0.0, 1.0);
@@ -13332,7 +13372,7 @@ mod task_4_3a2_tests {
         assert_eq!(child.phenotype(), &child.genome().express().unwrap());
         let parents_before =
             records(&prepared_world(Vec3f::new(0.5, 0.0, 0.0), COMPATIBILITY_FAMILY_ID).0);
-        let transferred: f32 = parents_before
+        let spent: f32 = parents_before
             .iter()
             .map(|parent| {
                 parent.biochemistry().body.energy
@@ -13345,9 +13385,8 @@ mod task_4_3a2_tests {
                         .energy
             })
             .sum();
-        // Upkeep is separate; the child's reserve is actual parental provision.
-        assert!(child.biochemistry().body.energy > 0.0);
-        assert!(child.biochemistry().body.energy <= transferred);
+        assert!(spent > 0.0 && spent < 0.11);
+        assert_eq!(child.biochemistry().body.energy, 1.0);
         assert_eq!(child.biochemistry().development.age_ticks, Tick::ZERO);
         assert_eq!(child.birth_tick(), next_tick);
         assert!(child.lifecycle().is_alive());

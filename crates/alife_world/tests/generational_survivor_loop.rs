@@ -336,9 +336,9 @@ fn move_toward_entity(
         action,
         target,
     );
-    if world.terrain().is_none() && target.is_some() {
-        // In the Gardens, a parent can obscure the path from a newborn's position.
-        // Supply the same destination the scripted navigator used to turn.
+    if target.is_some() {
+        // A parent can still obscure the view from the hatch site. Keep the
+        // destination this scripted navigator used to turn for a straight step.
         approach.channels[0].target = Some(ActionTarget::new(target, Some(target_pos)));
     }
     world

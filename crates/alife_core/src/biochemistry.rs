@@ -1244,8 +1244,8 @@ impl BiochemistryState {
             .validate_against(&phenotype.chemistry.biochemical)
     }
 
-    /// Transfer real parental reserves once, after a successful conception.
-    pub fn provision_offspring(
+    /// Charge this parent once per successful conception, independently of hatchling energy.
+    pub fn pay_egg_cost(
         &mut self,
         phenotype: &CreaturePhenotype,
     ) -> Result<f32, ScaffoldContractError> {
@@ -1254,26 +1254,26 @@ impl BiochemistryState {
             return Err(ScaffoldContractError::InvalidId);
         }
         let mut next = *self;
-        let requested = (0.20 + 0.30 * phenotype.reproduction.parental_investment)
+        let investment = (0.20 + 0.30 * phenotype.reproduction.parental_investment)
             .min((next.body.energy - 0.20).max(0.0));
-        let provision = next.body.debit_energy_pro_rata(requested)?;
+        let cost = next.body.debit_energy_pro_rata(0.10 * investment)?;
         let graph = &phenotype.chemistry.biochemical;
         if next.graph_state.mating_stimulus(graph) {
             let drives = next.graph_state.derive_homeostasis(graph)?.drives;
             next.homeostasis.drives.reproductive_drive = drives.reproductive_drive;
             next.homeostasis.drives.loneliness = drives.loneliness;
             next.homeostasis.drives.fatigue = drives.fatigue;
-            next.reproduction = ReproductionReadiness::derive(
-                next.reproduction.last_update_tick,
-                next.body,
-                &next.homeostasis,
-                next.development,
-                next.reproduction.mating_opportunity,
-                phenotype,
-            )?;
         }
+        next.reproduction = ReproductionReadiness::derive(
+            next.reproduction.last_update_tick,
+            next.body,
+            &next.homeostasis,
+            next.development,
+            next.reproduction.mating_opportunity,
+            phenotype,
+        )?;
         *self = next;
-        Ok(provision)
+        Ok(cost)
     }
 
     pub const fn graph_state(&self) -> &BiochemicalGraphState {
