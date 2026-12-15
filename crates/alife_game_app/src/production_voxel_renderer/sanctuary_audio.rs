@@ -374,6 +374,7 @@ fn synthesize_ambient_loop() -> Arc<[f32]> {
     Arc::from(out)
 }
 
+#[cfg(test)]
 fn synthesize_music_loop() -> Arc<[f32]> {
     classical_soundtrack::synthesize_movement(SoundtrackMood::Day)
 }
@@ -660,9 +661,11 @@ pub(crate) struct SoundtrackTrack {
     blend: f32,
 }
 
+type SoundtrackChunk = (SoundtrackMood, Arc<[f32]>);
+
 #[derive(Resource, Default)]
 struct SoundtrackLoader {
-    rx: Mutex<Option<mpsc::Receiver<(SoundtrackMood, Arc<[f32]>)>>>,
+    rx: Mutex<Option<mpsc::Receiver<SoundtrackChunk>>>,
 }
 
 pub(crate) fn install(app: &mut App, dry_run: bool) {
