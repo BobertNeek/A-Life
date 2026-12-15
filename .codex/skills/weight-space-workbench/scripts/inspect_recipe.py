@@ -3,7 +3,7 @@
 
 Usage:
   python -B inspect_recipe.py inspect <checkpoint.alife-checkpoint> [--receptors]
-  python -B inspect_recipe.py validate <recipe.json> [--base <checkpoint.alife-checkpoint>]
+  python -B inspect_recipe.py validate <recipe.json> [--base <checkpoint.alife-checkpoint>] [--template]
 """
 from __future__ import annotations
 
@@ -190,11 +190,14 @@ def weight(bits, path):
     return value
 
 
-def extract_patch_payload(doc: dict) -> dict:
+def extract_patch_payload(doc: dict, template: bool = False) -> dict:
     if not isinstance(doc, dict):
         raise ValueError("recipe must be an object")
+    if "patch" in doc and "recipe" in doc:
+        raise ValueError("wrapper cannot contain both 'patch' and 'recipe'")
     if "patch" in doc:
-        check_object(doc, "wrapper", {"patch"})
+        if not template:
+            check_object(doc, "wrapper", {"patch"})
         doc = doc["patch"]
     elif "recipe" in doc:
         check_object(doc, "wrapper", {"recipe"}, {"written_path"})
@@ -218,8 +221,10 @@ def extract_patch_payload(doc: dict) -> dict:
             if key in doc and doc[key] is None:
                 raise ValueError(f"exported {key} cannot be null")
     else:
-        check_object(doc, "patch_weights", {"expected_revision", "scope", "edits"}, ALLOWED_PATCH_KEYS)
-        decimal_u64(doc["expected_revision"], "expected_revision")
+        required = {"scope", "edits"} if template else {"expected_revision", "scope", "edits"}
+        check_object(doc, "patch_weights", required, ALLOWED_PATCH_KEYS)
+        if "expected_revision" in doc:
+            decimal_u64(doc["expected_revision"], "expected_revision")
     if not isinstance(doc["scope"], str) or doc["scope"] not in ALLOWED_SCOPES:
         raise ValueError(f"invalid scope, expected one of {sorted(ALLOWED_SCOPES)}")
     return doc
@@ -383,9 +388,14 @@ def validate_vnext(config, warnings):
                 raise ValueError(f"{path} must be in 0..1")
 
 
-def cmd_validate(recipe_path: Path, base_path: Path | None) -> int:
-    patch = extract_patch_payload(json.loads(recipe_path.read_bytes(), object_pairs_hook=unique_object))
+def cmd_validate(recipe_path: Path, base_path: Path | None, template: bool = False) -> int:
+    patch = extract_patch_payload(
+        json.loads(recipe_path.read_bytes(), object_pairs_hook=unique_object),
+        template=template,
+    )
     warnings = []
+    if template and "schema" not in patch and "expected_revision" not in patch:
+        warnings.append("Template mode: expected_revision omitted; inject live session revision before patch_weights")
     pheno = base_branches = None
     capacity = MAX_BRANCHES
     if base_path is not None:
@@ -408,7 +418,8 @@ def cmd_validate(recipe_path: Path, base_path: Path | None) -> int:
     validate_sparse(sparse)
     config = patch.get("vnext_config")
     validate_vnext(config, warnings)
-    if not patch["edits"] and patch.get("expected_revision") == "0" and sparse is None and config is None:
+    effective_revision = patch.get("expected_revision", "0" if template and "schema" not in patch else None)
+    if not patch["edits"] and effective_revision == "0" and sparse is None and config is None:
         if obj is None or branches == base_branches:
             raise ValueError("patch leaves revision 0 unchanged")
     if base_branches is not None and not patch["edits"] and (obj is None or branches == base_branches):
@@ -421,7 +432,8 @@ def cmd_validate(recipe_path: Path, base_path: Path | None) -> int:
           f"branches={len(branches)}/{capacity} (wu={work}) | sparse={len(sparse or [])}/{MAX_SPARSE_EDGES}")
     for warning in warnings:
         print(f"WARN       : {warning}")
-    print("OK         : offline structural checks passed" + (" with base" if pheno else " without base"))
+    mode = "template checks passed" if template else "offline structural checks passed"
+    print("OK         : " + mode + (" with base" if pheno else " without base"))
     return 0
 
 
@@ -434,11 +446,16 @@ def main() -> int:
     p_val = sub.add_parser("validate", help="Validate a patch_weights recipe JSON offline")
     p_val.add_argument("recipe", type=Path)
     p_val.add_argument("--base", type=Path, default=None, help="Check weights, scope, sign, guardrails and export identity against this checkpoint")
+    p_val.add_argument("--template", action="store_true", help="Allow lab recipe templates (omitted expected_revision and outer metadata beside 'patch')")
     args = parser.parse_args()
     try:
         if args.cmd == "inspect":
             return cmd_inspect(args.checkpoint.resolve(strict=True), args.receptors)
-        return cmd_validate(args.recipe.resolve(strict=True), args.base.resolve(strict=True) if args.base else None)
+        return cmd_validate(
+            args.recipe.resolve(strict=True),
+            args.base.resolve(strict=True) if args.base else None,
+            template=args.template,
+        )
     except (OSError, ValueError, KeyError, IndexError, TypeError, RecursionError) as error:
         print(f"ERROR      : {error}", file=sys.stderr)
         return 1

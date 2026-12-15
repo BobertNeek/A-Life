@@ -77,7 +77,7 @@ python -B scripts/run_hot_weight_workbench_capacity.py `
 
 ## 4. `patch_weights` Exact Rules & Gotchas
 
-**Offline preflight** accepts the raw `args` object (including `expected_revision` as a decimal string and `edits` as an array), a `HotWeightRecipeV1` export, or their `patch` / `recipe` wrappers. For an NDJSON request, extract `args` first. Export metadata is never valid in `patch_weights` arguments. The validator flags unknown configuration and edge keys even where Serde would silently ignore them.
+**Offline preflight** accepts the raw `args` object (including `expected_revision` as a decimal string and `edits` as an array), a `HotWeightRecipeV1` export, or their `patch` / `recipe` wrappers. Pass `--template` for saved lab recipe templates that omit `expected_revision` (injected at runtime from the live session) or keep audit metadata keys beside `"patch"`; inner payload checks remain strict. For an NDJSON request, extract `args` first. Export metadata is never valid in `patch_weights` arguments. The validator flags unknown configuration and edge keys even where Serde would silently ignore them.
 
 Use `--base` to check old bits, scope, sign policy, scoped fraction and relative L2 limits, and export source identity. Offline checks cannot verify the live session revision, current policy, recompilation, or the target phenotype hash. Check the daemon response before evaluating.
 

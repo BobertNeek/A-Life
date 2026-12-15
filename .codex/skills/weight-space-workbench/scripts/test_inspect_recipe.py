@@ -16,11 +16,11 @@ BRANCH = dict(target=288, threshold=0, output_gain=1, inputs=[dict(source=256, w
 
 
 class RecipeTests(unittest.TestCase):
-    def run_cli(self, doc):
+    def run_cli(self, doc, *extra_args):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "recipe.json"
             path.write_text(json.dumps(doc), encoding="utf-8")
-            with patch("sys.argv", ["inspect_recipe", "validate", str(path)]):
+            with patch("sys.argv", ["inspect_recipe", "validate", str(path), *extra_args]):
                 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                     return inspector.main()
 
@@ -55,6 +55,28 @@ class RecipeTests(unittest.TestCase):
                       v11_dendritic_branches={"branches": [BRANCH]})
         self.assertEqual(self.run_cli({"recipe": export, "written_path": None}), 0)
         self.assertEqual(self.run_cli(dict(export, unexpected=True)), 1)
+
+    def test_template_mode_accepts_lab_recipes_strictly(self):
+        raw_template = dict(scope="recurrent_only", edits=[EDIT])
+        wrapped_template = dict(name="r62_final", base="R61", patch=raw_template)
+        # Strict mode rejects revision-agnostic and metadata-wrapped templates
+        self.assertEqual(self.run_cli(raw_template), 1)
+        self.assertEqual(self.run_cli(wrapped_template), 1)
+        # --template accepts both while keeping payload checks strict
+        self.assertEqual(self.run_cli(raw_template, "--template"), 0)
+        self.assertEqual(self.run_cli(wrapped_template, "--template"), 0)
+        self.assertEqual(self.run_cli(dict(raw_template, expected_revision="3"), "--template"), 0)
+        for bad in (
+            dict(raw_template, expected_revision=0),
+            dict(raw_template, expected_revision=None),
+            dict(raw_template, expected_revision="01"),
+            dict(raw_template, unknown_field=1),
+            dict(name="bad_inner", patch=dict(raw_template, v11_membrane_biases=[])),
+            dict(patch=raw_template, recipe=raw_template),
+            dict(scope="recurrent_only", edits=[]),
+        ):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.run_cli(bad, "--template"), 1)
 
     def test_base_checks_use_scoped_weights(self):
         pheno = {
