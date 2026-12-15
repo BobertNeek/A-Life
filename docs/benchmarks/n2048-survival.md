@@ -15,6 +15,8 @@ python -B scripts/run_n2048_benchmark.py --bin-dir target/release --checkpoint "
 
 Choose a new output directory for each run. Compare candidates on the same GPU with matching binaries, mode, `room_revision` and `island_revision`. Rerun the baseline if a required revision is missing or differs. Use the mean total across matched `--public-full` runs for selection. The runner verifies the checkpoint SHA-256, restores it in the physical GPU workbench and starts Island cohorts with its inherited brain. It enables ordinary lifetime plasticity and biochemical energy accounting. No optimizer updates or trained checkpoints are exported.
 
+For supervised runs, add `--ask-on-stall`. After 60 seconds waiting for checkpoint publication, the evaluator holds the simulation at the same tick. It prints a request and writes it under `checkpoint-<trial>/<number>.request` in the output directory. The supervisor writes `wait` to the matching `.reply` file to retry the same tick for another minute, or `stop` to end the trial without a score. Each timeout requires a fresh reply. Unattended runs retain the one-minute timeout.
+
 | Mode | Matched room trials | Island | Available points |
 | --- | ---: | --- | ---: |
 | `--rooms-only` | 116 | Skipped | 40 |

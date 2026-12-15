@@ -47,11 +47,14 @@ def measure_rooms(binary, checkpoint, digest, seed, folder):
     return sides, loaded["hardware"]
 
 
-def measure_island(binary, checkpoint, seed, ticks):
+def measure_island(binary, checkpoint, seed, ticks, stall_control=None):
     print(f"Island, four juvenile founders, {ticks} ticks", flush=True)
-    run = subprocess.run([binary, "--checkpoint", checkpoint, "--seed", str(seed),
-                          "--ticks", str(ticks), "--founders", "4", "--habitat", "island",
-                          "--natural-supplies"], stdout=subprocess.PIPE, check=True)
+    command = [binary, "--checkpoint", checkpoint, "--seed", str(seed),
+               "--ticks", str(ticks), "--founders", "4", "--habitat", "island",
+               "--natural-supplies"]
+    if stall_control is not None:
+        command.extend(["--stall-control", stall_control])
+    run = subprocess.run(command, stdout=subprocess.PIPE, check=True)
     return json.loads(run.stdout)
 
 
@@ -60,6 +63,8 @@ def main():
     p.add_argument("--checkpoint", type=Path, required=True)
     p.add_argument("--bin-dir", type=Path, required=True, help="Directory with both native executables")
     p.add_argument("--output", type=Path, required=True, help="New directory outside the checkpoint")
+    p.add_argument("--ask-on-stall", action="store_true",
+                   help="Pause on checkpoint timeouts and wait for a supervisor's wait/stop reply")
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--qualify", action="store_true", help="Full horizons and fresh private trials")
     mode.add_argument("--public-full", action="store_true", help="Full lifetimes on the two public seeds")
@@ -88,10 +93,11 @@ def main():
             sides, hardware = measure_rooms(bench, checkpoint, digest, seed, Path(work))
             cohort = None
             if not args.rooms_only:
-                report = measure_island(island, checkpoint, seed, ticks)
-                cohort = grade_island(report, digest, seed, ticks)
+                control = output / f"checkpoint-{index + 1}" if args.ask_on_stall else None
+                report = measure_island(island, checkpoint, seed, ticks, control)
                 if public:
                     save(output / f"island-{seed}.json", report)
+                cohort = grade_island(report, digest, seed, ticks)
             trials.append((seed, sides, cohort))
             if public:
                 save(output / f"rooms-{seed}.json", {

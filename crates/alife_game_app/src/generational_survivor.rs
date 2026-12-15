@@ -103,6 +103,8 @@ impl Default for GraduationThresholds {
 #[derive(Debug, Clone)]
 pub struct GenerationalSurvivorConfig {
     pub checkpoint_path: PathBuf,
+    /// Fresh request directory for a supervisor to decide whether to keep waiting.
+    pub stall_control: Option<PathBuf>,
     pub adult_founders: bool,
     pub natural_supplies: bool,
     pub founders: u16,
@@ -117,6 +119,7 @@ impl GenerationalSurvivorConfig {
     pub fn new(checkpoint_path: PathBuf) -> Self {
         Self {
             checkpoint_path,
+            stall_control: None,
             adult_founders: false,
             natural_supplies: false,
             founders: 4,
@@ -1315,6 +1318,31 @@ fn build_cohort_world(
     Ok(game)
 }
 
+fn ask_on_checkpoint_stall(
+    directory: &Path,
+    request: u64,
+    tick: u64,
+    status: &str,
+) -> std::io::Result<bool> {
+    let answer = directory.join(format!("{request}.reply"));
+    let prompt = format!(
+        "Checkpoint still pending at tick {tick}. {status}\nWrite wait or stop to {}",
+        answer.display()
+    );
+    fs::write(directory.join(format!("{request}.request")), &prompt)?;
+    eprintln!("{prompt}");
+    loop {
+        match fs::read_to_string(&answer) {
+            Ok(text) if text.trim() == "wait" => return Ok(true),
+            Ok(text) if text.trim() == "stop" => return Ok(false),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
 fn run_gpu_cohort(
     config: &GenerationalSurvivorConfig,
     loaded: &LoadedCheckpointGermline,
@@ -1387,16 +1415,38 @@ fn run_gpu_cohort(
 
     let mut tracker = CohortTracker::new(runtime.live_world());
     let mut ticks_executed = 0u64;
+    let mut requests = 0;
+    if let Some(directory) = &config.stall_control {
+        fs::create_dir(directory)?;
+    }
 
     for _ in 0..config.ticks {
         tracker.provision_island(runtime.world_mut(), config.natural_supplies)?;
         // Publishing a checkpoint can pause a tick. Count supplies and hunger only once.
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let timeout = Duration::from_secs(60);
+        let mut deadline = Instant::now() + timeout;
         let outcome = loop {
             match runtime.survivor_tick_outcome() {
-                Ok(GpuLiveTickOutcome::NoProgress(
+                pending @ Ok(GpuLiveTickOutcome::NoProgress(
                     GpuLiveNoProgressReason::CheckpointPublicationPending,
-                )) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(1)),
+                )) => {
+                    if Instant::now() >= deadline {
+                        let Some(directory) = &config.stall_control else {
+                            break pending;
+                        };
+                        requests += 1;
+                        if !ask_on_checkpoint_stall(
+                            directory,
+                            requests,
+                            ticks_executed,
+                            &runtime.persistence_shutdown_diagnostics(),
+                        )? {
+                            break pending;
+                        }
+                        deadline = Instant::now() + timeout;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
                 result => break result,
             }
         };
@@ -2097,6 +2147,19 @@ pub fn run_generational_survivor_eval(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_checkpoint_timeout_needs_its_own_supervisor_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        for (request, reply, retry) in [(1, "wait\n", true), (2, "stop\n", false)] {
+            fs::write(dir.path().join(format!("{request}.reply")), reply).unwrap();
+            assert_eq!(
+                ask_on_checkpoint_stall(dir.path(), request, 76, "publishing").unwrap(),
+                retry
+            );
+            assert!(dir.path().join(format!("{request}.request")).is_file());
+        }
+    }
 
     #[test]
     fn retired_gpu_resident_counts_as_dead_after_the_terminal_snapshot_expires() {
