@@ -237,6 +237,12 @@ struct ShapeLayout {
     #[cfg_attr(not(test), expect(dead_code, reason = "witness for geometry tests"))]
     route: Vec<[f32; 2]>,
 }
+impl ShapeLayout {
+    fn reached_goal(&self, gates: u8, invalid: bool, distance: f32, acquired_now: bool) -> bool {
+        // A legal reach can put the target in the hand before the body reaches the marker.
+        !invalid && usize::from(gates) == self.gates.len() && (distance <= 0.75 || acquired_now)
+    }
+}
 fn wall_line(walls: &mut Vec<[f32; 2]>, p: [f32; 2], q: [f32; 2]) {
     let steps = ((q[0] - p[0]).abs().max((q[1] - p[1]).abs()) * 2.0).round() as usize;
     for i in 0..=steps {
@@ -443,6 +449,16 @@ fn score_shape_segment(
             *gates += 1;
         }
     }
+}
+
+#[test]
+fn maze_pickup_proves_arrival_only_after_a_valid_route() {
+    let maze = shape_layout(TaskKind::WideTwoTurnMaze).unwrap();
+    assert!(maze.reached_goal(2, false, 1.02, true));
+    assert!(!maze.reached_goal(2, false, 1.02, false));
+    assert!(!maze.reached_goal(1, false, 1.02, true));
+    assert!(!maze.reached_goal(2, true, 1.02, true));
+    assert!(maze.reached_goal(2, false, 0.75, false));
 }
 
 #[test]
@@ -834,10 +850,13 @@ pub(crate) fn advance_after_actual_tick(
             [p[0], sign * p[1]],
             [q[0], sign * q[1]],
         );
-        if next.maze_gates_completed as usize == layout.gates.len()
-            && !next.maze_route_invalid
-            && distance(a.position, state.goal_position) <= 0.75
-            && next.first_traversal_tick.is_none()
+        if next.first_traversal_tick.is_none()
+            && layout.reached_goal(
+                next.maze_gates_completed,
+                next.maze_route_invalid,
+                distance(a.position, state.goal_position),
+                next.first_capture_tick == Some(world.tick()),
+            )
         {
             next.first_traversal_tick = Some(world.tick());
         }

@@ -59,7 +59,7 @@ Initial energy stays equal across the chemical comparisons. A meal while full ca
 | Caregiver | 1 | With neutral drives, hear “get food” or “get toy” and acquire the correct item first. |
 | Grounded speech | 1 | In two unprompted encounters, the first spoken object noun must match the visible food or toy. Voluntary narration is allowed. |
 
-Room revision 3 uses a 10 m by 6 m enclosed maze. Two solid walls extend 0.25 m beyond the centerline from opposite sides. The creature must pass both openings in order, then reach the food at the center of the final chamber. Crossing a wall or going outside invalidates the route.
+Room revision 4 uses a 10 m by 6 m enclosed two-turn maze. Two solid walls extend 0.25 m beyond the centerline from opposite sides. The creature must pass both openings in order, then reach the food in the final chamber. In all four detours, arrival means coming within 0.75 m of the goal or making the first legal pickup of the target after passing all gates. Crossing a wall or going outside invalidates the route. Full credit also requires consuming that target and receiving nourishment.
 
 The standalone probes exclude complex conversation, tool chains, abstract planning and higher-tier memory. The Island applies the ordinary consequences of its simulated biology.
 
