@@ -589,6 +589,29 @@ mod terrain_vision_tests {
     }
 
     #[test]
+    fn creatures_can_see_and_approach_past_each_other() {
+        let world = HeadlessScenarioBuilder::new(60_002)
+            .agent("observer", OrganismId(1), Vec3f::ZERO)
+            .agent("parent", OrganismId(2), Vec3f::new(1.5, 0.0, 0.0))
+            .agent("peer", OrganismId(3), Vec3f::new(3.0, 0.0, 0.0))
+            .food("fruit", Vec3f::new(4.5, 0.0, 0.0), 0.6)
+            .build()
+            .unwrap();
+        let index = world.build_perception_batch_index().unwrap();
+        let observer = world.agent_for(OrganismId(1)).unwrap();
+        for label in ["parent", "peer", "fruit"] {
+            let id = world.entity_id(label).unwrap();
+            let target = &world.objects[&id.raw()];
+            assert!(seen(&world, id), "{label}");
+            assert!(world.object_in_sight_indexed(observer, target, Some(&index)));
+            assert_eq!(
+                world.visible_motion_target(OrganismId(1), id).unwrap(),
+                Some(target.position)
+            );
+        }
+    }
+
+    #[test]
     fn gaze_opaque_barriers_and_transparency_change_actual_sight() {
         let mut world = HeadlessScenarioBuilder::new(60_001)
             .agent("observer", OrganismId(1), Vec3f::ZERO)
@@ -877,12 +900,32 @@ pub struct WorldObject {
 }
 
 impl WorldObject {
-    fn sight_sample_height(&self) -> f32 {
-        if self.kind == WorldObjectKind::PressurePlate {
-            let [width, height, _] = crate::grounded_sensing::PRESSURE_PLATE_SHAPE;
-            self.radius * height / width
-        } else {
-            self.radius * 0.5
+    fn blocks_sight(&self) -> bool {
+        // Peers are visible targets. Their contact spheres would otherwise
+        // hide the rest of the group and food from a hatchling in a crowd.
+        !self.consumed && self.kind != WorldObjectKind::Agent && self.optical_opacity > 0.0
+    }
+
+    fn sight_bounds(&self, world: &HeadlessWorld) -> SightBounds {
+        use crate::island_dressing::IslandCareKind;
+
+        // A nest's footprint is much wider than its rim is tall.
+        let flat_shape = match self.kind {
+            WorldObjectKind::PressurePlate => Some(crate::grounded_sensing::PRESSURE_PLATE_SHAPE),
+            WorldObjectKind::Token
+                if world
+                    .island_care(self.id)
+                    .is_some_and(|care| care.kind == IslandCareKind::Nest) =>
+            {
+                Some(ISLAND_NEST_SHAPE)
+            }
+            _ => None,
+        };
+        SightBounds {
+            id: self.id,
+            position: self.position,
+            radius: self.radius,
+            box_half_height: flat_shape.map(|[width, height, _]| self.radius * height / width),
         }
     }
 
@@ -1577,12 +1620,33 @@ impl HeadlessPerceptionTiming {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct OpaqueOccluder {
+struct SightBounds {
     id: WorldEntityId,
     position: Vec3f,
     radius: f32,
-    sight_sample_height: f32,
-    is_pressure_plate: bool,
+    box_half_height: Option<f32>,
+}
+
+impl SightBounds {
+    fn sample_height(self) -> f32 {
+        self.box_half_height.unwrap_or(self.radius * 0.5)
+    }
+
+    fn hit(self, origin: Vec3f, direction: Vec3f, nearest: f32) -> Option<f32> {
+        let p = self.position;
+        let r = self.radius;
+        if let Some(h) = self.box_half_height {
+            sight_box_hit(
+                origin,
+                direction,
+                [p.x - r, p.z - r, p.x + r, p.z + r, p.y, p.y + 2.0 * h],
+                nearest,
+            )
+        } else {
+            let center = Vec3f::new(p.x, p.y + self.sample_height(), p.z);
+            sight_sphere_hit(origin, direction, center, r, nearest)
+        }
+    }
 }
 
 /// Immutable lookup built once for one same-snapshot perception batch.
@@ -1593,7 +1657,7 @@ pub struct HeadlessPerceptionBatchIndex {
     world_tick: Tick,
     object_count: usize,
     cells: BTreeMap<(i32, i32, i32), Vec<u64>>,
-    opaque_cells: BTreeMap<(i32, i32, i32), Vec<OpaqueOccluder>>,
+    opaque_cells: BTreeMap<(i32, i32, i32), Vec<SightBounds>>,
     max_opaque_reach: f32,
     organism_entities: BTreeMap<u64, u64>,
     obstacle_entities: Vec<u64>,
@@ -3796,7 +3860,7 @@ impl HeadlessWorld {
         &self,
     ) -> Result<HeadlessPerceptionBatchIndex, ScaffoldContractError> {
         let mut cells = BTreeMap::<(i32, i32, i32), Vec<u64>>::new();
-        let mut opaque_cells = BTreeMap::<(i32, i32, i32), Vec<OpaqueOccluder>>::new();
+        let mut opaque_cells = BTreeMap::<(i32, i32, i32), Vec<SightBounds>>::new();
         let mut max_opaque_reach = 0.0_f32;
         let mut organism_entities = BTreeMap::new();
         let mut obstacle_entities = Vec::new();
@@ -3810,21 +3874,17 @@ impl HeadlessWorld {
             if object.kind == WorldObjectKind::Obstacle && !object.consumed {
                 obstacle_entities.push(object.id.raw());
             }
-            if !object.consumed && object.optical_opacity > 0.0 {
-                let sight_sample_height = object.sight_sample_height();
-                let reach = object.radius.max(2.0 * sight_sample_height + object.radius);
+            if object.blocks_sight() {
+                let bounds = object.sight_bounds(self);
+                let reach = object
+                    .radius
+                    .max(2.0 * bounds.sample_height() + object.radius);
                 if reach.is_finite() {
                     max_opaque_reach = max_opaque_reach.max(reach);
                 } else {
                     max_opaque_reach = f32::INFINITY;
                 }
-                opaque_cells.entry(cell).or_default().push(OpaqueOccluder {
-                    id: object.id,
-                    position: object.position,
-                    radius: object.radius,
-                    sight_sample_height,
-                    is_pressure_plate: object.kind == WorldObjectKind::PressurePlate,
-                });
+                opaque_cells.entry(cell).or_default().push(bounds);
             }
             cells.entry(cell).or_default().push(object.id.raw());
             if collect_nonvisual_metadata && !object.consumed {
@@ -5979,7 +6039,7 @@ impl HeadlessWorld {
         );
         let target_point = Vec3f::new(
             target.position.x,
-            target.position.y + target.sight_sample_height(),
+            target.position.y + target.sight_bounds(self).sample_height(),
             target.position.z,
         );
         let to_target = subtract(target_point, eye);
@@ -6167,22 +6227,7 @@ impl HeadlessWorld {
                                                 continue;
                                             }
                                         }
-                                        let hit = if occluder.is_pressure_plate {
-                                            let top = p.y + 2.0 * occluder.sight_sample_height;
-                                            sight_box_hit(
-                                                origin,
-                                                direction,
-                                                [p.x - r, p.z - r, p.x + r, p.z + r, p.y, top],
-                                                nearest,
-                                            )
-                                        } else {
-                                            let center = Vec3f::new(
-                                                p.x,
-                                                p.y + occluder.sight_sample_height,
-                                                p.z,
-                                            );
-                                            sight_sphere_hit(origin, direction, center, r, nearest)
-                                        };
+                                        let hit = occluder.hit(origin, direction, nearest);
                                         if let Some(hit) = hit {
                                             nearest = hit;
                                             found = true;
@@ -6198,11 +6243,7 @@ impl HeadlessWorld {
         }
         if !used_index {
             let mut test_object = |object: &WorldObject| {
-                if object.id == observer
-                    || Some(object.id) == target
-                    || object.consumed
-                    || object.optical_opacity <= 0.0
-                {
+                if object.id == observer || Some(object.id) == target || !object.blocks_sight() {
                     return;
                 }
                 let p = object.position;
@@ -6212,18 +6253,7 @@ impl HeadlessWorld {
                         return;
                     }
                 }
-                let hit = if object.kind == WorldObjectKind::PressurePlate {
-                    let top = p.y + 2.0 * object.sight_sample_height();
-                    sight_box_hit(
-                        origin,
-                        direction,
-                        [p.x - r, p.z - r, p.x + r, p.z + r, p.y, top],
-                        nearest,
-                    )
-                } else {
-                    let center = Vec3f::new(p.x, p.y + object.sight_sample_height(), p.z);
-                    sight_sphere_hit(origin, direction, center, r, nearest)
-                };
+                let hit = object.sight_bounds(self).hit(origin, direction, nearest);
                 if let Some(hit) = hit {
                     nearest = hit;
                     found = true;
@@ -6645,7 +6675,7 @@ impl HeadlessWorld {
             if object.consumed {
                 continue;
             }
-            if object.optical_opacity > 0.0 {
+            if object.blocks_sight() {
                 cache.opaque.push(object.id.raw());
             }
             if let Some(carrier) = object.carried_by {

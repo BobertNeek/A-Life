@@ -329,18 +329,13 @@ fn move_toward_entity(
     } else {
         (HeadlessActionIds::APPROACH, Some(target_id))
     };
-    let mut approach = action_bundle(
+    let approach = action_bundle(
         org_id,
         current_tick,
         MotorChannel::Locomotion,
         action,
         target,
     );
-    if target.is_some() {
-        // A parent can still obscure the view from the hatch site. Keep the
-        // destination this scripted navigator used to turn for a straight step.
-        approach.channels[0].target = Some(ActionTarget::new(target, Some(target_pos)));
-    }
     world
         .apply_registered_motor_bundle(&approach, entity_id)
         .is_ok()
