@@ -3,7 +3,7 @@ import unittest
 from fractions import Fraction
 
 from n2048_rooms import side_rooms
-from n2048_scoring import (DEV_SEEDS, FULL_TICKS, PRIVATE_TRIALS, REFLEX, TRANSFER,
+from n2048_scoring import (DEV_SEEDS, FULL_TICKS, ISLAND_REVISION, PRIVATE_TRIALS, REFLEX, TRANSFER,
                             SCREEN_TICKS, grade_island, maze, meal, picked, release, score,
                             selective_response, requested, named)
 
@@ -18,7 +18,7 @@ def population(seed, ticks=FULL_TICKS):
                 extinct_at_tick=None, individuals=lives, runtime_errors=[], graduation_passed=True,
                 generations=dict(gen2_born=2, gen3_born=1, alive_at_end=7),
                 survival_and_physiology=dict(meals_eaten=14, eggs_laid=3, eggs_hatched=3),
-                ecology=dict(ecology_collapsed=False,
+                ecology=dict(ecology_collapsed=False, initial_edible_foods=476,
                              island_supplies=dict(food_replenishments=0, toy_replenishments=0)))
 
 
@@ -74,6 +74,11 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual(screen["score"], 60)
         self.assertIsNone(screen["skills"]["hatch"]["earned"])
         self.assertFalse(screen["deployment_ready"])
+        public = score([run(seed) for seed in DEV_SEEDS], False)
+        self.assertEqual(public["island_revision"], ISLAND_REVISION)
+        self.assertEqual(public["measured_points"], 100)
+        self.assertLess(public["score"], 100)
+        self.assertFalse(public["deployment_ready"])
         with self.assertRaises(ValueError):
             score(dev, True)
         full = [run(seed) for seed in (*DEV_SEEDS, *range(1000000, 1000000 + PRIVATE_TRIALS))]
@@ -94,6 +99,10 @@ class BenchmarkTests(unittest.TestCase):
                                natural_supplies=False, runtime_errors=["GPU error"], seed=1).items():
             with self.subTest(key=key), self.assertRaises(ValueError):
                 grade_island({**population(7), key: value}, "brain", 7, FULL_TICKS)
+        report = population(7)
+        report["ecology"]["initial_edible_foods"] -= 1
+        with self.assertRaisesRegex(ValueError, ISLAND_REVISION):
+            grade_island(report, "brain", 7, FULL_TICKS)
         report = population(7)
         report["ecology"]["island_supplies"]["food_replenishments"] = 1
         with self.assertRaises(ValueError):

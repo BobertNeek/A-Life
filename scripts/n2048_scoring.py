@@ -13,6 +13,8 @@ ISLAND = dict(first_meals=8, repeated_meals=8, sleep_cycle=4, sustain=10,
               hatch=10, next_adults=10, grandchildren=10)
 WEIGHTS = {**REFLEX, **TRANSFER, **ISLAND}
 DEV_SEEDS = (21419, 53047)
+ISLAND_REVISION = "nursery-grove-v1"
+INITIAL_EDIBLE_FOODS = 476
 SCREEN_TICKS = 2400
 FULL_TICKS = 18000
 PRIVATE_TRIALS = 3
@@ -196,7 +198,11 @@ def grade_island(report, digest, seed, ticks):
                     natural_supplies=True, ticks_requested=ticks, execution_backend="gpu_authoritative")
     if any(report.get(k) != v for k, v in expected.items()) or report["runtime_errors"]:
         raise ValueError("Invalid Island run, backend, provenance or runtime errors")
-    supplies = report["ecology"]["island_supplies"]
+    ecology = report["ecology"]
+    if ecology.get("initial_edible_foods") != INITIAL_EDIBLE_FOODS:
+        raise ValueError(f"Expected {INITIAL_EDIBLE_FOODS} edible foods on {ISLAND_REVISION}. "
+                         "Rebuild the Island evaluator and rerun this cohort.")
+    supplies = ecology["island_supplies"]
     if supplies["food_replenishments"] or supplies["toy_replenishments"]:
         raise ValueError("Assisted Island")
     extinct = report["extinct_at_tick"]
@@ -274,6 +280,7 @@ def score(trials, qualify):
         sections[name] = dict(earned=float(sum(points[k] for k in measured)) if measured else None,
                               measured=sum(skills[k] for k in measured), possible=sum(skills.values()))
     return dict(benchmark="n2048-survival-v1", qualification=qualify, deployment_ready=ready,
+                island_revision=ISLAND_REVISION if sections["island"]["measured"] else None,
                 score=100 if ready else min(99.99, round(float(total), 4)),
                 measured_points=sum(WEIGHTS[k] for k, v in points.items() if v is not None),
                 trials=expected, room_deaths=deaths, sections=sections, blockers=blocked,

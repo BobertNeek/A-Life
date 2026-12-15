@@ -60,11 +60,11 @@ def main():
     p.add_argument("--checkpoint", type=Path, required=True)
     p.add_argument("--bin-dir", type=Path, required=True, help="Directory with both native executables")
     p.add_argument("--output", type=Path, required=True, help="New directory outside the checkpoint")
-    p.add_argument("--qualify", action="store_true", help="Full horizons and fresh private trials")
-    p.add_argument("--rooms-only", action="store_true", help="Quick development check, at most 40 points")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--qualify", action="store_true", help="Full horizons and fresh private trials")
+    mode.add_argument("--public-full", action="store_true", help="Full lifetimes on the two public seeds")
+    mode.add_argument("--rooms-only", action="store_true", help="Quick development check, at most 40 points")
     args = p.parse_args()
-    if args.rooms_only and args.qualify:
-        p.error("qualification requires the Island")
     checkpoint = args.checkpoint.resolve(strict=True)
     digest = sha256(checkpoint)
     suffix = ".exe" if os.name == "nt" else ""
@@ -79,7 +79,7 @@ def main():
     seeds = list(DEV_SEEDS)
     if args.qualify:
         seeds.extend(secrets.SystemRandom().sample(range(1000000, 2**31), PRIVATE_TRIALS))
-    ticks = FULL_TICKS if args.qualify else SCREEN_TICKS
+    ticks = FULL_TICKS if args.qualify or args.public_full else SCREEN_TICKS
     trials = []
     for index, seed in enumerate(seeds):
         public = index < len(DEV_SEEDS)

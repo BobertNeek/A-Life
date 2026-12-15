@@ -1967,8 +1967,11 @@ impl HeadlessWorld {
         }
         candidate.enable_terrain_for_new_game(terrain, origin)?;
         candidate.ecology.config.max_zones = candidate.ecology.config.max_zones.max(zones.len());
-        candidate.ecology.config.max_world_objects =
-            candidate.ecology.config.max_world_objects.max(1600);
+        candidate.ecology.config.max_world_objects = candidate
+            .ecology
+            .config
+            .max_world_objects
+            .max(1600 + island_life::NURSERY_FRUIT_COUNT);
         candidate.ecology.zones = zones;
         candidate.ecology.validate()?;
         candidate.rebuild_ecology_metrics();

@@ -9,15 +9,17 @@ Use Python 3.11 or newer. Build the two headless GPU executables with the same s
 ```powershell
 cargo build --locked --release -p alife_game_app --features hot-weight-workbench --bin hot_weight_workbench --bin generational_survivor_eval
 python -B scripts/run_n2048_benchmark.py --bin-dir target/release --checkpoint "$brain" --output target/survival-dev
+python -B scripts/run_n2048_benchmark.py --bin-dir target/release --checkpoint "$brain" --output target/survival-public --public-full
 python -B scripts/run_n2048_benchmark.py --bin-dir target/release --checkpoint "$brain" --output target/survival-full --qualify
 ```
 
-Choose a new output directory for each run. Compare candidates with the same binaries, mode and `room_revision`. Rerun rooms if the revision is missing or differs. The runner reads the checkpoint, verifies its SHA-256, restores it in the physical GPU workbench, and runs Island cohorts from its inherited brain. It enables ordinary lifetime plasticity and biochemical energy accounting. No optimizer updates or trained checkpoints are exported.
+Choose a new output directory for each run. Compare candidates on the same GPU with matching binaries, mode, `room_revision` and `island_revision`. Rerun the baseline if a required revision is missing or differs. Use the mean total across matched `--public-full` runs for selection. The runner verifies the checkpoint SHA-256, restores it in the physical GPU workbench and starts Island cohorts with its inherited brain. It enables ordinary lifetime plasticity and biochemical energy accounting. No optimizer updates or trained checkpoints are exported.
 
 | Mode | Matched room trials | Island | Available points |
 | --- | ---: | --- | ---: |
 | `--rooms-only` | 116 | Skipped | 40 |
 | Default development | 116 | Two seeds, 2,400 ticks each | 60 |
+| `--public-full` | 116 | Two seeds, 18,000 ticks each | 100 measured, capped at 99.99 |
 | `--qualify` | 290 | Five seeds, 18,000 ticks each | 100 |
 
 The two public seeds are 21419 and 53047. Qualification adds three fresh random seeds after the checkpoint has been selected. The runner discards the private room details. Use public runs to diagnose and train. A development score is the points already demonstrated on the 100-point scale. Ungraded skills appear as `null`. No partial score is normalized upward.
@@ -65,6 +67,8 @@ The standalone probes exclude complex conversation, tool chains, abstract planni
 | Raise the next adults | 10 | A second-generation animal must reach adulthood and eat again after sleeping between meals. |
 | Living grandchildren | 10 | Also meet the native generation criteria, hatch at least three eggs in total and retain a living third-generation animal that has eaten. The population must still be feeding. |
 
-Every Island starts with four juvenile founders. The benchmark uses the Island's own ecology. No teacher, adult start, chemical clamps, hand-pairing, or automatic relocation or spawning of supplies near founders is allowed. Normal resource renewal stays enabled.
+Every Island starts with four juvenile founders. The standard Island (`nursery-grove-v1`) starts with 476 edible food objects. These include 180 Sunberries and 36 Lantern Pears on walkable ground around the nursery. The fruit can be carried away, eaten or spoiled. It regrows at its original site half an Island day (9,600 ticks) after composting. The same grove is present in ordinary new Island games.
+
+Creatures have to locate and eat the food themselves. No teacher, adult start, chemical clamps, hand-pairing, supply relocation or assisted replenishment is allowed.
 
 Only a full run with all criteria satisfied on every seed and side, with no room deaths, sets `deployment_ready` to true. The comparison uses exact fractions before display rounding. Starting a deployment run does not install or promote the checkpoint.

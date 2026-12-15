@@ -92,16 +92,79 @@ mod tests {
     }
 
     fn nursery() -> HeadlessWorld {
+        nursery_with_founders(1)
+    }
+
+    fn nursery_with_founders(founders: u16) -> HeadlessWorld {
         let foundation = alife_core::FoundationWeightAsset::builtin_nano512_v1(
             alife_core::SensorProfile::GroundedObjectSlotsV1,
         )
         .unwrap();
-        let config = crate::CanonicalNewGameConfig::phase3(2026120804, 1).unwrap();
+        let config = crate::CanonicalNewGameConfig::phase3(2026120804, founders).unwrap();
         let mut world = crate::create_canonical_new_game(&config, &foundation)
             .unwrap()
             .world;
         world.enable_island_v2_for_new_game().unwrap();
         world
+    }
+
+    #[test]
+    fn nursery_fruit_is_accessible_and_regrows_at_its_site_after_reload() {
+        let mut world = nursery_with_founders(4);
+        let grove: Vec<_> = world
+            .objects
+            .values()
+            .filter(|o| {
+                world
+                    .island_food(o.id)
+                    .is_some_and(|f| f.nursery_site.is_some())
+            })
+            .collect();
+        assert_eq!(grove.len(), 216);
+        assert_eq!(
+            grove
+                .iter()
+                .filter(|o| world.island_food(o.id).unwrap().variety == FoodVariety::LanternPear)
+                .count(),
+            36
+        );
+        for fruit in &grove {
+            let at = fruit.position;
+            assert!(fruit.nutrition > 0. && fruit.hazard_pain == 0. && !fruit.consumed);
+            assert!(world.terrain().unwrap().walkable(at.x, at.z));
+            assert!(sanctuary::within(at, sanctuary::PAVILION_XZ, 40.));
+        }
+        for founder in world
+            .objects
+            .values()
+            .filter(|o| o.kind == WorldObjectKind::Agent)
+        {
+            let at = founder.position;
+            assert!(grove.iter().any(|fruit| {
+                sanctuary::within(fruit.position, [at.x, at.z], 8.)
+                    && world.route_segment_is_clear(at, fruit.position)
+            }));
+        }
+        let id = grove[0].id;
+        let position = grove[0].position;
+        let label = grove[0].label.clone();
+        let fruit = world.objects.get_mut(&id.raw()).unwrap();
+        fruit.position.x += 1.;
+        fruit.consumed = true;
+        world.advance_island_food().unwrap();
+        let mut world = via_json(&world);
+        world.tick = Tick::new(ISLAND_DAY_TICKS / 2 - 1);
+        world.advance_island_food().unwrap();
+        assert!(world.entity(id).unwrap().consumed);
+        world.tick = Tick::new(ISLAND_DAY_TICKS / 2);
+        world.advance_island_food().unwrap();
+        let replacement = world.entity_id(&label).unwrap();
+        assert_eq!(world.entity(replacement).unwrap().position, position);
+        assert_eq!(
+            world.island_food(replacement).unwrap().stage,
+            FoodStage::Fresh
+        );
+        assert_eq!(world.ecology_metrics().resources_regrown, 1);
     }
 
     #[test]
@@ -700,6 +763,7 @@ mod tests {
         //    clears ambient cold tactile[4], and passively relieves awake temperature_stress to calm.
         let pavilion = [
             [PAVILION_HEARTH_XZ[0], PAVILION_HEARTH_XZ[1] + 1.3],
+            [PAVILION_HEARTH_XZ[0], PAVILION_HEARTH_XZ[1] - 1.3],
             [PAVILION_HEARTH_XZ[0] - 1.5, PAVILION_HEARTH_XZ[1] + 1.3],
             [PAVILION_HEARTH_XZ[0] + 1.5, PAVILION_HEARTH_XZ[1] + 1.3],
             sanctuary::PAVILION_XZ,
@@ -714,9 +778,7 @@ mod tests {
                         || distance(pos, o.position) > o.radius.max(HEADLESS_CONTACT_RADIUS) + 0.1
                 })
         })
-        .unwrap_or_else(|| {
-            terrain_pos(&world, sanctuary::PAVILION_XZ[0], sanctuary::PAVILION_XZ[1])
-        });
+        .expect("hearth test needs a clear spot away from other surface temperatures");
         world
             .editor_move_object(sensitive_entity, pavilion)
             .unwrap();
@@ -786,6 +848,8 @@ pub struct IslandFood {
     source: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     placement_source: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    nursery_site: Option<u16>,
 }
 
 impl IslandFood {
@@ -851,6 +915,20 @@ const SOURCES: [[f32; 2]; 14] = [
     [24., -266.],
     [-137., 92.],
 ];
+
+pub(super) const NURSERY_FRUIT_COUNT: usize = 216;
+const NURSERY_SITES: u16 = 320;
+
+// Fixed grove just west of the pavilion. A golden-angle spiral leaves room to
+// walk between fruit. The site stays put even when someone carries fruit away.
+fn nursery_site_xz(site: u16) -> [f32; 2] {
+    let radius = 2.22 * f32::from(site).sqrt();
+    let angle = 2.399_963_1 * f32::from(site);
+    [
+        92.75 + radius * angle.cos(),
+        186.810_66 + radius * angle.sin(),
+    ]
+}
 
 pub(super) const ISLAND_COMFORT_AIR_MIN: f32 = 0.62;
 pub(super) const ISLAND_COMFORT_AIR_MAX: f32 = 1.03;
@@ -951,6 +1029,15 @@ impl HeadlessWorld {
                             row.food().or_else(|| row.growing_food()) == Some(food.variety)
                         })
                 })
+                && food.nursery_site.is_none_or(|site| {
+                    (1..=NURSERY_SITES).contains(&site)
+                        && matches!(
+                            food.variety,
+                            FoodVariety::Sunberry | FoodVariety::LanternPear
+                        )
+                        && food.source.is_none()
+                        && food.placement_source.is_none()
+                })
                 && self.objects.get(&id).is_some_and(|object| {
                     object.kind == WorldObjectKind::Food
                         && (food.stage != FoodStage::Composted || object.consumed)
@@ -1019,6 +1106,28 @@ impl HeadlessWorld {
         for (index, _) in SOURCES.iter().enumerate() {
             self.grow_food_at_source(index as u8)?;
         }
+        let mut planted = 0;
+        for site in 1..=NURSERY_SITES {
+            let [x, z] = nursery_site_xz(site);
+            if !terrain.walkable(x, z)
+                || self
+                    .objects
+                    .values()
+                    .any(|o| !o.consumed && sanctuary::within(o.position, [x, z], o.radius + 0.85))
+            {
+                continue;
+            }
+            let variety = if planted % 6 == 5 {
+                FoodVariety::LanternPear
+            } else {
+                FoodVariety::Sunberry
+            };
+            self.grow_nursery_fruit(site, variety)?;
+            planted += 1;
+            if planted == NURSERY_FRUIT_COUNT {
+                break;
+            }
+        }
         let bodies = self
             .organism_registry
             .iter()
@@ -1060,6 +1169,7 @@ impl HeadlessWorld {
                     changed: self.tick,
                     source: None,
                     placement_source: None,
+                    nursery_site: None,
                 },
             );
             if let Some(food) = self.objects.get_mut(&id.raw()) {
@@ -1113,6 +1223,32 @@ impl HeadlessWorld {
         Ok(id)
     }
 
+    fn grow_nursery_fruit(
+        &mut self,
+        site: u16,
+        variety: FoodVariety,
+    ) -> Result<(), ScaffoldContractError> {
+        let [x, z] = nursery_site_xz(site);
+        let y = self
+            .terrain
+            .as_ref()
+            .and_then(|t| t.surface().height(x, z))
+            .ok_or(ScaffoldContractError::InvalidId)?;
+        let radius = if variety == FoodVariety::LanternPear {
+            0.5
+        } else {
+            0.2
+        };
+        let fruit = self.grow_fruit(
+            format!("nursery-{site}-food"),
+            Vec3f::new(x, y, z),
+            radius,
+            variety,
+        )?;
+        fruit.nursery_site = Some(site);
+        Ok(())
+    }
+
     pub(super) fn grow_dressed_food(&mut self, index: u16) -> Result<(), ScaffoldContractError> {
         let row = &crate::island_dressing::island_dressing()[usize::from(index)];
         let food = row
@@ -1124,12 +1260,24 @@ impl HeadlessWorld {
             position.x += 0.6 * row.yaw.cos();
             position.z += 0.6 * row.yaw.sin();
         }
+        let fruit = self.grow_fruit(format!("{}-food", row.id), position, 0.20, food)?;
+        fruit.placement_source = Some(index);
+        Ok(())
+    }
+
+    fn grow_fruit(
+        &mut self,
+        label: String,
+        position: Vec3f,
+        radius: f32,
+        food: FoodVariety,
+    ) -> Result<&mut IslandFood, ScaffoldContractError> {
         let id = self.editor_spawn_object(WorldEditorSpawnSpec {
-            label: format!("{}-food", row.id),
+            label,
             kind: WorldObjectKind::Food,
             organism_id: None,
             position,
-            radius: 0.20,
+            radius,
             nutrition: food.nutrition(),
             hazard_pain: 0.,
             token_id: None,
@@ -1137,12 +1285,8 @@ impl HeadlessWorld {
         self.set_food_variety(id, food)?;
         self.island_life
             .as_mut()
-            .unwrap()
-            .foods
-            .get_mut(&id.raw())
-            .unwrap()
-            .placement_source = Some(index);
-        Ok(())
+            .and_then(|life| life.foods.get_mut(&id.raw()))
+            .ok_or(ScaffoldContractError::InvalidId)
     }
 
     pub(super) fn advance_island_food(&mut self) -> Result<(), ScaffoldContractError> {
@@ -1227,13 +1371,18 @@ impl HeadlessWorld {
                     self.set_food_variety(id, food.variety)?;
                 } else {
                     self.editor_remove_object(id)?;
+                    if let Some(source) = food.source {
+                        self.grow_food_at_source(source)?;
+                    } else if let Some(placement) = food.placement_source {
+                        self.grow_dressed_food(placement)?;
+                    } else if let Some(site) = food.nursery_site {
+                        self.grow_nursery_fruit(site, food.variety)?;
+                    } else {
+                        continue;
+                    }
                 }
-                if let Some(source) = food.source {
-                    self.grow_food_at_source(source)?;
-                }
-                if let Some(placement) = food.placement_source {
-                    self.grow_dressed_food(placement)?;
-                }
+                self.ecology.metrics.resources_regrown =
+                    self.ecology.metrics.resources_regrown.saturating_add(1);
             }
         }
         Ok(())

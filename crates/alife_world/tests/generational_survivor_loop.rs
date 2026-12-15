@@ -321,12 +321,20 @@ fn move_toward_entity(
             .apply_registered_motor_bundle(&turn, entity_id)
             .is_ok();
     }
+    // APPROACH needs a visible target. Keep walking on the chosen heading
+    // until the food or partner is within sight range.
+    let distance = horizontal_dist(body_obj.position, target_pos, world.terrain().is_some());
+    let (action, target) = if distance > alife_world::HEADLESS_VISION_RADIUS {
+        (HeadlessActionIds::STEP_FORWARD, None)
+    } else {
+        (HeadlessActionIds::APPROACH, Some(target_id))
+    };
     let approach = action_bundle(
         org_id,
         current_tick,
         MotorChannel::Locomotion,
-        HeadlessActionIds::APPROACH,
-        Some(target_id),
+        action,
+        target,
     );
     world
         .apply_registered_motor_bundle(&approach, entity_id)

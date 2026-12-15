@@ -2167,10 +2167,21 @@ mod tests {
                 .unwrap();
         }
         let mut tracker = CohortTracker::new(&game.world);
+        assert_eq!(tracker.initial_edible_foods, 476);
         let count = game.world.object_count();
         tracker.provision_island(&mut game.world, true).unwrap();
         assert_eq!(game.world.object_count(), count);
         assert!(tracker.placed_supplies.is_empty());
+        // Deplete the nursery before testing the assisted replacement path.
+        let center = alife_world::NURSERY_CENTER;
+        for item in game.world.object_snapshots() {
+            let mut at = item.position;
+            if is_edible_food(&game.world, &item) && (at.x - center.x).hypot(at.z - center.z) < 12.0
+            {
+                at.x += 30.0;
+                game.world.editor_move_object(item.id, at).unwrap();
+            }
+        }
         let mut tracker = CohortTracker::new(&game.world);
         tracker.provision_island(&mut game.world, false).unwrap();
         let initial = tracker.supplies.clone().unwrap();
