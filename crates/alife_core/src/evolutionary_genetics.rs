@@ -1693,7 +1693,8 @@ fn express_chemistry(
         AlleleSide::Maternal => &chemistry.graph.paternal,
         AlleleSide::Paternal => &chemistry.graph.maternal,
     };
-    let biochemical = preferred.map_homologous_parameters(other, |a, b, _, _| Ok((a + b) * 0.5))?;
+    let biochemical =
+        preferred.map_homologous_parameters(other, |a, b, _, _, _| Ok((a + b) * 0.5))?;
     Ok(ChemistryPhenotype {
         biochemical,
         endocrine,
@@ -2324,8 +2325,8 @@ fn child_continuous(
         .min(maternal_locus.upper);
     mutate_continuous_value(
         &mut maternal,
-        maternal_locus.lower,
-        mutation_upper,
+        (maternal_locus.lower, mutation_upper),
+        None,
         chromosome,
         locus_index,
         AlleleSide::Maternal,
@@ -2333,8 +2334,8 @@ fn child_continuous(
     )?;
     mutate_continuous_value(
         &mut paternal,
-        paternal_locus.lower,
-        mutation_upper,
+        (paternal_locus.lower, mutation_upper),
+        None,
         chromosome,
         locus_index,
         AlleleSide::Paternal,
@@ -2351,8 +2352,8 @@ fn child_continuous(
 
 fn mutate_continuous_value(
     value: &mut f32,
-    lower: f32,
-    upper: f32,
+    (lower, upper): (f32, f32),
+    zero_flow: Option<f32>,
     chromosome: ChromosomeKind,
     locus_index: u16,
     allele: AlleleSide,
@@ -2365,9 +2366,16 @@ fn mutate_continuous_value(
     }
     let before = *value;
     let signed = context.rng.next_unit().mul_add(2.0, -1.0);
-    let candidate = before + signed * context.settings.max_mutation_delta;
+    // Per-tick chemical rates can be far smaller than an ordinary trait.
+    // Mutate their magnitude proportionally and let silent loci evolve too.
+    let scale = zero_flow.map_or(1.0, |origin| (before - origin).abs().max(1e-5));
+    let candidate = before + signed * context.settings.max_mutation_delta * scale;
     validate_finite(candidate)?;
-    let after = reflect_into_bounds(candidate, lower, upper)?;
+    let after = if zero_flow.is_some() && (lower..=upper).contains(&candidate) {
+        candidate
+    } else {
+        reflect_into_bounds(candidate, lower, upper)?
+    };
     *value = after;
     if before.to_bits() != after.to_bits() {
         context.mutations.push(MutationRecord::Continuous {
@@ -2772,6 +2780,7 @@ fn inherited_parameter(
     b: f32,
     lower: f32,
     upper: f32,
+    zero_flow: Option<f32>,
     selector: &mut GameteSelector,
     context: &mut ReproductionContext,
     chromosome: ChromosomeKind,
@@ -2812,7 +2821,15 @@ fn inherited_parameter(
         }
         return Ok(value);
     }
-    mutate_continuous_value(&mut value, lower, upper, chromosome, index, side, context)?;
+    mutate_continuous_value(
+        &mut value,
+        (lower, upper),
+        zero_flow,
+        chromosome,
+        index,
+        side,
+        context,
+    )?;
     Ok(value)
 }
 
@@ -2829,7 +2846,7 @@ fn graph_gamete(
     };
     let reversed = !selector.select_maternal_homolog;
     let mut index = 256_u16;
-    a.map_homologous_parameters(b, |left, right, lower, upper| {
+    a.map_homologous_parameters(b, |left, right, lower, upper, zero_flow| {
         let (left, right) = if reversed {
             (right, left)
         } else {
@@ -2840,6 +2857,7 @@ fn graph_gamete(
             right,
             lower,
             upper,
+            zero_flow,
             selector,
             context,
             ChromosomeKind::Chemistry,
@@ -2874,6 +2892,7 @@ fn construction_gamete(
             b,
             lower,
             upper,
+            None,
             selector,
             context,
             ChromosomeKind::Brain,

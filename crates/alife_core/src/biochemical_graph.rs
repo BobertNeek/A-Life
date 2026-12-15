@@ -532,7 +532,7 @@ impl BiochemicalPhenotype {
     pub(crate) fn map_homologous_parameters(
         &self,
         other: &Self,
-        mut map: impl FnMut(f32, f32, f32, f32) -> Result<f32, ScaffoldContractError>,
+        mut map: impl FnMut(f32, f32, f32, f32, Option<f32>) -> Result<f32, ScaffoldContractError>,
     ) -> Result<Self, ScaffoldContractError> {
         self.validate_contract()?;
         other.validate_contract()?;
@@ -571,31 +571,34 @@ impl BiochemicalPhenotype {
         // Unmatched topology is an intact structural allele, not a half-built organ.
         let other = if homologous { other } else { self };
         let mut child = self.clone();
+        // The final argument is the value for zero flow. A retention of one
+        // loses nothing per tick. Production and consumption stop at zero gain.
         for (a, b) in child.species.iter_mut().zip(&other.species) {
-            a.baseline = map(a.baseline, b.baseline, a.minimum, a.maximum)?;
-            a.decay_retention = map(a.decay_retention, b.decay_retention, 0.0, 1.0)?;
+            a.baseline = map(a.baseline, b.baseline, a.minimum, a.maximum, None)?;
+            a.decay_retention = map(a.decay_retention, b.decay_retention, 0.0, 1.0, Some(1.0))?;
         }
         for (a, b) in child.reactions.iter_mut().zip(&other.reactions) {
-            a.rate = map(a.rate, b.rate, 0.0, 1.0)?;
+            a.rate = map(a.rate, b.rate, 0.0, 1.0, Some(0.0))?;
         }
         for (a, b) in child.emitters.iter_mut().zip(&other.emitters) {
-            a.threshold = map(a.threshold, b.threshold, 0.0, 1.0)?;
-            a.gain = map(a.gain, b.gain, -1.0, 1.0)?;
+            a.threshold = map(a.threshold, b.threshold, 0.0, 1.0, None)?;
+            a.gain = map(a.gain, b.gain, -1.0, 1.0, Some(0.0))?;
             a.developmental_expression_floor = map(
                 a.developmental_expression_floor,
                 b.developmental_expression_floor,
                 0.0,
                 1.0,
+                None,
             )?;
         }
         for (a, b) in child.receptors.iter_mut().zip(&other.receptors) {
-            a.threshold = map(a.threshold, b.threshold, 0.0, 1.0)?;
-            a.gain = map(a.gain, b.gain, -2.0, 2.0)?;
-            a.nominal = map(a.nominal, b.nominal, 0.0, 1.0)?;
+            a.threshold = map(a.threshold, b.threshold, 0.0, 1.0, None)?;
+            a.gain = map(a.gain, b.gain, -2.0, 2.0, None)?;
+            a.nominal = map(a.nominal, b.nominal, 0.0, 1.0, None)?;
         }
         for (a, b) in child.neuroemitters.iter_mut().zip(&other.neuroemitters) {
-            a.threshold = map(a.threshold, b.threshold, 0.0, 1.0)?;
-            a.gain = map(a.gain, b.gain, -1.0, 1.0)?;
+            a.threshold = map(a.threshold, b.threshold, 0.0, 1.0, None)?;
+            a.gain = map(a.gain, b.gain, -1.0, 1.0, Some(0.0))?;
         }
         for (a, b) in child
             .value_profile
@@ -603,7 +606,7 @@ impl BiochemicalPhenotype {
             .iter_mut()
             .zip(other.value_profile.drives)
         {
-            *a = map(*a, b, -2.0, 2.0)?;
+            *a = map(*a, b, -2.0, 2.0, None)?;
         }
         for (a, b) in child
             .value_profile
@@ -611,25 +614,28 @@ impl BiochemicalPhenotype {
             .iter_mut()
             .zip(other.value_profile.hormones)
         {
-            *a = map(*a, b, -2.0, 2.0)?;
+            *a = map(*a, b, -2.0, 2.0, None)?;
         }
         child.value_profile.energy = map(
             child.value_profile.energy,
             other.value_profile.energy,
             -2.0,
             2.0,
+            None,
         )?;
         child.value_profile.injury = map(
             child.value_profile.injury,
             other.value_profile.injury,
             0.0,
             2.0,
+            None,
         )?;
         child.value_profile.disappointment = map(
             child.value_profile.disappointment,
             other.value_profile.disappointment,
             0.0,
             1.0,
+            None,
         )?;
         child.compile()?;
         Ok(child)

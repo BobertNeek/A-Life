@@ -253,6 +253,43 @@ fn chromosome_traits_change_live_chemistry_without_replacing_the_graph() {
 }
 
 #[test]
+fn chemical_rate_mutations_preserve_small_doses_and_still_vary() {
+    use alife_core::AlleleSide;
+    let mut parents = [early_mammal(41), early_mammal(42)];
+    let doses = [0.00005624_f32, -0.0000937_f32];
+    for parent in &mut parents {
+        parent.reproduction.mutation_rate = ContinuousLocus::mean(1.0, 1.0).unwrap();
+        parent.reproduction.max_mutation_delta = ContinuousLocus::mean(0.25, 0.25).unwrap();
+        parent.chemistry.graph.calibrate_founder_signals().unwrap();
+        for side in [AlleleSide::Maternal, AlleleSide::Paternal] {
+            for (i, dose) in doses.into_iter().enumerate() {
+                parent.chemistry.graph = parent
+                    .chemistry
+                    .graph
+                    .clone()
+                    .with_emitter_gain(side, i, dose)
+                    .unwrap();
+            }
+        }
+    }
+    let child = CreatureGenome::reproduce(&parents[0], &parents[1], 43).unwrap();
+    let inherited = child.chemistry.graph.expressed();
+    for (i, dose) in doses.into_iter().enumerate() {
+        let gain = inherited.emitters()[i].gain;
+        assert_ne!(gain, dose);
+        assert!((0.75..=1.25).contains(&(gain / dose)));
+    }
+    let source = parents[0].chemistry.graph.expressed();
+    for (old, new) in source.species().iter().zip(inherited.species()) {
+        let loss = 1.0 - old.decay_retention;
+        assert!(
+            (old.decay_retention - new.decay_retention).abs()
+                <= 0.25 * loss.max(1e-5) + f32::EPSILON
+        );
+    }
+}
+
+#[test]
 fn homologous_chemistry_and_brain_settings_recombine_and_survive_extreme_mutation() {
     use alife_core::{AlleleSide, BiologicalValueProfile};
     let mut mother = early_mammal(0xE10_6101);
