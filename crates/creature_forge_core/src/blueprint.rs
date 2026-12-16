@@ -25,6 +25,8 @@ pub const MAX_COORD_EXTENT: f32 = 4.0;
 
 #[derive(Debug, Error, Clone, PartialEq)]
 pub enum BlueprintError {
+    #[error("invalid or oversized imported mesh")]
+    InvalidSource,
     #[error("unsupported creature blueprint schema version {0}")]
     UnsupportedSchemaVersion(u16),
     #[error("blueprint name must be non-empty and at most 64 bytes")]
@@ -235,6 +237,8 @@ impl LimbChain {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModularAttachment {
+    #[serde(default, skip_serializing_if = "crate::PartDesign::is_empty")]
+    pub design: crate::PartDesign,
     pub id: u32,
     pub part_id: String,
     pub role: PartRole,
@@ -428,6 +432,8 @@ pub struct CreatureVariantSet {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CreatureBlueprint {
+    #[serde(default, skip_serializing_if = "crate::BodyDesign::is_empty")]
+    pub design: crate::BodyDesign,
     #[serde(default = "default_schema_version")]
     pub schema_version: u16,
     pub name: String,
@@ -489,8 +495,13 @@ impl CreatureBlueprint {
             return Err(BlueprintError::TooManyAttachments(self.attachments.len()));
         }
 
+        let mut vertex_count = self.design.validate()?;
         let mut seen_ids = BTreeSet::new();
         for att in &self.attachments {
+            vertex_count += att.design.validate(att.id)?;
+            if vertex_count > crate::design::MAX_SOURCE_VERTICES {
+                return Err(BlueprintError::InvalidSource);
+            }
             if !seen_ids.insert(att.id) {
                 return Err(BlueprintError::DuplicateAttachmentId(att.id));
             }
@@ -576,11 +587,23 @@ impl CreatureBlueprint {
 
     /// Canonical BLAKE3 content digest (independent of whitespace/key ordering).
     pub fn digest(&self) -> [u8; 32] {
+        self.hash_form(true)
+    }
+
+    /// Visual identity of the current form. Library metadata and inactive forms
+    /// do not invalidate a rendered creature.
+    pub fn visual_digest(&self) -> [u8; 32] {
+        self.hash_form(false)
+    }
+
+    fn hash_form(&self, complete: bool) -> [u8; 32] {
         let mut hasher = blake3::Hasher::new();
         hasher.update(CREATURE_BLUEPRINT_SCHEMA.as_bytes());
         hasher.update(&self.schema_version.to_le_bytes());
-        hasher.update(&(self.name.len() as u32).to_le_bytes());
-        hasher.update(self.name.as_bytes());
+        if complete {
+            hasher.update(&(self.name.len() as u32).to_le_bytes());
+            hasher.update(self.name.as_bytes());
+        }
 
         match &self.core {
             BodyCore::SdfSpine { nodes, smooth_k } => {
@@ -620,10 +643,36 @@ impl CreatureBlueprint {
             }
         }
 
+        if !self.design.is_empty() {
+            hasher.update(b"body_design");
+            if let Some(src) = &self.design.source {
+                src.hash_geometry(&mut hasher);
+            }
+            for stamp in &self.design.paint {
+                hasher.update(&stamp.rgb);
+                hasher.update(&[stamp.bilateral as u8]);
+                for x in stamp.center.into_iter().chain([stamp.radius, stamp.strength]) {
+                    hash_f32(&mut hasher, x);
+                }
+            }
+        }
         let mut sorted_attachments: Vec<&ModularAttachment> = self.attachments.iter().collect();
         sorted_attachments.sort_by_key(|a| a.id);
         hasher.update(&(sorted_attachments.len() as u32).to_le_bytes());
         for att in sorted_attachments {
+            if !att.design.is_empty() {
+                hasher.update(b"part_design");
+                hasher.update(&[att.design.surface.map_or(255, |s| s as u8), att.design.pigment.is_some() as u8]);
+                if let Some(rgb) = att.design.pigment {
+                    hasher.update(&rgb);
+                }
+                for x in att.design.morph {
+                    hash_f32(&mut hasher, x);
+                }
+                if let Some(src) = &att.design.source {
+                    src.hash_geometry(&mut hasher);
+                }
+            }
             hasher.update(&att.id.to_le_bytes());
             hasher.update(&(att.part_id.len() as u32).to_le_bytes());
             hasher.update(att.part_id.as_bytes());
@@ -687,6 +736,9 @@ impl CreatureBlueprint {
         hash_f32(&mut hasher, self.coat.marking_density);
         hash_f32(&mut hasher, self.coat.fur_fluff);
         hash_f32(&mut hasher, self.coat.belly_patch);
+        if !complete {
+            return *hasher.finalize().as_bytes();
+        }
         if let Some(variants) = &self.variants {
             hasher.update(&[1u8]);
             hasher.update(&variants.baby.digest());
@@ -960,6 +1012,7 @@ impl CreatureBlueprint {
     /// Upright Spore-style bipedal creature inspired by A-Life's Hearthlings.
     pub fn preset_biped() -> Self {
         Self {
+            design: Default::default(),
             schema_version: CREATURE_BLUEPRINT_SCHEMA_VERSION,
             name: "Meadow Strider".into(),
             core: BodyCore::SdfSpine {
@@ -974,6 +1027,7 @@ impl CreatureBlueprint {
             },
             attachments: vec![
                 ModularAttachment {
+                    design: Default::default(),
                     id: 1,
                     part_id: "eye-round".into(),
                     role: PartRole::VisionOrgan,
@@ -989,6 +1043,7 @@ impl CreatureBlueprint {
                     limb_chain: None,
                 },
                 ModularAttachment {
+                    design: Default::default(),
                     id: 2,
                     part_id: "ear-pointed".into(),
                     role: PartRole::HearingOrgan,
@@ -1004,6 +1059,7 @@ impl CreatureBlueprint {
                     limb_chain: None,
                 },
                 ModularAttachment {
+                    design: Default::default(),
                     id: 3,
                     part_id: "mouth-snout".into(),
                     role: PartRole::Mouth,
@@ -1019,6 +1075,7 @@ impl CreatureBlueprint {
                     limb_chain: None,
                 },
                 ModularAttachment {
+                    design: Default::default(),
                     id: 4,
                     part_id: "arm-grabber".into(),
                     role: PartRole::ManipulatorLimb,
@@ -1038,6 +1095,7 @@ impl CreatureBlueprint {
                     }),
                 },
                 ModularAttachment {
+                    design: Default::default(),
                     id: 5,
                     part_id: "leg-plantigrade".into(),
                     role: PartRole::LocomotionLimb,
@@ -1057,6 +1115,7 @@ impl CreatureBlueprint {
                     }),
                 },
                 ModularAttachment {
+                    design: Default::default(),
                     id: 6,
                     part_id: "tail-plume".into(),
                     role: PartRole::Tail,
@@ -1088,6 +1147,7 @@ impl CreatureBlueprint {
     /// Four-legged grazing/stalking Spore-style quadruped preset.
     pub fn preset_quadruped() -> Self {
         Self {
+            design: Default::default(),
             schema_version: CREATURE_BLUEPRINT_SCHEMA_VERSION,
             name: "Amber Prowler".into(),
             core: BodyCore::SdfSpine {
@@ -1102,6 +1162,7 @@ impl CreatureBlueprint {
             },
             attachments: vec![
                 ModularAttachment {
+                    design: Default::default(),
                     id: 1,
                     part_id: "eye-round".into(),
                     role: PartRole::VisionOrgan,
@@ -1117,6 +1178,7 @@ impl CreatureBlueprint {
                     limb_chain: None,
                 },
                 ModularAttachment {
+                    design: Default::default(),
                     id: 2,
                     part_id: "ear-pointed".into(),
                     role: PartRole::HearingOrgan,
@@ -1132,6 +1194,7 @@ impl CreatureBlueprint {
                     limb_chain: None,
                 },
                 ModularAttachment {
+                    design: Default::default(),
                     id: 3,
                     part_id: "mouth-snout".into(),
                     role: PartRole::Mouth,
@@ -1147,6 +1210,7 @@ impl CreatureBlueprint {
                     limb_chain: None,
                 },
                 ModularAttachment {
+                    design: Default::default(),
                     id: 4,
                     part_id: "leg-digitigrade".into(),
                     role: PartRole::LocomotionLimb,
@@ -1166,6 +1230,7 @@ impl CreatureBlueprint {
                     }),
                 },
                 ModularAttachment {
+                    design: Default::default(),
                     id: 5,
                     part_id: "leg-digitigrade".into(),
                     role: PartRole::LocomotionLimb,
@@ -1185,6 +1250,7 @@ impl CreatureBlueprint {
                     }),
                 },
                 ModularAttachment {
+                    design: Default::default(),
                     id: 6,
                     part_id: "tail-whip".into(),
                     role: PartRole::Tail,
@@ -1226,6 +1292,7 @@ impl CreatureBlueprint {
     /// Legless sinuous serpent preset demonstrating 0-leg slither locomotion.
     pub fn preset_serpent() -> Self {
         Self {
+            design: Default::default(),
             schema_version: CREATURE_BLUEPRINT_SCHEMA_VERSION,
             name: "Moss Glider".into(),
             core: BodyCore::SdfSpine {
@@ -1241,6 +1308,7 @@ impl CreatureBlueprint {
             },
             attachments: vec![
                 ModularAttachment {
+                    design: Default::default(),
                     id: 1,
                     part_id: "eye-wide".into(),
                     role: PartRole::VisionOrgan,
@@ -1256,6 +1324,7 @@ impl CreatureBlueprint {
                     limb_chain: None,
                 },
                 ModularAttachment {
+                    design: Default::default(),
                     id: 2,
                     part_id: "crest-dorsal".into(),
                     role: PartRole::ArmorOrOrnament,
@@ -1302,10 +1371,12 @@ impl CreatureBlueprint {
         bone_scales.insert("Spine".into(), [1.0, 1.0, 1.0]);
 
         Self {
+            design: Default::default(),
             schema_version: CREATURE_BLUEPRINT_SCHEMA_VERSION,
             name: "Hearthling Kin".into(),
             core: BodyCore::RiggedBase { base_id: "hearthling".into(), slots, bone_scales },
             attachments: vec![ModularAttachment {
+                design: Default::default(),
                 id: 1,
                 part_id: "horn-curved".into(),
                 role: PartRole::ArmorOrOrnament,

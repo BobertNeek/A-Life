@@ -612,6 +612,7 @@ fn setup_studio_scene(
     commands.spawn((
         Name::new("StudioCreature"),
         StudioCreatureRoot,
+        crate::RenderTier::Studio,
         CreatureBlueprintComponent::new(state.initial_blueprint.clone()),
         CreatureAnimationDriver::default(),
         Transform::default(),
@@ -1901,6 +1902,7 @@ fn handle_viewport_sculpt_and_snap(
                 history.push(bp_comp.blueprint.clone());
                 let id = bp_comp.blueprint.next_attachment_id();
                 bp_comp.blueprint.attachments.push(ModularAttachment {
+                    design: Default::default(),
                     id,
                     part_id: desc.id.clone(),
                     role: desc.default_role,

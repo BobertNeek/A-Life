@@ -1,6 +1,7 @@
 #import bevy_pbr::{
     forward_io::{Vertex, FragmentOutput},
     mesh_functions,
+    skinning,
     mesh_view_bindings::{view, lights},
     pbr_functions::main_pass_post_lighting_processing,
     pbr_types::{pbr_input_new, STANDARD_MATERIAL_FLAGS_ALPHA_MODE_BLEND},
@@ -59,13 +60,21 @@ fn anatomical_comb_dir(local_p: vec3<f32>, local_n: vec3<f32>) -> vec3<f32> {
 @vertex
 fn vertex(in: Vertex) -> FurVertexOutput {
     var out: FurVertexOutput;
-    let model = mesh_functions::get_world_from_local(in.instance_index);
-    let n = unit(mesh_functions::mesh_normal_local_to_world(in.normal, in.instance_index));
+    let instanced = fur_params.w < 0.0;
+    let index = select(in.instance_index, in.instance_index >> 5u, instanced);
+#ifdef SKINNED
+    let model = skinning::skin_model(in.joint_indices, in.joint_weights, index);
+    let n = unit(skinning::skin_normals(model, in.normal));
+#else
+    let model = mesh_functions::get_world_from_local(index);
+    let n = unit(mesh_functions::mesh_normal_local_to_world(in.normal, index));
+#endif
     let world_p = mesh_functions::mesh_position_local_to_world(model, vec4<f32>(in.position, 1.0));
 
-    let tag = mesh_functions::get_tag(in.instance_index);
-    let total_layers = max(fur_params.w, 1.0);
-    let layer = clamp(f32(tag) / total_layers, 0.04, 1.0);
+    let tag = mesh_functions::get_tag(index);
+    let depth = select(f32(tag) / max(fur_params.w, 1.0),
+        f32((in.instance_index & 31u) + 1u) / max(f32(tag), 1.0), instanced);
+    let layer = clamp(depth, 0.04, 1.0);
 
     var mesh_fur_mask = 1.0;
 #ifdef VERTEX_UVS_A
@@ -78,11 +87,11 @@ fn vertex(in: Vertex) -> FurVertexOutput {
 
     let local_n = unit(in.normal);
     let local_comb = anatomical_comb_dir(in.position, local_n);
-    let world_comb = unit(mesh_functions::mesh_normal_local_to_world(local_comb, in.instance_index));
+    let world_comb = unit((model * vec4<f32>(local_comb, 0.0)).xyz);
     let world_comb_t = unit(world_comb - n * dot(world_comb, n) + vec3<f32>(0.0, -0.001, 0.0));
 
     // Quadratic combed arc: inner shells stand plump, outer tips sweep sleekly downward & back.
-    let loft = max_len * layer;
+    let loft = max_len * layer * length(model[1].xyz);
     let sweep = loft * (0.35 + 0.65 * layer) * droop;
     let offset = n * loft + world_comb_t * sweep;
 

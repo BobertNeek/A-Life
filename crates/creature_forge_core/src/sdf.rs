@@ -50,6 +50,30 @@ pub struct SpineSdf {
 }
 
 impl SpineSdf {
+    /// Hash the field actually sampled by the mesher. Moving a horn, renaming
+    /// an animal, or repainting an eye cannot change these samples.
+    pub fn geometry_key(&self, config: crate::MeshConfig) -> [u8; 32] {
+        let mut h = blake3::Hasher::new();
+        h.update(&config.resolution.to_le_bytes());
+        h.update(&config.padding.to_le_bytes());
+        h.update(&config.project_steps.to_le_bytes());
+        h.update(&self.smooth_k.to_le_bytes());
+        h.update(&(self.nodes.len() as u32).to_le_bytes());
+        let write = |h: &mut blake3::Hasher, n: &SpineNode| {
+            for x in n.position.into_iter().chain(n.stretch).chain([n.radius, n.roll_rad]) {
+                h.update(&x.to_le_bytes());
+            }
+        };
+        for n in &self.nodes {
+            write(&mut h, n);
+        }
+        for (a, b, k) in &self.limb_collars {
+            write(&mut h, a);
+            write(&mut h, b);
+            h.update(&k.to_le_bytes());
+        }
+        *h.finalize().as_bytes()
+    }
     /// Build a spine-only SDF (without limb root collars), used for resolving limb root anchors.
     pub fn from_blueprint_spine_only(blueprint: &CreatureBlueprint) -> Self {
         match &blueprint.core {
@@ -445,8 +469,13 @@ impl SpineSdf {
                 if symmetry == SymmetryMode::Centerline {
                     pos[0] = 0.0;
                 }
-                let normal = self.normal(pos);
-                ResolvedAttachmentPoint { position: pos, normal, spine_segment: 0, mirrored: false }
+                let normal = if socket == "import" { [0., 0., 1.] } else { self.normal(pos) };
+                ResolvedAttachmentPoint {
+                    position: pos,
+                    normal,
+                    spine_segment: self.sample(pos).primary_segment,
+                    mirrored: false,
+                }
             }
             AttachmentAnchor::LimbJoint { .. } => {
                 // LimbJoint attachments are resolved dynamically against solved IK limb bones
@@ -563,6 +592,7 @@ fn ray_aabb_intersect(origin: [f32; 3], dir: [f32; 3], bmin: [f32; 3], bmax: [f3
 /// Canonical fallback socket offsets in A-Life's RHS Y-up `-Z` forward space.
 pub fn canonical_socket_position(socket: &str) -> [f32; 3] {
     match socket {
+        "import" => [0.; 3],
         "head" => [0.0, 0.96, -0.04],
         "neck" => [0.0, 0.80, -0.02],
         "torso" | "torso-frame" => [0.0, 0.58, 0.0],

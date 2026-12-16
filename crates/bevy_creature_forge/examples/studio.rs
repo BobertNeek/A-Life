@@ -109,6 +109,7 @@ fn run_showcase_capture(
                                            // Attach curved spikes directly onto the grabber arms (`AttachmentAnchor::LimbJoint`)!
             let spike_id = bp.next_attachment_id();
             bp.attachments.push(ModularAttachment {
+                design: Default::default(),
                 id: spike_id,
                 part_id: "horn-curved".into(),
                 role: PartRole::ArmorOrOrnament,
@@ -181,6 +182,7 @@ fn run_showcase_capture(
             bp.coat = COAT_THEMES[3].coat; // Jungle Viper glossy scales + spotted
             let crest_id = bp.next_attachment_id();
             bp.attachments.push(ModularAttachment {
+                design: Default::default(),
                 id: crest_id,
                 part_id: "crest-dorsal".into(),
                 role: PartRole::ArmorOrOrnament,
@@ -272,6 +274,7 @@ fn run_showcase_capture(
             bp.coat = COAT_THEMES[0].coat;
             let horn_id = bp.next_attachment_id();
             bp.attachments.push(ModularAttachment {
+                design: Default::default(),
                 id: horn_id,
                 part_id: "horn-curved".into(),
                 role: PartRole::ArmorOrOrnament,

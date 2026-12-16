@@ -7,6 +7,8 @@
 
 pub mod blueprint;
 pub mod catalog;
+pub mod design;
+pub use design::{BodyDesign, PartDesign, SourceMesh, Stamp};
 pub mod genetics;
 pub mod ik;
 pub mod math;
@@ -138,6 +140,7 @@ mod tests {
         }
         // Add armor shell plate to large creature.
         large.attachments.push(ModularAttachment {
+            design: Default::default(),
             id: large.next_attachment_id(),
             part_id: "shell-plate".into(),
             role: PartRole::ArmorOrOrnament,
@@ -266,6 +269,7 @@ mod tests {
 
         // Attach a horn directly onto the grabber arm (attachment id 4, segment 1).
         bp.attachments.push(ModularAttachment {
+            design: Default::default(),
             id: bp.next_attachment_id(),
             part_id: "horn-curved".into(),
             role: PartRole::ArmorOrOrnament,
@@ -353,6 +357,7 @@ mod tests {
         swimmer.coat.surface = SurfaceTexture::Slime;
         swimmer.coat.fur_fluff = 0.95; // Must NOT grant invisible fur insulation on Slime!
         swimmer.attachments.push(ModularAttachment {
+            design: Default::default(),
             id: swimmer.next_attachment_id(),
             part_id: "fin-dorsal".into(),
             role: PartRole::WingOrFin,
@@ -379,6 +384,7 @@ mod tests {
         // 4. Single limb-mounted attachment preserves parent_mirrored side and exact instance count.
         let mut bp = CreatureBlueprint::preset_biped();
         let single_limb_child = ModularAttachment {
+            design: Default::default(),
             id: bp.next_attachment_id(),
             part_id: "horn-tusk".into(),
             role: PartRole::ArmorOrOrnament,

@@ -296,13 +296,20 @@ pub fn solve_creature_pose(
         let total_len: f32 = seg_lengths.iter().sum();
 
         for pt in resolved {
-            let root = pt.position;
+            let sample = sdf.sample(pt.position);
+            let mut root = pt.position;
+            for (index, weight) in sample.joint_indices.into_iter().zip(sample.joint_weights) {
+                let i = index as usize;
+                if let Some(node) = nodes.get(i) {
+                    root = add(root, scale(sub(spine_positions[i], node.position), weight));
+                }
+            }
             let mut pole = chain.pole_dir;
             if pt.mirrored {
                 pole[0] = -pole[0];
             }
 
-            let joints = match att.role {
+            let mut joints = match att.role {
                 PartRole::LocomotionLimb => {
                     // Alternate phase across left/right and front/back pairs (biped/quadruped/hexapod).
                     let pair_idx = leg_ordinal / 2;
@@ -375,6 +382,17 @@ pub fn solve_creature_pose(
                 }
             };
 
+            if att.rotation_xyz != [0.; 3] {
+                let mut euler = att.rotation_xyz;
+                if pt.mirrored {
+                    euler[1] *= -1.;
+                    euler[2] *= -1.;
+                }
+                let q = crate::math::quat_from_euler_xyz(euler);
+                for p in joints.iter_mut().skip(1) {
+                    *p = add(root, crate::math::quat_rotate(q, sub(*p, root)));
+                }
+            }
             if att.role == PartRole::LocomotionLimb {
                 if let Some(&tip) = joints.last() {
                     let tip_r = chain.segments.last().map_or(0.03, |s| s.end_radius * mean_scale);

@@ -17,8 +17,9 @@ pub mod editor;
 pub use creature_forge_core;
 pub use mesh_convert::{baked_mesh_to_bevy_mesh, CreatureMeshCache};
 pub use runtime::{
-    CreatureAnimationDriver, CreatureAttachmentMesh, CreatureBlueprintComponent, CreatureBodyMesh,
+    CreatureAnimationDriver, CreatureAttachmentMesh, CreatureBlueprintComponent, CreatureBodyMesh, CreatureExpression,
     CreatureForgeRuntimePlugin, CreaturePartRegistry, CreatureRuntimeConfig, CreatureStatsFormatter, CreatureVisualRig,
+    RenderTier,
 };
 pub use textures::{
     CreatureFurShellExtension, CreatureFurShellMaterial, CreatureSurfaceExtension, CreatureSurfaceMaterial,

@@ -12,6 +12,7 @@ use crate::math::{
 use crate::sdf::SpineSdf;
 
 mod anatomy;
+mod limb;
 pub use anatomy::bake_lidded_eye;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -96,7 +97,7 @@ impl BakedMesh {
         self.indices.extend(other.indices.iter().map(|i| i + base));
     }
 
-    fn recompute_bounds(&mut self) {
+    pub(crate) fn recompute_bounds(&mut self) {
         if self.positions.is_empty() {
             self.bounds_min = [0.0; 3];
             self.bounds_max = [0.0; 3];
@@ -116,7 +117,13 @@ impl BakedMesh {
 /// Extract a smooth, outward-wound, skinned triangle mesh from a `CreatureBlueprint`'s spine SDF.
 pub fn bake_body_mesh(blueprint: &CreatureBlueprint, config: MeshConfig) -> BakedMesh {
     let sdf = SpineSdf::from_blueprint(blueprint);
-    bake_sdf_surface_nets(&sdf, &blueprint.coat, config)
+    let mut baked = if let Some(source) = &blueprint.design.source {
+        source.bake(sdf.nodes(), &blueprint.coat)
+    } else {
+        bake_sdf_surface_nets(&sdf, &blueprint.coat, config)
+    };
+    blueprint.design.apply_paint(&mut baked);
+    baked
 }
 
 /// Core pure-Rust Surface Nets algorithm over a `SpineSdf`.
@@ -1171,36 +1178,25 @@ pub fn bake_limb_chain_mesh(
     radius_scale: f32,
     coat: &CoatAppearance,
 ) -> BakedMesh {
+    bake_profiled_limb("", joints, chain, radius_scale, coat)
+}
+
+/// One continuous articulated shaft. Bone n controls the terminal hand or foot.
+pub fn bake_profiled_limb(
+    id: &str,
+    joints: &[[f32; 3]],
+    chain: &LimbChain,
+    radius_scale: f32,
+    coat: &CoatAppearance,
+) -> BakedMesh {
     let r_scale = if radius_scale.is_finite() { radius_scale.clamp(0.15, 4.0) } else { 1.0 };
     let primary = rgb_u8_to_srgb_f32(coat.primary_rgb);
     let secondary = rgb_u8_to_srgb_f32(coat.secondary_rgb);
     let accent = rgb_u8_to_srgb_f32(coat.accent_rgb);
-    let mut mesh = BakedMesh::empty();
-
-    for (i, seg) in chain.segments.iter().enumerate() {
-        if i + 1 >= joints.len() {
-            break;
-        }
-        let a = joints[i];
-        let b = joints[i + 1];
-        let r0 = seg.start_radius * r_scale;
-        let r1 = seg.end_radius * r_scale;
-        let t0 = i as f32 / chain.segments.len().max(1) as f32;
-        let t1 = (i + 1) as f32 / chain.segments.len().max(1) as f32;
-        let c0 = lerp3(primary, secondary, t0 * 0.65);
-        let c1 = lerp3(primary, secondary, t1 * 0.65);
-        let mut tube = bake_tapered_tube(a, b, [r0, r0], [r1, r1], c0, c1, 12);
-        if i + 1 == chain.segments.len() && matches!(chain.end_effector, EndEffectorKind::Hand | EndEffectorKind::Paw) {
-            // Taper the coat to short guard hairs before it meets the bare palm or toes.
-            for uv in &mut tube.uvs {
-                uv[1] = -0.78 * uv[1] * uv[1];
-            }
-        }
-        mesh.append(&tube);
-        let joint_cap = bake_ellipsoid(a, [r0 * 0.96; 3], c0, 8, 6);
-        mesh.append(&joint_cap);
+    if joints.len() != chain.segments.len() + 1 {
+        return BakedMesh::empty();
     }
-
+    let mut mesh = limb::shaft(id, joints, chain, r_scale, primary, secondary);
     if let (Some(&tip), Some(last_seg)) = (joints.last(), chain.segments.last()) {
         let r = last_seg.end_radius * r_scale;
         let tip_dir = if joints.len() >= 2 {
@@ -1351,6 +1347,7 @@ pub fn bake_limb_chain_mesh(
         if chain.end_effector != EndEffectorKind::Tip {
             mark_fur_free(&mut end_mesh);
         }
+        end_mesh.joint_indices.fill([chain.segments.len() as u16, 0, 0, 0]);
         mesh.append(&end_mesh);
     }
 

@@ -54,6 +54,7 @@ pub fn crossover_and_mutate(
     let name = breed_name(&parent_a.name, &parent_b.name, &mut rng);
 
     let offspring = CreatureBlueprint {
+        design: parent_a.design.clone(),
         schema_version: CREATURE_BLUEPRINT_SCHEMA_VERSION,
         name,
         core,
