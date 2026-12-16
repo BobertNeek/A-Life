@@ -9924,6 +9924,9 @@ fn place_food_variety_in_world(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "production-voxel-frontend")]
+    mod production_new_game;
+
     use std::{
         collections::BTreeMap,
         fs,
@@ -10657,7 +10660,7 @@ mod tests {
         GpuLiveBrainRuntime::new(backend, world, seed, BrainScaleTier::Nano512).unwrap()
     }
 
-    #[cfg(feature = "gpu-tests")]
+    #[cfg(any(feature = "gpu-tests", feature = "production-voxel-frontend"))]
     fn make_test_organism_sleepy(runtime: &mut GpuLiveBrainRuntime, organism_id: OrganismId) {
         let record = runtime.world.organism_registry().get(organism_id).unwrap();
         let mut biology = *record.biochemistry();

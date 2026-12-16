@@ -1,0 +1,160 @@
+use crate::{
+    bevy_shell::{
+        build_production_voxel_frontend_app_shell, LiveBrainPresentationFrameResource,
+        ProductionGpuBrainRuntimeResource,
+    },
+    default_environment_manifest_path, run_production_voxel_frontend_preflight, LiveBrainCausalStage,
+    ProductionFrontendProfileId, ProductionVoxelLaunchConfig, ProductionWorldSource,
+};
+use alife_world::PortableSaveFile;
+use bevy::time::TimeUpdateStrategy;
+use std::time::Duration;
+
+#[test]
+fn production_new_game_source_builds_exact_runtime_before_scene_construction() {
+    let root = std::env::temp_dir().join(format!("alife-phase3-production-new-game-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let mut launch = ProductionVoxelLaunchConfig::from_manifest(
+        default_environment_manifest_path(),
+        None,
+        ProductionFrontendProfileId::MinimumSettings30x30,
+    )
+    .unwrap();
+    let fixture_save_path = launch.app_launch.save_path.clone();
+    launch.world_source = ProductionWorldSource::NewGame { seed: 240_825 };
+    launch.population = Some(4);
+    launch.disable_age_death = Some(true);
+    launch.require_gpu = true;
+    launch.dry_run = true;
+    launch.ui_settings_path = Some(root.join("player-ui.json"));
+
+    let (mut app, summary) = build_production_voxel_frontend_app_shell(&launch).unwrap();
+
+    assert_ne!(summary.save_path, fixture_save_path);
+    assert_eq!(summary.effective_population, 4);
+    assert!(summary.save_path.starts_with(&root));
+    let exact_before_preflight = PortableSaveFile::from_json_file(&summary.save_path).unwrap();
+    assert!(exact_before_preflight.world.disable_age_death);
+    let bytes_before_preflight = std::fs::read(&summary.save_path).unwrap();
+    assert_eq!(exact_before_preflight.creatures.len(), 4);
+    assert!(exact_before_preflight.creatures.iter().all(|creature| {
+        creature.gpu_brain.as_ref().is_some_and(|brain| {
+            brain.exact_cognitive_state.is_some() && brain.legacy_nano512_compatibility_receipt.is_none()
+        })
+    }));
+    launch.app_launch.save_path = summary.save_path.clone();
+    let repeated_preflight = run_production_voxel_frontend_preflight(&launch).unwrap();
+    let exact_after_preflight = PortableSaveFile::from_json_file(&summary.save_path).unwrap();
+    assert_eq!(repeated_preflight.save_path, summary.save_path);
+    assert_eq!(exact_after_preflight, exact_before_preflight);
+    assert_eq!(std::fs::read(&summary.save_path).unwrap(), bytes_before_preflight);
+
+    // Newborns normally start awake. Trigger automatic sleep through the
+    // world-owned physiology only after checking the untouched save.
+    {
+        let mut host = app.world_mut().non_send_resource_mut::<ProductionGpuBrainRuntimeResource>();
+        for (id, _) in host.runtime.world.organism_entity_ids() {
+            super::make_test_organism_sleepy(&mut host.runtime, id);
+        }
+    }
+    let initial_tick = app.world().resource::<LiveBrainPresentationFrameResource>().current.authoritative_world_tick;
+    app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(34)));
+    // Start from the same title menu as the ordinary player launch.
+    use bevy::input::{
+        keyboard::{Key, KeyCode, KeyboardInput},
+        ButtonInput, ButtonState,
+    };
+    use bevy::prelude::{Entity, Update};
+    app.update();
+    app.world_mut().write_message(KeyboardInput {
+        key_code: KeyCode::Enter,
+        logical_key: Key::Enter,
+        state: ButtonState::Pressed,
+        text: None,
+        repeat: false,
+        window: Entity::PLACEHOLDER,
+    });
+    app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Enter);
+    app.world_mut().run_schedule(Update);
+    app.world_mut().resource_mut::<ButtonInput<KeyCode>>().reset_all();
+    let expected_causal_stages = vec![
+        LiveBrainCausalStage::EvaluateSleep,
+        LiveBrainCausalStage::AdvanceSleep,
+        LiveBrainCausalStage::GatherSensory,
+        LiveBrainCausalStage::RecallMemory,
+        LiveBrainCausalStage::GpuBrainTick,
+        LiveBrainCausalStage::ExecuteAction,
+        LiveBrainCausalStage::MeasureOutcome,
+        LiveBrainCausalStage::SealPatch,
+        LiveBrainCausalStage::ApplyLearning,
+        LiveBrainCausalStage::ObserveMemory,
+        LiveBrainCausalStage::ObserveTopology,
+        LiveBrainCausalStage::UpdateLogs,
+    ];
+    let mut saw_automatic_sleep = false;
+    let mut saw_committed_waking = false;
+    let mut saw_awake_after_sleep = false;
+    let playback_deadline = std::time::Instant::now() + Duration::from_secs(90);
+    loop {
+        app.update();
+        let frame = &app.world().resource::<LiveBrainPresentationFrameResource>().current;
+        saw_automatic_sleep |= frame.tick_summaries.iter().any(|tick| {
+            !tick.patch_sealed
+                && tick.causal_stages == [LiveBrainCausalStage::EvaluateSleep, LiveBrainCausalStage::AdvanceSleep]
+        });
+        let all_sleep_phase = |phase_raw| {
+            frame.organism_snapshots().iter().all(|row| {
+                frame
+                    .cognitive_for_organism(row.organism_id)
+                    .is_some_and(|cognitive| cognitive.sleep_phase_raw == Some(phase_raw))
+            })
+        };
+        saw_committed_waking |= all_sleep_phase(alife_core::SleepPhase::Waking.raw())
+            && frame.organism_snapshots().iter().all(|row| {
+                frame
+                    .cognitive_for_organism(row.organism_id)
+                    .is_some_and(|cognitive| cognitive.consolidation_state_raw == Some(5))
+            });
+        saw_awake_after_sleep |= saw_committed_waking && all_sleep_phase(alife_core::SleepPhase::Awake.raw());
+        if !frame.tick_summaries.is_empty()
+            && frame.tick_summaries.iter().all(|tick| tick.patch_sealed && tick.causal_stages == expected_causal_stages)
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < playback_deadline,
+            "production runtime did not resume an ordinary tick at {:?}: {:#?}",
+            frame.authoritative_world_tick,
+            frame.tick_summaries,
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(saw_automatic_sleep, "production runtime skipped automatic sleep");
+    assert!(saw_committed_waking, "production sleep never durably committed before waking");
+    assert!(saw_awake_after_sleep, "production residents never woke after durable sleep");
+    let frame = &app.world().resource::<LiveBrainPresentationFrameResource>().current;
+    assert!(frame.authoritative_world_tick > initial_tick);
+    assert_eq!(frame.tick_summaries.len(), 4);
+    assert_eq!(frame.organism_count(), 4);
+    for tick in &frame.tick_summaries {
+        assert!(
+            tick.world_tick_after > tick.world_tick_before,
+            "production tick did not advance world authority: {tick:#?}"
+        );
+        assert!(tick.patch_sealed, "production tick did not seal measured experience: {tick:#?}");
+        assert_eq!(tick.causal_stages, expected_causal_stages, "production tick causal order differed: {tick:#?}");
+    }
+    assert!(frame.organism_snapshots().iter().all(|row| {
+        row.biochemistry.tick == frame.authoritative_world_tick
+            && !row.biochemistry.body.sleeping
+            && row.biochemistry.homeostasis.drives.brain_atp > 0.0
+            && frame.cognitive_for_organism(row.organism_id).is_some_and(|cognitive| {
+                cognitive.brain_neuron_count == Some(512)
+                    && cognitive.learning_active == Some(true)
+                    && cognitive.sleep_phase_raw.is_some()
+            })
+    }));
+    drop(app);
+    std::fs::remove_dir_all(root).unwrap();
+}

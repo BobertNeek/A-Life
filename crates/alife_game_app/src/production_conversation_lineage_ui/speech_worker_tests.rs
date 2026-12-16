@@ -37,7 +37,8 @@ fn install_synthetic(
         observed.send(request.clone()).unwrap();
         wait.recv_timeout(WAIT_LIMIT).map_err(|e| format!("gate failed: {e}"))?;
         if panic_mode {
-            panic!("synthetic translation panic");
+            // Exercise unwinding without timing the host panic hook and symbol loader.
+            std::panic::resume_unwind(Box::new("synthetic translation panic"));
         }
         translate_speech_unaided(request).map(|r| (r, None)).map_err(|e| format!("{e}"))
     }));

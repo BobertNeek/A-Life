@@ -188,7 +188,9 @@ fn prepare_cpu_rows_inner(
             if let Some(v) = faults.visits.get(_index) {
                 v.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
-            assert_ne!(faults.panic_row, Some(_index), "injected CPU preparation panic");
+            if faults.panic_row == Some(_index) {
+                std::panic::resume_unwind(Box::new("injected CPU preparation panic"));
+            }
         }
         prepare_cpu_row(row, measure)
     };
