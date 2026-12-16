@@ -1,0 +1,39 @@
+[package]
+name = "bevy_creature_forge"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+default = ["editor"]
+editor = []
+
+[dependencies]
+creature_forge_core.workspace = true
+bevy = { workspace = true, features = [
+    "default_app",
+    "default_platform",
+    "bevy_core_pipeline",
+    "bevy_render",
+    "bevy_pbr",
+    "bevy_gizmos",
+    "bevy_gizmos_render",
+    "bevy_gltf",
+    "bevy_ui",
+    "bevy_ui_render",
+    "bevy_text",
+    "bevy_sprite",
+    "bevy_sprite_render",
+    "bevy_picking",
+    "ui_picking",
+    "mesh_picking",
+    "default_font",
+    "png",
+    "tonemapping_luts",
+    "smaa_luts",
+    "zstd_c",
+] }
+
+[[example]]
+name = "studio"
+required-features = ["editor"]

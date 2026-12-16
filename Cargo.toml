@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/alife_storage", "crates/alife_core", "crates/alife_world", "crates/alife_gpu_backend", "crates/alife_runtime", "crates/alife_training", "crates/alife_archive", "crates/alife_school", "crates/alife_semantic", "crates/alife_tools", "crates/alife_game_app", "crates/norn_fur"]
+members = ["crates/alife_storage", "crates/alife_core", "crates/alife_world", "crates/alife_gpu_backend", "crates/alife_runtime", "crates/alife_training", "crates/alife_archive", "crates/alife_school", "crates/alife_semantic", "crates/alife_tools", "crates/alife_game_app", "crates/norn_fur", "crates/creature_forge_core", "crates/bevy_creature_forge"]
 resolver = "2"
 
 [workspace.package]
@@ -9,6 +9,8 @@ publish = false
 repository = "https://github.com/BobertNeek/A-Life"
 
 [workspace.dependencies]
+creature_forge_core = { path = "crates/creature_forge_core" }
+bevy_creature_forge = { path = "crates/bevy_creature_forge" }
 alife_storage = { path = "crates/alife_storage" }
 alife_core = { path = "crates/alife_core" }
 bevy = { version = "=0.18.0", default-features = false }
@@ -99,6 +101,12 @@ opt-level = 2
 # Cooperative CPU fixtures repeatedly hash full handoffs and recovery artifacts.
 # Optimize test hashing while keeping debug assertions and overflow checks.
 [profile.test.package.sha2]
+opt-level = 2
+
+[profile.test.package.creature_forge_core]
+opt-level = 2
+
+[profile.dev.package.creature_forge_core]
 opt-level = 2
 
 [profile.dev.package."*"]
