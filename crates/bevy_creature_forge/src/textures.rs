@@ -202,7 +202,7 @@ pub fn create_fur_shell_material(
     materials: &mut Assets<CreatureFurShellMaterial>,
 ) -> Option<Handle<CreatureFurShellMaterial>> {
     let (feather_mode, loft_mult, tiling_base) = match coat.surface {
-        SurfaceTexture::Fur => (0.0, 0.51, 5.4),
+        SurfaceTexture::Fur => (0.0, 0.50, 7.5),
         SurfaceTexture::Woolly => (0.0, 0.91, 4.8),
         SurfaceTexture::Feathery => (1.0, 0.98, 4.0),
         _ => return None,

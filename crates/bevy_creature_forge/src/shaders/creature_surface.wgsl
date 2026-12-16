@@ -1,7 +1,7 @@
 #import bevy_pbr::{
     forward_io::{VertexOutput, FragmentOutput},
     mesh_functions,
-    mesh_view_bindings::{view, lights},
+    mesh_view_bindings::{view, lights, globals},
     pbr_fragment::pbr_input_from_standard_material,
     pbr_functions::{alpha_discard, apply_pbr_lighting, main_pass_post_lighting_processing},
 }
@@ -87,6 +87,21 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     // Apply triplanar micro-bump in local space, then transform back to world space.
     let local_bumped = triplanar_normal(sample_pos, local_n, blend, tiling, bump);
     pbr.N = unit((cof0 * local_bumped.x + cof1 * local_bumped.y + cof2 * local_bumped.z) * inv_det);
+
+    // The second UV channel carries a local wetness mask. Rain-like streaks
+    // flow along the downhill tangent and disappear from level surfaces.
+    var wet = select(0.0, 1.0, params.w > 0.40 && params.w < 0.50);
+#ifdef VERTEX_UVS_B
+    wet = max(wet, in.uv_b.x);
+#endif
+    if wet > 0.001 {
+        let descent = vec3<f32>(0.0, -1.0, 0.0) + world_n * world_n.y;
+        let ribs = cos(sample_pos.x * 91.0 + sample_pos.z * 68.0 + detail.b * 2.0);
+        let waves = sin(sample_pos.y * 48.0 + globals.time * 2.1 + ribs);
+        pbr.N = unit(pbr.N + descent * (waves * 0.065 * wet));
+        pbr.material.perceptual_roughness = mix(pbr.material.perceptual_roughness, 0.09, wet);
+        pbr.material.base_color = vec4<f32>(pbr.material.base_color.rgb * (1.0 - 0.22 * wet),pbr.material.base_color.a);
+    }
 
     var out: FragmentOutput;
     var lit = apply_pbr_lighting(pbr);

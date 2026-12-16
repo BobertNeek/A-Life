@@ -305,12 +305,22 @@ pub(super) fn sync_creature_blueprints(
         let mut piece = bake.piece(root, &mut old, PartKey::Body, false, true);
         let body_entity = piece.entity;
         let spine: Vec<_> = sdf.nodes().iter().map(|n| Vec3::from_array(n.position)).collect();
-        bake.bind(&mut piece, spine.clone(), None);
+        let pose = solve_creature_pose(bp, AnimationActivity::Idle, 0.0, 0.0, 0.0);
+        let mut palette = spine.clone();
+        palette.extend(pose.limbs.iter().map(|l| Vec3::from_array(l.joints[0])));
+        bake.bind(&mut piece, palette, None);
+        if let Some(skin) = &mut piece.skin {
+            skin.sockets = pose
+                .limbs
+                .iter()
+                .map(|l| (Vec3::from_array(l.joints[1]) - Vec3::from_array(l.joints[0])).normalize_or(Vec3::NEG_Y))
+                .collect();
+        }
         let finish = bake.surface(&bp.coat);
         let fur = if tier.layers() > 0 { bake.shell_material(&bp.coat, clearance(bp, &sdf), instanced) } else { None };
         bake.install(&mut piece, body, finish, fur, tier.layers(), instanced);
         parts.insert(PartKey::Body, piece);
-        let pose = solve_creature_pose(bp, AnimationActivity::Idle, 0.0, 0.0, 0.0);
+
         for att in &bp.attachments {
             let id = &att.part_id;
             let coat = att.design.coat(&bp.coat);
@@ -328,6 +338,9 @@ pub(super) fn sync_creature_blueprints(
                         limb.joints.iter().copied().map(Vec3::from_array).collect(),
                         Some(chain.end_effector),
                     );
+                    if let Some(skin) = &mut piece.skin {
+                        skin.radius = chain.segments.last().map_or(0., |s| s.end_radius * scale);
+                    }
                     bake.install(&mut piece, mesh, finish.clone(), fur.clone(), tier.layers() / 2, instanced);
                     parts.insert(key, piece);
                 }
@@ -360,6 +373,17 @@ pub(super) fn sync_creature_blueprints(
                     let mesh = bake.cache.accessory(id, att.role, mirrored, &coat, &att.design, &mut bake.meshes);
                     let changed = piece.mesh.as_ref() != Some(&mesh);
                     bake.install(&mut piece, mesh.clone(), finish.clone(), fur.clone(), tier.layers() / 2, instanced);
+                    if att.role == PartRole::Mouth && att.design.source.is_none() {
+                        if let Some(mesh) = bake.cache.jaw(att, mirrored, &coat, &mut bake.meshes) {
+                            let key = PartKey::Jaw(att.id, mirrored);
+                            let mut jaw = bake.piece(root, &mut old, key, false, false);
+                            jaw.rest = piece.rest;
+                            jaw.follow = piece.follow;
+                            jaw.mounted = mounted;
+                            bake.install(&mut jaw, mesh, finish.clone(), None, 0, instanced);
+                            parts.insert(key, jaw);
+                        }
+                    }
                     if changed {
                         let mut entity = bake.commands.entity(piece.entity);
                         if matches!(id.as_str(), "eye-round" | "eye-slit" | "eye-wide" | "eye-cyclops") {

@@ -96,6 +96,9 @@ fn run_showcase_capture(
         return;
     };
 
+    if bp_comp.dirty {
+        return;
+    }
     if runner.wait_frames > 0 {
         runner.wait_frames -= 1;
         return;

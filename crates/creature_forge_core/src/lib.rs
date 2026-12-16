@@ -8,7 +8,7 @@
 pub mod blueprint;
 pub mod catalog;
 pub mod design;
-pub use design::{BodyDesign, PartDesign, SourceMesh, Stamp};
+pub use design::{BodyDesign, BrushKind, FinishMask, PartDesign, SourceMesh, Stamp, MAX_SOURCE_VERTICES, MAX_STAMPS};
 pub mod genetics;
 pub mod ik;
 pub mod math;

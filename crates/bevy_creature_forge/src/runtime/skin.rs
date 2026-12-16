@@ -15,7 +15,9 @@ pub(super) struct Skin {
     pub bones: SkinnedMesh,
     pub bounds: Aabb,
     rest: Vec<Vec3>,
+    pub sockets: Vec<Vec3>,
     tip: Option<EndEffectorKind>,
+    pub radius: f32,
 }
 
 impl Skin {
@@ -28,7 +30,7 @@ impl Skin {
         bindings: &mut Bindings,
         assets: &mut Assets<SkinnedMeshInverseBindposes>,
     ) -> Self {
-        let count = points.len();
+        let count = points.len() + if tip == Some(EndEffectorKind::Hand) { 2 } else { 0 };
         let mut joints = previous.take().map(|s| s.bones.joints).unwrap_or_default();
         while joints.len() > count {
             if let Some(j) = joints.pop() {
@@ -55,7 +57,7 @@ impl Skin {
             Aabb::from_min_max(lo - Vec3::splat(2.6), hi + Vec3::splat(2.6))
         };
         commands.entity(parent).insert((bones.clone(), NoAutoAabb, bounds));
-        Self { bones, bounds, rest: points, tip }
+        Self { bones, bounds, rest: points, tip, sockets: Vec::new(), radius: 0. }
     }
 
     pub fn spine(&self, pose: &SolvedCreaturePose, transforms: &mut Query<&mut Transform>) {
@@ -66,10 +68,24 @@ impl Skin {
         }
     }
 
+    pub fn pivots(&self, pose: &SolvedCreaturePose, transforms: &mut Query<&mut Transform>) {
+        for (i, (limb, rest_dir)) in pose.limbs.iter().zip(&self.sockets).enumerate() {
+            let j = i + pose.spine_positions.len();
+            let Some(&joint) = self.bones.joints.get(j) else { continue };
+            let p = Vec3::from_array(limb.joints[0]);
+            let dir = (Vec3::from_array(limb.joints[1]) - p).normalize_or(*rest_dir);
+            let r = Quat::from_rotation_arc(*rest_dir, dir);
+            if let Ok(mut tf) = transforms.get_mut(joint) {
+                tf.set_if_neq(Transform::from_translation(p - r * self.rest[j]).with_rotation(r));
+            }
+        }
+    }
+
     pub fn limb(
         &self,
         limb: &SolvedLimbPose,
         driver: &CreatureAnimationDriver,
+        foot_rotation: Quat,
         transforms: &mut Query<&mut Transform>,
     ) {
         let n = self.rest.len();
@@ -78,7 +94,7 @@ impl Skin {
         }
         let at = |i| Vec3::from_array(limb.joints[i]);
         let mut last = Quat::IDENTITY;
-        for (i, &entity) in self.bones.joints.iter().enumerate() {
+        for (i, &entity) in self.bones.joints.iter().take(n).enumerate() {
             let a = self.rest[i];
             let p = at(i);
             let r = if i + 1 < n {
@@ -93,22 +109,33 @@ impl Skin {
                     Quat::from_rotation_arc(bind, axis)
                 }
             } else if matches!(self.tip, Some(EndEffectorKind::Paw | EndEffectorKind::Hoof)) {
-                driver.foot_rotation
+                foot_rotation
             } else {
                 last
             };
             last = r;
-            let curl = if i + 1 == n
-                && self.tip == Some(EndEffectorKind::Hand)
-                && driver.activity == AnimationActivity::Interacting
-            {
-                Quat::from_rotation_x(0.38 * driver.grip.clamp(0., 1.))
-            } else {
-                Quat::IDENTITY
-            };
-            let rotation = r * curl;
+            let rotation = r;
             if let Ok(mut tf) = transforms.get_mut(entity) {
                 tf.set_if_neq(Transform::from_translation(p - rotation * a).with_rotation(rotation));
+            }
+        }
+        if self.tip == Some(EndEffectorKind::Hand) {
+            let wrist = self.rest[n - 1];
+            let dir = (wrist - self.rest[n - 2]).normalize_or(Vec3::NEG_Y);
+            let side = if wrist.x < 0. { -1. } else { 1. };
+            let axis = palm_frame(dir, side) * Vec3::X * side;
+            let hold = if driver.activity == AnimationActivity::Interacting { 0.72 } else { 0. };
+            let grip = driver.grip.clamp(0., 1.).max(hold);
+            let mut rotation = last;
+            let mut origin = at(n - 1) - last * wrist;
+            for (slot, travel, angle) in [(n, 1.04, 0.86), (n + 1, 1.82, 0.98)] {
+                let pivot = wrist + dir * self.radius * travel;
+                let target = origin + rotation * pivot;
+                rotation *= Quat::from_axis_angle(axis, grip * angle);
+                origin = target - rotation * pivot;
+                if let Ok(mut tf) = transforms.get_mut(self.bones.joints[slot]) {
+                    tf.set_if_neq(Transform::from_translation(origin).with_rotation(rotation));
+                }
             }
         }
     }

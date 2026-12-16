@@ -13,7 +13,7 @@ use crate::sdf::SpineSdf;
 
 mod anatomy;
 mod limb;
-pub use anatomy::bake_lidded_eye;
+pub use anatomy::{bake_jaw, bake_lidded_eye};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MeshConfig {
@@ -390,7 +390,13 @@ pub fn evaluate_coat_color(coat: &CoatAppearance, pos: [f32; 3], normal: [f32; 3
 
     // Blend markings over base coat, then apply crisp white/cream belly countershading cleanly on top.
     let marked = lerp3(primary, secondary, (mark_mask * (1.0 - belly_mask * 0.85)).clamp(0.0, 0.92));
-    let final_rgb = lerp3(marked, accent, belly_mask.clamp(0.0, 0.95));
+    let bib = if coat.pattern == CoatPattern::BellyFade {
+        // Continue the light throat into the underside of the cheeks.
+        smoothstep(0.72, 0.975, spine_u) * smoothstep(0.05, 0.53, -normal[1] + 0.19 * front_chest) * belly_strength
+    } else {
+        0.
+    };
+    let final_rgb = lerp3(marked, accent, belly_mask.max(bib).clamp(0.0, 0.95));
     [final_rgb[0], final_rgb[1], final_rgb[2], 1.0]
 }
 
@@ -400,6 +406,15 @@ pub fn evaluate_coat_color(coat: &CoatAppearance, pos: [f32; 3], normal: [f32; 3
 /// surface normal (or along the part's primary protrusion axis) and origin `[0, 0, 0]` is
 /// the attachment base.
 pub fn bake_procedural_part_mesh(part_id: &str, role: PartRole, coat: &CoatAppearance) -> BakedMesh {
+    let mut m = bake_fixed_part(part_id, role, coat);
+    if let Some(jaw) = bake_jaw(part_id, coat) {
+        m.append(&jaw);
+    }
+    m
+}
+
+/// Build the fixed portion separately when a renderer animates the jaw.
+pub fn bake_fixed_part(part_id: &str, role: PartRole, coat: &CoatAppearance) -> BakedMesh {
     let primary = rgb_u8_to_srgb_f32(coat.primary_rgb);
     let secondary = rgb_u8_to_srgb_f32(coat.secondary_rgb);
     let accent = rgb_u8_to_srgb_f32(coat.accent_rgb);
@@ -491,16 +506,6 @@ pub fn bake_procedural_part_mesh(part_id: &str, role: PartRole, coat: &CoatAppea
                 [0.36, 0.22, 0.08],
                 10,
             ));
-            let lower = bake_tapered_tube(
-                [0.0, -0.024, 0.01],
-                [0.0, -0.034, 0.132],
-                [0.052, 0.026],
-                [0.012, 0.008],
-                [0.78, 0.56, 0.18],
-                [0.56, 0.38, 0.12],
-                8,
-            );
-            m.append(&lower);
             m
         }
         "mouth-fangs" => {
@@ -1196,7 +1201,7 @@ pub fn bake_profiled_limb(
     if joints.len() != chain.segments.len() + 1 {
         return BakedMesh::empty();
     }
-    let mut mesh = limb::shaft(id, joints, chain, r_scale, primary, secondary);
+    let mut mesh = limb::shaft(id, joints, chain, r_scale, primary, secondary, accent);
     if let (Some(&tip), Some(last_seg)) = (joints.last(), chain.segments.last()) {
         let r = last_seg.end_radius * r_scale;
         let tip_dir = if joints.len() >= 2 {

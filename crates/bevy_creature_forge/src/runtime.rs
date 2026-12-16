@@ -3,6 +3,8 @@
 
 use std::{collections::HashMap, sync::Arc};
 mod animation;
+mod ground;
+pub use ground::{CreatureGround, GroundHit};
 mod rebuild;
 mod shells;
 mod skin;

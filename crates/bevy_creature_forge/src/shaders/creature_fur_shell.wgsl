@@ -31,6 +31,8 @@ struct FurVertexOutput {
     @location(3) local_normal: vec3<f32>,
     @location(4) uv: vec2<f32>,
     @location(5) color: vec4<f32>,
+    @location(6) comb: vec3<f32>,
+    @location(7) local_flow: vec3<f32>,
 }
 
 fn unit(v: vec3<f32>) -> vec3<f32> {
@@ -52,7 +54,9 @@ fn clearance_factor(local_p: vec3<f32>) -> f32 {
 // Anatomical combing direction in local creature space: sweeps smoothly downward & tailward (+Z),
 // flaring gently around flanks/cheeks so fur locks lay sleekly like a real mammal coat.
 fn anatomical_comb_dir(local_p: vec3<f32>, local_n: vec3<f32>) -> vec3<f32> {
-    let base_flow = vec3<f32>(sign(local_p.x) * 0.14, -0.82, 0.56);
+    let lift = smoothstep(0.17, 0.57,local_p.z);
+    let cheek = smoothstep(0.72, 1.1, local_p.y);
+    let base_flow = vec3<f32>(sign(local_p.x) * (0.12 + 0.78 * cheek), -0.86 + lift * 1.68, 0.52 + 0.28 * lift);
     let tang = base_flow - local_n * dot(base_flow, local_n);
     return unit(tang + vec3<f32>(0.0, -0.001, 0.001));
 }
@@ -86,13 +90,18 @@ fn vertex(in: Vertex) -> FurVertexOutput {
     let droop = fur_params.z;
 
     let local_n = unit(in.normal);
-    let local_comb = anatomical_comb_dir(in.position, local_n);
+    var local_comb = anatomical_comb_dir(in.position, local_n);
+#ifdef VERTEX_UVS_B
+    local_comb = local_comb * cos(in.uv_b.y) + cross(local_n,local_comb) * sin(in.uv_b.y);
+#endif
+    out.local_flow = local_comb;
     let world_comb = unit((model * vec4<f32>(local_comb, 0.0)).xyz);
     let world_comb_t = unit(world_comb - n * dot(world_comb, n) + vec3<f32>(0.0, -0.001, 0.0));
 
     // Quadratic combed arc: inner shells stand plump, outer tips sweep sleekly downward & back.
+    out.comb = world_comb_t;
     let loft = max_len * layer * length(model[1].xyz);
-    let sweep = loft * (0.35 + 0.65 * layer) * droop;
+    let sweep = loft * (0.37 + 0.74 * layer) * droop;
     let offset = n * loft + world_comb_t * sweep;
 
     out.world_position = world_p + vec4<f32>(offset, 0.0);
@@ -138,7 +147,7 @@ fn fragment(in: FurVertexOutput) -> FragmentOutput {
 
     // Curve sample coordinates smoothly along the local comb direction so each lock visibly
     // arches downward & tailward across all 20 shells (zero felt-dot static on front-facing chests!).
-    let local_comb = anatomical_comb_dir(in.local_position, local_n);
+    let local_comb = unit(in.local_flow);
     let curve_shift = -local_comb * (layer * layer * fur_params.x * clear * 0.21);
     let sample_pos = in.local_position + curve_shift;
 
@@ -170,7 +179,7 @@ fn fragment(in: FurVertexOutput) -> FragmentOutput {
     let base_rgb = warm_root * tip_lift * lock_relief * lock_tone;
 
     // Perturb shading normal across each lock's cross-slope so front-facing fur locks catch directional light!
-    let world_comb = unit(vec3<f32>(0.0, -0.82, 0.57) - n * dot(vec3<f32>(0.0, -0.82, 0.57), n) + vec3<f32>(0.0, -0.001, 0.0));
+    let world_comb = unit(in.comb);
     let lock_bitan = unit(cross(n, world_comb) + vec3<f32>(0.001, 0.0, 0.0));
     let slope_x = (s_lock.b * 2.0 - 1.0) * 0.31 * (0.45 + 0.55 * layer);
     let tuft_n = unit(n + lock_bitan * slope_x - world_comb * (0.14 * layer));
@@ -202,8 +211,8 @@ fn fragment(in: FurVertexOutput) -> FragmentOutput {
             + secondary_tint * radiance * spec_secondary * 0.065;
     }
 
-    let halo_tint = mix(base_rgb, vec3<f32>(0.98, 0.92, 0.82), 0.32);
-    lit_rgb += halo_tint * rim * fur_style.z * (0.08 + 0.16 * layer);
+    let halo_tint = mix(base_rgb, vec3<f32>(0.65, 0.89, 1.0), 0.42);
+    lit_rgb += halo_tint * rim * fur_style.z * (0.09 + 0.27 * layer);
 
     let alpha = clamp(coverage * mix(0.98, 0.72, layer * layer), 0.0, 1.0);
     var pbr = pbr_input_new();

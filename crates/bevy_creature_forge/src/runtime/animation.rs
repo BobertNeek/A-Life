@@ -59,11 +59,17 @@ fn reach(bp: &CreatureBlueprint, pose: &mut SolvedCreaturePose, driver: &Creatur
 
 pub(super) fn animate_creatures(
     time: Res<Time>,
-    mut roots: Query<(&CreatureBlueprintComponent, &mut CreatureAnimationDriver, &mut CreatureVisualRig)>,
+    mut roots: Query<(
+        &CreatureBlueprintComponent,
+        &mut CreatureAnimationDriver,
+        &mut CreatureVisualRig,
+        Ref<GlobalTransform>,
+        Option<Ref<CreatureGround>>,
+    )>,
     mut transforms: Query<&mut Transform>,
 ) {
     let dt = time.delta_secs().min(0.08);
-    for (bp, mut driver, mut rig) in &mut roots {
+    for (bp, mut driver, mut rig, world, ground) in &mut roots {
         if !driver.paused {
             driver.time_sec += dt;
             if driver.turntable_spin_rad_per_sec != 0. {
@@ -71,7 +77,9 @@ pub(super) fn animate_creatures(
                     (driver.turntable_yaw + driver.turntable_spin_rad_per_sec * dt).rem_euclid(std::f32::consts::TAU);
             }
         }
-        if rig.last_driver.as_ref() == Some(&*driver) {
+        if rig.last_driver.as_ref() == Some(&*driver)
+            && !ground.as_ref().is_some_and(|g| g.is_changed() || world.is_changed())
+        {
             continue;
         }
         rig.since_pose += dt;
@@ -90,6 +98,11 @@ pub(super) fn animate_creatures(
         let bp = &bp.blueprint;
         let mut pose = solve_creature_pose(bp, driver.activity, driver.time_sec, driver.speed, driver.ground_y);
         reach(bp, &mut pose, &driver);
+        let feet = ground
+            .as_ref()
+            .filter(|_| rig.tier != RenderTier::Far)
+            .map(|g| ground::plant(bp, &mut pose, &driver, &world, g))
+            .unwrap_or_default();
         if let Ok(mut tf) = transforms.get_mut(rig.root) {
             tf.set_if_neq(visual_transform(&driver, &pose));
         }
@@ -97,10 +110,16 @@ pub(super) fn animate_creatures(
             if let Some(skin) = &piece.skin {
                 if let PartKey::Part(id, mirrored) = *key {
                     if let Some(limb) = pose.limbs.iter().find(|l| l.attachment_id == id && l.mirrored == mirrored) {
-                        skin.limb(limb, &driver, &mut transforms);
+                        skin.limb(
+                            limb,
+                            &driver,
+                            feet.get(key).copied().unwrap_or(driver.foot_rotation),
+                            &mut transforms,
+                        );
                     }
                 } else {
                     skin.spine(&pose, &mut transforms);
+                    skin.pivots(&pose, &mut transforms);
                 }
                 continue;
             }
@@ -122,6 +141,26 @@ pub(super) fn animate_creatures(
                 }
             }
             expression(&mut tf, att.role, mirrored, &driver);
+            if matches!(key, PartKey::Jaw(..)) {
+                let t = driver.time_sec;
+                let jaw = match driver.activity {
+                    AnimationActivity::Signaling => 0.30 + 0.19 * (t * 13.0).sin(),
+                    AnimationActivity::Interacting => 0.21 + 0.20 * (t * 9.6).sin(),
+                    AnimationActivity::Afraid | AnimationActivity::Hurt => 0.33,
+                    AnimationActivity::Moving => 0.08 + 0.16 * driver.speed.clamp(0., 1.) + 0.07 * (t * 8.5).cos(),
+                    AnimationActivity::Sleeping => 0.06 + 0.05 * (t * 2.2).cos(),
+                    _ => match driver.expression {
+                        CreatureExpression::Happy => 0.29,
+                        CreatureExpression::Hungry => 0.16 + 0.115 * (t * 5.3).sin(),
+                        CreatureExpression::Afraid | CreatureExpression::Pained => 0.42,
+                        _ => 0.017 * (1. + (t * 2.4).sin()),
+                    },
+                };
+                let pivot = Vec3::new(0., -0.028, 0.012) * tf.scale;
+                let r = Quat::from_rotation_x(jaw);
+                tf.translation += tf.rotation * (pivot - r * pivot);
+                tf.rotation *= r;
+            }
             if let Ok(mut actual) = transforms.get_mut(piece.entity) {
                 actual.set_if_neq(tf);
             }

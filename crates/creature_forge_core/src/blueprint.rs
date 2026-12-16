@@ -650,7 +650,8 @@ impl CreatureBlueprint {
             }
             for stamp in &self.design.paint {
                 hasher.update(&stamp.rgb);
-                hasher.update(&[stamp.bilateral as u8]);
+                hasher.update(&[stamp.bilateral as u8, stamp.kind as u8]);
+                hash_f32(&mut hasher, stamp.angle);
                 for x in stamp.center.into_iter().chain([stamp.radius, stamp.strength]) {
                     hash_f32(&mut hasher, x);
                 }
@@ -1017,11 +1018,11 @@ impl CreatureBlueprint {
             name: "Meadow Strider".into(),
             core: BodyCore::SdfSpine {
                 nodes: vec![
-                    SpineNode::new([0.0, 0.475, 0.065], 0.173).with_stretch([1.06, 0.96, 0.92]),
-                    SpineNode::new([0.0, 0.605, 0.042], 0.133).with_stretch([1.03, 1.04, 0.94]),
-                    SpineNode::new([0.0, 0.765, -0.015], 0.162).with_stretch([1.15, 1.10, 0.96]),
-                    SpineNode::new([0.0, 0.938, -0.056], 0.102),
-                    SpineNode::new([0.0, 1.104, -0.116], 0.202).with_stretch([1.12, 0.96, 1.00]),
+                    SpineNode::new([0.0, 0.487, 0.075], 0.156).with_stretch([1.08, 0.98, 0.94]),
+                    SpineNode::new([0.0, 0.625, 0.038], 0.113).with_stretch([1.03, 1.09, 0.90]),
+                    SpineNode::new([0.0, 0.785, -0.02], 0.15).with_stretch([1.10, 1.21, 1.02]),
+                    SpineNode::new([0.0, 0.970, -0.066], 0.086),
+                    SpineNode::new([0.0, 1.136, -0.127], 0.184).with_stretch([1.10, 0.97, 1.04]),
                 ],
                 smooth_k: 0.079,
             },
@@ -1034,12 +1035,12 @@ impl CreatureBlueprint {
                     anchor: AttachmentAnchor::SdfSurface {
                         spine_segment: 3,
                         t: 0.94,
-                        radial_dir: [0.435, 0.167, -0.90],
+                        radial_dir: [0.442, 0.137, -0.90],
                         embed_depth: 0.035,
                     },
                     symmetry: SymmetryMode::BilateralX,
-                    scale: [1.05, 1.05, 0.96],
-                    rotation_xyz: [0.065, 0.05, 0.0],
+                    scale: [0.97, 1.0, 0.91],
+                    rotation_xyz: [0.065, 0.035, 0.052],
                     limb_chain: None,
                 },
                 ModularAttachment {
@@ -1050,11 +1051,11 @@ impl CreatureBlueprint {
                     anchor: AttachmentAnchor::SdfSurface {
                         spine_segment: 3,
                         t: 0.96,
-                        radial_dir: [0.585, 0.81, 0.03],
+                        radial_dir: [0.627, 0.79, 0.03],
                         embed_depth: 0.04,
                     },
                     symmetry: SymmetryMode::BilateralX,
-                    scale: [1.0, 1.06, 1.04],
+                    scale: [1.03, 1.03, 1.08],
                     rotation_xyz: [0.04, 0.0, -0.08],
                     limb_chain: None,
                 },
@@ -1066,11 +1067,11 @@ impl CreatureBlueprint {
                     anchor: AttachmentAnchor::SdfSurface {
                         spine_segment: 3,
                         t: 0.92,
-                        radial_dir: [0.0, -0.245, -0.97],
+                        radial_dir: [0.0, -0.26, -0.97],
                         embed_depth: 0.04,
                     },
                     symmetry: SymmetryMode::Centerline,
-                    scale: [0.94, 1.0, 0.96],
+                    scale: [0.99, 0.94, 1.03],
                     rotation_xyz: [-0.135, 0.0, 0.0],
                     limb_chain: None,
                 },
@@ -1089,7 +1090,7 @@ impl CreatureBlueprint {
                     scale: [1.0, 1.0, 1.0],
                     rotation_xyz: [0.0, 0.0, 0.0],
                     limb_chain: Some(LimbChain {
-                        segments: vec![LimbSegment::new(0.22, 0.082, 0.055), LimbSegment::new(0.20, 0.052, 0.048)],
+                        segments: vec![LimbSegment::new(0.235, 0.069, 0.046), LimbSegment::new(0.205, 0.047, 0.038)],
                         pole_dir: [0.25, -0.15, 0.95],
                         end_effector: EndEffectorKind::Hand,
                     }),
@@ -1109,7 +1110,7 @@ impl CreatureBlueprint {
                     scale: [1.0, 1.0, 1.0],
                     rotation_xyz: [0.0, 0.0, 0.0],
                     limb_chain: Some(LimbChain {
-                        segments: vec![LimbSegment::new(0.23, 0.085, 0.061), LimbSegment::new(0.21, 0.063, 0.051)],
+                        segments: vec![LimbSegment::new(0.24, 0.084, 0.055), LimbSegment::new(0.23, 0.057, 0.048)],
                         pole_dir: [0.0, 0.15, -1.0],
                         end_effector: EndEffectorKind::Paw,
                     }),
@@ -1130,11 +1131,12 @@ impl CreatureBlueprint {
                     rotation_xyz: [0.0, 0.0, 0.0],
                     limb_chain: Some(LimbChain {
                         segments: vec![
-                            LimbSegment::new(0.18, 0.07, 0.06),
-                            LimbSegment::new(0.18, 0.06, 0.04),
-                            LimbSegment::new(0.14, 0.04, 0.02),
+                            LimbSegment::new(0.20, 0.055, 0.061),
+                            LimbSegment::new(0.23, 0.061, 0.065),
+                            LimbSegment::new(0.21, 0.065, 0.052),
+                            LimbSegment::new(0.20, 0.052, 0.014),
                         ],
-                        pole_dir: [0.0, 1.0, 0.25],
+                        pole_dir: [0.58, 1.0, 0.25],
                         end_effector: EndEffectorKind::Tip,
                     }),
                 },

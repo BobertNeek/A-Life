@@ -60,7 +60,7 @@ const LID_ROWS: usize = 9;
 /// moves the upper margin farther than the lower one and never squashes the iris.
 pub fn bake_lidded_eye(id: &str, coat: &CoatAppearance, closure: f32) -> Option<BakedMesh> {
     let (w, h, upper, lower) = match id {
-        "eye-round" => (0.049, 0.045, 0.495, 0.525),
+        "eye-round" => (0.051, 0.046, 0.56, 0.49),
         "eye-wide" => (0.057, 0.050, 0.65, 0.60),
         "eye-cyclops" => (0.067, 0.059, 0.61, 0.58),
         "eye-slit" => (0.054, 0.043, 0.46, 0.48),
@@ -78,7 +78,7 @@ pub fn bake_lidded_eye(id: &str, coat: &CoatAppearance, closure: f32) -> Option<
         "eye-cyclops" => 0.0,
         _ => -0.055,
     };
-    let dome = |x: f32, y: f32| 0.052 - 0.016 * (x * x + y * y);
+    let dome = |x: f32, y: f32| 0.049 - 0.015 * (x * x + y * y);
     let edge = |x: f32, top: bool| {
         let arc = (1.0 - x * x).max(0.0).powf(0.67);
         slope * x + arc * lerp(if top { upper } else { -lower }, -0.135, closed.min(0.91))
@@ -89,7 +89,7 @@ pub fn bake_lidded_eye(id: &str, coat: &CoatAppearance, closure: f32) -> Option<
         let (s, c) = angle.sin_cos();
         let top = s >= 0.0;
         let roll = smooth(-0.52, 0.52, s);
-        let ridge = lerp(0.002, 0.005, roll);
+        let ridge = lerp(0.001, 0.004, roll);
         let lit = lerp3(primary, [1.0, 0.77, 0.57], if top { 0.09 } else { 0.18 });
         let (t, rise, tint) = [
             (1.0, -0.020, primary),
@@ -98,14 +98,28 @@ pub fn bake_lidded_eye(id: &str, coat: &CoatAppearance, closure: f32) -> Option<
             (0.50, 0.002, lerp3(primary, crease, if top { 0.68 } else { 0.24 })),
             (0.33, ridge, lerp3(primary, secondary, if top { 0.24 } else { 0.075 })),
             (0.20, ridge * 1.04, lit),
-            (lerp(0.092, 0.115, roll), 0.005, crease),
+            (lerp(0.099, 0.135, roll), 0.005, lerp3(crease, dark, 0.52 * roll)),
             (0.05, 0.003, lerp3(crease, dark, roll)),
             (0.0, 0.001, dark),
         ][row];
         let x = lerp(c, c * 1.50, t);
-        let y = lerp(edge(c, top), s * lerp(1.23, 1.49, roll) + slope * c, t);
+        let y = lerp(edge(c, top), s * lerp(1.12, 1.53, roll) + slope * c, t);
         ([x * w, y * h, dome(x, y) + rise], tint)
     });
+    let brow = || {
+        let mut fur = bake_ellipsoid([0.; 3], [1.; 3], [1.; 3], 20, 8);
+        for i in 0..fur.positions.len() {
+            let [x, y, z] = fur.positions[i];
+            let ny = 1.02 - 0.24 * x * x - 0.05 * x;
+            let depth = 0.026 - 0.014 * x * x;
+            fur.positions[i] = [w * 0.93 * x, h * (ny + 0.148 * y), depth + z * 0.008];
+            fur.normals[i] = normalize_or([x * 0.16 + 0.15 * y * x + 0.52 * z * x, y, z], [0., 0., 1.]);
+            let [r, g, b] = lerp3(primary, rgb_u8_to_srgb_f32(coat.accent_rgb), 0.68 - 0.48 * x * x);
+            fur.colors[i] = [r, g, b, 1.];
+        }
+        fur.recompute_bounds();
+        fur
+    };
     if closed >= 1.0 {
         // Bridge the waterlines with a narrow strip instead of pinching a
         // ring down to a line. Both arcs already share their corner vertices.
@@ -120,17 +134,19 @@ pub fn bake_lidded_eye(id: &str, coat: &CoatAppearance, closure: f32) -> Option<
                 mesh.indices.extend([bottom(i), top(i + 1), bottom(i + 1)]);
             }
         }
+        mesh.append(&brow());
         return Some(mesh);
     }
+    mesh.append(&brow());
     // Concentric colour rings keep the pupil round at all viewing distances.
     let gaze = if id == "eye-cyclops" { 0.0 } else { 0.035 };
-    let pupil = if id == "eye-slit" { [0.115, 0.55] } else { [0.39, 0.43] };
+    let pupil = if id == "eye-slit" { [0.115, 0.55] } else { [0.415, 0.456] };
     let black = [0.028, 0.035, 0.048];
     let mut lens = rings(40, 9, |angle, row| {
         let (s, c) = angle.sin_cos();
         let shade = (0.72 - 0.29 * s + 0.04 * (angle * 17.0).cos()).clamp(0.32, 1.0);
         let pigment = scale(iris, shade);
-        let white = [0.69, 0.64, 0.54];
+        let white = [0.80, 0.74, 0.66];
         let (rx, ry, offset, color) = [
             (1.02, 1.02, 0.0, lerp3(white, dark, 0.44)),
             (0.745, 0.81, gaze, white),
@@ -150,7 +166,7 @@ pub fn bake_lidded_eye(id: &str, coat: &CoatAppearance, closure: f32) -> Option<
     close_tip(&mut lens, 40);
     mesh.append(&lens);
     let x = gaze + 0.17;
-    let y = 0.19;
+    let y = 0.22;
     let glint = smooth(0.0, 0.16, edge(x, true) - y);
     if glint > 0.02 {
         mesh.append(&bake_ellipsoid(
@@ -184,12 +200,14 @@ pub(super) fn ear(id: &str, primary: V3, secondary: V3) -> BakedMesh {
             (0.84 + 0.24 * (PI * t).sin()) * (1.0 - 0.995 * t.powf(1.8)).powf(0.65)
         };
         let inner = smooth(0.47, 0.90, c) * smooth(0.11, 0.36, t) * (1.0 - smooth(0.70, 0.91, t));
-        let x = (0.039 * c - 0.049 * inner) * span - 0.022 * t * t;
-        let y = width * s * span + 0.022 * t;
-        let z = height * t;
+        let x = (0.041 * c - 0.055 * inner) * span - 0.020 * t * t
+            + if id == "ear-round" { 0. } else { 0.032 * smooth(0.73, 1., t) };
+        let y = width * s * span + 0.025 * t - 0.032 * smooth(0.65, 1., t);
+        let z = height * (t - 0.054 * smooth(0.84, 1., t));
         let outline = lerp3(primary, secondary, 0.76 * smooth(0.68, 1.0, t));
         let lip = lerp3(outline, rim, smooth(0.18, 0.54, c) * (1.0 - smooth(0.66, 0.96, t)));
-        let color = lerp3(lip, scale(bowl, 0.46 + 0.63 * t), inner);
+        let lining = scale(bowl, 0.42 + 0.64 * t + 0.055 * (26. * angle + 12. * t).sin());
+        let color = lerp3(lip, lining, inner);
         ([x, y, z], color)
     });
     for (i, uv) in m.uvs.iter_mut().enumerate() {
@@ -235,17 +253,18 @@ pub(super) fn muzzle(primary: V3, accent: V3) -> BakedMesh {
         let (s, c) = angle.sin_cos();
         let (z, rx, ry, lift) = profile[row];
         let x = rx * c;
-        let y = ry * s + lift;
+        let lower = if s < 0. { 1. - 0.51 * smooth(0.017, 0.093, z) } else { 1. };
+        let y = ry * s * lower + lift + 0.006 * smooth(0., 0.06, z) * (1. - s.abs()) * (ry / 0.035).min(1.);
         let bridge = smooth(-0.006, 0.046, y - 0.25 * x.abs());
-        let front = smooth(0.027, 0.092, z);
+        let front = smooth(-0.022, 0.075, z + 0.018 * (1. - s));
         let tint = lerp3(primary, cream, front * (1.0 - bridge * 0.86));
-        let cleft = 0.005 * (1.0 - smooth(0., 0.023, x.abs())) * smooth(0.085, 0.117, z);
+        let cleft = 0.003 * (1.0 - smooth(0., 0.023, x.abs())) * smooth(0.085, 0.117, z);
         ([x, y, z - cleft], tint)
     });
     close_tip(&mut m, 40);
     // Short hair over the bridge and cheeks ends at the nose leather.
     for uv in &mut m.uvs {
-        uv[1] = -1.0 + 0.40 * (1.0 - smooth(0.08, 0.59, uv[1]));
+        uv[1] = -1.0 + 0.21 * (1.0 - smooth(0.07, 0.54, uv[1]));
     }
     let skin_start = m.positions.len();
     let leather = [0.15, 0.10, 0.10];
@@ -264,10 +283,11 @@ pub(super) fn muzzle(primary: V3, accent: V3) -> BakedMesh {
         m.append(&bake_ellipsoid([0.013 * side, 0.013, 0.133], [0.0058, 0.0042, 0.003], [0.035, 0.022, 0.027], 10, 6));
         let lip = [
             (0., -0.018, 0.114),
-            (0.012, -0.023, 0.116),
-            (0.025, -0.026, 0.113),
-            (0.038, -0.025, 0.109),
-            (0.054, -0.018, 0.103),
+            (0.012, -0.021, 0.114),
+            (0.025, -0.023, 0.110),
+            (0.038, -0.022, 0.107),
+            (0.054, -0.017, 0.101),
+            (0.066, -0.011, 0.093),
         ];
         for pair in lip.windows(2) {
             let [a, b] = [pair[0], pair[1]].map(|(x, y, z)| [side * x, y, z]);
@@ -278,6 +298,46 @@ pub(super) fn muzzle(primary: V3, accent: V3) -> BakedMesh {
         uv[1] = -1.0;
     }
     m
+}
+
+/// Separate the lower lip, chin and tongue so surface painting and jaw
+/// rotation share the exact same neutral attachment frame.
+pub fn bake_jaw(id: &str, coat: &CoatAppearance) -> Option<BakedMesh> {
+    let accent = rgb_u8_to_srgb_f32(coat.accent_rgb);
+    let shade = rgb_u8_to_srgb_f32(coat.secondary_rgb);
+    if id == "mouth-beak" {
+        return Some(bake_tapered_tube(
+            [0., -0.024, 0.01],
+            [0., -0.034, 0.132],
+            [0.052, 0.026],
+            [0.012, 0.008],
+            [0.78, 0.56, 0.18],
+            [0.56, 0.38, 0.12],
+            12,
+        ));
+    }
+    let (w, y, z, l, h, tint) = match id {
+        "mouth-snout" => (0.066, -0.036, 0.044, 0.058, 0.025, lerp3(accent, shade, 0.12)),
+        "mouth-grazer" => (0.077, -0.067, 0.092, 0.069, 0.029, accent),
+        "mouth-fangs" => (0.071, -0.061, 0.074, 0.067, 0.032, shade),
+        _ => return None,
+    };
+    let mut jaw = bake_ellipsoid([0., y, z], [w, h, l], tint, 28, 12);
+    jaw.append(&bake_ellipsoid(
+        [0., y + h * 0.72, z + l * 0.22],
+        [w * 0.86, h * 0.58, l * 0.84],
+        [0.17, 0.052, 0.052],
+        26,
+        10,
+    ));
+    jaw.append(&bake_ellipsoid(
+        [0., y + h * 1.16, z + l * 0.42],
+        [w * 0.55, h * 0.25, l * 0.55],
+        [0.70, 0.245, 0.276],
+        20,
+        8,
+    ));
+    Some(jaw)
 }
 
 pub(super) fn hand(tip: V3, forward: V3, r: f32, primary: V3, secondary: V3) -> BakedMesh {
@@ -293,7 +353,7 @@ pub(super) fn hand(tip: V3, forward: V3, r: f32, primary: V3, secondary: V3) -> 
     // Orient the palm, digits and pads in the same wrist frame. Fingers
     // share a broad web at the base and curl towards the palm at their tips.
     let mut oval = |center: V3, radii: V3, bend: f32, spread: f32, color: V3| {
-        let mut part = bake_ellipsoid([0.; 3], radii, color, 12, 8);
+        let mut part = bake_ellipsoid([0.; 3], radii, color, 16, 10);
         let rotate = |[x, y, z]: V3| {
             let (sb, cb) = bend.sin_cos();
             let (ss, cs) = spread.sin_cos();
@@ -312,11 +372,11 @@ pub(super) fn hand(tip: V3, forward: V3, r: f32, primary: V3, secondary: V3) -> 
         part.recompute_bounds();
         m.append(&part);
     };
-    oval([0., 0., 0.52], [1.19, 0.75, 1.13], 0., 0., coat);
+    oval([0., 0., 0.45], [1.16, 0.81, 1.32], 0., 0., coat);
     oval([0., 0.64, 0.59], [0.68, 0.18, 0.54], 0., 0., pad);
-    for (x, reach) in [(-0.88, 1.34), (-0.30, 1.60), (0.31, 1.67), (0.90, 1.49)] {
-        oval([x, 0.07, reach], [0.353, 0.42, 0.74], 0.23, 0.18 * x, coat);
-        oval([x * 1.05, 0.45, reach + 0.18], [0.226, 0.133, 0.315], 0.08, 0.18 * x, pad);
+    for (x, reach) in [(-0.87, 1.64), (-0.32, 1.87), (0.29, 1.98), (0.87, 1.78)] {
+        oval([x, 0.11, reach], [0.344, 0.39, 0.93], 0.28, 0.12 * x, coat);
+        oval([x * 1.05, 0.49, reach + 0.29], [0.225, 0.126, 0.341], 0.08, 0.18 * x, pad);
     }
     oval([1.20, 0.23, 0.74], [0.42, 0.42, 0.74], 0.39, 0.83, coat);
     oval([1.43, 0.61, 0.90], [0.25, 0.145, 0.29], 0.32, 0.74, pad);

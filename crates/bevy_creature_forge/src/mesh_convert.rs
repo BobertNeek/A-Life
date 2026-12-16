@@ -8,7 +8,7 @@ use bevy::{
     prelude::*,
 };
 use creature_forge_core::{
-    bake_procedural_part_mesh, bake_sdf_surface_nets, evaluate_coat_color, mesher::bake_profiled_limb,
+    bake_sdf_surface_nets, evaluate_coat_color, mesher::bake_fixed_part, mesher::bake_profiled_limb,
     mirror_baked_mesh_x, BakedMesh, CoatAppearance, CreatureBlueprint, LimbChain, MeshConfig, PartDesign, PartRole,
     SourceMesh, SpineSdf,
 };
@@ -97,7 +97,9 @@ fn bake_field(sdf: &SpineSdf, source: Option<&SourceMesh>, config: MeshConfig) -
     if let Some(src) = source {
         src.bake(sdf.nodes(), &coat)
     } else {
-        bake_sdf_surface_nets(sdf, &coat, config)
+        let mut mesh = bake_sdf_surface_nets(sdf, &coat, config);
+        sdf.bind_collars(&mut mesh);
+        mesh
     }
 }
 
@@ -148,7 +150,8 @@ impl CreatureMeshCache {
         body_pigment(&mut digest, &bp.coat);
         for brush in &bp.design.paint {
             digest.update(&brush.rgb);
-            digest.update(&[brush.bilateral as u8]);
+            digest.update(&[brush.bilateral as u8, brush.kind as u8]);
+            digest.update(&brush.angle.to_le_bytes());
             for f in brush.center.into_iter().chain([brush.radius, brush.strength]) {
                 digest.update(&f.to_le_bytes());
             }
@@ -185,8 +188,16 @@ impl CreatureMeshCache {
                 *c = evaluate_coat_color(&bp.coat, field.positions[i], field.normals[i], field.uvs[i][1]);
             }
         }
-        bp.design.apply_paint(field);
-        let handle = meshes.add(baked_skin_to_mesh(field));
+        let masks = bp.design.apply_paint(field);
+        let mut mesh = baked_skin_to_mesh(field);
+        if !bp.design.paint.is_empty() {
+            mesh.insert_attribute(Mesh::ATTRIBUTE_UV_1, masks.iter().map(|m| [m.wetness, m.angle]).collect::<Vec<_>>());
+            mesh.insert_attribute(
+                Mesh::ATTRIBUTE_UV_0,
+                masks.iter().zip(&field.uvs).map(|(m, uv)| [uv[0], m.fur * (1. - m.wetness) - 1.]).collect::<Vec<_>>(),
+            );
+        }
+        let handle = meshes.add(mesh);
         remember(&mut self.bodies, key, handle.clone(), 64);
         Some(handle)
     }
@@ -217,11 +228,8 @@ impl CreatureMeshCache {
         if let Some(m) = self.parts.get(&key) {
             return m.clone();
         }
-        let mut baked = if let Some(src) = &design.source {
-            src.bake(&[], coat)
-        } else {
-            bake_procedural_part_mesh(id, role, coat)
-        };
+        let mut baked =
+            if let Some(src) = &design.source { src.bake(&[], coat) } else { bake_fixed_part(id, role, coat) };
         design.deform(&mut baked);
         if mirrored {
             baked = mirror_baked_mesh_x(&baked);
@@ -229,6 +237,29 @@ impl CreatureMeshCache {
         let handle = meshes.add(baked_mesh_to_bevy_mesh(&baked));
         remember(&mut self.parts, key, handle.clone(), 192);
         handle
+    }
+
+    pub(crate) fn jaw(
+        &mut self,
+        att: &creature_forge_core::ModularAttachment,
+        mirrored: bool,
+        coat: &CoatAppearance,
+        meshes: &mut Assets<Mesh>,
+    ) -> Option<Handle<Mesh>> {
+        let mut h = part_key(&att.part_id, coat, mirrored, &att.design);
+        h.update(b"jaw");
+        let key = *h.finalize().as_bytes();
+        if let Some(m) = self.parts.get(&key) {
+            return Some(m.clone());
+        }
+        let mut baked = creature_forge_core::mesher::bake_jaw(&att.part_id, coat)?;
+        att.design.deform(&mut baked);
+        if mirrored {
+            baked = mirror_baked_mesh_x(&baked);
+        }
+        let handle = meshes.add(baked_mesh_to_bevy_mesh(&baked));
+        remember(&mut self.parts, key, handle.clone(), 192);
+        Some(handle)
     }
 
     pub(crate) fn lid(
@@ -280,7 +311,25 @@ impl CreatureMeshCache {
         if let Some(m) = self.limbs.get(&key) {
             return m.clone();
         }
-        let baked = bake_profiled_limb(id, joints, chain, scale, coat);
+        let mut baked = bake_profiled_limb(id, joints, chain, scale, coat);
+        // A pair of shared knuckle pivots closes all digits on the same grip
+        // channel. The wrist and forearm keep their original weights.
+        if chain.end_effector == creature_forge_core::EndEffectorKind::Hand && joints.len() >= 2 {
+            let n = joints.len();
+            let wrist = Vec3::from_array(joints[n - 1]);
+            let dir = (wrist - Vec3::from_array(joints[n - 2])).normalize_or(Vec3::NEG_Y);
+            let radius = chain.segments.last().unwrap().end_radius * scale;
+            for ((p, i), w) in baked.positions.iter().zip(&mut baked.joint_indices).zip(&mut baked.joint_weights) {
+                if i[0] as usize != n - 1 {
+                    continue;
+                }
+                let t = (Vec3::from_array(*p) - wrist).dot(dir) / radius.max(1.0e-5);
+                let a = ((t - 0.83) / 0.48).clamp(0., 1.);
+                let b = ((t - 1.56) / 0.48).clamp(0., 1.);
+                *i = [(n - 1) as u16, n as u16, (n + 1) as u16, 0];
+                *w = [1. - a, a - b, b, 0.];
+            }
+        }
         self.limb_bakes += 1;
         let handle = meshes.add(baked_skin_to_mesh(&baked));
         remember(&mut self.limbs, key, handle.clone(), 384);

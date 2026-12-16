@@ -14,9 +14,7 @@ fn profile(id: &str, tip: EndEffectorKind, i: usize, u: f32, t: f32) -> (f32, f3
         "leg-pillar" | "arm-tentacle" | "leg-insect" | "tail-whip" => 0.035,
         "leg-digitigrade" | "leg-hoof" | "leg-hopper" if i == 0 => 0.34,
         "leg-digitigrade" | "leg-hoof" if i >= 2 => -0.10,
-        "tail-plume" => {
-            return (1. + 2.3 * (PI * u).sin().max(0.).powf(1.4) * u, 1. + 2.8 * (PI * u).sin().max(0.).powf(1.4) * u)
-        }
+        "tail-plume" => return (1. + 1.84 * (PI * u).sin().max(0.) * u, 1. + 2.42 * (PI * u).sin().max(0.) * u),
         _ if tip == EndEffectorKind::Tip => 0.025,
         _ if i == 0 => 0.19,
         _ => 0.16,
@@ -31,6 +29,7 @@ pub(super) fn shaft(
     size: f32,
     primary: [f32; 3],
     secondary: [f32; 3],
+    accent: [f32; 3],
 ) -> BakedMesh {
     let count = chain.segments.len().min(joints.len().saturating_sub(1));
     if count == 0 {
@@ -65,7 +64,10 @@ pub(super) fn shaft(
         let w = w * w * (3. - 2. * w);
         let fade = ((u - 0.28) / 0.72).clamp(0., 1.);
         let tint = if id == "tail-plume" { 0.35 * u } else { 0.71 * fade * fade * (3. - 2. * fade) };
-        let color = lerp3(primary, secondary, tint);
+        let mut color = lerp3(primary, secondary, tint);
+        if id == "tail-plume" {
+            color = lerp3(color, accent, ((u - 0.645) / 0.15).clamp(0., 1.));
+        }
         let v = if i + 1 == count && matches!(chain.end_effector, EndEffectorKind::Hand | EndEffectorKind::Paw) {
             -0.9 * t * t
         } else {

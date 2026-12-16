@@ -263,6 +263,11 @@ pub fn solve_creature_pose(
         } else if activity == AnimationActivity::Curious || activity == AnimationActivity::Inspecting {
             p[0] += (t * 1.9).sin() * 0.03 * u;
         }
+        if activity == AnimationActivity::Idle {
+            // Weight travels through the pelvis with a lagging neck.
+            p[0] += 0.016 * (t * 1.43 - u * 1.3).sin() * (1. - u * 0.47);
+            p[2] -= 0.009 * (t * 2.2).sin() * (u * std::f32::consts::PI).sin();
+        }
         spine_positions.push(p);
     }
 
@@ -367,15 +372,17 @@ pub fn solve_creature_pose(
                         _ => add(
                             root,
                             [
-                                side_sign * total_len * 0.30,
-                                -total_len * 0.84,
+                                side_sign * total_len * (0.26 + 0.022 * (t * 1.87 + side_sign).sin()),
+                                -total_len * 0.875,
                                 -total_len * 0.18 + (t * 1.8).sin() * 0.03 * side_sign,
                             ],
                         ),
                     };
                     solve_fabrik(root, &seg_lengths, target, pole, 6)
                 }
-                PartRole::Tail => solve_tail_chain(root, pt.normal, chain, mean_scale, activity, t),
+                PartRole::Tail => {
+                    solve_tail_chain(root, pt.normal, chain, mean_scale, activity, t, att.part_id == "tail-plume")
+                }
                 _ => {
                     let tip = add(root, scale(normalize_or(pt.normal, [0.0, 0.0, 1.0]), total_len * 0.85));
                     solve_fabrik(root, &seg_lengths, tip, pole, 4)
@@ -425,6 +432,7 @@ fn solve_tail_chain(
     scale_factor: f32,
     activity: AnimationActivity,
     time_sec: f32,
+    plume: bool,
 ) -> Vec<[f32; 3]> {
     let base_dir = normalize_or([normal[0] * 0.3, normal[1] * 0.4 + 0.12, normal[2].max(0.45)], [0.0, 0.15, 1.0]);
     let (wag_amp, wag_freq) = match activity {
@@ -442,7 +450,23 @@ fn solve_tail_chain(
         let frac = (i as f32 + 1.0) / chain.segments.len().max(1) as f32;
         let wag = (time_sec * wag_freq - frac * 1.4).sin() * wag_amp * frac;
         let droop = lerp(0.08, -0.22, frac);
-        dir = normalize_or([dir[0] + wag, dir[1] + droop * 0.35, dir[2]], base_dir);
+        if plume {
+            let pitch = match activity {
+                AnimationActivity::Afraid => -0.42,
+                AnimationActivity::Sleeping | AnimationActivity::Resting => -0.19,
+                _ => -0.48 * (frac * std::f32::consts::TAU).sin() + 0.64 * frac * frac,
+            };
+            dir = normalize_or(
+                [
+                    base_dir[0] + chain.pole_dir[0] * (1. - frac * 0.48) + wag,
+                    pitch + 0.12 * (time_sec * 2.4 - frac * 3.6).sin(),
+                    base_dir[2] * (1. - 0.62 * frac),
+                ],
+                base_dir,
+            );
+        } else {
+            dir = normalize_or([dir[0] + wag, dir[1] + droop * 0.35, dir[2]], base_dir);
+        }
         cur = add(cur, scale(dir, (seg.length * scale_factor).max(0.03)));
         joints.push(cur);
     }

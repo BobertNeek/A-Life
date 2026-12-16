@@ -18,8 +18,8 @@ pub use creature_forge_core;
 pub use mesh_convert::{baked_mesh_to_bevy_mesh, CreatureMeshCache};
 pub use runtime::{
     CreatureAnimationDriver, CreatureAttachmentMesh, CreatureBlueprintComponent, CreatureBodyMesh, CreatureExpression,
-    CreatureForgeRuntimePlugin, CreaturePartRegistry, CreatureRuntimeConfig, CreatureStatsFormatter, CreatureVisualRig,
-    RenderTier,
+    CreatureForgeRuntimePlugin, CreatureGround, CreaturePartRegistry, CreatureRuntimeConfig, CreatureStatsFormatter,
+    CreatureVisualRig, GroundHit, RenderTier,
 };
 pub use textures::{
     CreatureFurShellExtension, CreatureFurShellMaterial, CreatureSurfaceExtension, CreatureSurfaceMaterial,

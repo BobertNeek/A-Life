@@ -7,8 +7,37 @@ use std::sync::Arc;
 pub const MAX_STAMPS: usize = 1024;
 pub const MAX_SOURCE_VERTICES: usize = 120_000;
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrushKind {
+    #[default]
+    Color,
+    Wet,
+    Dry,
+    Trim,
+    Grow,
+    Comb,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct FinishMask {
+    pub wetness: f32,
+    pub angle: f32,
+    pub fur: f32,
+}
+impl Default for FinishMask {
+    fn default() -> Self {
+        Self { wetness: 0., angle: 0., fur: 1. }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Stamp {
+    #[serde(default)]
+    pub kind: BrushKind,
+    /// Radians around the surface normal, for combing.
+    #[serde(default)]
+    pub angle: f32,
     pub center: [f32; 3],
     pub radius: f32,
     pub rgb: [u8; 3],
@@ -56,6 +85,7 @@ impl BodyDesign {
         if self.paint.len() > MAX_STAMPS
             || self.paint.iter().any(|s| {
                 !all_finite(s.center)
+                    || !(-std::f32::consts::TAU..=std::f32::consts::TAU).contains(&s.angle)
                     || s.center.iter().any(|v| v.abs() > 16.)
                     || !(0.001..=4.).contains(&s.radius)
                     || !(0.0..=1.).contains(&s.strength)
@@ -65,10 +95,11 @@ impl BodyDesign {
         }
         self.source.as_ref().map_or(Ok(0), |s| s.validate(true))
     }
-    pub fn apply_paint(&self, mesh: &mut BakedMesh) {
+    pub fn apply_paint(&self, mesh: &mut BakedMesh) -> Vec<FinishMask> {
+        let mut masks = vec![FinishMask::default(); mesh.positions.len()];
         for brush in &self.paint {
             let tint = rgb_u8_to_srgb_f32(brush.rgb);
-            for (&p, color) in mesh.positions.iter().zip(mesh.colors.iter_mut()) {
+            for ((&p, color), mask) in mesh.positions.iter().zip(mesh.colors.iter_mut()).zip(&mut masks) {
                 let mut d = sub(p, brush.center);
                 if brush.bilateral {
                     d[0] = p[0].abs() - brush.center[0].abs();
@@ -78,11 +109,26 @@ impl BodyDesign {
                     continue;
                 }
                 let coverage = (1. - edge).powi(2) * brush.strength;
-                for j in 0..3 {
-                    color[j] = lerp(color[j], tint[j], coverage);
+                match brush.kind {
+                    BrushKind::Color => {
+                        for j in 0..3 {
+                            color[j] = lerp(color[j], tint[j], coverage);
+                        }
+                    }
+                    BrushKind::Wet | BrushKind::Dry => {
+                        mask.wetness = lerp(mask.wetness, if brush.kind == BrushKind::Wet { 1. } else { 0. }, coverage)
+                    }
+                    BrushKind::Trim | BrushKind::Grow => {
+                        mask.fur = lerp(mask.fur, if brush.kind == BrushKind::Grow { 1. } else { 0. }, coverage)
+                    }
+                    BrushKind::Comb => {
+                        let sign = if brush.bilateral && brush.center[0] * p[0] < 0. { -1. } else { 1. };
+                        mask.angle = lerp(mask.angle, brush.angle * sign, coverage);
+                    }
                 }
             }
         }
+        masks
     }
 }
 

@@ -43,6 +43,7 @@ pub struct SpineSdf {
     /// Optional seamless smooth-min root collars `(base_node, tip_node, smooth_k)` fusing
     /// attached limb sockets organically into the torso mesh.
     limb_collars: Vec<(SpineNode, SpineNode, f32)>,
+    collar_bones: Vec<usize>,
     smooth_k: f32,
     cumulative_u: Vec<f32>,
     bounds_min: [f32; 3],
@@ -71,6 +72,9 @@ impl SpineSdf {
             write(&mut h, a);
             write(&mut h, b);
             h.update(&k.to_le_bytes());
+        }
+        for &slot in &self.collar_bones {
+            h.update(&(slot as u16).to_le_bytes());
         }
         *h.finalize().as_bytes()
     }
@@ -123,10 +127,11 @@ impl SpineSdf {
             let collar_len = (first_seg.length * mean_scale * 0.26).clamp(0.03, 0.10);
             let k = (base_r * 0.68).clamp(0.03, 0.10);
 
-            for solved in neutral_pose.limbs.iter().filter(|l| l.attachment_id == att.id) {
+            for (slot, solved) in neutral_pose.limbs.iter().enumerate().filter(|(_, l)| l.attachment_id == att.id) {
                 if solved.joints.len() < 2 {
                     continue;
                 }
+                sdf.collar_bones.push(slot);
                 let root = solved.joints[0];
                 let next = solved.joints[1];
                 let dir = normalize_or(sub(next, root), [0.0, -1.0, 0.0]);
@@ -135,14 +140,26 @@ impl SpineSdf {
                     // deltoid tapering into the upper arm. The shoulder stays
                     // rooted on the torso when the animated arm swings up.
                     let outward = sdf.normal(root);
-                    let cap = add(root, scale(outward, base_r * 0.30));
+                    let cap = add(root, scale(outward, base_r * 0.21));
                     let inner = add(sub(root, scale(outward, base_r * 0.94)), [0., base_r * 0.35, 0.]);
-                    let shoulder = SpineNode::new(cap, base_r * 1.18);
+                    let shoulder = SpineNode::new(cap, base_r * 1.13).with_stretch([1.0, 1.02, 0.91]);
+                    sdf.collar_bones.push(slot);
                     collars.push((SpineNode::new(inner, base_r * 0.89), shoulder, k));
                     collars.push((
                         shoulder,
                         SpineNode::new(add(cap, scale(dir, collar_len * 1.32)), base_r * 0.82),
                         k * 0.45,
+                    ));
+                    continue;
+                }
+                if att.role == PartRole::LocomotionLimb {
+                    // A fuller rearward haunch flows into a narrower femur.
+                    let crest = add(root, [0., base_r * 0.52, base_r * 0.28]);
+                    let belly = add(root, scale(dir, collar_len * 1.38));
+                    collars.push((
+                        SpineNode::new(crest, base_r * 1.15).with_stretch([1., 1., 1.1]),
+                        SpineNode::new(belly, base_r * 0.94),
+                        k,
                     ));
                     continue;
                 }
@@ -198,7 +215,51 @@ impl SpineSdf {
             bmax = [0.5; 3];
         }
 
-        Self { nodes, limb_collars: Vec::new(), smooth_k, cumulative_u, bounds_min: bmin, bounds_max: bmax }
+        Self {
+            nodes,
+            limb_collars: Vec::new(),
+            collar_bones: Vec::new(),
+            smooth_k,
+            cumulative_u,
+            bounds_min: bmin,
+            bounds_max: bmax,
+        }
+    }
+
+    /// Optionally extend a baked spine palette with one pivot per solved limb.
+    /// The collar blends follow the same union as the field, so only the
+    /// shoulder actually joined to an arm participates when it swings.
+    pub fn bind_collars(&self, mesh: &mut crate::BakedMesh) {
+        if self.limb_collars.is_empty() {
+            return;
+        }
+        let mut bare = self.clone();
+        bare.limb_collars.clear();
+        for ((&pos, idx), w) in mesh.positions.iter().zip(&mut mesh.joint_indices).zip(&mut mesh.joint_weights) {
+            let mut d = bare.eval(pos);
+            let mut strongest = 0.;
+            let mut slot = 0;
+            for ((a, b, k), &bone) in self.limb_collars.iter().zip(&self.collar_bones) {
+                let (collar, t) = sd_tapered_capsule(pos, a, b);
+                let (dist, blend) = smin_poly(d, collar, *k);
+                d = dist;
+                let weight = blend * (0.33 + 0.57 * t);
+                strongest *= 1. - blend;
+                if weight > strongest {
+                    strongest = weight;
+                    slot = bone;
+                }
+            }
+            if strongest < 0.001 {
+                continue;
+            }
+            let scale = (1. - strongest) / (w[0] + w[1] + w[2]).max(1.0e-5);
+            for v in &mut w[..3] {
+                *v *= scale;
+            }
+            w[3] = strongest;
+            idx[3] = (self.nodes.len() + slot) as u16;
+        }
     }
 
     pub fn limb_collar_count(&self) -> usize {
@@ -268,10 +329,10 @@ impl SpineSdf {
         let mut primary_t = 0.0f32;
         let mut spine_u = 0.0f32;
 
-        // Accumulate smooth inverse-distance weights per spine node for seamless skinning.
+        // Propagate the actual capsule union weights. An unrelated segment
+        // passing nearby cannot pull the opposite surface across the gap.
         let mut raw_weights = [0.0f32; 16];
         let node_count = self.nodes.len().min(16);
-        let sigma = (self.smooth_k * 1.35).max(0.08);
 
         for i in 0..self.nodes.len() - 1 {
             let (seg_d, t) = sd_tapered_capsule(p, &self.nodes[i], &self.nodes[i + 1]);
@@ -280,25 +341,25 @@ impl SpineSdf {
             if i == 0 {
                 acc = seg_d;
                 spine_u = seg_u;
+                raw_weights[0] = 1. - t;
+                raw_weights[1] = t;
             } else {
                 let (blended, h) = smin_poly(acc, seg_d, self.smooth_k);
                 acc = blended;
                 spine_u = lerp(spine_u, seg_u, h);
+                if h > 0. && i + 1 < node_count {
+                    for w in &mut raw_weights[..=i] {
+                        *w *= 1. - h;
+                    }
+                    raw_weights[i] += h * (1. - t);
+                    raw_weights[i + 1] = h * t;
+                }
             }
 
             if seg_d < best_seg_d {
                 best_seg_d = seg_d;
                 primary_segment = i as u8;
                 primary_t = t;
-            }
-
-            // Soft influence contribution to endpoints of segment i.
-            let w_seg = (-((seg_d - acc).max(0.0)) / sigma).exp();
-            if i < node_count {
-                raw_weights[i] += w_seg * (1.0 - t);
-            }
-            if i + 1 < node_count {
-                raw_weights[i + 1] += w_seg * t;
             }
         }
 
